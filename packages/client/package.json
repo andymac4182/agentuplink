@@ -34,7 +34,7 @@
     "@mastra/core": "1.65.0",
     "ai": "7.0.94",
     "files-sdk": "2.4.0",
-    "just-bash": "3.4.2"
+    "just-bash": "3.6.1"
   },
   "peerDependenciesMeta": {
     "@ai-sdk/provider": { "optional": true },
@@ -57,7 +57,7 @@
     "@types/node": "24.10.1",
     "ai": "7.0.94",
     "files-sdk": "2.4.0",
-    "just-bash": "3.4.2",
+    "just-bash": "3.6.1",
     "typescript": "5.9.3",
     "zod": "4.6.6"
   }
