@@ -602,6 +602,19 @@ async fn challenge(socket: &mut Socket) -> DeviceProofChallenge {
     }
 }
 
+/// The relay's answer to a proof it accepted, naming that proof.
+async fn accepted(socket: &mut Socket, proof_id: &str) {
+    match next(socket).await {
+        ClientMessage::Text(text) => match decode_device_proof_message(text.as_bytes()) {
+            Ok(DeviceProofMessage::DeviceProofAccepted(accepted)) => {
+                assert_eq!(accepted.reply_to, proof_id);
+            }
+            other => panic!("expected DEVICE_PROOF_ACCEPTED, got {other:?}"),
+        },
+        other => panic!("expected DEVICE_PROOF_ACCEPTED, got {other:?}"),
+    }
+}
+
 async fn send_proof(socket: &mut Socket, proof: DeviceProof) {
     let bytes =
         encode_device_proof_message(&DeviceProofMessage::DeviceProof(proof)).expect("encode");
@@ -674,7 +687,9 @@ async fn registered(relay: &Relay) -> (Socket, tunnel_protocol::Welcome) {
     let proof = relay
         .device
         .prove(&answer(&issued, DeviceProofRole::Control, None));
+    let proof_id = proof.message_id.clone();
     send_proof(&mut socket, proof).await;
+    accepted(&mut socket, &proof_id).await;
     hello(&mut socket, &relay.device).await;
     let welcome = welcome(&mut socket).await;
     (socket, welcome)
@@ -727,7 +742,9 @@ async fn a_proven_data_socket_attaches_with_its_ticket_in_the_proof() {
     let proof = relay
         .device
         .prove(&answer(&issued, DeviceProofRole::Data, Some(ticket)));
+    let proof_id = proof.message_id.clone();
     send_proof(&mut data, proof).await;
+    accepted(&mut data, &proof_id).await;
     match next(&mut control).await {
         ClientMessage::Text(text) => match crate::wire::parse_control(text.as_bytes()) {
             Ok(ControlMessage::DataReady(_)) => {}
@@ -753,6 +770,7 @@ async fn a_replayed_proof_is_refused_on_the_next_socket() {
         .device
         .prove(&answer(&issued, DeviceProofRole::Control, None));
     send_proof(&mut first, recorded.clone()).await;
+    accepted(&mut first, &recorded.message_id).await;
     hello(&mut first, &relay.device).await;
     welcome(&mut first).await;
     drop(first);
@@ -849,10 +867,12 @@ async fn a_revoked_credential_is_refused_after_a_valid_proof() {
     let proof = relay
         .device
         .prove(&answer(&issued, DeviceProofRole::Control, None));
+    let proof_id = proof.message_id.clone();
     send_proof(&mut socket, proof).await;
+    // The proof is cryptographically fine, and is answered as such; the
+    // catalog then refuses the key, with the typed close the mTLS path gives.
+    accepted(&mut socket, &proof_id).await;
     hello(&mut socket, &relay.device).await;
-    // The proof is cryptographically fine; the catalog refuses the key, with
-    // the same typed close the mTLS path gives.
     assert_close(
         next(&mut socket).await,
         tunnel_protocol::CONTROL_IDENTITY_REJECTED_CLOSE_CODE,

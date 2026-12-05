@@ -4,7 +4,10 @@
 //! The relay accepts the WebSocket upgrade without a TLS identity, sends one
 //! [`DeviceProofChallenge`] carrying a single-use nonce, and the device
 //! answers with one [`DeviceProof`]: its certificate chain and a signature
-//! over the [`DeviceProofTranscript`].  The exchange runs once per socket,
+//! over the [`DeviceProofTranscript`].  The relay answers a proof it accepts
+//! with one [`DeviceProofAccepted`] and a proof it refuses with the typed
+//! close, so the device learns the outcome on the socket it concerns rather
+//! than by a later timeout.  The exchange runs once per socket,
 //! before the socket's ordinary phase (HELLO on control, binary frames on
 //! data), as bounded UTF-8 JSON text messages.  It replaces only the place
 //! the device key is proved; every catalog, ticket and ownership check that
@@ -208,12 +211,27 @@ impl DeviceProof {
     }
 }
 
-/// The two messages of the exchange.
+/// The relay's answer to a proof it accepted.
+///
+/// It says only that the key proof verified: the certificate chains to the
+/// device authority and its key signed this socket's transcript.  The catalog
+/// checks that follow (an active device and credential, the attachment
+/// ticket, ownership) are the ordinary phase's, and can still refuse.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceProofAccepted {
+    pub message_id: String,
+    /// The `message_id` of the proof this answers.
+    pub reply_to: String,
+}
+
+/// The three messages of the exchange.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum DeviceProofMessage {
     DeviceProofChallenge(DeviceProofChallenge),
     DeviceProof(DeviceProof),
+    DeviceProofAccepted(DeviceProofAccepted),
 }
 
 impl DeviceProofMessage {
@@ -235,6 +253,10 @@ impl DeviceProofMessage {
                 }
                 message.chain_der()?;
                 message.signature_bytes().map(|_| ())
+            }
+            Self::DeviceProofAccepted(message) => {
+                validate_id("message_id", &message.message_id)?;
+                validate_id("reply_to", &message.reply_to)
             }
         }
     }
@@ -560,6 +582,31 @@ mod tests {
         assert_eq!(
             proof().signature_bytes().expect("signature"),
             vec![7_u8; 64]
+        );
+
+        let accepted = DeviceProofMessage::DeviceProofAccepted(DeviceProofAccepted {
+            message_id: "accepted-1".to_owned(),
+            reply_to: "proof-1".to_owned(),
+        });
+        let encoded = encode_device_proof_message(&accepted).expect("encode acceptance");
+        assert_eq!(
+            std::str::from_utf8(&encoded).expect("utf-8"),
+            r#"{"type":"DEVICE_PROOF_ACCEPTED","message_id":"accepted-1","reply_to":"proof-1"}"#
+        );
+        assert_eq!(decode_device_proof_message(&encoded), Ok(accepted));
+        assert!(
+            decode_device_proof_message(
+                br#"{"type":"DEVICE_PROOF_ACCEPTED","message_id":"a","reply_to":"p","device":"x"}"#
+            )
+            .is_err(),
+            "unknown fields are refused"
+        );
+        assert!(
+            decode_device_proof_message(
+                br#"{"type":"DEVICE_PROOF_ACCEPTED","message_id":"","reply_to":"p"}"#
+            )
+            .is_err(),
+            "identifiers are bounded"
         );
     }
 

@@ -271,6 +271,15 @@ async fn prove_and_register(socket: &mut Socket, device: &Device) -> tunnel_prot
         ))
         .await
         .expect("send proof");
+    match next(socket).await {
+        Message::Text(text) => match decode_device_proof_message(text.as_bytes()) {
+            Ok(DeviceProofMessage::DeviceProofAccepted(accepted)) => {
+                assert_eq!(accepted.reply_to, "proof-1");
+            }
+            other => panic!("expected DEVICE_PROOF_ACCEPTED, got {other:?}"),
+        },
+        other => panic!("expected DEVICE_PROOF_ACCEPTED, got {other:?}"),
+    }
 
     let mut hello = Hello::new("hello-1", connector_id, MAJOR, 0);
     hello.features = vec!["echo".to_owned()];

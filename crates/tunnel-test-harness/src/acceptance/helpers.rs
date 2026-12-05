@@ -199,6 +199,7 @@ pub(crate) fn write_device_profile(
         rotation: RotationConfig::default(),
         reconnect: Default::default(),
         supervisor: Default::default(),
+        connection: Default::default(),
     };
     config.validate().map_err(|error| {
         HarnessError::InvalidInput(format!("generated client config is invalid: {error}"))

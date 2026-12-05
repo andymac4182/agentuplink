@@ -15,6 +15,7 @@ pub mod credentials;
 /// in a build with the non-default `cua` feature.
 #[cfg(feature = "cua")]
 pub mod cua_export;
+mod device_transport;
 /// The device half of the filesystem endpoint (M4 gate 4).
 pub mod fs_export;
 pub mod http_forward;
@@ -26,7 +27,7 @@ pub mod supervisor_ipc;
 
 pub use config::FsExportSettings;
 use config::{ExportConfig, ExportKind, RuntimeConfig};
-use credentials::{CredentialError, load_client_config};
+use credentials::CredentialError;
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -67,10 +68,10 @@ use url::Url;
 use uuid::Uuid;
 
 pub use config::{
-    CUA_OPT_IN_ENV, CUA_PROFILE_ID, CredentialConfig, CuaBackendSettings, CuaExportSettings,
-    DEFAULT_SUPERVISOR_SOCKET_NAME, ExportConfig as LocalExport, ExportKind as LocalExportKind,
-    LimitsConfig, ReconnectConfig, RuntimeConfig as ConnectConfig, RuntimeConfigError,
-    SupervisorConfig,
+    CUA_OPT_IN_ENV, CUA_PROFILE_ID, ConnectionConfig, CredentialConfig, CuaBackendSettings,
+    CuaExportSettings, DEFAULT_SUPERVISOR_SOCKET_NAME, DeviceAuth, ExportConfig as LocalExport,
+    ExportKind as LocalExportKind, LimitsConfig, ReconnectConfig, RuntimeConfig as ConnectConfig,
+    RuntimeConfigError, SupervisorConfig,
 };
 pub use credentials::{CsrOutput, ImportedCredential};
 pub use tokio_util::sync::CancellationToken as ConnectCancellation;
@@ -725,7 +726,7 @@ pub async fn connect(options: ConnectOptions) -> Result<ConnectionHandle, Client
     if options.cancellation.is_cancelled() {
         return Err(ClientError::Cancelled);
     }
-    let tls = load_client_config(&options.config.credentials).map_err(ClientError::Credential)?;
+    let tls = device_transport::DeviceTransport::from_config(&options.config)?;
     let control_url = Url::parse(&options.config.relay_url)
         .map_err(|_| ClientError::Invalid("relay_url is not a valid URL"))?;
     let (readiness_tx, readiness_rx) = watch::channel(Readiness::Connecting);
@@ -848,12 +849,16 @@ fn configured_services(config: &RuntimeConfig) -> Vec<ServiceAdvertisement> {
 
 async fn open_socket(
     url: &Url,
-    tls: Arc<rustls::ClientConfig>,
+    transport: impl Into<device_transport::DeviceTransport>,
     ticket: Option<&str>,
-    subprotocol: &'static str,
+    base_subprotocol: &'static str,
     max_message_size: usize,
     cancellation: &CancellationToken,
 ) -> Result<ClientWebSocket, ClientError> {
+    let transport = transport.into();
+    // Under the key-proof profile the device offers the `+keyproof` form of
+    // the socket's subprotocol and proves its key after the upgrade (E1-06).
+    let subprotocol = transport.subprotocol(base_subprotocol);
     let mut request =
         url.as_str()
             .into_client_request()
@@ -872,7 +877,7 @@ async fn open_socket(
     request
         .headers_mut()
         .insert("sec-websocket-protocol", subprotocol_header);
-    let connector = Connector::Rustls(tls);
+    let connector = Connector::Rustls(transport.tls());
     let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
     config.read_buffer_size = 4 * 1024;
     config.write_buffer_size = 0;
@@ -880,18 +885,35 @@ async fn open_socket(
     config.max_message_size = Some(max_message_size);
     config.max_frame_size = Some(max_message_size + 16);
     config.accept_unmasked_frames = false;
-    let handshake = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        // `true` is `disable_nagle`: TCP_NODELAY on the control and data
-        // sockets, which carry small frames that wait for replies (task row
-        // M6-C124; `open_socket_sets_tcp_nodelay` is the gate).
-        connect_async_tls_with_config(request, Some(config), true, Some(connector)),
-    );
+    let proxy_transport = transport.clone();
+    let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
+        match proxy_transport.dial_through_proxy(url).await {
+            // `true` is `disable_nagle`: TCP_NODELAY on the control and data
+            // sockets, which carry small frames that wait for replies (task
+            // row M6-C124; `open_socket_sets_tcp_nodelay` is the gate).
+            Ok(None) => {
+                Ok(
+                    connect_async_tls_with_config(request, Some(config), true, Some(connector))
+                        .await,
+                )
+            }
+            // Through a proxy the tunnel is already up, with TCP_NODELAY
+            // set; TLS and the upgrade run inside it.
+            Ok(Some(stream)) => Ok(tokio_tungstenite::client_async_tls_with_config(
+                request,
+                stream,
+                Some(config),
+                Some(connector),
+            )
+            .await),
+            Err(error) => Err(error),
+        }
+    });
     tokio::pin!(handshake);
-    let (socket, response) = tokio::select! {
+    let (mut socket, response) = tokio::select! {
         _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
         result = &mut handshake => result
-            .map_err(|_| ClientError::HandshakeTimeout)?
+            .map_err(|_| ClientError::HandshakeTimeout)??
             .map_err(|error| match tls_refusal(&error) {
                 // M6-C194 (a): a relay listener at its connection limit
                 // answers `503 CONNECTION_LIMIT`; keep its retry hint.
@@ -925,6 +947,9 @@ async fn open_socket(
             "relay did not select required WebSocket subprotocol {subprotocol}"
         )));
     }
+    transport
+        .prove(&mut socket, base_subprotocol, ticket, cancellation)
+        .await?;
     Ok(socket)
 }
 

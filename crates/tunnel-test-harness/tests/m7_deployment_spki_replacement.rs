@@ -2424,6 +2424,7 @@ fn write_client_config(
         rotation: RotationConfig::default(),
         reconnect: Default::default(),
         supervisor: Default::default(),
+        connection: Default::default(),
     };
     config
         .validate()

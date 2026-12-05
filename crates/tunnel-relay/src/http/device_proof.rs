@@ -5,8 +5,9 @@
 //! was configured for it, the relay accepts the upgrade, sends a single-use
 //! nonce and requires the device's certificate chain and a signature over the
 //! transcript defined in `tunnel_protocol::device_proof`.  A verified proof
-//! yields the same [`TlsIdentity`] the mTLS listener extracts, and the socket
-//! continues on the unchanged control or data path.
+//! is answered `DEVICE_PROOF_ACCEPTED` and yields the same [`TlsIdentity`]
+//! the mTLS listener extracts; the socket then continues on the unchanged
+//! control or data path.  A refused proof is answered with the typed close.
 //!
 //! The relay verifies against its own view of every signed field: the nonce
 //! it generated for this socket, a hostname from its configuration, the role
@@ -22,9 +23,9 @@ use futures_util::StreamExt;
 use tokio::time::timeout;
 use tunnel_protocol::device_proof::{
     DEVICE_PROOF_NONCE_BYTES, DEVICE_PROOF_REJECTED_CLOSE_CODE, DEVICE_PROOF_REJECTED_CLOSE_REASON,
-    DEVICE_PROOF_TIMEOUT, DeviceProof, DeviceProofChallenge, DeviceProofMessage, DeviceProofRole,
-    DeviceProofTranscript, decode_device_proof_message, encode_device_proof_message,
-    normalize_relay_hostname,
+    DEVICE_PROOF_TIMEOUT, DeviceProof, DeviceProofAccepted, DeviceProofChallenge,
+    DeviceProofMessage, DeviceProofRole, DeviceProofTranscript, decode_device_proof_message,
+    encode_device_proof_message, normalize_relay_hostname,
 };
 use tunnel_transport::{KeyProofVerifier, TlsIdentity};
 use uuid::Uuid;
@@ -255,6 +256,7 @@ pub(crate) async fn prove_device(
         Ok(Some(Ok(Message::Text(text)))) => match decode_device_proof_message(text.as_bytes()) {
             Ok(DeviceProofMessage::DeviceProof(proof)) => challenge
                 .verify(config, role, attachment_ticket, &proof, SystemTime::now())
+                .map(|identity| (identity, proof.message_id.clone()))
                 .map_err(|refusal| (refusal, proof.connector_id)),
             _ => Err((ProofRefusal::Malformed, String::new())),
         },
@@ -262,7 +264,18 @@ pub(crate) async fn prove_device(
         _ => Err((ProofRefusal::NoProof, String::new())),
     };
     match outcome {
-        Ok(identity) => Some(identity),
+        Ok((identity, proof_id)) => {
+            let accepted = DeviceProofMessage::DeviceProofAccepted(DeviceProofAccepted {
+                message_id: Uuid::new_v4().to_string(),
+                reply_to: proof_id,
+            });
+            let encoded = encode_device_proof_message(&accepted)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())?;
+            super::send_socket(socket, Message::Text(encoded.into()))
+                .await
+                .then_some(identity)
+        }
         Err((refusal, claimed_device)) => {
             super::log_device_refusal(stage, refusal.label(), &claimed_device);
             let _ = super::send_socket(socket, proof_rejected_close()).await;

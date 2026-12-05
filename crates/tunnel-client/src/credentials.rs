@@ -324,18 +324,36 @@ pub fn import_certificate(
 pub fn load_client_config(
     credentials: &CredentialConfig,
 ) -> Result<std::sync::Arc<rustls::ClientConfig>, CredentialError> {
-    let read;
-    let pinned = match &credentials.pinned {
-        Some(pinned) => pinned,
-        None => {
-            read = PinnedCredentials::read(credentials)?;
-            &read
-        }
-    };
+    let pinned = pinned_or_read(credentials)?;
     tunnel_transport::load_client_config_from_pem_with_alpn(
         &pinned.certificate_pem,
         &pinned.key_pem,
         &pinned.server_ca_pem,
+        &[b"http/1.1"],
+    )
+    .map_err(|error| CredentialError::Tls(error.to_string()))
+}
+
+/// The profile's pinned credentials, or one read of its three files.
+pub(crate) fn pinned_or_read(
+    credentials: &CredentialConfig,
+) -> Result<PinnedCredentials, CredentialError> {
+    match &credentials.pinned {
+        Some(pinned) => Ok(pinned.clone()),
+        None => PinnedCredentials::read(credentials),
+    }
+}
+
+/// Build the rustls client configuration for the key-proof profile (task row
+/// E1-06): the same strict server verification as [`load_client_config`] and
+/// **no** client certificate, because the relay's TLS terminator would not
+/// forward one.  The device key is proved in the protocol instead.
+pub fn load_key_proof_client_config(
+    credentials: &CredentialConfig,
+) -> Result<std::sync::Arc<rustls::ClientConfig>, CredentialError> {
+    let pinned = pinned_or_read(credentials)?;
+    tunnel_transport::load_server_auth_client_config_from_pem_with_alpn(
+        pinned.server_ca_pem(),
         &[b"http/1.1"],
     )
     .map_err(|error| CredentialError::Tls(error.to_string()))
@@ -372,6 +390,53 @@ impl PinnedCredentials {
             key_pem: std::sync::Arc::new(zeroize::Zeroizing::new(read(&credentials.client_key)?)),
             server_ca_pem: read(&credentials.server_ca)?.into(),
         })
+    }
+
+    /// Pin credentials held in memory: the certificate chain, private key and
+    /// server trust bundle as PEM (task row E1-06).
+    ///
+    /// For an embedding application that keeps the device key in its own
+    /// store (an OS keychain, an encrypted profile) and never writes it to a
+    /// file.  A profile whose credentials are pinned this way reads no
+    /// credential file: set [`CredentialConfig::pinned`] to the result.
+    ///
+    /// # Errors
+    /// PEM that holds no certificate or no private key, or a key that is not
+    /// the certificate's.
+    pub fn from_pem(
+        certificate_pem: &[u8],
+        key_pem: &[u8],
+        server_ca_pem: &[u8],
+    ) -> Result<Self, CredentialError> {
+        let pinned = Self {
+            certificate_pem: certificate_pem.into(),
+            key_pem: std::sync::Arc::new(zeroize::Zeroizing::new(key_pem.to_vec())),
+            server_ca_pem: server_ca_pem.into(),
+        };
+        let chain = pinned.certificate_chain()?;
+        if chain.is_empty() {
+            return Err(CredentialError::InvalidPem(
+                "no certificate in the PEM input".into(),
+            ));
+        }
+        let key = private_key_from_pem(&pinned.key_pem)?;
+        verify_certificate_key(&chain, key)?;
+        if certificates_from_pem(&pinned.server_ca_pem)?.is_empty() {
+            return Err(CredentialError::InvalidPem(
+                "no certificate in the server CA input".into(),
+            ));
+        }
+        Ok(pinned)
+    }
+
+    /// The pinned private key, parsed.  For signing a key proof.
+    pub(crate) fn private_key(&self) -> Result<PrivateKeyDer<'static>, CredentialError> {
+        private_key_from_pem(&self.key_pem)
+    }
+
+    /// The pinned server trust bundle, as PEM.
+    pub(crate) fn server_ca_pem(&self) -> &[u8] {
+        &self.server_ca_pem
     }
 
     /// The pinned certificate chain.
@@ -719,6 +784,13 @@ pub enum CredentialError {
     /// credential for this certificate's key (task row M6-C32).  Terminal:
     /// no retry of the same configuration and catalog can succeed.
     RelayRefusedIdentity,
+    /// The relay refused this device's key proof (task row E1-06): the
+    /// certificate does not chain to the relay's device authority, is not
+    /// current, is not a device certificate, the key did not sign this
+    /// socket's challenge, or the proof was bound to a host name the relay
+    /// is not configured for.  Terminal: no retry of the same credentials
+    /// and relay URL can succeed.
+    RelayRefusedKeyProof,
     Tls(String),
     Provision(String),
     UnsupportedPlatform(&'static str),
@@ -790,6 +862,12 @@ impl fmt::Display for CredentialError {
                 "the relay refused this device's identity: check that device_id equals the \
                  certificate's urn:agent-tunnel:device SAN and that the catalog holds an \
                  active device and credential for this certificate; retrying will not help",
+            ),
+            Self::RelayRefusedKeyProof => formatter.write_str(
+                "the relay refused this device's key proof (DEVICE_PROOF_REJECTED): check that \
+                 the device certificate is current and issued by the relay's device authority, \
+                 that device_id equals its urn:agent-tunnel:device SAN, and that the relay_url \
+                 host is one the relay is configured for; retrying will not help",
             ),
             Self::Tls(error) => write!(
                 formatter,

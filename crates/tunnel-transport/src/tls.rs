@@ -655,6 +655,34 @@ pub fn load_client_config_from_pem_with_alpn(
     Ok(Arc::new(config))
 }
 
+/// Build a TLS 1.3 client configuration that verifies the server against a
+/// dedicated trust bundle and presents **no** client certificate.
+///
+/// For a device whose relay sits behind a TLS-terminating proxy: the proxy
+/// never forwards a client certificate, so the device proves its key in the
+/// protocol instead (`tunnel_protocol::device_proof`).  Server verification
+/// is exactly [`load_client_config_from_pem_with_alpn`]'s; resumption and
+/// early data are disabled.
+pub fn load_server_auth_client_config_from_pem_with_alpn(
+    server_ca_pem: &[u8],
+    alpn_protocols: &[&[u8]],
+) -> Result<Arc<ClientConfig>, TlsConfigError> {
+    let roots = require_root_certificates(server_ca_pem)?;
+    let provider = ring_provider();
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(TLS13)
+        .map_err(TlsConfigError::Rustls)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn_protocols
+        .iter()
+        .map(|protocol| protocol.to_vec())
+        .collect();
+    config.resumption = rustls::client::Resumption::disabled();
+    config.enable_early_data = false;
+    Ok(Arc::new(config))
+}
+
 /// Build a private relay HTTP/3 server configuration with mandatory peer
 /// client authentication and ALPN `h3`.
 pub fn load_peer_server_config_from_pem(

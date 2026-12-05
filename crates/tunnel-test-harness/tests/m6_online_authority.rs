@@ -438,6 +438,7 @@ impl Fixture {
             rotation: Default::default(),
             reconnect: Default::default(),
             supervisor: Default::default(),
+            connection: Default::default(),
         };
         client_config
             .validate()

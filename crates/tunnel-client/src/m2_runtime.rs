@@ -285,8 +285,7 @@ pub(super) async fn connect_m2(
     if options.cancellation.is_cancelled() {
         return Err(ClientError::Cancelled);
     }
-    let tls =
-        super::load_client_config(&options.config.credentials).map_err(ClientError::Credential)?;
+    let tls = crate::device_transport::DeviceTransport::from_config(&options.config)?;
     let control_url = Url::parse(&options.config.relay_url)
         .map_err(|_| ClientError::Invalid("relay_url is not a valid URL"))?;
     let (readiness_tx, readiness_rx) = watch::channel(Readiness::Connecting);
@@ -7746,7 +7745,7 @@ impl M2Actor {
                 cancellation.cancelled().await;
                 return;
             }
-            let tls = match super::load_client_config(&config.credentials) {
+            let tls = match crate::device_transport::DeviceTransport::from_config(&config) {
                 Ok(tls) => tls,
                 Err(_) => {
                     let _ = send_carrier_event(

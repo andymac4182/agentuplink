@@ -55,7 +55,7 @@ pub use tls::{
     install_process_crypto_provider, leaf_identity_from_der, load_client_config_from_pem,
     load_client_config_from_pem_with_alpn, load_consumer_server_config_from_pem,
     load_peer_client_config_from_pem, load_peer_server_config_from_pem, load_quinn_client_config,
-    load_quinn_server_config, load_server_config_from_pem, load_server_config_from_pem_with_alpn,
-    process_provider_is_ring, require_client_ca, require_root_certificates, sign_key_proof,
-    spki_sha256_from_der,
+    load_quinn_server_config, load_server_auth_client_config_from_pem_with_alpn,
+    load_server_config_from_pem, load_server_config_from_pem_with_alpn, process_provider_is_ring,
+    require_client_ca, require_root_certificates, sign_key_proof, spki_sha256_from_der,
 };

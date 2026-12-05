@@ -389,7 +389,8 @@ fn credential_code(error: &CredentialError) -> &'static str {
         | CredentialError::UnsupportedPrivateKey(_)
         | CredentialError::CertificateRefused(_)
         | CredentialError::MissingDeviceRole(_)
-        | CredentialError::RelayRefusedIdentity => "CREDENTIAL_INVALID",
+        | CredentialError::RelayRefusedIdentity
+        | CredentialError::RelayRefusedKeyProof => "CREDENTIAL_INVALID",
         CredentialError::AlreadyExists(_)
         | CredentialError::Provision(_)
         | CredentialError::UnsupportedPlatform(_)
