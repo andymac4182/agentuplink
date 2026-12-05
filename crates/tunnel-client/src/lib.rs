@@ -9,6 +9,8 @@
 
 #![forbid(unsafe_code)]
 
+/// The strict certificate-validity parser `doctor` and the supervisor share.
+pub mod certificate_validity;
 mod config;
 pub mod credentials;
 /// The device half of a `computer.v1` (CUA) export (M5 Lane B). Present only
@@ -22,6 +24,9 @@ pub mod http_forward;
 mod m2_runtime;
 pub mod renewal;
 mod rotation_hooks;
+/// The supervisor loop -- reconnect, backoff, credential pinning and export
+/// wiring -- shared by the CLI and embedding hosts (E1-07).
+pub mod supervisor;
 /// Local, read-only supervisor status IPC (M6-06).
 pub mod supervisor_ipc;
 

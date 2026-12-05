@@ -1601,14 +1601,15 @@ def check_targets(bundle: Path, manifest: Path | None = None) -> Result:
 # **The client exit-code table in docs/runtime.md is checked against the code
 # too.**  That table said of itself "nothing checks it against the code"; this
 # parses `Cause::code` and `Cause::exit_code` out of
-# `crates/tunnel-client/src/main.rs` and requires every cause to sit in exactly
+# `crates/tunnel-client/src/supervisor.rs` (the library module `Cause` moved to
+# with the supervisor loop, task row E1-07) and requires every cause to sit in exactly
 # one table row whose status is the one the source selects.  A parse that
 # finds too few arms is a red, never a vacuous agreement.
 # --------------------------------------------------------------------------
 
 DOCS_OPERATOR = REPO / "docs" / "operator.md"
 DOCS_RUNTIME = REPO / "docs" / "runtime.md"
-DOCS_CLIENT_MAIN = REPO / "crates" / "tunnel-client" / "src" / "main.rs"
+DOCS_CLIENT_MAIN = REPO / "crates" / "tunnel-client" / "src" / "supervisor.rs"
 #: The name the guide calls the downloaded archive; the check stages the
 #: bundle under it, with a sidecar digest in the format `bundle` writes.
 DOCS_ARCHIVE_NAME = "agentuplink-bundle"
