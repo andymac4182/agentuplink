@@ -1,0 +1,917 @@
+//! Task row E1-04: key proof in protocol on the device routes.
+//!
+//! The first group drives [`IssuedChallenge::verify`] directly, one refusal
+//! per signed field.  The second group crosses the real device router on a
+//! loopback socket that carries no TLS identity, which is what the relay sees
+//! when TLS is terminated before it.
+//!
+//! Every certificate and key is generated at test time.
+
+use std::{net::SocketAddr, sync::Arc, time::Duration, time::SystemTime};
+
+use axum::Extension;
+use chrono::{Duration as ChronoDuration, Utc};
+use futures_util::{SinkExt, StreamExt};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, SanType,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Message as ClientMessage, client::IntoClientRequest, http::HeaderValue},
+};
+use tunnel_catalog::{
+    ApprovedJwk, Catalog, CatalogFixture, CredentialRecord, FixtureDevice, MembershipRecord,
+    MembershipRole, MemoryCatalog, OidcConfig, OidcVerifier, TenantRecord, UserRecord,
+};
+use tunnel_protocol::{
+    ControlMessage, Hello,
+    device_proof::{
+        CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL,
+        DEVICE_PROOF_REJECTED_CLOSE_CODE, DEVICE_PROOF_REJECTED_CLOSE_REASON, DeviceProof,
+        DeviceProofChallenge, DeviceProofMessage, DeviceProofRole, DeviceProofTranscript,
+        decode_device_proof_message, encode_device_proof_message,
+    },
+};
+use tunnel_transport::{sign_key_proof, spki_sha256_from_der};
+use uuid::Uuid;
+
+use super::{DeviceKeyProofConfig, IssuedChallenge, ProofRefusal};
+use crate::{
+    actor::RelayHandle,
+    config::{RelayLimits, RelayOptions},
+    http::CONTROL_SUBPROTOCOL,
+};
+
+const HOSTNAME: &str = "relay.example.test";
+const OTHER_HOSTNAME: &str = "other.example.test";
+const BUDGET: Duration = Duration::from_secs(5);
+const MAJOR: u16 = crate::PROTOCOL_MAJOR as u16;
+
+fn tenant_id() -> Uuid {
+    Uuid::from_u128(0xE104_0000_0000_0000_0000_0000_0000_0001)
+}
+
+fn user_id() -> Uuid {
+    Uuid::from_u128(0xE104_0000_0000_0000_0000_0000_0000_0002)
+}
+
+fn credential_id() -> Uuid {
+    Uuid::from_u128(0xE104_0000_0000_0000_0000_0000_0000_0003)
+}
+
+struct Authority {
+    certificate: rcgen::Certificate,
+    key: KeyPair,
+}
+
+impl Authority {
+    fn new() -> Self {
+        let key = KeyPair::generate().expect("authority key");
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "E1-04 device authority");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let certificate = params.self_signed(&key).expect("authority certificate");
+        Self { certificate, key }
+    }
+
+    fn config(&self) -> DeviceKeyProofConfig {
+        DeviceKeyProofConfig::new(self.certificate.pem().as_bytes(), [HOSTNAME])
+            .expect("key proof configuration")
+    }
+
+    fn issue(&self, device_id: Uuid) -> Device {
+        let key = KeyPair::generate().expect("device key");
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "E1-04 device");
+        params.subject_alt_names.push(SanType::URI(
+            format!("urn:agent-tunnel:device:{device_id}")
+                .try_into()
+                .expect("role URI"),
+        ));
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let certificate = params
+            .signed_by(&key, &self.certificate, &self.key)
+            .expect("device certificate");
+        Device {
+            device_id,
+            der: certificate.der().clone(),
+            key,
+        }
+    }
+}
+
+struct Device {
+    device_id: Uuid,
+    der: CertificateDer<'static>,
+    key: KeyPair,
+}
+
+/// What a device signs.  Each field can be bent away from the truth to make
+/// one refusal case.
+struct Signed<'a> {
+    nonce: [u8; 32],
+    reply_to: String,
+    hostname: &'a str,
+    role: DeviceProofRole,
+    protocol_major: u16,
+    ticket: Option<&'a str>,
+}
+
+impl Device {
+    fn connector_id(&self) -> String {
+        self.device_id.to_string()
+    }
+
+    fn spki(&self) -> String {
+        spki_sha256_from_der(self.der.as_ref())
+            .expect("device SPKI")
+            .to_hex()
+    }
+
+    fn prove(&self, signed: &Signed<'_>) -> DeviceProof {
+        let transcript = DeviceProofTranscript {
+            nonce: &signed.nonce,
+            connector_id: &self.connector_id(),
+            relay_hostname: signed.hostname,
+            role: signed.role,
+            protocol_major: signed.protocol_major,
+            attachment_ticket: signed.ticket,
+        }
+        .to_bytes();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.serialize_der()));
+        let (scheme, signature) = sign_key_proof(key, &transcript).expect("sign");
+        DeviceProof::new(
+            Uuid::new_v4().to_string(),
+            signed.reply_to.clone(),
+            self.connector_id(),
+            signed.hostname,
+            signed.role,
+            signed.protocol_major,
+            &[self.der.as_ref()],
+            scheme,
+            &signature,
+        )
+    }
+}
+
+fn truthful<'a>(challenge: &IssuedChallenge, role: DeviceProofRole) -> Signed<'a> {
+    Signed {
+        nonce: challenge.nonce,
+        reply_to: challenge.message_id.clone(),
+        hostname: HOSTNAME,
+        role,
+        protocol_major: MAJOR,
+        ticket: None,
+    }
+}
+
+fn device_id() -> Uuid {
+    Uuid::new_v4()
+}
+
+#[test]
+fn a_truthful_control_proof_yields_the_device_identity() {
+    let authority = Authority::new();
+    let device = authority.issue(device_id());
+    let challenge = IssuedChallenge::generate();
+    let proof = device.prove(&truthful(&challenge, DeviceProofRole::Control));
+
+    let identity = challenge
+        .verify(
+            &authority.config(),
+            DeviceProofRole::Control,
+            None,
+            &proof,
+            SystemTime::now(),
+        )
+        .expect("truthful proof");
+
+    assert_eq!(identity.role_id(), device.connector_id());
+    assert_eq!(identity.spki_sha256().to_hex(), device.spki());
+    // The same identity the mTLS listener would extract from this leaf.
+    assert_eq!(
+        identity,
+        tunnel_transport::leaf_identity_from_der(device.der.as_ref()).expect("leaf identity")
+    );
+}
+
+#[test]
+fn a_truthful_data_proof_is_bound_to_its_ticket() {
+    let authority = Authority::new();
+    let device = authority.issue(device_id());
+    let config = authority.config();
+
+    let challenge = IssuedChallenge::generate();
+    let mut signed = truthful(&challenge, DeviceProofRole::Data);
+    signed.ticket = Some("ticket-a");
+    let proof = device.prove(&signed);
+    challenge
+        .verify(
+            &config,
+            DeviceProofRole::Data,
+            Some("ticket-a"),
+            &proof,
+            SystemTime::now(),
+        )
+        .expect("ticket-bound proof");
+
+    // The same signature shape offered with another ticket on the upgrade.
+    let challenge = IssuedChallenge::generate();
+    let mut signed = truthful(&challenge, DeviceProofRole::Data);
+    signed.ticket = Some("ticket-a");
+    let proof = device.prove(&signed);
+    assert_eq!(
+        challenge.verify(
+            &config,
+            DeviceProofRole::Data,
+            Some("ticket-b"),
+            &proof,
+            SystemTime::now(),
+        ),
+        Err(ProofRefusal::Unverified)
+    );
+
+    // A proof that signed no ticket at all.
+    let challenge = IssuedChallenge::generate();
+    let proof = device.prove(&truthful(&challenge, DeviceProofRole::Data));
+    assert_eq!(
+        challenge.verify(
+            &config,
+            DeviceProofRole::Data,
+            Some("ticket-a"),
+            &proof,
+            SystemTime::now(),
+        ),
+        Err(ProofRefusal::Unverified)
+    );
+}
+
+#[test]
+fn a_proof_made_for_another_challenge_is_refused() {
+    let authority = Authority::new();
+    let device = authority.issue(device_id());
+    let config = authority.config();
+    let first = IssuedChallenge::generate();
+    let recorded = device.prove(&truthful(&first, DeviceProofRole::Control));
+
+    // Replayed verbatim on a later socket: it answers a challenge this
+    // socket never issued.
+    let second = IssuedChallenge::generate();
+    assert_eq!(
+        second.verify(
+            &config,
+            DeviceProofRole::Control,
+            None,
+            &recorded,
+            SystemTime::now(),
+        ),
+        Err(ProofRefusal::WrongChallenge)
+    );
+
+    // Replayed with `reply_to` rewritten to the new challenge: the signature
+    // still covers the old nonce.
+    let third = IssuedChallenge::generate();
+    let mut rewritten = recorded;
+    rewritten.reply_to = third.message_id.clone();
+    assert_eq!(
+        third.verify(
+            &config,
+            DeviceProofRole::Control,
+            None,
+            &rewritten,
+            SystemTime::now(),
+        ),
+        Err(ProofRefusal::Unverified)
+    );
+}
+
+#[test]
+fn a_proof_for_another_hostname_is_refused() {
+    let authority = Authority::new();
+    let device = authority.issue(device_id());
+    let config = authority.config();
+
+    // Honestly made for a relay this one is not.
+    let challenge = IssuedChallenge::generate();
+    let mut signed = truthful(&challenge, DeviceProofRole::Control);
+    signed.hostname = OTHER_HOSTNAME;
+    let proof = device.prove(&signed);
+    assert_eq!(
+        challenge.verify(
+            &config,
+            DeviceProofRole::Control,
+            None,
+            &proof,
+            SystemTime::now(),
+        ),
+        Err(ProofRefusal::WrongHostname)
+    );
+
+    // Signed for the other relay, relabelled with this relay's hostname.
+    let challenge = IssuedChallenge::generate();
+    let mut signed = truthful(&challenge, DeviceProofRole::Control);
+    signed.hostname = OTHER_HOSTNAME;
+    let mut proof = device.prove(&signed);
+    proof.relay_hostname = HOSTNAME.to_owned();
+    assert_eq!(
+        challenge.verify(
+            &config,
+            DeviceProofRole::Control,
+            None,
+            &proof,
+            SystemTime::now(),
+        ),
+        Err(ProofRefusal::Unverified)
+    );
+}
+
+#[test]
+fn a_proof_for_the_other_role_or_protocol_is_refused() {
+    let authority = Authority::new();
+    let device = authority.issue(device_id());
+    let config = authority.config();
+
+    let challenge = IssuedChallenge::generate();
+    let proof = device.prove(&truthful(&challenge, DeviceProofRole::Data));
+    assert_eq!(
+        challenge.verify(
+            &config,
+            DeviceProofRole::Control,
+            None,
+            &proof,
+            SystemTime::now(),
+        ),
+        Err(ProofRefusal::WrongRole)
+    );
+
+    // Signed as a data proof, relabelled control.
+    let challenge = IssuedChallenge::generate();
+    let mut proof = device.prove(&truthful(&challenge, DeviceProofRole::Data));
+    proof.role = DeviceProofRole::Control;
+    assert_eq!(
+        challenge.verify(
+            &config,
+            DeviceProofRole::Control,
+            None,
+            &proof,
+            SystemTime::now(),
+        ),
+        Err(ProofRefusal::Unverified)
+    );
+
+    let challenge = IssuedChallenge::generate();
+    let mut signed = truthful(&challenge, DeviceProofRole::Control);
+    signed.protocol_major = MAJOR + 1;
+    let proof = device.prove(&signed);
+    assert_eq!(
+        challenge.verify(
+            &config,
+            DeviceProofRole::Control,
+            None,
+            &proof,
+            SystemTime::now(),
+        ),
+        Err(ProofRefusal::WrongProtocol)
+    );
+}
+
+#[test]
+fn a_proof_naming_another_device_or_authority_is_refused() {
+    let authority = Authority::new();
+    let device = authority.issue(device_id());
+    let config = authority.config();
+
+    // The certificate's device signs a transcript naming another device.
+    let challenge = IssuedChallenge::generate();
+    let other = device_id().to_string();
+    let transcript = DeviceProofTranscript {
+        nonce: &challenge.nonce,
+        connector_id: &other,
+        relay_hostname: HOSTNAME,
+        role: DeviceProofRole::Control,
+        protocol_major: MAJOR,
+        attachment_ticket: None,
+    }
+    .to_bytes();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(device.key.serialize_der()));
+    let (scheme, signature) = sign_key_proof(key, &transcript).expect("sign");
+    let proof = DeviceProof::new(
+        "mismatch",
+        challenge.message_id.clone(),
+        other,
+        HOSTNAME,
+        DeviceProofRole::Control,
+        MAJOR,
+        &[device.der.as_ref()],
+        scheme,
+        &signature,
+    );
+    assert_eq!(
+        challenge.verify(
+            &config,
+            DeviceProofRole::Control,
+            None,
+            &proof,
+            SystemTime::now(),
+        ),
+        Err(ProofRefusal::DeviceMismatch)
+    );
+
+    // A device certificate from an authority this relay does not trust.
+    let stranger = Authority::new().issue(device_id());
+    let challenge = IssuedChallenge::generate();
+    let proof = stranger.prove(&truthful(&challenge, DeviceProofRole::Control));
+    assert_eq!(
+        challenge.verify(
+            &config,
+            DeviceProofRole::Control,
+            None,
+            &proof,
+            SystemTime::now(),
+        ),
+        Err(ProofRefusal::Unverified)
+    );
+}
+
+#[test]
+fn configuration_refuses_bad_hostnames() {
+    let authority = Authority::new();
+    let pem = authority.certificate.pem();
+    assert!(DeviceKeyProofConfig::new(pem.as_bytes(), Vec::<String>::new()).is_err());
+    assert!(DeviceKeyProofConfig::new(pem.as_bytes(), ["relay.example.test:443"]).is_err());
+    assert!(DeviceKeyProofConfig::new(b"not a certificate", [HOSTNAME]).is_err());
+    let config =
+        DeviceKeyProofConfig::new(pem.as_bytes(), ["Relay.Example.Test.", HOSTNAME]).expect("ok");
+    assert_eq!(config.relay_hostnames(), [HOSTNAME.to_owned()]);
+}
+
+// ---------------------------------------------------------------------------
+// The real device router, reached with no TLS identity.
+// ---------------------------------------------------------------------------
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct Relay {
+    address: SocketAddr,
+    catalog: Arc<MemoryCatalog>,
+    device: Device,
+}
+
+fn oidc() -> Arc<OidcVerifier> {
+    let jwk = ApprovedJwk::from_ed25519_der("e1-04", &[0_u8; 32]).expect("test OIDC key");
+    let config = OidcConfig::new("https://issuer.example", ["audience".to_owned()], vec![jwk])
+        .expect("test OIDC config");
+    Arc::new(OidcVerifier::new(config).expect("verifier"))
+}
+
+/// Start a relay whose device router has no TLS identity to offer.
+/// `key_proof` decides whether the profile is configured; `tls_identity`
+/// stands in for the mTLS listener's extension on the unchanged path.
+async fn start(key_proof: bool, tls_identity: bool) -> Relay {
+    let authority = Authority::new();
+    let device = authority.issue(device_id());
+    let now = Utc::now();
+    let catalog = Arc::new(MemoryCatalog::new());
+    catalog
+        .seed_fixture(&CatalogFixture {
+            tenants: vec![TenantRecord {
+                tenant_id: tenant_id(),
+                display_name: "E1-04 tenant".to_owned(),
+                active: true,
+            }],
+            users: vec![UserRecord {
+                user_id: user_id(),
+                display_name: "E1-04 owner".to_owned(),
+            }],
+            memberships: vec![MembershipRecord {
+                tenant_id: tenant_id(),
+                user_id: user_id(),
+                role: MembershipRole::Member,
+                active: true,
+            }],
+            devices: vec![FixtureDevice {
+                tenant_id: tenant_id(),
+                device_id: device.device_id,
+                owner_user_id: user_id(),
+                display_name: "E1-04 device".to_owned(),
+                active: true,
+                last_seen_at: Some(now),
+            }],
+            credentials: vec![CredentialRecord {
+                tenant_id: tenant_id(),
+                device_id: device.device_id,
+                credential_id: credential_id(),
+                spki_fingerprint: device.spki(),
+                serial: Some("e1-04-device".to_owned()),
+                not_before: now - ChronoDuration::seconds(1),
+                expires_at: now + ChronoDuration::minutes(5),
+                revoked_at: None,
+                active: true,
+            }],
+            ..CatalogFixture::default()
+        })
+        .await
+        .expect("seed catalog");
+    let handle = RelayHandle::spawn(RelayOptions::new(oidc()), catalog.clone());
+    let mut router = crate::http::device_router_with_key_proof(
+        handle,
+        None,
+        RelayLimits::default(),
+        None,
+        None,
+        key_proof.then(|| authority.config()),
+    );
+    if tls_identity {
+        router = router.layer(Extension(
+            tunnel_transport::leaf_identity_from_der(device.der.as_ref()).expect("leaf identity"),
+        ));
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service())
+            .await
+            .expect("device router");
+    });
+    Relay {
+        address,
+        catalog,
+        device,
+    }
+}
+
+async fn open(
+    relay: &Relay,
+    path: &str,
+    subprotocol: &str,
+    ticket: Option<&str>,
+) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
+    let mut request = format!("ws://{}{path}", relay.address)
+        .into_client_request()
+        .expect("request");
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        HeaderValue::from_str(subprotocol).expect("subprotocol"),
+    );
+    if let Some(ticket) = ticket {
+        request.headers_mut().insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {ticket}")).expect("ticket"),
+        );
+    }
+    let (socket, response) = timeout(BUDGET, connect_async(request))
+        .await
+        .expect("upgrade answered")?;
+    assert_eq!(
+        response
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|value| value.to_str().ok()),
+        Some(subprotocol),
+        "the relay must select the offered profile"
+    );
+    Ok(socket)
+}
+
+async fn next(socket: &mut Socket) -> ClientMessage {
+    timeout(BUDGET, socket.next())
+        .await
+        .expect("relay answered in time")
+        .expect("socket still open")
+        .expect("frame")
+}
+
+async fn challenge(socket: &mut Socket) -> DeviceProofChallenge {
+    match next(socket).await {
+        ClientMessage::Text(text) => match decode_device_proof_message(text.as_bytes()) {
+            Ok(DeviceProofMessage::DeviceProofChallenge(challenge)) => challenge,
+            other => panic!("expected a challenge, got {other:?}"),
+        },
+        other => panic!("expected a challenge, got {other:?}"),
+    }
+}
+
+async fn send_proof(socket: &mut Socket, proof: DeviceProof) {
+    let bytes =
+        encode_device_proof_message(&DeviceProofMessage::DeviceProof(proof)).expect("encode");
+    socket
+        .send(ClientMessage::Text(
+            String::from_utf8(bytes).expect("UTF-8").into(),
+        ))
+        .await
+        .expect("send proof");
+}
+
+fn answer<'a>(
+    challenge: &DeviceProofChallenge,
+    role: DeviceProofRole,
+    ticket: Option<&'a str>,
+) -> Signed<'a> {
+    Signed {
+        nonce: challenge.nonce_bytes().expect("nonce"),
+        reply_to: challenge.message_id.clone(),
+        hostname: HOSTNAME,
+        role,
+        protocol_major: MAJOR,
+        ticket,
+    }
+}
+
+async fn hello(socket: &mut Socket, device: &Device) {
+    let mut hello = Hello::new("hello-1", device.connector_id(), MAJOR, 0);
+    hello.features = vec!["echo".to_owned()];
+    let hello = ControlMessage::Hello(hello);
+    let text = crate::wire::encode_control_message(&hello).expect("encode HELLO");
+    socket
+        .send(ClientMessage::Text(text.into()))
+        .await
+        .expect("send HELLO");
+}
+
+async fn welcome(socket: &mut Socket) -> tunnel_protocol::Welcome {
+    match next(socket).await {
+        ClientMessage::Text(text) => match crate::wire::parse_control(text.as_bytes()) {
+            Ok(ControlMessage::Welcome(welcome)) => welcome,
+            other => panic!("expected WELCOME, got {other:?}"),
+        },
+        other => panic!("expected WELCOME, got {other:?}"),
+    }
+}
+
+fn assert_close(message: ClientMessage, code: u16, reason: &str) {
+    match message {
+        ClientMessage::Close(Some(frame)) => {
+            assert_eq!(u16::from(frame.code), code);
+            assert_eq!(frame.reason.as_str(), reason);
+        }
+        other => panic!("expected close {code} {reason}, got {other:?}"),
+    }
+}
+
+/// Prove on a fresh control socket and register; returns the socket and its
+/// WELCOME.
+async fn registered(relay: &Relay) -> (Socket, tunnel_protocol::Welcome) {
+    let mut socket = open(
+        relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("upgrade");
+    let issued = challenge(&mut socket).await;
+    let proof = relay
+        .device
+        .prove(&answer(&issued, DeviceProofRole::Control, None));
+    send_proof(&mut socket, proof).await;
+    hello(&mut socket, &relay.device).await;
+    let welcome = welcome(&mut socket).await;
+    (socket, welcome)
+}
+
+#[tokio::test]
+async fn a_proven_control_socket_registers_without_a_tls_identity() {
+    let relay = start(true, false).await;
+    let (_socket, welcome) = registered(&relay).await;
+    assert_eq!(welcome.reply_to, "hello-1");
+    assert!(!welcome.attachment_ticket.is_empty());
+}
+
+#[tokio::test]
+async fn a_proven_data_socket_attaches_with_its_ticket_in_the_proof() {
+    let relay = start(true, false).await;
+    let (mut control, welcome) = registered(&relay).await;
+    let ticket = welcome.attachment_ticket.as_str();
+
+    // A proof that did not sign the ticket is refused before any attach.
+    let mut unbound = open(
+        &relay,
+        "/v1/tunnel/data",
+        DATA_KEY_PROOF_SUBPROTOCOL,
+        Some(ticket),
+    )
+    .await
+    .expect("upgrade");
+    let issued = challenge(&mut unbound).await;
+    let proof = relay
+        .device
+        .prove(&answer(&issued, DeviceProofRole::Data, None));
+    send_proof(&mut unbound, proof).await;
+    assert_close(
+        next(&mut unbound).await,
+        DEVICE_PROOF_REJECTED_CLOSE_CODE,
+        DEVICE_PROOF_REJECTED_CLOSE_REASON,
+    );
+
+    // The refused socket did not spend the ticket: a truthful proof attaches.
+    let mut data = open(
+        &relay,
+        "/v1/tunnel/data",
+        DATA_KEY_PROOF_SUBPROTOCOL,
+        Some(ticket),
+    )
+    .await
+    .expect("upgrade");
+    let issued = challenge(&mut data).await;
+    let proof = relay
+        .device
+        .prove(&answer(&issued, DeviceProofRole::Data, Some(ticket)));
+    send_proof(&mut data, proof).await;
+    match next(&mut control).await {
+        ClientMessage::Text(text) => match crate::wire::parse_control(text.as_bytes()) {
+            Ok(ControlMessage::DataReady(_)) => {}
+            other => panic!("expected DATA_READY, got {other:?}"),
+        },
+        other => panic!("expected DATA_READY, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_replayed_proof_is_refused_on_the_next_socket() {
+    let relay = start(true, false).await;
+    let mut first = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("upgrade");
+    let issued = challenge(&mut first).await;
+    let recorded = relay
+        .device
+        .prove(&answer(&issued, DeviceProofRole::Control, None));
+    send_proof(&mut first, recorded.clone()).await;
+    hello(&mut first, &relay.device).await;
+    welcome(&mut first).await;
+    drop(first);
+
+    for rewrite_reply in [false, true] {
+        let mut second = open(
+            &relay,
+            "/v1/tunnel/control",
+            CONTROL_KEY_PROOF_SUBPROTOCOL,
+            None,
+        )
+        .await
+        .expect("upgrade");
+        let fresh = challenge(&mut second).await;
+        assert_ne!(fresh.nonce, issued.nonce, "every socket gets its own nonce");
+        let mut replay = recorded.clone();
+        if rewrite_reply {
+            replay.reply_to = fresh.message_id.clone();
+        }
+        send_proof(&mut second, replay).await;
+        assert_close(
+            next(&mut second).await,
+            DEVICE_PROOF_REJECTED_CLOSE_CODE,
+            DEVICE_PROOF_REJECTED_CLOSE_REASON,
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_host_proof_is_refused() {
+    let relay = start(true, false).await;
+    let mut socket = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("upgrade");
+    let issued = challenge(&mut socket).await;
+    let mut signed = answer(&issued, DeviceProofRole::Control, None);
+    signed.hostname = OTHER_HOSTNAME;
+    send_proof(&mut socket, relay.device.prove(&signed)).await;
+    assert_close(
+        next(&mut socket).await,
+        DEVICE_PROOF_REJECTED_CLOSE_CODE,
+        DEVICE_PROOF_REJECTED_CLOSE_REASON,
+    );
+}
+
+#[tokio::test]
+async fn a_socket_that_skips_the_proof_is_refused() {
+    let relay = start(true, false).await;
+    let mut socket = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("upgrade");
+    challenge(&mut socket).await;
+    // HELLO where the proof belongs.
+    hello(&mut socket, &relay.device).await;
+    assert_close(
+        next(&mut socket).await,
+        DEVICE_PROOF_REJECTED_CLOSE_CODE,
+        DEVICE_PROOF_REJECTED_CLOSE_REASON,
+    );
+}
+
+#[tokio::test]
+async fn a_revoked_credential_is_refused_after_a_valid_proof() {
+    let relay = start(true, false).await;
+    relay
+        .catalog
+        .revoke_credential(
+            tenant_id(),
+            relay.device.device_id,
+            credential_id(),
+            Utc::now(),
+        )
+        .await
+        .expect("revoke");
+    let mut socket = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("upgrade");
+    let issued = challenge(&mut socket).await;
+    let proof = relay
+        .device
+        .prove(&answer(&issued, DeviceProofRole::Control, None));
+    send_proof(&mut socket, proof).await;
+    hello(&mut socket, &relay.device).await;
+    // The proof is cryptographically fine; the catalog refuses the key, with
+    // the same typed close the mTLS path gives.
+    assert_close(
+        next(&mut socket).await,
+        tunnel_protocol::CONTROL_IDENTITY_REJECTED_CLOSE_CODE,
+        tunnel_protocol::CONTROL_IDENTITY_REJECTED_CLOSE_REASON,
+    );
+}
+
+fn refused_status(error: tokio_tungstenite::tungstenite::Error) -> (u16, String) {
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => (
+            response.status().as_u16(),
+            String::from_utf8_lossy(response.body().as_deref().unwrap_or_default()).into_owned(),
+        ),
+        other => panic!("expected an HTTP refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_profile_is_refused_unless_the_relay_is_configured_for_it() {
+    // Not configured: the key-proof subprotocol buys nothing.
+    let relay = start(false, false).await;
+    for subprotocol in [CONTROL_KEY_PROOF_SUBPROTOCOL, CONTROL_SUBPROTOCOL] {
+        let error = open(&relay, "/v1/tunnel/control", subprotocol, None)
+            .await
+            .expect_err("no TLS identity and no key proof profile");
+        let (status, body) = refused_status(error);
+        assert_eq!(status, 401);
+        assert!(body.contains("DEVICE_MTLS_REQUIRED"), "{body}");
+    }
+
+    // Configured: the ordinary subprotocol still needs a TLS identity.
+    let relay = start(true, false).await;
+    let error = open(&relay, "/v1/tunnel/control", CONTROL_SUBPROTOCOL, None)
+        .await
+        .expect_err("the mTLS profile without a TLS identity");
+    let (status, body) = refused_status(error);
+    assert_eq!(status, 401);
+    assert!(body.contains("DEVICE_MTLS_REQUIRED"), "{body}");
+}
+
+#[tokio::test]
+async fn the_mtls_profile_is_unchanged_when_key_proof_is_configured() {
+    let relay = start(true, true).await;
+    let mut socket = open(&relay, "/v1/tunnel/control", CONTROL_SUBPROTOCOL, None)
+        .await
+        .expect("upgrade");
+    // No challenge: the first relay frame answers HELLO.
+    hello(&mut socket, &relay.device).await;
+    let welcome = welcome(&mut socket).await;
+    assert_eq!(welcome.reply_to, "hello-1");
+
+    // A TLS-authenticated socket is never moved to the key-proof profile.
+    let error = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect_err("a TLS identity with only the key-proof subprotocol");
+    assert_eq!(refused_status(error).0, 426);
+}

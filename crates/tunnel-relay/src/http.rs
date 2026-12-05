@@ -27,6 +27,9 @@ use tokio::{
     time::{timeout, timeout_at},
 };
 use tunnel_catalog::{DeviceListFilter, OidcError, OidcVerifier, SharedCatalog};
+use tunnel_protocol::device_proof::{
+    CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL, DeviceProofRole,
+};
 use tunnel_protocol::{
     CONTROL_IDENTITY_REJECTED_CLOSE_CODE, CONTROL_IDENTITY_REJECTED_CLOSE_REASON,
     CONTROL_OWNER_BUSY_CLOSE_CODE, CONTROL_OWNER_BUSY_CLOSE_REASON,
@@ -34,6 +37,8 @@ use tunnel_protocol::{
     DEVICE_CONTROL_IDLE_TIMEOUT, DEVICE_CONTROL_PING_INTERVAL,
 };
 use tunnel_transport::{PeerTransportError, TlsIdentity};
+
+pub use device_proof::{DeviceKeyProofConfig, DeviceKeyProofConfigError, MAX_KEY_PROOF_HOSTNAMES};
 use uuid::Uuid;
 
 const CONTROL_SUBPROTOCOL: &str = "agent-tunnel.control.v1";
@@ -522,6 +527,8 @@ use crate::{
     wire::{self, MAX_BODY_BYTES, MAX_CONTROL_BYTES},
 };
 
+/// Key proof in protocol on the device routes (task row E1-04).
+pub(crate) mod device_proof;
 pub(crate) mod forward;
 /// The filesystem endpoint: descriptor, WSS upgrade and byte pump.
 pub(crate) mod fs;
@@ -749,6 +756,9 @@ pub(crate) struct HttpState {
     /// (every production caller today) leaves the HTTP routes answering 404:
     /// per-profile allowlists are implementation gate 5.
     pub(crate) http_forward: Option<crate::http::forward::HttpForwardExports>,
+    /// Key proof in protocol (task row E1-04).  `None` on every relay that
+    /// was not configured for it: device sockets then need a TLS identity.
+    pub(crate) device_key_proof: Option<device_proof::DeviceKeyProofConfig>,
 }
 
 /// Build both public consumer and device WebSocket routes. Run this router
@@ -858,6 +868,7 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
         peer_admission_barrier,
         control_attach_barrier: None,
         http_forward,
+        device_key_proof: None,
     };
     Router::new()
         .merge(health::router::<HttpState>(state.peer.clone(), readiness))
@@ -921,6 +932,23 @@ pub fn device_router_with_peer_and_barrier(
     peer: Option<Arc<PeerRuntime>>,
     control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
 ) -> Router {
+    device_router_with_key_proof(handle, catalog, limits, peer, control_attach_barrier, None)
+}
+
+/// Build device routes that also accept key proof in protocol (task row
+/// E1-04) when `device_key_proof` is `Some`.  A socket that arrives with a
+/// TLS identity is handled exactly as [`device_router_with_peer_and_barrier`]
+/// handles it; one without is accepted only under the `+keyproof`
+/// subprotocol and only after its proof verifies.  `None` reproduces
+/// `device_router_with_peer_and_barrier` exactly.
+pub fn device_router_with_key_proof(
+    handle: RelayHandle,
+    catalog: Option<SharedCatalog>,
+    limits: RelayLimits,
+    peer: Option<Arc<PeerRuntime>>,
+    control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
+    device_key_proof: Option<DeviceKeyProofConfig>,
+) -> Router {
     let state = HttpState {
         handle,
         catalog,
@@ -939,6 +967,7 @@ pub fn device_router_with_peer_and_barrier(
         peer_admission_barrier: None,
         control_attach_barrier,
         http_forward: None,
+        device_key_proof,
     };
     Router::new()
         .route("/v1/tunnel/control", get(control))
@@ -2847,21 +2876,16 @@ async fn control(
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
-    if !subprotocol_offered(&headers, CONTROL_SUBPROTOCOL) {
-        return error_response(
-            StatusCode::UPGRADE_REQUIRED,
-            "SUBPROTOCOL_REQUIRED",
-            "control WebSocket subprotocol required",
-            "not_dispatched",
-        );
-    }
-    let Some(Extension(identity)) = identity else {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "DEVICE_MTLS_REQUIRED",
-            "device certificate required",
-            "not_dispatched",
-        );
+    let (authentication, accepted_subprotocol) = match device_authentication(
+        &state,
+        identity,
+        &headers,
+        CONTROL_SUBPROTOCOL,
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        "control WebSocket subprotocol required",
+    ) {
+        Ok(authentication) => authentication,
+        Err(response) => return *response,
     };
     let Ok(permit) = state.admission.clone().try_acquire_owned() else {
         return error_response(
@@ -2872,13 +2896,29 @@ async fn control(
         );
     };
     upgrade
-        .protocols([CONTROL_SUBPROTOCOL])
+        .protocols([accepted_subprotocol])
         .max_message_size(state.limits.max_control_bytes)
         .max_frame_size(state.limits.max_control_bytes)
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_CONTROL_BYTES * 2)
-        .on_upgrade(move |socket| async move {
+        .on_upgrade(move |mut socket| async move {
             let _permit = permit;
+            let identity = match authentication {
+                DeviceAuthentication::Tls(identity) => identity,
+                DeviceAuthentication::KeyProof(config) => {
+                    match device_proof::prove_device(
+                        &mut socket,
+                        &config,
+                        DeviceProofRole::Control,
+                        None,
+                    )
+                    .await
+                    {
+                        Some(identity) => identity,
+                        None => return,
+                    }
+                }
+            };
             handle_control_ingress(socket, identity, state).await;
         })
         .into_response()
@@ -2893,21 +2933,16 @@ async fn data(
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
-    if !subprotocol_offered(&headers, DATA_SUBPROTOCOL) {
-        return error_response(
-            StatusCode::UPGRADE_REQUIRED,
-            "SUBPROTOCOL_REQUIRED",
-            "data WebSocket subprotocol required",
-            "not_dispatched",
-        );
-    }
-    let Some(Extension(identity)) = identity else {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "DEVICE_MTLS_REQUIRED",
-            "device certificate required",
-            "not_dispatched",
-        );
+    let (authentication, accepted_subprotocol) = match device_authentication(
+        &state,
+        identity,
+        &headers,
+        DATA_SUBPROTOCOL,
+        DATA_KEY_PROOF_SUBPROTOCOL,
+        "data WebSocket subprotocol required",
+    ) {
+        Ok(authentication) => authentication,
+        Err(response) => return *response,
     };
     let ticket = headers
         .get(header::AUTHORIZATION)
@@ -2936,16 +2971,94 @@ async fn data(
         );
     };
     upgrade
-        .protocols([DATA_SUBPROTOCOL])
+        .protocols([accepted_subprotocol])
         .max_message_size(tunnel_protocol::MAX_FRAME_LEN)
         .max_frame_size(tunnel_protocol::MAX_FRAME_LEN)
         .write_buffer_size(0)
         .max_write_buffer_size(tunnel_protocol::MAX_FRAME_LEN * 2)
-        .on_upgrade(move |socket| async move {
+        .on_upgrade(move |mut socket| async move {
             let _permit = permit;
+            let identity = match authentication {
+                DeviceAuthentication::Tls(identity) => identity,
+                DeviceAuthentication::KeyProof(config) => {
+                    // The ticket the upgrade carried is part of the signed
+                    // bytes, so a proof cannot be moved to another ticket.
+                    match device_proof::prove_device(
+                        &mut socket,
+                        &config,
+                        DeviceProofRole::Data,
+                        Some(&ticket),
+                    )
+                    .await
+                    {
+                        Some(identity) => identity,
+                        None => return,
+                    }
+                }
+            };
             handle_data_ingress(socket, identity, ticket, state).await;
         })
         .into_response()
+}
+
+/// How a device socket proves its key: in the TLS handshake, or in protocol.
+enum DeviceAuthentication {
+    /// The listener verified a client certificate (the mTLS profile).
+    Tls(TlsIdentity),
+    /// No TLS identity reached the relay; the socket must complete the key
+    /// proof after the upgrade (task row E1-04).
+    KeyProof(DeviceKeyProofConfig),
+}
+
+/// Decide a device socket's authentication profile before the upgrade.
+///
+/// A socket with a TLS identity is the mTLS profile and must offer the
+/// route's ordinary subprotocol, exactly as before.  A socket without one is
+/// admitted to the key proof only when this relay is configured for it and
+/// the device offered the `+keyproof` subprotocol; otherwise it is refused
+/// `DEVICE_MTLS_REQUIRED` as before.
+fn device_authentication(
+    state: &HttpState,
+    identity: Option<Extension<TlsIdentity>>,
+    headers: &HeaderMap,
+    subprotocol: &'static str,
+    key_proof_subprotocol: &'static str,
+    subprotocol_required: &'static str,
+) -> Result<(DeviceAuthentication, &'static str), Box<Response>> {
+    let subprotocol_refusal = || {
+        Box::new(error_response(
+            StatusCode::UPGRADE_REQUIRED,
+            "SUBPROTOCOL_REQUIRED",
+            subprotocol_required,
+            "not_dispatched",
+        ))
+    };
+    match identity {
+        Some(Extension(identity)) => {
+            if !subprotocol_offered(headers, subprotocol) {
+                return Err(subprotocol_refusal());
+            }
+            Ok((DeviceAuthentication::Tls(identity), subprotocol))
+        }
+        None => {
+            let offered_key_proof = subprotocol_offered(headers, key_proof_subprotocol);
+            if !offered_key_proof && !subprotocol_offered(headers, subprotocol) {
+                return Err(subprotocol_refusal());
+            }
+            match (&state.device_key_proof, offered_key_proof) {
+                (Some(config), true) => Ok((
+                    DeviceAuthentication::KeyProof(config.clone()),
+                    key_proof_subprotocol,
+                )),
+                _ => Err(Box::new(error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "DEVICE_MTLS_REQUIRED",
+                    "device certificate required",
+                    "not_dispatched",
+                ))),
+            }
+        }
+    }
 }
 
 fn subprotocol_offered(headers: &HeaderMap, required: &str) -> bool {

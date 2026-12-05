@@ -1043,7 +1043,52 @@ async fn serve_connection(
     };
 
     let identity = verified_identity(&tls_stream)?;
-    let io = TokioIo::new(tls_stream);
+    serve_authenticated_io(tls_stream, router, identity, cancel, timeouts, turnover).await
+}
+
+/// Serve an Axum router over one already-established byte stream.
+///
+/// This is the HTTP half of [`serve`]'s per-connection work with the TLS
+/// accept removed: the same HTTP/1.1 and HTTP/2 limits, the same pre-request
+/// and header-read deadlines, upgrades enabled, and a graceful drain on
+/// cancellation.  It exists for a host process that terminates TLS and owns
+/// the listener itself (an embedding web server) and hands each connection's
+/// bytes to the relay.
+///
+/// `identity` is placed in request extensions exactly as [`serve`] does for
+/// an mTLS connection.  A [`TlsIdentity`] cannot be constructed outside this
+/// crate without a verification step, so `Some` always carries an identity a
+/// verifier produced; pass `None` for a stream that carries no transport
+/// identity, and authenticate in the protocol instead.
+///
+/// The caller bounds how many streams it serves at once: no listener permit
+/// is involved here.
+pub async fn serve_io<IO>(
+    io: IO,
+    router: Router,
+    identity: Option<TlsIdentity>,
+    cancel: CancellationToken,
+    timeouts: ListenerTimeouts,
+) -> Result<(), TransportError>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    timeouts.validate()?;
+    serve_authenticated_io(io, router, identity, cancel, timeouts, None).await
+}
+
+async fn serve_authenticated_io<IO>(
+    io: IO,
+    router: Router,
+    identity: Option<TlsIdentity>,
+    cancel: CancellationToken,
+    timeouts: ListenerTimeouts,
+    turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
+) -> Result<(), TransportError>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let io = TokioIo::new(io);
     let router = match identity {
         Some(identity) => router.layer(Extension(identity)),
         None => router,
