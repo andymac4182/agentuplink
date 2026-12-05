@@ -1,0 +1,29 @@
+[package]
+name = "client-napi"
+description = "Node addon that runs the supervised tunnel client inside a host application (task row E1-09)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Loaded by Node, which supplies the N-API symbols; a Rust test executable
+# cannot link them.  It is tested from Node (task row E1-10).
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+napi = { version = "3", default-features = false, features = ["napi8", "async"] }
+napi-derive = "3"
+serde_json = "1.0"
+tokio = { version = "1.48", features = ["sync"] }
+tunnel-client = { path = "../tunnel-client" }
+
+[build-dependencies]
+napi-build = "2"
+
+# No `[lints] workspace = true`, for the reason given in relay-napi: the
+# N-API macros expand to `unsafe` FFI glue.  No protocol logic and no
+# `unsafe` written here.

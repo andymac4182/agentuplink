@@ -1,0 +1,11 @@
+{
+  "name": "@agentuplink/client-napi",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Run the agentuplink client inside a Node or Electron application",
+  "license": "MIT",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": ["index.js", "index.d.ts", "client-napi.node"],
+  "engines": { "node": ">=20" }
+}
