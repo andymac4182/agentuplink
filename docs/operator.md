@@ -133,7 +133,7 @@ Hosted execution of this gate is tracked separately.
 
 The same check also compares the client exit-code table in
 [runtime.md](runtime.md#client-exit-codes) with the `Cause` mapping in
-`crates/tunnel-client/src/main.rs`, and goes red if they disagree.
+`crates/tunnel-client/src/supervisor.rs`, and goes red if they disagree.
 
 ## What the alpha can and cannot do today
 

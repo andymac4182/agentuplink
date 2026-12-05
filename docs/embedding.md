@@ -1,0 +1,103 @@
+# Embedding the relay in Node and the client in Electron
+
+Status: implemented on `embed-node-electron`; see task rows E1-01 to E1-11 in [tasks.md](tasks.md) for what is verified and by which gate. Nothing here changes the standalone `tunnel-relay` and `tunnel-client` executables or the mTLS device listener.
+
+Two native addons, built with napi-rs, carry the existing Rust code into a host process. They hold no protocol logic.
+
+| Addon | Crate | What it runs |
+|---|---|---|
+| `relay-napi` | `crates/relay-napi` | A cluster relay with no public listener, served by your Node web server |
+| `client-napi` | `crates/client-napi` | The supervised client (reconnect, backoff, rotation), dialling out by itself |
+
+## The deployment this is for
+
+- Your Node server owns the public HTTP server and its routes. The relay opens **no** public listener; Node forwards tunnel traffic into it.
+- TLS is terminated before Node (a load balancer). **No client certificate reaches Node or the relay**, so devices prove their key in protocol ([protocol.md](protocol.md#key-proof-in-protocol)).
+- Several Node instances run behind the load balancer, so **every instance runs in cluster mode**: its own private UDP peer listener and peer certificate, signed membership, the checkpoint authority, and the shared Redis over TLS, exactly as [cluster.md](cluster.md) and [authority.md](authority.md) describe for the executable. A device's control and data sockets may land on different instances; the private HTTP/3 peer path joins them.
+- The load balancer must allow WebSocket upgrades and must not buffer them. Its idle timeout must exceed 10 s: the relay sends a WebSocket Ping on every device control **and data** socket every 10 s, which is what keeps an idle device connected through it.
+
+## Relay configuration
+
+An embedded relay reads the same `ServeConfig` file as `tunnel-relay serve`, with an `[embedded]` table and without listener TLS material:
+
+```toml
+# ... oidc_*, redis_*, node_id, deployment_incarnation, [cluster], [recovery] as for serve ...
+device_tls_client_ca = "device-ca.pem"   # the authority device key proofs must chain to
+
+[embedded]
+relay_hostnames = ["app.example.com"]    # the public names devices dial; signed into every proof
+path_prefix = "/tunnel"                  # optional: where your server mounts the relay
+```
+
+`[embedded]` requires `[cluster]`, refuses `device_tls_cert_chain`, `device_tls_private_key` and the `consumer_tls_*` paths, and `tunnel-relay serve` refuses a file that has it. `tunnel-relay check-serve-config` and `tunnel-relay initialize` accept it. `relay_hostnames` comes from configuration and never from a request's `Host` header.
+
+## Server: handing traffic to the relay
+
+```js
+const { EmbeddedRelay } = require('@agentuplink/relay-napi')
+const relay = await EmbeddedRelay.start('relay.toml')
+
+// Plain requests: your middleware decides the path, the relay answers.
+app.use('/tunnel', (req, res) => relay.handleRequest(req, res))
+// Upgrades: device sockets and consumer WebSockets.
+server.on('upgrade', (req, socket, head) => {
+  if (req.url.startsWith('/tunnel/')) relay.handleUpgrade(req, socket, head)
+})
+process.on('SIGTERM', async () => { server.close(); await relay.shutdown(); process.exit(0) })
+```
+
+- **Plain HTTP:** the addon is given the method, target, headers and the body as a stream; the relay's router is called as a service and the response is streamed back with backpressure both ways.
+- **WebSocket:** the addon returns a byte stream; the wrapper writes the request head as received and pipes the raw socket. The relay serves that stream with its own HTTP stack.
+- `relay.shutdown()` drains in order and releases ownership leases; call it before the process exits on a deploy.
+- **Restarts:** `EmbeddedRelay.start` rejects with `cluster membership bootstrap did not reach ready` while membership is not ready. That is normal for up to about 20 s after a restart: a relay keeps the membership version it had accepted fenced and is ready again only when the membership authority publishes its next round ([cluster.md](cluster.md), [authority.md](authority.md)). Retry the start, or let your process manager restart the process; do not route traffic to the instance until it resolves.
+- **Limit:** discovery documents that must live at the origin's root (RFC 9728 `/.well-known/oauth-protected-resource/...` for MCP over http-forward) are not served under a path prefix. Mount the relay at the root of a dedicated hostname if you need them (task row E1-12).
+
+### Consumer authentication
+
+The relay is not changed. Your server authenticates the user however it already does, then signs a short-lived (about 60 s) **RS256** token the relay's ordinary OIDC verifier accepts, and replaces the caller's credentials with it before forwarding:
+
+- claims: `iss`, `aud`, `sub`, `iat`, `exp`, the `scope` for what this user may do (`echo:invoke`, for example; a token without the route's scope is refused `403`), and `tenant_id` where you scope by tenant, matching the relay's `oidc_issuer` / `oidc_audience` and the catalog's user binding;
+- the public key goes in the JWKS file `oidc_jwks_path` names on every instance; the private key stays in your server;
+- never forward the user's own cookie or bearer token to the relay.
+
+`crates/tunnel-test-harness/tests/e1_embedded_node/host.js` is a complete small example.
+
+## Client: Electron
+
+```js
+const { startClient } = require('@agentuplink/client-napi')
+const client = startClient(
+  { profileToml, certificatePem, privateKeyPem, serverCaPem },
+  (event) => { /* ready, status, disconnected, backoff, reconnected, stopped */ },
+)
+// later: client.stop(); await client.wait()
+```
+
+The profile is the TOML `tunnel-client` reads, with:
+
+```toml
+[connection]
+device_auth = "key-proof"            # required behind a TLS terminator; default is "mtls"
+# proxy = "http://proxy.corp:3128"   # optional HTTP CONNECT proxy; no proxy authentication, no environment lookup
+```
+
+- **Credentials stay in memory.** Pass the PEM text (from the OS credential store, for example); the profile's credential paths are required by the format and are not read. No profile lock or supervisor socket is used, so run one client per device.
+- **Run it in a `utilityProcess`**, not the main process: `utilityProcess.fork(path.join(__dirname, 'tunnel-worker.js'))`, and exchange events over its message port. The client then cannot stall the UI, and a fault in it cannot take the application down.
+- **Unpack the native files.** In electron-builder set `asarUnpack` for `**/*.node` and for the `tunnel-deadman` executable; an executable cannot be spawned from inside an asar archive. Set `TUNNEL_DEADMAN_BIN` to the unpacked path (`process.resourcesPath/app.asar.unpacked/...`) before starting the client, so supervised child processes are still ended if the application dies.
+- The client supervisor is the library's (`tunnel_client::supervisor::run`), the same loop the CLI runs. A refused key proof or a revoked device ends it with a terminal `CREDENTIAL_ERROR`; network loss, a relay restart and an owner failure are retried with bounded backoff.
+- Computer-control (CUA) exports are never enabled through the addon.
+
+## Building
+
+```sh
+cargo build --release -p relay-napi -p client-napi
+# then rename the library to <name>.node beside the package's index.js:
+#   target/release/librelay_napi.{so,dylib}  -> crates/relay-napi/relay-napi.node
+#   target/release/libclient_napi.{so,dylib} -> crates/client-napi/client-napi.node
+```
+
+Do not strip the macOS libraries with Xcode's `strip` (Cargo does this when a profile sets `strip`, or `debug = 0` on the dev profile): on the toolchain used for local verification the stripped library was refused by the loader ("mis-aligned LINKEDIT string pool"). Build with `strip = "none"`.
+
+## Verification
+
+`crates/tunnel-test-harness/tests/e1_embedded_node.rs` runs the whole deployment locally: Envoy terminating TLS with a 15 s idle timeout in front of three Node hosts embedding `relay-napi` in cluster mode, the real `tunnel-authority serve`, Redis behind a TLS forwarder, and a headless device through `client-napi`. See task row E1-10 for the command and its recorded result.

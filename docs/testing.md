@@ -165,7 +165,7 @@ owner, or an unexpected HTTP status) is recorded as `unclassified`.
 A `tunnel-client` that exits before readiness on the establish path is
 classified rather than surfaced as an opaque harness error: the CLI's exit codes
 are their own closed vocabulary (`CliError::exit_code` in
-`crates/tunnel-client/src/main.rs` — 1 other, 2 invocation/config, 3 credential,
+`crates/tunnel-client/src/supervisor.rs` — 1 other, 2 invocation/config, 3 credential,
 4 transport or supervisor-absent, 5 deadline exceeded, 6 outcome unknown), and
 its typed `--json` diagnostic code is carried alongside. Such an exit is counted
 in `client_exit_before_ready`; the validator requires every one of them to have

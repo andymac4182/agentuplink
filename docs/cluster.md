@@ -209,6 +209,16 @@ The data attachment ticket additionally binds the validated device SPKI digest, 
 
 Terminate device mTLS in the Rust device listener in the initial deployment. A public load balancer passes TLS through to that listener. External TLS termination requires a separately reviewed authenticated identity-forwarding deployment profile; plain forwarded certificate headers from the internet are never trusted. Separate hostnames/listeners may be needed for ordinary consumer HTTPS and mandatory device mTLS.
 
+### Embedded profile: TLS ends before the relay
+
+[embedding.md](embedding.md) describes the reviewed profile for external TLS termination: the relay runs inside a Node web server, opens no public listener, and receives device sockets as plain WebSocket upgrades from a proxy. No client certificate reaches it and no forwarded certificate header is ever read. Each device socket instead proves possession of the device key in protocol ([protocol.md](protocol.md#key-proof-in-protocol)): the relay issues a fresh challenge and verifies a signature over a transcript that binds the relay hostname from its own configuration, the socket role, the protocol major and the attachment ticket. The verified identity then enters exactly the registration, ticket, ownership and revocation path the mTLS listener uses. The profile is off unless `[embedded]` enables it, and the mTLS listener path is unchanged.
+
+Every embedded instance is a full cluster member with its own relay identity, signed membership record, checkpoint authority access, Redis over TLS and private HTTP/3 peer listener. Three consequences were observed in the local harness (task row E1-10) and apply to any cluster, embedded or not:
+
+- **Restart fence.** A relay that restarts under the membership version it already accepted is refused by the equal-version fence and becomes ready only after the authority's next publication round (20 seconds by default). An embedding host must retry the start; a bootstrap failure is logged as a warning and is not terminal.
+- **A missing member fails the others closed.** Every membership node is a required peer route. While one instance is unreachable on the peer mesh the remaining instances are unready and admit no new device sockets, until that instance returns or the operator removes it from the authority's inventory. Replacement capacity therefore has to rejoin under the same membership entry, or the inventory has to change. Relaxing this is a readiness-invariant change and is tracked as E1-14.
+- **Data sockets need their own keepalive behind a proxy.** The relay sends a WebSocket Ping on every data socket at the control ping interval (10 seconds), so an idle data socket outlives a proxy idle timeout. It sets no idle deadline on the data socket.
+
 ## Peer topology and HTTP/3 listener
 
 Forwarded device control has separate device-path and peer-path heartbeats

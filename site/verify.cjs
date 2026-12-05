@@ -140,8 +140,8 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
 
         // Scenes
         const tabs = page.getByRole('tab');
-        assert.equal(await tabs.count(), 3);
-        for (const [index, id] of ['cluster', 'daemon', 'agent'].entries()) {
+        assert.equal(await tabs.count(), 4);
+        for (const [index, id] of ['cluster', 'daemon', 'agent', 'embedded'].entries()) {
           await tabs.nth(index).click();
           assert.equal(await tabs.nth(index).getAttribute('aria-selected'), 'true');
           assert.equal(await page.locator('.ax-scene:visible').getAttribute('data-scene'), id);
@@ -305,10 +305,10 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       await page.goto(url('/docs/architecture'), { waitUntil: 'networkidle' });
       assert.equal(await page.locator('.ax-svg:visible').count(), 1);
       assert.equal(await page.locator('.ax-tabs, .ax-transport, .ax-panel, [role="tab"]').count(), 0);
-      assert.equal(await page.locator('.ax-scene:visible').count(), 3);
-      assert.equal(await page.locator('ol.ax-steps:visible').count(), 5);
+      assert.equal(await page.locator('.ax-scene:visible').count(), 4);
+      assert.equal(await page.locator('ol.ax-steps:visible').count(), 6);
       const steps = await page.locator('ol.ax-steps > li').count();
-      assert.equal(steps, 40);
+      assert.equal(steps, 49);
       assert.equal(await page.locator('ol.ax-steps > li:visible .ax-step-text:visible').count(), steps);
       assert.equal(await page.locator('.ax-parts [data-part-info]').count(), 15);
       assert.equal(await page.locator('.ax-svg:visible [data-link]:not(.is-off)').count(), 14);
@@ -317,7 +317,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       if (width === 1440) await page.screenshot({ path: path.join(shots, 'agentuplink-architecture-nojs.png'), fullPage: true });
       await context.close();
     }
-    console.log('PASS no JavaScript: static diagram, 3 scenes, 40 steps and 15 part descriptions visible as plain content');
+    console.log('PASS no JavaScript: static diagram, 4 scenes, 49 steps and 15 part descriptions visible as plain content');
   } finally {
     if (browser) await browser.close();
     await new Promise(resolve => server.close(resolve));
