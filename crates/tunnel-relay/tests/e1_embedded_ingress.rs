@@ -1,0 +1,481 @@
+//! Task row E1-05: a relay with no public listener, served by its host.
+//!
+//! The host terminates TLS and owns the listener.  It hands each upgrade
+//! connection to [`EmbeddedIngress::serve_io`] as a byte stream and each
+//! plain request to [`EmbeddedIngress::router`] as a tower service.  These
+//! tests are the host: an in-memory duplex stands in for the socket it would
+//! pipe, and no stream carries a TLS identity.
+//!
+//! One relay, the memory catalog and no peer listener.  The cluster start
+//! with the peer listener is exercised by the three-instance harness
+//! (E1-10), not here.
+//!
+//! Every certificate and key is generated at test time.
+
+use std::{sync::Arc, time::Duration};
+
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use chrono::{Duration as ChronoDuration, Utc};
+use futures_util::{SinkExt, StreamExt};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, SanType,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::{io::DuplexStream, task::JoinHandle, time::timeout};
+use tokio_tungstenite::{
+    WebSocketStream, client_async,
+    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
+};
+use tower::ServiceExt;
+use tunnel_catalog::{
+    ApprovedJwk, Catalog, CatalogFixture, CredentialRecord, FixtureDevice, MembershipRecord,
+    MembershipRole, MemoryCatalog, OidcConfig, OidcVerifier, TenantRecord, UserRecord,
+};
+use tunnel_protocol::{
+    ControlMessage, Hello, decode_control,
+    device_proof::{
+        CONTROL_KEY_PROOF_SUBPROTOCOL, DeviceProof, DeviceProofMessage, DeviceProofRole,
+        DeviceProofTranscript, decode_device_proof_message, encode_device_proof_message,
+    },
+    encode_control,
+};
+use tunnel_relay::{
+    DeviceKeyProofConfig, EmbeddedIngress, EmbeddedOptions, EmbeddedServeError,
+    ListenerSocketOptions, Relay, RelayOptions, RunningRelay,
+};
+use tunnel_transport::{sign_key_proof, spki_sha256_from_der};
+use uuid::Uuid;
+
+const HOSTNAME: &str = "relay.example.test";
+const PREFIX: &str = "/tunnel";
+const BUDGET: Duration = Duration::from_secs(5);
+const MAJOR: u16 = 1;
+
+type Socket = WebSocketStream<DuplexStream>;
+
+struct Device {
+    device_id: Uuid,
+    der: CertificateDer<'static>,
+    key: KeyPair,
+}
+
+struct Fixture {
+    running: RunningRelay,
+    device: Device,
+}
+
+fn tenant_id() -> Uuid {
+    Uuid::from_u128(0xE105_0000_0000_0000_0000_0000_0000_0001)
+}
+
+fn user_id() -> Uuid {
+    Uuid::from_u128(0xE105_0000_0000_0000_0000_0000_0000_0002)
+}
+
+fn oidc() -> Arc<OidcVerifier> {
+    let jwk = ApprovedJwk::from_ed25519_der("e1-05", &[0_u8; 32]).expect("test OIDC key");
+    let config = OidcConfig::new("https://issuer.example", ["audience".to_owned()], vec![jwk])
+        .expect("test OIDC config");
+    Arc::new(OidcVerifier::new(config).expect("verifier"))
+}
+
+/// A device authority, one device certificate, and the key-proof
+/// configuration that trusts the authority.
+fn device_and_proof_config() -> (Device, DeviceKeyProofConfig) {
+    let authority_key = KeyPair::generate().expect("authority key");
+    let mut params = CertificateParams::default();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "E1-05 device authority");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let authority = params
+        .self_signed(&authority_key)
+        .expect("authority certificate");
+
+    let device_id = Uuid::new_v4();
+    let key = KeyPair::generate().expect("device key");
+    let mut params = CertificateParams::default();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "E1-05 device");
+    params.subject_alt_names.push(SanType::URI(
+        format!("urn:agent-tunnel:device:{device_id}")
+            .try_into()
+            .expect("role URI"),
+    ));
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let certificate = params
+        .signed_by(&key, &authority, &authority_key)
+        .expect("device certificate");
+    let config = DeviceKeyProofConfig::new(authority.pem().as_bytes(), [HOSTNAME])
+        .expect("key proof configuration");
+    (
+        Device {
+            device_id,
+            der: certificate.der().clone(),
+            key,
+        },
+        config,
+    )
+}
+
+async fn start(path_prefix: Option<&str>, max_connections: usize) -> Fixture {
+    let (device, device_key_proof) = device_and_proof_config();
+    let now = Utc::now();
+    let catalog = Arc::new(MemoryCatalog::new());
+    catalog
+        .seed_fixture(&CatalogFixture {
+            tenants: vec![TenantRecord {
+                tenant_id: tenant_id(),
+                display_name: "E1-05 tenant".to_owned(),
+                active: true,
+            }],
+            users: vec![UserRecord {
+                user_id: user_id(),
+                display_name: "E1-05 owner".to_owned(),
+            }],
+            memberships: vec![MembershipRecord {
+                tenant_id: tenant_id(),
+                user_id: user_id(),
+                role: MembershipRole::Member,
+                active: true,
+            }],
+            devices: vec![FixtureDevice {
+                tenant_id: tenant_id(),
+                device_id: device.device_id,
+                owner_user_id: user_id(),
+                display_name: "E1-05 device".to_owned(),
+                active: true,
+                last_seen_at: Some(now),
+            }],
+            credentials: vec![CredentialRecord {
+                tenant_id: tenant_id(),
+                device_id: device.device_id,
+                credential_id: Uuid::new_v4(),
+                spki_fingerprint: spki_sha256_from_der(device.der.as_ref())
+                    .expect("device SPKI")
+                    .to_hex(),
+                serial: Some("e1-05-device".to_owned()),
+                not_before: now - ChronoDuration::seconds(1),
+                expires_at: now + ChronoDuration::minutes(5),
+                revoked_at: None,
+                active: true,
+            }],
+            ..CatalogFixture::default()
+        })
+        .await
+        .expect("seed catalog");
+    let running = Relay::start_embedded(
+        RelayOptions::new(oidc()),
+        catalog,
+        None,
+        ListenerSocketOptions::default(),
+        EmbeddedOptions {
+            device_key_proof,
+            path_prefix: path_prefix.map(str::to_owned),
+            max_connections,
+        },
+    )
+    .await
+    .expect("embedded relay");
+    Fixture { running, device }
+}
+
+fn ingress(fixture: &Fixture) -> EmbeddedIngress {
+    fixture
+        .running
+        .embedded()
+        .expect("an embedded relay exposes its ingress")
+        .clone()
+}
+
+/// What the host does with one upgrade connection: hand the relay one end of
+/// the bytes.  Returns the other end and the serving task.
+fn hand_in(
+    ingress: &EmbeddedIngress,
+) -> (DuplexStream, JoinHandle<Result<(), EmbeddedServeError>>) {
+    let (host_side, relay_side) = tokio::io::duplex(64 * 1024);
+    let ingress = ingress.clone();
+    let served = tokio::spawn(async move { ingress.serve_io(relay_side).await });
+    (host_side, served)
+}
+
+async fn upgrade(
+    io: DuplexStream,
+    path: &str,
+) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
+    let mut request = format!("ws://{HOSTNAME}{path}")
+        .into_client_request()
+        .expect("request");
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        HeaderValue::from_static(CONTROL_KEY_PROOF_SUBPROTOCOL),
+    );
+    let (socket, _response) = timeout(BUDGET, client_async(request, io))
+        .await
+        .expect("upgrade answered")?;
+    Ok(socket)
+}
+
+async fn next(socket: &mut Socket) -> Message {
+    timeout(BUDGET, socket.next())
+        .await
+        .expect("relay answered in time")
+        .expect("socket still open")
+        .expect("frame")
+}
+
+/// Complete the key proof and HELLO on a freshly upgraded control socket and
+/// return the WELCOME.
+async fn prove_and_register(socket: &mut Socket, device: &Device) -> tunnel_protocol::Welcome {
+    let challenge = match next(socket).await {
+        Message::Text(text) => match decode_device_proof_message(text.as_bytes()) {
+            Ok(DeviceProofMessage::DeviceProofChallenge(challenge)) => challenge,
+            other => panic!("expected a challenge, got {other:?}"),
+        },
+        other => panic!("expected a challenge, got {other:?}"),
+    };
+    let connector_id = device.device_id.to_string();
+    let transcript = DeviceProofTranscript {
+        nonce: &challenge.nonce_bytes().expect("nonce"),
+        connector_id: &connector_id,
+        relay_hostname: HOSTNAME,
+        role: DeviceProofRole::Control,
+        protocol_major: MAJOR,
+        attachment_ticket: None,
+    }
+    .to_bytes();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(device.key.serialize_der()));
+    let (scheme, signature) = sign_key_proof(key, &transcript).expect("sign");
+    let proof = DeviceProof::new(
+        "proof-1",
+        challenge.message_id.clone(),
+        connector_id.clone(),
+        HOSTNAME,
+        DeviceProofRole::Control,
+        MAJOR,
+        &[device.der.as_ref()],
+        scheme,
+        &signature,
+    );
+    let bytes =
+        encode_device_proof_message(&DeviceProofMessage::DeviceProof(proof)).expect("encode");
+    socket
+        .send(Message::Text(
+            String::from_utf8(bytes).expect("UTF-8").into(),
+        ))
+        .await
+        .expect("send proof");
+
+    let mut hello = Hello::new("hello-1", connector_id, MAJOR, 0);
+    hello.features = vec!["echo".to_owned()];
+    let bytes = encode_control(&ControlMessage::Hello(hello)).expect("encode HELLO");
+    socket
+        .send(Message::Text(
+            String::from_utf8(bytes).expect("UTF-8").into(),
+        ))
+        .await
+        .expect("send HELLO");
+    match next(socket).await {
+        Message::Text(text) => match decode_control(text.as_bytes()) {
+            Ok(ControlMessage::Welcome(welcome)) => welcome,
+            other => panic!("expected WELCOME, got {other:?}"),
+        },
+        other => panic!("expected WELCOME, got {other:?}"),
+    }
+}
+
+fn refused_status(error: tokio_tungstenite::tungstenite::Error) -> u16 {
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => response.status().as_u16(),
+        other => panic!("expected an HTTP refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_device_registers_through_a_handed_in_stream_under_the_prefix() {
+    let fixture = start(Some(PREFIX), 8).await;
+    let ingress = ingress(&fixture);
+
+    let (io, _served) = hand_in(&ingress);
+    let mut control = upgrade(io, "/tunnel/v1/tunnel/control")
+        .await
+        .expect("upgrade under the prefix");
+    let welcome = prove_and_register(&mut control, &fixture.device).await;
+    assert_eq!(welcome.reply_to, "hello-1");
+    assert!(!welcome.attachment_ticket.is_empty());
+
+    // The relay's routes exist only under the prefix.
+    let (io, _served) = hand_in(&ingress);
+    let error = upgrade(io, "/v1/tunnel/control")
+        .await
+        .expect_err("the unprefixed path is not the relay's");
+    assert_eq!(refused_status(error), 404);
+}
+
+#[tokio::test]
+async fn without_a_prefix_the_routes_are_at_the_root() {
+    let fixture = start(None, 8).await;
+    let (io, _served) = hand_in(&ingress(&fixture));
+    let mut control = upgrade(io, "/v1/tunnel/control").await.expect("upgrade");
+    let welcome = prove_and_register(&mut control, &fixture.device).await;
+    assert_eq!(welcome.reply_to, "hello-1");
+}
+
+#[tokio::test]
+async fn plain_requests_reach_the_router_as_a_service() {
+    let fixture = start(Some(PREFIX), 8).await;
+    let router = ingress(&fixture).router();
+    let status = |path: &'static str| {
+        let router = router.clone();
+        async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("the router is infallible")
+                .status()
+        }
+    };
+
+    assert_eq!(status("/tunnel/livez").await, StatusCode::OK);
+    assert_eq!(status("/tunnel/readyz").await, StatusCode::OK);
+    // A consumer route, reached and refused for want of a token.
+    assert_eq!(status("/tunnel/v1/devices").await, StatusCode::UNAUTHORIZED);
+    // A device route without an upgrade is still the relay's own answer.
+    assert_ne!(
+        status("/tunnel/v1/tunnel/control").await,
+        StatusCode::NOT_FOUND
+    );
+    // Outside the prefix nothing is the relay's.
+    assert_eq!(status("/livez").await, StatusCode::NOT_FOUND);
+    assert_eq!(status("/v1/devices").await, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn one_stream_over_the_limit_is_refused_not_queued() {
+    let fixture = start(None, 1).await;
+    let ingress = ingress(&fixture);
+
+    // A stream that has sent no request yet holds the one permit.
+    let (idle_io, idle) = hand_in(&ingress);
+    tokio::task::yield_now().await;
+    let (_io, second) = hand_in(&ingress);
+    let refused = timeout(BUDGET, second)
+        .await
+        .expect("a refusal does not wait for a permit")
+        .expect("serve task");
+    assert!(matches!(refused, Err(EmbeddedServeError::ConnectionLimit)));
+
+    // The permit returns when that stream ends.
+    drop(idle_io);
+    timeout(BUDGET, idle)
+        .await
+        .expect("the idle stream ends when its peer closes")
+        .expect("serve task")
+        .expect("a clean end");
+
+    // An upgraded socket has left the HTTP phase and holds no permit, as on
+    // the relay's own listeners: a second stream is served beside it.
+    let (io, upgraded) = hand_in(&ingress);
+    let mut control = upgrade(io, "/v1/tunnel/control").await.expect("upgrade");
+    prove_and_register(&mut control, &fixture.device).await;
+    timeout(BUDGET, upgraded)
+        .await
+        .expect("serving returns once the connection is upgraded")
+        .expect("serve task")
+        .expect("a clean hand-off");
+    let (io, _served) = hand_in(&ingress);
+    let error = upgrade(io, "/v1/missing")
+        .await
+        .expect_err("served, and answered by the router");
+    assert_eq!(refused_status(error), 404);
+    // The upgraded socket is still the relay's: it answers a ping.
+    control
+        .send(Message::Ping(Vec::new().into()))
+        .await
+        .expect("ping");
+    loop {
+        if matches!(next(&mut control).await, Message::Pong(_)) {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn shutdown_ends_served_streams_and_refuses_new_ones() {
+    let fixture = start(None, 8).await;
+    let ingress = ingress(&fixture);
+    let (io, served) = hand_in(&ingress);
+    let mut control = upgrade(io, "/v1/tunnel/control").await.expect("upgrade");
+    prove_and_register(&mut control, &fixture.device).await;
+
+    timeout(BUDGET, fixture.running.shutdown())
+        .await
+        .expect("shutdown is bounded")
+        .expect("orderly shutdown");
+    // The device sees its socket end.
+    let ended = timeout(BUDGET, async {
+        while let Some(Ok(message)) = control.next().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the control socket did not end on shutdown");
+    drop(control);
+    timeout(BUDGET, served)
+        .await
+        .expect("the served stream ended")
+        .expect("serve task")
+        .expect("a clean end");
+
+    let (_io, late) = hand_in(&ingress);
+    let refused = timeout(BUDGET, late)
+        .await
+        .expect("a refusal is immediate")
+        .expect("serve task");
+    assert!(matches!(refused, Err(EmbeddedServeError::Shutdown)));
+}
+
+#[tokio::test]
+async fn invalid_embedded_options_are_refused_before_anything_starts() {
+    for (prefix, max_connections) in [
+        (Some("/"), 8),
+        (Some("tunnel"), 8),
+        (Some("/tunnel/"), 8),
+        (Some("/a//b"), 8),
+        (Some("/a/../b"), 8),
+        (Some("/has space"), 8),
+        (None, 0),
+        (None, 8193),
+    ] {
+        let (_device, device_key_proof) = device_and_proof_config();
+        let result = Relay::start_embedded(
+            RelayOptions::new(oidc()),
+            Arc::new(MemoryCatalog::new()),
+            None,
+            ListenerSocketOptions::default(),
+            EmbeddedOptions {
+                device_key_proof,
+                path_prefix: prefix.map(str::to_owned),
+                max_connections,
+            },
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "prefix {prefix:?} with {max_connections} connections must be refused"
+        );
+    }
+}

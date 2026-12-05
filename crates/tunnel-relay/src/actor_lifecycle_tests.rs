@@ -440,6 +440,7 @@ async fn dropping_running_relay_stops_actor_and_maintenance_sender() {
         readiness: crate::health::ReadinessChecks::default(),
         consumer_addr: "127.0.0.1:0".parse().expect("consumer address"),
         device_addr: "127.0.0.1:0".parse().expect("device address"),
+        embedded: None,
     };
 
     drop(running);
@@ -512,6 +513,7 @@ async fn shutdown_joins_siblings_after_first_listener_error() {
         readiness: crate::health::ReadinessChecks::default(),
         consumer_addr: "127.0.0.1:0".parse().expect("consumer address"),
         device_addr: "127.0.0.1:0".parse().expect("device address"),
+        embedded: None,
     };
 
     let result = running.shutdown().await;

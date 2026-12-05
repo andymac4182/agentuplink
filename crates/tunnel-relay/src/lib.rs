@@ -35,16 +35,17 @@ pub mod recovery;
 pub mod redis_connection;
 pub mod routing;
 mod runtime;
+pub mod startup;
 mod wire;
 
 pub use actor::{
-    ListenerSocketOptions, OwnershipSurrenderCheck, PeerListenerConfig, Relay, RelayError,
-    RelayHandle, RunningRelay,
+    EmbeddedIngress, EmbeddedOptions, EmbeddedServeError, ListenerSocketOptions,
+    OwnershipSurrenderCheck, PeerListenerConfig, Relay, RelayError, RelayHandle, RunningRelay,
 };
 pub use config::{
-    ClusterConfig, DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER, HttpForwardServeConfig,
-    MAX_PENDING_OPERATIONS_PER_OWNER_CEILING, PrivateEndpointPolicyConfig, RecoveryConfig,
-    RelayLimits, RelayOptions, ServeConfig,
+    ClusterConfig, DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER, EmbeddedConfig,
+    HttpForwardServeConfig, MAX_PENDING_OPERATIONS_PER_OWNER_CEILING, PrivateEndpointPolicyConfig,
+    RecoveryConfig, RelayLimits, RelayOptions, ServeConfig,
 };
 pub use consumer_write_diagnostics::{
     ConsumerIngressKind, ConsumerWriteDiagnosticSnapshot, ConsumerWriteScope,

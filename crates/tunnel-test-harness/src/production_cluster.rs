@@ -5907,6 +5907,7 @@ async fn start_relay(
         consumer_tls_cert_chain: server_cert_path,
         consumer_tls_private_key: server_key_path,
         consumer_tls_client_ca: None,
+        embedded: None,
         node_id: node.node_id.clone(),
         boot_id: String::new(),
         deployment_incarnation: fixture.deployment_incarnation.clone(),
