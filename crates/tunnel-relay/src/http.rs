@@ -3433,8 +3433,13 @@ async fn handle_remote_device_data(
         ticket_record.as_bytes(),
     )
     .await?;
+    // E1-10: keep an idle data socket alive through a proxy's idle timeout.
+    let mut pings = data_keepalive_ticker();
     loop {
         tokio::select! {
+            _ = pings.tick() => {
+                if !send_socket(&mut socket, Message::Ping(Default::default())).await { break; }
+            }
             inbound = socket.next() => {
                 let Some(inbound) = inbound else { break; };
                 let message = inbound.map_err(|_| PeerRuntimeError::Closed)?;
@@ -4900,6 +4905,22 @@ impl ControlLiveness {
     }
 }
 
+/// The relay's keepalive on one device data socket (task row E1-10): a
+/// WebSocket Ping every [`DEVICE_CONTROL_PING_INTERVAL`], sent by the relay
+/// that holds the socket.
+///
+/// A data socket carries nothing while no stream is open, and a proxy in
+/// front of the relay closes a connection that is silent for its idle
+/// timeout; without this an idle device lost its data socket, and with it the
+/// session, every time that timeout ran out.  Unlike the control socket there
+/// is **no idle deadline** here: a device that stops answering is found by
+/// the control socket's deadline, which ends the session and both sockets.
+/// Every client already answers a Ping on a data socket; the Pong carries
+/// nothing and is dropped.
+fn data_keepalive_ticker() -> tokio::time::Interval {
+    control_ping_ticker()
+}
+
 /// The relay's Ping schedule on one device control socket: the first Ping one
 /// interval after admission, and a late tick is delayed rather than burst.
 fn control_ping_ticker() -> tokio::time::Interval {
@@ -4964,6 +4985,8 @@ async fn handle_data(
     // compiler prove that rather than a comment claim it.  A new exit path
     // that forgets to name its cause fails to compile.
     let closure_cause: TaskClosureCause;
+    // E1-10: keep an idle data socket alive through a proxy's idle timeout.
+    let mut pings = data_keepalive_ticker();
     loop {
         tokio::select! {
             inbound = socket.next() => {
@@ -4972,6 +4995,8 @@ async fn handle_data(
                         let _ = handle.inbound_data(carrier.clone(), bytes.to_vec()).await;
                     }
                     Some(Ok(Message::Ping(payload))) => { if !send_socket(&mut socket, Message::Pong(payload)).await { closure_cause = TaskClosureCause::WriteFailed; break; } }
+                    // The answer to a keepalive Ping; it carries nothing.
+                    Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => { closure_cause = TaskClosureCause::PeerClosed; break; }
                     // The guarded binary arm above took every in-window data
                     // frame, so this arm is exactly the over-window one.
@@ -4992,6 +5017,9 @@ async fn handle_data(
                     }
                     Some(crate::actor::DataOutbound::Close) | None => { let _ = send_socket(&mut socket, Message::Close(None)).await; closure_cause = TaskClosureCause::ServerClose; break; }
                 }
+            }
+            _ = pings.tick() => {
+                if !send_socket(&mut socket, Message::Ping(Default::default())).await { closure_cause = TaskClosureCause::WriteFailed; break; }
             }
         }
     }

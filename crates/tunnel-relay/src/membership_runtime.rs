@@ -1989,7 +1989,16 @@ impl MembershipRuntime {
         if self.started.swap(true, Ordering::AcqRel) {
             return Err(MembershipRuntimeError::InvalidConfiguration);
         }
-        let _ = self.bootstrap().await;
+        // A failed bootstrap leaves the process unready, and a process that
+        // then refuses to start reports only the readiness code.  Name the
+        // typed cause once, as a reconcile does (M7-C83, E1-10): it carries
+        // signed-membership evidence only.
+        if let Err(error) = self.bootstrap().await {
+            tracing::warn!(
+                ?error,
+                "membership bootstrap failed; the relay is unready until a later pass succeeds"
+            );
+        }
         let runtime = Arc::clone(self);
         let cancellation = self.shared.cancellation.clone();
         let task = tokio::spawn(async move { runtime.run_loop().await });
