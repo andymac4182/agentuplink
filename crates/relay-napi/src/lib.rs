@@ -49,7 +49,7 @@ use napi::{
 };
 use napi_derive::napi;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, ReadBuf, SimplexStream},
+    io::{AsyncRead, AsyncReadExt, DuplexStream, ReadBuf},
     sync::{Semaphore, mpsc, oneshot, watch},
 };
 use tower::ServiceExt;
@@ -507,17 +507,21 @@ impl AsyncRead for FromHost {
     }
 }
 
+/// The relay's end of an upgrade stream.
+type RelayIo = tokio::io::Join<FromHost, DuplexStream>;
+
 /// Open a byte stream and hand the relay's end to `serve`.
 fn open_stream<F, S>(on_data: ThreadsafeFunction<Option<Buffer>>, serve: F) -> RelayStream
 where
-    F: FnOnce(tokio::io::Join<FromHost, tokio::io::WriteHalf<SimplexStream>>) -> S,
+    F: FnOnce(RelayIo) -> S,
     S: Future<Output = ()> + Send + 'static,
 {
     let (writes, chunks) = mpsc::channel(WRITE_QUEUE_CHUNKS);
-    let (to_host, from_relay) = {
-        let (reader, writer) = tokio::io::simplex(STREAM_BUFFER_BYTES);
-        (writer, reader)
-    };
+    // Only the relay-to-host direction of this pipe is used.  It is a duplex
+    // because each of its ends closes the other when dropped: the relay
+    // dropping its end is the end of the stream for the host, and the host
+    // closing fails the relay's writes.  (The halves of a `simplex` do not.)
+    let (to_host, from_relay) = tokio::io::duplex(STREAM_BUFFER_BYTES);
     let (close, closed) = watch::channel(false);
     let mut host_closed = closed.clone();
     let relay = tokio::io::join(
@@ -548,7 +552,7 @@ where
 /// Push the relay's bytes to the host, at most `READ_WINDOW_CHUNKS`
 /// unacknowledged chunks ahead of it.
 async fn deliver(
-    mut stream: tokio::io::ReadHalf<SimplexStream>,
+    mut stream: DuplexStream,
     on_data: ThreadsafeFunction<Option<Buffer>>,
     credits: Arc<Semaphore>,
     mut closed: watch::Receiver<bool>,
