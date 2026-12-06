@@ -9,8 +9,9 @@ It does **not** start a relay. A real one needs Redis, a cluster and a device; t
 ```sh
 export CARGO_PROFILE_RELEASE_STRIP=none          # macOS refuses a stripped addon
 cargo build --release --locked -p relay-napi --features bench
-RELAY_NAPI_BINARY=$CARGO_TARGET_DIR/release/librelay_napi.dylib \
-  node crates/relay-napi/bench/bench.js            # .so on Linux; target/ without CARGO_TARGET_DIR
+target=${CARGO_TARGET_DIR:-target}
+cp "$target/release/librelay_napi.dylib" "$target/relay-napi-bench.node"   # librelay_napi.so on Linux; Node loads an addon only as *.node
+RELAY_NAPI_BINARY="$target/relay-napi-bench.node" node crates/relay-napi/bench/bench.js
 ```
 
 Options: `--runs 5` (measured rounds after one discarded warm-up), `--mb 256` (bytes moved per throughput run), `--seconds 3` (length of the request-rate runs), `--only <text>` (scenarios whose name contains the text; `--only backpressure` runs only the check).
