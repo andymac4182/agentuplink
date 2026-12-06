@@ -15,9 +15,23 @@ const tell = (message) => port.postMessage(message)
 
 let client = null
 
+// The addon as this process mapped it: the path the operating system's
+// loader has for it, from the process's own diagnostic report.  In a
+// packaged application it is the file under `app.asar.unpacked`; were the
+// addon inside the archive, Electron would map a copy it extracted to a
+// temporary file under another name, and this finds nothing.
+const mappedAddon = () => {
+  try {
+    const objects = process.report.getReport().sharedObjects
+    return objects.find((object) => /[\\/]client-napi\.node$/i.test(object)) ?? null
+  } catch {
+    return null
+  }
+}
+
 const start = (options) => {
   const { startClient } = require('@agentuplink/client-napi')
-  tell({ type: 'loaded' })
+  tell({ type: 'loaded', addon: mappedAddon() })
   // The callback must not throw; if it did, the addon would report a process
   // warning and keep the client running.
   client = startClient(options, (event) => tell({ type: 'event', event }))
@@ -78,6 +92,7 @@ tell({
   type: 'hello',
   pid: process.pid,
   processType: process.type,
+  script: __filename,
   electron: process.versions.electron,
   node: process.versions.node,
   napi: process.versions.napi,
