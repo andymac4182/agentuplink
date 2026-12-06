@@ -277,6 +277,12 @@ mod lifecycle;
 pub use lifecycle::{LifecycleEvidence, validate_lifecycle_evidence, verify as verify_lifecycle};
 mod key_rotation;
 pub use key_rotation::{KeyRotationEvidence, validate_key_rotation_evidence};
+mod held_cut_recovery;
+pub use held_cut_recovery::{
+    HeldCutCursors, HeldCutEpisodeEvidence, HeldCutRecoveryEvidence,
+    validate_held_cut_episode_evidence, validate_held_cut_recovery_evidence,
+    verify as verify_held_cut_recovery,
+};
 mod readiness;
 pub use readiness::{PeerReadinessEvidence, validate_peer_readiness_evidence};
 mod owner_local_capacity;

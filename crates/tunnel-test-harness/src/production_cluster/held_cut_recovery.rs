@@ -1,0 +1,1292 @@
+//! E1-33: retained recovery across a held cut of the owner's peer path.
+//!
+//! One real three-relay cluster and one real `tunnel-client connect
+//! --no-reconnect` process per episode.  The device's control socket is on
+//! the owner (`relay-a`) and its data socket rides a non-owner ingress, so
+//! the data carrier and every recovery candidate reach the owner over the
+//! owner's private peer path.  The fixture cuts that path (all UDP to the
+//! owner's peer endpoint is dropped) and holds the cut.  Membership, Redis,
+//! the control socket and the consumer's own connection to the owner stay up.
+//!
+//! What a held cut does, measured (see docs/m7-verification.md): the owner
+//! loses the data carrier when the peer transport's idle timeout expires and
+//! begins a retained-recovery episode; the connector dials the candidate
+//! through an ingress that cannot reach the owner and is refused within
+//! milliseconds; nothing ever reaches the owner for that candidate.  Before
+//! E1-33 both ends then ended the episode at the first candidate's attempt
+//! deadline (2 seconds into a 30 second episode with this fixture's policy).
+//!
+//! Two episodes, each on a fresh cluster:
+//!
+//! * `released_mid_episode`: the cut is held through the whole of attempt 1
+//!   and released when the connector reports attempt 2, a signal and not a
+//!   timer.  The same process, session, epoch, control socket and stream
+//!   must come back on a later candidate, and the record sent after recovery
+//!   is dispatched exactly once on cursors that never rewound.
+//! * `held_past_budget`: the cut is never released.  Attempts 1, 2 and 3
+//!   must each be reported under one immutable episode deadline, spaced by
+//!   the coordinator's unattached-candidate window, before the CLI exits with
+//!   its published retryable diagnostic; nothing is dispatched after the
+//!   fault, a record in flight gets an explicit failure, and no carrier
+//!   beyond the three candidates is ever dialled.
+//!
+//! Every wait below is bounded by a named constant and ends on an observed
+//! condition; the only clock that decides anything is the product's own.
+
+use chrono::Utc;
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+use tempfile::tempdir;
+use tokio::time::{sleep, timeout, timeout_at};
+use tunnel_core::RotationConfig;
+use tunnel_protocol::rotation::{
+    DEFAULT_RECOVERY_TIMEOUT_MS, MAX_RECOVERY_ATTEMPTS, unattached_recovery_window_ms,
+};
+use tunnel_relay::RelaySessionSnapshot;
+
+use crate::{
+    Harness, HarnessError, HarnessOptions, ManagedProcess, OidcTokenOptions, Result, RunningHarness,
+};
+
+use super::{
+    CLEANUP_TIMEOUT, ConsumerStream, ProductionCluster, STARTUP_TIMEOUT,
+    m7_i08_rotation_faults::{
+        CliStatus, POLL, RecoveryStatusEvidence, assert_recovery_metadata_clear,
+        collect_recovery_status_evidence, latest_status, parse_statuses_from, relay_snapshot_until,
+        send_record, session_for_status, shutdown_cli, shutdown_cluster, wait_for_status,
+    },
+    start_cli_smoke,
+};
+
+/// The production fixture's own handshake and overlap budgets, which put the
+/// attempt deadline (2 s) far inside the 30 s episode: the policy under which
+/// E1-33 was observed.  The long interval keeps the scheduled rotation timer
+/// out of the episode.
+const EPISODE_ROTATION: RotationConfig = RotationConfig {
+    interval_seconds: 300,
+    handshake_timeout_seconds: 1,
+    overlap_seconds: 2,
+};
+const OWNER_NODE: &str = "relay-a";
+/// Whole-episode bound: startup is separate; this covers the idle-timeout
+/// detection (10 s), the 30 s episode and the observations around it.
+const EPISODE_TIMEOUT: Duration = Duration::from_secs(100);
+/// From the cut until the connector reports recovery attempt 1.  The carrier
+/// is lost at the peer transport's 10 s idle timeout.
+const DETECTION_BOUND: Duration =
+    Duration::from_millis(super::PRODUCTION_PEER_IDLE_TIMEOUT.as_millis() as u64 + 10_000);
+/// Slack allowed on one unattached-candidate window: the owner decides on
+/// its maintenance tick and the two ends sample their clocks separately.
+const WINDOW_SLACK_MS: u64 = 2_500;
+/// From the first attempt until the episode's outcome: the 30 s episode plus
+/// the exit and owner-cleanup observation.
+const OUTCOME_BOUND: Duration = Duration::from_millis(DEFAULT_RECOVERY_TIMEOUT_MS + 10_000);
+/// Bound on an explicit outcome for a record that was in flight when the
+/// session ended.
+const EXPLICIT_OUTCOME_BOUND: Duration = Duration::from_secs(10);
+/// Quiet window after the outcome in which the fanout must accept nothing.
+const RECONNECT_QUIET_WINDOW: Duration = Duration::from_millis(1_500);
+/// `tunnel-client`'s published exit status for a retryable transport or
+/// session failure.
+const RETRYABLE_EXIT_CODE: i32 = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Mode {
+    ReleasedMidEpisode,
+    HeldPastBudget,
+}
+
+impl Mode {
+    const fn scope(self) -> &'static str {
+        match self {
+            Self::ReleasedMidEpisode => "released_mid_episode",
+            Self::HeldPastBudget => "held_past_budget",
+        }
+    }
+}
+
+/// Owner-side retained cursors of the admitted stream; counters only.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HeldCutCursors {
+    pub last_emitted_relay_to_connector: u64,
+    pub peer_acked_relay_to_connector: u64,
+    pub recv_contiguous_connector_to_relay: u64,
+    pub delivered_contiguous_connector_to_relay: u64,
+}
+
+impl HeldCutCursors {
+    fn never_rewound_from(&self, previous: &Self) -> bool {
+        self.last_emitted_relay_to_connector >= previous.last_emitted_relay_to_connector
+            && self.peer_acked_relay_to_connector >= previous.peer_acked_relay_to_connector
+            && self.recv_contiguous_connector_to_relay
+                >= previous.recv_contiguous_connector_to_relay
+            && self.delivered_contiguous_connector_to_relay
+                >= previous.delivered_contiguous_connector_to_relay
+    }
+}
+
+/// Payload-free evidence for one held-cut episode.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HeldCutEpisodeEvidence {
+    pub scope: &'static str,
+    pub relay_count: usize,
+    pub data_route_through_non_owner: bool,
+    pub session_id: String,
+    pub epoch: u64,
+    pub stream_id: u64,
+    pub fault_generation: u64,
+    /// From the cut until the connector reported attempt 1.
+    pub detection_ms: u64,
+    /// How long the cut was held; the whole episode when never released.
+    pub cut_held_ms: u64,
+    pub cut_released: bool,
+    pub attempts: Vec<u64>,
+    pub attempt_starts_ms: Vec<u64>,
+    pub attempt_deadlines_ms: Vec<u64>,
+    pub episode_deadline_ms: Option<u64>,
+    pub unattached_window_ms: u64,
+    /// Every failed candidate's route was closed without the owner ever
+    /// holding a second socket for it.
+    pub failed_candidates_never_attached: bool,
+    pub outcome: &'static str,
+    pub recovered_attempt: Option<u64>,
+    pub recovered_generation: Option<u64>,
+    pub reset_reason: Option<&'static str>,
+    pub same_control_socket: bool,
+    pub stream_survived: bool,
+    pub cursors_before: HeldCutCursors,
+    pub cursors_after: Option<HeldCutCursors>,
+    pub exit_code: Option<i32>,
+    pub failure_code: Option<String>,
+    pub failure_retryable: Option<bool>,
+    pub failure_detail: Option<String>,
+    /// From the first attempt's start to the CLI's exit, on the harness
+    /// clock.
+    pub exit_after_first_attempt_ms: Option<u64>,
+    pub owner_terminal_reason: Option<String>,
+    pub catalog_owner_released: bool,
+    pub in_flight_record_failed_explicitly: Option<bool>,
+    pub pre_fault_dispatches: u64,
+    pub post_fault_dispatches: u64,
+    pub records_acknowledged: u64,
+    pub fanout_accepted: u64,
+    pub fanout_accepted_after_quiet_window: u64,
+    pub cli_pid_stable: bool,
+    pub cleanup_joined: bool,
+    pub elapsed_ms: u64,
+}
+
+impl HeldCutEpisodeEvidence {
+    /// One-line payload-free summary for the gate log.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "scope={} relays={} data_via_non_owner={} session={} epoch={} stream={} fault_generation={} detection_ms={} cut_held_ms={} cut_released={} attempts={:?} attempt_starts_ms={:?} attempt_deadlines_ms={:?} episode_deadline_ms={:?} unattached_window_ms={} never_attached={} outcome={} recovered_attempt={:?} recovered_generation={:?} reset_reason={:?} same_control={} stream_survived={} exit_code={:?} failure_code={:?} failure_retryable={:?} failure_detail={:?} exit_after_first_attempt_ms={:?} owner_terminal_reason={:?} owner_released={} in_flight_failed_explicitly={:?} pre_dispatch={} post_dispatch={} records_acknowledged={} fanout_accepted={} fanout_accepted_after_quiet={} pid_stable={} cleanup_joined={} elapsed_ms={}",
+            self.scope,
+            self.relay_count,
+            self.data_route_through_non_owner,
+            self.session_id,
+            self.epoch,
+            self.stream_id,
+            self.fault_generation,
+            self.detection_ms,
+            self.cut_held_ms,
+            self.cut_released,
+            self.attempts,
+            self.attempt_starts_ms,
+            self.attempt_deadlines_ms,
+            self.episode_deadline_ms,
+            self.unattached_window_ms,
+            self.failed_candidates_never_attached,
+            self.outcome,
+            self.recovered_attempt,
+            self.recovered_generation,
+            self.reset_reason,
+            self.same_control_socket,
+            self.stream_survived,
+            self.exit_code,
+            self.failure_code,
+            self.failure_retryable,
+            self.failure_detail,
+            self.exit_after_first_attempt_ms,
+            self.owner_terminal_reason,
+            self.catalog_owner_released,
+            self.in_flight_record_failed_explicitly,
+            self.pre_fault_dispatches,
+            self.post_fault_dispatches,
+            self.records_acknowledged,
+            self.fanout_accepted,
+            self.fanout_accepted_after_quiet_window,
+            self.cli_pid_stable,
+            self.cleanup_joined,
+            self.elapsed_ms,
+        )
+    }
+}
+
+/// Evidence for both episodes of the gate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HeldCutRecoveryEvidence {
+    pub released: HeldCutEpisodeEvidence,
+    pub held: HeldCutEpisodeEvidence,
+    pub elapsed_ms: u64,
+}
+
+fn refused(scope: &str, what: impl std::fmt::Display) -> HarnessError {
+    HarnessError::Process(format!("E1-33 held-cut {scope}: {what}"))
+}
+
+/// Strict validation of one episode.  Each rule is a way the gate goes red.
+pub fn validate_held_cut_episode_evidence(evidence: &HeldCutEpisodeEvidence) -> Result<()> {
+    let scope = evidence.scope;
+    let mode = match scope {
+        "released_mid_episode" => Mode::ReleasedMidEpisode,
+        "held_past_budget" => Mode::HeldPastBudget,
+        other => return Err(refused(other, "unexpected scope")),
+    };
+    let required = [
+        ("three relays", evidence.relay_count == 3),
+        (
+            "device data route through a non-owner ingress",
+            evidence.data_route_through_non_owner,
+        ),
+        (
+            "stable session identity",
+            !evidence.session_id.is_empty() && evidence.epoch != 0 && evidence.stream_id != 0,
+        ),
+        (
+            "failed candidates never attached at the owner",
+            evidence.failed_candidates_never_attached,
+        ),
+        ("one CLI process throughout", evidence.cli_pid_stable),
+        ("cleanup joined", evidence.cleanup_joined),
+        ("one pre-fault dispatch", evidence.pre_fault_dispatches == 1),
+    ];
+    if let Some((name, false)) = required.into_iter().find(|(_, value)| !value) {
+        return Err(refused(scope, format!("missing {name}")));
+    }
+    // The defect itself: the episode must reach a second attempt.  Before
+    // E1-33 the CLI exited on attempt 1.
+    let count = evidence.attempts.len();
+    if count < 2 || evidence.attempts != (1..=count as u64).collect::<Vec<_>>() {
+        return Err(refused(
+            scope,
+            format!(
+                "the episode ended without a further attempt: attempts={:?}",
+                evidence.attempts
+            ),
+        ));
+    }
+    if count > usize::from(MAX_RECOVERY_ATTEMPTS)
+        || evidence.attempt_starts_ms.len() != count
+        || evidence.attempt_deadlines_ms.len() != count
+    {
+        return Err(refused(
+            scope,
+            "attempt metadata outside the protocol bound",
+        ));
+    }
+    let Some(episode_deadline_ms) = evidence.episode_deadline_ms else {
+        return Err(refused(scope, "no immutable episode deadline"));
+    };
+    let first_start = evidence.attempt_starts_ms[0];
+    if episode_deadline_ms <= first_start
+        || episode_deadline_ms - first_start > DEFAULT_RECOVERY_TIMEOUT_MS
+    {
+        return Err(refused(scope, "episode deadline is not one bounded budget"));
+    }
+    let window = evidence.unattached_window_ms;
+    if window == 0 || window != unattached_recovery_window_ms(DEFAULT_RECOVERY_TIMEOUT_MS) {
+        return Err(refused(scope, "unexpected unattached-candidate window"));
+    }
+    for index in 0..count {
+        let start = evidence.attempt_starts_ms[index];
+        let deadline = evidence.attempt_deadlines_ms[index];
+        if deadline <= start || deadline > episode_deadline_ms {
+            return Err(refused(
+                scope,
+                format!("attempt {} deadline is outside the episode", index + 1),
+            ));
+        }
+        if index > 0 {
+            // Backoff: an unattached candidate is given its whole window
+            // before the next attempt, and the next attempt is not late.
+            let gap = start.saturating_sub(evidence.attempt_starts_ms[index - 1]);
+            if gap.saturating_add(WINDOW_SLACK_MS) < window || gap > window + WINDOW_SLACK_MS {
+                return Err(refused(
+                    scope,
+                    format!(
+                        "attempt {} started {gap} ms after its predecessor; the window is {window} ms",
+                        index + 1
+                    ),
+                ));
+            }
+        }
+    }
+    if evidence.fanout_accepted != 2 + count as u64
+        || evidence.fanout_accepted_after_quiet_window != evidence.fanout_accepted
+    {
+        return Err(refused(
+            scope,
+            format!(
+                "the fanout accepted {} sockets ({} after the quiet window) for {count} attempts; expected control, data and one per attempt",
+                evidence.fanout_accepted, evidence.fanout_accepted_after_quiet_window
+            ),
+        ));
+    }
+    match mode {
+        Mode::ReleasedMidEpisode => {
+            let recovered = [
+                ("outcome", evidence.outcome == "recovered_same_session"),
+                ("cut released", evidence.cut_released),
+                (
+                    "cut held through the whole first attempt",
+                    evidence.cut_held_ms.saturating_add(WINDOW_SLACK_MS)
+                        >= evidence.detection_ms.saturating_add(window),
+                ),
+                (
+                    "recovered on the last reported attempt",
+                    evidence.recovered_attempt == Some(count as u64),
+                ),
+                (
+                    "fenced successor generation",
+                    evidence
+                        .recovered_generation
+                        .is_some_and(|generation| generation > evidence.fault_generation)
+                        && evidence.reset_reason == Some("fenced_successor_activated"),
+                ),
+                ("same control socket", evidence.same_control_socket),
+                ("stream survived", evidence.stream_survived),
+                (
+                    "no exit and no diagnostic",
+                    evidence.exit_code.is_none()
+                        && evidence.failure_code.is_none()
+                        && evidence.owner_terminal_reason.is_none()
+                        && !evidence.catalog_owner_released,
+                ),
+                (
+                    "cursors never rewound",
+                    evidence
+                        .cursors_after
+                        .is_some_and(|after| after.never_rewound_from(&evidence.cursors_before)),
+                ),
+                (
+                    "exactly one post-recovery dispatch",
+                    evidence.post_fault_dispatches == 2 && evidence.records_acknowledged == 2,
+                ),
+            ];
+            if let Some((name, false)) = recovered.into_iter().find(|(_, value)| !value) {
+                return Err(refused(
+                    scope,
+                    format!("not a same-session recovery: {name}"),
+                ));
+            }
+        }
+        Mode::HeldPastBudget => {
+            let budget_floor = window.saturating_mul(u64::from(MAX_RECOVERY_ATTEMPTS) - 1);
+            let exhausted = [
+                ("outcome", evidence.outcome == "retryable_exit"),
+                ("cut never released", !evidence.cut_released),
+                (
+                    "all three attempts",
+                    count == usize::from(MAX_RECOVERY_ATTEMPTS),
+                ),
+                (
+                    "published retryable exit status",
+                    evidence.exit_code == Some(RETRYABLE_EXIT_CODE),
+                ),
+                (
+                    "published retryable code",
+                    matches!(
+                        evidence.failure_code.as_deref(),
+                        Some("TRANSPORT_ERROR" | "SESSION_CLOSED")
+                    ) && evidence.failure_retryable == Some(true),
+                ),
+                (
+                    "retained-recovery diagnostic naming the data-carrier trigger",
+                    evidence.failure_detail.as_deref().is_some_and(|detail| {
+                        detail.starts_with("retained recovery failed: ")
+                            && detail.contains("recovery_trigger=data_")
+                    }),
+                ),
+                (
+                    "budget used through the final attempt and not exceeded",
+                    evidence.exit_after_first_attempt_ms.is_some_and(|elapsed| {
+                        elapsed >= budget_floor
+                            && elapsed <= DEFAULT_RECOVERY_TIMEOUT_MS + WINDOW_SLACK_MS
+                    }),
+                ),
+                (
+                    "owner ended the session with a typed reason",
+                    matches!(
+                        evidence.owner_terminal_reason.as_deref(),
+                        Some("ROTATION_DEADLINE_EXPIRED" | "CONTROL_CLOSED")
+                    ),
+                ),
+                ("catalog owner released", evidence.catalog_owner_released),
+                (
+                    "no recovered identity",
+                    evidence.recovered_attempt.is_none()
+                        && evidence.recovered_generation.is_none()
+                        && evidence.reset_reason.is_none(),
+                ),
+                (
+                    "in-flight record failed explicitly",
+                    evidence.in_flight_record_failed_explicitly == Some(true),
+                ),
+                (
+                    "nothing dispatched after the fault",
+                    evidence.post_fault_dispatches == evidence.pre_fault_dispatches
+                        && evidence.records_acknowledged == 1,
+                ),
+            ];
+            if let Some((name, false)) = exhausted.into_iter().find(|(_, value)| !value) {
+                return Err(refused(
+                    scope,
+                    format!("not a budget-exhausted retryable exit: {name}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_held_cut_recovery_evidence(evidence: &HeldCutRecoveryEvidence) -> Result<()> {
+    validate_held_cut_episode_evidence(&evidence.released)?;
+    validate_held_cut_episode_evidence(&evidence.held)?;
+    if evidence.released.scope != "released_mid_episode"
+        || evidence.held.scope != "held_past_budget"
+    {
+        return Err(refused("gate", "both episode scopes are required"));
+    }
+    Ok(())
+}
+
+struct Failure {
+    code: String,
+    retryable: Option<bool>,
+    detail: String,
+}
+
+/// The CLI's final `connect` failure event after `stdout_offset`.  The code
+/// and the closed-vocabulary message are surfaced; nothing else is.
+fn parse_failure(process: &ManagedProcess, stdout_offset: usize) -> Option<Failure> {
+    let stdout = process.stdout();
+    let output = stdout.get(stdout_offset..)?;
+    let mut found = None;
+    for line in output.split(|byte| *byte == b'\n') {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        if value.get("command").and_then(serde_json::Value::as_str) != Some("connect")
+            || value.get("ok").and_then(serde_json::Value::as_bool) != Some(false)
+        {
+            continue;
+        }
+        let Some(error) = value.get("error") else {
+            continue;
+        };
+        found = Some(Failure {
+            code: error
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            retryable: error.get("retryable").and_then(serde_json::Value::as_bool),
+            detail: error
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .chars()
+                .filter(|character| character.is_ascii_graphic() || *character == ' ')
+                .take(256)
+                .collect(),
+        });
+    }
+    found
+}
+
+fn cli_context(process: &ManagedProcess) -> String {
+    let failure = parse_failure(process, 0);
+    let last = parse_statuses_from(process, 0)
+        .ok()
+        .and_then(|statuses| statuses.into_iter().last());
+    format!(
+        "cli_failure=[{}] cli_last_status=[{}]",
+        failure.map_or_else(
+            || "none".to_owned(),
+            |failure| format!("{} {}", failure.code, failure.detail)
+        ),
+        last.map_or_else(
+            || "none".to_owned(),
+            |status| format!(
+                "phase={} generation={} recovery_attempt={:?}",
+                status.phase, status.generation, status.recovery_attempt
+            )
+        ),
+    )
+}
+
+fn cursors(session: &RelaySessionSnapshot, stream_id: u64) -> Option<HeldCutCursors> {
+    session
+        .streams
+        .iter()
+        .find(|stream| stream.stream_id == stream_id && !stream.terminal)
+        .map(|stream| HeldCutCursors {
+            last_emitted_relay_to_connector: stream.last_emitted_relay_to_connector,
+            peer_acked_relay_to_connector: stream.peer_acked_relay_to_connector,
+            recv_contiguous_connector_to_relay: stream.recv_contiguous_connector_to_relay,
+            delivered_contiguous_connector_to_relay: stream.delivered_contiguous_connector_to_relay,
+        })
+}
+
+/// Wait until the connector reports `attempt`, sampling the owner while it
+/// waits: no recovery candidate may ever be a second socket at the owner
+/// while the cut is held.  Returns the status and whether that held.
+async fn wait_for_attempt(
+    cluster: &ProductionCluster,
+    process: &mut ManagedProcess,
+    stdout_offset: usize,
+    attempt: u64,
+    deadline: Instant,
+) -> Result<(CliStatus, bool)> {
+    let mut never_attached = true;
+    loop {
+        if let Some(status) = parse_statuses_from(process, stdout_offset)?
+            .into_iter()
+            .rfind(|status| status.recovery_attempt == Some(attempt))
+        {
+            return Ok((status, never_attached));
+        }
+        if let Ok(snapshot) = relay_snapshot_until(cluster, OWNER_NODE, deadline).await
+            && snapshot
+                .sessions
+                .iter()
+                .any(|session| session.phase == "recovering" && session.sockets > 1)
+        {
+            never_attached = false;
+        }
+        if let Some(exit) = process.try_wait()? {
+            return Err(HarnessError::Process(format!(
+                "the CLI exited before recovery attempt {attempt} was reported ({exit})"
+            )));
+        }
+        if Instant::now() >= deadline {
+            return Err(HarnessError::Timeout(format!(
+                "recovery attempt {attempt} was not reported within its bound"
+            )));
+        }
+        sleep(POLL).await;
+    }
+}
+
+async fn owner_released(
+    cluster: &ProductionCluster,
+    tenant_id: uuid::Uuid,
+    device_id: uuid::Uuid,
+    session_id: &str,
+) -> Result<bool> {
+    let owner = cluster
+        .catalog
+        .current_owner(tenant_id, device_id, Utc::now())
+        .await
+        .map_err(|error| HarnessError::Redis(format!("E1-33 catalog owner sample: {error}")))?;
+    Ok(owner.is_none_or(|claim| claim.token.session_id != session_id))
+}
+
+async fn run_episode(
+    cluster: &mut ProductionCluster,
+    harness: &RunningHarness,
+    mode: Mode,
+) -> Result<HeldCutEpisodeEvidence> {
+    let started = Instant::now();
+    let deadline = started + EPISODE_TIMEOUT;
+    if cluster.relays.len() != 3 {
+        return Err(refused(mode.scope(), "the fixture requires three relays"));
+    }
+    cluster.wait_for_peer_readiness(STARTUP_TIMEOUT).await?;
+    let device = harness
+        .topology
+        .devices_a
+        .first()
+        .ok_or_else(|| HarnessError::InvalidInput("E1-33 held-cut device is missing".into()))?;
+    let service_id = *harness
+        .topology
+        .service_ids
+        .get(&device.id)
+        .ok_or_else(|| HarnessError::InvalidInput("E1-33 held-cut service is missing".into()))?;
+    let canary = format!("e1-33-held-cut:{}:{}", mode.scope(), device.id);
+    let profile_root = tempdir().map_err(HarnessError::Io)?;
+    let mut profile = super::write_device_profile(
+        profile_root.path(),
+        device.id,
+        service_id,
+        &canary,
+        cluster.device_fanout.local_addr(),
+        &device.certificate.certificate_pem,
+        &device.certificate.private_key_pem,
+        &harness.pki.server_ca.certificate_pem,
+    )?;
+    profile.config.rotation = EPISODE_ROTATION;
+    profile
+        .config
+        .validate()
+        .map_err(|error| HarnessError::InvalidInput(format!("E1-33 held-cut profile: {error}")))?;
+    let mut config_text = fs::read_to_string(&profile.config_path).map_err(HarnessError::Io)?;
+    config_text.push_str(&format!(
+        "\n[rotation]\ninterval_seconds = {}\nhandshake_timeout_seconds = {}\noverlap_seconds = {}\n",
+        EPISODE_ROTATION.interval_seconds,
+        EPISODE_ROTATION.handshake_timeout_seconds,
+        EPISODE_ROTATION.overlap_seconds
+    ));
+    fs::write(&profile.config_path, config_text).map_err(HarnessError::Io)?;
+    let token = harness.oidc.issue_with(
+        &harness.topology.consumers_a[0].name,
+        OidcTokenOptions {
+            expires_in: Duration::from_secs(180),
+            ..OidcTokenOptions::default()
+        },
+    )?;
+    // The consumer connects to the owner itself, so its stream does not
+    // cross the path that is about to be cut and can be followed through the
+    // whole episode.  The device's data socket still rides a non-owner
+    // ingress, which is the subject.
+    let owner_consumer_addr = cluster.relay(OWNER_NODE)?.consumer_addr()?;
+    let (mut process, mut stream) = start_cli_smoke(
+        harness,
+        cluster.device_fanout.local_addr(),
+        owner_consumer_addr,
+        &profile,
+        &token,
+        device.id,
+        service_id,
+    )
+    .await?;
+    let process_pid = process.id();
+    let scenario = drive_episode(DriveContext {
+        cluster,
+        process: &mut process,
+        stream: &mut stream,
+        mode,
+        tenant_id: device.tenant_id,
+        device_id: device.id,
+        canary: &canary,
+        started,
+        deadline,
+    })
+    .await
+    .map_err(|error| HarnessError::Process(format!("{error}; {}", cli_context(&process))));
+    // Restore the path whatever happened, so cleanup runs on a whole cluster.
+    let _ = cluster.set_peer_path_drop(OWNER_NODE, false);
+    let cli_pid_stable = process.id().is_none_or(|pid| Some(pid) == process_pid);
+    let cleanup_deadline = Instant::now() + CLEANUP_TIMEOUT;
+    let stream_cleanup = timeout_at(
+        tokio::time::Instant::from_std(cleanup_deadline),
+        stream.close(),
+    )
+    .await;
+    let process_cleanup = shutdown_cli(process, cleanup_deadline).await;
+    let mut evidence = scenario?;
+    // A consumer stream whose session already ended may refuse an orderly
+    // close; only a close that does not return is a cleanup failure.
+    if stream_cleanup.is_err() {
+        return Err(refused(mode.scope(), "consumer stream cleanup timed out"));
+    }
+    process_cleanup
+        .map_err(|error| refused(mode.scope(), format!("CLI cleanup failed: {error}")))?;
+    evidence.cli_pid_stable = evidence.cli_pid_stable && cli_pid_stable;
+    evidence.cleanup_joined = true;
+    evidence.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(evidence)
+}
+
+struct DriveContext<'a> {
+    cluster: &'a mut ProductionCluster,
+    process: &'a mut ManagedProcess,
+    stream: &'a mut ConsumerStream,
+    mode: Mode,
+    tenant_id: uuid::Uuid,
+    device_id: uuid::Uuid,
+    canary: &'a str,
+    started: Instant,
+    deadline: Instant,
+}
+
+async fn drive_episode(context: DriveContext<'_>) -> Result<HeldCutEpisodeEvidence> {
+    let DriveContext {
+        cluster,
+        process,
+        stream,
+        mode,
+        tenant_id,
+        device_id,
+        canary,
+        started,
+        deadline,
+    } = context;
+    let scope = mode.scope();
+    let process_pid = process.id();
+    let initial = wait_for_status(process, deadline).await?;
+    if initial.phase != "active" || initial.rotations_completed != 0 || initial.generation == 0 {
+        return Err(refused(scope, "the CLI did not start active and unrotated"));
+    }
+    assert_recovery_metadata_clear(&initial, "initial")?;
+    let owner = cluster
+        .catalog
+        .current_owner(tenant_id, device_id, Utc::now())
+        .await
+        .map_err(|error| HarnessError::Redis(format!("E1-33 owner read: {error}")))?
+        .ok_or_else(|| refused(scope, "the owner claim is missing"))?;
+    if owner.token.node_id != OWNER_NODE || owner.token.session_id != initial.session_id {
+        return Err(refused(
+            scope,
+            format!("the session is owned by {}", owner.token.node_id),
+        ));
+    }
+    let owner_device_addr = cluster
+        .relay(OWNER_NODE)?
+        .running
+        .as_ref()
+        .map(|running| running.device_addr)
+        .ok_or_else(|| refused(scope, "the owner has no device listener"))?;
+    let routes = cluster.device_fanout.diagnostics();
+    let data_route_through_non_owner = routes.accepted == 2
+        && routes
+            .open
+            .iter()
+            .any(|route| route.index == 0 && route.target == owner_device_addr)
+        && routes
+            .open
+            .iter()
+            .any(|route| route.index == 1 && route.target != owner_device_addr);
+    if !data_route_through_non_owner {
+        return Err(refused(
+            scope,
+            "the device is not attached as control-on-owner, data-through-ingress",
+        ));
+    }
+
+    // One ordered record before the fault, and the stream's cursors.
+    send_record(stream, 0, canary.as_bytes(), deadline).await?;
+    let mut records_acknowledged = 1_u64;
+    let before = relay_snapshot_until(cluster, OWNER_NODE, deadline).await?;
+    let pre_fault_dispatches = before.lifetime_application_dispatches;
+    let before_session = session_for_status(before, &initial, device_id)?;
+    let live_streams = before_session
+        .streams
+        .iter()
+        .filter(|stream| !stream.terminal)
+        .map(|stream| stream.stream_id)
+        .collect::<Vec<_>>();
+    let [stream_id] = live_streams[..] else {
+        return Err(refused(scope, "expected exactly one admitted stream"));
+    };
+    let cursors_before = cursors(&before_session, stream_id)
+        .ok_or_else(|| refused(scope, "the admitted stream has no cursors"))?;
+
+    // The fixture's membership records live 60 seconds and no re-signer runs
+    // here; refresh them so a lapsing membership cannot decide the episode.
+    cluster.resign_membership_now().await?;
+    cluster.wait_for_peer_readiness(STARTUP_TIMEOUT).await?;
+
+    // The fault: every packet to the owner's peer endpoint is dropped.
+    let fault_stdout_offset = process.stdout().len();
+    cluster.set_peer_path_drop(OWNER_NODE, true)?;
+    let cut_at = Instant::now();
+    let (first, mut never_attached) = wait_for_attempt(
+        cluster,
+        process,
+        fault_stdout_offset,
+        1,
+        deadline.min(cut_at + DETECTION_BOUND),
+    )
+    .await?;
+    let first_attempt_at = Instant::now();
+    let detection_ms = u64::try_from(cut_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let outcome_deadline = deadline.min(first_attempt_at + OUTCOME_BOUND);
+    let window_ms = unattached_recovery_window_ms(DEFAULT_RECOVERY_TIMEOUT_MS);
+
+    // The red-before point: the episode must go on to attempt 2.
+    let (_second, held) =
+        wait_for_attempt(cluster, process, fault_stdout_offset, 2, outcome_deadline).await?;
+    never_attached &= held;
+
+    let mut evidence = HeldCutEpisodeEvidence {
+        scope,
+        relay_count: cluster.relays.len(),
+        data_route_through_non_owner,
+        session_id: initial.session_id.clone(),
+        epoch: initial.epoch,
+        stream_id,
+        fault_generation: initial.generation,
+        detection_ms,
+        cut_held_ms: 0,
+        cut_released: false,
+        attempts: Vec::new(),
+        attempt_starts_ms: Vec::new(),
+        attempt_deadlines_ms: Vec::new(),
+        episode_deadline_ms: first.recovery_episode_deadline_ms,
+        unattached_window_ms: window_ms,
+        failed_candidates_never_attached: false,
+        outcome: "undetermined",
+        recovered_attempt: None,
+        recovered_generation: None,
+        reset_reason: None,
+        same_control_socket: false,
+        stream_survived: false,
+        cursors_before,
+        cursors_after: None,
+        exit_code: None,
+        failure_code: None,
+        failure_retryable: None,
+        failure_detail: None,
+        exit_after_first_attempt_ms: None,
+        owner_terminal_reason: None,
+        catalog_owner_released: false,
+        in_flight_record_failed_explicitly: None,
+        pre_fault_dispatches,
+        post_fault_dispatches: pre_fault_dispatches,
+        records_acknowledged,
+        fanout_accepted: 0,
+        fanout_accepted_after_quiet_window: 0,
+        cli_pid_stable: false,
+        cleanup_joined: false,
+        elapsed_ms: 0,
+    };
+    let recovery: RecoveryStatusEvidence;
+    match mode {
+        Mode::ReleasedMidEpisode => {
+            // Attempt 2 is reported: the cut has been held through the whole
+            // first attempt.  Release it and let the product recover.
+            cluster.set_peer_path_drop(OWNER_NODE, false)?;
+            evidence.cut_held_ms = u64::try_from(cut_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            evidence.cut_released = true;
+            let (status, session) = loop {
+                if let Some(status) = latest_status(process, &initial)?
+                    && status.phase == "active"
+                    && status.generation > initial.generation
+                    && status.recovery_reset_reason == Some("fenced_successor_activated")
+                {
+                    let snapshot =
+                        relay_snapshot_until(cluster, OWNER_NODE, outcome_deadline).await?;
+                    if let Ok(session) = session_for_status(snapshot, &status, device_id)
+                        && session.phase == "active"
+                        && session.candidate_generation.is_none()
+                        && session.active_generation == status.generation
+                        && session.active_connection_id == status.active_connection_id
+                    {
+                        break (status, session);
+                    }
+                }
+                if let Some(exit) = process.try_wait()? {
+                    return Err(refused(
+                        scope,
+                        format!("the CLI exited instead of recovering ({exit})"),
+                    ));
+                }
+                if Instant::now() >= outcome_deadline {
+                    return Err(HarnessError::Timeout(format!(
+                        "E1-33 held-cut {scope}: the session did not recover within the episode bound"
+                    )));
+                }
+                sleep(POLL).await;
+            };
+            recovery = collect_recovery_status_evidence(process, fault_stdout_offset, &initial)?;
+            evidence.outcome = "recovered_same_session";
+            evidence.recovered_attempt = status.recovery_attempt;
+            evidence.recovered_generation = Some(status.generation);
+            evidence.reset_reason = status.recovery_reset_reason;
+            evidence.same_control_socket = status.session_id == initial.session_id
+                && status.epoch == initial.epoch
+                && status.control_local_addr == initial.control_local_addr;
+            evidence.stream_survived = cursors(&session, stream_id).is_some();
+            // The same stream carries the next record, exactly once.
+            send_record(stream, 1, canary.as_bytes(), outcome_deadline).await?;
+            records_acknowledged += 1;
+            let after = relay_snapshot_until(cluster, OWNER_NODE, outcome_deadline).await?;
+            evidence.post_fault_dispatches = after.lifetime_application_dispatches;
+            let after_session = session_for_status(after, &status, device_id)?;
+            evidence.cursors_after = cursors(&after_session, stream_id);
+            if process.try_wait()?.is_some() {
+                return Err(refused(scope, "the CLI exited after recovering"));
+            }
+            evidence.catalog_owner_released =
+                owner_released(cluster, tenant_id, device_id, &initial.session_id).await?;
+        }
+        Mode::HeldPastBudget => {
+            let (_third, held) = wait_for_attempt(
+                cluster,
+                process,
+                fault_stdout_offset,
+                u64::from(MAX_RECOVERY_ATTEMPTS),
+                outcome_deadline,
+            )
+            .await?;
+            never_attached &= held;
+            // A record put in flight while the session is recovering.  It
+            // must end in an explicit failure once the session ends, never a
+            // silent hang and never a dispatch.
+            let in_flight_payload = b"e1-33-held-cut-in-flight".to_vec();
+            let in_flight = async {
+                timeout_at(
+                    tokio::time::Instant::from_std(outcome_deadline + EXPLICIT_OUTCOME_BOUND),
+                    stream.round_trip(&in_flight_payload, canary.as_bytes()),
+                )
+                .await
+            };
+            let exit = async {
+                loop {
+                    if let Some(exit) = process.try_wait()? {
+                        return Ok::<_, HarnessError>(exit);
+                    }
+                    if Instant::now() >= outcome_deadline {
+                        return Err(HarnessError::Timeout(format!(
+                            "E1-33 held-cut {scope}: the CLI did not exit within the episode bound"
+                        )));
+                    }
+                    sleep(POLL).await;
+                }
+            };
+            let (in_flight, exit) = tokio::join!(in_flight, exit);
+            let exit = exit?;
+            evidence.exit_after_first_attempt_ms =
+                Some(u64::try_from(first_attempt_at.elapsed().as_millis()).unwrap_or(u64::MAX));
+            evidence.cut_held_ms = u64::try_from(cut_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            // Only the product ending the exchange counts as explicit: the
+            // harness's own exchange timeout and this bound do not.
+            evidence.in_flight_record_failed_explicitly = Some(matches!(
+                &in_flight,
+                Ok(Err(error)) if !matches!(error, HarnessError::Timeout(_))
+            ));
+            if matches!(in_flight, Ok(Ok(()))) {
+                records_acknowledged += 1;
+            }
+            evidence.exit_code = exit.code();
+            if let Some(failure) = parse_failure(process, fault_stdout_offset) {
+                evidence.failure_code = Some(failure.code);
+                evidence.failure_retryable = failure.retryable;
+                evidence.failure_detail = Some(failure.detail);
+            }
+            recovery = collect_recovery_status_evidence(process, fault_stdout_offset, &initial)?;
+            evidence.outcome = "retryable_exit";
+            // Owner-side terminal observation and release.
+            loop {
+                let snapshot = relay_snapshot_until(cluster, OWNER_NODE, outcome_deadline).await?;
+                let live = snapshot.sessions.iter().any(|session| {
+                    session.session_id == initial.session_id && session.epoch == initial.epoch
+                });
+                let reason = snapshot
+                    .session_terminal_events
+                    .iter()
+                    .rev()
+                    .find(|event| {
+                        event.session_id == initial.session_id && event.epoch == initial.epoch
+                    })
+                    .map(|event| event.reason.to_owned());
+                let released =
+                    owner_released(cluster, tenant_id, device_id, &initial.session_id).await?;
+                if !live && reason.is_some() && released {
+                    evidence.owner_terminal_reason = reason;
+                    evidence.catalog_owner_released = true;
+                    evidence.post_fault_dispatches = snapshot.lifetime_application_dispatches;
+                    break;
+                }
+                if Instant::now() >= outcome_deadline + EXPLICIT_OUTCOME_BOUND {
+                    return Err(HarnessError::Timeout(format!(
+                        "E1-33 held-cut {scope}: the owner did not record the session's end"
+                    )));
+                }
+                sleep(POLL).await;
+            }
+        }
+    }
+    evidence.records_acknowledged = records_acknowledged;
+    evidence.attempts = recovery.attempts;
+    evidence.attempt_starts_ms = recovery.attempt_starts_ms;
+    evidence.attempt_deadlines_ms = recovery.attempt_deadlines_ms;
+    evidence.episode_deadline_ms = recovery.episode_deadline_ms;
+    evidence.failed_candidates_never_attached = never_attached;
+    // No reconnect storm: control, data and one socket per attempt.
+    evidence.fanout_accepted = cluster.device_fanout.diagnostics().accepted;
+    sleep(RECONNECT_QUIET_WINDOW).await;
+    evidence.fanout_accepted_after_quiet_window = cluster.device_fanout.diagnostics().accepted;
+    evidence.cli_pid_stable = process.id().is_none_or(|pid| Some(pid) == process_pid);
+    evidence.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(evidence)
+}
+
+async fn run_episode_on_fresh_cluster(mode: Mode) -> Result<HeldCutEpisodeEvidence> {
+    let options = HarnessOptions::from_env()?
+        .rotation(EPISODE_ROTATION)
+        .shared_device_uuid(true);
+    let mut harness = timeout(STARTUP_TIMEOUT, Harness::start(options))
+        .await
+        .map_err(|_| {
+            HarnessError::Timeout(format!("E1-33 held-cut {} harness startup", mode.scope()))
+        })??;
+    let mut cluster = match ProductionCluster::start(&mut harness).await {
+        Ok(cluster) => cluster,
+        Err(error) => {
+            let _ = harness.shutdown().await;
+            return Err(error);
+        }
+    };
+    let episode = run_episode(&mut cluster, &harness, mode).await;
+    let cleanup_deadline = Instant::now() + CLEANUP_TIMEOUT;
+    let cluster_cleanup = shutdown_cluster(cluster, cleanup_deadline).await;
+    let harness_cleanup = harness.shutdown().await;
+    let evidence = episode?;
+    cluster_cleanup?;
+    harness_cleanup?;
+    validate_held_cut_episode_evidence(&evidence)?;
+    Ok(evidence)
+}
+
+/// Run both held-cut episodes on fresh clusters.
+pub async fn verify() -> Result<HeldCutRecoveryEvidence> {
+    let started = Instant::now();
+    let released = run_episode_on_fresh_cluster(Mode::ReleasedMidEpisode).await?;
+    let held = run_episode_on_fresh_cluster(Mode::HeldPastBudget).await?;
+    let evidence = HeldCutRecoveryEvidence {
+        released,
+        held,
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    };
+    validate_held_cut_recovery_evidence(&evidence)?;
+    Ok(evidence)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cursors(value: u64) -> HeldCutCursors {
+        HeldCutCursors {
+            last_emitted_relay_to_connector: value,
+            peer_acked_relay_to_connector: value,
+            recv_contiguous_connector_to_relay: value,
+            delivered_contiguous_connector_to_relay: value,
+        }
+    }
+
+    fn released() -> HeldCutEpisodeEvidence {
+        HeldCutEpisodeEvidence {
+            scope: "released_mid_episode",
+            relay_count: 3,
+            data_route_through_non_owner: true,
+            session_id: "session".to_owned(),
+            epoch: 1,
+            stream_id: 1,
+            fault_generation: 1,
+            detection_ms: 10_000,
+            cut_held_ms: 20_100,
+            cut_released: true,
+            attempts: vec![1, 2, 3],
+            attempt_starts_ms: vec![100_000, 110_050, 120_100],
+            attempt_deadlines_ms: vec![102_000, 112_050, 122_100],
+            episode_deadline_ms: Some(130_000),
+            unattached_window_ms: 10_000,
+            failed_candidates_never_attached: true,
+            outcome: "recovered_same_session",
+            recovered_attempt: Some(3),
+            recovered_generation: Some(4),
+            reset_reason: Some("fenced_successor_activated"),
+            same_control_socket: true,
+            stream_survived: true,
+            cursors_before: cursors(1),
+            cursors_after: Some(cursors(2)),
+            exit_code: None,
+            failure_code: None,
+            failure_retryable: None,
+            failure_detail: None,
+            exit_after_first_attempt_ms: None,
+            owner_terminal_reason: None,
+            catalog_owner_released: false,
+            in_flight_record_failed_explicitly: None,
+            pre_fault_dispatches: 1,
+            post_fault_dispatches: 2,
+            records_acknowledged: 2,
+            fanout_accepted: 5,
+            fanout_accepted_after_quiet_window: 5,
+            cli_pid_stable: true,
+            cleanup_joined: true,
+            elapsed_ms: 40_000,
+        }
+    }
+
+    fn held() -> HeldCutEpisodeEvidence {
+        HeldCutEpisodeEvidence {
+            scope: "held_past_budget",
+            cut_held_ms: 32_000,
+            cut_released: false,
+            outcome: "retryable_exit",
+            recovered_attempt: None,
+            recovered_generation: None,
+            reset_reason: None,
+            same_control_socket: false,
+            stream_survived: false,
+            cursors_after: None,
+            exit_code: Some(RETRYABLE_EXIT_CODE),
+            failure_code: Some("TRANSPORT_ERROR".to_owned()),
+            failure_retryable: Some(true),
+            failure_detail: Some(
+                "retained recovery failed: control socket closed during retained recovery; recovery_trigger=data_reader_closed; recovery_role=active; recovery_generation=1; recovery_attempt=3"
+                    .to_owned(),
+            ),
+            exit_after_first_attempt_ms: Some(22_400),
+            owner_terminal_reason: Some("ROTATION_DEADLINE_EXPIRED".to_owned()),
+            catalog_owner_released: true,
+            in_flight_record_failed_explicitly: Some(true),
+            post_fault_dispatches: 1,
+            records_acknowledged: 1,
+            ..released()
+        }
+    }
+
+    fn refusal(evidence: &HeldCutEpisodeEvidence) -> String {
+        validate_held_cut_episode_evidence(evidence)
+            .expect_err("the mutated evidence must be refused")
+            .to_string()
+    }
+
+    #[test]
+    fn complete_evidence_is_accepted() {
+        validate_held_cut_episode_evidence(&released()).expect("released episode");
+        validate_held_cut_episode_evidence(&held()).expect("held episode");
+        validate_held_cut_recovery_evidence(&HeldCutRecoveryEvidence {
+            released: released(),
+            held: held(),
+            elapsed_ms: 1,
+        })
+        .expect("both episodes");
+    }
+
+    /// The observed defect, exactly: the episode ended on attempt 1.
+    #[test]
+    fn an_episode_that_ended_on_attempt_one_is_refused() {
+        for mut evidence in [released(), held()] {
+            evidence.attempts = vec![1];
+            evidence.attempt_starts_ms.truncate(1);
+            evidence.attempt_deadlines_ms.truncate(1);
+            evidence.fanout_accepted = 3;
+            evidence.fanout_accepted_after_quiet_window = 3;
+            assert!(refusal(&evidence).contains("ended without a further attempt"));
+        }
+    }
+
+    #[test]
+    fn attempts_without_the_window_between_them_are_refused() {
+        let mut early = released();
+        early.attempt_starts_ms = vec![100_000, 100_100, 100_300];
+        early.attempt_deadlines_ms = vec![102_000, 102_100, 102_300];
+        assert!(refusal(&early).contains("the window is 10000 ms"));
+        let mut late = released();
+        late.attempt_starts_ms[2] = 124_000;
+        late.attempt_deadlines_ms[2] = 126_000;
+        assert!(refusal(&late).contains("the window is 10000 ms"));
+        let mut moved = released();
+        moved.attempt_deadlines_ms[2] = 130_001;
+        assert!(refusal(&moved).contains("outside the episode"));
+    }
+
+    #[test]
+    fn a_released_cut_must_recover_the_same_session_exactly_once() {
+        type Mutation = fn(&mut HeldCutEpisodeEvidence);
+        let cases: [(Mutation, &str); 8] = [
+            (|evidence| evidence.exit_code = Some(4), "no exit"),
+            (
+                |evidence| evidence.same_control_socket = false,
+                "same control socket",
+            ),
+            (
+                |evidence| evidence.stream_survived = false,
+                "stream survived",
+            ),
+            (|evidence| evidence.post_fault_dispatches = 3, "exactly one"),
+            (|evidence| evidence.post_fault_dispatches = 1, "exactly one"),
+            (
+                |evidence| evidence.cursors_after = Some(cursors(0)),
+                "never rewound",
+            ),
+            (
+                |evidence| evidence.recovered_generation = Some(1),
+                "fenced successor",
+            ),
+            (
+                |evidence| evidence.cut_held_ms = 11_000,
+                "whole first attempt",
+            ),
+        ];
+        for (mutate, expected) in cases {
+            let mut evidence = released();
+            mutate(&mut evidence);
+            let message = refusal(&evidence);
+            assert!(message.contains(expected), "{message} lacks {expected}");
+        }
+    }
+
+    #[test]
+    fn a_held_cut_must_exhaust_the_budget_and_exit_retryable() {
+        type Mutation = fn(&mut HeldCutEpisodeEvidence);
+        let cases: [(Mutation, &str); 9] = [
+            (|evidence| evidence.exit_code = Some(3), "exit status"),
+            (
+                |evidence| evidence.failure_retryable = Some(false),
+                "retryable code",
+            ),
+            (
+                |evidence| evidence.failure_code = Some("CREDENTIAL_ERROR".to_owned()),
+                "retryable code",
+            ),
+            (
+                |evidence| evidence.exit_after_first_attempt_ms = Some(2_000),
+                "budget used",
+            ),
+            (
+                |evidence| evidence.exit_after_first_attempt_ms = Some(40_000),
+                "budget used",
+            ),
+            (
+                |evidence| evidence.in_flight_record_failed_explicitly = Some(false),
+                "in-flight record",
+            ),
+            (
+                |evidence| evidence.post_fault_dispatches = 2,
+                "nothing dispatched",
+            ),
+            (
+                |evidence| evidence.catalog_owner_released = false,
+                "owner released",
+            ),
+            (
+                |evidence| evidence.owner_terminal_reason = Some("PROTOCOL_ERROR".to_owned()),
+                "typed reason",
+            ),
+        ];
+        for (mutate, expected) in cases {
+            let mut evidence = held();
+            mutate(&mut evidence);
+            let message = refusal(&evidence);
+            assert!(message.contains(expected), "{message} lacks {expected}");
+        }
+        let mut two = held();
+        two.attempts = vec![1, 2];
+        two.attempt_starts_ms.truncate(2);
+        two.attempt_deadlines_ms.truncate(2);
+        two.fanout_accepted = 4;
+        two.fanout_accepted_after_quiet_window = 4;
+        assert!(refusal(&two).contains("all three attempts"));
+    }
+
+    #[test]
+    fn an_extra_carrier_or_an_attached_candidate_is_refused() {
+        let mut storm = held();
+        storm.fanout_accepted_after_quiet_window = 6;
+        assert!(refusal(&storm).contains("the fanout accepted"));
+        let mut attached = released();
+        attached.failed_candidates_never_attached = false;
+        assert!(refusal(&attached).contains("never attached"));
+    }
+}
