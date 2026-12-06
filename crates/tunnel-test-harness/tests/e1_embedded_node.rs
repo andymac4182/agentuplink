@@ -16,7 +16,7 @@
 //!   client through `client-napi`, with its credentials in memory, proving
 //!   its key in protocol.
 //!
-//! The eight acceptance cases run in one scenario, in the order the comments
+//! The eight acceptance cases (and case 9, root discovery, E1-12) run in one scenario, in the order the comments
 //! in [`scenario`] number them, because they share the deployment and several
 //! depend on where earlier sockets landed.
 //!
@@ -771,7 +771,7 @@ async fn deploy(
         let config = write(
             &format!("{}.toml", node_fixture.node_id),
             format!(
-                "{embedded}\n\n[embedded]\nrelay_hostnames = [\"localhost\"]\npath_prefix = \"{PREFIX}\"\n"
+                "{embedded}\n\n[embedded]\nrelay_hostnames = [\"localhost\"]\npath_prefix = \"{PREFIX}\"\n\n[http_forward]\nprofiles = [\"mcp-2026-07-28\"]\n"
             )
             .as_bytes(),
         )?;
@@ -1509,6 +1509,52 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
         "e1: case 5 passed (owner host {} killed; fresh session {} owned by host {})",
         settled.0, fresh.1, fresh.0
     );
+
+    // Case 9 (E1-12): RFC 9728 puts the metadata for a resource under the
+    // prefix at the origin root, outside the prefix.  Every host hands that
+    // one path to its relay unauthenticated; the document names the resource
+    // with the prefix.  The unprefixed location stays the host's own.
+    let route = format!(
+        "/v1/devices/{}/services/{}/http/mcp",
+        deployment.device_fixture(0).id,
+        deployment.service(0)
+    );
+    for instance in 0..deployment.hosts.len() {
+        let (status, body) = deployment
+            .request(
+                "GET",
+                &format!("/.well-known/oauth-protected-resource{PREFIX}{route}"),
+                None,
+                Some(instance),
+                b"",
+            )
+            .await?;
+        require(
+            status == 200,
+            format!("case 9: root metadata via host {instance} answered {status}"),
+        )?;
+        let document: Value =
+            serde_json::from_slice(&body).map_err(|error| format!("case 9: metadata: {error}"))?;
+        let resource = document["resource"].as_str().unwrap_or_default();
+        require(
+            resource == format!("https://localhost{PREFIX}{route}"),
+            format!("case 9: host {instance} named the resource {resource:?}"),
+        )?;
+        let (status, _) = deployment
+            .request(
+                "GET",
+                &format!("/.well-known/oauth-protected-resource{route}"),
+                None,
+                Some(instance),
+                b"",
+            )
+            .await?;
+        require(
+            status == 404,
+            format!("case 9: the unprefixed location via host {instance} answered {status}"),
+        )?;
+    }
+    eprintln!("e1: case 9 passed (root discovery document served by every host)");
     let _ = deployment.hosts[settled.0].index;
     let _ = deployment.hosts[settled.0].port;
     let _ = &deployment.pki;

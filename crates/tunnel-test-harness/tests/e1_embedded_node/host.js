@@ -124,6 +124,12 @@ async function main() {
       relay.handleRequest(req, res).catch(() => res.destroy())
       return
     }
+    // RFC 9728 metadata for resources under the prefix lives at the origin
+    // root.  It is public: no login, no consumer token.
+    if (route.startsWith(`/.well-known/oauth-protected-resource${PREFIX}/`)) {
+      relay.handleRequest(req, res).catch(() => res.destroy())
+      return
+    }
     // The host's own routes.
     seen.ownRequests += 1
     if (route === '/app/hello') {
