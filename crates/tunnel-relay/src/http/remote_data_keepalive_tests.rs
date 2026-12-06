@@ -15,11 +15,12 @@
 //! `tests/e1_embedded_ingress.rs::an_idle_data_socket_is_pinged_and_a_pong_leaves_it_open`.
 //!
 //! The fixture's peer transport runs the production limits (60 s idle), not
-//! the other cleanup tests' three-second ones: a keepalive Ping and its Pong
-//! stop at the ingress and never cross the peer stream, so an idle forwarded
-//! data stream is silent on the mesh for the 20 s the first test measures.
-//! What that silence costs past the peer idle timeout is the ignored test at
-//! the end of this file.
+//! the other cleanup tests' three-second ones.  A keepalive Ping and its Pong
+//! stop at the ingress and never cross the peer stream; what crosses it while
+//! the device is idle is the ingress's empty `Keepalive` peer record and the
+//! owner's one-for-one answer, which keep each side's peer idle bound from
+//! running out.  The last test holds an idle socket past twice a shortened
+//! bound to show it.
 //!
 //! Every certificate and key is generated at test time.
 
@@ -340,23 +341,22 @@ async fn an_idle_forwarded_data_socket_is_pinged_and_a_pong_leaves_it_open() {
     split.shutdown().await;
 }
 
-/// A defect found while closing E1-13, kept failing and not fixed here.
+/// The device's Ping and Pong stop at the ingress, so an idle forwarded data
+/// stream carries no device record over the peer mesh, and both relays read
+/// that stream under the peer idle bound.  The ingress's `Keepalive` record
+/// and the owner's answer are what keep the carrier: without the first the
+/// owner times the carrier out at the bound (measured before the fix with a
+/// 14 s bound: Ping at 10.0 s answered, socket reset at 14.0 s, owner
+/// diagnostics `IngressReceive` / `TimedOut`), and without the second the
+/// ingress does.
 ///
-/// The keepalive stops at the ingress: `handle_remote_device_data` sends the
-/// Ping to the device and drops the Pong, so an idle forwarded data stream
-/// carries nothing over the peer mesh.  The owner's `handle_peer_device_data`
-/// reads that stream under the peer transport's idle timeout, so it times the
-/// carrier out and the ingress resets the device's socket, keepalive or not.
-/// Measured with a 14 s peer idle timeout: Ping at 10.0 s answered, socket
-/// reset at 14.0 s, owner diagnostics `IngressReceive` / `TimedOut`.
-///
-/// The idle timeout here is shortened only to keep the test short and inside
-/// the fixture's 30 s membership validity; production's is up to 60 s.
+/// The bound is shortened only to keep the test short and inside the
+/// fixture's 30 s membership validity; production's is up to 60 s.  The
+/// socket is held idle for more than twice the bound.
 #[tokio::test]
-#[ignore = "known defect (E1-13 follow-up): an idle forwarded data socket is reset at the peer idle timeout"]
 async fn an_idle_forwarded_data_socket_outlives_the_peer_idle_timeout() {
     const INTERVAL: Duration = DEVICE_CONTROL_PING_INTERVAL;
-    const PEER_IDLE: Duration = Duration::from_secs(14);
+    const PEER_IDLE: Duration = Duration::from_secs(12);
     let mut split = SplitIngress::start_with(
         "e1-13-peer-idle",
         PeerTransportLimits::default()
@@ -365,8 +365,9 @@ async fn an_idle_forwarded_data_socket_outlives_the_peer_idle_timeout() {
     )
     .await;
 
-    // Idle, every Ping answered, until well past the peer idle timeout.
-    let observe = PEER_IDLE + INTERVAL;
+    // Idle, every Ping answered, until past twice the peer idle timeout.
+    let observe = PEER_IDLE * 2 + Duration::from_secs(1);
+    assert!(observe > INTERVAL * 2 && observe < INTERVAL * 3);
     let mut pings = Vec::new();
     loop {
         let remaining = observe.saturating_sub(split.attached.elapsed());

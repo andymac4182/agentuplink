@@ -2194,6 +2194,14 @@ pub struct PeerExchangeRecv {
 }
 
 impl PeerExchangeRecv {
+    /// Configured peer idle bound.  A caller whose loop has other wakeups
+    /// keeps one absolute deadline from it with [`Self::recv_message_until`]:
+    /// [`Self::recv_message`] restarts the bound on every call.
+    #[must_use]
+    pub fn idle_timeout(&self) -> Duration {
+        self.recv.idle_timeout()
+    }
+
     /// Accept the owner's response headers before reading records.
     pub async fn accept_response(&mut self) -> Result<Response<()>, PeerRuntimeError> {
         let response =

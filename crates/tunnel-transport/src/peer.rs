@@ -1577,6 +1577,12 @@ pub struct PeerClientRecv {
 }
 
 impl PeerClientRecv {
+    /// The configured peer idle bound applied to each read of this stream.
+    #[must_use]
+    pub fn idle_timeout(&self) -> Duration {
+        self.idle_timeout
+    }
+
     /// Receive response headers before request-end.
     pub async fn recv_response(&mut self) -> Result<Response<()>, PeerTransportError> {
         let result = match timeout(self.idle_timeout, self.inner.recv_response()).await {

@@ -3435,10 +3435,27 @@ async fn handle_remote_device_data(
     .await?;
     // E1-10: keep an idle data socket alive through a proxy's idle timeout.
     let mut pings = data_keepalive_ticker();
+    // The device's Ping and Pong stop here, so an idle forwarded data socket
+    // would put nothing on the peer stream and the owner's read would reach
+    // the peer idle bound.  One empty Keepalive record per tick is this
+    // side's proof of life; the owner answers each with one of its own, which
+    // is the owner's.  The bound itself is unchanged: a side that hears
+    // nothing at all for `peer_idle_timeout` still resets the stream.
+    let peer_idle_timeout = recv.idle_timeout();
+    let mut keepalives = peer_keepalive_ticker(peer_idle_timeout);
+    let mut last_peer_inbound = tokio::time::Instant::now();
     loop {
+        // One absolute deadline until an owner record arrives: a tick or a
+        // device frame must not restart the owner's idle bound.
+        let peer_deadline = last_peer_inbound + peer_idle_timeout;
         tokio::select! {
             _ = pings.tick() => {
                 if !send_socket(&mut socket, Message::Ping(Default::default())).await { break; }
+            }
+            _ = keepalives.tick() => {
+                // Bounded by the record send budget like a data record, so a
+                // stalled owner ends this carrier instead of parking the loop.
+                send.send_message(PeerRecordKind::Keepalive, &[]).await?;
             }
             inbound = socket.next() => {
                 let Some(inbound) = inbound else { break; };
@@ -3455,12 +3472,16 @@ async fn handle_remote_device_data(
                     _ => break,
                 }
             }
-            remote = recv.recv_message() => {
+            remote = recv.recv_message_until(peer_deadline) => {
                 let Some(record) = remote? else { break; };
+                last_peer_inbound = tokio::time::Instant::now();
                 match record.kind() {
                     PeerRecordKind::CompleteDeviceData => {
                         if !send_socket(&mut socket, Message::Binary(record.body().to_vec().into())).await { break; }
                     }
+                    // The owner's answer: it refreshed the deadline above and
+                    // is never answered, so keepalives cannot echo.
+                    PeerRecordKind::Keepalive => {}
                     PeerRecordKind::Close => break,
                     _ => break,
                 }
@@ -4122,6 +4143,14 @@ where
     }
 }
 
+/// The ingress relay's Keepalive schedule on one forwarded device-data
+/// stream: the device keepalive interval, or a third of the peer idle bound
+/// when that is shorter, so two consecutive keepalives can be late or lost
+/// before either side's idle bound runs out.
+fn peer_keepalive_ticker(peer_idle_timeout: Duration) -> tokio::time::Interval {
+    peer_control_ping_ticker(peer_idle_timeout)
+}
+
 fn peer_control_ping_ticker(peer_idle_timeout: Duration) -> tokio::time::Interval {
     // Configured peer idle bounds are 1..=60 seconds. Dividing in Duration
     // retains a subsecond cadence at the one-second minimum. The transport
@@ -4180,6 +4209,8 @@ async fn handle_peer_device_data(
     let carrier = registration.carrier.clone();
     let mut outbound = registration.rx;
     let mut cleanup = handle.data_cleanup_guard(carrier.clone());
+    let peer_idle_timeout = recv.idle_timeout();
+    let mut last_peer_inbound = tokio::time::Instant::now();
     let result: Result<(), PeerRuntimeError> = async {
         if let Err(error) = send.respond(StatusCode::OK).await {
             handle.record_peer_transport_diagnostic(
@@ -4191,8 +4222,11 @@ async fn handle_peer_device_data(
             return Err(error);
         }
         loop {
+            // One absolute deadline until an ingress record arrives: owner
+            // output must not restart the ingress's idle bound.
+            let peer_deadline = last_peer_inbound + peer_idle_timeout;
             tokio::select! {
-                inbound = recv.recv_message() => {
+                inbound = recv.recv_message_until(peer_deadline) => {
                     let record = match inbound {
                         Ok(Some(record)) => record,
                         Ok(None) => {
@@ -4214,6 +4248,24 @@ async fn handle_peer_device_data(
                             Err(error)?
                         }
                     };
+                    last_peer_inbound = tokio::time::Instant::now();
+                    if record.kind() == PeerRecordKind::Keepalive {
+                        // The ingress's proof of life while its device is
+                        // idle.  It is not device data: it never reaches the
+                        // actor.  Answer one for one, so the ingress's own
+                        // idle bound on this stream is refreshed, and never
+                        // send one unprompted.
+                        if let Err(error) = send.send_message(PeerRecordKind::Keepalive, &[]).await {
+                            handle.record_peer_transport_diagnostic(
+                                device_id,
+                                &carrier,
+                                PeerTransportDiagnosticRole::OwnerSend,
+                                peer_transport_diagnostic_outcome(&error),
+                            );
+                            Err(error)?
+                        }
+                        continue;
+                    }
                     if record.kind() == PeerRecordKind::Close {
                         handle.record_peer_transport_diagnostic(
                             device_id,
