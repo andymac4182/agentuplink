@@ -397,6 +397,12 @@ The design is in
 Evidence is local only (macOS arm64, Redis 127.0.0.1:63790); no hosted run.
 Completed at: 2026-12-06T13:19:06+10:00 (local).
 
+That timestamp covers the edge cases listed here, not the task row: E1-14 in
+[tasks.md](tasks.md) stays open until the remaining real-process gates are
+rerun. Added 2026-12-06 (local): a request toward an excused peer is answered
+at once without dialling (`peer_absent`), and a member that has never started
+is excused like a stopped one.
+
 - **Dead peer excused.** A relay stopped hard is excused by its peers once its
   liveness beacon has lapsed and two consecutive refresh passes confirm it;
   the survivors are ready again without a restart or an inventory change and
