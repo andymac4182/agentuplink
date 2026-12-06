@@ -5278,7 +5278,8 @@ impl M2Actor {
                 return self.expire_stream(stream_id).await;
             }
         }
-        self.pending_output_bytes = self.pending_output_bytes.saturating_sub(pending_bytes);
+        // `pending_bytes` is buffered input, counted per stream; it was
+        // never part of `pending_output_bytes` (deferred output only).
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             stream.pending_bytes = 0;
         }
@@ -5800,7 +5801,7 @@ impl M2Actor {
         }
         if matches_operation {
             self.http_abort(cancel.stream_id, tunnel_protocol::reset_reason::CANCELLED);
-            let pending_bytes = {
+            {
                 let stream = self
                     .streams
                     .get_mut(&cancel.stream_id)
@@ -5814,11 +5815,8 @@ impl M2Actor {
                 stream.record_buffer.clear();
                 stream.record_expected = None;
                 stream.pending.clear();
-                let pending_bytes = stream.pending_bytes;
                 stream.pending_bytes = 0;
-                pending_bytes
-            };
-            self.pending_output_bytes = self.pending_output_bytes.saturating_sub(pending_bytes);
+            }
             self.emit_or_defer(PendingOutput {
                 stream_id: cancel.stream_id,
                 kind: FrameKind::Reset,
@@ -9570,10 +9568,8 @@ impl M2Actor {
             if let Some(authority) = stream.fs_authority.as_ref() {
                 authority.invalidate();
             }
-            let pending_bytes = stream.pending_bytes;
             stream.pending.clear();
             stream.pending_bytes = 0;
-            self.pending_output_bytes = self.pending_output_bytes.saturating_sub(pending_bytes);
         }
         self.emit_or_defer(PendingOutput {
             stream_id,
@@ -10106,6 +10102,7 @@ mod tests {
     mod e1_31_forget_behind_refresh;
     #[cfg(unix)]
     mod fs_report_retirement;
+    mod retained_output_accounting;
     use crate::test_hooks;
     use futures_util::{SinkExt, StreamExt};
     use std::sync::{Arc, atomic::AtomicBool};
@@ -11001,7 +10998,6 @@ mod tests {
         };
         stream.pending.push_back(BufferedInput::Data(vec![0x2a]));
         stream.pending_bytes = 1;
-        actor.pending_output_bytes = 1;
         actor.streams.insert(7, stream);
         actor.admission.apply(if frozen {
             AdmissionEvent::Freeze
