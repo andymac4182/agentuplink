@@ -61,8 +61,11 @@ use tunnel_relay::{
     ClusterConfig, ConsumerUpgradeBarrier, ControlAttachBarrier, ListenerSocketOptions,
     MembershipReadiness, MembershipRuntime, MembershipRuntimeConfig, MembershipRuntimeHandle,
     MembershipVersionStateIdentity, MembershipVersionStateStore, PeerAdmissionBarrier,
-    PeerFaultEventSnapshot, PeerListenerConfig, PeerReadiness, PeerRouteTarget, PeerRuntime,
-    RelayOptions, RelaySnapshot, RunningRelay, ServeConfig,
+    PeerFaultEventSnapshot, PeerListenerConfig, PeerProbeState, PeerReadiness, PeerRouteTarget,
+    PeerRuntime, RelayBeaconTiming, RelayLiveness, RelayOptions, RelaySnapshot, RunningRelay,
+    ServeConfig,
+    peer_runtime::peer_readiness::{ABSENT_PEER_CONFIRMATIONS, PEER_PROBE_TIMEOUT},
+    relay_beacon::RELAY_BEACON_OPERATION_DEADLINE,
     routing::{OwnerRouter, RelayIdentity},
 };
 use tunnel_transport::{
@@ -1275,6 +1278,40 @@ fn validate_public_health_response(
     Ok(())
 }
 
+/// The longest the survivors may take to excuse a relay the fixture has
+/// stopped, measured from the return of `shutdown_node` (E1-14, E1-26).
+///
+/// The stop is the orderly drain, so the beacon is already deleted and only
+/// the confirmation passes remain: [`ABSENT_PEER_CONFIRMATIONS`] consecutive
+/// passes that each read no beacon.  The pass in flight when the stop
+/// returned may have read the beacon while it was still present, so it is
+/// allowed for and not counted.  One pass is at most the fixture's 1 second
+/// refresh interval, the production probe deadline against a peer that
+/// answers nothing and the production beacon read deadline.  With the
+/// production constants that is 3 x (1 + 5 + 2) = 24 seconds.  It is a bound
+/// on production behaviour with the fixture's refresh interval, not a
+/// timeout chosen to pass: `tunnel-relay serve` with the default 5 second
+/// interval has the same shape with 5 in place of 1.
+pub(crate) const ABSENT_PEER_EXCUSE_BOUND: Duration = Duration::from_millis(
+    (ABSENT_PEER_CONFIRMATIONS as u64 + 1)
+        * (FIXTURE_PEER_REFRESH_INTERVAL.as_millis() as u64
+            + PEER_PROBE_TIMEOUT.as_millis() as u64
+            + RELAY_BEACON_OPERATION_DEADLINE.as_millis() as u64),
+);
+
+/// The fixture's route refresh interval (`tunnel-relay serve` uses
+/// `min(membership_reconcile_seconds, 5)`).
+const FIXTURE_PEER_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What the survivors showed between an orderly stop and its excuse.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AbsentPeerExcuse {
+    /// Running relays, every one of which excused the stopped relay.
+    pub survivors: usize,
+    /// From the return of the stop to every survivor ready and excusing.
+    pub excused_after: Duration,
+}
+
 /// Bounded wait for readiness to fail closed after a peer route is lost.  It
 /// matches the C20 peer-readiness gate's own loss deadline; it is a timeout,
 /// not an asserted bound.
@@ -1601,6 +1638,16 @@ struct ProductionRelay {
     /// identity slot, exactly as `tunnel-relay serve` does, so any of them can
     /// genuinely re-key; the tick loop is started only by a gate that rotates.
     rekey: Arc<tunnel_relay::peer_rekey::PeerRekey>,
+    /// This relay's liveness beacon (E1-14, E1-26): the production
+    /// [`RelayLiveness`], installed in `peer_runtime` as its liveness reader
+    /// exactly as `tunnel-relay serve` installs it.  Refreshed by
+    /// `beacon_task` from the moment the peer listener is bound, and deleted
+    /// by [`ProductionRelay::stop_beacon`] only after the relay has drained.
+    liveness: Arc<RelayLiveness>,
+    beacon_task: Option<JoinHandle<()>>,
+    /// Stops `beacon_task` if the relay is dropped without a shutdown; the
+    /// beacon then lapses by its lifetime, as after a crash.
+    beacon_guard: Option<tokio_util::sync::DropGuard>,
 }
 
 /// The fixture's rotation timing: the convergence hold at its configuration
@@ -1846,6 +1893,25 @@ impl ProductionRelay {
         })
     }
 
+    /// The last step of an orderly stop, as in `ClusterRelay::shutdown`: the
+    /// relay has drained and its ownership release has run, so stop the
+    /// beacon writer and delete this exact boot's beacon (best effort).  The
+    /// survivors then excuse this relay after two refresh passes instead of
+    /// waiting out the beacon lifetime.
+    ///
+    /// The fixture has no hard-stop: every way it stops a relay
+    /// ([`ProductionCluster::shutdown_node`], cluster cleanup, startup
+    /// cleanup) is this orderly drain, so every one deletes the beacon.  A
+    /// relay dropped without a shutdown stops writing through the drop guard
+    /// and leaves its beacon to lapse, as a killed process does.
+    async fn stop_beacon(&mut self) {
+        drop(self.beacon_guard.take());
+        if let Some(task) = self.beacon_task.take() {
+            let _ = task.await;
+            let _ = self.liveness.clear().await;
+        }
+    }
+
     async fn shutdown_until(&mut self, deadline: tokio::time::Instant) -> Result<()> {
         let mut errors = Vec::new();
         self.peer_refresh_cancel.cancel();
@@ -1884,6 +1950,7 @@ impl ProductionRelay {
                 self.node_id
             ));
         }
+        self.stop_beacon().await;
         if errors.is_empty() {
             Ok(())
         } else {
@@ -1931,6 +1998,7 @@ impl ProductionRelay {
                 ))
             });
         }
+        self.stop_beacon().await;
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -2578,7 +2646,7 @@ impl ProductionCluster {
                 Arc::clone(&relay.peer_runtime),
                 relay.node_id.clone(),
                 relay.peer_capacity,
-                Duration::from_secs(1),
+                FIXTURE_PEER_REFRESH_INTERVAL,
                 cancel.clone(),
             ));
             relay.peer_refresh_cancel = cancel;
@@ -3293,6 +3361,17 @@ impl ProductionCluster {
                 ..OidcTokenOptions::default()
             },
         )?;
+        // The fixture signs its 60-second membership records once and this
+        // gate runs no re-signer.  The owner-loss phase below now also waits
+        // out the absent-peer excuse, up to `ABSENT_PEER_EXCUSE_BOUND`, which
+        // the records signed at startup do not reliably outlive; a survivor
+        // whose own membership lapses resets every route to pending and can
+        // excuse no one, which would be a red about the fixture's record
+        // lifetime, not about the excuse.  Refresh membership first, and
+        // start the phase from every route proven again.
+        self.resign_membership_now().await?;
+        self.wait_for_peer_readiness(PEER_ROUTE_READINESS_TIMEOUT)
+            .await?;
         // IN-10/OG-05 liveness/readiness split.  Record the surviving
         // ingress answering both the live and the ready envelope first, so a
         // relay that was wedged unready all along cannot satisfy the split.
@@ -3304,6 +3383,7 @@ impl ProductionCluster {
         )
         .await?;
         self.shutdown_node(&cli_owner.token.node_id).await?;
+        let owner_relay_stopped_at = Instant::now();
         let owner_death_interrupted = match open_consumer_stream(
             owner_death_relay_addr,
             &harness.pki.server_ca.certificate_der,
@@ -3365,6 +3445,30 @@ impl ProductionCluster {
             }
             sleep(HEALTH_SPLIT_POLL).await;
         }
+        // The production sequence does not end there (E1-14).  The stop was
+        // the orderly drain, so the owner relay's liveness beacon is deleted;
+        // the survivors, having failed closed above, excuse it after two
+        // consecutive refresh passes that read no beacon, and are ready again
+        // without it.  It stays in signed membership and stays a required
+        // route: `wait_for_absent_peer_excuse` requires its route `absent`
+        // and excused on every survivor, never reachable, within the bound
+        // measured from the return of the stop.
+        let excuse = self
+            .wait_for_absent_peer_excuse(&cli_owner.token.node_id, owner_relay_stopped_at)
+            .await?;
+        let (live_after_excuse, unready_after_excuse) = probe_health_pair(
+            owner_death_relay_addr,
+            &harness.pki.server_ca.certificate_der,
+            &mut health,
+        )
+        .await?;
+        let readyz_ready_after_excuse = live_after_excuse && !unready_after_excuse;
+        if !readyz_ready_after_excuse {
+            return Err(HarnessError::Process(
+                "production /readyz stayed unready after every survivor excused the stopped owner relay"
+                    .into(),
+            ));
+        }
 
         let heartbeat = heartbeat.join().await?;
         let liveness = ProductionLivenessEvidence {
@@ -3389,6 +3493,11 @@ impl ProductionCluster {
             cli_shutdown_joined_within_bound: cli_shutdown.within_bound,
             cli_shutdown_graceful_exit: cli_shutdown.graceful_exit,
             cli_shutdown_owner_released,
+            absent_peer_survivors: excuse.survivors,
+            absent_peer_excused_survivors: excuse.survivors,
+            absent_peer_excuse_bound_ms: ABSENT_PEER_EXCUSE_BOUND.as_millis() as u64,
+            absent_peer_excuse_ms: excuse.excused_after.as_millis() as u64,
+            readyz_ready_after_excuse,
         };
 
         let final_status = client_status_after_stop(&client);
@@ -5283,6 +5392,90 @@ impl ProductionCluster {
         }
     }
 
+    /// Wait for every surviving relay to excuse `stopped_node` after
+    /// [`Self::shutdown_node`] (E1-14), and prove the production end state:
+    /// the stopped relay's beacon is gone, and every survivor is ready again
+    /// with that one route `absent` -- required, excused, not reachable.
+    ///
+    /// The wait is bounded by [`ABSENT_PEER_EXCUSE_BOUND`] from `stopped_at`,
+    /// the instant the stop returned.  It does not itself show that the
+    /// survivors failed closed first; a gate asserts that on its own probes
+    /// before calling this, as the production gate does with `/readyz`.
+    async fn wait_for_absent_peer_excuse(
+        &self,
+        stopped_node: &str,
+        stopped_at: Instant,
+    ) -> Result<AbsentPeerExcuse> {
+        if self
+            .relays
+            .iter()
+            .any(|relay| relay.node_id == stopped_node)
+        {
+            return Err(HarnessError::InvalidInput(format!(
+                "relay {stopped_node} is still running; only a stopped relay is excused"
+            )));
+        }
+        let deadline = stopped_at + ABSENT_PEER_EXCUSE_BOUND;
+        loop {
+            let mut excused = 0usize;
+            let mut detail = Vec::with_capacity(self.relays.len());
+            for relay in &self.relays {
+                let readiness = relay.peer_runtime.peer_readiness().ok_or_else(|| {
+                    HarnessError::Process(format!("relay {} has no peer readiness", relay.node_id))
+                })?;
+                let state = readiness
+                    .route_readiness(stopped_node)
+                    .map(|route| route.state);
+                let snapshot = readiness.snapshot();
+                let ready = relay.peer_runtime.is_ready();
+                if ready
+                    && state == Some(PeerProbeState::Absent)
+                    && snapshot.excused_routes == 1
+                    && snapshot.reachable_routes + 1 == snapshot.required_routes
+                {
+                    excused += 1;
+                }
+                detail.push(format!(
+                    "{}:ready={ready},route={state:?},required={},reachable={},excused={}",
+                    relay.node_id,
+                    snapshot.required_routes,
+                    snapshot.reachable_routes,
+                    snapshot.excused_routes
+                ));
+            }
+            if excused == self.relays.len() {
+                let beacon = self.relay_beacon_present(stopped_node).await?;
+                if beacon {
+                    return Err(HarnessError::Process(format!(
+                        "relay {stopped_node} was excused while its liveness beacon is present"
+                    )));
+                }
+                return Ok(AbsentPeerExcuse {
+                    survivors: self.relays.len(),
+                    excused_after: stopped_at.elapsed(),
+                });
+            }
+            if Instant::now() >= deadline {
+                return Err(HarnessError::Timeout(format!(
+                    "stopped relay {stopped_node} was not excused by every survivor within {} ms: {}",
+                    ABSENT_PEER_EXCUSE_BOUND.as_millis(),
+                    detail.join(" ")
+                )));
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Whether the shared authority holds a live liveness beacon for
+    /// `node_id`, read exactly as the route refresh reads it.
+    async fn relay_beacon_present(&self, node_id: &str) -> Result<bool> {
+        self.catalog
+            .read_relay_beacon(&self.fixture.deployment_incarnation, node_id)
+            .await
+            .map(|beacon| beacon.is_some())
+            .map_err(|error| HarnessError::Redis(format!("reading relay beacon: {error}")))
+    }
+
     /// Join every running relay's bounded `last_by_stage` peer-fault view with
     /// the node that produced it and the stage's saturating count.
     ///
@@ -5385,6 +5578,9 @@ impl ProductionCluster {
             HarnessError::InvalidInput(format!("production relay {node_id} has no UDP proxy"))
         })?;
         proxy.set_drop(drop_packets);
+        if !drop_packets {
+            self.require_running_peer_never_excused(node_id)?;
+        }
         Ok(())
     }
 
@@ -5401,6 +5597,44 @@ impl ProductionCluster {
         })?;
         let source_addr = self.relay(source_node_id)?.peer_source_addr;
         proxy.set_drop_for_client(source_addr, drop_packets)?;
+        if !drop_packets {
+            self.require_running_peer_never_excused(target_node_id)?;
+        }
+        Ok(())
+    }
+
+    /// Checked whenever a cut peer path is restored (E1-14, E1-26).  Every
+    /// fixture relay keeps the production liveness beacon for as long as it
+    /// runs, so a relay whose peer path the fixture cut is alive but
+    /// unreachable: the case that must fail closed and must never be
+    /// excused, however long the cut lasted.  A gate that cuts a path is
+    /// therefore exercising that case and not the absent-peer one, and this
+    /// makes it a checked property of every such gate rather than an
+    /// assumption: no running relay may hold the target's route `absent` at
+    /// the end of the cut.  A stopped relay is not checked; it is excused.
+    fn require_running_peer_never_excused(&self, node_id: &str) -> Result<()> {
+        if !self
+            .relays
+            .iter()
+            .any(|relay| relay.node_id == node_id && relay.running.is_some())
+        {
+            return Ok(());
+        }
+        for relay in &self.relays {
+            if relay.node_id == node_id {
+                continue;
+            }
+            let Some(readiness) = relay.peer_runtime.peer_readiness() else {
+                continue;
+            };
+            let state = readiness.route_readiness(node_id).map(|route| route.state);
+            if state == Some(PeerProbeState::Absent) {
+                return Err(HarnessError::Process(format!(
+                    "relay {} excused running relay {node_id} while its peer path was cut",
+                    relay.node_id
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -5871,14 +6105,30 @@ async fn start_relay(
         OwnerRouter::new(catalog.clone(), identity)
             .map_err(|error| HarnessError::InvalidInput(format!("owner router: {error}")))?,
     );
-    let peer_runtime = Arc::new(PeerRuntime::new_with_readiness(
-        peer_client,
-        owner_router,
-        membership.clone(),
+    // Relay liveness (E1-14), installed as `tunnel-relay serve` installs it
+    // (`startup.rs`): the production `RelayLiveness` over this relay's own
+    // catalog, with the production timing, as the peer runtime's liveness
+    // reader.  Without it the fixture exercised readiness as it was before
+    // the absent-peer excuse (E1-26).
+    let liveness = RelayLiveness::new(
+        catalog.clone(),
+        fixture.deployment_incarnation.clone(),
         node.node_id.clone(),
         node.boot_id.clone(),
-        Arc::clone(&peer_readiness),
-    ));
+        RelayBeaconTiming::default(),
+    )
+    .map_err(|error| HarnessError::InvalidInput(format!("relay liveness: {error}")))?;
+    let peer_runtime = Arc::new(
+        PeerRuntime::new_with_readiness(
+            peer_client,
+            owner_router,
+            membership.clone(),
+            node.node_id.clone(),
+            node.boot_id.clone(),
+            Arc::clone(&peer_readiness),
+        )
+        .with_relay_liveness(Arc::clone(&liveness)),
+    );
     let consumer_listener = bind_consumer_listener(consumer_send_buffer_bytes)?;
     let consumer_socket_diagnostics =
         consumer_send_buffer_bytes.map(|_| AcceptedSocketDiagnostics::new());
@@ -6034,6 +6284,13 @@ async fn start_relay(
             )));
         }
     };
+    // The private peer listener is bound and answers authenticated probes,
+    // so the process counts as alive to its peers from here on: start the
+    // beacon at the same point `serve` does, with its own cancellation so it
+    // keeps refreshing through a drain.
+    let beacon_cancel = CancellationToken::new();
+    let beacon_task = liveness.spawn_refresh(beacon_cancel.clone());
+    let beacon_guard = beacon_cancel.drop_guard();
     Ok(ProductionRelay {
         node_id: node.node_id.clone(),
         peer_source_addr,
@@ -6049,6 +6306,9 @@ async fn start_relay(
         peer_refresh_cancel: CancellationToken::new(),
         peer_refresh: None,
         rekey,
+        liveness,
+        beacon_task: Some(beacon_task),
+        beacon_guard: Some(beacon_guard),
     })
 }
 
@@ -7981,6 +8241,11 @@ mod tests {
             cli_shutdown_joined_within_bound: true,
             cli_shutdown_graceful_exit: true,
             cli_shutdown_owner_released: true,
+            absent_peer_survivors: 2,
+            absent_peer_excused_survivors: 2,
+            absent_peer_excuse_bound_ms: super::ABSENT_PEER_EXCUSE_BOUND.as_millis() as u64,
+            absent_peer_excuse_ms: 6_000,
+            readyz_ready_after_excuse: true,
         }
     }
 

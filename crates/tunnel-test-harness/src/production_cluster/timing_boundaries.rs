@@ -912,6 +912,35 @@ impl Catalog for AuthorizationDelayCatalog {
         self.inner.authority_time().await
     }
 
+    /// Forwarded, with the two calls below, so the relays behind this
+    /// wrapper keep the production liveness beacon and absent-peer excuse
+    /// (E1-14).  The trait's defaults refuse, which would leave every beacon
+    /// read failed and the fixture silently without the excuse (E1-26).
+    async fn refresh_relay_beacon(
+        &self,
+        beacon: &tunnel_catalog::RelayBeacon,
+        ttl: Duration,
+    ) -> std::result::Result<(), CatalogError> {
+        self.inner.refresh_relay_beacon(beacon, ttl).await
+    }
+
+    async fn read_relay_beacon(
+        &self,
+        deployment_incarnation: &str,
+        node_id: &str,
+    ) -> std::result::Result<Option<String>, CatalogError> {
+        self.inner
+            .read_relay_beacon(deployment_incarnation, node_id)
+            .await
+    }
+
+    async fn clear_relay_beacon(
+        &self,
+        beacon: &tunnel_catalog::RelayBeacon,
+    ) -> std::result::Result<bool, CatalogError> {
+        self.inner.clear_relay_beacon(beacon).await
+    }
+
     async fn resolve_device(
         &self,
         spki_fingerprint: &str,

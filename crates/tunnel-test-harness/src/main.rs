@@ -201,7 +201,7 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     let liveness = &evidence.liveness;
                     println!(
-                        "M7 production heartbeat/liveness/shutdown: owner_lease_ms={} heartbeat_window_ms=[{},{}] heartbeat_owner_tokens={} heartbeat_round_trips={} heartbeat_intervals={} longest_heartbeat_run={} observed_interval_ms=[{},{}] intervals_within_bounds={} livez={}/{} readyz_ready={} readyz_unready={}/{} live_while_unready={} cli_shutdown_join_ms={} cli_shutdown_bound_ms={} cli_shutdown_within_bound={} cli_shutdown_graceful_exit={} cli_shutdown_owner_released={}",
+                        "M7 production heartbeat/liveness/shutdown: owner_lease_ms={} heartbeat_window_ms=[{},{}] heartbeat_owner_tokens={} heartbeat_round_trips={} heartbeat_intervals={} longest_heartbeat_run={} observed_interval_ms=[{},{}] intervals_within_bounds={} livez={}/{} readyz_ready={} readyz_unready={}/{} live_while_unready={} cli_shutdown_join_ms={} cli_shutdown_bound_ms={} cli_shutdown_within_bound={} cli_shutdown_graceful_exit={} cli_shutdown_owner_released={} absent_peer_excused={}/{} absent_peer_excuse_ms={} absent_peer_excuse_bound_ms={} readyz_ready_after_excuse={}",
                         liveness.owner_lease_ms,
                         liveness.heartbeat_minimum_interval_ms,
                         liveness.heartbeat_maximum_interval_ms,
@@ -223,6 +223,11 @@ pub(crate) async fn main() -> ExitCode {
                         liveness.cli_shutdown_joined_within_bound,
                         liveness.cli_shutdown_graceful_exit,
                         liveness.cli_shutdown_owner_released,
+                        liveness.absent_peer_excused_survivors,
+                        liveness.absent_peer_survivors,
+                        liveness.absent_peer_excuse_ms,
+                        liveness.absent_peer_excuse_bound_ms,
+                        liveness.readyz_ready_after_excuse,
                     );
                 }),
                 Err(_) => Err(HarnessError::Process(

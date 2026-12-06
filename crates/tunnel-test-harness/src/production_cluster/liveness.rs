@@ -141,6 +141,19 @@ pub struct ProductionLivenessEvidence {
     pub cli_shutdown_graceful_exit: bool,
     /// The stopped CLI released its Redis owner.
     pub cli_shutdown_owner_released: bool,
+    /// Relays still running after the owner relay was stopped (E1-14).
+    pub absent_peer_survivors: usize,
+    /// Survivors that excused the stopped relay: ready again with its route
+    /// `absent`, one excused route, and its liveness beacon gone.
+    pub absent_peer_excused_survivors: usize,
+    /// The bound the excuse is asserted against, from the return of the
+    /// stop: the fixture's `ABSENT_PEER_EXCUSE_BOUND`.
+    pub absent_peer_excuse_bound_ms: u64,
+    /// From the first unready `/readyz` to every survivor excusing.
+    pub absent_peer_excuse_ms: u64,
+    /// The surviving ingress answered the ready envelope again after the
+    /// excuse, with the stopped relay still stopped and still in membership.
+    pub readyz_ready_after_excuse: bool,
 }
 
 /// Validate the mandatory IN-10/OG-05 heartbeat, liveness and shutdown
@@ -244,6 +257,27 @@ pub fn validate_production_liveness_evidence(evidence: &ProductionLivenessEviden
     if !evidence.liveness_up_while_readiness_false {
         return Err(HarnessError::Process(
             "production liveness liveness_up_while_readiness_false was false: liveness and readiness were never distinguished".into(),
+        ));
+    }
+    if evidence.absent_peer_survivors == 0
+        || evidence.absent_peer_excused_survivors != evidence.absent_peer_survivors
+    {
+        return Err(HarnessError::Process(format!(
+            "production liveness absent_peer_excused_survivors={} of absent_peer_survivors={}: a stopped relay was not excused by every survivor",
+            evidence.absent_peer_excused_survivors, evidence.absent_peer_survivors
+        )));
+    }
+    if evidence.absent_peer_excuse_bound_ms == 0
+        || evidence.absent_peer_excuse_ms > evidence.absent_peer_excuse_bound_ms
+    {
+        return Err(HarnessError::Process(format!(
+            "production liveness absent_peer_excuse_ms={} is outside absent_peer_excuse_bound_ms={}",
+            evidence.absent_peer_excuse_ms, evidence.absent_peer_excuse_bound_ms
+        )));
+    }
+    if !evidence.readyz_ready_after_excuse {
+        return Err(HarnessError::Process(
+            "production liveness readyz_ready_after_excuse was false: the survivor stayed unready after the stopped relay was excused".into(),
         ));
     }
     if evidence.cli_shutdown_join_bound_ms == 0 {
@@ -492,6 +526,12 @@ mod tests {
             cli_shutdown_joined_within_bound: true,
             cli_shutdown_graceful_exit: true,
             cli_shutdown_owner_released: true,
+            absent_peer_survivors: 2,
+            absent_peer_excused_survivors: 2,
+            absent_peer_excuse_bound_ms: crate::production_cluster::ABSENT_PEER_EXCUSE_BOUND
+                .as_millis() as u64,
+            absent_peer_excuse_ms: 6_000,
+            readyz_ready_after_excuse: true,
         }
     }
 
@@ -630,6 +670,39 @@ mod tests {
                 "cli_shutdown_owner_released",
                 "left its owner behind",
                 |e| e.cli_shutdown_owner_released = false,
+            ),
+            // One survivor never excused the stopped relay (E1-14).
+            (
+                "absent_peer_excused_survivors",
+                "was not excused by every survivor",
+                |e| e.absent_peer_excused_survivors = 1,
+            ),
+            // No survivor was left to excuse anyone.
+            (
+                "absent_peer_survivors",
+                "was not excused by every survivor",
+                |e| {
+                    e.absent_peer_survivors = 0;
+                    e.absent_peer_excused_survivors = 0;
+                },
+            ),
+            // The excuse outran the production bound.
+            (
+                "absent_peer_excuse_ms",
+                "is outside absent_peer_excuse_bound_ms",
+                |e| e.absent_peer_excuse_ms = e.absent_peer_excuse_bound_ms + 1,
+            ),
+            // An unbounded excuse.
+            (
+                "absent_peer_excuse_bound_ms",
+                "is outside absent_peer_excuse_bound_ms",
+                |e| e.absent_peer_excuse_bound_ms = 0,
+            ),
+            // The survivor never answered ready again.
+            (
+                "readyz_ready_after_excuse",
+                "stayed unready after the stopped relay was excused",
+                |e| e.readyz_ready_after_excuse = false,
             ),
         ];
         for (name, expected, mutate) in cases {
