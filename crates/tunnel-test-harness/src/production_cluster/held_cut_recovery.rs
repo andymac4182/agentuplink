@@ -1959,8 +1959,9 @@ pub struct GracefulDepartureEvidence {
     pub relays: usize,
     /// The stopped relay owned the device's session before the stop.
     pub owned_before_stop: bool,
-    /// Sampled while the published departure was held, before the relay
-    /// closed its peer listener:
+    /// Sampled while the published departure was held, inside the stopping
+    /// relay's `RunningRelay::shutdown` (its peer listener has already
+    /// stopped by then; see the NOT ASSERTED note below):
     pub marker_present_at_barrier: bool,
     pub beacon_absent_at_barrier: bool,
     /// the authority held no owner for the device,
@@ -2028,7 +2029,7 @@ pub fn validate_graceful_departure_evidence(evidence: &GracefulDepartureEvidence
             evidence.owned_before_stop,
         ),
         (
-            "the marker was readable before the peer listener closed",
+            "the marker was readable while the stopping relay was held at it",
             evidence.marker_present_at_barrier,
         ),
         (

@@ -588,7 +588,7 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
             counter(
                 &mut out,
                 "tunnel_relay_departures_published_total",
-                "Graceful departures this relay process published before closing its peer listener.",
+                "Graceful departures this relay process published once it owned nothing.",
                 liveness.departures_published,
             );
             counter(

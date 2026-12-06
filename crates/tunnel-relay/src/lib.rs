@@ -100,9 +100,11 @@ pub use recovery::{
     QuiescenceAcknowledgement, QuiescenceStatus, RecoverRequest, RecoveryObservation,
     RecoveryOutcome, RecoveryWorkflowConfig, RecoveryWorkflowError,
 };
+#[cfg(feature = "test-hooks")]
+pub use relay_beacon::DepartureBarrier;
 pub use relay_beacon::{
-    DEFAULT_RELAY_BEACON_REFRESH, DEFAULT_RELAY_BEACON_TTL, DepartureBarrier, RelayBeaconError,
-    RelayBeaconTiming, RelayLiveness, RelayLivenessDiagnostics,
+    DEFAULT_RELAY_BEACON_REFRESH, DEFAULT_RELAY_BEACON_TTL, RelayBeaconError, RelayBeaconTiming,
+    RelayLiveness, RelayLivenessDiagnostics,
 };
 pub use runtime::{
     OwnerUnregisterEvent, OwnerUnregisterKind, RelayCarrierSnapshot, RelayRotationSnapshot,

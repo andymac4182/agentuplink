@@ -52,6 +52,14 @@ tunnel-fs-core = { path = "../tunnel-fs-core" }
 tunnel-fs-ninep = { path = "../tunnel-fs-ninep" }
 tunnel-fs-provider = { path = "../tunnel-fs-provider" }
 
+[features]
+default = []
+# E1-33: compiles in `DepartureBarrier`, a hold inside the graceful-departure
+# publication that the harness gate uses to sample what is true at the marker
+# (`src/relay_beacon.rs`).  Enabled only by `tunnel-test-harness`; never by a
+# shipped build, which builds `-p tunnel-relay` (or the addon) on its own.
+test-hooks = []
+
 # File identity (volume serial number and file index) for the private state
 # files, read from a handle without unsafe code; already in Cargo.lock through
 # `same-file`. See `src/file_identity.rs` and task row M6-C80.

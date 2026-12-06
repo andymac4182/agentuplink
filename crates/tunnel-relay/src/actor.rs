@@ -19879,6 +19879,13 @@ impl RunningRelay {
         // this relay refuse a probe (with its beacon still present, which
         // keeps them unready) before the marker is readable.  One bounded
         // authority call; `Drop` never reaches this.
+        //
+        // `ClusterRelay::shutdown` no longer cancels the shared token
+        // before calling this.  When something else does (a cancelled token
+        // also makes the actor run `close_all`), the request above answers
+        // `Err(RelayError::Shutdown)` after that `close_all` has finished,
+        // and `departure_may_be_published` accepts it on the same evidence:
+        // the recorded complete owner release.
         if departure_may_be_published(&actor_shutdown, self.handle.owner_release_complete())
             && let Some(liveness) = self
                 .peer_runtime

@@ -263,14 +263,23 @@ pub struct RelayLivenessDiagnostics {
 }
 
 /// How long a fixture may hold a published departure before the relay goes
-/// on closing its listeners regardless.
+/// on with its shutdown regardless.
+#[cfg(feature = "test-hooks")]
 pub const DEPARTURE_BARRIER_BOUND: Duration = Duration::from_secs(5);
 
-/// A fixture-only one-shot hold inside [`RelayLiveness::publish_departure`],
-/// after the authority acknowledged the marker and before the caller closes
-/// its peer listener.  A gate arms it to sample what is true at exactly that
-/// point (task row E1-33).  Unarmed, which is every production relay, it
-/// does nothing; armed, the hold is bounded by [`DEPARTURE_BARRIER_BOUND`].
+/// A fixture-only hold inside [`RelayLiveness::publish_departure`], after the
+/// authority acknowledged the marker and before the publication returns to
+/// the stopping relay.  A gate arms it to sample what is true at exactly that
+/// point (task row E1-33).
+///
+/// It exists only in a build with the `test-hooks` feature, which no shipped
+/// build enables, so a production relay can neither construct nor install
+/// one.  Each [`Self::arm`] holds exactly one publication and starts a new
+/// round: it clears what an earlier round left in [`Self::reached`] and
+/// [`Self::release`].  A process publishes its departure at most once, so a
+/// second round is only ever observed on a barrier shared between relays.
+/// The hold is bounded by [`DEPARTURE_BARRIER_BOUND`].
+#[cfg(feature = "test-hooks")]
 #[derive(Debug)]
 pub struct DepartureBarrier {
     armed: AtomicBool,
@@ -278,6 +287,7 @@ pub struct DepartureBarrier {
     released: tokio::sync::watch::Sender<bool>,
 }
 
+#[cfg(feature = "test-hooks")]
 impl DepartureBarrier {
     #[must_use]
     pub fn new() -> Arc<Self> {
@@ -288,12 +298,16 @@ impl DepartureBarrier {
         })
     }
 
-    /// Hold the next published departure until [`Self::release`].
+    /// Hold the next published departure until [`Self::release`], starting a
+    /// new round.
     pub fn arm(&self) {
+        self.reached.send_replace(false);
+        self.released.send_replace(false);
         self.armed.store(true, Ordering::Release);
     }
 
-    /// Resolves once a departure has been published and is being held.
+    /// Resolves once a departure published since the last [`Self::arm`] is
+    /// being, or has been, held.
     pub async fn reached(&self) {
         let mut reached = self.reached.subscribe();
         let _ = reached.wait_for(|reached| *reached).await;
@@ -330,6 +344,7 @@ pub struct RelayLiveness {
     departure_failures: AtomicU64,
     peer_departures_observed: AtomicU64,
     /// Fixture-only; never installed by `tunnel-relay serve`.
+    #[cfg(feature = "test-hooks")]
     departure_barrier: std::sync::OnceLock<Arc<DepartureBarrier>>,
 }
 
@@ -380,12 +395,14 @@ impl RelayLiveness {
             departures_published: AtomicU64::new(0),
             departure_failures: AtomicU64::new(0),
             peer_departures_observed: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
             departure_barrier: std::sync::OnceLock::new(),
         }))
     }
 
     /// Install the fixture-only hold (see [`DepartureBarrier`]).  The first
     /// installation wins.
+    #[cfg(feature = "test-hooks")]
     pub fn install_departure_barrier(&self, barrier: Arc<DepartureBarrier>) {
         let _ = self.departure_barrier.set(barrier);
     }
@@ -511,6 +528,7 @@ impl RelayLiveness {
                 node_id = %self.beacon.node_id,
                 "relay published its graceful departure; peers excuse it without confirmations"
             );
+            #[cfg(feature = "test-hooks")]
             if let Some(barrier) = self.departure_barrier.get() {
                 barrier.hold().await;
             }
@@ -530,8 +548,8 @@ impl RelayLiveness {
         self.departing.load(Ordering::Acquire)
     }
 
-    /// One bounded read of a peer's beacon and departure marker for the
-    /// route refresh pass.
+    /// The verdict alone of [`Self::observe_peer_presence`].
+    #[cfg(test)]
     pub(crate) async fn observe_peer(&self, node_id: &str) -> PeerBeaconObservation {
         self.observe_peer_presence(node_id).await.state
     }
