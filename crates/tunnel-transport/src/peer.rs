@@ -1071,8 +1071,11 @@ fn record_connection_use(uses: &AtomicU64) -> bool {
 /// no request stream, on which no request has been opened for
 /// `idle_timeout`, is closed by this side.
 struct ConnectionIdleEviction {
-    /// Opens counted on the connection; [`CONNECTION_EVICTED`] once claimed.
+    /// Checkouts and opens counted on the connection;
+    /// [`CONNECTION_EVICTED`] once claimed.
     uses: Arc<AtomicU64>,
+    /// Handles to the connection that callers currently hold.
+    handles: Arc<AtomicUsize>,
     stream_permits: Arc<Semaphore>,
     max_streams: usize,
     idle_timeout: Duration,
@@ -1108,13 +1111,19 @@ impl ConnectionIdleEviction {
     /// eviction; the caller then closes it.
     ///
     /// The claim is one compare-and-swap on the use counter against the
-    /// value first seen `idle_timeout` ago with no stream out.  A request
-    /// open counts itself on that counter before it takes a stream permit,
-    /// so an open either lands first (the claim fails and the connection
-    /// stays) or finds the connection claimed and is refused before
-    /// dispatch, exactly as on a connection that is already closed.
+    /// value first seen `idle_timeout` ago with no stream and no handle out.
+    /// The pool counts a checkout on that counter before it hands the
+    /// connection out ([`ConnectionHandleLease::checkout`]), so a checkout
+    /// either lands first (the claim fails and the connection stays) or
+    /// finds the connection claimed, and the pool dials a replacement.  A
+    /// handle that was handed out is counted in `handles` until its last
+    /// clone is dropped, so it is never claimed under its holder.
     fn claim_if_idle(&self, mark: &mut Option<IdleMark>, now: Instant) -> bool {
-        if self.stream_permits.available_permits() != self.max_streams {
+        // A caller holding a handle may open on it at any moment, however
+        // long ago it was checked out: the connection is in use.
+        if self.stream_permits.available_permits() != self.max_streams
+            || self.handles.load(Ordering::Acquire) != 0
+        {
             *mark = None;
             return false;
         }
@@ -1988,9 +1997,12 @@ struct ClientConnection {
     /// ([`supervise_client_connection`]).
     joins: mpsc::Sender<JoinRequest>,
     stream_permits: Arc<Semaphore>,
-    /// Request opens counted on this connection, shared with its watcher's
-    /// idle eviction ([`ConnectionIdleEviction`]).
+    /// Checkouts and request opens counted on this connection, shared with
+    /// its watcher's idle eviction ([`ConnectionIdleEviction`]).
     uses: Arc<AtomicU64>,
+    /// Handles to this connection currently held by callers
+    /// ([`ConnectionHandleLease`]).
+    handles: Arc<AtomicUsize>,
     connection_bytes: Arc<AtomicUsize>,
     limits: PeerTransportLimits,
     /// Emergency and local close.  Also cancelled from outside this
@@ -2635,10 +2647,57 @@ impl Drop for ClientConnection {
     }
 }
 
+/// One caller's hold on a pooled connection, shared by every clone of its
+/// [`PeerConnectionHandle`].  While any exists, idle eviction leaves the
+/// connection alone (E1-23).
+struct ConnectionHandleLease {
+    handles: Arc<AtomicUsize>,
+}
+
+impl ConnectionHandleLease {
+    /// Take a lease on a pooled connection that is about to be handed out.
+    /// `None` when idle eviction has already claimed the connection: the
+    /// caller must treat it as unusable and dial a replacement.
+    ///
+    /// The use is counted first.  Once that has succeeded a pending claim
+    /// can no longer win its compare-and-swap, and the next claim needs a
+    /// fresh idle period, by which time the handle count is visible.
+    fn checkout(uses: &AtomicU64, handles: &Arc<AtomicUsize>) -> Option<Arc<Self>> {
+        if !record_connection_use(uses) {
+            return None;
+        }
+        Some(Self::hold(handles))
+    }
+
+    /// Take a lease on a connection this caller has just dialled, which no
+    /// idle period can have elapsed on.
+    fn dialed(uses: &AtomicU64, handles: &Arc<AtomicUsize>) -> Arc<Self> {
+        let lease = Self::hold(handles);
+        let _ = record_connection_use(uses);
+        lease
+    }
+
+    fn hold(handles: &Arc<AtomicUsize>) -> Arc<Self> {
+        handles.fetch_add(1, Ordering::AcqRel);
+        Arc::new(Self {
+            handles: handles.clone(),
+        })
+    }
+}
+
+impl Drop for ConnectionHandleLease {
+    fn drop(&mut self) {
+        self.handles.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A reusable handle to one authenticated, pooled peer connection.
+///
+/// A pooled connection is not closed as unused while a handle to it exists.
 #[derive(Clone)]
 pub struct PeerConnectionHandle {
     inner: Arc<ClientConnection>,
+    _lease: Arc<ConnectionHandleLease>,
 }
 
 impl PeerConnectionHandle {
@@ -2829,7 +2888,7 @@ enum PoolCommand {
 /// The pool's answer to a checkout.
 enum Checkout {
     /// The pooled connection is usable as it is.
-    Reuse(Arc<ClientConnection>),
+    Reuse(PeerConnectionHandle),
     /// The caller holds the destination's dial turn.
     Dial {
         /// An unusable pooled connection the pool removed for this
@@ -3102,6 +3161,11 @@ impl PeerPool {
         let local_generation = local_identity
             .as_ref()
             .map_or(0, |identity| identity.generation());
+        // The lease is taken here, in the pool task, as part of deciding the
+        // connection is usable: a connection idle eviction has claimed is
+        // unusable and is replaced below, and one that is handed out is
+        // already counted as held, so it cannot be claimed before its
+        // caller opens on it.
         let usable = self
             .connections
             .get(destination)
@@ -3110,9 +3174,12 @@ impl PeerPool {
                     && !connection.cancel.is_cancelled()
                     && pins.verify(&connection.identity).is_ok()
             })
-            .cloned();
+            .and_then(|connection| {
+                ConnectionHandleLease::checkout(&connection.uses, &connection.handles)
+                    .map(|lease| (connection.clone(), lease))
+            });
         let previous = match usable {
-            Some(connection) => {
+            Some((connection, lease)) => {
                 // Same local identity: reuse.  A superseded local identity:
                 // drain the predecessor and dial with the current one -- unless
                 // the bounded drain set is full, in which case the predecessor
@@ -3120,7 +3187,10 @@ impl PeerPool {
                 if connection.local_generation >= local_generation
                     || !self.begin_rotation_drain(&connection)
                 {
-                    let _ = reply.send(Ok(Checkout::Reuse(connection)));
+                    let _ = reply.send(Ok(Checkout::Reuse(PeerConnectionHandle {
+                        inner: connection,
+                        _lease: lease,
+                    })));
                     return Served::Reused;
                 }
                 self.connections.remove(destination);
@@ -3400,7 +3470,7 @@ impl PeerClient {
             .await?
             .map_err(|_| PeerTransportError::Cancelled)??;
         let (previous, local_generation, turn) = match checkout {
-            Checkout::Reuse(connection) => return Ok(PeerConnectionHandle { inner: connection }),
+            Checkout::Reuse(handle) => return Ok(handle),
             Checkout::Dial {
                 previous,
                 local_generation,
@@ -3426,10 +3496,16 @@ impl PeerClient {
         turn: DialTurn,
         dialed: Arc<ClientConnection>,
     ) -> Result<PeerConnectionHandle, PeerTransportError> {
+        // Held before the connection is pooled, so it is never pooled
+        // without its dialler's handle counted.
+        let lease = ConnectionHandleLease::dialed(&dialed.uses, &dialed.handles);
         match turn.connected(dialed.clone()).await {
             // No pool task is left to refuse it, which only a stopped
             // runtime causes.
-            Ok(true) | Err(_) => Ok(PeerConnectionHandle { inner: dialed }),
+            Ok(true) | Err(_) => Ok(PeerConnectionHandle {
+                _lease: lease,
+                inner: dialed,
+            }),
             Ok(false) => {
                 let _ = dialed
                     .shutdown_until(Instant::now() + self.limits.drain_timeout)
@@ -3681,6 +3757,7 @@ impl PeerClient {
             }
         });
         let uses = Arc::new(AtomicU64::new(0));
+        let handles = Arc::new(AtomicUsize::new(0));
         let pin_watcher = spawn_pin_watcher(
             &identity,
             &self.pin_provider,
@@ -3688,6 +3765,7 @@ impl PeerClient {
             connection_cancel.clone(),
             Some(ConnectionIdleEviction {
                 uses: uses.clone(),
+                handles: handles.clone(),
                 stream_permits: driver_stream_permits.clone(),
                 max_streams: self.limits.max_streams_per_connection,
                 idle_timeout: self.limits.idle_timeout,
@@ -3712,6 +3790,7 @@ impl PeerClient {
             joins,
             stream_permits: driver_stream_permits,
             uses,
+            handles,
             connection_bytes: Arc::new(AtomicUsize::new(0)),
             limits: self.limits.clone(),
             cancel: connection_cancel,
@@ -5749,6 +5828,95 @@ mod tests {
         drop(fourth_turn);
         observe_ended_turn(&mut pool).await;
         assert!(pool.dials.is_empty());
+    }
+
+    /// The counters of one pooled connection and its idle eviction, with no
+    /// stream out, for the E1-23 claim/checkout races.
+    fn idle_eviction_fixture(idle_timeout: Duration) -> ConnectionIdleEviction {
+        ConnectionIdleEviction {
+            uses: Arc::new(AtomicU64::new(0)),
+            handles: Arc::new(AtomicUsize::new(0)),
+            stream_permits: Arc::new(Semaphore::new(4)),
+            max_streams: 4,
+            idle_timeout,
+            phase: watch::Sender::new(ClientConnectionPhase::Live),
+        }
+    }
+
+    /// A checkout served after idle eviction has claimed the connection --
+    /// between the claim and the close that follows it -- is told the
+    /// connection is unusable, so the pool dials a replacement instead of
+    /// handing out a connection that is about to close.
+    #[tokio::test]
+    async fn checkout_after_an_idle_claim_finds_the_connection_unusable() {
+        let idle = Duration::from_secs(60);
+        let eviction = idle_eviction_fixture(idle);
+        let start = Instant::now();
+        let mut mark = None;
+        assert!(!eviction.claim_if_idle(&mut mark, start));
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle / 2));
+        assert!(eviction.claim_if_idle(&mut mark, start + idle));
+        assert!(
+            ConnectionHandleLease::checkout(&eviction.uses, &eviction.handles).is_none(),
+            "a claimed connection was handed out"
+        );
+        assert_eq!(eviction.handles.load(Ordering::Acquire), 0);
+    }
+
+    /// A checkout served just before the idle period ends counts as a use:
+    /// the pending claim loses, and the connection is not claimed again
+    /// before a whole new idle period has passed since it was seen unused.
+    #[tokio::test]
+    async fn checkout_before_an_idle_claim_restarts_the_idle_period() {
+        let idle = Duration::from_secs(60);
+        let eviction = idle_eviction_fixture(idle);
+        let start = Instant::now();
+        let mut mark = None;
+        assert!(!eviction.claim_if_idle(&mut mark, start));
+        let lease = ConnectionHandleLease::checkout(&eviction.uses, &eviction.handles)
+            .expect("an unclaimed connection is handed out");
+        // The handle is dropped at once, without an open: the checkout
+        // alone must have restarted the idle period.
+        drop(lease);
+        assert!(
+            !eviction.claim_if_idle(&mut mark, start + idle),
+            "a connection checked out during the idle period was claimed"
+        );
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle + idle / 2));
+        assert!(eviction.claim_if_idle(&mut mark, start + idle * 2));
+    }
+
+    /// A handle held for many idle periods without an open keeps its
+    /// connection: it is never claimed under its holder, and an open on it
+    /// is still admitted.  Once the last clone is dropped the idle period
+    /// starts over.
+    #[tokio::test]
+    async fn held_handle_is_never_claimed_however_long_it_is_held() {
+        let idle = Duration::from_secs(60);
+        let eviction = idle_eviction_fixture(idle);
+        let start = Instant::now();
+        let mut mark = None;
+        assert!(!eviction.claim_if_idle(&mut mark, start));
+        let lease = ConnectionHandleLease::checkout(&eviction.uses, &eviction.handles)
+            .expect("an unclaimed connection is handed out");
+        let clone = lease.clone();
+        for periods in 1..=5 {
+            assert!(
+                !eviction.claim_if_idle(&mut mark, start + idle * periods),
+                "a held connection was claimed after {periods} idle periods"
+            );
+        }
+        drop(lease);
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle * 6));
+        assert!(
+            record_connection_use(&eviction.uses),
+            "open on a held handle"
+        );
+        drop(clone);
+        assert_eq!(eviction.handles.load(Ordering::Acquire), 0);
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle * 7));
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle * 7 + idle / 2));
+        assert!(eviction.claim_if_idle(&mut mark, start + idle * 8));
     }
 
     #[tokio::test]

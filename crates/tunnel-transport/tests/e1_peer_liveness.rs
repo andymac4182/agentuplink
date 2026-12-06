@@ -706,3 +706,84 @@ async fn unused_pooled_connection_is_closed_at_the_configured_idle_timeout() -> 
     let _ = client.shutdown().await;
     Ok(())
 }
+
+/// A caller checks a pooled connection out and only opens on it later --
+/// the relay awaits its binding and admission checks in between.  However
+/// long that takes, the open is never refused as "connection closed": the
+/// held handle keeps its connection out of idle eviction, and a checkout
+/// counts as a use on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checked_out_connection_is_not_evicted_before_its_open() -> TestResult {
+    const POOL_IDLE: Duration = Duration::from_secs(1);
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("held-client");
+    let server_leaf = pki.issue_peer("held-server");
+    let limits = PeerTransportLimits {
+        idle_timeout: POOL_IDLE,
+        liveness_timeout: POOL_IDLE,
+        keep_alive_interval: Duration::from_millis(200),
+        ..liveness_limits()
+    };
+    let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
+    let path = Path::start(server.address).await?;
+    let client = client(&pki, &client_leaf, &server_leaf, &limits);
+    let destination = PeerDestination::new(path.address, SERVER_NAME);
+
+    let echo = |connection: tunnel_transport::PeerConnectionHandle| async move {
+        let mut stream = connection
+            .open(request(ECHO_PATH))
+            .await
+            .map_err(|error| format!("open on a checked-out connection: {error}"))?;
+        stream.finish().await?;
+        let response = stream.recv_response().await?;
+        if response.status() != StatusCode::OK {
+            return Err::<(), Box<dyn std::error::Error + Send + Sync>>(
+                format!("echo answered {}", response.status()).into(),
+            );
+        }
+        while stream.recv_chunk().await?.is_some() {}
+        Ok(())
+    };
+
+    // Pool one connection and let it be used once.
+    echo(client.connect(destination.clone()).await?).await?;
+
+    // Held for three idle timeouts between checkout and open, with nothing
+    // else using the connection: far past the point (1.25 idle timeouts)
+    // at which an unused connection is closed.
+    let held = client.connect(destination.clone()).await?;
+    sleep(POOL_IDLE * 3).await;
+    let stats = client
+        .pool_stats_for(&destination)
+        .await
+        .ok_or("the held connection left the pool")?;
+    if stats.closed {
+        return Err("a checked-out connection was closed as unused before its open".into());
+    }
+    echo(held).await?;
+    if server.connections() != 1 {
+        return Err("the held checkout was not served on its one connection".into());
+    }
+
+    // A checkout that lands late in an idle period -- 0.8 idle timeouts
+    // after the last use -- and is opened 0.6 idle timeouts later, which is
+    // 1.4 idle timeouts after that last use.
+    sleep(POOL_IDLE * 4 / 5).await;
+    let late = client.connect(destination.clone()).await?;
+    sleep(POOL_IDLE * 3 / 5).await;
+    echo(late).await?;
+    if server.connections() != 1 {
+        return Err("the late checkout was not served on its one connection".into());
+    }
+
+    // With no handle left the connection is unused again, and is closed.
+    wait_until(
+        "the released connection being closed as unused",
+        POOL_IDLE * 3,
+        || server.connections() == 0,
+    )
+    .await?;
+
+    let _ = client.shutdown().await;
+    Ok(())
+}
