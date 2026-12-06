@@ -961,3 +961,123 @@ async fn the_mtls_profile_is_unchanged_when_key_proof_is_configured() {
     .expect_err("a TLS identity with only the key-proof subprotocol");
     assert_eq!(refused_status(error).0, 426);
 }
+
+/// A `MakeWriter` sending every log write to the test's [`Captured`].
+#[derive(Clone)]
+struct CapturedWriter(std::sync::mpsc::Sender<Vec<u8>>);
+
+impl std::io::Write for CapturedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let _ = self.0.send(bytes.to_vec());
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedWriter {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// The log lines this thread wrote, read by the one test that owns it.
+struct Captured(std::sync::mpsc::Receiver<Vec<u8>>);
+
+impl Captured {
+    fn text(&mut self) -> String {
+        let bytes = self.0.try_iter().flatten().collect::<Vec<_>>();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// Capture this thread's log lines.  `#[tokio::test]` runs the relay's tasks
+/// on the test's own thread, so the socket handlers' lines are captured too.
+fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(CapturedWriter(sender))
+        .with_env_filter("info")
+        .with_ansi(false)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    (Captured(receiver), guard)
+}
+
+/// The device a refused proof names is the device's own claim: nothing
+/// verified it.  The log says so, under a field of its own, and never under
+/// the field that carries a certificate's verified identifier.
+#[tokio::test]
+async fn a_refused_proof_logs_the_claimed_device_as_unverified() {
+    let (mut captured, _guard) = capture();
+    let relay = start(true, false).await;
+    let mut socket = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("upgrade");
+    let issued = challenge(&mut socket).await;
+    let mut signed = answer(&issued, DeviceProofRole::Control, None);
+    signed.hostname = OTHER_HOSTNAME;
+    send_proof(&mut socket, relay.device.prove(&signed)).await;
+    assert_close(
+        next(&mut socket).await,
+        DEVICE_PROOF_REJECTED_CLOSE_CODE,
+        DEVICE_PROOF_REJECTED_CLOSE_REASON,
+    );
+    let text = captured.text();
+    let line = text
+        .lines()
+        .find(|line| line.contains("proof_wrong_hostname"))
+        .unwrap_or_else(|| panic!("no refusal line in {text}"));
+    assert!(
+        line.contains(&format!(
+            "claimed_device_unverified={}",
+            relay.device.device_id
+        )),
+        "{line}"
+    );
+    assert!(!line.contains("certificate_device"), "{line}");
+}
+
+/// A claimed identifier that is not a device identifier is not logged at
+/// all: no field, and none of its text.
+#[tokio::test]
+async fn a_claimed_device_that_is_not_an_identifier_is_not_logged() {
+    const CLAIM: &str = "e104-synthetic-claim-not-a-device-id";
+    let (mut captured, _guard) = capture();
+    let relay = start(true, false).await;
+    let mut socket = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("upgrade");
+    let issued = challenge(&mut socket).await;
+    let mut proof = relay
+        .device
+        .prove(&answer(&issued, DeviceProofRole::Control, None));
+    proof.connector_id = CLAIM.to_owned();
+    send_proof(&mut socket, proof).await;
+    assert_close(
+        next(&mut socket).await,
+        DEVICE_PROOF_REJECTED_CLOSE_CODE,
+        DEVICE_PROOF_REJECTED_CLOSE_REASON,
+    );
+    let text = captured.text();
+    let line = text
+        .lines()
+        .find(|line| line.contains("device session refused"))
+        .unwrap_or_else(|| panic!("no refusal line in {text}"));
+    assert!(line.contains("refusal=\"proof_unverified\""), "{line}");
+    assert!(!text.contains(CLAIM), "{text}");
+    assert!(!line.contains("claimed_device_unverified"), "{line}");
+    assert!(!line.contains("certificate_device"), "{line}");
+}

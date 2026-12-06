@@ -233,6 +233,33 @@ impl IssuedChallenge {
     }
 }
 
+/// One bounded, payload-free line per refused key proof.
+///
+/// The device a refused proof names is the device's own claim: no
+/// certificate has been verified, so it is logged as
+/// `claimed_device_unverified` and never as `certificate_device`, the field
+/// that carries a verified certificate's identifier on every other
+/// `device session refused` line.  It is logged only when it parses as a
+/// device identifier, re-rendered in canonical form; anything else a client
+/// put there is not logged at all.
+fn log_proof_refusal(stage: &'static str, refusal: ProofRefusal, claimed_device: &str) {
+    match claimed_device.parse::<Uuid>() {
+        Ok(claimed_device) => tracing::info!(
+            phase = "device_refused",
+            stage,
+            refusal = refusal.label(),
+            claimed_device_unverified = %claimed_device,
+            "device session refused"
+        ),
+        Err(_) => tracing::info!(
+            phase = "device_refused",
+            stage,
+            refusal = refusal.label(),
+            "device session refused"
+        ),
+    }
+}
+
 fn proof_rejected_close() -> Message {
     Message::Close(Some(CloseFrame {
         code: DEVICE_PROOF_REJECTED_CLOSE_CODE,
@@ -284,7 +311,7 @@ pub(crate) async fn prove_device(
                 .then_some(identity)
         }
         Err((refusal, claimed_device)) => {
-            super::log_device_refusal(stage, refusal.label(), &claimed_device);
+            log_proof_refusal(stage, refusal, &claimed_device);
             let _ = super::send_socket(socket, proof_rejected_close()).await;
             None
         }

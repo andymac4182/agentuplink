@@ -1883,6 +1883,11 @@ refused` lines come after authentication and are not limited:
   on a cluster relay, `control_forwarded`), `refusal` (`identity_rejected`,
   `credential_not_active`, `protocol_major_unsupported`, `owner_busy`) and
   `certificate_device`, the UUID in the TLS-verified certificate's role SAN.
+  A refused key proof (`stage` `control_proof` or `data_proof`, `refusal`
+  `proof_...`) has no verified certificate: it carries
+  `claimed_device_unverified` instead, the device identifier the proof
+  claimed, present only when that claim is a UUID. Treat it as a hint, not
+  as an identity: anyone can put any device's identifier there.
 - `TLS handshake refused`, with `listener` (`consumer` or `device`) and
   `refusal`: `client_certificate_missing`,
   `..._expired`, `..._not_yet_valid`, `..._unknown_issuer`,
