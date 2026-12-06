@@ -39,8 +39,8 @@ use tunnel_client::{
     ClientError, ConnectConfig,
     credentials::PinnedCredentials,
     supervisor::{
-        self, Cause, Event, Observer, OfflineStop, StopChannel, StopHandle, SupervisorError,
-        SupervisorIpcMode, SupervisorOptions,
+        self, Cause, Event, Observer, OfflineStop, Resilience, StopChannel, StopHandle,
+        SupervisorError, SupervisorIpcMode, SupervisorOptions,
     },
     supervisor_ipc::SupervisorStatus,
 };
@@ -332,6 +332,11 @@ pub fn start_client(options: ClientOptions, on_event: EventCallback) -> Result<C
         // meets its own previous owner lease, which the relay holds for up
         // to about 30 s: retried, not terminal, for the first 60 s.
         owner_busy_startup_grace: true,
+        // Nobody attends this device: what says nothing about it -- an
+        // endpoint whose certificate does not validate, a terminator
+        // without TLS 1.3 -- is retried at the maximum delay, never
+        // terminal.
+        resilience: Resilience::Unattended,
     };
     // The task holds a stop handle of its own.  When every handle is gone
     // the library takes that as a stop request, and the JavaScript object

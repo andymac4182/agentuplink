@@ -19,6 +19,17 @@ const options = (extra = {}) => ({
   ...extra,
 })
 
+/** The scenario's profile with its `[reconnect]` delays replaced. */
+const profileWithDelays = (initialMs, maxMs) =>
+  fs
+    .readFileSync(env('PROFILE_PATH'), 'utf8')
+    .replace(/initial_delay_ms = \d+/, `initial_delay_ms = ${initialMs}`)
+    .replace(/max_delay_ms = \d+/, `max_delay_ms = ${maxMs}`)
+
+/** The scenario's profile dialling `authority` (host:port) instead. */
+const profileDialling = (authority) =>
+  fs.readFileSync(env('PROFILE_PATH'), 'utf8').replace(/wss:\/\/localhost:\d+\//, `wss://${authority}/`)
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /** Resolve when `accept()` is truthy; fail the scenario after `ms`. */
@@ -46,4 +57,4 @@ const run = (body) => {
   )
 }
 
-module.exports = { assert, options, sleep, until, run }
+module.exports = { assert, options, profileWithDelays, profileDialling, sleep, until, run }

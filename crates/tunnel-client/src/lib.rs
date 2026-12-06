@@ -930,17 +930,22 @@ async fn open_socket(
                             .unwrap_or(DEFAULT_CONNECTION_LIMIT_RETRY_AFTER_MS),
                     }
                 }
-                // Classified before `sanitize_error` erases it: a certificate
-                // verification refusal is terminal, a certificate that is
-                // only not current on someone's clock is retryable with its
+                // Classified before `sanitize_error` erases it: the relay
+                // refusing this device's certificate is terminal, an endpoint
+                // whose own certificate this client cannot validate is
+                // retryable under its own code, a certificate that is only
+                // not current on someone's clock is retryable with its
                 // reason, and anything else is an opaque retryable failure.
                 Some(TlsFailure::Refused(reason)) => ClientError::TlsRefused(reason),
-                // The key-proof profile offers TLS 1.3 only, to a terminator
-                // the operator chose: one without TLS 1.3 answers every
-                // attempt the same way, so this is terminal there.  Under
-                // mTLS the classification is what it was: opaque, retryable.
+                Some(TlsFailure::RelayUntrusted(reason)) => ClientError::RelayUntrusted(reason),
+                // The key-proof profile offers TLS 1.3 only.  A terminator
+                // without it is named as such, and is retryable: whatever
+                // answered may be a proxy or a portal in the path, and a
+                // terminator's TLS policy is changed without touching the
+                // device.  Under mTLS the classification is what it was:
+                // opaque, retryable.
                 Some(TlsFailure::NoCommonVersion) if key_proof => {
-                    ClientError::Protocol(KEY_PROOF_REQUIRES_TLS_1_3.to_owned())
+                    ClientError::TlsVersionUnsupported
                 }
                 Some(TlsFailure::NotCurrent { scope, detail }) => ClientError::Transport {
                     scope,
@@ -2637,8 +2642,12 @@ data path";
 
 /// How a TLS handshake failure is classified before sanitization.
 enum TlsFailure {
-    /// A refusal no retry can fix; the reason is fixed text.
+    /// The relay refused **this device's** certificate with a TLS alert, for
+    /// a reason other than time; the reason is fixed text.
     Refused(&'static str),
+    /// **This client** could not validate the certificate the endpoint
+    /// presented, for a reason other than time; the reason is fixed text.
+    RelayUntrusted(&'static str),
     /// A certificate valid except for the time; retryable, with a fixed
     /// reason under a scope `safe_message` reveals.
     NotCurrent {
@@ -2725,22 +2734,27 @@ fn connection_limit_retry_after_ms(error: &tokio_tungstenite::tungstenite::Error
 /// failed`, so a reconnecting `connect` could not tell a wrong `server_ca`
 /// from a relay that is still restarting. Three outcomes:
 ///
-/// * **Terminal** (`TlsFailure::Refused`): this client refused the relay's
-///   certificate as from an unknown issuer (the wrong `server_ca`), badly
-///   signed, revoked, not valid for the relay's name, or not for server
-///   authentication; or the relay refused this device's certificate with an
-///   unknown-CA, bad, unsupported, revoked, unknown or required-but-absent
-///   certificate alert. These are properties of the identities, not of time
-///   or the network.
+/// * **Terminal** (`TlsFailure::Refused`): the relay refused this device's
+///   certificate with an unknown-CA, bad, unsupported, revoked, unknown or
+///   required-but-absent certificate alert. A relay that completed a TLS
+///   handshake this client validated said so about this device.
+/// * **The endpoint is not trusted** (`TlsFailure::RelayUntrusted`): this
+///   client refused the certificate it was shown as from an unknown issuer,
+///   badly signed, revoked, not valid for the relay's name, or not for
+///   server authentication. That is a wrong `server_ca` -- and it is equally
+///   a captive portal, a TLS-inspecting network or a load balancer's default
+///   certificate, none of which says anything about the device. Nothing
+///   authenticated was heard, so it is retryable
+///   ([`ClientError::RelayUntrusted`]); a supervisor decides how slowly.
 /// * **Retryable with its reason** (`TlsFailure::NotCurrent`): a certificate
 ///   that is expired or not yet valid **on somebody's clock** -- the relay's
 ///   certificate on ours, or ours on the relay's (the `certificate_expired`
 ///   alert). Clock skew between a CA, a relay and a device is ordinary, and a
 ///   relay certificate can be renewed; `connect` settles the device side
 ///   against its own certificate (see `DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE`).
-/// * **No TLS version in common** (`TlsFailure::NoCommonVersion`): terminal
-///   under the key-proof profile, whose terminator is TLS 1.3 or never
-///   reachable; opaque and retryable under mTLS, as before this variant
+/// * **No TLS version in common** (`TlsFailure::NoCommonVersion`): named
+///   under the key-proof profile ([`ClientError::TlsVersionUnsupported`],
+///   retryable); opaque and retryable under mTLS, as before this variant
 ///   existed.
 /// * **Opaque and retryable** (`None`): a reset, an EOF, an I/O error, a
 ///   timeout, a middlebox dropping the connection, an unclassified alert such
@@ -2766,6 +2780,7 @@ fn tls_refusal(error: &tokio_tungstenite::tungstenite::Error) -> Option<TlsFailu
 fn classify_rustls_refusal(error: &rustls::Error) -> Option<TlsFailure> {
     use rustls::{AlertDescription as Alert, CertificateError as Cert};
     let refused = |reason| Some(TlsFailure::Refused(reason));
+    let untrusted = |reason| Some(TlsFailure::RelayUntrusted(reason));
     let relay_not_current = |detail| {
         Some(TlsFailure::NotCurrent {
             scope: RELAY_CERTIFICATE_NOT_CURRENT_SCOPE,
@@ -2774,17 +2789,17 @@ fn classify_rustls_refusal(error: &rustls::Error) -> Option<TlsFailure> {
     };
     match error {
         rustls::Error::InvalidCertificate(reason) => match reason {
-            Cert::UnknownIssuer => refused(
+            Cert::UnknownIssuer => untrusted(
                 "the relay's certificate was refused: unknown issuer (check credentials.server_ca)",
             ),
-            Cert::BadSignature => refused("the relay's certificate was refused: bad signature"),
-            Cert::Revoked => refused("the relay's certificate was refused: revoked"),
+            Cert::BadSignature => untrusted("the relay's certificate was refused: bad signature"),
+            Cert::Revoked => untrusted("the relay's certificate was refused: revoked"),
             Cert::NotValidForName | Cert::NotValidForNameContext { .. } => {
-                refused("the relay's certificate was refused: not valid for the relay_url host")
+                untrusted("the relay's certificate was refused: not valid for the relay_url host")
             }
-            Cert::InvalidPurpose | Cert::InvalidPurposeContext { .. } => {
-                refused("the relay's certificate was refused: not valid for server authentication")
-            }
+            Cert::InvalidPurpose | Cert::InvalidPurposeContext { .. } => untrusted(
+                "the relay's certificate was refused: not valid for server authentication",
+            ),
             Cert::Expired | Cert::ExpiredContext { .. } => relay_not_current(
                 "the relay's certificate is expired on this host's clock: the relay's certificate needs renewing, or this host's clock is ahead; retrying",
             ),
@@ -2976,12 +2991,33 @@ pub enum ClientError {
     /// existing owner before starting another session; this is terminal and
     /// never eligible for an automatic reconnect or takeover.
     OwnerBusy,
-    /// TLS certificate verification refused, on either side, for a reason no
-    /// retry can fix (see `tls_refusal`).  The string is a fixed reason
-    /// written by this crate, never peer or certificate content.  Terminal:
-    /// `CREDENTIAL_ERROR`, not retryable, and `connect` does not reconnect
-    /// after it.
+    /// The relay refused **this device's** certificate with a TLS alert, for
+    /// a reason no retry can fix (see `tls_refusal`).  The string is a fixed
+    /// reason written by this crate, never peer or certificate content.
+    /// Terminal: `CREDENTIAL_ERROR`, not retryable, and `connect` does not
+    /// reconnect after it.
     TlsRefused(&'static str),
+    /// **This client** could not validate the certificate the endpoint at
+    /// `relay_url` presented: unknown issuer, bad signature, revoked, not
+    /// valid for the host name or not for server authentication (see
+    /// `tls_refusal`; a certificate that is only expired or not yet valid is
+    /// `Transport`).  The string is a fixed reason written by this crate.
+    ///
+    /// `RELAY_UNTRUSTED`, **retryable**: a wrong `server_ca` produces it, and
+    /// so do a captive portal, a TLS-inspecting network and a load
+    /// balancer's default certificate, which clear without anyone touching
+    /// the device.  It was `TlsRefused` -- terminal -- until the second E1
+    /// review.  `tunnel-client connect` keeps the terminal classification it
+    /// has published (`supervisor::Resilience::Published`).
+    RelayUntrusted(&'static str),
+    /// Under the key-proof profile, which offers TLS 1.3 only: the endpoint
+    /// answered that it has no TLS version in common.
+    /// `TLS_VERSION_UNSUPPORTED`, **retryable** for the same reason as
+    /// [`ClientError::RelayUntrusted`]: what answered may not be the relay's
+    /// terminator, and a terminator's TLS policy is changed without touching
+    /// the device.  It was a terminal `Protocol` error for the few days
+    /// between E1-06's review and the second E1 review.
+    TlsVersionUnsupported,
     /// The relay's listener was at its connection limit and refused the
     /// upgrade `503 CONNECTION_LIMIT` (task rows M6-C153, M6-C194).
     /// Retryable, as `TRANSPORT_ERROR`; a caller that retries must wait at
@@ -3012,6 +3048,8 @@ impl ClientError {
             Self::Transport { .. } | Self::ConnectionLimit { .. } => "TRANSPORT_ERROR",
             Self::OwnerBusy => "OWNER_BUSY",
             Self::TlsRefused(_) => "CREDENTIAL_ERROR",
+            Self::RelayUntrusted(_) => "RELAY_UNTRUSTED",
+            Self::TlsVersionUnsupported => "TLS_VERSION_UNSUPPORTED",
             Self::HandshakeTimeout => "DEADLINE_EXCEEDED",
             Self::AuthorizationExpired => "AUTHORIZATION_STALE",
             Self::QueueLimit | Self::OpenRetentionFull => "RESOURCE_EXHAUSTED",
@@ -3028,6 +3066,8 @@ impl ClientError {
             self,
             Self::Transport { .. }
                 | Self::ConnectionLimit { .. }
+                | Self::RelayUntrusted(_)
+                | Self::TlsVersionUnsupported
                 | Self::HandshakeTimeout
                 | Self::OpenRetentionFull
         )
@@ -3082,7 +3122,8 @@ impl ClientError {
                 "device already has an active owner; stop it before starting another session"
                     .to_owned()
             }
-            Self::TlsRefused(reason) => (*reason).to_owned(),
+            Self::TlsRefused(reason) | Self::RelayUntrusted(reason) => (*reason).to_owned(),
+            Self::TlsVersionUnsupported => KEY_PROOF_REQUIRES_TLS_1_3.to_owned(),
             Self::ConnectionLimit { retry_after_ms } => {
                 format!("relay listener connection limit reached; retry after {retry_after_ms} ms")
             }
@@ -3214,9 +3255,61 @@ mod tests {
         assert_eq!(ClientError::Protocol(exact.clone()).to_string(), exact);
     }
 
+    /// Review round 2, item 2: failing to validate the certificate the
+    /// endpoint presented is told apart from the relay refusing this
+    /// device's certificate.  Only the second is something an authenticated
+    /// relay said about the device.
+    #[test]
+    fn an_unvalidated_relay_certificate_is_not_a_refusal_of_the_device() {
+        use rustls::{AlertDescription as Alert, CertificateError as Cert, Error as Tls};
+        for error in [
+            Cert::UnknownIssuer,
+            Cert::BadSignature,
+            Cert::Revoked,
+            Cert::NotValidForName,
+            Cert::InvalidPurpose,
+        ] {
+            let described = format!("{error:?}");
+            let Some(TlsFailure::RelayUntrusted(reason)) =
+                classify_rustls_refusal(&Tls::InvalidCertificate(error))
+            else {
+                panic!("{described} is not classified as an untrusted relay certificate");
+            };
+            let error = ClientError::RelayUntrusted(reason);
+            assert_eq!(error.code(), "RELAY_UNTRUSTED", "{described}");
+            assert!(error.retryable(), "{described}");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("the relay's certificate was refused: ")
+            );
+        }
+        for alert in [
+            Alert::UnknownCA,
+            Alert::BadCertificate,
+            Alert::UnsupportedCertificate,
+            Alert::CertificateRevoked,
+            Alert::CertificateUnknown,
+            Alert::CertificateRequired,
+        ] {
+            let Some(TlsFailure::Refused(reason)) =
+                classify_rustls_refusal(&Tls::AlertReceived(alert))
+            else {
+                panic!("{alert:?} is not classified as the relay refusing the device");
+            };
+            let error = ClientError::TlsRefused(reason);
+            assert_eq!(error.code(), "CREDENTIAL_ERROR", "{alert:?}");
+            assert!(!error.retryable(), "{alert:?}");
+        }
+        let version = ClientError::TlsVersionUnsupported;
+        assert_eq!(version.code(), "TLS_VERSION_UNSUPPORTED");
+        assert!(version.retryable());
+        assert_eq!(version.to_string(), KEY_PROOF_REQUIRES_TLS_1_3);
+    }
+
     /// A handshake that failed for want of a common TLS version is told
     /// apart from every other alert and incompatibility, which stay opaque
-    /// (`None`): the key-proof profile treats only the former as terminal.
+    /// (`None`): the key-proof profile names only the former.
     #[test]
     fn a_tls_version_mismatch_is_classified_apart_from_other_failures() {
         use rustls::{AlertDescription as Alert, Error as Tls, PeerIncompatible};

@@ -78,6 +78,58 @@ pub struct SupervisorOptions {
     /// a second connector that really is competing for the device still
     /// ends `OWNER_BUSY`, after the grace instead of at once.
     pub owner_busy_startup_grace: bool,
+    /// What a failure that says nothing about this device does to the
+    /// supervisor: end it, as `tunnel-client connect` has published, or
+    /// never.
+    pub resilience: Resilience,
+}
+
+/// How the supervisor treats a failure that can be transient or caused by
+/// the network, where the two hosts of this loop differ.
+///
+/// The rule an unattended device needs (second E1 review): **terminal is
+/// reserved for what an authenticated relay stated about this device** --
+/// revoked, unknown, proof rejected, certificate refused -- **and for host
+/// configuration this client can prove wrong locally**. Everything else is
+/// retried, at the policy's maximum delay if it is unlikely to clear soon,
+/// and its code is in every [`Event::Disconnected`] and [`Event::Backoff`]
+/// so the host can show it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Resilience {
+    /// `tunnel-client connect`'s published classification, unchanged: an
+    /// endpoint whose certificate this client cannot validate
+    /// ([`ClientError::RelayUntrusted`]) ends the supervisor
+    /// `CREDENTIAL_ERROR` (exit `3`), a key-proof terminator without TLS 1.3
+    /// ([`ClientError::TlsVersionUnsupported`]) ends it `PROTOCOL_ERROR`
+    /// (exit `1`), and the first retry waits like every other.
+    /// An operator reads the exit status and a service manager restarts.
+    #[default]
+    Published,
+    /// For a device nobody attends (the `client-napi` addon): those two are
+    /// retried under their own codes ([`Cause::RelayUntrusted`],
+    /// [`Cause::TlsVersionUnsupported`]) with the delay at the policy's
+    /// maximum from the first attempt -- a captive portal, a TLS-inspecting
+    /// network or a load balancer's default certificate produces the first,
+    /// and none of them is fixed by ending the client.
+    Unattended,
+}
+
+impl Resilience {
+    /// The error as this host's supervisor reports and classifies it.
+    /// Under [`Resilience::Published`] the two causes the CLI has never
+    /// published are folded back into the ones it has, message unchanged.
+    fn classify(self, error: SupervisorError) -> SupervisorError {
+        let published = match (self, error.cause) {
+            (Self::Published, Cause::RelayUntrusted) => Cause::CredentialError,
+            (Self::Published, Cause::TlsVersionUnsupported) => Cause::ProtocolError,
+            _ => return error,
+        };
+        SupervisorError {
+            cause: published,
+            message: error.message,
+            retryable: false,
+        }
+    }
 }
 
 /// How [`run`] ends when a stop request arrives while no session is live:
@@ -356,6 +408,7 @@ where
         ipc,
         offline_stop,
         owner_busy_startup_grace,
+        resilience,
     } = options;
     let mut publisher = SupervisorPublisher::start(&config, ipc, observer)?;
     let mut stop = Stops {
@@ -373,6 +426,7 @@ where
                 (!reconnect, offline_stop),
                 Tolerance {
                     owner_busy_startup_grace,
+                    resilience,
                 },
                 cua_opt_in,
             )
@@ -419,6 +473,16 @@ pub enum Cause {
     ProtocolError,
     SupervisorFailed,
     SignalError,
+    /// This client could not validate the certificate the endpoint at
+    /// `relay_url` presented ([`ClientError::RelayUntrusted`]). Reported
+    /// under this name only with [`Resilience::Unattended`]; `connect`
+    /// reports it as `CREDENTIAL_ERROR`, as published.
+    RelayUntrusted,
+    /// A key-proof terminator answered that it has no TLS 1.3
+    /// ([`ClientError::TlsVersionUnsupported`]). Reported under this name
+    /// only with [`Resilience::Unattended`]; `connect` reports it as
+    /// `PROTOCOL_ERROR`, as published.
+    TlsVersionUnsupported,
     /// `status`: no supervisor is listening for this profile (M6-06).
     SupervisorAbsent,
     /// `connect`: another supervisor already holds this profile (M6-06).
@@ -457,6 +521,8 @@ impl Cause {
             Self::ProtocolError => "PROTOCOL_ERROR",
             Self::SupervisorFailed => "SUPERVISOR_FAILED",
             Self::SignalError => "SIGNAL_ERROR",
+            Self::RelayUntrusted => "RELAY_UNTRUSTED",
+            Self::TlsVersionUnsupported => "TLS_VERSION_UNSUPPORTED",
             Self::SupervisorAbsent => "SUPERVISOR_ABSENT",
             Self::SupervisorRunning => "SUPERVISOR_RUNNING",
             Self::SupervisorLockFailed => "SUPERVISOR_LOCK_FAILED",
@@ -533,6 +599,11 @@ impl Cause {
             Self::RenewalPending | Self::RenewalNotPending => 2,
             Self::CredentialError | Self::IpcUnauthorized => 3,
             Self::TransportError | Self::SessionClosed | Self::AuthorizationStale => 4,
+            // Retryable, and reported under these names only by a host that
+            // retries them (`Resilience::Unattended`): the relay could not
+            // be reached as itself. `connect` folds them into the statuses
+            // it has published, `3` and `1`.
+            Self::RelayUntrusted | Self::TlsVersionUnsupported => 4,
             Self::DeadlineExceeded => 5,
             Self::OwnerBusy | Self::ResourceExhausted => 7,
             Self::RenewalLocked => 7,
@@ -557,6 +628,8 @@ impl Cause {
             }
             ClientError::OwnerBusy => Self::OwnerBusy,
             ClientError::TlsRefused(_) => Self::CredentialError,
+            ClientError::RelayUntrusted(_) => Self::RelayUntrusted,
+            ClientError::TlsVersionUnsupported => Self::TlsVersionUnsupported,
             ClientError::HandshakeTimeout => Self::DeadlineExceeded,
             ClientError::AuthorizationExpired => Self::AuthorizationStale,
             ClientError::QueueLimit | ClientError::OpenRetentionFull => Self::ResourceExhausted,
@@ -878,6 +951,10 @@ enum SessionEnd {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReconnectClass {
     Retryable,
+    /// Retryable, with the delay at the policy's maximum from the first
+    /// attempt: it says nothing about this device, and is unlikely to clear
+    /// in seconds.
+    RetryableAtMax,
     /// Retryable only while the owner slot the relay reports busy can be
     /// this process's own previous session, whose lease has not yet lapsed.
     OwnerBusy,
@@ -892,9 +969,16 @@ impl Cause {
             Self::InvalidInvocation | Self::ConfigError | Self::InvalidConfig => {
                 ReconnectClass::Terminal
             }
-            // The local credential could not be loaded, or TLS verification
-            // refused a certificate on either side (`ClientError::TlsRefused`).
+            // The local credential could not be loaded, or the relay refused
+            // this device's certificate (`ClientError::TlsRefused`), proof or
+            // identity. Under `Resilience::Published` also an endpoint whose
+            // certificate this client could not validate.
             Self::CredentialError => ReconnectClass::Terminal,
+            // Nothing authenticated was heard: a wrong `server_ca`, but as
+            // readily a captive portal, an inspecting proxy, a load
+            // balancer's default certificate or TLS policy. Only a host
+            // that asked (`Resilience::Unattended`) sees these causes.
+            Self::RelayUntrusted | Self::TlsVersionUnsupported => ReconnectClass::RetryableAtMax,
             // Refused TCP, a reset, EOF, a closed socket, a failed rotation or
             // retained recovery, a relay that closed the session: exactly what a
             // relay restart, a network change or a laptop waking produce.
@@ -976,6 +1060,7 @@ pub const OWNER_BUSY_STARTUP_GRACE: std::time::Duration = OWNER_BUSY_RECONNECT_W
 #[derive(Clone, Copy, Debug, Default)]
 struct Tolerance {
     owner_busy_startup_grace: bool,
+    resilience: Resilience,
 }
 
 /// The reconnect policy for this run: the profile's `[reconnect]` table,
@@ -1015,7 +1100,19 @@ impl ReconnectPolicy {
     /// half the ceiling is what separates devices that lost the same relay at
     /// the same instant.
     fn delay(&self, attempt: u32, random: u64) -> std::time::Duration {
-        let ceiling = u64::try_from(self.ceiling(attempt).as_millis()).unwrap_or(u64::MAX);
+        Self::equal_jitter(self.ceiling(attempt), random)
+    }
+
+    /// The delay before a retry of something unlikely to clear soon
+    /// ([`ReconnectClass::RetryableAtMax`]): the same equal jitter over the
+    /// policy's maximum, whatever the attempt -- `[max/2, max]`, so devices
+    /// behind one misconfigured endpoint still do not retry together.
+    fn delay_at_max(&self, random: u64) -> std::time::Duration {
+        Self::equal_jitter(self.max, random)
+    }
+
+    fn equal_jitter(ceiling: std::time::Duration, random: u64) -> std::time::Duration {
+        let ceiling = u64::try_from(ceiling.as_millis()).unwrap_or(u64::MAX);
         let floor = ceiling / 2;
         let spread = ceiling - floor;
         std::time::Duration::from_millis(floor + random % (spread + 1))
@@ -1188,8 +1285,9 @@ impl ReconnectState {
                 self.failures = 0;
             }
         }
-        let retryable = match cause.reconnect_class() {
-            ReconnectClass::Retryable => true,
+        let class = cause.reconnect_class();
+        let retryable = match class {
+            ReconnectClass::Retryable | ReconnectClass::RetryableAtMax => true,
             ReconnectClass::Terminal => false,
             ReconnectClass::OwnerBusy => {
                 // This process's own previous session, or -- when the host
@@ -1213,7 +1311,11 @@ impl ReconnectState {
         }
         ReconnectDecision::Retry {
             attempt: self.failures,
-            delay: policy.delay(self.failures, random),
+            delay: if class == ReconnectClass::RetryableAtMax {
+                policy.delay_at_max(random)
+            } else {
+                policy.delay(self.failures, random)
+            },
         }
     }
 }
@@ -1672,7 +1774,11 @@ async fn run_supervised<S: StopSource, O: Observer>(
                 error,
                 ready,
                 retry_after,
-            } => (error, ready, retry_after),
+            } => (
+                policy.tolerance.resilience.classify(error),
+                ready,
+                retry_after,
+            ),
         };
         let decision = state.decide(
             &policy,
@@ -3295,7 +3401,7 @@ mod tests {
     /// change to any arm must change this table and the document together.
     #[test]
     fn reconnect_classification_matches_the_documented_table() {
-        use ReconnectClass::{OwnerBusy, Retryable, Terminal};
+        use ReconnectClass::{OwnerBusy, Retryable, RetryableAtMax, Terminal};
         let table = [
             (Cause::InvalidInvocation, Terminal),
             (Cause::ConfigError, Terminal),
@@ -3311,6 +3417,8 @@ mod tests {
             (Cause::ProtocolError, Terminal),
             (Cause::SupervisorFailed, Terminal),
             (Cause::SignalError, Terminal),
+            (Cause::RelayUntrusted, RetryableAtMax),
+            (Cause::TlsVersionUnsupported, RetryableAtMax),
         ];
         for (cause, class) in table {
             assert_eq!(cause.reconnect_class(), class, "{cause:?}");
@@ -3319,6 +3427,93 @@ mod tests {
         let refused = SupervisorError::from_client(ClientError::TlsRefused("synthetic"));
         assert_eq!(refused.cause.reconnect_class(), Terminal);
         assert!(!refused.retryable);
+    }
+
+    /// Review round 2, item 2: an endpoint whose certificate this client
+    /// cannot validate, and a key-proof terminator without TLS 1.3, say
+    /// nothing about the device. For an unattended host they are retried
+    /// under their own codes with the delay at the policy's maximum from
+    /// the first attempt; `connect` keeps the terminal classification and
+    /// the codes it has published.
+    #[test]
+    fn an_untrusted_relay_is_retried_at_the_maximum_only_for_an_unattended_host() {
+        let policy = policy(1_000, 60_000, 0);
+        let now = tokio::time::Instant::now();
+        for (error, code, published, published_code) in [
+            (
+                ClientError::RelayUntrusted("the relay's certificate was refused: synthetic"),
+                "RELAY_UNTRUSTED",
+                Cause::CredentialError,
+                "CREDENTIAL_ERROR",
+            ),
+            (
+                ClientError::TlsVersionUnsupported,
+                "TLS_VERSION_UNSUPPORTED",
+                Cause::ProtocolError,
+                "PROTOCOL_ERROR",
+            ),
+        ] {
+            let message = error.to_string();
+            let unattended = Resilience::Unattended.classify(SupervisorError::from_client(error));
+            assert_eq!(unattended.code(), code);
+            assert!(unattended.retryable);
+            assert_eq!(unattended.message, message);
+            assert_eq!(
+                unattended.cause.reconnect_class(),
+                ReconnectClass::RetryableAtMax
+            );
+            let mut state = ReconnectState::default();
+            for attempt in 1..=3 {
+                for random in [0, 1, 29_999, u64::MAX] {
+                    let delay = policy.delay_at_max(random);
+                    assert!((30_000..=60_000).contains(&delay.as_millis()), "{delay:?}");
+                }
+                assert_eq!(
+                    state.decide(&policy, unattended.cause, None, now, 0),
+                    ReconnectDecision::Retry {
+                        attempt,
+                        delay: std::time::Duration::from_secs(30),
+                    },
+                    "attempt {attempt} waits at the maximum, not at 1 s doubling"
+                );
+            }
+            // The profile's own limit still ends it, under its own code.
+            let mut limited = ReconnectState::default();
+            let two = self::policy(1_000, 60_000, 2);
+            for _ in 0..2 {
+                assert!(matches!(
+                    limited.decide(&two, unattended.cause, None, now, 0),
+                    ReconnectDecision::Retry { .. }
+                ));
+            }
+            assert_eq!(
+                limited.decide(&two, unattended.cause, None, now, 0),
+                ReconnectDecision::Exit
+            );
+
+            let published_error = Resilience::Published.classify(SupervisorError {
+                cause: unattended.cause,
+                message: message.clone(),
+                retryable: true,
+            });
+            assert_eq!(published_error.cause, published);
+            assert_eq!(published_error.code(), published_code);
+            assert!(!published_error.retryable);
+            assert_eq!(published_error.message, message);
+            assert_eq!(
+                ReconnectState::default().decide(&policy, published_error.cause, None, now, 0),
+                ReconnectDecision::Exit,
+                "connect ends at once, as published"
+            );
+        }
+        // Neither host retries the relay's refusal of this device.
+        for resilience in [Resilience::Published, Resilience::Unattended] {
+            let refused = resilience.classify(SupervisorError::from_client(
+                ClientError::TlsRefused("synthetic"),
+            ));
+            assert_eq!(refused.cause, Cause::CredentialError);
+            assert_eq!(refused.cause.reconnect_class(), ReconnectClass::Terminal);
+        }
     }
 
     /// `OWNER_BUSY` on a fresh process's first attempt is another
@@ -3380,6 +3575,7 @@ mod tests {
         let tolerant = ReconnectPolicy {
             tolerance: Tolerance {
                 owner_busy_startup_grace: true,
+                ..Tolerance::default()
             },
             ..policy(1_000, 60_000, 0)
         };

@@ -897,6 +897,9 @@ async fn run_connect(path: PathBuf, json: bool, no_reconnect: bool) -> Result<()
         // owner lease for up to about 30 s. Retried for the first 60 s;
         // after that `OWNER_BUSY` is exit 7, as published.
         owner_busy_startup_grace: true,
+        // The classification and the codes this command has published: an
+        // unvalidated relay certificate is `CREDENTIAL_ERROR`, exit 3.
+        resilience: supervisor::Resilience::Published,
     };
     supervisor::run(options, &mut stop, &mut ConnectOutput { json }).await
 }
@@ -1782,7 +1785,7 @@ mod tests {
     /// string the test chose itself.
     #[test]
     fn every_client_error_variant_maps_to_an_actionable_exit_code() {
-        let cases: [(ClientError, &str, u8); 13] = [
+        let cases: [(ClientError, &str, u8); 15] = [
             (
                 ClientError::Config(tunnel_client::RuntimeConfigError::Invalid("synthetic")),
                 "INVALID_CONFIG",
@@ -1814,6 +1817,19 @@ mod tests {
                 ClientError::TlsRefused("synthetic fixed reason"),
                 "CREDENTIAL_ERROR",
                 3,
+            ),
+            // Retryable, and never reported by `connect` under these names:
+            // `Resilience::Published` folds them into `CREDENTIAL_ERROR`
+            // (3) and `PROTOCOL_ERROR` (1), as published.
+            (
+                ClientError::RelayUntrusted("synthetic fixed reason"),
+                "RELAY_UNTRUSTED",
+                4,
+            ),
+            (
+                ClientError::TlsVersionUnsupported,
+                "TLS_VERSION_UNSUPPORTED",
+                4,
             ),
             (ClientError::HandshakeTimeout, "DEADLINE_EXCEEDED", 5),
             (ClientError::AuthorizationExpired, "AUTHORIZATION_STALE", 4),
@@ -1848,8 +1864,8 @@ mod tests {
         );
         assert_eq!(
             seen.len(),
-            10,
-            "ten distinct codes across thirteen variants"
+            12,
+            "twelve distinct codes across fifteen variants"
         );
     }
 
@@ -2026,7 +2042,7 @@ mod tests {
     /// exhaustive match with no fallback arm into this array, and the test
     /// below requires the two to agree, so a new variant now fails to build
     /// until it is listed here.
-    const ALL_CAUSES: [Cause; 21] = [
+    const ALL_CAUSES: [Cause; 23] = [
         Cause::InvalidInvocation,
         Cause::ConfigError,
         Cause::InvalidConfig,
@@ -2048,6 +2064,8 @@ mod tests {
         Cause::RenewalPending,
         Cause::RenewalNotPending,
         Cause::RenewalLocked,
+        Cause::RelayUntrusted,
+        Cause::TlsVersionUnsupported,
     ];
 
     fn cause_index(cause: Cause) -> usize {
@@ -2073,6 +2091,8 @@ mod tests {
             Cause::RenewalPending => 18,
             Cause::RenewalNotPending => 19,
             Cause::RenewalLocked => 20,
+            Cause::RelayUntrusted => 21,
+            Cause::TlsVersionUnsupported => 22,
         }
     }
 
@@ -2135,6 +2155,8 @@ mod tests {
             ClientError::ConnectionLimit {
                 retry_after_ms: 1_000,
             },
+            ClientError::RelayUntrusted("s"),
+            ClientError::TlsVersionUnsupported,
         ]
     }
 
@@ -2156,7 +2178,7 @@ mod tests {
     #[test]
     fn the_cli_and_the_library_publish_the_same_diagnostic_code() {
         let errors = every_client_error();
-        assert_eq!(errors.len(), 13, "one entry per ClientError variant");
+        assert_eq!(errors.len(), 15, "one entry per ClientError variant");
         for error in errors {
             let described = format!("{error:?}");
             assert_eq!(

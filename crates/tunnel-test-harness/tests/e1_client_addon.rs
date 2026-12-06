@@ -16,7 +16,8 @@
 //! its last line `ok` are the verdict.  The "relay" is a loopback port that
 //! either refuses connections (every attempt fails at once, so the
 //! supervisor backs off) or accepts them and never answers (the attempt
-//! hangs in the TLS handshake).
+//! hangs in the TLS handshake), or one of the small TLS stand-ins of
+//! [`Relay`]: none of them is a relay, and none admits a device.
 //!
 //! Every certificate and key is generated at test time.
 #![cfg(unix)]
@@ -28,7 +29,18 @@ use std::{
     time::Duration,
 };
 
-use tokio::{net::TcpListener, process::Command, time::timeout};
+use futures_util::SinkExt;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    process::Command,
+    time::timeout,
+};
+use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::tungstenite::{
+    Message,
+    handshake::server::{Request, Response},
+};
 use tunnel_test_harness::{FixturePki, FixtureTopology, node_addon::install_client_addon_package};
 
 /// The bound on one scenario; `kill_on_drop` ends a node that outlives it.
@@ -61,6 +73,138 @@ enum Relay {
     Refusing,
     /// A listener that accepts and never answers: the attempt hangs.
     Silent,
+    /// A TLS endpoint whose certificate chains to an authority the device
+    /// does not trust: what a captive portal, a TLS-inspecting network or a
+    /// load balancer's default certificate presents.
+    Untrusted,
+    /// An endpoint that answers every ClientHello with a fatal
+    /// `protocol_version` alert: a terminator without TLS 1.3.
+    Tls12Only,
+    /// A trusted TLS endpoint that upgrades the device socket and then
+    /// sends a binary frame where the key-proof challenge belongs: a
+    /// connection routed to something that is not this relay.
+    Misrouted,
+    /// A trusted TLS endpoint that answers the upgrade with this status and
+    /// `Retry-After` value, and no relay error body.
+    Busy(u16, &'static str),
+}
+
+/// Serve `relay` on `listener` until the test ends.
+fn stand_in(relay: &Relay, listener: TcpListener, pki: &FixturePki) {
+    let acceptor = |pki: &FixturePki| {
+        let server = pki.issue_server("localhost").expect("server certificate");
+        TlsAcceptor::from(
+            tunnel_transport::load_server_config_from_pem(
+                server.certificate_pem.as_bytes(),
+                server.private_key_pem.as_bytes(),
+                None,
+            )
+            .expect("stand-in TLS"),
+        )
+    };
+    match *relay {
+        Relay::Refusing => drop(listener),
+        Relay::Silent => {
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    held.push(stream);
+                }
+            });
+        }
+        Relay::Untrusted => {
+            // Another authority entirely: the device's `serverCaPem` is not it.
+            let acceptor = acceptor(&FixturePki::new().expect("another PKI"));
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let _ = acceptor.accept(stream).await;
+                    });
+                }
+            });
+        }
+        Relay::Tls12Only => {
+            tokio::spawn(async move {
+                while let Ok((mut client, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut hello = [0u8; 4096];
+                        if client.read(&mut hello).await.is_err() {
+                            return;
+                        }
+                        // Alert record, TLS 1.2 record version, fatal(2),
+                        // protocol_version(70).
+                        let _ = client
+                            .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46])
+                            .await;
+                        let _ = client.shutdown().await;
+                    });
+                }
+            });
+        }
+        Relay::Misrouted => {
+            let acceptor = acceptor(pki);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(misrouted(acceptor, stream));
+                }
+            });
+        }
+        Relay::Busy(status, retry_after) => {
+            let acceptor = acceptor(pki);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut stream) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        let mut head = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
+                            if stream.read_exact(&mut byte).await.is_err() {
+                                return;
+                            }
+                            head.push(byte[0]);
+                        }
+                        let answer = format!(
+                            "HTTP/1.1 {status} Busy\r\nRetry-After: {retry_after}\r\n\
+                             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(answer.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+        }
+    }
+}
+
+/// Upgrade the device socket with whatever subprotocol it offered, then
+/// send a binary frame where the key-proof challenge belongs.
+// The handshake callback's error type is tungstenite's, not ours.
+#[allow(clippy::result_large_err)]
+async fn misrouted(acceptor: TlsAcceptor, stream: TcpStream) {
+    let Ok(stream) = acceptor.accept(stream).await else {
+        return;
+    };
+    let select = |request: &Request, mut response: Response| {
+        if let Some(offered) = request.headers().get("sec-websocket-protocol") {
+            response
+                .headers_mut()
+                .insert("sec-websocket-protocol", offered.clone());
+        }
+        Ok(response)
+    };
+    let Ok(mut socket) = tokio_tungstenite::accept_hdr_async(stream, select).await else {
+        return;
+    };
+    let _ = socket
+        .send(Message::Binary(b"not this relay".to_vec().into()))
+        .await;
+    // Leave the socket open: the client must not wait for a close.
+    tokio::time::sleep(Duration::from_secs(30)).await;
 }
 
 /// Run `tests/e1_client_addon/<scenario>.js` under plain Node and return
@@ -81,18 +225,7 @@ async fn run_scenario(
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("address").port();
-    let _held = match relay {
-        Relay::Refusing => {
-            drop(listener);
-            None
-        }
-        Relay::Silent => Some(tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((stream, _)) = listener.accept().await {
-                held.push(stream);
-            }
-        })),
-    };
+    stand_in(&relay, listener, &pki);
 
     let work = tempfile::tempdir().expect("work directory");
     let root = work.path();
@@ -259,4 +392,126 @@ async fn a_blocked_javascript_thread_holds_a_bounded_number_of_events() {
 async fn node_exits_by_itself_once_the_client_has_ended() {
     let printed = run_scenario("exits_by_itself", Relay::Refusing, 60_000, &[], &[]).await;
     assert!(printed.contains("\"exitedAt\":"), "{printed}");
+}
+
+/// The relay's certificate does not validate -- a captive portal, a
+/// TLS-inspecting network, a load balancer's default certificate: retried
+/// at the policy's maximum with its own code, never terminal.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn an_untrusted_relay_certificate_is_retried_at_the_maximum_backoff() {
+    run_scenario(
+        "retried_with_code",
+        Relay::Untrusted,
+        100,
+        &[],
+        &[("EXPECT_CODE", "RELAY_UNTRUSTED"), ("EXPECT_DELAY", "max")],
+    )
+    .await;
+}
+
+/// A terminator without TLS 1.3 under the key-proof profile: the same.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn a_terminator_without_tls_1_3_is_retried_at_the_maximum_backoff() {
+    run_scenario(
+        "retried_with_code",
+        Relay::Tls12Only,
+        100,
+        &[],
+        &[
+            ("EXPECT_CODE", "TLS_VERSION_UNSUPPORTED"),
+            ("EXPECT_DELAY", "max"),
+        ],
+    )
+    .await;
+}
+
+/// A connection that reached something other than this relay -- a frame
+/// that is not the key-proof challenge -- is retried, not terminal.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn an_unexpected_key_proof_frame_is_retried() {
+    run_scenario(
+        "retried_with_code",
+        Relay::Misrouted,
+        100,
+        &[],
+        &[("EXPECT_CODE", "TRANSPORT_ERROR")],
+    )
+    .await;
+}
+
+/// `Retry-After` on a `429` or a `503` upgrade answer, with no relay error
+/// body, is a floor on the wait before the next attempt.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn retry_after_on_a_429_or_503_upgrade_answer_is_honoured() {
+    for status in [429, 503] {
+        run_scenario(
+            "retried_with_code",
+            Relay::Busy(status, "2"),
+            100,
+            &[],
+            &[
+                ("EXPECT_CODE", "TRANSPORT_ERROR"),
+                ("EXPECT_DELAY", "hint:2000"),
+            ],
+        )
+        .await;
+    }
+}
+
+/// `stop()` twice is one ordered stop; `abort()` is the explicit abandon.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn stop_is_idempotent_and_abort_abandons() {
+    run_scenario("stop_twice", Relay::Silent, 100, &[], &[]).await;
+}
+
+/// A `Client` is single-use; a second one starts cleanly in the same process.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn a_second_client_starts_after_the_first_has_ended() {
+    run_scenario("start_again", Relay::Refusing, 60_000, &[], &[]).await;
+}
+
+/// `reconnectNow()` cuts the wait to reconnect short, once per call.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn reconnect_now_cuts_the_wait_to_reconnect_short() {
+    run_scenario("reconnect_now", Relay::Refusing, 60_000, &[], &[]).await;
+}
+
+/// `reconnectNow()` during a connect attempt does nothing and is not kept.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn reconnect_now_during_a_connect_attempt_does_nothing() {
+    run_scenario("reconnect_now_connecting", Relay::Silent, 60_000, &[], &[]).await;
+}
+
+/// Invalid options are `INVALID_CONFIG`, naming the key and never a
+/// credential's value; an unknown key is refused.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn invalid_options_are_refused_as_invalid_config_naming_the_key() {
+    run_scenario("validation", Relay::Refusing, 60_000, &[], &[]).await;
+}
+
+/// The final `stopped` event is delivered, before `wait()` settles, while a
+/// slow callback has the native queues full.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn the_final_event_is_delivered_under_a_slow_callback() {
+    let printed = run_scenario("final_event", Relay::Refusing, 100, &[], &[]).await;
+    assert!(printed.contains("\"dropped\":"), "{printed}");
+}
+
+/// `process.exit()` during a connect attempt -- a hung TLS handshake, a
+/// blackholed address, an unresolvable name -- ends the process promptly.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn process_exit_during_a_connect_attempt_is_prompt() {
+    let printed = run_scenario("exit_during_connect", Relay::Silent, 100, &[], &[]).await;
+    assert_eq!(printed.matches("\"afterExit\":").count(), 3, "{printed}");
 }

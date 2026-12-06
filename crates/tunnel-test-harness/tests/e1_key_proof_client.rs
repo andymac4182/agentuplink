@@ -1066,11 +1066,17 @@ async fn tls_1_2_only_terminator() -> SocketAddr {
     address
 }
 
-/// The key-proof profile is TLS 1.3 only, so a terminator without TLS 1.3
-/// is terminal with a fixed reason; retrying forever would never connect.
+/// The key-proof profile is TLS 1.3 only.  A terminator without TLS 1.3 is
+/// reported with a fixed reason under its own code, and is **retryable**
+/// (second E1 review): what answered may be a proxy or a portal in the path
+/// rather than the relay's terminator, and a terminator's TLS policy is
+/// changed without touching the device, so it must not end an unattended
+/// client.  It was a terminal `PROTOCOL_ERROR` before that review; a
+/// supervisor now retries it at its maximum delay (`e1_client_addon`), and
+/// `tunnel-client connect` keeps the terminal classification it published.
 /// The mTLS profile's classification of the same alert is unchanged.
 #[tokio::test]
-async fn a_terminator_without_tls_1_3_is_terminal_under_key_proof_only() {
+async fn a_terminator_without_tls_1_3_is_named_and_retryable_under_key_proof_only() {
     let deployment = deploy(&["localhost"]).await;
     let terminator = tls_1_2_only_terminator().await;
     let attempt = |device_auth| {
@@ -1092,18 +1098,22 @@ async fn a_terminator_without_tls_1_3_is_terminal_under_key_proof_only() {
 
     let error = attempt(DeviceAuth::KeyProof).await;
     assert!(
-        matches!(error, ClientError::Protocol(_)),
+        matches!(error, ClientError::TlsVersionUnsupported),
         "unexpected {error:?}"
     );
     assert!(
-        !error.retryable(),
-        "a TLS version mismatch must not be retried"
+        error.retryable(),
+        "a TLS version mismatch must not end an unattended device"
     );
-    assert_eq!(error.code(), "PROTOCOL_ERROR");
+    assert_eq!(error.code(), "TLS_VERSION_UNSUPPORTED");
     assert_eq!(
         error.to_string(),
         "the relay's TLS endpoint does not support TLS 1.3, which the key-proof profile requires"
     );
+    // The CLI's published classification of it is unchanged; an unattended
+    // host retries it under its own code.
+    let cause = tunnel_client::supervisor::Cause::from_client(&error);
+    assert_eq!(cause.code(), "TLS_VERSION_UNSUPPORTED");
 
     let error = attempt(DeviceAuth::Mtls).await;
     assert!(

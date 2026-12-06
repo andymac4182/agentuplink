@@ -42,6 +42,8 @@ export type ClientCauseCode =
   | 'RESOURCE_EXHAUSTED'
   | 'CANCELLED'
   | 'PROTOCOL_ERROR'
+  | 'RELAY_UNTRUSTED'
+  | 'TLS_VERSION_UNSUPPORTED'
   | 'SUPERVISOR_FAILED'
   | (string & {})
 
