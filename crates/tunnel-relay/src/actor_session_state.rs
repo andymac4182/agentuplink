@@ -10,7 +10,7 @@
 //! is removed from the actor's table before the flag is set, so no session
 //! the actor can still reach is ever in the closing state.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::UnknownOwnerWrite;
 
@@ -176,6 +176,11 @@ impl FailClosedDeadline {
     /// Armed, and `now` is at or past the deadline.
     pub(super) fn expired(&self, now: Instant) -> bool {
         matches!(self, Self::Armed(deadline) if now >= *deadline)
+    }
+
+    /// Armed, and `now` is at or past the deadline plus `grace`.
+    pub(super) fn expired_past(&self, now: Instant, grace: Duration) -> bool {
+        matches!(self, Self::Armed(deadline) if now >= *deadline + grace)
     }
 }
 
