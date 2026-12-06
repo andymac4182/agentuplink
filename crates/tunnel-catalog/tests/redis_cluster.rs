@@ -808,6 +808,26 @@ async fn e1_33_relay_departure_marker_is_ttl_bound_and_never_resurrects_its_boot
             .unwrap(),
         presence(Some("boot-2"), Some("boot-1"))
     );
+    // A starting relay deletes its node's marker, whatever boot wrote it.
+    assert!(
+        catalog
+            .clear_relay_departure("m7-incarnation", "node-d")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !catalog
+            .clear_relay_departure("m7-incarnation", "node-d")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        catalog
+            .read_relay_presence("m7-incarnation", "node-d")
+            .await
+            .unwrap(),
+        presence(Some("boot-2"), None)
+    );
     // The marker is never permanent: it lapses by its lifetime alone.
     catalog
         .publish_relay_departure(&boot("boot-2"), tunnel_catalog::MIN_RELAY_BEACON_TTL)

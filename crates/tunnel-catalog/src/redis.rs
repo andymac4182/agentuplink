@@ -2895,6 +2895,41 @@ impl Catalog for RedisCatalog {
         }
     }
 
+    /// Unconditional delete of the node's marker on a maintenance lane,
+    /// under the same incarnation and authority-run refusals.
+    async fn clear_relay_departure(
+        &self,
+        deployment_incarnation: &str,
+        node_id: &str,
+    ) -> Result<bool, CatalogError> {
+        cluster::validate_identifier(deployment_incarnation, MAX_IDENTIFIER_BYTES)?;
+        cluster::validate_identifier(node_id, MAX_IDENTIFIER_BYTES)?;
+        let incarnation = self.configured_incarnation()?;
+        if incarnation != deployment_incarnation {
+            return Err(CatalogError::Conflict("active deployment incarnation"));
+        }
+        let reply: Vec<String> = self
+            .eval_maintenance(
+                SCRIPT_CLEAR_RELAY_DEPARTURE,
+                &[
+                    self.relay_departure_key(incarnation, node_id),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                ],
+                &[incarnation.to_owned(), bound_run_id().to_owned()],
+            )
+            .await?;
+        match reply.first().map(String::as_str) {
+            Some("ok") => Ok(true),
+            Some("none") => Ok(false),
+            Some("incarnation") => Err(CatalogError::Conflict("active deployment incarnation")),
+            Some("authority") => Err(CatalogError::Conflict("Redis authority run")),
+            _ => Err(CatalogError::Serialization(
+                "invalid Redis relay departure clear reply".into(),
+            )),
+        }
+    }
+
     /// Beacon and departure marker in one bounded read on the catalog lane,
     /// under the same refusals as [`Self::read_relay_beacon`].
     async fn read_relay_presence(
@@ -4060,6 +4095,13 @@ if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
 redis.call('SET', KEYS[4], ARGV[3], 'PX', ARGV[4])
 if redis.call('GET', KEYS[1]) == ARGV[3] then redis.call('DEL', KEYS[1]) end
 return {'ok'}
+"#;
+
+const SCRIPT_CLEAR_RELAY_DEPARTURE: &str = r#"
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
+if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
+if redis.call('DEL', KEYS[1]) == 1 then return {'ok'} end
+return {'none'}
 "#;
 
 const SCRIPT_READ_RELAY_PRESENCE: &str = r#"

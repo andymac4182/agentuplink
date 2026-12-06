@@ -1470,7 +1470,85 @@ async fn close_all_logs_the_abandoned_live_session_owner_count() {
         (0, kept),
         "not all {kept} kept owners were counted as abandoned"
     );
+    // E1-33: a relay that left owners to lease expiry must not announce its
+    // departure, however its shutdown request was answered.
+    assert!(
+        !handle.owner_release_complete(),
+        "abandoned owner releases were recorded as a complete release"
+    );
+    for answer in [Ok(()), Err(RelayError::Shutdown)] {
+        assert!(!super::departure_may_be_published(
+            &Ok(answer),
+            handle.owner_release_complete()
+        ));
+    }
     drop(registrations);
+}
+
+/// **Task row E1-33.** The departure precondition.  A shutdown that released
+/// every live session's owner records a complete release whether the actor
+/// was asked first or cancelled first (`ClusterRelay::shutdown` used to
+/// cancel first, which answers `Shutdown`), and only then may the relay
+/// announce.  A typed failure, an expired deadline or an incomplete release
+/// never announces.
+#[tokio::test]
+async fn e1_33_departure_is_announced_only_after_a_complete_owner_release() {
+    for cancel_first in [false, true] {
+        let catalog = HeldCatalog::new();
+        let cancel = CancellationToken::new();
+        let handle = test_handle_with_catalog(
+            cancel.clone(),
+            Arc::new(catalog.clone()),
+            Duration::from_secs(30),
+        );
+        let (tenant_id, device_ids, registrations) =
+            register_live_sessions(&handle, &catalog, 3).await;
+        assert!(
+            !handle.owner_release_complete(),
+            "a running relay recorded a complete release"
+        );
+        if cancel_first {
+            cancel.cancel();
+            // The actor is in `close_all` before the request is sent.
+            timeout(Duration::from_secs(10), handle.actor_completion.wait())
+                .await
+                .expect("the cancelled actor ends");
+        }
+        let answer = timeout(Duration::from_secs(30), handle.shutdown()).await;
+        if cancel_first {
+            assert!(
+                matches!(answer, Ok(Err(RelayError::Shutdown))),
+                "control: a cancel-first stop answers Shutdown: {answer:?}"
+            );
+        } else {
+            assert!(matches!(answer, Ok(Ok(()))), "{answer:?}");
+        }
+        assert_eq!(still_claimed(&catalog, tenant_id, &device_ids).await, 0);
+        assert!(
+            handle.owner_release_complete(),
+            "cancel_first={cancel_first}"
+        );
+        assert!(
+            super::departure_may_be_published(&answer, handle.owner_release_complete()),
+            "a complete release did not announce (cancel_first={cancel_first})"
+        );
+        drop(registrations);
+    }
+    // The table's refusing rows.
+    let failed = Ok(Err(RelayError::Transport("actor failed".to_owned())));
+    let expired = timeout(
+        Duration::ZERO,
+        std::future::pending::<Result<(), RelayError>>(),
+    )
+    .await;
+    assert!(expired.is_err(), "control: an expired deadline");
+    assert!(!super::departure_may_be_published(&failed, true));
+    assert!(!super::departure_may_be_published(&expired, true));
+    assert!(!super::departure_may_be_published(&Ok(Ok(())), false));
+    assert!(!super::departure_may_be_published(
+        &Ok(Err(RelayError::Shutdown)),
+        false
+    ));
 }
 
 /// **Red first (task row M6-C189 (2)).** The cleanup worker wakes the actor

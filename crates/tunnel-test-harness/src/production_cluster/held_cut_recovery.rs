@@ -1959,8 +1959,9 @@ pub struct GracefulDepartureEvidence {
     pub relays: usize,
     /// The stopped relay owned the device's session before the stop.
     pub owned_before_stop: bool,
-    /// Sampled while the published departure was held, before the relay
-    /// closed its peer listener:
+    /// Sampled while the published departure was held, inside the stopping
+    /// relay's `RunningRelay::shutdown` (its peer listener has already
+    /// stopped by then; see the NOT ASSERTED note below):
     pub marker_present_at_barrier: bool,
     pub beacon_absent_at_barrier: bool,
     /// the authority held no owner for the device,
@@ -1978,6 +1979,36 @@ pub struct GracefulDepartureEvidence {
     pub departures_published: u64,
     pub excused_after_ms: u64,
     pub excuse_bound_ms: u64,
+    /// After the departure: the departed relay's route is `absent` (required,
+    /// excused, not routable) on every survivor,
+    pub departed_route_absent: usize,
+    /// every survivor reported ready with it excused,
+    pub survivors_ready_after_departure: usize,
+    /// the device attached a fresh session by itself, owned by a survivor,
+    pub reattached_to_survivor: bool,
+    pub reattach_ms: u64,
+    /// and a record completed on that session through a survivor.
+    pub record_after_reattach: bool,
+    /// Then one survivor is killed (no ordered shutdown, no departure).
+    /// While its beacon was present the last relay: was observed unready,
+    pub killed_unready_while_beacon_present: bool,
+    /// refused a consumer `503 CLUSTER_UNREADY not_dispatched`,
+    pub killed_cluster_unready_refusal: bool,
+    /// was ready again after having been unready (must be 0),
+    pub killed_ready_again_while_beacon_present: u64,
+    /// excused the killed relay (must be 0),
+    pub killed_excused_while_beacon_present: u64,
+    /// and a departure marker was read for the killed relay (must be 0).
+    pub killed_marker_observations: u64,
+    /// Once the beacon lapsed: excused by confirmations, not departure,
+    pub killed_excused_by_confirmations: bool,
+    pub killed_unready_after_ms: u64,
+    pub killed_beacon_lapsed_after_ms: u64,
+    /// measured from the lapse, against `killed_excuse_bound_ms`,
+    pub killed_excused_after_lapse_ms: u64,
+    pub killed_excuse_bound_ms: u64,
+    /// and a record completed on the device's session afterwards.
+    pub record_after_kill_excuse: bool,
     pub elapsed_ms: u64,
 }
 
@@ -1985,7 +2016,7 @@ impl GracefulDepartureEvidence {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "relays={} owned_before_stop={} marker_present_at_barrier={} beacon_absent_at_barrier={} owner_absent_at_barrier={} peer_connections_at_barrier={} survivor_probe_answered_at_barrier={} excused_at_barrier={} survivors={} excused_by_departure={} departures_observed={} departures_published={} excused_after_ms={} excuse_bound_ms={} elapsed_ms={}",
+            "relays={} owned_before_stop={} marker_present_at_barrier={} beacon_absent_at_barrier={} owner_absent_at_barrier={} peer_connections_at_barrier={} survivor_probe_answered_at_barrier={} excused_at_barrier={} survivors={} excused_by_departure={} departures_observed={} departures_published={} excused_after_ms={} excuse_bound_ms={} departed_route_absent={} survivors_ready_after_departure={} reattached_to_survivor={} reattach_ms={} record_after_reattach={} killed_unready_while_beacon_present={} killed_cluster_unready_refusal={} killed_ready_again_while_beacon_present={} killed_excused_while_beacon_present={} killed_marker_observations={} killed_excused_by_confirmations={} killed_unready_after_ms={} killed_beacon_lapsed_after_ms={} killed_excused_after_lapse_ms={} killed_excuse_bound_ms={} record_after_kill_excuse={} elapsed_ms={}",
             self.relays,
             self.owned_before_stop,
             self.marker_present_at_barrier,
@@ -2000,6 +2031,22 @@ impl GracefulDepartureEvidence {
             self.departures_published,
             self.excused_after_ms,
             self.excuse_bound_ms,
+            self.departed_route_absent,
+            self.survivors_ready_after_departure,
+            self.reattached_to_survivor,
+            self.reattach_ms,
+            self.record_after_reattach,
+            self.killed_unready_while_beacon_present,
+            self.killed_cluster_unready_refusal,
+            self.killed_ready_again_while_beacon_present,
+            self.killed_excused_while_beacon_present,
+            self.killed_marker_observations,
+            self.killed_excused_by_confirmations,
+            self.killed_unready_after_ms,
+            self.killed_beacon_lapsed_after_ms,
+            self.killed_excused_after_lapse_ms,
+            self.killed_excuse_bound_ms,
+            self.record_after_kill_excuse,
             self.elapsed_ms,
         )
     }
@@ -2028,7 +2075,7 @@ pub fn validate_graceful_departure_evidence(evidence: &GracefulDepartureEvidence
             evidence.owned_before_stop,
         ),
         (
-            "the marker was readable before the peer listener closed",
+            "the marker was readable while the stopping relay was held at it",
             evidence.marker_present_at_barrier,
         ),
         (
@@ -2051,6 +2098,51 @@ pub fn validate_graceful_departure_evidence(evidence: &GracefulDepartureEvidence
             "one departure was published",
             evidence.departures_published == 1,
         ),
+        (
+            "the departed relay's route was absent, not routable, on every survivor",
+            evidence.departed_route_absent == evidence.survivors,
+        ),
+        (
+            "every survivor was ready with the departed relay excused",
+            evidence.survivors_ready_after_departure == evidence.survivors,
+        ),
+        (
+            "the device re-attached to a survivor by itself",
+            evidence.reattached_to_survivor,
+        ),
+        (
+            "a record completed on the re-attached session",
+            evidence.record_after_reattach,
+        ),
+        (
+            "a killed relay left the last relay unready while its beacon was present",
+            evidence.killed_unready_while_beacon_present,
+        ),
+        (
+            "the unready relay refused a consumer CLUSTER_UNREADY not_dispatched",
+            evidence.killed_cluster_unready_refusal,
+        ),
+        (
+            "the last relay stayed unready for as long as the killed relay's beacon was present",
+            evidence.killed_ready_again_while_beacon_present == 0,
+        ),
+        (
+            "a killed relay was never excused while its beacon was present",
+            evidence.killed_excused_while_beacon_present == 0,
+        ),
+        (
+            "a killed relay left no departure marker",
+            evidence.killed_marker_observations == 0,
+        ),
+        (
+            "the killed relay was excused by confirmations once its beacon lapsed",
+            evidence.killed_excused_by_confirmations
+                && evidence.killed_excused_after_lapse_ms <= evidence.killed_excuse_bound_ms,
+        ),
+        (
+            "a record completed after the killed relay was excused",
+            evidence.record_after_kill_excuse,
+        ),
     ];
     for (what, held) in checks {
         if !held {
@@ -2059,6 +2151,9 @@ pub fn validate_graceful_departure_evidence(evidence: &GracefulDepartureEvidence
     }
     Ok(())
 }
+
+/// What the departure gate's device appends to every echoed record.
+const DEPARTURE_CANARY: &str = "e1-33-graceful-departure";
 
 async fn run_graceful_departure(
     cluster: &mut ProductionCluster,
@@ -2070,6 +2165,10 @@ async fn run_graceful_departure(
     };
     let scope = "graceful_departure";
     let started = Instant::now();
+    // The fixture signs 60 second membership records once.  This gate now
+    // outlives them (a beacon lifetime after the kill), so sign fresh ones
+    // first; a relay whose own membership lapses can excuse no one.
+    cluster.resign_membership_now().await?;
     cluster.wait_for_peer_readiness(STARTUP_TIMEOUT).await?;
     let device =
         harness.topology.devices_a.first().ok_or_else(|| {
@@ -2085,7 +2184,7 @@ async fn run_graceful_departure(
         profile_root.path(),
         device.id,
         service_id,
-        "e1-33-graceful-departure",
+        DEPARTURE_CANARY,
         cluster.device_fanout.local_addr(),
         &device.certificate.certificate_pem,
         &device.certificate.private_key_pem,
@@ -2100,7 +2199,7 @@ async fn run_graceful_departure(
     let (stop, mut stop_source) = StopChannel::new();
     let options = SupervisorOptions {
         config: profile.config.clone(),
-        reconnect: false,
+        reconnect: true,
         cua_opt_in: false,
         ipc: SupervisorIpcMode::Disabled,
         offline_stop: OfflineStop::Ordered,
@@ -2232,7 +2331,237 @@ async fn run_graceful_departure(
             .filter_map(|(runtime, _, _)| runtime.relay_liveness())
             .map(|liveness| liveness.diagnostics().peer_departures_observed)
             .sum();
+        let route_state = |runtime: &tunnel_relay::PeerRuntime, node: &str| {
+            runtime
+                .peer_readiness()
+                .and_then(|readiness| readiness.route_readiness(node))
+                .map(|route| route.state)
+        };
+        let departed_route_absent = survivors
+            .iter()
+            .filter(|(runtime, _, _)| {
+                route_state(runtime, OWNER_NODE) == Some(tunnel_relay::PeerProbeState::Absent)
+            })
+            .count();
+        let survivors_ready_after_departure = survivors
+            .iter()
+            .filter(|(runtime, _, _)| runtime.is_ready())
+            .count();
+
+        // The device that the departed relay owned attaches a fresh session
+        // by itself, on a survivor, and serves a record there.
+        let reattach_deadline = stopped_at + STARTUP_TIMEOUT;
+        loop {
+            match next_embedded(
+                &mut events,
+                reattach_deadline,
+                "fresh session after the departure",
+            )
+            .await?
+            {
+                EmbeddedEvent::Ready { .. } | EmbeddedEvent::Reconnected { .. } => break,
+                EmbeddedEvent::Stopped => {
+                    return Err(refused(scope, "the supervisor stopped after the departure"));
+                }
+                _ => {}
+            }
+        }
+        let new_owner = loop {
+            let owner = catalog
+                .current_owner(tenant_id, device_id, Utc::now())
+                .await
+                .map_err(|error| HarnessError::Redis(format!("E1-33 re-attach owner: {error}")))?;
+            if let Some(owner) = owner {
+                break owner.token.node_id;
+            }
+            if Instant::now() >= reattach_deadline {
+                return Err(refused(
+                    scope,
+                    "no owner for the device after the departure",
+                ));
+            }
+            sleep(POLL).await;
+        };
+        let reattach_ms = u64::try_from(stopped_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let reattached_to_survivor =
+            new_owner != OWNER_NODE && survivors.iter().any(|(_, _, node)| *node == new_owner);
+        if !reattached_to_survivor {
+            return Err(refused(
+                scope,
+                format!("the device re-attached to {new_owner}, not a survivor"),
+            ));
+        }
+        let token = harness.oidc.issue_with(
+            &harness.topology.consumers_a[0].name,
+            OidcTokenOptions {
+                expires_in: Duration::from_secs(300),
+                ..OidcTokenOptions::default()
+            },
+        )?;
+        let keeper_addr = cluster.relay(&new_owner)?.consumer_addr()?;
+        let reopen = Reopen {
+            consumer_addr: keeper_addr,
+            server_ca_der: &harness.pki.server_ca.certificate_der,
+            token: &token,
+            service_id,
+        };
+        let mut stream = open_stream_until(
+            &reopen,
+            device_id,
+            Instant::now() + STARTUP_TIMEOUT,
+            "after the re-attach",
+        )
+        .await?;
+        stream
+            .round_trip(b"e1-33-after-departure", DEPARTURE_CANARY.as_bytes())
+            .await?;
+        let _ = stream.close().await;
+        let record_after_reattach = true;
+
+        // The fail-closed property, where it still applies: the other
+        // survivor is killed.  Nothing is announced, so the last relay must
+        // be unready for as long as the killed relay's beacon is present,
+        // refuse consumers `CLUSTER_UNREADY not_dispatched`, never excuse it
+        // in that time, and excuse it only after the beacon has lapsed and
+        // two passes have confirmed it -- by confirmations, not departure.
+        let victim = survivors
+            .iter()
+            .map(|(_, _, node)| node.clone())
+            .find(|node| *node != new_owner)
+            .ok_or_else(|| refused(scope, "no second survivor to kill"))?;
+        let keeper = survivors
+            .iter()
+            .find(|(_, _, node)| *node == new_owner)
+            .map(|(runtime, _, _)| std::sync::Arc::clone(runtime))
+            .ok_or_else(|| refused(scope, "the new owner is not a survivor"))?;
+        let victim_index = cluster
+            .relays
+            .iter()
+            .position(|relay| relay.node_id == victim)
+            .ok_or_else(|| refused(scope, "the relay to kill is not running"))?;
+        let killed = cluster.relays.swap_remove(victim_index);
+        killed.kill().await;
+        let killed_at = Instant::now();
+        let killed_excuse_bound = super::ABSENT_PEER_EXCUSE_BOUND;
+        let lapse_bound =
+            killed_at + tunnel_relay::DEFAULT_RELAY_BEACON_TTL + Duration::from_secs(5);
+        let mut killed_unready_after = None;
+        let mut killed_cluster_unready_refusal = false;
+        let mut killed_ready_again_while_beacon_present = 0_u64;
+        let mut killed_excused_while_beacon_present = 0_u64;
+        let mut killed_marker_observations = 0_u64;
+        let lapsed_at = loop {
+            let killed_presence = catalog
+                .read_relay_presence(&incarnation, &victim)
+                .await
+                .map_err(|error| HarnessError::Redis(format!("E1-33 killed presence: {error}")))?;
+            if killed_presence.departed.is_some() {
+                killed_marker_observations += 1;
+            }
+            if killed_presence.beacon.is_none() {
+                break Instant::now();
+            }
+            let ready = keeper.is_ready();
+            if route_state(&keeper, &victim) == Some(tunnel_relay::PeerProbeState::Absent) {
+                killed_excused_while_beacon_present += 1;
+            }
+            match (ready, killed_unready_after) {
+                (false, None) => {
+                    killed_unready_after = Some(killed_at.elapsed());
+                    // The safety side of the unready window: nothing is
+                    // admitted through this relay.
+                    match super::open_consumer_stream(
+                        keeper_addr,
+                        &harness.pki.server_ca.certificate_der,
+                        &token,
+                        device_id,
+                        service_id,
+                    )
+                    .await
+                    {
+                        Err(super::StreamConnectFailure::Status { status, body }) => {
+                            let fields = super::typed_error_fields(body.as_deref());
+                            killed_cluster_unready_refusal = status == 503
+                                && fields.contains("CLUSTER_UNREADY")
+                                && fields.contains("not_dispatched");
+                            if !killed_cluster_unready_refusal {
+                                return Err(refused(
+                                    scope,
+                                    format!("the unready relay answered {status}: {fields}"),
+                                ));
+                            }
+                        }
+                        Err(super::StreamConnectFailure::Harness(error)) => return Err(error),
+                        Ok(mut stream) => {
+                            let _ = stream.close().await;
+                            return Err(refused(scope, "the unready relay admitted a consumer"));
+                        }
+                    }
+                }
+                (true, Some(_)) => killed_ready_again_while_beacon_present += 1,
+                _ => {}
+            }
+            if Instant::now() >= lapse_bound {
+                return Err(refused(scope, "the killed relay's beacon did not lapse"));
+            }
+            sleep(POLL).await;
+        };
+        let killed_excused_after_lapse = loop {
+            let excused = keeper.is_ready()
+                && route_state(&keeper, &victim) == Some(tunnel_relay::PeerProbeState::Absent);
+            if excused {
+                break lapsed_at.elapsed();
+            }
+            if lapsed_at.elapsed() > killed_excuse_bound + Duration::from_secs(5) {
+                return Err(refused(
+                    scope,
+                    "the killed relay was not excused after its beacon lapsed",
+                ));
+            }
+            sleep(POLL).await;
+        };
+        let killed_excused_by_confirmations = keeper.peer_readiness().is_some_and(|readiness| {
+            let snapshot = readiness.snapshot();
+            // Two excused routes now: the departed relay's, by departure,
+            // and the killed relay's, by confirmations.
+            snapshot.excused_routes == 2 && snapshot.excused_by_departure_routes == 1
+        });
+        let killed_presence = catalog
+            .read_relay_presence(&incarnation, &victim)
+            .await
+            .map_err(|error| HarnessError::Redis(format!("E1-33 killed presence: {error}")))?;
+        if killed_presence.departed.is_some() {
+            killed_marker_observations += 1;
+        }
+        let mut stream = open_stream_until(
+            &reopen,
+            device_id,
+            Instant::now() + STARTUP_TIMEOUT,
+            "after the killed relay was excused",
+        )
+        .await?;
+        stream
+            .round_trip(b"e1-33-after-kill-excuse", DEPARTURE_CANARY.as_bytes())
+            .await?;
+        let _ = stream.close().await;
+        let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         Ok(GracefulDepartureEvidence {
+            departed_route_absent,
+            survivors_ready_after_departure,
+            reattached_to_survivor,
+            reattach_ms,
+            record_after_reattach,
+            killed_unready_while_beacon_present: killed_unready_after.is_some(),
+            killed_cluster_unready_refusal,
+            killed_ready_again_while_beacon_present,
+            killed_excused_while_beacon_present,
+            killed_marker_observations,
+            killed_excused_by_confirmations,
+            killed_unready_after_ms: killed_unready_after.map_or(0, millis),
+            killed_beacon_lapsed_after_ms: millis(lapsed_at.duration_since(killed_at)),
+            killed_excused_after_lapse_ms: millis(killed_excused_after_lapse),
+            killed_excuse_bound_ms: millis(killed_excuse_bound),
+            record_after_kill_excuse: true,
             relays,
             owned_before_stop,
             marker_present_at_barrier: presence.departed.is_some(),

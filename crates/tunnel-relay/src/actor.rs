@@ -8731,14 +8731,41 @@ impl RelayActor {
             .filter(|snapshot_id| !snapshot_id.is_empty())
     }
 
-    /// Whether the session is inside a retained-recovery episode, which
-    /// freezes the relay writer until a successor carrier is activated or the
-    /// episode's own deadline closes the session.
-    fn recovery_episode_running(session: &DeviceSession) -> bool {
-        session
-            .rotation
-            .as_ref()
-            .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Recovering)
+    /// Whether the session's expired terminal-FIN window waits for a
+    /// running retained-recovery episode (E1-33).
+    ///
+    /// Only when every stream whose FIN could not be published has that
+    /// terminal retained for the successor carrier: the frozen writer cannot
+    /// publish it before the episode ends, and the successor will.  A
+    /// terminal that was refused and dropped (a queue-exhausted refusal on
+    /// a live carrier) is owed to nobody, so its window keeps its own time
+    /// and closes the session during the episode as before.
+    ///
+    /// The wait has an absolute bound: the armed deadline plus one recovery
+    /// timeout.  One episode that began before the window ran out fits
+    /// inside it whenever it began; back-to-back episodes do not extend it,
+    /// so a session that keeps losing each successor before its retained
+    /// terminal is published still closes `TERMINAL_FIN_TIMEOUT` then.
+    fn terminal_fin_window_waits_for_recovery(session: &DeviceSession, now: Instant) -> bool {
+        let Some(rotation) = session.rotation.as_ref() else {
+            return false;
+        };
+        if rotation.state.phase() != RotationPhase::Recovering {
+            return false;
+        }
+        let bound = Duration::from_millis(rotation.state.config().recovery_timeout_ms);
+        if session
+            .terminal_fin_failure_deadline
+            .expired_past(now, bound)
+        {
+            return false;
+        }
+        let mut failing = session
+            .streams
+            .values()
+            .filter(|stream| stream.terminal_fin_failure)
+            .peekable();
+        failing.peek().is_some() && failing.all(|stream| stream.pending_terminal.is_some())
     }
 
     fn rotation_frozen(session: &DeviceSession) -> bool {
@@ -17076,18 +17103,18 @@ impl RelayActor {
                 self.close_session(&key, FLOW_CONTROL_UNDELIVERABLE).await;
                 continue;
             }
-            // A terminal that could not be published is owed to the
-            // successor carrier while a recovery episode is running: the
-            // writer is frozen, so nothing can publish it before the episode
-            // ends, and the episode has its own absolute deadline.  The
-            // fail-closed window is not extended or re-armed.  It is checked
-            // again on the first tick after the episode ends, by which time
-            // `flush_frozen_writes` has either published the terminal on the
-            // activated carrier or the window closes the session as before
-            // (E1-33).  A failed episode closes the session itself.
+            // A terminal retained for the successor carrier waits for a
+            // running recovery episode: the writer is frozen, so nothing can
+            // publish it before the episode ends.  The window is not
+            // re-armed; it is checked again on the first tick after the
+            // episode ends, by which time `flush_frozen_writes` has either
+            // published the terminal on the activated carrier or the window
+            // closes the session as before (E1-33).  A failed episode closes
+            // the session itself, and the wait is bounded absolutely; see
+            // `terminal_fin_window_waits_for_recovery`.
             let terminal_fin_failure_expired = self.session_for(&key).is_some_and(|session| {
                 session.terminal_fin_failure_deadline.expired(now)
-                    && !Self::recovery_episode_running(session)
+                    && !Self::terminal_fin_window_waits_for_recovery(session, now)
             });
             if terminal_fin_failure_expired {
                 self.close_session(&key, "TERMINAL_FIN_TIMEOUT").await;
@@ -19447,6 +19474,21 @@ where
     })
 }
 
+/// Whether a stopping relay may announce its departure (task row E1-33).
+///
+/// The precondition is the actor's own: `close_all` ran to its end with no
+/// owner or claim release abandoned, refused or unjoined, which is what
+/// `owner_release_complete` records.  How the actor was asked does not
+/// matter: `RelayError::Shutdown` is the answer when a cancellation reached
+/// the actor before the explicit request did, and `close_all` runs on that
+/// path too.  A typed failure or an expired deadline never announces.
+fn departure_may_be_published(
+    actor_shutdown: &Result<Result<(), RelayError>, tokio::time::error::Elapsed>,
+    owner_release_complete: bool,
+) -> bool {
+    owner_release_complete && matches!(actor_shutdown, Ok(Ok(()) | Err(RelayError::Shutdown)))
+}
+
 fn record_first_error(slot: &mut Option<RelayError>, error: RelayError) {
     if slot.is_none() {
         *slot = Some(error);
@@ -19835,12 +19877,16 @@ impl RunningRelay {
         // shutdown token before it closes sessions, and the private peer
         // listener stops on that token, so peers can already have seen
         // this relay refuse a probe (with its beacon still present, which
-        // keeps them unready) before the marker is readable.  Not announced when the actor's shutdown failed,
-        // timed out, raced an earlier cancellation or left a release
-        // unfinished: the peers then use the absence confirmations.  One
-        // bounded authority call; `Drop` never reaches this.
-        if matches!(actor_shutdown, Ok(Ok(())))
-            && self.handle.owner_release_complete()
+        // keeps them unready) before the marker is readable.  One bounded
+        // authority call; `Drop` never reaches this.
+        //
+        // `ClusterRelay::shutdown` no longer cancels the shared token
+        // before calling this.  When something else does (a cancelled token
+        // also makes the actor run `close_all`), the request above answers
+        // `Err(RelayError::Shutdown)` after that `close_all` has finished,
+        // and `departure_may_be_published` accepts it on the same evidence:
+        // the recorded complete owner release.
+        if departure_may_be_published(&actor_shutdown, self.handle.owner_release_complete())
             && let Some(liveness) = self
                 .peer_runtime
                 .as_ref()

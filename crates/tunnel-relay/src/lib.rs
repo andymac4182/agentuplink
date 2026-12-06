@@ -85,8 +85,8 @@ pub use peer_fault_diagnostics::{
     TaskClosureCause, TaskClosureEventSnapshot, TaskClosureScope, TaskClosureStage,
 };
 pub use peer_runtime::peer_readiness::{
-    ABSENT_PEER_CONFIRMATIONS, PeerListenerState, PeerProbeState, PeerReadiness,
-    PeerReadinessError, PeerReadinessSnapshot, PeerRouteReadiness, PeerRouteTarget,
+    ABSENT_PEER_CONFIRMATIONS, PEER_PROBE_TIMEOUT, PeerListenerState, PeerProbeState,
+    PeerReadiness, PeerReadinessError, PeerReadinessSnapshot, PeerRouteReadiness, PeerRouteTarget,
 };
 pub use peer_runtime::{
     InboundPeerRequest, PeerBindingProvider, PeerIngressHandler, PeerOpenDiagnosticStage,
@@ -100,9 +100,11 @@ pub use recovery::{
     QuiescenceAcknowledgement, QuiescenceStatus, RecoverRequest, RecoveryObservation,
     RecoveryOutcome, RecoveryWorkflowConfig, RecoveryWorkflowError,
 };
+#[cfg(feature = "test-hooks")]
+pub use relay_beacon::DepartureBarrier;
 pub use relay_beacon::{
-    DEFAULT_RELAY_BEACON_REFRESH, DEFAULT_RELAY_BEACON_TTL, DepartureBarrier, RelayBeaconError,
-    RelayBeaconTiming, RelayLiveness, RelayLivenessDiagnostics,
+    DEFAULT_RELAY_BEACON_REFRESH, DEFAULT_RELAY_BEACON_TTL, RelayBeaconError, RelayBeaconTiming,
+    RelayLiveness, RelayLivenessDiagnostics,
 };
 pub use runtime::{
     OwnerUnregisterEvent, OwnerUnregisterKind, RelayCarrierSnapshot, RelayRotationSnapshot,

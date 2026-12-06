@@ -21,16 +21,20 @@
 //!   route unready exactly as before.
 //!
 //! - A relay that stops **gracefully** also announces it (task row E1-33):
-//!   after it has stopped its sessions and released what it owned, and
-//!   before it closes its peer listener and connections, it writes a
+//!   after it has stopped its sessions and released what it owned (its
+//!   peer listener has usually stopped by then; docs/cluster.md records
+//!   that gap), it writes a
 //!   departure marker beside its beacon (same key family and scope, the
 //!   beacon's lifetime, never permanent) and deletes its beacon in the same
 //!   step.  A pass whose probe got no answer and whose one read finds the
 //!   marker present **and** the beacon absent excuses the route at once,
-//!   without the second confirmation.  Every other combination keeps the
+//!   without the second confirmation, provided the marker names the boot
+//!   whose beacon this relay last read while that peer answered its probes
+//!   (a marker from a boot this relay never saw is plain absence).  Every other combination keeps the
 //!   rule above: a live beacon always wins over a marker, so a stale marker
-//!   can never excuse a running relay, and a relay that starts clears its
-//!   node's marker with its first beacon write.  A killed relay writes no
+//!   can never excuse a running relay, and a relay that starts deletes its
+//!   node's marker before it binds its peer endpoint and again with its
+//!   first beacon write.  A killed relay writes no
 //!   marker and is excused only by the confirmations.
 //!
 //! The beacon grants nothing.  It is never read for authorization, ownership,
@@ -100,6 +104,9 @@ pub enum RelayBeaconError {
     TtlShorterThanRefreshPeriods,
     /// The deployment incarnation, node or boot identifier is empty.
     InvalidIdentity,
+    /// A starting relay could not delete its node's departure marker within
+    /// its bounded attempts; it must not bind a listener.
+    DepartureMarkerNotCleared,
 }
 
 impl fmt::Display for RelayBeaconError {
@@ -111,6 +118,9 @@ impl fmt::Display for RelayBeaconError {
                 "relay beacon lifetime is shorter than two refresh periods"
             }
             Self::InvalidIdentity => "relay beacon identity is invalid",
+            Self::DepartureMarkerNotCleared => {
+                "relay departure marker could not be cleared before startup"
+            }
         })
     }
 }
@@ -175,6 +185,48 @@ pub(crate) enum PeerBeaconObservation {
     ReadFailed,
 }
 
+/// One successful or failed read of a peer's beacon and marker, with the
+/// boot identifiers the route table compares.  Never logged.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PeerPresenceObservation {
+    pub(crate) state: PeerBeaconObservation,
+    /// The live beacon's boot identifier.
+    pub(crate) beacon_boot: Option<String>,
+    /// The marker's boot identifier, only when `state` is `Departed`.
+    pub(crate) departed_boot: Option<String>,
+}
+
+/// Attempts a starting relay makes to delete its node's departure marker
+/// before it refuses to start.
+pub const DEPARTURE_CLEAR_ATTEMPTS: u8 = 3;
+
+/// Delete `node_id`'s departure marker before a starting relay binds its
+/// private peer endpoint or serves any listener (task row E1-33), so a marker
+/// its previous boot left can never be read beside this process.  Bounded:
+/// [`DEPARTURE_CLEAR_ATTEMPTS`] attempts of
+/// [`RELAY_BEACON_OPERATION_DEADLINE`] each.
+///
+/// # Errors
+/// [`RelayBeaconError::DepartureMarkerNotCleared`] when no attempt was
+/// acknowledged; the relay then fails closed and does not start.
+pub async fn clear_departure_marker_before_start(
+    catalog: &SharedCatalog,
+    deployment_incarnation: &str,
+    node_id: &str,
+) -> Result<bool, RelayBeaconError> {
+    for _ in 0..DEPARTURE_CLEAR_ATTEMPTS {
+        if let Ok(Ok(cleared)) = tokio::time::timeout(
+            RELAY_BEACON_OPERATION_DEADLINE,
+            catalog.clear_relay_departure(deployment_incarnation, node_id),
+        )
+        .await
+        {
+            return Ok(cleared);
+        }
+    }
+    Err(RelayBeaconError::DepartureMarkerNotCleared)
+}
+
 impl PeerBeaconObservation {
     /// The decision table over one successful read of a peer's beacon and
     /// departure marker.  A live beacon wins whatever else is there.
@@ -211,14 +263,23 @@ pub struct RelayLivenessDiagnostics {
 }
 
 /// How long a fixture may hold a published departure before the relay goes
-/// on closing its listeners regardless.
+/// on with its shutdown regardless.
+#[cfg(feature = "test-hooks")]
 pub const DEPARTURE_BARRIER_BOUND: Duration = Duration::from_secs(5);
 
-/// A fixture-only one-shot hold inside [`RelayLiveness::publish_departure`],
-/// after the authority acknowledged the marker and before the caller closes
-/// its peer listener.  A gate arms it to sample what is true at exactly that
-/// point (task row E1-33).  Unarmed, which is every production relay, it
-/// does nothing; armed, the hold is bounded by [`DEPARTURE_BARRIER_BOUND`].
+/// A fixture-only hold inside [`RelayLiveness::publish_departure`], after the
+/// authority acknowledged the marker and before the publication returns to
+/// the stopping relay.  A gate arms it to sample what is true at exactly that
+/// point (task row E1-33).
+///
+/// It exists only in a build with the `test-hooks` feature, which no shipped
+/// build enables, so a production relay can neither construct nor install
+/// one.  Each [`Self::arm`] holds exactly one publication and starts a new
+/// round: it clears what an earlier round left in [`Self::reached`] and
+/// [`Self::release`].  A process publishes its departure at most once, so a
+/// second round is only ever observed on a barrier shared between relays.
+/// The hold is bounded by [`DEPARTURE_BARRIER_BOUND`].
+#[cfg(feature = "test-hooks")]
 #[derive(Debug)]
 pub struct DepartureBarrier {
     armed: AtomicBool,
@@ -226,6 +287,7 @@ pub struct DepartureBarrier {
     released: tokio::sync::watch::Sender<bool>,
 }
 
+#[cfg(feature = "test-hooks")]
 impl DepartureBarrier {
     #[must_use]
     pub fn new() -> Arc<Self> {
@@ -236,12 +298,16 @@ impl DepartureBarrier {
         })
     }
 
-    /// Hold the next published departure until [`Self::release`].
+    /// Hold the next published departure until [`Self::release`], starting a
+    /// new round.
     pub fn arm(&self) {
+        self.reached.send_replace(false);
+        self.released.send_replace(false);
         self.armed.store(true, Ordering::Release);
     }
 
-    /// Resolves once a departure has been published and is being held.
+    /// Resolves once a departure published since the last [`Self::arm`] is
+    /// being, or has been, held.
     pub async fn reached(&self) {
         let mut reached = self.reached.subscribe();
         let _ = reached.wait_for(|reached| *reached).await;
@@ -278,6 +344,7 @@ pub struct RelayLiveness {
     departure_failures: AtomicU64,
     peer_departures_observed: AtomicU64,
     /// Fixture-only; never installed by `tunnel-relay serve`.
+    #[cfg(feature = "test-hooks")]
     departure_barrier: std::sync::OnceLock<Arc<DepartureBarrier>>,
 }
 
@@ -328,12 +395,14 @@ impl RelayLiveness {
             departures_published: AtomicU64::new(0),
             departure_failures: AtomicU64::new(0),
             peer_departures_observed: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
             departure_barrier: std::sync::OnceLock::new(),
         }))
     }
 
     /// Install the fixture-only hold (see [`DepartureBarrier`]).  The first
     /// installation wins.
+    #[cfg(feature = "test-hooks")]
     pub fn install_departure_barrier(&self, barrier: Arc<DepartureBarrier>) {
         let _ = self.departure_barrier.set(barrier);
     }
@@ -459,6 +528,7 @@ impl RelayLiveness {
                 node_id = %self.beacon.node_id,
                 "relay published its graceful departure; peers excuse it without confirmations"
             );
+            #[cfg(feature = "test-hooks")]
             if let Some(barrier) = self.departure_barrier.get() {
                 barrier.hold().await;
             }
@@ -478,9 +548,14 @@ impl RelayLiveness {
         self.departing.load(Ordering::Acquire)
     }
 
-    /// One bounded read of a peer's beacon and departure marker for the
-    /// route refresh pass.
+    /// The verdict alone of [`Self::observe_peer_presence`].
+    #[cfg(test)]
     pub(crate) async fn observe_peer(&self, node_id: &str) -> PeerBeaconObservation {
+        self.observe_peer_presence(node_id).await.state
+    }
+
+    /// [`Self::observe_peer`] with the boot identifiers read.
+    pub(crate) async fn observe_peer_presence(&self, node_id: &str) -> PeerPresenceObservation {
         match tokio::time::timeout(
             RELAY_BEACON_OPERATION_DEADLINE,
             self.catalog
@@ -489,18 +564,30 @@ impl RelayLiveness {
         .await
         {
             Ok(Ok(presence)) => {
-                let observation = PeerBeaconObservation::from_presence(&presence);
-                if observation == PeerBeaconObservation::Departed {
-                    self.peer_departures_observed
-                        .fetch_add(1, Ordering::Relaxed);
+                let state = PeerBeaconObservation::from_presence(&presence);
+                PeerPresenceObservation {
+                    departed_boot: presence
+                        .departed
+                        .filter(|_| state == PeerBeaconObservation::Departed),
+                    beacon_boot: presence.beacon,
+                    state,
                 }
-                observation
             }
             Ok(Err(_)) | Err(_) => {
                 self.read_failures.fetch_add(1, Ordering::Relaxed);
-                PeerBeaconObservation::ReadFailed
+                PeerPresenceObservation {
+                    state: PeerBeaconObservation::ReadFailed,
+                    beacon_boot: None,
+                    departed_boot: None,
+                }
             }
         }
+    }
+
+    /// Count one route excused by its peer's departure marker.
+    pub(crate) fn note_peer_departure_excuse(&self) {
+        self.peer_departures_observed
+            .fetch_add(1, Ordering::Relaxed);
     }
 }
 

@@ -353,6 +353,10 @@ struct RequiredRoute {
     /// graceful-departure marker instead of by confirmations (E1-33).
     /// Diagnostic only; cleared with the absence.
     excused_by_departure: bool,
+    /// The boot identifier of the beacon last read while this route's probe
+    /// was answered (E1-33).  Compared with a departure marker's boot;
+    /// never exposed.  Kept across absence: it is what the marker must name.
+    beacon_boot: Option<String>,
 }
 
 impl RequiredRoute {
@@ -460,12 +464,21 @@ enum RouteTableChange {
     },
     /// One refresh pass found the route's probe unreachable and its relay
     /// liveness beacon absent.  `revision` as for `RecordProbe`.
-    /// `departed`: the same read found the peer's graceful-departure
-    /// marker, which excuses the route on this pass (task row E1-33).
+    /// `departed_boot`: the same read found the peer's graceful-departure
+    /// marker, written by this boot.  It excuses the route on this pass only
+    /// when it names the boot whose beacon this table last recorded for the
+    /// route (task row E1-33); otherwise the pass counts as plain absence.
     RecordAbsence {
         revision: Option<PeerReadinessRevision>,
         target: PeerRouteTarget,
-        departed: bool,
+        departed_boot: Option<String>,
+    },
+    /// The boot identifier of the beacon read while the route's probe was
+    /// answered.  Fenced as a probe result is.
+    RecordBeaconBoot {
+        revision: Option<PeerReadinessRevision>,
+        target: PeerRouteTarget,
+        boot_id: String,
     },
     SetRouteCapacity {
         revision: Option<PeerReadinessRevision>,
@@ -628,10 +641,24 @@ impl RouteTable {
                     }
                 }
             }
+            RouteTableChange::RecordBeaconBoot {
+                revision,
+                target,
+                boot_id,
+            } => {
+                if revision.is_some_and(|revision| revision != self.revision)
+                    || seen.trust != self.folded.trust
+                    || seen.probe_resets != self.folded.probe_resets
+                {
+                    published = false;
+                } else {
+                    self.required_route_mut(&target)?.beacon_boot = Some(boot_id);
+                }
+            }
             RouteTableChange::RecordAbsence {
                 revision,
                 target,
-                departed,
+                departed_boot,
             } => {
                 // Fenced by revision, trust and probe resets exactly as a
                 // probe result is.  It is not fenced by the route's failure
@@ -644,6 +671,11 @@ impl RouteTable {
                     published = false;
                 } else {
                     let required = self.required_route_mut(&target)?;
+                    // Only the boot this relay itself saw running can
+                    // announce its own stop to it.  A marker from any other
+                    // boot (an earlier one, or one never observed) proves
+                    // nothing about the process that is not answering now.
+                    let departed = departed_boot.is_some() && departed_boot == required.beacon_boot;
                     // A departure marker stands in for the remaining
                     // confirmations: the peer announced its stop itself.
                     required.absence_confirmations = if departed {
@@ -756,6 +788,7 @@ impl RouteTable {
             let last_absence = previous.and_then(|previous| previous.last_absence);
             let excused_by_departure =
                 previous.is_some_and(|previous| previous.excused_by_departure);
+            let beacon_boot = previous.and_then(|previous| previous.beacon_boot.clone());
             next.entry(key).or_insert(RequiredRoute {
                 target,
                 state: route_state,
@@ -767,6 +800,7 @@ impl RouteTable {
                 absence_confirmations,
                 last_absence,
                 excused_by_departure,
+                beacon_boot,
             });
         }
         self.routes = next;
@@ -1245,7 +1279,7 @@ impl PeerReadiness {
             RouteTableChange::RecordAbsence {
                 revision: Some(revision),
                 target: target.clone(),
-                departed: false,
+                departed_boot: None,
             },
             Some(target),
         )
@@ -1255,24 +1289,57 @@ impl PeerReadiness {
 
     /// Record that one refresh pass found the route's probe unreachable, its
     /// beacon absent **and** its graceful-departure marker present, all in
-    /// one successful read (task row E1-33).  The route is
-    /// [`PeerProbeState::Absent`] at once.  Everything else about
-    /// [`Self::record_absence_at`] holds, including the fences.
+    /// one successful read (task row E1-33).  `marker_boot` is the boot the
+    /// marker names.  The route is [`PeerProbeState::Absent`] at once only
+    /// when that is the boot recorded by [`Self::record_beacon_boot_at`];
+    /// otherwise the pass counts exactly as [`Self::record_absence_at`].
     pub async fn record_departure_at(
         &self,
         revision: PeerReadinessRevision,
         target: &PeerRouteTarget,
+        marker_boot: &str,
     ) -> Result<bool, PeerReadinessError> {
         self.change(
             RouteTableChange::RecordAbsence {
                 revision: Some(revision),
                 target: target.clone(),
-                departed: true,
+                departed_boot: Some(marker_boot.to_owned()),
             },
             Some(target),
         )
         .await
         .map(|applied| applied.published)
+    }
+
+    /// Record the boot identifier of the beacon read while the route's
+    /// probe was answered: the only boot whose departure marker can excuse
+    /// the route without confirmations.
+    pub async fn record_beacon_boot_at(
+        &self,
+        revision: PeerReadinessRevision,
+        target: &PeerRouteTarget,
+        boot_id: &str,
+    ) -> Result<bool, PeerReadinessError> {
+        self.change(
+            RouteTableChange::RecordBeaconBoot {
+                revision: Some(revision),
+                target: target.clone(),
+                boot_id: boot_id.to_owned(),
+            },
+            Some(target),
+        )
+        .await
+        .map(|applied| applied.published)
+    }
+
+    /// Whether the route is excused right now and that excuse was begun by
+    /// its peer's departure marker.  Diagnostics only.
+    #[must_use]
+    pub fn route_excused_by_departure(&self, target: &PeerRouteTarget) -> bool {
+        let table = self.current_table();
+        table.routes.get(&target.key()).is_some_and(|required| {
+            required.excused(table.probe_ttl) && required.excused_by_departure
+        })
     }
 
     /// Return the current route-set revision.
@@ -2102,11 +2169,14 @@ mod tests {
 
     // ---- E1-33: a departure marker excuses on the pass that reads it ----
 
-    /// The route table's side of the decision table: a departure excuses at
-    /// once and is counted apart; plain absence still needs every
-    /// confirmation; any other outcome ends either.
+    /// The route table's side of the decision table.  A departure marker
+    /// excuses at once only when it names the boot whose beacon this table
+    /// recorded while the route answered; a marker from any other boot, or
+    /// with no boot recorded, counts as one plain absence pass.  Plain
+    /// absence still needs every confirmation, and any other outcome ends
+    /// either.
     #[tokio::test]
-    async fn e1_33_a_departure_excuses_at_once_and_absence_still_needs_confirmations() {
+    async fn e1_33_a_departure_excuses_at_once_only_for_the_boot_last_seen() {
         let (readiness, alive, dead) = ready_with_two_routes(Duration::from_secs(60)).await;
         let revision = readiness
             .replace_required_routes_with_revision([alive.clone(), dead.clone()])
@@ -2116,24 +2186,69 @@ mod tests {
             .record_probe_at(revision, &alive, PeerProbeState::Reachable)
             .await
             .expect("live probe");
+        let restart = |readiness: &PeerReadiness| {
+            let readiness = readiness.clone();
+            let dead = dead.clone();
+            async move {
+                readiness
+                    .record_probe_at(revision, &dead, PeerProbeState::Unreachable)
+                    .await
+                    .unwrap();
+            }
+        };
+        // No boot was ever recorded for the route: a marker is plain absence.
+        assert!(
+            readiness
+                .record_departure_at(revision, &dead, "boot-1")
+                .await
+                .unwrap()
+        );
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Unreachable);
+        assert!(
+            !readiness.is_ready(),
+            "a marker from a boot never seen excused the peer on one pass"
+        );
+        assert!(!readiness.route_excused_by_departure(&dead));
+        restart(&readiness).await;
+        // The boot this relay saw running is boot-2; boot-1's marker is an
+        // earlier boot's and proves nothing about boot-2.
+        assert!(
+            readiness
+                .record_beacon_boot_at(revision, &dead, "boot-2")
+                .await
+                .unwrap()
+        );
+        readiness
+            .record_departure_at(revision, &dead, "boot-1")
+            .await
+            .unwrap();
+        assert!(
+            !readiness.is_ready(),
+            "an earlier boot's marker excused the boot last seen"
+        );
+        restart(&readiness).await;
+        // An empty marker boot never matches.
+        readiness
+            .record_departure_at(revision, &dead, "")
+            .await
+            .unwrap();
+        assert!(!readiness.is_ready());
+        restart(&readiness).await;
         // No marker: one pass is not enough.
         assert!(readiness.record_absence_at(revision, &dead).await.unwrap());
         assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Unreachable);
         assert!(!readiness.is_ready(), "one unmarked pass excused the peer");
-        // A beacon seen again restarts the run.
-        readiness
-            .record_probe_at(revision, &dead, PeerProbeState::Unreachable)
-            .await
-            .unwrap();
-        // Marker present, beacon absent: excused on this pass.
+        restart(&readiness).await;
+        // boot-2's own marker: excused on this pass.
         assert!(
             readiness
-                .record_departure_at(revision, &dead)
+                .record_departure_at(revision, &dead, "boot-2")
                 .await
                 .unwrap()
         );
         assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Absent);
         assert!(readiness.is_ready(), "a departure did not excuse at once");
+        assert!(readiness.route_excused_by_departure(&dead));
         let snapshot = readiness.snapshot();
         assert_eq!(snapshot.excused_routes, 1);
         assert_eq!(snapshot.excused_by_departure_routes, 1);
@@ -2144,26 +2259,38 @@ mod tests {
         assert!(readiness.is_ready());
         // A live beacon (recorded as the plain failure) ends the excuse, and
         // the next excuse by confirmations is not counted as a departure.
-        readiness
-            .record_probe_at(revision, &dead, PeerProbeState::Unreachable)
-            .await
-            .unwrap();
+        restart(&readiness).await;
         assert!(!readiness.is_ready(), "a live beacon left the peer excused");
         assert_eq!(readiness.snapshot().excused_by_departure_routes, 0);
-        for _ in 0..ABSENT_PEER_CONFIRMATIONS {
-            readiness.record_absence_at(revision, &dead).await.unwrap();
-        }
+        // A mismatching marker counts as one confirmation, no more.
+        readiness
+            .record_departure_at(revision, &dead, "boot-9")
+            .await
+            .unwrap();
+        assert!(!readiness.is_ready());
+        readiness.record_absence_at(revision, &dead).await.unwrap();
         let snapshot = readiness.snapshot();
         assert_eq!(snapshot.excused_routes, 1);
         assert_eq!(snapshot.excused_by_departure_routes, 0);
-        // A stale revision's departure is ignored like any stale result.
+        // A stale revision's departure or boot record is ignored.
         let (stale, alive, dead) = ready_with_two_routes(Duration::from_secs(60)).await;
         let old = stale.current_revision();
         stale
             .replace_required_routes_with_revision([alive, target("peer-bb", "c")])
             .await
             .expect("pin change");
-        assert!(!stale.record_departure_at(old, &dead).await.unwrap_or(false));
+        assert!(
+            !stale
+                .record_beacon_boot_at(old, &dead, "boot-2")
+                .await
+                .unwrap_or(false)
+        );
+        assert!(
+            !stale
+                .record_departure_at(old, &dead, "boot-2")
+                .await
+                .unwrap_or(false)
+        );
         assert_ne!(state_of(&stale, "peer-bb"), PeerProbeState::Absent);
     }
 

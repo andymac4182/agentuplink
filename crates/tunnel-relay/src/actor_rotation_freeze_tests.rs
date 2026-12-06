@@ -1351,8 +1351,7 @@ async fn recovering_session_defers_consumer_fin_without_failure_deadline() {
 /// is now retained for the successor carrier and the window does not close a
 /// session inside its episode.  It is not cleared or extended: once the
 /// episode is over it applies exactly as before.
-#[tokio::test]
-async fn e1_33_a_fin_refused_by_a_lost_carrier_waits_for_the_recovery_episode() {
+async fn lost_carrier_fin_episode(successor: bool) {
     let mut fixture = FreezeFixture::new("lost-carrier-fin", false);
     {
         let now_ms = super::monotonic_millis();
@@ -1413,6 +1412,58 @@ async fn e1_33_a_fin_refused_by_a_lost_carrier_waits_for_the_recovery_episode() 
         "the window is neither cleared nor extended by the episode"
     );
 
+    // The wait is bounded absolutely: one recovery timeout past the armed
+    // window, whatever episode is running then.
+    let recovery_timeout = StdDuration::from_millis(
+        fixture
+            .session()
+            .rotation
+            .as_ref()
+            .expect("rotation")
+            .state
+            .config()
+            .recovery_timeout_ms,
+    );
+    let armed = fixture
+        .session()
+        .terminal_fin_failure_deadline
+        .deadline()
+        .expect("armed");
+    assert!(super::RelayActor::terminal_fin_window_waits_for_recovery(
+        fixture.session(),
+        armed + recovery_timeout - StdDuration::from_millis(1)
+    ));
+    assert!(!super::RelayActor::terminal_fin_window_waits_for_recovery(
+        fixture.session(),
+        armed + recovery_timeout
+    ));
+
+    if successor {
+        // The episode ends with a successor carrier.  The retained FIN is
+        // published on it with the continuing sequence: record 1 went out on
+        // the lost carrier, so the FIN is 2, with no gap and no repeat.
+        let (successor_tx, mut successor_rx) = mpsc::channel(8);
+        if let Some(session) = fixture.actor.sessions.get_mut(&key.scope()) {
+            session.rotation = None;
+            session.attach_data_for_test(successor_tx);
+        }
+        fixture.actor.retry_failed_terminals(&key);
+        assert_eq!(
+            sequenced(&drain_data(&mut successor_rx))
+                .into_iter()
+                .map(|(kind, sequence, _)| (kind, sequence))
+                .collect::<Vec<_>>(),
+            vec![(FrameKind::Fin, 2)],
+            "the retained FIN reaches the successor carrier, in order"
+        );
+        assert!(fixture.stream().pending_terminal.is_none());
+        assert!(!fixture.stream().terminal_fin_failure);
+        assert!(fixture.session().terminal_fin_failure_deadline.is_idle());
+        fixture.actor.tick().await;
+        assert!(fixture.session_alive());
+        return;
+    }
+
     // Once the episode is over and the FIN is still unpublished, the same
     // window fails the session closed on the next tick.
     if let Some(session) = fixture.actor.sessions.get_mut(&key.scope()) {
@@ -1420,6 +1471,83 @@ async fn e1_33_a_fin_refused_by_a_lost_carrier_waits_for_the_recovery_episode() 
     }
     fixture.actor.tick().await;
     assert!(!fixture.session_alive());
+    assert_eq!(
+        fixture
+            .actor
+            .session_terminal_events
+            .back()
+            .map(|event| event.reason),
+        Some("TERMINAL_FIN_TIMEOUT")
+    );
+}
+
+#[tokio::test]
+async fn e1_33_a_fin_refused_by_a_lost_carrier_waits_for_the_recovery_episode() {
+    lost_carrier_fin_episode(false).await;
+}
+
+#[tokio::test]
+async fn e1_33_a_fin_retained_through_recovery_reaches_the_successor_in_order() {
+    lost_carrier_fin_episode(true).await;
+}
+
+/// E1-33: a FIN refused by a LIVE carrier whose writer queue is full is not
+/// retained (nothing owes it to a successor), and its fail-closed window is
+/// not suspended by a recovery episode that begins afterwards: the session
+/// closes `TERMINAL_FIN_TIMEOUT` at the window, during the episode.
+#[tokio::test]
+async fn e1_33_a_fin_refused_by_a_full_live_carrier_is_not_retained_or_suspended() {
+    let mut fixture = FreezeFixture::new("live-carrier-fin", false);
+    {
+        let now_ms = super::monotonic_millis();
+        let mut rotation = test_rotation_runtime(now_ms, fixture.attempt.clone(), now_ms + 60_000);
+        rotation.attempt = None;
+        fixture
+            .actor
+            .sessions
+            .get_mut(&fixture.key.scope())
+            .expect("fixture session")
+            .rotation = Some(rotation);
+    }
+    let _active = fixture.write(b"active-record");
+    // The carrier is alive and its bounded writer queue is full.
+    let data_tx = fixture
+        .session()
+        .data_tx()
+        .cloned()
+        .expect("fixture data writer");
+    while data_tx.try_send(super::DataOutbound::Close).is_ok() {}
+    assert!(!data_tx.is_closed(), "control: the carrier is live");
+    assert_ne!(fixture.phase(), RotationPhase::Recovering);
+    let _ = fixture
+        .actor
+        .close_echo_stream(&fixture.key, STREAM_ID, OPERATION_ID);
+    assert!(fixture.stream().terminal);
+    assert!(fixture.stream().terminal_fin_failure);
+    assert_eq!(
+        fixture.stream().pending_terminal,
+        None,
+        "a queue-exhausted refusal on a live carrier is not retained"
+    );
+    assert!(fixture.session().terminal_fin_failure_deadline.is_armed());
+
+    // The carrier is then lost and a recovery episode begins.
+    fixture
+        .actor
+        .disconnect_data(fixture.old_carrier.clone())
+        .await;
+    assert_eq!(fixture.phase(), RotationPhase::Recovering);
+    let key = fixture.key.clone();
+    if let Some(session) = fixture.actor.sessions.get_mut(&key.scope()) {
+        session
+            .terminal_fin_failure_deadline
+            .set(Some(Instant::now()));
+    }
+    fixture.actor.tick().await;
+    assert!(
+        !fixture.session_alive(),
+        "an unretained terminal's window was suspended by the recovery episode"
+    );
     assert_eq!(
         fixture
             .actor

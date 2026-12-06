@@ -354,10 +354,16 @@ pub(crate) struct ProcessConfigFixture<'a> {
     pub(crate) node_id: &'a str,
 }
 
+/// The membership reconcile interval every process fixture configures.  The
+/// relay's peer refresh ticks at `min(this, 5 s)`, so the tests' timing
+/// bounds are derived from it.
+pub(crate) const MEMBERSHIP_RECONCILE_SECONDS: u64 = 2;
+
 impl ProcessConfigFixture<'_> {
     pub(crate) fn render(&self) -> String {
+        let reconcile = MEMBERSHIP_RECONCILE_SECONDS;
         format!(
-            "consumer_bind = {}\ndevice_bind = {}\noidc_issuer = {}\noidc_audience = [\"agent-tunnel\"]\noidc_jwks_path = {}\nredis_url = {}\nredis_namespace = {}\nredis_tls_root_ca_path = {}\ndevice_tls_cert_chain = {}\ndevice_tls_private_key = {}\ndevice_tls_client_ca = {}\nconsumer_tls_cert_chain = {}\nconsumer_tls_private_key = {}\nnode_id = {}\ndeployment_incarnation = {}\n\n[cluster]\ndeployment_id = {}\npeer_bind = {}\npeer_tls_cert_chain = {}\npeer_tls_private_key = {}\npeer_tls_client_ca = {}\nmembership_signer_trust_path = {}\ncheckpoint_authority_endpoint = {}\ncheckpoint_authority_trust_path = {}\nmembership_version_state_path = {}\nmembership_record_lifetime_seconds = 60\nmembership_refresh_seconds = 20\nmembership_reconcile_seconds = 2\ncheckpoint_timeout_seconds = 2\n\n[cluster.endpoint_policy]\nallowed_hosts = [\"127.0.0.1\"]\nallowed_server_names = [\"localhost\"]\nallowed_ports = [{}]\nrequire_private_ip = true\n",
+            "consumer_bind = {}\ndevice_bind = {}\noidc_issuer = {}\noidc_audience = [\"agent-tunnel\"]\noidc_jwks_path = {}\nredis_url = {}\nredis_namespace = {}\nredis_tls_root_ca_path = {}\ndevice_tls_cert_chain = {}\ndevice_tls_private_key = {}\ndevice_tls_client_ca = {}\nconsumer_tls_cert_chain = {}\nconsumer_tls_private_key = {}\nnode_id = {}\ndeployment_incarnation = {}\n\n[cluster]\ndeployment_id = {}\npeer_bind = {}\npeer_tls_cert_chain = {}\npeer_tls_private_key = {}\npeer_tls_client_ca = {}\nmembership_signer_trust_path = {}\ncheckpoint_authority_endpoint = {}\ncheckpoint_authority_trust_path = {}\nmembership_version_state_path = {}\nmembership_record_lifetime_seconds = 60\nmembership_refresh_seconds = 20\nmembership_reconcile_seconds = {reconcile}\ncheckpoint_timeout_seconds = 2\n\n[cluster.endpoint_policy]\nallowed_hosts = [\"127.0.0.1\"]\nallowed_server_names = [\"localhost\"]\nallowed_ports = [{}]\nrequire_private_ip = true\n",
             toml_string(&self.consumer_bind.to_string()),
             toml_string(&self.device_bind.to_string()),
             toml_string(&self.oidc.issuer),

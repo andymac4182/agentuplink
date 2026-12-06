@@ -1925,6 +1925,31 @@ impl ProductionRelay {
         }
     }
 
+    /// Stop this relay the way a crash does, as far as its peers and the
+    /// shared authority can tell (E1-33): the ordered `RunningRelay::shutdown`
+    /// is never called, so no departure is published; the beacon writer
+    /// stops and the beacon is left to lapse by its lifetime.  Dropping the
+    /// running relay cancels its listeners and tasks.
+    async fn kill(mut self) {
+        self.peer_refresh_cancel.cancel();
+        if let Some(task) = self.peer_refresh.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        drop(self.running.take());
+        if let Some(handle) = self.membership_handle.take() {
+            let _ = shutdown_membership_task_until(
+                handle,
+                tokio::time::Instant::now() + CLEANUP_TIMEOUT,
+            )
+            .await;
+        }
+        drop(self.beacon_guard.take());
+        if let Some(task) = self.beacon_task.take() {
+            let _ = task.await;
+        }
+    }
+
     async fn shutdown_until(&mut self, deadline: tokio::time::Instant) -> Result<()> {
         let mut errors = Vec::new();
         self.peer_refresh_cancel.cancel();
@@ -3357,7 +3382,7 @@ impl ProductionCluster {
         // A fixed relay-C probe is invalid when the CLI fanout happened to
         // place the owner on relay-C: that would probe a dead listener and
         // turn a transport refusal into a false owner-death success.
-        let owner_death_relay_addr = self
+        let owner_death_relay = self
             .relays
             .iter()
             .find(|relay| relay.node_id != cli_owner.token.node_id)
@@ -3365,8 +3390,9 @@ impl ProductionCluster {
                 HarnessError::Process(
                     "owner-death probe has no live ingress distinct from the CLI owner".into(),
                 )
-            })?
-            .consumer_addr()?;
+            })?;
+        let owner_death_relay_node = owner_death_relay.node_id.clone();
+        let owner_death_relay_addr = owner_death_relay.consumer_addr()?;
         let owner_death_token = harness.oidc.issue_with(
             &harness.topology.consumers_a[0].name,
             OidcTokenOptions {
@@ -3395,6 +3421,50 @@ impl ProductionCluster {
             &mut health,
         )
         .await?;
+        // Losing a required signed peer route must fail this relay's
+        // readiness closed while its process-only liveness keeps answering:
+        // docs/cluster.md's rule that liveness may stay up while readiness
+        // goes false.  The route is lost here by cutting the ingress's path
+        // to the owner relay while that relay runs, which is the loss that
+        // is never excused.  It used to be observed after the owner relay's
+        // orderly stop below; since E1-33 that stop is announced and the
+        // survivors excuse it on their first unanswered pass, so readiness
+        // need not fail closed there at all.
+        self.set_peer_path_drop_from(&cli_owner.token.node_id, &owner_death_relay_node, true)?;
+        let readiness_deadline = Instant::now() + PEER_ROUTE_READINESS_TIMEOUT;
+        let split = loop {
+            let (live_ok, unready_ok) = probe_health_pair(
+                owner_death_relay_addr,
+                &harness.pki.server_ca.certificate_der,
+                &mut health,
+            )
+            .await?;
+            if unready_ok {
+                break if live_ok {
+                    Ok(())
+                } else {
+                    Err(HarnessError::Process(
+                        "production /livez stopped answering when readiness failed closed".into(),
+                    ))
+                };
+            }
+            if Instant::now() >= readiness_deadline {
+                break Err(HarnessError::Timeout(
+                    "production /readyz did not fail closed while the path to a running required peer was cut"
+                        .into(),
+                ));
+            }
+            sleep(HEALTH_SPLIT_POLL).await;
+        };
+        // Restore the path on every outcome; restoring also checks that no
+        // relay excused the running peer.
+        let restored =
+            self.set_peer_path_drop_from(&cli_owner.token.node_id, &owner_death_relay_node, false);
+        split?;
+        restored?;
+        self.wait_for_peer_readiness(PEER_ROUTE_READINESS_TIMEOUT)
+            .await?;
+        let unready_before_stop = health.readyz_unready;
         self.shutdown_node(&cli_owner.token.node_id).await?;
         let owner_relay_stopped_at = Instant::now();
         let owner_death_interrupted = match open_consumer_stream(
@@ -3430,45 +3500,38 @@ impl ProductionCluster {
                 "owner shutdown did not produce a no-owner interruption".into(),
             ));
         }
-        // Losing a required signed peer route must fail this relay's
-        // readiness closed while its process-only liveness keeps answering:
-        // docs/cluster.md's rule that liveness may stay up while readiness
-        // goes false.
-        let readiness_deadline = Instant::now() + PEER_ROUTE_READINESS_TIMEOUT;
-        loop {
-            let (live_ok, unready_ok) = probe_health_pair(
-                owner_death_relay_addr,
-                &harness.pki.server_ca.certificate_der,
-                &mut health,
-            )
-            .await?;
-            if unready_ok {
-                if !live_ok {
-                    return Err(HarnessError::Process(
-                        "production /livez stopped answering when readiness failed closed".into(),
-                    ));
-                }
-                break;
-            }
-            if Instant::now() >= readiness_deadline {
-                return Err(HarnessError::Timeout(
-                    "production /readyz did not fail closed after the owner relay was shut down"
-                        .into(),
-                ));
-            }
-            sleep(HEALTH_SPLIT_POLL).await;
-        }
-        // The production sequence does not end there (E1-14).  The stop was
-        // the orderly drain, so the owner relay's liveness beacon is deleted;
-        // the survivors, having failed closed above, excuse it after two
-        // consecutive refresh passes that read no beacon, and are ready again
-        // without it.  It stays in signed membership and stays a required
-        // route: `wait_for_absent_peer_excuse` requires its route `absent`
-        // and excused on every survivor, never reachable, within the bound
+        // The stop was the orderly drain (E1-14, E1-33): the owner relay
+        // announced its departure (marker written, beacon deleted), so each
+        // survivor excuses it on its first unanswered pass when the marker
+        // names the boot it last saw, and after two consecutive passes that
+        // read no beacon otherwise.  Readiness may fail closed in between
+        // (a pass that ran before the marker was readable) or not at all;
+        // neither is required, and how often it did is printed.  The relay
+        // stays in signed membership and stays a required route:
+        // `wait_for_absent_peer_excuse` requires its route `absent` and
+        // excused on every survivor, never reachable, within the bound
         // measured from the return of the stop.
         let excuse = self
             .wait_for_absent_peer_excuse(&cli_owner.token.node_id, owner_relay_stopped_at)
             .await?;
+        // The stop was announced, and every survivor had read the owner
+        // relay's beacon while it ran, so each excuse is by departure.
+        let by_departure = self
+            .relays
+            .iter()
+            .filter(|relay| {
+                relay
+                    .peer_runtime
+                    .peer_readiness()
+                    .is_some_and(|readiness| readiness.snapshot().excused_by_departure_routes == 1)
+            })
+            .count();
+        if by_departure != self.relays.len() {
+            return Err(HarnessError::Process(format!(
+                "{by_departure}/{} survivors excused the orderly stopped owner relay by its departure",
+                self.relays.len()
+            )));
+        }
         let (live_after_excuse, unready_after_excuse) = probe_health_pair(
             owner_death_relay_addr,
             &harness.pki.server_ca.certificate_der,
@@ -3476,6 +3539,11 @@ impl ProductionCluster {
         )
         .await?;
         let readyz_ready_after_excuse = live_after_excuse && !unready_after_excuse;
+        eprintln!(
+            "production cluster: owner relay stop excused after {:?}; unready /readyz observations after the stop: {}",
+            excuse.excused_after,
+            health.readyz_unready - unready_before_stop
+        );
         if !readyz_ready_after_excuse {
             return Err(HarnessError::Process(
                 "production /readyz stayed unready after every survivor excused the stopped owner relay"
@@ -6131,6 +6199,15 @@ async fn start_relay(
         RelayBeaconTiming::default(),
     )
     .map_err(|error| HarnessError::InvalidInput(format!("relay liveness: {error}")))?;
+    // As `startup.rs` does before it binds: a marker this node's previous
+    // boot left is deleted first.
+    tunnel_relay::relay_beacon::clear_departure_marker_before_start(
+        &catalog,
+        &fixture.deployment_incarnation,
+        &node.node_id,
+    )
+    .await
+    .map_err(|error| HarnessError::Redis(format!("clearing departure marker: {error}")))?;
     let departure_barrier = tunnel_relay::DepartureBarrier::new();
     liveness.install_departure_barrier(Arc::clone(&departure_barrier));
     let peer_runtime = Arc::new(

@@ -73,7 +73,8 @@ tunnel-mcp-export = { path = "../tunnel-mcp-export" }
 tunnel-mcp-fixture = { path = "../tunnel-mcp-fixture" }
 tunnel-core = { path = "../tunnel-core" }
 tokio-util = { version = "0.7", features = ["rt"] }
-tunnel-relay = { path = "../tunnel-relay" }
+# `test-hooks`: the E1-33 graceful-departure gate holds a relay at its marker.
+tunnel-relay = { path = "../tunnel-relay", features = ["test-hooks"] }
 tunnel-transport = { path = "../tunnel-transport" }
 tunnel-protocol = { path = "../tunnel-protocol" }
 futures-util = { version = "0.3", features = ["sink", "std"] }
