@@ -891,10 +891,10 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
                 counters.batch_output.fetch_add(1, Ordering::Relaxed);
             }
             counters.invalid_output.fetch_add(1, Ordering::Relaxed);
-            kill.cancel();
+            kill.request_kill();
         }""",
                 """        ChildEnd::InvalidLine(_) => {
-            kill.cancel();
+            kill.request_kill();
         }""",
             )
         ],
@@ -941,11 +941,11 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 CHILD,
-                """        self.kill.cancel();
-        if !*self.exited.borrow() {
+                """        self.phase.request_kill();
+        if !self.phase.get().is_exited() {
             let _ = kill_group(self.pid);
         }""",
-                "        self.kill.cancel();",
+                "        self.phase.request_kill();",
             )
         ],
         False,
@@ -1064,7 +1064,9 @@ C3_CASES: list[tuple[str, list[Edit], bool]] = [
                 BRIDGE,
                 """                None => body,
             };
-            let _ = tokio::time::timeout(stall_deadline, target.tx.send(Bytes::from(body))).await;
+            if let Some(queue) = target {
+                let _ = tokio::time::timeout(stall_deadline, queue.send(Bytes::from(body))).await;
+            }
         });""",
                 """                None => body,
             };
@@ -1094,11 +1096,11 @@ C3_CASES: list[tuple[str, list[Edit], bool]] = [
                 """                "result": {"sessionId": session},
             }))
             .unwrap_or_default();
-            let _ = target.tx.send(Bytes::from(body)).await;""",
+            let _ = connection.stream.send(Bytes::from(body)).await;""",
                 """                "result": {"sessionId": session},
             }))
             .unwrap_or_default();
-            let _ = (target, body);""",
+            let _ = (&connection, body);""",
             )
         ],
         False,
@@ -1124,7 +1126,20 @@ C3_CASES: list[tuple[str, list[Edit], bool]] = [
             (
                 BRIDGE,
                 """            () = connection.supervisor.wait_exited() => {
-                end_with_child(&export, &connection).await;
+                if end_with_child(&export, &connection) {
+                    close_owned(&connection, state, inbox).await;
+                } else {
+                    // Some other ending owns this teardown and will cancel
+                    // `shutdown` when it closes the connection.  The streams
+                    // stay owned, and answered for, until it does.
+                    serve_while(
+                        &mut state,
+                        &mut inbox,
+                        &connection.shutdown,
+                        connection.shutdown.cancelled(),
+                    )
+                    .await;
+                }
                 return;
             }""",
                 "            () = connection.supervisor.wait_exited() => return,",
@@ -1217,18 +1232,18 @@ C3_CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 BRIDGE,
-                """        let Some(queue) = target.take() else {
-            // The one-subscriber rule, and it is structural: there is nothing
-            // left to take.
-            self.inner
-                .counters
-                .subscribers_refused
-                .fetch_add(1, Ordering::Relaxed);
-            return no_body(StatusCode::CONFLICT);
-        };""",
-                """        let queue = target
-            .take()
-            .unwrap_or_else(|| mpsc::channel(STREAM_BACKLOG).1);""",
+                """            Subscription::Refused | Subscription::ConnectionClosed => {
+                // The one-subscriber rule, and it is structural: there is
+                // nothing left to take.
+                self.inner
+                    .counters
+                    .subscribers_refused
+                    .fetch_add(1, Ordering::Relaxed);
+                return no_body(StatusCode::CONFLICT);
+            }""",
+                """            Subscription::Refused | Subscription::ConnectionClosed => {
+                mpsc::channel(STREAM_BACKLOG).1
+            }""",
             )
         ],
         False,
@@ -1238,9 +1253,9 @@ C3_CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 BRIDGE,
-                """            // silently reopens.
-            target.close();""",
-                "            // silently reopens.",
+                """                // answers 409 and never silently reopens.
+                let _ = target.apply(TargetEvent::Close);""",
+                "                // answers 409 and never silently reopens.",
             )
         ],
         False,
@@ -1251,8 +1266,8 @@ C3_CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 BRIDGE,
-                "            let _ = connection.supervisor.subscriber_ready(session);",
-                "",
+                "            let _ = connection.supervisor.subscriber_ready(session).await;",
+                "            let _ = session;",
             )
         ],
         False,
@@ -1263,8 +1278,8 @@ C3_CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 BRIDGE,
-                "        if !target.is_subscribed() && target.created.elapsed() > connection_bound {",
-                "        if false && !target.is_subscribed() && target.created.elapsed() > connection_bound {",
+                "        if let Some(waited) = state.connection_unsubscribed_past(connection_bound) {",
+                "        if let Some(waited) = state.connection_unsubscribed_past(connection_bound).filter(|_| false) {",
             )
         ],
         False,
@@ -1274,12 +1289,8 @@ C3_CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 BRIDGE,
-                """                .filter(|target| {
-                    !target.is_subscribed()
-                        && !target.is_closed()
-                        && target.created.elapsed() > session_bound
-                })""",
-                "                .filter(|_target| false)",
+                """            if let Some(waited) = target.unsubscribed_past(bound) {""",
+                "            if let Some(waited) = target.unsubscribed_past(bound).filter(|_| false) {",
             )
         ],
         False,
@@ -1335,9 +1346,8 @@ C3_CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 BRIDGE,
-                """                        && !target.is_closed()
-""",
-                "",
+                """        (matches!(self.phase, TargetPhase::Awaiting(_)) && waited > bound).then_some(waited)""",
+                """        (!self.is_subscribed() && waited > bound).then_some(waited)""",
             )
         ],
         False,
@@ -1348,11 +1358,8 @@ C3_CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 BRIDGE,
-                """        let target = match message.session.as_deref() {
-            Some(session) => connection.session_target(session),
-            None => Some(connection.with(|state| Arc::clone(&state.connection))),
-        };""",
-                """        let target = Some(connection.with(|state| Arc::clone(&state.connection)));""",
+                """        let queue = match connection.route(message.session.as_deref()).await {""",
+                """        let queue = match connection.route(None).await {""",
             )
         ],
         False,
@@ -1373,7 +1380,29 @@ C3_CASES: list[tuple[str, list[Edit], bool]] = [
     # --------------------------------------------------------------- cleanup
     (
         "a connection that ends takes its child with it",
-        [(BRIDGE, "    connection.supervisor.drain().await;", "")],
+        # Since the owner-task refactor (56c5e6a6) a connection is closed on
+        # one of two paths -- by the task that owns its streams, or by any
+        # other task asking it to -- and each drains the child itself.  Both
+        # are defeated, so the guard is gone whichever path ends the
+        # connection.
+        [
+            (
+                BRIDGE,
+                """    drop(inbox);
+    connection.supervisor.drain().await;
+}""",
+                """    drop(inbox);
+}""",
+            ),
+            (
+                BRIDGE,
+                """    connection.shutdown.cancel();
+    connection.supervisor.drain().await;
+}""",
+                """    connection.shutdown.cancel();
+}""",
+            ),
+        ],
         False,
     ),
 ]
@@ -1505,17 +1534,8 @@ C4_CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 BRIDGE,
-                """        self.body
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(StreamSender::is_closed)""",
-                """        self.body
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(StreamSender::is_closed)
-            && false""",
+                """        matches!(&self.phase, TargetPhase::Established(body) if body.is_closed())""",
+                """        matches!(&self.phase, TargetPhase::Established(body) if body.is_closed() && false)""",
             )
         ],
         False,
@@ -1527,8 +1547,17 @@ C4_CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 BRIDGE,
-                """        target.watch_body(sender.clone());""",
-                """        let _ = &sender;""",
+                """        let queue = match connection.subscribe(session.clone(), sender.clone()).await {""",
+                """        let queue = match connection
+            .subscribe(session.clone(), {
+                // A sender that is not the live body's: its own body is
+                // leaked, so it never reads as closed.
+                let (parked, unread) = ChannelResponseBody::channel(0, Arc::new(AtomicU64::new(0)));
+                std::mem::forget(unread);
+                parked
+            })
+            .await
+        {""",
             )
         ],
         False,
@@ -1577,12 +1606,10 @@ C4_CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 BRIDGE,
-                """        match tokio::time::timeout(stall_deadline, target.tx.send(Bytes::from(message.compact)))
-            .await
-        {""",
+                """        match tokio::time::timeout(stall_deadline, queue.send(Bytes::from(message.compact))).await {""",
                 """        match tokio::time::timeout(
             Duration::from_secs(86_400),
-            target.tx.send(Bytes::from(message.compact)),
+            queue.send(Bytes::from(message.compact)),
         )
         .await
         {""",
@@ -1598,6 +1625,7 @@ C4_CASES: list[tuple[str, list[Edit], bool]] = [
             (
                 BRIDGE,
                 """                end_with_subscriber_loss(&export, &connection).await;
+                close_connection(&connection).await;
                 return;
             }
         }

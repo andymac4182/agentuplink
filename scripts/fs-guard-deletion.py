@@ -243,13 +243,12 @@ PAIR_IDENTITY: Edit = (
 )
 CANCEL_FLUSH: Edit = (
     NINEP_SESSION,
-    """            if let Some(victim) = target.flushing {
-                // The tag just removed was itself a `Tflush`, so removing it
-                // **cancels** that flush and it must leave its own victim's
-                // set — otherwise the victim keeps a member no reply will ever
-                // answer.
-                self.cancel_flush(victim, flushed);
-            }
+    """        if let Some(victim) = flushing {
+            // The tag just removed was itself a `Tflush`, so removing it
+            // **cancels** that flush and it must leave its own victim's set —
+            // otherwise the victim keeps a member no reply will ever answer.
+            self.cancel_flush(victim, flushed);
+        }
 """,
     "",
 )
@@ -816,7 +815,7 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 NINEP_SESSION,
-                """        if self.fids.contains_key(&fid) || self.reserved_fids.contains_key(&fid) {
+                """        if self.fids.contains_key(&fid) {
             return Err(SessionError::FidInUse);
         }
 """,
@@ -830,10 +829,11 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
             (
                 NINEP_SESSION,
                 """        if let Some(existing) = self.tags.get(&frame.tag) {
-            return Err(if !existing.flushed_by.is_empty() || existing.answered {
-                SessionError::TagReservedByFlush
-            } else {
-                SessionError::TagInUse
+            return Err(match existing.phase {
+                TagPhase::Pending { .. } => SessionError::TagInUse,
+                TagPhase::FlushRequested { .. } | TagPhase::Answered { .. } => {
+                    SessionError::TagReservedByFlush
+                }
             });
         }
 """,
@@ -985,7 +985,7 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
                     // A partial walk binds nothing.  The reservation is
                     // released, and `newfid` is as unused as before.
                     if *reserved {
-                        self.reserved_fids.remove(newfid);
+                        self.fid_event(*newfid, FidEvent::Unreserve);
                     }
                     return Ok(());
                 }
@@ -1098,12 +1098,14 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 NINEP_SESSION,
-                """        if !target.flushed_by.is_empty() || !answered {
-            return;
-        }""",
-                """        if true || !target.flushed_by.is_empty() || !answered {
-            return;
-        }""",
+                """            (
+                Self::Answered { .. },
+                TagEvent::FlushAnswered { .. } | TagEvent::FlushCancelled { .. },
+            ) => (None, TagOutcome::Released),""",
+                """            (Self::Answered { .. }, TagEvent::FlushAnswered { .. }) => (None, TagOutcome::Released),
+            (Self::Answered { by }, TagEvent::FlushCancelled { .. }) => {
+                (Some(Self::Answered { by }), TagOutcome::Held)
+            }""",
             )
         ],
     ),
@@ -1112,15 +1114,12 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 NINEP_SESSION,
-                """        if self
-            .fids
-            .get(&fid)
-            .is_some_and(|state| state.generation == generation)
-        {
-            self.fids.remove(&fid);
-        }""",
-                """        let _ = generation;
-        self.fids.remove(&fid);""",
+                """                if state.generation == admitted =>
+            {
+                (None, true)""",
+                """                if state.generation == admitted || true =>
+            {
+                (None, true)""",
             )
         ],
     ),
@@ -1133,11 +1132,16 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
                 # Anchored on the following line: the membership check itself
                 # appears in `cancel_flush` too, and `require_unique` refuses
                 # an ambiguous case rather than editing whichever comes first.
-                """        if !target.flushed_by.contains(&flush_tag) {
-            return;
-        }
-        let remaining = self.live_flushes_of(flushed, flush_tag);""",
-                """        let remaining = self.live_flushes_of(flushed, flush_tag);""",
+                """            (
+                phase,
+                TagEvent::FlushAnswered { flush, .. } | TagEvent::FlushCancelled { flush, .. },
+            ) if !phase.is_flushed_by(flush) => (Some(phase), TagOutcome::Refused),""",
+                """            (phase, TagEvent::FlushCancelled { flush, .. }) if !phase.is_flushed_by(flush) => {
+                (Some(phase), TagOutcome::Refused)
+            }
+            (Self::Pending { effect }, TagEvent::FlushAnswered { .. }) => {
+                (None, TagOutcome::Cancelled(effect))
+            }""",
             )
         ],
     ),
@@ -1146,10 +1150,10 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 NINEP_SESSION,
-                """                .filter(|candidate| {
-                    *candidate != excluded && self.is_live_flush_of(*candidate, victim)
-                })""",
-                """                .filter(|candidate| *candidate != excluded && false)""",
+                """                    .filter(|candidate| {
+                        *candidate != excluded && self.is_live_flush_of(*candidate, victim)
+                    })""",
+                """                    .filter(|candidate| *candidate != excluded && false)""",
             )
         ],
     ),
@@ -1158,17 +1162,11 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 NINEP_SESSION,
-                """        if state
-            .flushed_by
-            .iter()
-            .any(|flush_tag| self.is_live_flush_of(*flush_tag, tag))
-        {""",
-                """        if state
-            .flushed_by
-            .iter()
-            .take(0)
-            .any(|flush_tag| self.is_live_flush_of(*flush_tag, tag))
-        {""",
+                """                by.iter()
+                    .any(|flush_tag| self.is_live_flush_of(*flush_tag, tag))""",
+                """                by.iter()
+                    .take(0)
+                    .any(|flush_tag| self.is_live_flush_of(*flush_tag, tag))""",
             )
         ],
     ),
@@ -1177,11 +1175,25 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 NINEP_SESSION,
-                """                } else if !matches!(
-                    self.fids.get(newfid),
-                    Some(state) if state.generation == *origin_generation
-                ) {""",
-                """                } else if !self.fids.contains_key(newfid) {""",
+                """                    if self.admitted_fid(*newfid, *origin_generation).is_none() {""",
+                """                    if self.fid(*newfid).is_none() {""",
+            ),
+            (
+                NINEP_SESSION,
+                """                FidEvent::Rebind {
+                    admitted,
+                    path,
+                    qid,
+                    generation,
+                },
+            ) if state.generation == admitted => (""",
+                """                FidEvent::Rebind {
+                    admitted,
+                    path,
+                    qid,
+                    generation,
+                },
+            ) if state.generation == admitted || true => (""",
             )
         ],
     ),
@@ -1200,19 +1212,29 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 NINEP_SESSION,
-                """                let Some(state) = self
-                    .fids
-                    .get_mut(fid)
-                    .filter(|state| state.generation == *generation)
-                else {
+                """                if self.admitted_fid(*fid, *generation).is_none() {
                     return Ok(());
-                };
+                }
                 let mut mode = *mode;""",
-                """                let Some(state) = self.fids.get_mut(fid) else {
+                """                if self.fid(*fid).is_none() {
                     return Ok(());
-                };
-                let _ = generation;
+                }
                 let mut mode = *mode;""",
+            ),
+            (
+                NINEP_SESSION,
+                """                FidEvent::Open {
+                    admitted,
+                    qid,
+                    mode,
+                },
+            ) if state.generation == admitted => (""",
+                """                FidEvent::Open {
+                    admitted,
+                    qid,
+                    mode,
+                },
+            ) if state.generation == admitted || true => (""",
             )
         ],
     ),
@@ -1226,19 +1248,22 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
                 # instead and this case silently measured that guard twice.
                 # `require_unique` now refuses such a case outright; the anchor
                 # is what makes this one measure what it names.
-                """                let fresh = self.fresh_generation();
-                let Some(state) = self
-                    .fids
-                    .get_mut(fid)
-                    .filter(|state| state.generation == *generation)
-                else {
-                    return Ok(());
-                };""",
-                """                let fresh = self.fresh_generation();
-                let Some(state) = self.fids.get_mut(fid) else {
-                    return Ok(());
-                };
-                let _ = generation;""",
+                """                FidEvent::Create {
+                    admitted,
+                    child,
+                    qid,
+                    mode,
+                    generation,
+                },
+            ) if state.generation == admitted => (""",
+                """                FidEvent::Create {
+                    admitted,
+                    child,
+                    qid,
+                    mode,
+                    generation,
+                },
+            ) if state.generation == admitted || true => (""",
             )
         ],
     ),
@@ -1248,10 +1273,8 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 NINEP_SESSION,
-                """            if !target.answered {
-                // An `Rflush` releases the tag it flushed""",
-                """            if false && !target.answered {
-                // An `Rflush` releases the tag it flushed""",
+                """            TagOutcome::Cancelled(effect) => self.undo_reservation(&effect),""",
+                """            TagOutcome::Cancelled(_) => {}""",
             )
         ],
     ),
@@ -1260,10 +1283,10 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 NINEP_SESSION,
-                """        self.undo_reservation(&state.effect);
-        self.retire_tag(frame.tag, &state, FlushOutcome::Answered);
+                """        self.undo_reservation(&effect);
+        self.retire_tag(frame.tag, FlushOutcome::Answered);
         applied""",
-                """        self.retire_tag(frame.tag, &state, FlushOutcome::Answered);
+                """        self.retire_tag(frame.tag, FlushOutcome::Answered);
         applied""",
             )
         ],
@@ -1273,21 +1296,38 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 NINEP_SESSION,
-                """                } else if !matches!(
-                    self.fids.get(newfid),
-                    Some(state) if state.generation == *origin_generation
-                ) {
-                    // A walk in place reserves nothing, so it may bind only the
-                    // **binding** it was admitted against.  Re-creating a fid
-                    // clunked while the walk was outstanding would put a number
-                    // back into the table that the quota had already released,
-                    // and `live_fids()` could then exceed `maxFids`; moving a
-                    // number the client has since re-bound to something else
-                    // would leave this session's path and gate 4's descriptor
-                    // for that fid disagreeing.
-                    return Ok(());
-                }""",
-                "                }",
+                """                    if self.admitted_fid(*newfid, *origin_generation).is_none() {
+                        // A walk in place reserves nothing, so it may bind only
+                        // the **binding** it was admitted against.  Re-creating
+                        // a fid clunked while the walk was outstanding would
+                        // put a number back into the table that the quota had
+                        // already released, and `live_fids()` could then exceed
+                        // `maxFids`; moving a number the client has since
+                        // re-bound to something else would leave this session's
+                        // path and gate 4's descriptor for that fid
+                        // disagreeing.
+                        return Ok(());
+                    }
+                    let generation = self.fresh_generation();
+                    self.fid_event(
+                        *newfid,
+                        FidEvent::Rebind {
+                            admitted: *origin_generation,
+                            path: destination.clone(),
+                            qid,
+                            generation,
+                        },
+                    );""",
+                """                    let generation = self.fresh_generation();
+                    self.fids.insert(
+                        *newfid,
+                        FidSlot::Bound(FidState {
+                            path: destination.clone(),
+                            qid,
+                            open: None,
+                            generation,
+                        }),
+                    );""",
             )
         ],
     ),
@@ -1301,12 +1341,30 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 NINEP_SESSION,
-                """                    if self.reserved_fids.remove(newfid).is_none() {
+                """                    if !self.is_reserved(*newfid) {
                         // The reservation was released — flushed, or the
                         // request already failed — so there is nothing to bind.
                         return Ok(());
-                    }""",
-                "                    self.reserved_fids.remove(newfid);",
+                    }
+                    let generation = self.fresh_generation();
+                    self.fid_event(
+                        *newfid,
+                        FidEvent::Bind {
+                            path: destination.clone(),
+                            qid,
+                            generation,
+                        },
+                    );""",
+                """                    let generation = self.fresh_generation();
+                    self.fids.insert(
+                        *newfid,
+                        FidSlot::Bound(FidState {
+                            path: destination.clone(),
+                            qid,
+                            open: None,
+                            generation,
+                        }),
+                    );""",
             )
         ],
     ),
@@ -1315,7 +1373,7 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 NINEP_SESSION,
-                """                    match self.fids.get(origin) {
+                """                    match self.fid(*origin) {
                         Some(state) if state.generation == *origin_generation => state.qid,
                         // Gone, or the number carries a different binding now:
                         // either way there is nothing left to clone.
@@ -1330,19 +1388,13 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 NINEP_SESSION,
-                """                let Some(state) = self
-                    .fids
-                    .get_mut(fid)
-                    .filter(|state| state.generation == *generation)
-                else {
+                """                if self.admitted_fid(*fid, *generation).is_none() {
                     return Ok(());
-                };
+                }
                 let mut mode = *mode;""",
-                """                let state = self
-                    .fids
-                    .get_mut(fid)
-                    .filter(|state| state.generation == *generation)
-                    .ok_or(SessionError::UnknownFid)?;
+                """                if self.admitted_fid(*fid, *generation).is_none() {
+                    return Err(SessionError::UnknownFid);
+                }
                 let mut mode = *mode;""",
             )
         ],
@@ -1352,20 +1404,15 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 NINEP_SESSION,
-                """                let Some(state) = self
-                    .fids
-                    .get_mut(fid)
-                    .filter(|state| state.generation == *generation)
-                else {
-                    return Ok(());
-                };
-                // A create rebinds the fid to the child it made, so the number
-                // now carries a new binding.""",
-                """                let state = self
-                    .fids
-                    .get_mut(fid)
-                    .filter(|state| state.generation == *generation)
-                    .ok_or(SessionError::UnknownFid)?;""",
+                """                        generation: fresh,
+                    },
+                );
+                Ok(())""",
+                """                        generation: fresh,
+                    },
+                )
+                .then_some(())
+                .ok_or(SessionError::UnknownFid)""",
             )
         ],
     ),
@@ -1996,8 +2043,8 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 CLIENT_FS,
-                "        let reading = !out.terminal && out.bytes < PENDING_CAP;",
-                "        let reading = !out.terminal && out.records.is_empty();",
+                "        let reading = !out.closing() && out.bytes < PENDING_CAP;",
+                "        let reading = !out.closing() && out.records.is_empty();",
             )
         ],
     ),
@@ -2042,17 +2089,19 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 RELAY_ACTOR,
-                """            let publishes_invalidation = matches!(
-                reason,
-                "authorization expired" | "authorization changed" | "grant unavailable"
-            );
-            let discarded = if publishes_invalidation {
-                stream.http.as_mut().map_or(0, |http| {
-                    http.accept_reset(tunnel_protocol::reset_reason::AUTHORIZATION_EXPIRED)
-                })
-            } else {
-                0
+                """            let reset_reason = match reason {
+                "authorization expired" | "authorization changed" | "grant unavailable" => {
+                    Some(tunnel_protocol::reset_reason::AUTHORIZATION_EXPIRED)
+                }
+                "authorization stale" => Some(tunnel_protocol::reset_reason::AUTHORIZATION_STALE),
+                _ => None,
             };
+            let discarded = reset_reason.map_or(0, |reason| {
+                stream
+                    .http
+                    .as_mut()
+                    .map_or(0, |http| http.accept_reset(reason))
+            });
             release_m2_bytes(&session.queue_budget, stream, discarded);
 """,
                 "",
@@ -2078,11 +2127,14 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 RELAY_ACTOR,
-                """            let publishes_invalidation = matches!(
-                reason,
-                "authorization expired" | "authorization changed" | "grant unavailable"
-            );""",
-                "            let publishes_invalidation = true;",
+                """                "authorization stale" => Some(tunnel_protocol::reset_reason::AUTHORIZATION_STALE),
+                _ => None,
+            };
+            let discarded = reset_reason.map_or(0, |reason| {""",
+                """                "authorization stale" => Some(tunnel_protocol::reset_reason::AUTHORIZATION_STALE),
+                _ => Some(tunnel_protocol::reset_reason::AUTHORIZATION_EXPIRED),
+            };
+            let discarded = reset_reason.map_or(0, |reason| {""",
             )
         ],
     ),

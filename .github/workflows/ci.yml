@@ -155,6 +155,12 @@ jobs:
         run: |
           bash -n scripts/m5-cua-demo-reuse.sh
           python3 scripts/test_m5_cua_demo_consumer.py
+      # E1-16: a guard-deletion case whose anchor no longer occurs in the
+      # source cannot run, so its guard is silently unmeasured.  Read-only and
+      # cargo-free.  Linux only: the anchors are matched byte-for-byte.
+      - name: Check every guard-deletion anchor still resolves
+        if: runner.os == 'Linux'
+        run: python3 scripts/test_guard_anchors.py
       - name: Check formatting
         run: cargo +1.95.0 fmt --all -- --check
       - name: Check lints

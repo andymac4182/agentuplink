@@ -764,9 +764,11 @@ ROUTE_PROOF_CASES: list[Case] = [
         [
             (
                 PEER_READINESS,
-                "            required.available_capacity = None;\n"
-                "            required.proven_spki = None;\n",
-                "            required.available_capacity = None;\n",
+                "                route.state = PeerProbeState::Unreachable;\n"
+                "                route.available_capacity = None;\n"
+                "                route.proven_spki = None;\n",
+                "                route.state = PeerProbeState::Unreachable;\n"
+                "                route.available_capacity = None;\n",
             )
         ],
         frozenset(
@@ -1073,8 +1075,23 @@ RETIRING_ADMISSION_CASES: list[Case] = [
         [
             (
                 CLIENT / "src" / "m2_runtime.rs",
-                "        self.accepting = resumed;\n",
-                "        self.accepting = self.rotation.phase() == RotationPhase::Active;\n",
+                # Admission and the writer are one `Admission` state since the
+                # lock-removal refactor (56c5e6a6), so "admission closed, writer
+                # running" -- what gating on `Active` produced -- is the
+                # `Closing` state, reached by GOAWAY after the resume.
+                "        self.admission.apply(if resumed {\n"
+                "            AdmissionEvent::Resume\n"
+                "        } else {\n"
+                "            AdmissionEvent::Freeze\n"
+                "        });\n",
+                "        self.admission.apply(if resumed {\n"
+                "            AdmissionEvent::Resume\n"
+                "        } else {\n"
+                "            AdmissionEvent::Freeze\n"
+                "        });\n"
+                "        if self.rotation.phase() != RotationPhase::Active {\n"
+                "            self.admission.apply(AdmissionEvent::GoAway);\n"
+                "        }\n",
             )
         ],
         frozenset(
@@ -1092,10 +1109,12 @@ RETIRING_ADMISSION_CASES: list[Case] = [
         [
             (
                 CLIENT / "src" / "m2_runtime.rs",
-                "            self.accepting = false;\n"
-                "            self.writes_frozen = true;\n"
+                # One `Admission` state now carries both halves (56c5e6a6), so
+                # the unconditional freeze is one event; the `Active`-only
+                # freeze inside the branch below is left in place, which is
+                # exactly "closed in `Active`, not in every phase".
+                "            self.admission.apply(AdmissionEvent::Freeze);\n"
                 "            if !self.recovery_requested",
-                "            self.writes_frozen = true;\n"
                 "            if !self.recovery_requested",
             )
         ],
@@ -1516,7 +1535,8 @@ RELEASE_RACE_CASES: list[Case] = [
         [
             (
                 BRIDGE_OWNER,
-                "            self.committed.store(false, Ordering::SeqCst);\n",
+                "            self.phase\n"
+                "                .store(HeadPhase::Unclaimed.to_u8(), Ordering::SeqCst);\n",
                 "",
             )
         ],
@@ -1550,7 +1570,7 @@ M7_CONNECTOR_RELAY_CASES: list[Case] = [
         [
             (
                 ACTOR,
-                "        if !stream.terminal || stream.open_pending {\n"
+                "        if !stream.terminal || stream.admission.open_pending() {\n"
                 "            return true;\n"
                 "        }\n",
                 "        if true {\n"
@@ -1640,8 +1660,10 @@ M7_CONNECTOR_RELAY_CASES: list[Case] = [
         [
             (
                 ACTOR,
-                "                        pending.abandon.connector_terminal = true;\n",
-                "",
+                # The terminal also proves admission; only the terminal half
+                # is dropped, as before.
+                "                        pending.connector.apply(UnaryConnectorEvent::Terminal);\n",
+                "                        pending.connector.apply(UnaryConnectorEvent::Admitted);\n",
             )
         ],
         frozenset(
@@ -1657,8 +1679,9 @@ M7_CONNECTOR_RELAY_CASES: list[Case] = [
         [
             (
                 ACTOR,
-                "            let owes_reset =\n"
-                "                !pending.dispatched && !pending.abandon.relay_reset && pending.abandon.admitted;",
+                "            let owes_reset = !pending.exchange.dispatched()\n"
+                "                && !pending.exchange.relay_reset()\n"
+                "                && pending.connector.admitted();",
                 "            let owes_reset = false;",
             )
         ],
@@ -1801,10 +1824,18 @@ M7_CONNECTOR_RELAY_CASES.append(
         [
             (
                 ACTOR,
-                "            let _ = task.join().await;\n"
+                # "A recorded outcome is final" is now the completion's own
+                # transition table (56c5e6a6), so `mark_done(false)` is refused
+                # there too and no longer defeats this.  The abort path is made
+                # to overwrite the phase directly, which is what the old
+                # mutation did: record "completed, not failed" over a failure.
+                "            task.abort_and_join().await;\n"
                 "            self.maintenance_completion.mark_stopped();\n",
-                "            let _ = task.join().await;\n"
-                "            self.maintenance_completion.mark_done(false);\n",
+                "            task.abort_and_join().await;\n"
+                "            self.maintenance_completion\n"
+                "                .phase\n"
+                "                .store(CompletionPhase::Completed as u8, Ordering::Release);\n"
+                "            self.maintenance_completion.notify.notify_waiters();\n",
             )
         ],
         frozenset({STRANDED + "aborting_the_maintenance_task_keeps_a_recorded_failure"}),
@@ -1872,12 +1903,14 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         [
             (
                 CLIENT / "src" / "m2_runtime.rs",
-                "                    _ = writer => {\n"
+                "                    _joined = writer => {\n"
+                "                        #[cfg(test)]\n"
+                "                        tests::c240_actor_loop::carrier_task_joined(_joined.is_ok());\n"
                 "                        writer_finished = true;\n"
                 "                        false\n"
                 "                    }\n",
-                "                    _ = std::future::pending::<()>() => {\n"
-                "                        let _ = writer;\n"
+                "                    () = std::future::pending::<()>() => {\n"
+                "                        let _ = &writer;\n"
                 "                        false\n"
                 "                    }\n",
             )
@@ -2060,8 +2093,16 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         [
             (
                 CLIENT / "src" / "m2_runtime.rs",
-                "        self.writes_frozen = !resumed;",
-                "        self.writes_frozen = true;",
+                # The writer and admission are one `Admission` state since
+                # 56c5e6a6, and "admitting while the writer is frozen" is not a
+                # state it has: holding the writer frozen at COMMITTED is
+                # `Frozen`, which closes admission with it.
+                "        self.admission.apply(if resumed {\n"
+                "            AdmissionEvent::Resume\n"
+                "        } else {\n"
+                "            AdmissionEvent::Freeze\n"
+                "        });\n",
+                "        self.admission.apply(AdmissionEvent::Freeze);\n",
             )
         ],
         frozenset(
@@ -2167,8 +2208,8 @@ REVOKED_SESSIONS_CASES: list[Case] = [
         [
             (
                 EXPORT_STDIO,
-                "            .filter(|(_, session)| session.binding.as_deref() == Some(binding))\n",
-                "            .filter(|_| false)\n",
+                "            if session.binding.as_deref() == Some(binding) && session.unlist() {\n",
+                "            if false && session.binding.as_deref() == Some(binding) && session.unlist() {\n",
             )
         ],
         frozenset({"a_revoked_principal_loses_its_stdio_sessions_and_only_its_own"}),
@@ -2178,8 +2219,8 @@ REVOKED_SESSIONS_CASES: list[Case] = [
         [
             (
                 EXPORT_HTTP_BACKEND,
-                "            .retain(|_, entry| entry.binding.as_deref() != Some(binding));\n",
-                "            .retain(|_, _| true);\n",
+                "            if bound.binding.as_deref() == Some(binding) && bound.end() {\n",
+                "            if false && bound.binding.as_deref() == Some(binding) && bound.end() {\n",
             )
         ],
         frozenset(
