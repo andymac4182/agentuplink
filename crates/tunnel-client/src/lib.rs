@@ -1568,6 +1568,11 @@ impl AuthContext {
         self.state.refresh_in_flight()
     }
 
+    /// See [`AuthLifecycle::refreshing`].
+    fn refreshing(&self) -> bool {
+        self.state.refreshing()
+    }
+
     /// See [`AuthLifecycle::invalidated`].
     fn invalidated(&self) -> bool {
         self.state.invalidated()
@@ -1680,6 +1685,13 @@ mod auth_lifecycle {
                         was_confirmed: false
                     }
             )
+        }
+
+        /// A previously confirmed stream's fresh challenge is awaiting its
+        /// answer: every record dispatched so far ran under a confirmed
+        /// grant.  False for an OPEN's first challenge and once invalidated.
+        pub(crate) fn refreshing(self) -> bool {
+            self.0 == AuthState::Refreshing
         }
 
         pub(crate) fn invalidated(self) -> bool {
