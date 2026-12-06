@@ -646,3 +646,136 @@ jobs:
         run: cargo +1.95.0 build --workspace --bins --locked
       - name: Scan the M1, M2, M3, M4 and M8 gates, with 21 planted witnesses, one per gate
         run: python3 scripts/m0-payload-scan.py
+
+  # E1-15: the two napi-rs addons (`relay-napi`, `client-napi`) built as the
+  # E1-10 harness builds them and, on Linux and macOS, loaded by Node the way
+  # the harness loads them: the cdylib copied to `<name>.node` and named by
+  # RELAY_NAPI_BINARY / CLIENT_NAPI_BINARY to the package's own `index.js`.
+  # Windows links both addons and checks the DLLs exist; nothing loads them
+  # there (the relay refuses to start off Unix, M6-C83).
+  #
+  # `CARGO_PROFILE_DEV_STRIP=none`: this workflow sets the dev profile's
+  # `debug` to 0, which makes Cargo strip, and the macOS loader refused the
+  # stripped addon during local verification (docs/embedding.md, Building).
+  e1-addons:
+    name: E1 napi addons build and load (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_DEV_STRIP: none
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.95.0
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Install Node 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+      - name: Build both addons
+        run: cargo +1.95.0 build --locked -p relay-napi -p client-napi
+      - name: Check the Windows addon libraries were linked
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          for library in relay_napi.dll client_napi.dll; do
+            test -s "target/debug/${library}"
+            echo "e1-addons linked ${library}"
+          done
+      - name: Load both addons in Node
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux) suffix=so ;;
+            macOS) suffix=dylib ;;
+            *) echo "no addon load check for ${RUNNER_OS}" >&2; exit 1 ;;
+          esac
+          addons="$RUNNER_TEMP/e1-addons"
+          mkdir -p "$addons"
+          # Node loads a native addon only from a `.node` file name.
+          cp "target/debug/librelay_napi.${suffix}" "$addons/relay-napi.node"
+          cp "target/debug/libclient_napi.${suffix}" "$addons/client-napi.node"
+          node --version
+          RELAY_NAPI_BINARY="$addons/relay-napi.node" node -e '
+            const assert = require("node:assert")
+            const relay = require("./crates/relay-napi")
+            assert.strictEqual(typeof relay.EmbeddedRelay, "function")
+            assert.strictEqual(typeof relay.EmbeddedRelay.start, "function")
+            assert.strictEqual(typeof relay.initLogging, "function")
+            console.log("e1-addons loaded relay-napi")
+          ' | tee "$RUNNER_TEMP/relay-load.log"
+          CLIENT_NAPI_BINARY="$addons/client-napi.node" node -e '
+            const assert = require("node:assert")
+            const client = require("./crates/client-napi")
+            assert.strictEqual(typeof client.startClient, "function")
+            console.log("e1-addons loaded client-napi")
+          ' | tee "$RUNNER_TEMP/client-load.log"
+          grep -F "e1-addons loaded relay-napi" "$RUNNER_TEMP/relay-load.log"
+          grep -F "e1-addons loaded client-napi" "$RUNNER_TEMP/client-load.log"
+
+  # E1-15: the E1-10 deployment gate, hosted.  Envoy (a container on the
+  # runner's Docker) terminates TLS in front of three Node hosts embedding
+  # `relay-napi` in cluster mode, with the real `tunnel-authority serve`, the
+  # service Redis behind the harness's TLS forwarder, and a device through
+  # `client-napi`.  Linux only: macOS runners have no Docker.
+  #
+  # The harness starts Envoy with a 60 s bound on `docker run`, so the image
+  # is pulled first, by the same tag the harness names (`ENVOY_IMAGE`).
+  #
+  # **No artifacts, on purpose (M7-C112).**  The fixture's keys and tokens are
+  # generated per run, and a public repository must still not publish them.
+  e1-embedded-gate:
+    name: E1 embedded relay behind Envoy (Linux, Redis)
+    runs-on: ubuntu-latest
+    # About four minutes of scenario (bounded at 15 by the harness) after a
+    # cold build of the relay, the authority, both addons and the test.
+    timeout-minutes: 45
+    services:
+      redis:
+        image: redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 20
+          --memory 256m
+    env:
+      TEST_REDIS_URL: redis://127.0.0.1:6379/
+      CARGO_PROFILE_DEV_STRIP: none
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.95.0
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Install Node 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+      - name: Pull the Envoy image the harness runs
+        run: |
+          docker pull envoyproxy/envoy:v1.33.0
+          docker image inspect envoyproxy/envoy:v1.33.0 --format '{{json .RepoDigests}}'
+      - name: Build the relay, the authority and both addons
+        run: cargo +1.95.0 build --locked -p tunnel-relay -p tunnel-authority -p relay-napi -p client-napi
+      - name: Run the embedded deployment gate
+        shell: bash
+        run: |
+          cargo +1.95.0 test --locked -p tunnel-test-harness --test e1_embedded_node \
+            -- --ignored --nocapture | tee "$RUNNER_TEMP/e1-embedded.log"
+          # `--ignored` with a renamed or removed test would pass with nothing
+          # run; require the one gate to have run and passed.
+          grep -F "test result: ok. 1 passed" "$RUNNER_TEMP/e1-embedded.log"
