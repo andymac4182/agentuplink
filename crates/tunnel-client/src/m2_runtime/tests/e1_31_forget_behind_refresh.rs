@@ -1246,3 +1246,128 @@ async fn e1_31_a_confirmed_refresh_keeps_a_filesystem_provider_authorized() {
     assert!(provider.current().fresh);
     assert!(fixture.stream().pending.is_empty());
 }
+
+/// An owner CANCEL for an HTTP or filesystem exchange whose task has ended
+/// but which is not settled -- the response FIN is sent, the request is
+/// still open -- is answered here with RESET `CANCELLED`.  That RESET ends
+/// the stream like any other the connector sends for its own reason: the
+/// authorization ends with it, uncounted, a filesystem provider sees it,
+/// input buffered behind a challenge is dropped, and no challenge follows.
+/// Left current, the stream was re-challenged and the relay's `stream
+/// closed` answer counted a lapse in one arrival order only (review of the
+/// combined tree).
+#[tokio::test]
+async fn e1_31_a_cancel_of_an_ended_unsettled_exchange_counts_no_lapse_in_either_order() {
+    use tunnel_fs_provider::Authority as _;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Order {
+        AnswerThenForget,
+        ForgetThenAnswer,
+    }
+    let mut wrong = Vec::new();
+    for filesystem in [false, true] {
+        for during_refresh in [false, true] {
+            for order in [Order::AnswerThenForget, Order::ForgetThenAnswer] {
+                let case =
+                    format!("filesystem={filesystem} during_refresh={during_refresh} {order:?}");
+                let (mut fixture, provider) = if filesystem {
+                    let (fixture, provider) = Fixture::filesystem();
+                    (fixture, Some(provider))
+                } else {
+                    (Fixture::new(true), None)
+                };
+                fixture.response_completes(b"reply").await;
+                let mut in_flight = None;
+                if during_refresh {
+                    in_flight = Some(fixture.outstanding_challenge().await);
+                    fixture.owner_data(b"request bytes".to_vec()).await;
+                    assert_eq!(fixture.stream().pending.len(), 1, "{case}: buffered");
+                }
+                assert!(
+                    !fixture.actor.http_stream_settled(STREAM),
+                    "{case}: the control: the request is still open"
+                );
+                fixture
+                    .actor
+                    .handle_control(ControlMessage::Cancel(Cancel::new(
+                        "cancel", "session", 1, STREAM, OPERATION,
+                    )))
+                    .await
+                    .expect("the CANCEL is taken");
+                fixture.owner_reads();
+                if fixture.connector_terminals != [FrameKind::Fin, FrameKind::Reset] {
+                    wrong.push(format!(
+                        "{case}: the control: terminals {:?}",
+                        fixture.connector_terminals
+                    ));
+                    continue;
+                }
+                let stream = fixture.stream();
+                if !stream.auth.invalidated() || !stream.pending.is_empty() {
+                    wrong.push(format!(
+                        "{case}: after the RESET invalidated={} held={}",
+                        stream.auth.invalidated(),
+                        stream.pending.len()
+                    ));
+                }
+                if provider
+                    .as_ref()
+                    .is_some_and(|provider| provider.current().fresh)
+                {
+                    wrong.push(format!("{case}: the provider is still authorized"));
+                }
+                let challenge = fixture.refresh().await;
+                if challenge.is_some() {
+                    wrong.push(format!("{case}: a cancelled stream was re-challenged"));
+                }
+                let challenge = challenge.or(in_flight);
+                // The owner closes its direction; sent before it read the RESET.
+                let (sequence, _) = fixture.owner_cursor();
+                fixture
+                    .owner_sends(Frame::fin(1, 1, STREAM, sequence, 0))
+                    .await
+                    .expect("the owner's FIN is taken");
+                fixture.owner_acks().await;
+                let answer =
+                    ControlMessage::AuthorizationInvalidated(AuthorizationInvalidated::new(
+                        "answer",
+                        "session",
+                        1,
+                        STREAM,
+                        challenge.as_ref().map_or_else(
+                            || fixture.stream().auth.challenge_id.clone(),
+                            |challenge| challenge.challenge_id.clone(),
+                        ),
+                        fixture.stream().auth.grant_revision,
+                        tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED,
+                    ));
+                let outcome = match order {
+                    Order::AnswerThenForget => match fixture.actor.handle_control(answer).await {
+                        Ok(()) => fixture.forget().await,
+                        Err(error) => Err(error),
+                    },
+                    Order::ForgetThenAnswer => match fixture.forget().await {
+                        Ok(()) => fixture.actor.handle_control(answer).await,
+                        Err(error) => Err(error),
+                    },
+                };
+                if let Err(error) = outcome {
+                    wrong.push(format!("{case}: the session ended: {error:?}"));
+                    continue;
+                }
+                fixture.reclaim();
+                if fixture.actor.auth_expired_streams != 0
+                    || fixture.connector_terminals != [FrameKind::Fin, FrameKind::Reset]
+                {
+                    wrong.push(format!(
+                        "{case}: lapses={} terminals={:?}",
+                        fixture.actor.auth_expired_streams, fixture.connector_terminals
+                    ));
+                }
+                fixture.session_survives().await;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

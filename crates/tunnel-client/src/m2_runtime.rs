@@ -5810,6 +5810,10 @@ impl M2Actor {
             // none: a RESET after its FIN would trail a stream the owner is
             // already reclaiming, and the owner never acknowledges it.
             if self.http_cancel(cancel.stream_id) && !self.http_stream_settled(cancel.stream_id) {
+                // This RESET ends the stream like any other the connector
+                // sends for its own reason; a live exchange task reaches the
+                // same handling through `http_reset`.
+                self.end_authorization_at_own_reset(cancel.stream_id);
                 self.emit_or_defer(PendingOutput {
                     stream_id: cancel.stream_id,
                     kind: FrameKind::Reset,
@@ -7666,7 +7670,8 @@ impl M2Actor {
 
     /// End a stream's authorization because this connector is about to
     /// reset the stream for a reason of its own -- a record over the limit,
-    /// a request truncated inside a record, a failed HTTP handler.
+    /// a request truncated inside a record, a failed HTTP handler, an owner
+    /// CANCEL for an HTTP or filesystem exchange that is not settled.
     ///
     /// Such a stream has nothing left to authorize: its outcome is the RESET
     /// and nothing more is dispatched.  Left current, it was re-challenged
