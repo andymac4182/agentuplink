@@ -38,13 +38,17 @@ use url::Url;
 
 use crate::{
     CONTROL_SUBPROTOCOL, ClientError, ClientWebSocket, DATA_SUBPROTOCOL, PROTOCOL_MAJOR,
-    config::{DeviceAuth, RuntimeConfig},
+    config::{DeviceAuth, RuntimeConfig, RuntimeConfigError},
     credentials::{
         CredentialError, PinnedCredentials, load_client_config, load_key_proof_client_config,
         pinned_or_read,
     },
     sanitize_error,
 };
+
+/// The fixed message of a proxy that answered `CONNECT` with `407`.
+const PROXY_AUTHENTICATION_REQUIRED: &str =
+    "connection.proxy requires proxy authentication (HTTP 407), which this client does not support";
 
 /// Largest `CONNECT` response head accepted from a proxy.
 const MAX_PROXY_RESPONSE_BYTES: usize = 8 * 1024;
@@ -203,9 +207,11 @@ impl DeviceTransport {
         }
         match proxy_status(&head) {
             Some(status) if (200..300).contains(&status) => Ok(Some(stream)),
-            Some(407) => Err(failed(
-                "the proxy requires authentication (407), which is not supported".to_owned(),
-            )),
+            // Terminal: this client sends no proxy credentials, so a retry
+            // gets the same answer and only hammers the proxy.
+            Some(407) => Err(ClientError::Config(RuntimeConfigError::Invalid(
+                PROXY_AUTHENTICATION_REQUIRED,
+            ))),
             Some(status) => Err(failed(format!("the proxy refused CONNECT with {status}"))),
             None => Err(failed("the proxy's answer was not HTTP".to_owned())),
         }

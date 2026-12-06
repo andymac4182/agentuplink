@@ -864,6 +864,8 @@ async fn open_socket(
     // Under the key-proof profile the device offers the `+keyproof` form of
     // the socket's subprotocol and proves its key after the upgrade (E1-06).
     let subprotocol = transport.subprotocol(base_subprotocol);
+    // The key-proof profile is the one whose subprotocol differs.
+    let key_proof = subprotocol != base_subprotocol;
     let mut request =
         url.as_str()
             .into_client_request()
@@ -933,11 +935,18 @@ async fn open_socket(
                 // only not current on someone's clock is retryable with its
                 // reason, and anything else is an opaque retryable failure.
                 Some(TlsFailure::Refused(reason)) => ClientError::TlsRefused(reason),
+                // The key-proof profile offers TLS 1.3 only, to a terminator
+                // the operator chose: one without TLS 1.3 answers every
+                // attempt the same way, so this is terminal there.  Under
+                // mTLS the classification is what it was: opaque, retryable.
+                Some(TlsFailure::NoCommonVersion) if key_proof => {
+                    ClientError::Protocol(KEY_PROOF_REQUIRES_TLS_1_3.to_owned())
+                }
                 Some(TlsFailure::NotCurrent { scope, detail }) => ClientError::Transport {
                     scope,
                     detail: detail.to_owned(),
                 },
-                None => ClientError::Transport {
+                None | Some(TlsFailure::NoCommonVersion) => ClientError::Transport {
                     scope: "websocket handshake",
                     detail: sanitize_error(&error.to_string()),
                 },
@@ -2624,7 +2633,16 @@ enum TlsFailure {
         scope: &'static str,
         detail: &'static str,
     },
+    /// The peer and this client have no TLS version in common: the peer's
+    /// `protocol_version` alert, or a ServerHello for a version this client
+    /// does not enable.  What that means depends on the profile; see
+    /// `open_socket`.
+    NoCommonVersion,
 }
+
+/// The fixed message of a key-proof handshake refused for the TLS version.
+const KEY_PROOF_REQUIRES_TLS_1_3: &str =
+    "the relay's TLS endpoint does not support TLS 1.3, which the key-proof profile requires";
 
 /// The retry hint assumed for a `CONNECTION_LIMIT` refusal that carried
 /// none readable (task row M6-C194): the relay's documented value.
@@ -2708,6 +2726,10 @@ fn connection_limit_retry_after_ms(error: &tokio_tungstenite::tungstenite::Error
 ///   alert). Clock skew between a CA, a relay and a device is ordinary, and a
 ///   relay certificate can be renewed; `connect` settles the device side
 ///   against its own certificate (see `DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE`).
+/// * **No TLS version in common** (`TlsFailure::NoCommonVersion`): terminal
+///   under the key-proof profile, whose terminator is TLS 1.3 or never
+///   reachable; opaque and retryable under mTLS, as before this variant
+///   existed.
 /// * **Opaque and retryable** (`None`): a reset, an EOF, an I/O error, a
 ///   timeout, a middlebox dropping the connection, an unclassified alert such
 ///   as `handshake_failure`, `decrypt_error` or `access_denied`, and
@@ -2782,8 +2804,13 @@ fn classify_rustls_refusal(error: &rustls::Error) -> Option<TlsFailure> {
                 scope: DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE,
                 detail: "the relay refused this device's certificate as expired or not yet valid on the relay's clock",
             }),
+            Alert::ProtocolVersion => Some(TlsFailure::NoCommonVersion),
             _ => None,
         },
+        rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig
+            | rustls::PeerIncompatible::ServerDoesNotSupportTls12Or13,
+        ) => Some(TlsFailure::NoCommonVersion),
         _ => None,
     }
 }
@@ -3099,6 +3126,38 @@ fn socket_nodelay(socket: &ClientWebSocket) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A handshake that failed for want of a common TLS version is told
+    /// apart from every other alert and incompatibility, which stay opaque
+    /// (`None`): the key-proof profile treats only the former as terminal.
+    #[test]
+    fn a_tls_version_mismatch_is_classified_apart_from_other_failures() {
+        use rustls::{AlertDescription as Alert, Error as Tls, PeerIncompatible};
+        for error in [
+            Tls::AlertReceived(Alert::ProtocolVersion),
+            Tls::PeerIncompatible(PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig),
+            Tls::PeerIncompatible(PeerIncompatible::ServerDoesNotSupportTls12Or13),
+        ] {
+            assert!(
+                matches!(
+                    classify_rustls_refusal(&error),
+                    Some(TlsFailure::NoCommonVersion)
+                ),
+                "{error:?}"
+            );
+        }
+        for error in [
+            Tls::AlertReceived(Alert::HandshakeFailure),
+            Tls::AlertReceived(Alert::DecryptError),
+            Tls::AlertReceived(Alert::AccessDenied),
+            Tls::AlertReceived(Alert::InsufficientSecurity),
+            Tls::AlertReceived(Alert::InternalError),
+            Tls::PeerIncompatible(PeerIncompatible::NoCipherSuitesInCommon),
+            Tls::PeerIncompatible(PeerIncompatible::NoKxGroupsInCommon),
+        ] {
+            assert!(classify_rustls_refusal(&error).is_none(), "{error:?}");
+        }
+    }
 
     /// Task row M6-C124: the device's control and data WebSockets are opened
     /// by `open_socket`, which must leave `TCP_NODELAY` set on the socket.

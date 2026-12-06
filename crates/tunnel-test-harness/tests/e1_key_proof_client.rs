@@ -974,6 +974,114 @@ async fn a_proxy_that_refuses_connect_is_a_retryable_transport_error() {
     assert_ne!(status, StatusCode::OK);
 }
 
+/// A proxy that demands authentication can never be satisfied: this client
+/// sends no proxy credentials.  Retrying would only hammer the proxy, so the
+/// answer is a terminal configuration error with a fixed message.
+#[tokio::test]
+async fn a_proxy_that_requires_authentication_is_a_terminal_configuration_error() {
+    let deployment = deploy(&["localhost"]).await;
+    let (proxy_address, mut seen) = proxy(407).await;
+    let error = timeout(
+        BUDGET,
+        tunnel_client::connect(ConnectOptions::new(deployment.client(ConnectionConfig {
+            device_auth: DeviceAuth::KeyProof,
+            proxy: Some(format!("http://{proxy_address}")),
+        }))),
+    )
+    .await
+    .expect("refused in time")
+    .expect_err("the proxy demanded authentication");
+    assert!(
+        matches!(error, ClientError::Config(_)),
+        "unexpected {error:?}"
+    );
+    assert!(!error.retryable(), "a 407 must not be retried");
+    assert_eq!(error.code(), "INVALID_CONFIG");
+    assert_eq!(
+        error.to_string(),
+        "connection.proxy requires proxy authentication (HTTP 407), which this client does not support"
+    );
+    assert!(seen.recv().await.is_some(), "the proxy was asked");
+}
+
+/// A TLS endpoint that answers every ClientHello with a fatal
+/// `protocol_version` alert: what a load balancer limited to TLS 1.2 sends
+/// a client that offers only TLS 1.3.
+async fn tls_1_2_only_terminator() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut hello = [0u8; 4096];
+                if client.read(&mut hello).await.is_err() {
+                    return;
+                }
+                // Alert record, TLS 1.2 record version, fatal(2),
+                // protocol_version(70).
+                let _ = client
+                    .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46])
+                    .await;
+                let _ = client.shutdown().await;
+            });
+        }
+    });
+    address
+}
+
+/// The key-proof profile is TLS 1.3 only, so a terminator without TLS 1.3
+/// is terminal with a fixed reason; retrying forever would never connect.
+/// The mTLS profile's classification of the same alert is unchanged.
+#[tokio::test]
+async fn a_terminator_without_tls_1_3_is_terminal_under_key_proof_only() {
+    let deployment = deploy(&["localhost"]).await;
+    let terminator = tls_1_2_only_terminator().await;
+    let attempt = |device_auth| {
+        let mut config = deployment.client(ConnectionConfig {
+            device_auth,
+            proxy: None,
+        });
+        config.relay_url = format!(
+            "wss://localhost:{}{PREFIX}/v1/tunnel/control",
+            terminator.port()
+        );
+        async move {
+            timeout(BUDGET, tunnel_client::connect(ConnectOptions::new(config)))
+                .await
+                .expect("refused in time")
+                .expect_err("no TLS version in common")
+        }
+    };
+
+    let error = attempt(DeviceAuth::KeyProof).await;
+    assert!(
+        matches!(error, ClientError::Protocol(_)),
+        "unexpected {error:?}"
+    );
+    assert!(
+        !error.retryable(),
+        "a TLS version mismatch must not be retried"
+    );
+    assert_eq!(error.code(), "PROTOCOL_ERROR");
+    assert_eq!(
+        error.to_string(),
+        "the relay's TLS endpoint does not support TLS 1.3, which the key-proof profile requires"
+    );
+
+    let error = attempt(DeviceAuth::Mtls).await;
+    assert!(
+        matches!(
+            error,
+            ClientError::Transport {
+                scope: "websocket handshake",
+                ..
+            }
+        ),
+        "the mTLS profile's classification changed: {error:?}"
+    );
+    assert!(error.retryable());
+}
+
 #[test]
 fn in_memory_credentials_are_checked_when_pinned() {
     let pki = FixturePki::new().expect("PKI");
