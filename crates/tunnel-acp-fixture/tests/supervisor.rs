@@ -771,9 +771,40 @@ async fn nothing_holds_the_child_handle_once_the_child_is_gone() {
 ///
 /// Deliberately not a `#[tokio::test]`: the point is to own the runtime and
 /// destroy it.
+///
+/// **This test requires the parent-death sentinel and says so (task row
+/// E1-32).** It used to run with whatever was beside the test binary: with a
+/// `tunnel-deadman` there the sentinel also kills the group on teardown, and
+/// without one only `ChildHandle::drop` and the reap guard do. Those are two
+/// different tests under one name. Measured with the reap guard's group kill
+/// deleted: green 22 of 22 with the sentinel built, red 8 of 8 without it.
+/// So the sentinel must be present and the supervisor must report exactly
+/// one armed; the teardown with **no** sentinel is the next test's job.
 #[test]
 fn a_runtime_torn_down_without_draining_still_kills_the_group() {
-    tear_down_a_runtime_mid_flight(None);
+    require_the_sentinel("a_runtime_torn_down_without_draining_still_kills_the_group");
+    tear_down_a_runtime_mid_flight(Some(1));
+}
+
+/// Fail, by name, when no parent-death sentinel can be armed.
+///
+/// A package-scoped `cargo test -p tunnel-acp-fixture` builds no binary of
+/// `crates/tunnel-deadman` (task row M3-19). A test that means "with the
+/// sentinel armed" must not quietly become "without it" there, so this is a
+/// failure whose message is the missing fixture, not a skip and not a
+/// different measurement.
+fn require_the_sentinel(test: &str) {
+    let found = tunnel_deadman::availability();
+    assert!(
+        found == tunnel_deadman::Availability::Armable,
+        "{test} DID NOT RUN ({found:?}): it measures a runtime teardown with the \
+         parent-death sentinel armed, and no usable `{bin}` is beside this test \
+         binary and no {env} names one. This is a missing fixture, not a broken \
+         mechanism: build it first (`cargo build --locked -p tunnel-deadman --bins`) \
+         or run the workspace tests, which build it.",
+        bin = tunnel_deadman::SENTINEL_BIN,
+        env = tunnel_deadman::SENTINEL_PATH_ENV,
+    );
 }
 
 /// The body both teardown tests share. `expect_armed`, when given, is the

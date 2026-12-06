@@ -1171,6 +1171,59 @@ async fn real_h3_dropped_admission_stream_cancels_without_poisoning_connection()
     fixture.shutdown().await;
 }
 
+/// Task row E1-34 (review L2, L3): building device routes with a peer
+/// runtime -- through the exported constructor, on an actor nobody told
+/// about it -- installs the reader the policy timer consults, and that
+/// reader follows the runtime's readiness.  Before this the reader was
+/// installed only by `Relay::start`, so a relay assembled from `Relay::spawn`
+/// and a router constructor had the readiness gate and no deferral, and no
+/// test noticed the installation being deleted.
+#[tokio::test]
+async fn e134_device_routes_with_a_peer_install_the_rotation_readiness_reader() {
+    let fixture = H3Fixture::new(ProbeMode::Runtime, 2).await;
+    fixture
+        .client_runtime
+        .refresh_required_routes(vec![fixture.target.clone()])
+        .await
+        .expect("seed a reachable route");
+    let oidc_key =
+        tunnel_catalog::ApprovedJwk::from_ed25519_der("test", &[0_u8; 32]).expect("test OIDC key");
+    let oidc_config = tunnel_catalog::OidcConfig::new(
+        "https://issuer.example",
+        ["audience".to_owned()],
+        vec![oidc_key],
+    )
+    .expect("test OIDC config");
+    let oidc =
+        Arc::new(tunnel_catalog::OidcVerifier::new(oidc_config).expect("test OIDC verifier"));
+    let options = crate::RelayOptions::new(oidc);
+    let limits = options.limits.clone();
+    let handle = crate::RelayHandle::spawn(options, Arc::new(MemoryCatalog::new()));
+    assert_eq!(
+        handle.candidate_attach_reading_for_test().await,
+        None,
+        "an actor with no device routes has no reader"
+    );
+
+    let _router = crate::http::device_router_with_peer(
+        handle.clone(),
+        None,
+        limits,
+        Some(Arc::clone(&fixture.client_runtime)),
+    );
+    assert_eq!(
+        handle.candidate_attach_reading_for_test().await,
+        Some(true),
+        "the reader is installed and reads the ready runtime"
+    );
+    fixture.client_runtime.withdraw_peer_readiness().await;
+    assert_eq!(
+        handle.candidate_attach_reading_for_test().await,
+        Some(false),
+        "the reader follows the runtime the device routes refuse on"
+    );
+}
+
 /// Readiness and public admission must move together in both directions:
 /// a withdrawal must fence admission no later than it withdraws readiness,
 /// and a recovery must not report readiness before admission accepts.
