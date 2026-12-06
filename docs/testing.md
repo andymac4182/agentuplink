@@ -568,7 +568,13 @@ bounded exit. Signed membership names a second relay whose advertised peer
 endpoint has no listener, and whose liveness beacon the fixture keeps present
 in Redis: a peer that is running but unreachable. The relay must stay alive,
 live and unready for 24 seconds while emitting its typed probe-failure
-diagnostic. The fixture then removes the beacon, and the same process must be
+diagnostic. That diagnostic is written when the first refresh pass returns,
+so it is required within one refresh tick plus the probe deadline plus the
+beacon read deadline plus a 2 second margin (11 s with this fixture), taken
+from the relay's exported constants; a test in the same file fails if the
+window is shorter than those bounds. It was previously checked once, 6 s
+after the start, against a diagnostic measured at 5.1 to 5.2 s. The fixture
+then removes the beacon, and the same process must be
 ready without its peer within 20 seconds and say so (E1-14: two refresh passes
 confirm the peer is gone). Last, the case binds a real peer listener at that
 exact advertised address, presenting the second relay's own signed peer
