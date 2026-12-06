@@ -613,7 +613,7 @@ where
                 },
                 _ = &mut abandoned => return,
             }
-            let mut chunk = Vec::new();
+            let mut chunk = Gathered::default();
             let mut end = failure.take().map(Err);
             // One frame, then whatever more the relay already has, up to one
             // delivery's worth: fewer calls into the host when it is behind.
@@ -634,14 +634,14 @@ where
                     Some(Ok(frame)) => {
                         // Trailers are not forwarded.
                         if let Ok(data) = frame.into_data() {
-                            chunk.extend_from_slice(&data);
+                            chunk.push(data);
                         }
                     }
                     Some(Err(error)) => end = Some(Err(error.to_string())),
                     None => end = Some(Ok(())),
                 }
             }
-            if !chunk.is_empty() {
+            if let Some(chunk) = chunk.into_vec() {
                 on_body.chunk(Buffer::from(chunk));
             }
             match end {
@@ -659,6 +659,55 @@ where
         pump,
         credits: request_credits,
         abort,
+    }
+}
+
+/// Body frames gathered into one delivery to the host.  A lone frame is
+/// handed over as it is (no copy when the relay owned it outright); only
+/// when a second one is ready with it are they joined.
+#[derive(Default)]
+struct Gathered {
+    lone: Option<Bytes>,
+    joined: Vec<u8>,
+}
+
+impl Gathered {
+    fn len(&self) -> usize {
+        self.lone.as_ref().map_or(self.joined.len(), Bytes::len)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn push(&mut self, data: Bytes) {
+        if data.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            self.lone = Some(data);
+            return;
+        }
+        if let Some(lone) = self.lone.take() {
+            // A body arriving in large frames is being read in bulk: room
+            // for a whole delivery at once, rather than by doubling.
+            let room = if lone.len() >= READ_CHUNK_BYTES / 16 {
+                READ_CHUNK_BYTES.max(lone.len() + data.len())
+            } else {
+                lone.len() + data.len()
+            };
+            self.joined = Vec::with_capacity(room);
+            self.joined.extend_from_slice(&lone);
+        }
+        self.joined.extend_from_slice(&data);
+    }
+
+    fn into_vec(self) -> Option<Vec<u8>> {
+        match self.lone {
+            Some(lone) => Some(Vec::from(lone)),
+            None if self.joined.is_empty() => None,
+            None => Some(self.joined),
+        }
     }
 }
 
