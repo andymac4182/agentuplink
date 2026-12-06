@@ -101,8 +101,8 @@ pub use recovery::{
     RecoveryOutcome, RecoveryWorkflowConfig, RecoveryWorkflowError,
 };
 pub use relay_beacon::{
-    DEFAULT_RELAY_BEACON_REFRESH, DEFAULT_RELAY_BEACON_TTL, RelayBeaconError, RelayBeaconTiming,
-    RelayLiveness, RelayLivenessDiagnostics,
+    DEFAULT_RELAY_BEACON_REFRESH, DEFAULT_RELAY_BEACON_TTL, DepartureBarrier, RelayBeaconError,
+    RelayBeaconTiming, RelayLiveness, RelayLivenessDiagnostics,
 };
 pub use runtime::{
     OwnerUnregisterEvent, OwnerUnregisterKind, RelayCarrierSnapshot, RelayRotationSnapshot,

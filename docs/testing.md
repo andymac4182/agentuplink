@@ -173,6 +173,12 @@ so these gates exercise cluster readiness with the absent-peer excuse of
   `supervisor::run` with `Resilience::Unattended`: released recovers the same
   session with no `Disconnected` event; held ends that session with one
   retryable `Disconnected` and the supervisor reconnects a fresh session.
+  `verify-e1-33-graceful-departure` stops the relay that owns a live session
+  and holds it between its departure marker and the rest of its shutdown: it
+  asserts the marker present, the beacon deleted and no owner for the device
+  at that point, and that every survivor excuses the relay by its departure.
+  It measures but does not assert that the peer listener is still open then;
+  on this tree it is not (docs/cluster.md, known gap).
 
 What the fixture does **not** model:
 

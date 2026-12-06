@@ -4286,6 +4286,9 @@ pub struct RelayHandle {
     actor_completion: ActorCompletion,
     maintenance_completion: ActorCompletion,
     background_failure: Arc<AtomicBool>,
+    /// Set by `close_all` when every owner release it had to run ran inside
+    /// the shutdown deadline (task row E1-33).
+    owner_release_complete: Arc<AtomicBool>,
     /// `None` only on a test handle with no task behind it.
     actor_task: Option<SupervisedTask>,
     maintenance_task: Option<SupervisedTask>,
@@ -4413,6 +4416,7 @@ impl RelayHandle {
         let actor_completion = ActorCompletion::default();
         let maintenance_completion = ActorCompletion::default();
         let background_failure = Arc::new(AtomicBool::new(false));
+        let owner_release_complete = Arc::new(AtomicBool::new(false));
         let consumer_chunk_reads = Arc::new(AtomicU64::new(0));
         let claim_handoffs = ClaimHandoffs::default();
         #[cfg(test)]
@@ -4444,6 +4448,7 @@ impl RelayHandle {
             actor_completion: actor_completion.clone(),
             maintenance_completion: maintenance_completion.clone(),
             background_failure: background_failure.clone(),
+            owner_release_complete: owner_release_complete.clone(),
             actor_task: None,
             maintenance_task: None,
             #[cfg(test)]
@@ -4489,6 +4494,7 @@ impl RelayHandle {
             cleanup_state,
             background_tasks: JoinSet::new(),
             background_failure,
+            owner_release_complete,
             lifecycle: ActorLifecycle::Running,
             freeze_hold: freeze_hold::FreezeHold::default(),
             actor_load,
@@ -5203,6 +5209,12 @@ impl RelayHandle {
         self.shutdown_result(true)
     }
 
+    /// Whether the actor's shutdown closed every session and ran every owner
+    /// release inside its deadline (task row E1-33).
+    pub(crate) fn owner_release_complete(&self) -> bool {
+        self.owner_release_complete.load(Ordering::Acquire)
+    }
+
     fn shutdown_result(&self, clean_command: bool) -> Result<(), RelayError> {
         if self.actor_completion.failed() {
             Err(RelayError::Transport("relay actor task failed".to_owned()))
@@ -5526,6 +5538,12 @@ struct RelayActor {
     /// Published to every [`RelayHandle`]: a background task panicked or
     /// could not be joined, or the cleanup worker failed to shut down.
     background_failure: Arc<AtomicBool>,
+    /// Published to every [`RelayHandle`] at the end of `close_all`: no
+    /// owner or claim release was abandoned, refused or left unjoined, so
+    /// this relay may announce its departure (task row E1-33).  A release
+    /// that ran and was refused by the authority is not visible here; see
+    /// `RunningRelay::shutdown`.
+    owner_release_complete: Arc<AtomicBool>,
     /// Changed only by [`RelayActor::lifecycle_event`].
     lifecycle: ActorLifecycle,
     /// New OPENs held across a data-rotation freeze (task row M3-15).
@@ -18084,6 +18102,16 @@ impl RelayActor {
                 "owner claims beyond the cleanup queue were released at relay shutdown"
             );
         }
+        // E1-33: every session is closed and every release this relay had
+        // to run has run.  Only then may it announce its departure.
+        if joined
+            && owners_abandoned == 0
+            && abandoned == 0
+            && refused == 0
+            && !self.background_failure.load(Ordering::Acquire)
+        {
+            self.owner_release_complete.store(true, Ordering::Release);
+        }
     }
 
     async fn protocol_failure(&mut self, key: &SessionKey, code: &str) {
@@ -19576,6 +19604,26 @@ impl RunningRelay {
         // also cancels the same token itself when `run` returns, and `Drop`
         // remains the emergency cancellation path.
         let actor_shutdown = tokio::time::timeout_at(deadline, self.handle.shutdown()).await;
+
+        // E1-33: a graceful stop is announced here, and only here: the
+        // first point at which the actor has closed every session and run
+        // every owner release.  KNOWN GAP: `close_all` cancels the shared
+        // shutdown token before it closes sessions, and the private peer
+        // listener stops on that token, so peers can already have seen
+        // this relay refuse a probe (with its beacon still present, which
+        // keeps them unready) before the marker is readable.  Not announced when the actor's shutdown failed,
+        // timed out, raced an earlier cancellation or left a release
+        // unfinished: the peers then use the absence confirmations.  One
+        // bounded authority call; `Drop` never reaches this.
+        if matches!(actor_shutdown, Ok(Ok(())))
+            && self.handle.owner_release_complete()
+            && let Some(liveness) = self
+                .peer_runtime
+                .as_ref()
+                .and_then(|peer_runtime| peer_runtime.relay_liveness())
+        {
+            let _ = liveness.publish_departure().await;
+        }
         self.cancel.cancel();
 
         // Cancellation can still win the actor's select before the explicit
@@ -21048,6 +21096,7 @@ mod stream_identity_tests {
             }),
             background_tasks: tokio::task::JoinSet::new(),
             background_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            owner_release_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lifecycle: super::ActorLifecycle::Running,
             freeze_hold: super::freeze_hold::FreezeHold::default(),
             actor_load: Arc::default(),

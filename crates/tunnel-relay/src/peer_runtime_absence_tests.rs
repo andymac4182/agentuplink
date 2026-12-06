@@ -567,3 +567,51 @@ async fn e1_14_open_toward_an_excused_peer_fails_at_once_and_resumes_after_its_r
     );
     fixture.shutdown().await;
 }
+
+/// E1-33: a stopped listener whose relay announced its departure is excused
+/// on the first pass, through the real probe and the real refresh pass.  A
+/// marker beside a live beacon excuses nothing.
+#[tokio::test]
+async fn e1_33_a_departed_peer_is_excused_on_the_first_pass() {
+    let mut fixture = AbsenceFixture::ready().await;
+    fixture.publish_destination_beacon().await;
+    // A stale marker from an earlier boot, while the relay runs.
+    fixture
+        .beacons
+        .depart(DESTINATION_NODE, "earlier-boot", Duration::from_secs(60))
+        .await;
+    fixture.stop_peer_listener().await;
+    fixture.unanswered_pass().await;
+    assert_eq!(fixture.state(), PeerProbeState::Unreachable);
+    assert!(
+        !fixture.is_ready(),
+        "a marker beside a live beacon excused the peer"
+    );
+    // The running boot's own departure: marker written, beacon deleted.
+    fixture
+        .beacons
+        .depart(
+            DESTINATION_NODE,
+            DESTINATION_BEACON_BOOT,
+            Duration::from_secs(60),
+        )
+        .await;
+    fixture.unanswered_pass().await;
+    assert_eq!(fixture.state(), PeerProbeState::Absent);
+    assert!(
+        fixture.is_ready(),
+        "a departed peer was not excused at once"
+    );
+    let snapshot = fixture.h3.client_readiness.snapshot();
+    assert_eq!(snapshot.excused_routes, 1);
+    assert_eq!(snapshot.excused_by_departure_routes, 1);
+    assert_eq!(snapshot.reachable_routes, 0);
+    let diagnostics = fixture
+        .runtime
+        .relay_liveness()
+        .expect("liveness")
+        .diagnostics();
+    assert_eq!(diagnostics.peer_departures_observed, 1);
+    assert_eq!(diagnostics.beacon_read_failures, 0);
+    fixture.shutdown_stopped().await;
+}

@@ -1439,7 +1439,15 @@ impl PeerRuntime {
                     // a stale Capacity error here turns an overlapping
                     // refresh into a false Ok(()) and hides the real probe
                     // failure from readiness reconciliation.
-                    let _published = if beacon == Some(PeerBeaconObservation::Absent) {
+                    let _published = if beacon == Some(PeerBeaconObservation::Departed) {
+                        // No answer, no beacon, and the peer's own
+                        // graceful-departure marker in the same read: the
+                        // route is excused on this pass (E1-33).
+                        readiness
+                            .record_departure_at(revision, &target)
+                            .await
+                            .map_err(peer_readiness_error)?
+                    } else if beacon == Some(PeerBeaconObservation::Absent) {
                         // The probe got no answer and the authority, read
                         // successfully just now, holds no beacon for the
                         // peer.  The table counts the confirmations; the
@@ -1463,6 +1471,11 @@ impl PeerRuntime {
                     if is_absent && !was_absent {
                         tracing::warn!(
                             node_id = %target.node_id(),
+                            excused_by = if beacon == Some(PeerBeaconObservation::Departed) {
+                                "departure"
+                            } else {
+                                "confirmations"
+                            },
                             "required peer is unreachable and has no liveness beacon; its route is excused from readiness and is not routable"
                         );
                     } else if was_absent && !is_absent {
