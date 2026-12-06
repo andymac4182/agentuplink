@@ -600,10 +600,22 @@ pub fn validate_held_cut_episode_evidence(evidence: &HeldCutEpisodeEvidence) -> 
                     ) && evidence.failure_retryable == Some(true),
                 ),
                 (
-                    "retained-recovery diagnostic naming the data-carrier trigger",
+                    // The connector names what began the episode: the data
+                    // carrier event it saw, or the owner's RECOVERY_BEGIN if
+                    // that reached it first (the owner loses the carrier at
+                    // the peer idle timeout and its announcement races the
+                    // ingress closing the device's data socket; a hosted
+                    // Linux run took the second order).  Either way the exit
+                    // is the retained-recovery diagnostic for the active
+                    // carrier, on the last attempt.
+                    "retained-recovery diagnostic naming what began the episode, on the final attempt",
                     evidence.failure_detail.as_deref().is_some_and(|detail| {
                         detail.starts_with("retained recovery failed: ")
-                            && detail.contains("recovery_trigger=data_")
+                            && (detail.contains("; recovery_trigger=data_")
+                                || detail.contains("; recovery_trigger=owner_recovery_begin; "))
+                            && detail.contains("; recovery_role=active; ")
+                            && detail
+                                .ends_with(&format!("; recovery_attempt={MAX_RECOVERY_ATTEMPTS}"))
                     }),
                 ),
                 (
@@ -3507,6 +3519,39 @@ mod tests {
             let mut most = base.clone();
             most.candidate_sockets = attempts * 13;
             validate_held_cut_embedded_evidence(&most).expect("at the bound");
+        }
+    }
+
+    /// The held episode's exit names what began the episode -- a data
+    /// carrier event, or the owner's RECOVERY_BEGIN when that reached the
+    /// connector first -- for the active carrier, on the final attempt.  The
+    /// opaque fallback a hosted Linux run produced, a missing cause, another
+    /// role and an earlier attempt are all refused.
+    #[test]
+    fn the_held_exit_must_name_what_began_the_episode() {
+        const EXPECTED: &str = "naming what began the episode";
+        let with = |detail: &str| {
+            let mut evidence = held();
+            evidence.failure_detail = Some(detail.to_owned());
+            evidence
+        };
+        for accepted in [
+            "retained recovery failed: control socket closed during retained recovery; recovery_trigger=data_reader_closed; recovery_role=active; recovery_generation=1; recovery_attempt=3",
+            "retained recovery failed: control socket closed during retained recovery; recovery_trigger=data_writer_failed; recovery_role=active; recovery_generation=1; recovery_attempt=3",
+            "retained recovery failed: control socket closed during retained recovery; recovery_trigger=owner_recovery_begin; recovery_role=active; recovery_generation=1; recovery_attempt=3",
+        ] {
+            validate_held_cut_episode_evidence(&with(accepted)).expect(accepted);
+        }
+        for refused in [
+            "retained recovery failed: bounded rotation state failure",
+            "retained recovery failed: control socket closed during retained recovery; recovery_attempt=3",
+            "retained recovery failed: control socket closed during retained recovery; recovery_trigger=owner_recovery_begin; recovery_role=candidate; recovery_generation=1; recovery_attempt=3",
+            "retained recovery failed: control socket closed during retained recovery; recovery_trigger=owner_recovery_begin; recovery_role=active; recovery_generation=1; recovery_attempt=2",
+            "retained recovery failed: control socket closed during retained recovery; recovery_trigger=unknown; recovery_role=active; recovery_generation=1; recovery_attempt=3",
+            "control read failed; recovery_trigger=data_reader_closed; recovery_role=active; recovery_generation=1; recovery_attempt=3",
+        ] {
+            let message = refusal(&with(refused));
+            assert!(message.contains(EXPECTED), "{refused}: {message}");
         }
     }
 
