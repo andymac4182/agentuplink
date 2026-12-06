@@ -125,6 +125,11 @@ gate "actual CLI reconnects after both forwarded device paths vanish" \
     production_cluster::forwarded_control_liveness::cli_reconnect::m6c68_cli_reconnects_after_both_forwarded_paths_vanish \
     -- --ignored --exact --test-threads=1 --nocapture
 
+gate "a record and a FIN behind one refresh are confirmed through a forwarded ingress (E1-27)" \
+  cargo test -p tunnel-test-harness --lib --locked \
+    production_cluster::e1_27_forwarded_clean_close::e1_27_a_record_and_a_fin_behind_one_refresh_are_confirmed_through_a_forwarded_ingress \
+    -- --ignored --exact --test-threads=1 --nocapture
+
 gate "M7 transport acceptance" \
   cargo run --locked -p tunnel-test-harness -- verify-m7-transport
 gate "M7 authenticated peer body fragmentation and malformed records" \

@@ -68,6 +68,15 @@ uses a synthetic owner callback. The production command uses real relay actors,
 CLI/device WebSockets and public consumers across three relays.
 
 The M7 script also runs the exact ignored test
+`production_cluster::e1_27_forwarded_clean_close::e1_27_a_record_and_a_fin_behind_one_refresh_are_confirmed_through_a_forwarded_ingress`
+(E1-27). The real client attaches to owner A through a path that delays only
+what it sends on its control socket; a consumer on ingress B writes a record
+and closes while the device's refresh challenge is in that path, so the device
+holds the record and A's FIN behind a refresh A has not seen. A must confirm
+the refresh, and the device must then answer the record and end the stream
+with its own FIN, with no RESET in either direction.
+
+The M7 script also runs the exact ignored test
 `production_cluster::forwarded_control_liveness::cli_reconnect::m6c68_cli_reconnects_after_both_forwarded_paths_vanish`.
 It starts the shipped CLI through ingress B onto remote owner A, requires 70
 seconds of healthy control-session idleness, then cuts both current client TCP

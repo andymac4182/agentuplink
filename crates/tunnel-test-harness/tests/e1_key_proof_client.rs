@@ -1029,10 +1029,12 @@ async fn a_keepalive_pong_between_stream_records_does_not_disturb_sequencing() {
 /// a record's answer is outstanding, so on a single relay a consumer cannot
 /// leave a record and the FIN behind one refresh; that needs a forwarded
 /// ingress, whose owner side ends the stream while a write is outstanding.
-/// The record half is proven at the two ends of the same wire message: the
-/// relay confirms with a record dispatched and unanswered
-/// (`actor_clean_close_refresh_tests.rs`), and the connector dispatches held
-/// records in order on that confirmation (`m2_runtime.rs`, `e1_27_`).
+/// The record half is proven end to end across three relays in
+/// `production_cluster::e1_27_forwarded_clean_close`, and at the two ends of
+/// the same wire message: the relay confirms with a record dispatched and
+/// unanswered (`actor_clean_close_refresh_tests.rs`), and the connector
+/// dispatches held records in order on that confirmation (`m2_runtime.rs`,
+/// `e1_27_`).
 #[tokio::test]
 async fn a_refresh_that_reaches_the_relay_after_a_clean_close_is_confirmed() {
     let (tap, seen) = mpsc::unbounded_channel();
