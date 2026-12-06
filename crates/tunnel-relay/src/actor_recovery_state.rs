@@ -26,6 +26,18 @@
 //!
 //! Every other (state, event) pair is refused and leaves the state alone.
 //!
+//! # A candidate that never attaches (E1-33)
+//!
+//! `ClosureAgreed` has no event of its own for a candidate that does not
+//! arrive: the connector's dial was refused, or is held, somewhere short of
+//! this owner, so nothing reaches the actor.  [`unattached_candidate`] is the
+//! clock decision for that state.  While another attempt still fits in the
+//! episode it keeps the attempt deadline from ending the episode
+//! (`Waiting`), and once the attempt's window has run out it has the actor
+//! replace the whole runtime with the next attempt (`Abandon`), exactly as a
+//! dispatched retry does.  In every other situation it is `NotApplicable`
+//! and the deadline rules that predate it apply unchanged.
+//!
 //! Where this differs from the states one might infer from the field names:
 //!
 //! * There is no separate "closure agreed, then candidate attached, then
@@ -67,6 +79,71 @@
 pub(super) struct RecoveryRetry {
     pub(super) not_before_ms: u64,
     pub(super) failed_connection_id: String,
+}
+
+/// What the maintenance tick does about a recovery candidate that has not
+/// attached.  See [`unattached_candidate`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum UnattachedCandidate {
+    /// Not an unattached candidate the coordinator may replace: the ordinary
+    /// attempt and episode deadlines decide.
+    NotApplicable,
+    /// The candidate has not attached and its window is still open, or has
+    /// closed on the attempt deadline first: keep the episode, do not end it
+    /// on the attempt deadline.  Bounded by the window, which ends before
+    /// the episode deadline.
+    Waiting,
+    /// The window has run out: abandon this candidate and begin the next
+    /// attempt now.
+    Abandon,
+}
+
+/// The clock inputs of [`unattached_candidate`], all on the coordinator's
+/// monotonic clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct UnattachedCandidateClock {
+    pub(super) attempt_no: u64,
+    pub(super) maximum_attempts: u64,
+    pub(super) attempt_started_at_ms: u64,
+    pub(super) episode_deadline_ms: u64,
+    pub(super) window_ms: u64,
+    pub(super) now_ms: u64,
+}
+
+/// Decide what to do about this attempt's candidate if it has not attached.
+///
+/// `prepare_sent` is whether the connector was sent this attempt's
+/// `ROTATE_PREPARE`: only then has it reserved the candidate's identity, so
+/// only then will its next `RECOVERY_CLOSED` attest that identity as the
+/// actor's next attempt expects.  Before that the attempt is still waiting
+/// on the connector's closure record or on the ticket issue, which the
+/// existing deadlines bound.
+///
+/// The final attempt is never replaced, and an attempt whose window would
+/// end at or after the episode deadline has no room for a successor; both
+/// stay under the existing deadlines.
+pub(super) fn unattached_candidate(
+    progress: &RecoveryProgress,
+    prepare_sent: bool,
+    clock: UnattachedCandidateClock,
+) -> UnattachedCandidate {
+    if !matches!(progress.0, State::ClosureAgreed { .. }) || !prepare_sent {
+        return UnattachedCandidate::NotApplicable;
+    }
+    if clock.attempt_no >= clock.maximum_attempts {
+        return UnattachedCandidate::NotApplicable;
+    }
+    let Some(abandon_at_ms) = clock.attempt_started_at_ms.checked_add(clock.window_ms) else {
+        return UnattachedCandidate::NotApplicable;
+    };
+    if abandon_at_ms >= clock.episode_deadline_ms || clock.now_ms >= clock.episode_deadline_ms {
+        return UnattachedCandidate::NotApplicable;
+    }
+    if clock.now_ms >= abandon_at_ms {
+        UnattachedCandidate::Abandon
+    } else {
+        UnattachedCandidate::Waiting
+    }
 }
 
 /// The snapshot/READY exchange on an attached recovery candidate.
@@ -393,6 +470,85 @@ mod tests {
                 assert_eq!(next, state, "a refusal leaves the state alone");
             }
         }
+    }
+
+    fn clock(attempt_no: u64, started: u64, now: u64) -> UnattachedCandidateClock {
+        UnattachedCandidateClock {
+            attempt_no,
+            maximum_attempts: 3,
+            attempt_started_at_ms: started,
+            episode_deadline_ms: 30_000,
+            window_ms: 10_000,
+            now_ms: now,
+        }
+    }
+
+    /// E1-33: only an attempt whose PREPARE went out and whose candidate has
+    /// not attached is the coordinator's to replace.
+    #[test]
+    fn only_an_agreed_unattached_prepared_attempt_can_be_abandoned() {
+        let late = clock(1, 0, 10_000);
+        assert_eq!(
+            unattached_candidate(&drive(&agreed()), true, late),
+            UnattachedCandidate::Abandon
+        );
+        assert_eq!(
+            unattached_candidate(&drive(&agreed()), false, late),
+            UnattachedCandidate::NotApplicable,
+            "the connector reserved nothing before PREPARE"
+        );
+        assert_eq!(
+            unattached_candidate(&RecoveryProgress::local_closed(), true, late),
+            UnattachedCandidate::NotApplicable
+        );
+        for prefix in [attached(), ready_sent(&[]), activated()] {
+            assert_eq!(
+                unattached_candidate(&drive(&prefix), true, late),
+                UnattachedCandidate::NotApplicable,
+                "an attached candidate keeps the existing deadline rules"
+            );
+        }
+    }
+
+    /// The window is measured from the attempt's own start, the wait inside
+    /// it holds the episode open past the attempt deadline, and neither the
+    /// final attempt nor one with no room for a successor is replaced.
+    #[test]
+    fn the_unattached_window_is_bounded_by_attempts_and_the_episode() {
+        let progress = drive(&agreed());
+        assert_eq!(
+            unattached_candidate(&progress, true, clock(1, 0, 9_999)),
+            UnattachedCandidate::Waiting
+        );
+        assert_eq!(
+            unattached_candidate(&progress, true, clock(2, 10_100, 20_099)),
+            UnattachedCandidate::Waiting
+        );
+        assert_eq!(
+            unattached_candidate(&progress, true, clock(2, 10_100, 20_100)),
+            UnattachedCandidate::Abandon
+        );
+        assert_eq!(
+            unattached_candidate(&progress, true, clock(3, 20_000, 29_999)),
+            UnattachedCandidate::NotApplicable,
+            "the final attempt is never replaced"
+        );
+        assert_eq!(
+            unattached_candidate(&progress, true, clock(2, 20_000, 25_000)),
+            UnattachedCandidate::NotApplicable,
+            "a window ending on the episode deadline leaves no room for a successor"
+        );
+        assert_eq!(
+            unattached_candidate(&progress, true, clock(1, 0, 30_000)),
+            UnattachedCandidate::NotApplicable,
+            "the episode deadline is never waited past"
+        );
+        let mut overflow = clock(1, u64::MAX, u64::MAX);
+        overflow.episode_deadline_ms = u64::MAX;
+        assert_eq!(
+            unattached_candidate(&progress, true, overflow),
+            UnattachedCandidate::NotApplicable
+        );
     }
 
     #[test]

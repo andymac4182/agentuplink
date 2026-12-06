@@ -95,7 +95,10 @@ use session_state::{FailClosedDeadline, LeaseEvent, LeaseMaintenance};
 
 #[path = "actor_recovery_state.rs"]
 mod recovery_state;
-use recovery_state::{RecoveryEvent, RecoveryProgress, RecoveryRetry};
+use recovery_state::{
+    RecoveryEvent, RecoveryProgress, RecoveryRetry, UnattachedCandidate, UnattachedCandidateClock,
+    unattached_candidate,
+};
 
 #[path = "actor_rotation_attempt_state.rs"]
 mod rotation_attempt_state;
@@ -3816,6 +3819,18 @@ enum RecoveryRetryDispatch {
     NotPending,
     DeadlineExpired,
     Failed,
+}
+
+/// How the recovery candidate being replaced by the next attempt was lost.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CandidateLoss {
+    /// The candidate attached to this owner and its carrier then closed: the
+    /// pure state holds its reservation, which is released here.
+    Attached,
+    /// The candidate never reached this owner before its window ran out
+    /// (E1-33): nothing was reserved, so there is nothing to release, and
+    /// its unused ticket is withdrawn.
+    NeverAttached,
 }
 
 struct RecoveryRuntime {
@@ -10601,7 +10616,11 @@ impl RelayActor {
         if !dispatched {
             return RecoveryRetryDispatch::NotPending;
         }
-        if self.retry_recovery_after_candidate_loss(key, &failed_connection_id) {
+        if self.retry_recovery_after_candidate_loss(
+            key,
+            &failed_connection_id,
+            CandidateLoss::Attached,
+        ) {
             RecoveryRetryDispatch::Started
         } else {
             RecoveryRetryDispatch::Failed
@@ -10628,10 +10647,17 @@ impl RelayActor {
     /// generation. Each retry attests only the newly released candidate;
     /// earlier IDs remain fenced in the pure state and are already covered by
     /// the preceding authenticated closure pair.
+    ///
+    /// A candidate that never attached ([`CandidateLoss::NeverAttached`]) is
+    /// replaced the same way.  The connector reserved that candidate's
+    /// identity when it took the attempt's `ROTATE_PREPARE`, so its next
+    /// `RECOVERY_CLOSED` attests exactly that identity, as it does for an
+    /// attached candidate; the owner reserved nothing and releases nothing.
     fn retry_recovery_after_candidate_loss(
         &mut self,
         key: &SessionKey,
         failed_connection_id: &str,
+        loss: CandidateLoss,
     ) -> bool {
         let now_ms = monotonic_millis();
         let journal_bytes = self.options.limits.max_queue_bytes.min(4 * 1024 * 1024);
@@ -10651,8 +10677,17 @@ impl RelayActor {
             let Some(previous_recovery) = rotation.recovery.as_ref() else {
                 return false;
             };
+            let loss_matches_progress = match loss {
+                CandidateLoss::Attached => previous_recovery.progress.candidate_attached(),
+                CandidateLoss::NeverAttached => {
+                    previous_recovery.progress.peer_closure_accepted()
+                        && !previous_recovery.progress.candidate_attached()
+                        && rotation.pending_ticket.is_none()
+                        && rotation.candidate.is_none()
+                }
+            };
             if rotation.state.phase() != RotationPhase::Recovering
-                || !previous_recovery.progress.candidate_attached()
+                || !loss_matches_progress
                 || previous_attempt.new_connection_id != failed_connection_id
             {
                 return false;
@@ -10667,14 +10702,15 @@ impl RelayActor {
             // history, but repeating them would exceed the wire's two-entry
             // physical closure bound before attempt three.
             let expected = vec![failed_connection_id.to_owned()];
-            if rotation
-                .state
-                .close_for_recovery(
-                    failed_connection_id,
-                    ClosureEvidence::closed(failed_connection_id),
-                    now_ms,
-                )
-                .is_err()
+            if loss == CandidateLoss::Attached
+                && rotation
+                    .state
+                    .close_for_recovery(
+                        failed_connection_id,
+                        ClosureEvidence::closed(failed_connection_id),
+                        now_ms,
+                    )
+                    .is_err()
             {
                 return false;
             }
@@ -10791,8 +10827,113 @@ impl RelayActor {
         let Some((control_tx, budget, begin, closed)) = prepared else {
             return false;
         };
+        if loss == CandidateLoss::NeverAttached {
+            // The abandoned candidate's ticket was never redeemed here.  The
+            // attach path already refuses it (the attempt identity moved
+            // on); withdrawing it keeps the ticket table to live attempts.
+            self.tickets.retain(|_, ticket| {
+                !(ticket.tenant_id == key.tenant_id
+                    && ticket.device_id == key.device_id
+                    && ticket.session_id == key.session_id
+                    && ticket.epoch == key.epoch
+                    && ticket.connection_id == failed_connection_id
+                    && ticket.is_candidate())
+            });
+        }
         queue_control(&control_tx, &budget, begin).is_ok()
             && queue_control(&control_tx, &budget, closed).is_ok()
+    }
+
+    /// The maintenance tick's question about a recovery candidate that has
+    /// not attached (E1-33); see [`unattached_candidate`].  Returns the
+    /// decision and, for `Abandon`, the candidate's connection ID.
+    ///
+    /// Before this existed the attempt deadline was the only clock on such a
+    /// candidate, and it ended the whole episode: with a device attached
+    /// through a non-owner ingress and the owner's peer path cut, the
+    /// connector's recovery dial is refused by the ingress in milliseconds,
+    /// nothing ever reaches this owner, and the session closed
+    /// `ROTATION_DEADLINE_EXPIRED` at the first attempt's deadline with the
+    /// rest of the episode budget unused.
+    fn poll_unattached_recovery_candidate(
+        &self,
+        key: &SessionKey,
+        now_ms: u64,
+    ) -> (UnattachedCandidate, Option<String>) {
+        let not_applicable = (UnattachedCandidate::NotApplicable, None);
+        let Some(rotation) = self
+            .session_for(key)
+            .and_then(|session| session.rotation.as_ref())
+        else {
+            return not_applicable;
+        };
+        if rotation.state.phase() != RotationPhase::Recovering {
+            return not_applicable;
+        }
+        let (Some(recovery), Some(attempt), Some(attempt_started_at_ms)) = (
+            rotation.recovery.as_ref(),
+            rotation.attempt.as_ref(),
+            rotation.state.status().started_at_ms,
+        ) else {
+            return not_applicable;
+        };
+        let decision = unattached_candidate(
+            &recovery.progress,
+            rotation.pending_ticket.is_none() && rotation.candidate.is_none(),
+            UnattachedCandidateClock {
+                attempt_no: recovery.attempt_no,
+                maximum_attempts: u64::from(tunnel_protocol::rotation::MAX_RECOVERY_ATTEMPTS),
+                attempt_started_at_ms,
+                episode_deadline_ms: recovery.episode_deadline_ms,
+                window_ms: tunnel_protocol::rotation::unattached_recovery_window_ms(
+                    rotation.state.config().recovery_timeout_ms,
+                ),
+                now_ms,
+            },
+        );
+        let candidate =
+            (decision == UnattachedCandidate::Abandon).then(|| attempt.new_connection_id.clone());
+        (decision, candidate)
+    }
+
+    /// One maintenance tick's deadline decision for a session's rotation or
+    /// recovery attempt: `Some(reason)` when the session has to close.
+    ///
+    /// A recovery candidate that has not attached is decided first (E1-33).
+    /// While another attempt still fits in the episode, the attempt deadline
+    /// does not end the episode (`Waiting`); the wait ends at the attempt's
+    /// window, which is before the episode deadline, and the decision is
+    /// taken again on every tick.  When the window has run out the next
+    /// attempt begins, and only a refusal to begin it closes the session.
+    /// Every other situation is the ordinary attempt/episode deadline.
+    fn poll_recovery_and_rotation_deadline_at(
+        &mut self,
+        key: &SessionKey,
+        now_ms: u64,
+    ) -> Option<&'static str> {
+        match self.poll_unattached_recovery_candidate(key, now_ms) {
+            (UnattachedCandidate::NotApplicable, _) => self
+                .poll_rotation_deadline_at(key, now_ms)
+                .then_some("ROTATION_DEADLINE_EXPIRED"),
+            (UnattachedCandidate::Waiting, _) => None,
+            (UnattachedCandidate::Abandon, candidate) => {
+                let started = candidate.is_some_and(|connection_id| {
+                    self.retry_recovery_after_candidate_loss(
+                        key,
+                        &connection_id,
+                        CandidateLoss::NeverAttached,
+                    )
+                });
+                tracing::info!(
+                    device_id = %key.device_id,
+                    session_id = %key.session_id,
+                    epoch = key.epoch,
+                    started,
+                    stage = "recovery_unattached_candidate_abandoned",
+                );
+                (!started).then_some("RECOVERY_CANDIDATE_FAILED")
+            }
+        }
     }
 
     fn begin_rotation_quiesce(&mut self, key: &SessionKey) {
@@ -16660,8 +16801,10 @@ impl RelayActor {
                 self.close_session(&key, "OWNER_FORGET_TIMEOUT").await;
                 continue;
             }
-            if self.poll_rotation_deadline(&key) {
-                self.close_session(&key, "ROTATION_DEADLINE_EXPIRED").await;
+            if let Some(reason) =
+                self.poll_recovery_and_rotation_deadline_at(&key, monotonic_millis())
+            {
+                self.close_session(&key, reason).await;
                 continue;
             }
             self.poll_rotation_barrier(&key);
@@ -27849,6 +27992,256 @@ mod stream_identity_tests {
         }
     }
 
+    /// The connector's `RECOVERY_CLOSED` for the session's current recovery
+    /// attempt, attesting exactly what the relay expects it to have closed.
+    fn connector_recovery_closed(actor: &RelayActor, key: &SessionKey) -> super::RecoveryClosed {
+        let rotation = actor
+            .sessions
+            .get(&key.scope())
+            .and_then(|session| session.rotation.as_ref())
+            .expect("recovery rotation");
+        let recovery = rotation.recovery.as_ref().expect("recovery runtime");
+        let mut closed = super::RecoveryClosed {
+            message_id: super::wire::random_token(),
+            reply_to: rotation.last_message_id.clone(),
+            attempt: rotation.attempt.clone().expect("recovery attempt"),
+            episode_id: recovery.episode_id.clone(),
+            attempt_no: recovery.attempt_no,
+            closed_connection_ids: recovery.expected_closed_connection_ids.clone(),
+            closure_digest: String::new(),
+        };
+        closed.closure_digest = closed
+            .closure_digest_for(super::RecoverySide::Connector)
+            .expect("connector closure digest");
+        closed
+    }
+
+    /// E1-33.  A recovery candidate that never reaches the owner produces no
+    /// loss event there, so only a clock can end its attempt.  That clock
+    /// used to be the attempt deadline, and it closed the session
+    /// `ROTATION_DEADLINE_EXPIRED` on the first attempt with the episode
+    /// budget unused.  While another attempt still fits in the episode the
+    /// attempt deadline must not end it; when the attempt's window runs out
+    /// the next attempt begins under the same episode deadline, attesting the
+    /// abandoned candidate; the third attempt is final and keeps the
+    /// deadline it always had.  Explicit clocks throughout: nothing waits.
+    #[tokio::test]
+    async fn an_unattached_recovery_candidate_is_replaced_within_the_episode() {
+        let now_ms = super::monotonic_millis();
+        let (fixture, device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
+        let catalog = MemoryCatalog::new();
+        catalog
+            .seed_fixture(&fixture)
+            .await
+            .expect("seed unattached-candidate fixture");
+        let identity = catalog
+            .resolve_device(&spki, Utc::now())
+            .await
+            .expect("resolve unattached-candidate identity")
+            .expect("unattached-candidate identity present");
+        let key = SessionKey {
+            tenant_id,
+            device_id,
+            session_id: "unattached-candidate".to_owned(),
+            epoch: 1,
+        };
+        let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
+        let owner_id = actor
+            .sessions
+            .get(&key.scope())
+            .map(|session| super::runtime::owner_id(&session.owner))
+            .expect("unattached-candidate owner identity");
+        let initial_attempt = session_attempt(&key, &owner_id, "unattached-candidate", 1);
+        let old_connection_id = initial_attempt.old_connection_id.clone();
+        // A 2 second overlap inside the 30 second episode, as the production
+        // fixture configures: the attempt deadline falls long before the
+        // 10 second window.
+        let config = RotationConfig::new(300_000, 1_000, 2_000).expect("fixture rotation policy");
+        let window_ms =
+            tunnel_protocol::rotation::unattached_recovery_window_ms(config.recovery_timeout_ms);
+        let mut rotation = test_rotation_runtime_with_config(
+            now_ms,
+            initial_attempt,
+            now_ms.saturating_add(30_000),
+            config,
+        );
+        rotation.attempt = None;
+        rotation.old_connection_id = old_connection_id.clone();
+        let (active_tx, _active_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
+        if let Some(session) = actor.sessions.get_mut(&key.scope()) {
+            session.profile = super::RuntimeProfile::M2;
+            session.connection_id = old_connection_id.clone();
+            session.active_carrier = Some(DataCarrier {
+                context: CarrierContext::new(
+                    key.session_id.clone(),
+                    key.epoch,
+                    1,
+                    old_connection_id.clone(),
+                ),
+                tx: active_tx,
+            });
+            session.rotation = Some(rotation);
+        } else {
+            panic!("unattached-candidate session missing");
+        }
+        actor
+            .disconnect_data(CarrierKey {
+                session: key.clone(),
+                generation: 1,
+                connection_id: old_connection_id.clone(),
+            })
+            .await;
+
+        struct Attempt {
+            no: u64,
+            identity: RotationAttemptIdentity,
+            started_at_ms: u64,
+            deadline_ms: u64,
+            episode_deadline_ms: u64,
+            expected_closed: Vec<String>,
+            reason: Option<super::RecoveryReason>,
+        }
+        fn current(actor: &RelayActor, key: &SessionKey) -> Attempt {
+            let rotation = actor
+                .sessions
+                .get(&key.scope())
+                .and_then(|session| session.rotation.as_ref())
+                .expect("the recovery session is retained");
+            let recovery = rotation.recovery.as_ref().expect("recovery runtime");
+            let status = rotation.state.status();
+            Attempt {
+                no: recovery.attempt_no,
+                identity: rotation.attempt.clone().expect("recovery attempt"),
+                started_at_ms: status.started_at_ms.expect("attempt start"),
+                deadline_ms: status.deadline_ms.expect("attempt deadline"),
+                episode_deadline_ms: recovery.episode_deadline_ms,
+                expected_closed: recovery.expected_closed_connection_ids.clone(),
+                reason: status.recovery_reason,
+            }
+        }
+        fn candidate_tickets(actor: &RelayActor, connection_id: &str) -> usize {
+            actor
+                .tickets
+                .values()
+                .filter(|ticket| ticket.is_candidate() && ticket.connection_id == connection_id)
+                .count()
+        }
+
+        let first = current(&actor, &key);
+        assert_eq!(first.no, 1);
+        assert_eq!(first.reason, Some(super::RecoveryReason::OldTransportLost));
+        assert!(first.deadline_ms < first.episode_deadline_ms);
+
+        // Before the connector's closure record there is no PREPARE and the
+        // connector has reserved nothing: the ordinary deadline still rules.
+        assert_eq!(
+            actor.poll_unattached_recovery_candidate(&key, first.deadline_ms),
+            (super::UnattachedCandidate::NotApplicable, None)
+        );
+        let closed = connector_recovery_closed(&actor, &key);
+        actor.handle_recovery_closed(&key, closed).await;
+        assert_eq!(
+            candidate_tickets(&actor, &first.identity.new_connection_id),
+            1,
+            "the closure record is answered with the attempt's PREPARE and ticket"
+        );
+
+        // The candidate never attaches.  Past the attempt deadline and inside
+        // the window the episode is kept.
+        assert_eq!(
+            actor.poll_recovery_and_rotation_deadline_at(&key, first.deadline_ms + 1),
+            None,
+            "an unattached candidate's attempt deadline must not end an episode with budget"
+        );
+        assert_eq!(current(&actor, &key).identity, first.identity);
+        assert_eq!(
+            actor.poll_recovery_and_rotation_deadline_at(&key, first.started_at_ms + window_ms - 1),
+            None
+        );
+        assert_eq!(current(&actor, &key).no, 1);
+
+        // The window has run out: attempt two replaces the candidate.
+        assert_eq!(
+            actor.poll_recovery_and_rotation_deadline_at(&key, first.started_at_ms + window_ms),
+            None
+        );
+        let second = current(&actor, &key);
+        assert_eq!(second.no, 2);
+        assert_eq!(second.episode_deadline_ms, first.episode_deadline_ms);
+        assert_eq!(
+            second.expected_closed,
+            vec![first.identity.new_connection_id.clone()]
+        );
+        assert_eq!(
+            second.reason,
+            Some(super::RecoveryReason::CandidateTransportLost)
+        );
+        assert_eq!(
+            second.identity.new_generation,
+            first.identity.new_generation + 1
+        );
+        assert_eq!(second.identity.old_connection_id, old_connection_id);
+        assert_ne!(
+            second.identity.new_connection_id,
+            first.identity.new_connection_id
+        );
+        assert_eq!(
+            candidate_tickets(&actor, &first.identity.new_connection_id),
+            0,
+            "the abandoned candidate's ticket is withdrawn"
+        );
+        // The abandoned identity cannot be replaced a second time.
+        assert!(!actor.retry_recovery_after_candidate_loss(
+            &key,
+            &first.identity.new_connection_id,
+            super::CandidateLoss::NeverAttached
+        ));
+
+        // Attempt two, the same way, to the third and final attempt.
+        let closed = connector_recovery_closed(&actor, &key);
+        actor.handle_recovery_closed(&key, closed).await;
+        assert_eq!(
+            candidate_tickets(&actor, &second.identity.new_connection_id),
+            1
+        );
+        assert_eq!(
+            actor.poll_recovery_and_rotation_deadline_at(&key, second.started_at_ms + window_ms),
+            None
+        );
+        let third = current(&actor, &key);
+        assert_eq!(third.no, 3);
+        assert_eq!(third.episode_deadline_ms, first.episode_deadline_ms);
+        assert_eq!(
+            third.expected_closed,
+            vec![second.identity.new_connection_id.clone()]
+        );
+
+        // The final attempt is never replaced: inside its attempt deadline
+        // nothing happens, and at that deadline the session closes with the
+        // reason it always had.
+        let closed = connector_recovery_closed(&actor, &key);
+        actor.handle_recovery_closed(&key, closed).await;
+        assert_eq!(
+            actor.poll_unattached_recovery_candidate(&key, third.started_at_ms + window_ms),
+            (super::UnattachedCandidate::NotApplicable, None)
+        );
+        assert_eq!(
+            actor.poll_recovery_and_rotation_deadline_at(&key, third.deadline_ms - 1),
+            None
+        );
+        assert_eq!(
+            actor.poll_recovery_and_rotation_deadline_at(&key, third.deadline_ms),
+            Some("ROTATION_DEADLINE_EXPIRED")
+        );
+        actor.options.shutdown.cancel();
+        let shutdown_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        assert!(
+            actor
+                .shutdown_background_tasks(shutdown_deadline, shutdown_deadline)
+                .await
+        );
+    }
+
     #[tokio::test]
     async fn recovery_retry_waits_for_policy_gap_and_stale_timer_cannot_resurrect() {
         let now_ms = super::monotonic_millis();
@@ -27962,7 +28355,11 @@ mod stream_identity_tests {
             actor.rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
-        assert!(!actor.retry_recovery_after_candidate_loss(&key, "stale-candidate"));
+        assert!(!actor.retry_recovery_after_candidate_loss(
+            &key,
+            "stale-candidate",
+            super::CandidateLoss::Attached
+        ));
 
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         let retry_command =
