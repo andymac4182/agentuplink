@@ -2939,24 +2939,20 @@ pub(crate) async fn main() -> ExitCode {
             .await
         }
         [command] if command == "verify-m6-ts-fid-ordering" => {
-            boxed(move || async move {
-            async {
+            boxed(|| async {
                 let evidence = tunnel_test_harness::production_cluster::verify_fs_fid_ordering().await?;
                 tunnel_test_harness::production_cluster::validate_fs_fid_ordering_evidence(&evidence)?;
                 println!("Filesystem fid confirmation passed: {}", serde_json::to_string(&evidence).map_err(HarnessError::Json)?);
                 Ok::<(), HarnessError>(())
-            }.await
             })
             .await
         }
         [command] if command == "verify-m4-fs-adapters-rotation" => {
-            boxed(move || async move {
-            async {
+            boxed(|| async {
             let evidence = tunnel_test_harness::production_cluster::verify_fs_adapters_rotation().await?;
             tunnel_test_harness::production_cluster::validate_fs_adapters_rotation_evidence(&evidence)?;
             println!("M4 installed-framework rotation passed: {}", serde_json::to_string(&evidence).map_err(HarnessError::Json)?);
             Ok::<(), HarnessError>(())
-            }.await
             })
             .await
         }
