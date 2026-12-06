@@ -12270,14 +12270,12 @@ impl RelayActor {
     /// fails closed rather than leaving an old or candidate carrier allocated
     /// indefinitely; after commit the lingering old transport is force-retired
     /// instead, because the candidate is already serving the retained streams.
-    fn poll_rotation_deadline(&mut self, key: &SessionKey) -> bool {
-        self.poll_rotation_deadline_at(key, monotonic_millis())
-    }
-
-    /// Explicit-clock body of [`Self::poll_rotation_deadline`].  Deterministic
-    /// regressions drive the absolute deadline directly instead of waiting on
-    /// the process monotonic clock; the production caller above always passes
-    /// the real sample.
+    ///
+    /// The clock is explicit.  Deterministic regressions drive the absolute
+    /// deadline directly instead of waiting on the process monotonic clock;
+    /// the production caller, the maintenance tick through
+    /// [`Self::poll_recovery_and_rotation_deadline_at`], always passes the
+    /// real sample.
     fn poll_rotation_deadline_at(&mut self, key: &SessionKey, now_ms: u64) -> bool {
         let mut send_abort = false;
         let mut expired = false;
