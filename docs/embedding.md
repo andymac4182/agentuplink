@@ -39,6 +39,9 @@ const relay = await EmbeddedRelay.start('relay.toml')
 
 // Plain requests: your middleware decides the path, the relay answers.
 app.use('/tunnel', (req, res) => relay.handleRequest(req, res))
+// Only if you serve MCP over http-forward: RFC 9728 metadata lives at the origin root.
+// It is public; send it to the relay without your authentication.
+app.get('/.well-known/oauth-protected-resource/tunnel/*path', (req, res) => relay.handleRequest(req, res))
 // Upgrades: device sockets and consumer WebSockets.
 server.on('upgrade', (req, socket, head) => {
   if (req.url.startsWith('/tunnel/')) relay.handleUpgrade(req, socket, head)
@@ -50,7 +53,7 @@ process.on('SIGTERM', async () => { server.close(); await relay.shutdown(); proc
 - **WebSocket:** the addon returns a byte stream; the wrapper writes the request head as received and pipes the raw socket. The relay serves that stream with its own HTTP stack.
 - `relay.shutdown()` drains in order and releases ownership leases; call it before the process exits on a deploy.
 - **Restarts:** `EmbeddedRelay.start` rejects with `cluster membership bootstrap did not reach ready` while membership is not ready. That is normal for up to about 20 s after a restart: a relay keeps the membership version it had accepted fenced and is ready again only when the membership authority publishes its next round ([cluster.md](cluster.md), [authority.md](authority.md)). Retry the start, or let your process manager restart the process; do not route traffic to the instance until it resolves.
-- **Limit:** discovery documents that must live at the origin's root (RFC 9728 `/.well-known/oauth-protected-resource/...` for MCP over http-forward) are not served under a path prefix. Mount the relay at the root of a dedicated hostname if you need them (task row E1-12).
+- **Discovery at the origin root:** RFC 9728 fixes the metadata for a resource `/tunnel/v1/…/http/…` at `/.well-known/oauth-protected-resource/tunnel/v1/…/http/…`, which is outside the prefix. The relay answers that path when you hand it over, names the resource with the prefix, and its `401` challenge points there. Hand over only that path; every other root path stays yours. Set `http_forward.public_url` to your public origin when the `Host` header your server sees is not the public one.
 
 ### Consumer authentication
 

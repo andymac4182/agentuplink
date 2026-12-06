@@ -19132,6 +19132,49 @@ impl EmbeddedIngress {
 }
 
 /// What a starting relay serves its public routes on.
+/// The embedded router under `prefix`, plus the one location RFC 9728 fixes
+/// at the origin root (task row E1-12): metadata for the resource
+/// `{prefix}/v1/...` lives at `/.well-known/oauth-protected-resource{prefix}/v1/...`,
+/// which is outside the prefix.  The host hands that path to the relay as it
+/// hands the prefix; the request is answered by the same route.
+fn embedded_prefixed_router(prefix: &str, merged: Router) -> Router {
+    use crate::http::forward::authorization::PROTECTED_RESOURCE_WELL_KNOWN;
+    let inner = merged.clone();
+    let mounted = format!("{PROTECTED_RESOURCE_WELL_KNOWN}{prefix}");
+    let root_metadata = move |mut request: axum::extract::Request| {
+        let inner = inner.clone();
+        let mounted = mounted.clone();
+        async move {
+            // `/.well-known/oauth-protected-resource{prefix}/v1/...` is the
+            // unprefixed route's `/.well-known/oauth-protected-resource/v1/...`.
+            let rewritten = request
+                .uri()
+                .path()
+                .strip_prefix(mounted.as_str())
+                .map(|rest| format!("{PROTECTED_RESOURCE_WELL_KNOWN}{rest}"))
+                .and_then(|path| path.parse::<axum::http::Uri>().ok());
+            let Some(uri) = rewritten else {
+                return axum::response::IntoResponse::into_response(
+                    axum::http::StatusCode::NOT_FOUND,
+                );
+            };
+            *request.uri_mut() = uri;
+            // The outer route's captured parameters would be read by the
+            // inner route's extractor as its own; the metadata route needs
+            // nothing else from the extensions.
+            request.extensions_mut().clear();
+            match tower::ServiceExt::oneshot(inner, request).await {
+                Ok(response) => response,
+                Err(never) => match never {},
+            }
+        }
+    };
+    Router::new().nest(prefix, merged).route(
+        &format!("{PROTECTED_RESOURCE_WELL_KNOWN}{prefix}/{{*rest}}"),
+        axum::routing::get(root_metadata),
+    )
+}
+
 pub(crate) enum PublicListeners {
     /// The relay's own TLS listeners.
     Sockets {
@@ -19525,8 +19568,17 @@ impl Relay {
                 "an http-forward export set must serve at least one profile".to_owned(),
             ));
         }
+        let mut listener_options = listener_options;
         if let PublicListeners::Embedded(embedded) = &listeners {
             validate_embedded_options(embedded)?;
+            // E1-12: the router sees paths with the prefix stripped, so the
+            // resource identifiers it publishes need it put back.
+            if let Some(prefix) = &embedded.path_prefix {
+                listener_options.http_forward = listener_options
+                    .http_forward
+                    .take()
+                    .map(|exports| exports.with_mount_prefix(prefix));
+            }
         }
         let handle = RelayHandle::spawn(options.clone(), catalog.clone());
         let cancel = options.shutdown.clone();
@@ -19699,7 +19751,7 @@ impl Relay {
                 // roles; the host has one listener, not two.
                 let merged = consumer_router.merge(device_router);
                 let router = match &embedded.path_prefix {
-                    Some(prefix) => Router::new().nest(prefix, merged),
+                    Some(prefix) => embedded_prefixed_router(prefix, merged),
                     None => merged,
                 };
                 // There is no listener to supervise.  These stand in for the

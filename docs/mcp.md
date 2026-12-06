@@ -487,6 +487,9 @@ Streamable HTTP export (M3-13 stays open).
 
 The consumer listener serves RFC 9728 metadata at
 `GET /.well-known/oauth-protected-resource/v1/devices/{device}/services/{service}/http/{path}`.
+An embedded relay mounted under a path prefix serves it at
+`/.well-known/oauth-protected-resource{prefix}/v1/...` and names the resource
+with the prefix ([embedding.md](embedding.md)).
 The metadata holds:
 
 - `resource`: the endpoint URL;

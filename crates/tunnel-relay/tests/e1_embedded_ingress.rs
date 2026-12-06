@@ -38,14 +38,15 @@ use tunnel_catalog::{
 use tunnel_protocol::{
     ControlMessage, Hello, decode_control,
     device_proof::{
-        CONTROL_KEY_PROOF_SUBPROTOCOL, DeviceProof, DeviceProofMessage, DeviceProofRole,
-        DeviceProofTranscript, decode_device_proof_message, encode_device_proof_message,
+        CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL, DeviceProof, DeviceProofMessage,
+        DeviceProofRole, DeviceProofTranscript, decode_device_proof_message,
+        encode_device_proof_message,
     },
     encode_control,
 };
 use tunnel_relay::{
     DeviceKeyProofConfig, EmbeddedIngress, EmbeddedOptions, EmbeddedServeError,
-    ListenerSocketOptions, Relay, RelayOptions, RunningRelay,
+    HttpForwardServeConfig, ListenerSocketOptions, Relay, RelayOptions, RunningRelay,
 };
 use tunnel_transport::{sign_key_proof, spki_sha256_from_der};
 use uuid::Uuid;
@@ -125,6 +126,37 @@ fn device_and_proof_config() -> (Device, DeviceKeyProofConfig) {
 }
 
 async fn start(path_prefix: Option<&str>, max_connections: usize) -> Fixture {
+    start_with(
+        path_prefix,
+        max_connections,
+        ListenerSocketOptions::default(),
+    )
+    .await
+}
+
+/// Listener options serving one pinned `http-forward` profile.
+fn http_forward_options() -> ListenerSocketOptions {
+    ListenerSocketOptions {
+        http_forward: Some(
+            HttpForwardServeConfig {
+                profiles: vec!["mcp-2026-07-28".to_owned()],
+                request_body_bytes: None,
+                response_body_bytes: None,
+                deadline_seconds: None,
+                public_url: None,
+            }
+            .exports()
+            .expect("a pinned profile"),
+        ),
+        ..ListenerSocketOptions::default()
+    }
+}
+
+async fn start_with(
+    path_prefix: Option<&str>,
+    max_connections: usize,
+    listener_options: ListenerSocketOptions,
+) -> Fixture {
     let (device, device_key_proof) = device_and_proof_config();
     let now = Utc::now();
     let catalog = Arc::new(MemoryCatalog::new());
@@ -174,7 +206,7 @@ async fn start(path_prefix: Option<&str>, max_connections: usize) -> Fixture {
         RelayOptions::new(oidc()),
         catalog,
         None,
-        ListenerSocketOptions::default(),
+        listener_options,
         EmbeddedOptions {
             device_key_proof,
             path_prefix: path_prefix.map(str::to_owned),
@@ -233,6 +265,28 @@ async fn next(socket: &mut Socket) -> Message {
 /// Complete the key proof and HELLO on a freshly upgraded control socket and
 /// return the WELCOME.
 async fn prove_and_register(socket: &mut Socket, device: &Device) -> tunnel_protocol::Welcome {
+    prove(socket, device, DeviceProofRole::Control, None).await;
+    let connector_id = device.device_id.to_string();
+    let mut hello = Hello::new("hello-1", connector_id, MAJOR, 0);
+    hello.features = vec!["echo".to_owned()];
+    let bytes = encode_control(&ControlMessage::Hello(hello)).expect("encode HELLO");
+    socket
+        .send(Message::Text(
+            String::from_utf8(bytes).expect("UTF-8").into(),
+        ))
+        .await
+        .expect("send HELLO");
+    match next(socket).await {
+        Message::Text(text) => match decode_control(text.as_bytes()) {
+            Ok(ControlMessage::Welcome(welcome)) => welcome,
+            other => panic!("expected WELCOME, got {other:?}"),
+        },
+        other => panic!("expected WELCOME, got {other:?}"),
+    }
+}
+
+/// Complete the key proof for `role` on a freshly upgraded device socket.
+async fn prove(socket: &mut Socket, device: &Device, role: DeviceProofRole, ticket: Option<&str>) {
     let challenge = match next(socket).await {
         Message::Text(text) => match decode_device_proof_message(text.as_bytes()) {
             Ok(DeviceProofMessage::DeviceProofChallenge(challenge)) => challenge,
@@ -245,9 +299,9 @@ async fn prove_and_register(socket: &mut Socket, device: &Device) -> tunnel_prot
         nonce: &challenge.nonce_bytes().expect("nonce"),
         connector_id: &connector_id,
         relay_hostname: HOSTNAME,
-        role: DeviceProofRole::Control,
+        role,
         protocol_major: MAJOR,
-        attachment_ticket: None,
+        attachment_ticket: ticket,
     }
     .to_bytes();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(device.key.serialize_der()));
@@ -257,7 +311,7 @@ async fn prove_and_register(socket: &mut Socket, device: &Device) -> tunnel_prot
         challenge.message_id.clone(),
         connector_id.clone(),
         HOSTNAME,
-        DeviceProofRole::Control,
+        role,
         MAJOR,
         &[device.der.as_ref()],
         scheme,
@@ -279,23 +333,6 @@ async fn prove_and_register(socket: &mut Socket, device: &Device) -> tunnel_prot
             other => panic!("expected DEVICE_PROOF_ACCEPTED, got {other:?}"),
         },
         other => panic!("expected DEVICE_PROOF_ACCEPTED, got {other:?}"),
-    }
-
-    let mut hello = Hello::new("hello-1", connector_id, MAJOR, 0);
-    hello.features = vec!["echo".to_owned()];
-    let bytes = encode_control(&ControlMessage::Hello(hello)).expect("encode HELLO");
-    socket
-        .send(Message::Text(
-            String::from_utf8(bytes).expect("UTF-8").into(),
-        ))
-        .await
-        .expect("send HELLO");
-    match next(socket).await {
-        Message::Text(text) => match decode_control(text.as_bytes()) {
-            Ok(ControlMessage::Welcome(welcome)) => welcome,
-            other => panic!("expected WELCOME, got {other:?}"),
-        },
-        other => panic!("expected WELCOME, got {other:?}"),
     }
 }
 
@@ -368,6 +405,186 @@ async fn plain_requests_reach_the_router_as_a_service() {
     // Outside the prefix nothing is the relay's.
     assert_eq!(status("/livez").await, StatusCode::NOT_FOUND);
     assert_eq!(status("/v1/devices").await, StatusCode::NOT_FOUND);
+}
+
+/// E1-12: RFC 9728 puts the metadata for the resource `{prefix}/v1/...` at
+/// `/.well-known/oauth-protected-resource{prefix}/v1/...`, outside the
+/// prefix.  The embedded router answers there, names the resource with its
+/// prefix, and the challenge on the resource points at that same location.
+#[tokio::test]
+async fn protected_resource_metadata_is_served_at_the_origin_root_for_a_prefixed_relay() {
+    let fixture = start_with(Some(PREFIX), 8, http_forward_options()).await;
+    let router = ingress(&fixture).router();
+    let get = |path: String| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header("host", HOSTNAME)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("the router is infallible");
+            let status = response.status();
+            let challenge = response
+                .headers()
+                .get("www-authenticate")
+                .map(|value| value.to_str().expect("ASCII").to_owned());
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("body");
+            (status, challenge, body)
+        }
+    };
+    let route = format!(
+        "/v1/devices/{}/services/{}/http/mcp",
+        Uuid::new_v4(),
+        Uuid::new_v4()
+    );
+    let resource = format!("https://{HOSTNAME}{PREFIX}{route}");
+    let metadata_path = format!("/.well-known/oauth-protected-resource{PREFIX}{route}");
+
+    // The resource, without a token: the challenge names the root location.
+    let (status, challenge, _) = get(format!("{PREFIX}{route}")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let challenge = challenge.expect("a bearer challenge");
+    assert!(
+        challenge.contains(&format!(
+            "resource_metadata=\"https://{HOSTNAME}{metadata_path}\""
+        )),
+        "{challenge}"
+    );
+
+    // The location the challenge names answers, and names the same resource.
+    let (status, _, body) = get(metadata_path.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let document: serde_json::Value = serde_json::from_slice(&body).expect("JSON metadata");
+    assert_eq!(document["resource"], serde_json::json!(resource));
+
+    // Only the mounted prefix is the relay's at the root: the unprefixed
+    // resource does not exist, and neither does another prefix.
+    for absent in [
+        format!("/.well-known/oauth-protected-resource{route}"),
+        format!("/.well-known/oauth-protected-resource/other{route}"),
+        format!("/.well-known/oauth-protected-resource{PREFIX}"),
+        format!("/.well-known/oauth-protected-resource{PREFIX}x{route}"),
+    ] {
+        let (status, _, _) = get(absent.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{absent}");
+    }
+}
+
+/// Without a prefix nothing changes: the resource is named at the root.
+#[tokio::test]
+async fn an_unprefixed_embedded_relay_names_resources_at_the_root() {
+    let fixture = start_with(None, 8, http_forward_options()).await;
+    let route = format!(
+        "/v1/devices/{}/services/{}/http/mcp",
+        Uuid::new_v4(),
+        Uuid::new_v4()
+    );
+    let response = ingress(&fixture)
+        .router()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/.well-known/oauth-protected-resource{route}"))
+                .header("host", HOSTNAME)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("the router is infallible");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    let document: serde_json::Value = serde_json::from_slice(&body).expect("JSON metadata");
+    assert_eq!(
+        document["resource"],
+        serde_json::json!(format!("https://{HOSTNAME}{route}"))
+    );
+}
+
+/// E1-13, owner path: an idle data socket is sent a Ping every
+/// `DEVICE_CONTROL_PING_INTERVAL` by the relay that holds it, and answering
+/// one changes nothing: the socket stays open, carries no other frame, and
+/// the next Ping arrives on schedule.
+#[tokio::test]
+async fn an_idle_data_socket_is_pinged_and_a_pong_leaves_it_open() {
+    const INTERVAL: Duration = tunnel_protocol::DEVICE_CONTROL_PING_INTERVAL;
+    let fixture = start(Some(PREFIX), 8).await;
+    let ingress = ingress(&fixture);
+
+    let (io, _control_served) = hand_in(&ingress);
+    let mut control = upgrade(io, "/tunnel/v1/tunnel/control")
+        .await
+        .expect("control upgrade");
+    let welcome = prove_and_register(&mut control, &fixture.device).await;
+    // Keep the control socket answered so its idle deadline never ends the
+    // session under the data socket being measured.
+    let control_drain = tokio::spawn(async move {
+        while let Some(Ok(_)) = control.next().await {
+            if control.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let (io, _data_served) = hand_in(&ingress);
+    let mut request = format!("ws://{HOSTNAME}/tunnel/v1/tunnel/data")
+        .into_client_request()
+        .expect("request");
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        HeaderValue::from_static(DATA_KEY_PROOF_SUBPROTOCOL),
+    );
+    request.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {}", welcome.attachment_ticket)).expect("ticket"),
+    );
+    let (mut data, _response) = timeout(BUDGET, client_async(request, io))
+        .await
+        .expect("upgrade answered")
+        .expect("data upgrade");
+    prove(
+        &mut data,
+        &fixture.device,
+        DeviceProofRole::Data,
+        Some(&welcome.attachment_ticket),
+    )
+    .await;
+
+    let attached = tokio::time::Instant::now();
+    let mut pings = Vec::new();
+    while pings.len() < 2 {
+        let frame = timeout(INTERVAL * 2, data.next())
+            .await
+            .expect("a Ping within two intervals")
+            .expect("the idle data socket is still open")
+            .expect("frame");
+        match frame {
+            Message::Ping(_) => {
+                pings.push(attached.elapsed());
+                // tungstenite queued the Pong on read; send it now.
+                data.flush().await.expect("answer the Ping");
+            }
+            other => panic!("an idle data socket carries only Pings, got {other:?}"),
+        }
+    }
+    // The first Ping is one interval after the socket was admitted, not
+    // sooner, and the second follows the answered first by one interval.
+    let slack = Duration::from_secs(3);
+    assert!(pings[0] + slack >= INTERVAL, "first Ping at {:?}", pings[0]);
+    assert!(pings[0] <= INTERVAL + slack, "first Ping at {:?}", pings[0]);
+    let gap = pings[1] - pings[0];
+    assert!(
+        gap + slack >= INTERVAL && gap <= INTERVAL + slack,
+        "second Ping {gap:?} after the first"
+    );
+    control_drain.abort();
 }
 
 #[tokio::test]
