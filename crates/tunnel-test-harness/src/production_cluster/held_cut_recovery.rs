@@ -105,6 +105,17 @@ const OUTCOME_BOUND: Duration = Duration::from_millis(DEFAULT_RECOVERY_TIMEOUT_M
 /// Bound on an explicit outcome for a record that was in flight when the
 /// session ended.
 const EXPLICIT_OUTCOME_BOUND: Duration = Duration::from_secs(10);
+/// How long after the cut the across-the-cut record is sent.  The owner
+/// still believes its data carrier is up (it learns otherwise at the peer
+/// idle timeout), so the record is emitted onto a carrier that can no
+/// longer deliver it; the wait is short enough that the whole exchange,
+/// which completes only after recovery, fits the harness's 30 second
+/// exchange bound.  This is not a stand-in for a condition: the condition
+/// itself -- emitted, unacknowledged, session still active -- is sampled
+/// from the owner afterwards and required.
+const IN_FLIGHT_DELAY: Duration = Duration::from_secs(5);
+/// Bound on observing that emitted-and-unacknowledged state.
+const IN_FLIGHT_OBSERVATION_BOUND: Duration = Duration::from_secs(3);
 /// Quiet window after the outcome in which the fanout must accept nothing.
 const RECONNECT_QUIET_WINDOW: Duration = Duration::from_millis(1_500);
 /// `tunnel-client`'s published exit status for a retryable transport or
@@ -198,6 +209,15 @@ pub struct HeldCutEpisodeEvidence {
     pub owner_terminal_reason: Option<String>,
     pub catalog_owner_released: bool,
     pub in_flight_record_failed_explicitly: Option<bool>,
+    /// `released_mid_episode` only: a record on a second stream was emitted
+    /// onto the cut carrier and was unacknowledged while the owner still
+    /// held the session active.
+    pub across_cut_record_unacked_at_loss: Option<bool>,
+    /// That record's exchange completed after recovery, byte for byte.
+    pub across_cut_record_completed: Option<bool>,
+    /// Its stream's cursors once it and one further record had completed:
+    /// exactly two frames each way if nothing was lost or delivered twice.
+    pub across_cut_cursors_after: Option<HeldCutCursors>,
     pub pre_fault_dispatches: u64,
     pub post_fault_dispatches: u64,
     pub records_acknowledged: u64,
@@ -213,7 +233,7 @@ impl HeldCutEpisodeEvidence {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "scope={} relays={} data_via_non_owner={} consumer_via_non_owner={} cut_stream_ended_explicitly={:?} cursors_before={:?} cursors_after={:?} session={} epoch={} stream={} fault_generation={} detection_ms={} cut_held_ms={} cut_released={} attempts={:?} attempt_starts_ms={:?} attempt_deadlines_ms={:?} episode_deadline_ms={:?} unattached_window_ms={} never_attached={} outcome={} recovered_attempt={:?} recovered_generation={:?} reset_reason={:?} same_control={} stream_survived={} exit_code={:?} failure_code={:?} failure_retryable={:?} failure_detail={:?} exit_after_first_attempt_ms={:?} owner_terminal_reason={:?} owner_released={} in_flight_failed_explicitly={:?} pre_dispatch={} post_dispatch={} records_acknowledged={} fanout_accepted={} fanout_accepted_after_quiet={} pid_stable={} cleanup_joined={} elapsed_ms={}",
+            "scope={} relays={} data_via_non_owner={} consumer_via_non_owner={} cut_stream_ended_explicitly={:?} cursors_before={:?} cursors_after={:?} across_cut_unacked_at_loss={:?} across_cut_completed={:?} across_cut_cursors_after={:?} session={} epoch={} stream={} fault_generation={} detection_ms={} cut_held_ms={} cut_released={} attempts={:?} attempt_starts_ms={:?} attempt_deadlines_ms={:?} episode_deadline_ms={:?} unattached_window_ms={} never_attached={} outcome={} recovered_attempt={:?} recovered_generation={:?} reset_reason={:?} same_control={} stream_survived={} exit_code={:?} failure_code={:?} failure_retryable={:?} failure_detail={:?} exit_after_first_attempt_ms={:?} owner_terminal_reason={:?} owner_released={} in_flight_failed_explicitly={:?} pre_dispatch={} post_dispatch={} records_acknowledged={} fanout_accepted={} fanout_accepted_after_quiet={} pid_stable={} cleanup_joined={} elapsed_ms={}",
             self.scope,
             self.relay_count,
             self.data_route_through_non_owner,
@@ -221,6 +241,9 @@ impl HeldCutEpisodeEvidence {
             self.cut_stream_ended_explicitly,
             self.cursors_before,
             self.cursors_after,
+            self.across_cut_record_unacked_at_loss,
+            self.across_cut_record_completed,
+            self.across_cut_cursors_after,
             self.session_id,
             self.epoch,
             self.stream_id,
@@ -391,6 +414,32 @@ pub fn validate_held_cut_episode_evidence(evidence: &HeldCutEpisodeEvidence) -> 
                         .cursors_after
                         .is_some_and(|after| after.advanced_exactly(&evidence.cursors_before, 1))
             };
+            // `released_mid_episode` also carries a record across the cut on
+            // a second stream: emitted onto the dead carrier, unacknowledged
+            // at the loss, completed after recovery, and followed by one
+            // more record on the same stream.  Two frames each way, exactly:
+            // a replay delivered twice or a lost frame moves a cursor.
+            let two = HeldCutCursors {
+                last_emitted_relay_to_connector: 2,
+                peer_acked_relay_to_connector: 2,
+                recv_contiguous_connector_to_relay: 2,
+                delivered_contiguous_connector_to_relay: 2,
+            };
+            let (expected_records, across_cut) = if mode == Mode::ReleasedMidEpisode {
+                (
+                    4,
+                    evidence.across_cut_record_unacked_at_loss == Some(true)
+                        && evidence.across_cut_record_completed == Some(true)
+                        && evidence.across_cut_cursors_after == Some(two),
+                )
+            } else {
+                (
+                    2,
+                    evidence.across_cut_record_unacked_at_loss.is_none()
+                        && evidence.across_cut_record_completed.is_none()
+                        && evidence.across_cut_cursors_after.is_none(),
+                )
+            };
             let recovered = [
                 ("outcome", evidence.outcome == "recovered_same_session"),
                 ("cut released", evidence.cut_released),
@@ -423,9 +472,11 @@ pub fn validate_held_cut_episode_evidence(evidence: &HeldCutEpisodeEvidence) -> 
                         && !evidence.catalog_owner_released,
                 ),
                 (
-                    "exactly one post-recovery dispatch",
-                    evidence.post_fault_dispatches == 2 && evidence.records_acknowledged == 2,
+                    "one dispatch per record and no more",
+                    evidence.post_fault_dispatches == expected_records
+                        && evidence.records_acknowledged == expected_records,
                 ),
+                ("a record across the cut delivered exactly once", across_cut),
             ];
             if let Some((name, false)) = recovered.into_iter().find(|(_, value)| !value) {
                 return Err(refused(
@@ -863,10 +914,67 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<HeldCutEpisodeEviden
     cluster.resign_membership_now().await?;
     cluster.wait_for_peer_readiness(STARTUP_TIMEOUT).await?;
 
+    // `released_mid_episode`: a second stream for the record that will be
+    // in flight across the cut.
+    let mut across_cut_stream = if mode == Mode::ReleasedMidEpisode {
+        Some(
+            open_stream_until(
+                &reopen,
+                device_id,
+                deadline,
+                "for the across-the-cut record",
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
     // The fault: every packet to the owner's peer endpoint is dropped.
     let fault_stdout_offset = process.stdout().len();
     cluster.set_peer_path_drop(OWNER_NODE, true)?;
     let cut_at = Instant::now();
+    let mut across_cut_unacked_at_loss = None;
+    let mut across_cut_stream_id = None;
+    let across_cut = if let Some(mut second) = across_cut_stream.take() {
+        sleep(IN_FLIGHT_DELAY).await;
+        let across_canary = canary.as_bytes().to_vec();
+        let exchange = tokio::spawn(async move {
+            let result = second
+                .round_trip(b"e1-33-held-cut-across-the-cut", &across_canary)
+                .await;
+            (second, result)
+        });
+        // The condition, sampled: emitted on the carrier, not acknowledged,
+        // and the owner has not yet learned the carrier is gone.
+        let observe_until = Instant::now() + IN_FLIGHT_OBSERVATION_BOUND;
+        loop {
+            let snapshot = relay_snapshot_until(cluster, OWNER_NODE, deadline).await?;
+            if let Ok(session) = session_for_status(snapshot, &initial, device_id) {
+                let second = session
+                    .streams
+                    .iter()
+                    .find(|candidate| candidate.stream_id != stream_id && !candidate.terminal);
+                if let Some(second) = second
+                    && second.last_emitted_relay_to_connector == 1
+                {
+                    across_cut_stream_id = Some(second.stream_id);
+                    across_cut_unacked_at_loss = Some(
+                        session.phase == "active" && second.peer_acked_relay_to_connector == 0,
+                    );
+                    break;
+                }
+            }
+            if Instant::now() >= observe_until {
+                across_cut_unacked_at_loss = Some(false);
+                break;
+            }
+            sleep(POLL).await;
+        }
+        Some(exchange)
+    } else {
+        None
+    };
     let (first, mut never_attached) = wait_for_attempt(
         cluster,
         process,
@@ -920,6 +1028,9 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<HeldCutEpisodeEviden
         owner_terminal_reason: None,
         catalog_owner_released: false,
         in_flight_record_failed_explicitly: None,
+        across_cut_record_unacked_at_loss: across_cut_unacked_at_loss,
+        across_cut_record_completed: None,
+        across_cut_cursors_after: None,
         pre_fault_dispatches,
         post_fault_dispatches: pre_fault_dispatches,
         records_acknowledged,
@@ -1032,10 +1143,60 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<HeldCutEpisodeEviden
                 // The same stream carries the next record, exactly once.
                 send_record(stream, 1, canary.as_bytes(), outcome_deadline).await?;
                 records_acknowledged += 1;
+                // The record that was in flight across the cut completes
+                // now, on the successor carrier, and its stream carries one
+                // more.
+                let mut across_cut_open = None;
+                if let Some(exchange) = across_cut {
+                    let (mut second, result) = timeout_at(
+                        tokio::time::Instant::from_std(outcome_deadline),
+                        exchange,
+                    )
+                    .await
+                    .map_err(|_| {
+                        HarnessError::Timeout(format!(
+                            "E1-33 held-cut {scope}: the record across the cut never completed"
+                        ))
+                    })?
+                    .map_err(|error| refused(scope, format!("across-the-cut task: {error}")))?;
+                    evidence.across_cut_record_completed = Some(result.is_ok());
+                    result.map_err(|error| {
+                        refused(scope, format!("the record across the cut failed: {error}"))
+                    })?;
+                    records_acknowledged += 1;
+                    let followed = second
+                        .round_trip(b"e1-33-held-cut-after-the-cut", canary.as_bytes())
+                        .await;
+                    followed?;
+                    records_acknowledged += 1;
+                    across_cut_open = Some(second);
+                }
                 let after = relay_snapshot_until(cluster, OWNER_NODE, outcome_deadline).await?;
                 evidence.post_fault_dispatches = after.lifetime_application_dispatches;
                 let after_session = session_for_status(after, &status, device_id)?;
                 evidence.cursors_after = cursors(&after_session, stream_id);
+                evidence.across_cut_cursors_after = across_cut_stream_id.and_then(|second| {
+                    after_session
+                        .streams
+                        .iter()
+                        .find(|candidate| candidate.stream_id == second)
+                        .map(|candidate| HeldCutCursors {
+                            last_emitted_relay_to_connector: candidate
+                                .last_emitted_relay_to_connector,
+                            peer_acked_relay_to_connector: candidate.peer_acked_relay_to_connector,
+                            recv_contiguous_connector_to_relay: candidate
+                                .recv_contiguous_connector_to_relay,
+                            delivered_contiguous_connector_to_relay: candidate
+                                .delivered_contiguous_connector_to_relay,
+                        })
+                });
+                // Sampled while the stream is open: a closed stream leaves
+                // the snapshot.
+                if let Some(mut second) = across_cut_open
+                    && timeout(CLEANUP_TIMEOUT, second.close()).await.is_err()
+                {
+                    return Err(refused(scope, "second consumer stream cleanup timed out"));
+                }
             }
             if process.try_wait()?.is_some() {
                 return Err(refused(scope, "the CLI exited after recovering"));
@@ -1814,7 +1975,10 @@ async fn run_episode_on_fresh_cluster(mode: Mode) -> Result<HeldCutEpisodeEviden
     let evidence = episode?;
     cluster_cleanup?;
     harness_cleanup?;
-    validate_held_cut_episode_evidence(&evidence)?;
+    if let Err(error) = validate_held_cut_episode_evidence(&evidence) {
+        eprintln!("E1-33 held-cut refused evidence: {}", evidence.summary());
+        return Err(error);
+    }
     Ok(evidence)
 }
 
@@ -1884,9 +2048,12 @@ mod tests {
             owner_terminal_reason: None,
             catalog_owner_released: false,
             in_flight_record_failed_explicitly: None,
+            across_cut_record_unacked_at_loss: Some(true),
+            across_cut_record_completed: Some(true),
+            across_cut_cursors_after: Some(cursors(2)),
             pre_fault_dispatches: 1,
-            post_fault_dispatches: 2,
-            records_acknowledged: 2,
+            post_fault_dispatches: 4,
+            records_acknowledged: 4,
             fanout_accepted: 5,
             fanout_accepted_after_quiet_window: 5,
             cli_pid_stable: true,
@@ -1898,6 +2065,11 @@ mod tests {
     fn through_ingress() -> HeldCutEpisodeEvidence {
         HeldCutEpisodeEvidence {
             scope: "released_through_ingress",
+            across_cut_record_unacked_at_loss: None,
+            across_cut_record_completed: None,
+            across_cut_cursors_after: None,
+            post_fault_dispatches: 2,
+            records_acknowledged: 2,
             consumer_through_ingress: true,
             cut_stream_ended_explicitly: Some(true),
             stream_survived: false,
@@ -1909,6 +2081,9 @@ mod tests {
     fn held() -> HeldCutEpisodeEvidence {
         HeldCutEpisodeEvidence {
             scope: "held_past_budget",
+            across_cut_record_unacked_at_loss: None,
+            across_cut_record_completed: None,
+            across_cut_cursors_after: None,
             cut_held_ms: 32_000,
             cut_released: false,
             outcome: "retryable_exit",
@@ -1986,7 +2161,7 @@ mod tests {
     #[test]
     fn a_released_cut_must_recover_the_same_session_exactly_once() {
         type Mutation = fn(&mut HeldCutEpisodeEvidence);
-        let cases: [(Mutation, &str); 8] = [
+        let cases: [(Mutation, &str); 11] = [
             (|evidence| evidence.exit_code = Some(4), "no exit"),
             (
                 |evidence| evidence.same_control_socket = false,
@@ -1996,8 +2171,26 @@ mod tests {
                 |evidence| evidence.stream_survived = false,
                 "stream survived",
             ),
-            (|evidence| evidence.post_fault_dispatches = 3, "exactly one"),
-            (|evidence| evidence.post_fault_dispatches = 1, "exactly one"),
+            (
+                |evidence| evidence.post_fault_dispatches = 3,
+                "one dispatch per record",
+            ),
+            (
+                |evidence| evidence.across_cut_record_unacked_at_loss = Some(false),
+                "across the cut",
+            ),
+            (
+                |evidence| evidence.across_cut_record_completed = None,
+                "across the cut",
+            ),
+            (
+                |evidence| evidence.across_cut_cursors_after = Some(cursors(3)),
+                "across the cut",
+            ),
+            (
+                |evidence| evidence.post_fault_dispatches = 1,
+                "one dispatch per record",
+            ),
             (
                 |evidence| evidence.cursors_after = Some(cursors(0)),
                 "exact cursors",
@@ -2040,7 +2233,10 @@ mod tests {
                 |evidence| evidence.owner_terminal_reason = Some("TERMINAL_FIN_TIMEOUT".to_owned()),
                 "no exit",
             ),
-            (|evidence| evidence.post_fault_dispatches = 1, "exactly one"),
+            (
+                |evidence| evidence.post_fault_dispatches = 1,
+                "one dispatch per record",
+            ),
         ];
         for (mutate, expected) in cases {
             let mut evidence = through_ingress();
