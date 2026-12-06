@@ -403,3 +403,200 @@ async fn an_idle_forwarded_data_socket_outlives_the_peer_idle_timeout() {
     );
     split.shutdown().await;
 }
+
+fn keepalive_record() -> Bytes {
+    encode_peer_record(PeerRecordKind::Keepalive, &[])
+}
+
+/// The owner half on its own, driven by a raw peer stream: every Keepalive
+/// on an admitted forwarded data stream is answered with exactly one
+/// Keepalive, nothing is sent unprompted, and none of it reaches the actor
+/// (an empty record delivered as device data would be a malformed frame and
+/// would cost the session its carrier).
+#[tokio::test]
+async fn the_owner_answers_each_keepalive_once_and_the_actor_never_sees_it() {
+    let fixture = H3PeerFixture::new().await;
+    let control = register_control(&fixture, DEVICE_SPKI, device_id(), "keepalive-owner").await;
+    let _control_rx = control.rx;
+    let mut stream = open_raw(&fixture, InternalRoute::DeviceData).await;
+    let owner = current_target_owner(&fixture).await;
+    admit_device_data(
+        &mut stream,
+        &owner.token,
+        &control.ticket,
+        "keepalive-owner-request",
+        "keepalive-owner-stream",
+    )
+    .await;
+    let before = wait_snapshot(&fixture.handle, |snapshot| {
+        find_session(snapshot, device_id()).is_some_and(|session| session.sockets == 2)
+    })
+    .await;
+    let before = find_session(&before, device_id())
+        .expect("attached session")
+        .clone();
+    let errors_before = fixture.returned_errors.load(Ordering::Acquire);
+
+    // Nothing unprompted: the owner never originates a Keepalive.
+    assert!(
+        timeout(Duration::from_millis(300), stream.recv_chunk())
+            .await
+            .is_err(),
+        "the owner sent a record on an idle data stream before any Keepalive"
+    );
+
+    const SENT: usize = 3;
+    for _ in 0..SENT {
+        stream
+            .send_chunk(keepalive_record())
+            .await
+            .expect("send Keepalive");
+    }
+    let mut answered = Vec::new();
+    while answered.len() < SENT * 8 {
+        let chunk = timeout(Duration::from_secs(2), stream.recv_chunk())
+            .await
+            .expect("a Keepalive answer in time")
+            .expect("answer chunk")
+            .expect("the data stream stays open");
+        answered.extend_from_slice(chunk.as_bytes());
+    }
+    assert_eq!(
+        answered,
+        keepalive_record().repeat(SENT),
+        "one empty Keepalive per Keepalive, and nothing else"
+    );
+    assert!(
+        timeout(Duration::from_millis(300), stream.recv_chunk())
+            .await
+            .is_err(),
+        "the owner answered more Keepalives than it received"
+    );
+
+    let after = fixture.handle.snapshot().await.expect("owner snapshot");
+    let after = find_session(&after, device_id()).expect("the session is still held");
+    assert_eq!(
+        (
+            after.session_id.as_str(),
+            after.epoch,
+            after.phase.as_str(),
+            after.sockets,
+            after.active_generation,
+            after.queue_bytes,
+            after.queue_messages,
+        ),
+        (
+            before.session_id.as_str(),
+            before.epoch,
+            before.phase.as_str(),
+            before.sockets,
+            before.active_generation,
+            before.queue_bytes,
+            before.queue_messages,
+        ),
+        "a Keepalive must not reach the session"
+    );
+    assert_eq!(
+        fixture.returned_errors.load(Ordering::Acquire),
+        errors_before,
+        "a Keepalive is not a handler error on the forwarded data stream"
+    );
+    fixture.shutdown().await;
+}
+
+/// A Keepalive is a record of the forwarded data stream only.  On a
+/// forwarded control stream it is an unexpected kind and is handled as that
+/// stream handles any other: the stream ends, the registration is closed,
+/// and no Keepalive comes back.
+#[tokio::test]
+async fn a_keepalive_on_a_forwarded_control_stream_ends_it_unanswered() {
+    let fixture = H3PeerFixture::new_component_control().await;
+    let mut stream = open_raw(&fixture, InternalRoute::DeviceControl).await;
+    admit_component_control(
+        &mut stream,
+        "keepalive-control-request",
+        "keepalive-control-stream",
+        "keepalive-control-hello",
+    )
+    .await;
+    wait_snapshot(&fixture.handle, |snapshot| {
+        find_session(snapshot, device_id()).is_some()
+    })
+    .await;
+
+    stream
+        .send_chunk(keepalive_record())
+        .await
+        .expect("send Keepalive on the control stream");
+    let mut rest = Vec::new();
+    loop {
+        match timeout(Duration::from_secs(2), stream.recv_chunk())
+            .await
+            .expect("the control stream ends within the budget")
+        {
+            Ok(Some(chunk)) => rest.extend_from_slice(chunk.as_bytes()),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    // Whatever the owner flushed before ending the stream, none of it is a
+    // Keepalive: walk the records and check every kind.
+    let mut offset = 0;
+    while offset + 8 <= rest.len() {
+        let length = u32::from_be_bytes(rest[offset..offset + 4].try_into().expect("length"));
+        assert_ne!(
+            rest[offset + 4],
+            PeerRecordKind::Keepalive.code(),
+            "a control stream answered a Keepalive"
+        );
+        offset += 8 + length as usize;
+    }
+    wait_snapshot(&fixture.handle, |snapshot| {
+        find_session(snapshot, device_id()).is_none()
+    })
+    .await;
+    fixture.shutdown().await;
+}
+
+/// Nor does a Keepalive stand in for the attachment ticket: as the first
+/// record of a forwarded data stream it is refused as an unexpected record
+/// before the attach is attempted, and the session is left as it was (a
+/// carrier that attached and was then lost would leave it `recovering`).
+#[tokio::test]
+async fn a_keepalive_in_place_of_the_data_ticket_is_an_unexpected_record() {
+    let fixture = H3PeerFixture::new().await;
+    let control = register_control(&fixture, DEVICE_SPKI, device_id(), "keepalive-ticket").await;
+    let _control_rx = control.rx;
+    let mut stream = open_raw(&fixture, InternalRoute::DeviceData).await;
+    let owner = current_target_owner(&fixture).await;
+    let envelope = device_envelope(
+        InternalRoute::DeviceData,
+        "keepalive-ticket-request",
+        "keepalive-ticket-stream",
+        &owner.token,
+    );
+    let before = fixture.handle.snapshot().await.expect("owner snapshot");
+    let before = find_session(&before, device_id())
+        .expect("the control session")
+        .clone();
+    let errors_before = fixture.returned_errors.load(Ordering::Acquire);
+    stream
+        .send_chunk(encode_peer_record(
+            PeerRecordKind::CompleteControlText,
+            &envelope.encode().expect("encode data envelope"),
+        ))
+        .await
+        .expect("send data envelope");
+    stream
+        .send_chunk(keepalive_record())
+        .await
+        .expect("send Keepalive as the first record");
+    wait_handler_error(&fixture, errors_before).await;
+    let after = fixture.handle.snapshot().await.expect("owner snapshot");
+    let after = find_session(&after, device_id()).expect("the control session is untouched");
+    assert_eq!(
+        (after.phase.as_str(), after.sockets),
+        (before.phase.as_str(), before.sockets),
+        "a refused first record must leave the session as it was"
+    );
+    fixture.shutdown().await;
+}
