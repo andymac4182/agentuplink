@@ -3028,6 +3028,14 @@ fn safe_rotation_detail(detail: &str) -> String {
     let (base, metadata) = detail
         .split_once("; recovery_trigger=")
         .map_or((detail, None), |(base, metadata)| (base, Some(metadata)));
+    // An attempt number can follow a base that has no trigger metadata: the
+    // episode's end is reported with its attempt whether or not a cause was
+    // recorded.  Taken as part of the base it matched nothing below, and the
+    // whole detail collapsed to the opaque fallback.
+    let (base, bare_attempt) = match (metadata, base.split_once("; recovery_attempt=")) {
+        (None, Some((base, attempt))) => (base, Some(attempt)),
+        _ => (base, None),
+    };
     let safe_base = match base {
         "candidate abort owner decision not received before overlap deadline" => {
             "owner abort decision deadline expired".to_owned()
@@ -3044,7 +3052,12 @@ fn safe_rotation_detail(detail: &str) -> String {
         _ => "bounded rotation state failure".to_owned(),
     };
     let Some(metadata) = metadata else {
-        return safe_base;
+        return match bare_attempt.map(str::parse::<u64>) {
+            Some(Ok(attempt)) if (1..=3).contains(&attempt) => {
+                format!("{safe_base}; recovery_attempt={attempt}")
+            }
+            _ => safe_base,
+        };
     };
     let Some((trigger, metadata)) = metadata.split_once("; recovery_role=") else {
         return safe_base;
@@ -3067,7 +3080,10 @@ fn safe_rotation_detail(detail: &str) -> String {
         },
     };
     let trigger = match trigger {
-        "data_writer_failed" | "data_reader_closed" | "data_writer_closed" => trigger,
+        "data_writer_failed"
+        | "data_reader_closed"
+        | "data_writer_closed"
+        | "owner_recovery_begin" => trigger,
         _ => return safe_base,
     };
     let role = match role {
