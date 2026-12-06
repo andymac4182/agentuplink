@@ -101,6 +101,10 @@ const FAIL_CLOSED_BOUND: Duration = Duration::from_secs(14);
 /// The beacon lifetime (15 s) plus two refresh passes of at most 10 s each,
 /// with margin for scheduling on a loaded host.
 const ABSENT_PEER_BOUND: Duration = Duration::from_secs(50);
+/// Case 5: the longest a request already riding the pooled peer connection
+/// to a killed owner may wait for its typed answer: the peer transport idle
+/// timeout (60 s by default) with margin.
+const IN_WINDOW_BOUND: Duration = Duration::from_secs(70);
 /// Case 5: the excuse can never come sooner than this after a kill.  The
 /// beacon is refreshed every 5 s and lives 15 s, so it outlives its writer
 /// by at least 10 s, and a second confirming pass is at least 5 s later.
@@ -1097,6 +1101,52 @@ where
     }
 }
 
+/// One consumer echo sent straight to a host's own port over plain
+/// HTTP/1.1, bypassing Envoy and its stream idle timeout.  Returns the
+/// status, the body and how long the answer took.
+async fn direct_echo(port: u16, path: String) -> Gate<(u16, String, Duration)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let started = Instant::now();
+    let exchange = async {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map_err(|error| format!("connect to host: {error}"))?;
+        let body = b"case5-in-window";
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nhost: localhost\r\nx-stub-user: alice\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(head.as_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
+        stream
+            .write_all(body)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut answer = Vec::new();
+        stream
+            .read_to_end(&mut answer)
+            .await
+            .map_err(|error| format!("read from host: {error}"))?;
+        let text = String::from_utf8_lossy(&answer).into_owned();
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|status| status.parse::<u16>().ok())
+            .ok_or_else(|| format!("no status line from host: {text}"))?;
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body.to_owned())
+            .unwrap_or_default();
+        Ok::<_, String>((status, body))
+    };
+    let (status, body) = timeout(Duration::from_secs(120), exchange)
+        .await
+        .map_err(|_| "direct echo: no answer within 120 s".to_owned())??;
+    Ok((status, body, started.elapsed()))
+}
+
 async fn owner_node(
     catalog: &RedisCatalog,
     device: &DeviceFixture,
@@ -1523,6 +1573,20 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
     let kill_from = deployment.device_events().len();
     deployment.kill_host(settled.0).await?;
     let killed_at = Instant::now();
+    // Measurement: a consumer request issued at once, before the survivors'
+    // next refresh pass has noticed anything.  It rides the pooled peer
+    // connection to the dead owner and is bounded by the peer transport's
+    // idle timeout (`cluster.peer_idle_timeout_seconds`, 60 s by default),
+    // which is longer than this proxy's stream idle timeout, so it is sent
+    // straight to the host, not through Envoy.
+    let in_window = tokio::spawn(direct_echo(
+        deployment.hosts[survivors[0]].port,
+        format!(
+            "{PREFIX}/v1/devices/{}/services/{}/echo",
+            deployment.device_fixture(0).id,
+            deployment.service(0)
+        ),
+    ));
     deployment
         .wait_device_event(
             kill_from,
@@ -1600,6 +1664,19 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
             .wait_echo(0, *instance, &format!("case5-down-via{instance}"))
             .await?;
     }
+    let (window_status, window_body, window_elapsed) = in_window
+        .await
+        .map_err(|error| format!("in-window request task: {error}"))??;
+    eprintln!(
+        "e1: case 5 request issued at the kill, before any refresh pass: {window_status} {} after {window_elapsed:?}",
+        window_body.trim()
+    );
+    require(
+        window_status == 503 && window_elapsed < IN_WINDOW_BOUND,
+        format!(
+            "a request issued as the owner was killed answered {window_status} after {window_elapsed:?}: {window_body}"
+        ),
+    )?;
     let while_down: Vec<Value> = deployment.device_events().split_off(kill_from);
     require(
         !while_down

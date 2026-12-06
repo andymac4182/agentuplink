@@ -458,13 +458,18 @@ with the exact named bound.
 
 The `unreachable-peer` case is the one fault whose documented outcome is not a
 bounded exit. Signed membership names a second relay whose advertised peer
-endpoint has no listener, and the relay must stay alive, live and unready while
-emitting its typed probe-failure diagnostic. The case then binds a real peer
-listener at that exact advertised address, presenting the second relay's own
-signed peer certificate and answering the reserved authenticated health route,
-and requires the same process (same pid, no restart) to converge to ready
-before releasing its ports. Requiring an exit instead would deadlock two relays
-booting together, so the matrix asserts convergence rather than failure there.
+endpoint has no listener, and whose liveness beacon the fixture keeps present
+in Redis: a peer that is running but unreachable. The relay must stay alive,
+live and unready for 24 seconds while emitting its typed probe-failure
+diagnostic. The fixture then removes the beacon, and the same process must be
+ready without its peer within 20 seconds and say so (E1-14: two refresh passes
+confirm the peer is gone). Last, the case binds a real peer listener at that
+exact advertised address, presenting the second relay's own signed peer
+certificate and answering the reserved authenticated health route, and
+requires the same process (same pid, no restart) to stay ready and report the
+route proven again before releasing its ports. Requiring an exit instead would
+deadlock two relays booting together, so the matrix asserts convergence rather
+than failure there.
 Loss of an authority *after* a ready start is
 `m7_deployment_runtime_faults.rs`.
 

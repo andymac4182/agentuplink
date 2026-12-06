@@ -1405,10 +1405,19 @@ impl PeerRuntime {
                     // Record which approved key proved the route, so a later
                     // record that only changes *other* keys of this peer
                     // keeps the proof instead of dropping readiness (M8-C30).
-                    let _published = readiness
+                    let was_absent = readiness
+                        .route_readiness(target.node_id())
+                        .is_some_and(|route| route.state == PeerProbeState::Absent);
+                    let published = readiness
                         .record_probe_proven_at(revision, &target, &observed_spki)
                         .await
                         .map_err(peer_readiness_error)?;
+                    if was_absent && published {
+                        tracing::info!(
+                            node_id = %target.node_id(),
+                            "excused peer answered its probe again; its route is proven and routable"
+                        );
+                    }
                     // A successful health stream proves one slot for this
                     // route only; stale results are deliberately ignored.
                 }
