@@ -2255,18 +2255,21 @@ mod tests {
     /// owner-task tick, exactly as a stale probe does.
     #[tokio::test]
     async fn e1_14_a_stale_absence_withdraws_readiness_without_a_tick() {
-        let (readiness, alive, dead) = ready_with_two_routes(Duration::from_millis(250)).await;
+        // The bound is wide so the "still inside" control has 1.7 s of slack
+        // on a slow runner (a 250 ms bound with a 120 ms sleep failed on a
+        // hosted macOS job); the lapse itself needs no slack.
+        let (readiness, alive, dead) = ready_with_two_routes(Duration::from_secs(2)).await;
         pass_with_absent_beacon(&readiness, &alive, &dead).await;
         pass_with_absent_beacon(&readiness, &alive, &dead).await;
         assert!(readiness.is_ready(), "control: excused while fresh");
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(300));
         // Keep the live route fresh so only the absence can be what lapses.
         readiness
             .record_probe(&alive, PeerProbeState::Reachable)
             .await
             .expect("live probe stays fresh");
         assert!(readiness.is_ready(), "control: still inside the bound");
-        std::thread::sleep(Duration::from_millis(180));
+        std::thread::sleep(Duration::from_millis(1_900));
         readiness
             .record_probe(&alive, PeerProbeState::Reachable)
             .await
@@ -2524,7 +2527,7 @@ mod tests {
     /// route that the binding's key belongs to is refused without a dial.
     #[tokio::test]
     async fn e1_14_only_a_fresh_absent_route_is_refused_without_a_dial() {
-        let (readiness, alive, dead) = ready_with_two_routes(Duration::from_millis(250)).await;
+        let (readiness, alive, dead) = ready_with_two_routes(Duration::from_secs(1)).await;
         assert!(!readiness.route_excused(&dead), "a reachable route");
         pass_with_absent_beacon(&readiness, &alive, &dead).await;
         assert!(!readiness.route_excused(&dead), "one confirmation");
@@ -2539,7 +2542,7 @@ mod tests {
         assert!(!readiness.route_excused(&target("peer-bb", "unapproved")));
         assert!(!readiness.route_excused(&target("peer-zz", "b")));
         // The same freshness bound as readiness, measured at this read.
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(1_100));
         assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Absent);
         assert!(!readiness.route_excused(&dead), "a stale absence");
         assert!(!readiness.is_ready(), "and readiness agrees");
