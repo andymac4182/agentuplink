@@ -884,6 +884,6 @@ jobs:
           $display cargo +1.95.0 test --locked -p tunnel-test-harness --test e1_electron_utility \
             -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/e1-electron.log"
           # `--ignored` with a renamed or removed test would pass with nothing
-          # run; require all five cases -- three from the source tree, two
+          # run; require all seven cases -- five from the source tree, two
           # packaged -- to have run and passed.
-          grep -F "test result: ok. 5 passed; 0 failed" "$RUNNER_TEMP/e1-electron.log"
+          grep -F "test result: ok. 7 passed; 0 failed" "$RUNNER_TEMP/e1-electron.log"
