@@ -897,6 +897,8 @@ async fn run_connect(path: PathBuf, json: bool, no_reconnect: bool) -> Result<()
         // owner lease for up to about 30 s. Retried for the first 60 s;
         // after that `OWNER_BUSY` is exit 7, as published.
         owner_busy_startup_grace: true,
+        // Nothing in the CLI asks for an early retry.
+        reconnect_now: supervisor::ReconnectNow::default(),
         // The classification and the codes this command has published: an
         // unvalidated relay certificate is `CREDENTIAL_ERROR`, exit 3.
         resilience: supervisor::Resilience::Published,

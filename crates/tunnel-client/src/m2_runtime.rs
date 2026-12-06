@@ -12,6 +12,7 @@ use super::{
     QueueBudget, Readiness, RuntimeConfig, SessionInfo, WriterKind, data_url_for, encode_control,
     message_id, open_socket, sanitize_error, send_control_direct,
 };
+use crate::device_liveness::{Received, Watched};
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -704,6 +705,8 @@ enum CarrierEvent {
     ReaderClosed {
         key: CarrierKey,
         peer_closed: bool,
+        /// The reader gave the socket up at its receive deadline.
+        silent: bool,
     },
     WriterClosed {
         key: CarrierKey,
@@ -1946,6 +1949,8 @@ struct M2Actor {
     peer_fence_message_id: Option<String>,
     rotation_started: Instant,
     rotations_completed: u64,
+    /// Sockets this session declared dead by the receive deadline.
+    socket_receive_timeouts: u64,
     /// The filesystem mutation ledger, summed over completed exchanges.
     ///
     /// Folded in exactly once from the completed report slot at retirement or
@@ -2115,6 +2120,7 @@ async fn run_m2_session(
         peer_fence_message_id: None,
         rotation_started: Instant::now(),
         rotations_completed: 0,
+        socket_receive_timeouts: 0,
         fs_counters: crate::FsCounters::default(),
         status,
         cancellation: cancellation.clone(),
@@ -2128,6 +2134,7 @@ async fn run_m2_session(
         M2_DEADLINE_POLL,
     );
     deadline_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut control_watch = Watched::new(&mut control_stream);
     let result = loop {
         // The same gate the control branch below is guarded by: note a pause
         // or a resume for the M7-C95 give-up clock (task row M6-C148).
@@ -2199,7 +2206,7 @@ async fn run_m2_session(
             }
             // Back-pressure the owner rather than fail the session when the
             // critical spill is short of headroom (task row M6-C120).
-            control = control_stream.next(), if actor.control_read_ready() => {
+            control = control_watch.next(), if actor.control_read_ready() => {
                 if let Err(error) = actor.flush_pending_open() {
                     break Err(error);
                 }
@@ -2207,13 +2214,16 @@ async fn run_m2_session(
                     break Err(error);
                 }
                 match control {
-                    Some(Ok(message)) => {
+                    Received::Item(Some(Ok(message))) => {
                         if let Err(error) = actor.handle_control_message(message).await {
                             break Err(error);
                         }
                     }
-                    Some(Err(error)) => break Err(actor.control_lost_error(sanitize_error(&error.to_string()))),
-                    None => break Err(actor.control_lost_error("control socket closed".to_owned())),
+                    Received::Item(Some(Err(error))) => break Err(actor.control_lost_error(sanitize_error(&error.to_string()))),
+                    Received::Item(None) => break Err(actor.control_lost_error("control socket closed".to_owned())),
+                    // The relay's keepalive stopped arriving and nothing
+                    // else did: the path is dead and no close will come.
+                    Received::Silent => break Err(actor.control_silent_error()),
                 }
             }
             Some(request) = http_requests_rx.recv() => {
@@ -2339,15 +2349,26 @@ async fn send_carrier_event(
 
 async fn carrier_reader_loop(
     key: CarrierKey,
-    mut stream: ClientStream,
+    stream: ClientStream,
     events: mpsc::Sender<ActorEvent>,
     cancellation: CancellationToken,
 ) {
+    let mut stream = Watched::new(stream);
     let mut peer_closed = false;
+    let mut silent = false;
     loop {
         let next = tokio::select! {
             _ = cancellation.cancelled() => break,
             item = stream.next() => item,
+        };
+        let next = match next {
+            Received::Item(item) => item,
+            // Every data socket has this reader, a rotation's candidate
+            // included, so each is held to the deadline on its own.
+            Received::Silent => {
+                silent = true;
+                break;
+            }
         };
         match next {
             Some(Ok(Message::Close(_))) => {
@@ -2373,7 +2394,11 @@ async fn carrier_reader_loop(
     }
     let _ = send_carrier_event(
         &events,
-        ActorEvent::Data(CarrierEvent::ReaderClosed { key, peer_closed }),
+        ActorEvent::Data(CarrierEvent::ReaderClosed {
+            key,
+            peer_closed,
+            silent,
+        }),
         &cancellation,
     )
     .await;
@@ -2857,6 +2882,7 @@ impl M2Actor {
             queue_frames: self.pending_outputs.len(),
             queue_bytes: self.aggregate_retained_bytes(),
             rotations_completed: self.rotations_completed,
+            socket_receive_timeouts: self.socket_receive_timeouts,
             fs: self.fs_counters,
             open_refusals_sent: self.open_refusals_sent,
             recovery_attempt,
@@ -3894,6 +3920,20 @@ impl M2Actor {
     /// the terminal diagnostic must keep the original data-carrier trigger
     /// and the attempt number instead of collapsing into an anonymous
     /// control failure that looks like a fresh abnormal close.
+    /// The control socket passed its receive deadline: counted, published,
+    /// and a retryable transport error whatever else the session was doing.
+    fn control_silent_error(&mut self) -> ClientError {
+        self.socket_receive_timeouts = self.socket_receive_timeouts.saturating_add(1);
+        self.publish_status();
+        ClientError::Transport {
+            scope: crate::DEVICE_SOCKET_SILENT_SCOPE,
+            detail: format!(
+                "no frame arrived on the control socket for {} s after the relay's keepalive started",
+                crate::DEVICE_SOCKET_RECEIVE_TIMEOUT.as_secs()
+            ),
+        }
+    }
+
     fn control_lost_error(&self, detail: String) -> ClientError {
         let Some(recovery) = self.recovery.as_ref() else {
             return ClientError::Transport {
@@ -6503,7 +6543,15 @@ impl M2Actor {
             CarrierEvent::Message { key, message } => {
                 self.handle_carrier_message(key, *message).await
             }
-            CarrierEvent::ReaderClosed { key, peer_closed } => {
+            CarrierEvent::ReaderClosed {
+                key,
+                peer_closed,
+                silent,
+            } => {
+                if silent {
+                    self.socket_receive_timeouts = self.socket_receive_timeouts.saturating_add(1);
+                    self.publish_status();
+                }
                 self.remember_recovery_trigger(RecoveryTriggerClass::ReaderClosed, &key);
                 self.mark_carrier_closed(&key, false, peer_closed).await
             }
@@ -10192,6 +10240,7 @@ mod tests {
             peer_fence_message_id: None,
             rotation_started: Instant::now(),
             rotations_completed: 0,
+            socket_receive_timeouts: 0,
             fs_counters: crate::FsCounters::default(),
             status,
             cancellation,

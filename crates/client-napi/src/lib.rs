@@ -39,8 +39,8 @@ use tunnel_client::{
     ClientError, ConnectConfig,
     credentials::PinnedCredentials,
     supervisor::{
-        self, Cause, Event, Observer, OfflineStop, Resilience, StopChannel, StopHandle,
-        SupervisorError, SupervisorIpcMode, SupervisorOptions,
+        self, Cause, Event, Observer, OfflineStop, ReconnectNow, Resilience, StopChannel,
+        StopHandle, SupervisorError, SupervisorIpcMode, SupervisorOptions,
     },
     supervisor_ipc::SupervisorStatus,
 };
@@ -99,6 +99,7 @@ type Outcome = Option<std::result::Result<(), (&'static str, String)>>;
 #[napi]
 pub struct Client {
     stop: StopHandle,
+    reconnect_now: ReconnectNow,
     outcome: watch::Receiver<Outcome>,
     status: watch::Receiver<Option<watch::Receiver<SupervisorStatus>>>,
     events_dropped: Arc<AtomicU64>,
@@ -309,6 +310,7 @@ pub fn start_client(options: ClientOptions, on_event: EventCallback) -> Result<C
         .map_err(|error| refused(ClientError::Credential(error)))?,
     );
     let (stop, mut stops) = StopChannel::new();
+    let reconnect_now = ReconnectNow::default();
     let (ended, outcome) = watch::channel(None);
     let (status_slot, status) = watch::channel(None);
     let events_dropped = Arc::new(AtomicU64::new(0));
@@ -332,6 +334,8 @@ pub fn start_client(options: ClientOptions, on_event: EventCallback) -> Result<C
         // meets its own previous owner lease, which the relay holds for up
         // to about 30 s: retried, not terminal, for the first 60 s.
         owner_busy_startup_grace: true,
+        // `Client::reconnect_now` holds the other end.
+        reconnect_now: reconnect_now.clone(),
         // Nobody attends this device: what says nothing about it -- an
         // endpoint whose certificate does not validate, a terminator
         // without TLS 1.3 -- is retried at the maximum delay, never
@@ -355,6 +359,7 @@ pub fn start_client(options: ClientOptions, on_event: EventCallback) -> Result<C
     });
     Ok(Client {
         stop,
+        reconnect_now,
         outcome,
         status,
         events_dropped,
@@ -367,6 +372,14 @@ impl Client {
     #[napi]
     pub fn stop(&self) {
         self.stop.request();
+    }
+
+    /// End the wait before the next connect attempt, if the client is in
+    /// one.  Connecting, connected or stopping, this does nothing and is not
+    /// remembered.
+    #[napi]
+    pub fn reconnect_now(&self) {
+        self.reconnect_now.request();
     }
 
     /// Resolves when the supervisor has ended: with `null` when it stopped

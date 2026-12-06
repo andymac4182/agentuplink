@@ -1129,6 +1129,129 @@ async fn a_terminator_without_tls_1_3_is_named_and_retryable_under_key_proof_onl
     assert!(error.retryable());
 }
 
+/// A TCP path to `upstream` that can be frozen: from then on nothing is
+/// forwarded in either direction and no connection is closed -- what a
+/// laptop that slept, a NAT that forgot the flow or a changed network
+/// leaves behind.  New connections are accepted and held, answering nothing.
+async fn freezable_path(upstream: SocketAddr) -> (SocketAddr, tokio::sync::watch::Sender<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let (freeze, frozen) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        while let Ok((mut device, _)) = listener.accept().await {
+            let mut frozen = frozen.clone();
+            tokio::spawn(async move {
+                if *frozen.borrow() {
+                    // Held open and silent for the rest of the test.
+                    std::future::pending::<()>().await;
+                }
+                let Ok(mut relay) = TcpStream::connect(upstream).await else {
+                    return;
+                };
+                let (mut from_device, mut to_device) = device.split();
+                let (mut from_relay, mut to_relay) = relay.split();
+                let freeze = async {
+                    loop {
+                        if *frozen.borrow() {
+                            return;
+                        }
+                        if frozen.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::io::copy(&mut from_device, &mut to_relay) => {}
+                    _ = tokio::io::copy(&mut from_relay, &mut to_device) => {}
+                    () = freeze => {
+                        // Both sockets stay open; nothing more crosses.
+                        std::future::pending::<()>().await;
+                    }
+                }
+            });
+        }
+    });
+    (address, freeze)
+}
+
+/// Second E1 review, item 7: a session whose path went dead without a close
+/// -- the relay's keepalive Pings stop arriving, and nothing else does -- is
+/// ended by the client's own receive deadline (2.5 keepalive intervals), so
+/// a supervisor reconnects.  Before it the client read both sockets with no
+/// deadline and stayed "ready" on a dead path until something tried to
+/// write and the kernel gave up, which for an idle device is never.
+#[tokio::test]
+async fn a_path_that_goes_silent_ends_the_session_by_the_receive_deadline() {
+    const INTERVAL: Duration = tunnel_protocol::DEVICE_CONTROL_PING_INTERVAL;
+    let deployment = deploy(&["localhost"]).await;
+    let (path, freeze) = freezable_path(deployment.terminator).await;
+    let mut config = deployment.client(key_proof());
+    config.relay_url = format!("wss://localhost:{}{PREFIX}/v1/tunnel/control", path.port());
+    let mut handle = timeout(BUDGET, tunnel_client::connect(ConnectOptions::new(config)))
+        .await
+        .expect("connect in time")
+        .expect("connected through the path");
+    timeout(BUDGET, handle.wait_ready())
+        .await
+        .expect("ready in time")
+        .expect("ready");
+    let (status, _) = deployment.echo(b"before the freeze").await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Past the relay's first keepalive on both sockets, which is what arms
+    // the deadline: a relay that sends none is never timed out.
+    tokio::time::sleep(INTERVAL + Duration::from_secs(2)).await;
+    assert!(
+        matches!(
+            *handle.readiness().borrow(),
+            tunnel_client::Readiness::Ready(_)
+        ),
+        "an idle session with keepalives stays ready"
+    );
+    assert_eq!(handle.status_snapshot().socket_receive_timeouts, 0);
+
+    freeze.send_replace(true);
+    let frozen_at = tokio::time::Instant::now();
+    let mut readiness = handle.readiness();
+    let closed = timeout(
+        INTERVAL * 4,
+        readiness.wait_for(|state| matches!(state, tunnel_client::Readiness::Closed { .. })),
+    )
+    .await
+    .expect("the session ended within four keepalive intervals of the path going silent")
+    .expect("readiness channel")
+    .clone();
+    let noticed = frozen_at.elapsed();
+    let tunnel_client::Readiness::Closed { reason } = closed else {
+        unreachable!("waited for Closed");
+    };
+    // Not before two keepalives were missed, and not after the bound: the
+    // last frame arrived at most one interval before the freeze.
+    assert!(
+        noticed >= INTERVAL * 3 / 2 && noticed <= INTERVAL * 5 / 2 + Duration::from_secs(3),
+        "noticed after {noticed:?}: {reason}"
+    );
+    assert!(reason.contains("no frame"), "{reason}");
+    assert!(
+        handle.status_snapshot().socket_receive_timeouts >= 1,
+        "the timeout is counted apart from other closes"
+    );
+    let error = handle.stop().await.expect_err("the session failed");
+    assert!(
+        matches!(
+            error,
+            ClientError::Transport {
+                scope: tunnel_client::DEVICE_SOCKET_SILENT_SCOPE,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(error.retryable());
+    assert_eq!(error.code(), "TRANSPORT_ERROR");
+    deployment.running.shutdown().await.expect("relay shutdown");
+}
+
 #[test]
 fn in_memory_credentials_are_checked_when_pinned() {
     let pki = FixturePki::new().expect("PKI");

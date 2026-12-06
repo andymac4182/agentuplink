@@ -184,6 +184,10 @@ pub struct SessionStatus {
     pub candidate_connection_id: Option<String>,
     pub rotation_id: Option<String>,
     pub rotations_completed: u64,
+    /// Sockets of this session ended by the client's receive deadline.
+    /// Added within schema version 1; an older supervisor omits it.
+    #[serde(default)]
+    pub socket_receive_timeouts: u64,
     pub streams: usize,
     pub open_journal_entries: usize,
     pub emitted_sequences: u64,
@@ -265,6 +269,7 @@ impl From<&crate::ConnectionStatus> for SessionStatus {
             candidate_connection_id: status.candidate_connection_id.clone(),
             rotation_id: status.rotation_id.clone(),
             rotations_completed: status.rotations_completed,
+            socket_receive_timeouts: status.socket_receive_timeouts,
             streams: status.streams,
             open_journal_entries: status.open_journal_entries,
             emitted_sequences: status.emitted_sequences,
@@ -326,6 +331,13 @@ pub struct SupervisorStatus {
     pub session: Option<SessionStatus>,
     /// The IPC server's own counters, filled in when the answer is sent.
     pub ipc: IpcCounters,
+    /// Device sockets, over every session of this process, that the client
+    /// declared dead because nothing arrived on them for
+    /// [`crate::DEVICE_SOCKET_RECEIVE_TIMEOUT`]: a slept machine, a changed
+    /// network, a NAT that forgot the flow. Added within schema version 1; a
+    /// supervisor from before it omits the field, read as `0`.
+    #[serde(default)]
+    pub socket_receive_timeouts: u64,
 }
 
 /// The one-line answer on the socket.

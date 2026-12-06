@@ -17,6 +17,7 @@ pub mod credentials;
 /// in a build with the non-default `cua` feature.
 #[cfg(feature = "cua")]
 pub mod cua_export;
+mod device_liveness;
 mod device_transport;
 /// The device half of the filesystem endpoint (M4 gate 4).
 pub mod fs_export;
@@ -79,6 +80,7 @@ pub use config::{
     RuntimeConfigError, SupervisorConfig,
 };
 pub use credentials::{CsrOutput, ImportedCredential};
+pub use device_liveness::DEVICE_SOCKET_RECEIVE_TIMEOUT;
 pub use tokio_util::sync::CancellationToken as ConnectCancellation;
 
 /// Every process exit status `tunnel-client` can produce to report a
@@ -367,6 +369,11 @@ pub struct ConnectionStatus {
     pub queue_frames: usize,
     pub queue_bytes: usize,
     pub rotations_completed: u64,
+    /// Device sockets of this session, control or data, that the client
+    /// itself declared dead because nothing arrived on them for
+    /// [`DEVICE_SOCKET_RECEIVE_TIMEOUT`] (docs/runtime.md, "Receive
+    /// deadline").  Apart from every close the peer or the kernel reported.
+    pub socket_receive_timeouts: u64,
     /// Current retained-recovery attempt number, or the last completed
     /// attempt carried with a verified successor reset.  This is bounded by
     /// the protocol's maximum recovery attempts and never contains payloads.
@@ -570,6 +577,7 @@ impl Default for ConnectionStatus {
             queue_frames: 0,
             queue_bytes: 0,
             rotations_completed: 0,
+            socket_receive_timeouts: 0,
             recovery_attempt: None,
             recovery_attempt_started_at_ms: None,
             recovery_attempt_deadline_ms: None,
@@ -2632,6 +2640,12 @@ pub const DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE: &str = "device certificate valid
 /// details under this scope are fixed strings written by this crate.
 pub const DEVICE_KEY_PROOF_UNEXPECTED_SCOPE: &str = "device key proof exchange";
 
+/// The scope of the [`ClientError::Transport`] that ends a session whose
+/// control socket delivered no frame for
+/// [`DEVICE_SOCKET_RECEIVE_TIMEOUT`] after the relay's keepalive had
+/// started on it.  Retryable: the path is dead, not the device.
+pub const DEVICE_SOCKET_SILENT_SCOPE: &str = "device socket receive deadline";
+
 /// `Transport` scope of a `STREAM_FORGET` whose terminal proof was still
 /// waiting for the relay's final data-channel ACK when its bounded
 /// revalidation window ended (task row M6-C105). Everything but that ACK
@@ -3183,6 +3197,7 @@ impl ClientError {
                 if *scope == DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE
                     || *scope == RELAY_CERTIFICATE_NOT_CURRENT_SCOPE
                     || *scope == DEVICE_KEY_PROOF_UNEXPECTED_SCOPE
+                    || *scope == DEVICE_SOCKET_SILENT_SCOPE
                     || *scope == STREAM_FORGET_PROOF_SCOPE =>
             {
                 detail.clone()

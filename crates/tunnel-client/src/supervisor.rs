@@ -82,6 +82,37 @@ pub struct SupervisorOptions {
     /// supervisor: end it, as `tunnel-client connect` has published, or
     /// never.
     pub resilience: Resilience,
+    /// The host's way to cut a backoff wait short; [`ReconnectNow::default`]
+    /// for a host that never does.
+    pub reconnect_now: ReconnectNow,
+}
+
+/// A host's "the network is probably back" signal (second E1 review, item
+/// 7): [`ReconnectNow::request`] ends the backoff wait the supervisor is in,
+/// so the next connect attempt starts at once.
+///
+/// **It acts only on a wait in progress.** A request while the supervisor
+/// is connecting, ready or stopping does nothing and is not remembered: an
+/// attempt is already under way, or a session exists and its own receive
+/// deadline is what ends a dead one. It changes no counter either: the
+/// attempt that follows is the one the wait was for, and the next delay is
+/// what it would have been.
+///
+/// The reason it exists is a machine that sleeps: a monotonic clock that
+/// does not advance while suspended (macOS) leaves most of a long backoff
+/// still to wait after the wake.
+#[derive(Clone, Debug, Default)]
+pub struct ReconnectNow {
+    waiting: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl ReconnectNow {
+    /// Cut the current backoff wait short, if there is one.
+    pub fn request(&self) {
+        // `notify_waiters` stores no permit: with no wait in progress this
+        // is dropped, which is the contract above.
+        self.waiting.notify_waiters();
+    }
 }
 
 /// How the supervisor treats a failure that can be transient or caused by
@@ -409,6 +440,7 @@ where
         offline_stop,
         owner_busy_startup_grace,
         resilience,
+        reconnect_now,
     } = options;
     let mut publisher = SupervisorPublisher::start(&config, ipc, observer)?;
     let mut stop = Stops {
@@ -423,7 +455,7 @@ where
                 &mut stop,
                 &mut publisher,
                 observer,
-                (!reconnect, offline_stop),
+                (!reconnect, offline_stop, &reconnect_now),
                 Tolerance {
                     owner_busy_startup_grace,
                     resilience,
@@ -1563,6 +1595,35 @@ fn interrupted_during_backoff(
     }
 }
 
+/// The process-wide count of sockets ended by the receive deadline: a
+/// session's own count dies with it, and the timeout that ends a session is
+/// exactly the one a host wants to still see afterwards.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ReceiveTimeouts {
+    ended_sessions: u64,
+    last_session: u64,
+}
+
+impl ReceiveTimeouts {
+    fn observe(&mut self, event: &SupervisorEvent) {
+        match event {
+            SupervisorEvent::SessionSnapshot(session) => {
+                self.last_session = session.socket_receive_timeouts;
+            }
+            // The next attempt: whatever the last session counted is final.
+            SupervisorEvent::ConnectStarted => {
+                self.ended_sessions = self.total();
+                self.last_session = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn total(self) -> u64 {
+        self.ended_sessions.saturating_add(self.last_session)
+    }
+}
+
 /// The supervisor's side of the local status IPC (M6-06): the snapshot it
 /// publishes and the server task answering `status` and `doctor`.
 struct SupervisorPublisher {
@@ -1571,6 +1632,9 @@ struct SupervisorPublisher {
     /// `retry_delay_ms` and `session` are projected from.
     phase: SupervisorPhase,
     server: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
+    /// Receive-deadline timeouts of the sessions that have ended, and of the
+    /// one last reported: their sum is the snapshot's cumulative count.
+    receive_timeouts: ReceiveTimeouts,
     /// `disconnect` requests (M0-03), until `run` merges them into the
     /// stop requests.
     disconnect: Option<tokio::sync::mpsc::Receiver<()>>,
@@ -1660,6 +1724,7 @@ impl SupervisorPublisher {
             status,
             phase,
             server,
+            receive_timeouts: ReceiveTimeouts::default(),
             disconnect,
             _lock: lock,
         })
@@ -1675,12 +1740,15 @@ impl SupervisorPublisher {
         event: SupervisorEvent,
         change: impl FnOnce(&mut crate::supervisor_ipc::SupervisorStatus),
     ) {
+        self.receive_timeouts.observe(&event);
+        let receive_timeouts = self.receive_timeouts.total();
         match self.phase.clone().on_event(event) {
             Ok(phase) => {
                 self.phase = phase;
                 let phase = &self.phase;
                 self.status.send_modify(|status| {
                     phase.project(status);
+                    status.socket_receive_timeouts = receive_timeouts;
                     change(status);
                 });
             }
@@ -1789,7 +1857,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
     stop: &mut Stops<'_, S>,
     publisher: &mut SupervisorPublisher,
     observer: &mut O,
-    (no_reconnect, offline_stop): (bool, OfflineStop),
+    (no_reconnect, offline_stop, reconnect_now): (bool, OfflineStop, &ReconnectNow),
     tolerance: Tolerance,
     cua_opt_in: bool,
 ) -> Result<(), SupervisorError> {
@@ -1875,6 +1943,11 @@ async fn run_supervised<S: StopSource, O: Observer>(
         });
         // The wait races the stop request, `biased` toward it: a process
         // sleeping in backoff exits on the first signal, not after the delay.
+        // The host's `ReconnectNow` ends it early and changes nothing else.
+        let woken = reconnect_now.waiting.notified();
+        tokio::pin!(woken);
+        // Registered now, so a request from here on is not missed.
+        woken.as_mut().enable();
         tokio::select! {
             biased;
             signal = stop.recv() => {
@@ -1887,6 +1960,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
                 );
             }
             () = tokio::time::sleep(delay) => {}
+            () = &mut woken => {}
         }
         observer.event(Event::Reconnecting {
             attempt,
@@ -2888,7 +2962,7 @@ mod tests {
                 r#""certificate_expires_at_unix":null,"rotation_policy":{"interval_seconds":0,"#,
                 r#""handshake_timeout_seconds":0,"overlap_seconds":0},"exports":[],"#,
                 r#""session":null,"ipc":{"requests_served":0,"peers_refused":0,"#,
-                r#""bad_requests":0,"disconnects_requested":0}}"#
+                r#""bad_requests":0,"disconnects_requested":0},"socket_receive_timeouts":0}"#
             )
         );
     }
@@ -3796,6 +3870,56 @@ mod tests {
             panic!("not retried");
         };
         assert_eq!(delay, std::time::Duration::from_millis(500));
+    }
+
+    /// Second E1 review, item 7: `ReconnectNow` ends a wait in progress and
+    /// nothing else -- a request made while nothing waits is not kept for
+    /// the next backoff.
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_now_wakes_a_wait_in_progress_and_is_not_remembered() {
+        let host = ReconnectNow::default();
+        // Nothing waits: dropped.
+        host.request();
+        let woken = host.waiting.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3600), &mut woken)
+                .await
+                .is_err(),
+            "a request before the wait began must not end it"
+        );
+        host.clone().request();
+        tokio::time::timeout(std::time::Duration::from_millis(1), &mut woken)
+            .await
+            .expect("a request during the wait ends it");
+    }
+
+    /// The snapshot's cumulative receive-timeout count outlives the session
+    /// that counted it.
+    #[test]
+    fn receive_timeouts_accumulate_across_sessions() {
+        let snapshot = |count| {
+            SupervisorEvent::SessionSnapshot(Box::new(crate::supervisor_ipc::SessionStatus {
+                socket_receive_timeouts: count,
+                ..Default::default()
+            }))
+        };
+        let mut timeouts = ReceiveTimeouts::default();
+        timeouts.observe(&SupervisorEvent::ConnectStarted);
+        timeouts.observe(&snapshot(0));
+        timeouts.observe(&snapshot(1));
+        timeouts.observe(&snapshot(2));
+        assert_eq!(timeouts.total(), 2, "a session's count is not added twice");
+        timeouts.observe(&SupervisorEvent::BackoffStarted {
+            attempt: 1,
+            delay_ms: 1,
+        });
+        assert_eq!(timeouts.total(), 2);
+        timeouts.observe(&SupervisorEvent::ConnectStarted);
+        assert_eq!(timeouts.total(), 2, "kept once the session is gone");
+        timeouts.observe(&snapshot(1));
+        assert_eq!(timeouts.total(), 3);
     }
 
     #[test]
