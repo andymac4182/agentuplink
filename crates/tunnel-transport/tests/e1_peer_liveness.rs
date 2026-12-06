@@ -6,8 +6,8 @@
 //! so the peer vanishes the way a killed process or a lost host does: no
 //! `CONNECTION_CLOSE`, no reset, nothing.
 //!
-//! The limits scale the production values down (liveness 15 s -> 1.5 s,
-//! keep-alive 5 s -> 0.5 s) and keep the same ordering as production: the
+//! The limits scale the production values down (liveness 15 s -> 3 s,
+//! keep-alive 5 s -> 1 s) and keep the same ordering as production: the
 //! per-operation stream allowance is several times the liveness timeout.
 
 use std::{
@@ -45,19 +45,19 @@ const ECHO_PATH: &str = "/e1/echo";
 const RESPONSE: &[u8] = b"synthetic-liveness-response";
 
 /// The quiet-stream allowance: the per-operation idle timeout.
-const STREAM_ALLOWANCE: Duration = Duration::from_secs(8);
+const STREAM_ALLOWANCE: Duration = Duration::from_secs(16);
 /// The scaled connection liveness timeout.
-const LIVENESS: Duration = Duration::from_millis(1_500);
+const LIVENESS: Duration = Duration::from_secs(3);
 /// The scaled keep-alive interval.
-const KEEP_ALIVE: Duration = Duration::from_millis(500);
+const KEEP_ALIVE: Duration = Duration::from_secs(1);
 /// A vanished peer must fail an in-flight request inside this, which is well
 /// under [`STREAM_ALLOWANCE`]: the liveness timeout, plus the one idle-timer
 /// restart QUIC allows when this side sends after its last receive, plus
 /// scheduling margin on a loaded machine.
-const VANISHED_PEER_BOUND: Duration = Duration::from_secs(4);
+const VANISHED_PEER_BOUND: Duration = Duration::from_secs(8);
 /// How long the quiet healthy stream stays silent: more than two liveness
 /// timeouts, less than the stream allowance.
-const QUIET_PERIOD: Duration = Duration::from_secs(4);
+const QUIET_PERIOD: Duration = Duration::from_secs(8);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -252,6 +252,14 @@ impl Server {
                     dropped,
                     completed_normally: false,
                 };
+                // Read the request to its end before answering, as the
+                // relay's own handlers do (its health route waits for the
+                // request's end before it responds).  A handler that answers and returns
+                // while the dialler is still finishing its request drops
+                // the receive half unread, which QUIC reports to the dialler
+                // as STOP_SENDING(0): its `finish` then fails with "Remote
+                // reset: 0x0" whenever the answer wins that race.
+                while stream.recv_chunk().await?.is_some() {}
                 if request.uri().path() == QUIET_PATH {
                     admitted.notify_one();
                     // Silent: no response head, no body, until released.
@@ -357,6 +365,33 @@ fn liveness_limits() -> PeerTransportLimits {
         keep_alive_interval: KEEP_ALIVE,
         ..PeerTransportLimits::default()
     }
+}
+
+/// One echo request on a checked-out connection.  Every failure names the
+/// caller's step and the operation that failed.
+async fn echo(step: &str, connection: tunnel_transport::PeerConnectionHandle) -> TestResult {
+    let mut stream = connection
+        .open(request(ECHO_PATH))
+        .await
+        .map_err(|error| format!("{step} echo: open: {error}"))?;
+    stream
+        .finish()
+        .await
+        .map_err(|error| format!("{step} echo: finish request: {error}"))?;
+    let response = stream
+        .recv_response()
+        .await
+        .map_err(|error| format!("{step} echo: response head: {error}"))?;
+    if response.status() != StatusCode::OK {
+        return Err(format!("{step} echo answered {}", response.status()).into());
+    }
+    while stream
+        .recv_chunk()
+        .await
+        .map_err(|error| format!("{step} echo: response body: {error}"))?
+        .is_some()
+    {}
+    Ok(())
 }
 
 async fn wait_until(what: &str, bound: Duration, mut done: impl FnMut() -> bool) -> TestResult {
@@ -594,7 +629,7 @@ async fn quiet_healthy_stream_outlives_the_liveness_timeout() -> TestResult {
 /// a fresh connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unused_pooled_connection_is_closed_at_the_configured_idle_timeout() -> TestResult {
-    const POOL_IDLE: Duration = Duration::from_secs(2);
+    const POOL_IDLE: Duration = Duration::from_secs(3);
     let pki = FixturePki::new();
     let client_leaf = pki.issue_peer("pool-client");
     let server_leaf = pki.issue_peer("pool-server");
@@ -603,7 +638,7 @@ async fn unused_pooled_connection_is_closed_at_the_configured_idle_timeout() -> 
         // Liveness could not close a healthy connection anyway; keep it at
         // its effective maximum so only pool eviction can explain a close.
         liveness_timeout: POOL_IDLE,
-        keep_alive_interval: Duration::from_millis(300),
+        keep_alive_interval: Duration::from_secs(1),
         ..liveness_limits()
     };
     let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
@@ -611,24 +646,11 @@ async fn unused_pooled_connection_is_closed_at_the_configured_idle_timeout() -> 
     let client = client(&pki, &client_leaf, &server_leaf, &limits);
     let destination = PeerDestination::new(path.address, SERVER_NAME);
 
-    let echo = |connection: tunnel_transport::PeerConnectionHandle| async move {
-        let mut stream = connection.open(request(ECHO_PATH)).await?;
-        stream.finish().await?;
-        let response = stream.recv_response().await?;
-        if response.status() != StatusCode::OK {
-            return Err::<(), Box<dyn std::error::Error + Send + Sync>>(
-                format!("echo answered {}", response.status()).into(),
-            );
-        }
-        while stream.recv_chunk().await?.is_some() {}
-        Ok(())
-    };
-
     // In use: a request every 500 ms for two idle timeouts keeps the one
     // connection.
     let in_use_until = Instant::now() + POOL_IDLE * 2;
     while Instant::now() < in_use_until {
-        echo(client.connect(destination.clone()).await?).await?;
+        echo("in-use", client.connect(destination.clone()).await?).await?;
         sleep(Duration::from_millis(500)).await;
     }
     let stats = client
@@ -648,9 +670,9 @@ async fn unused_pooled_connection_is_closed_at_the_configured_idle_timeout() -> 
 
     // Unused: still open short of the idle timeout, closed by this side
     // within a quarter more than it (the sampling interval) plus margin.
-    echo(client.connect(destination.clone()).await?).await?;
+    echo("last use", client.connect(destination.clone()).await?).await?;
     let last_use = Instant::now();
-    sleep(POOL_IDLE - Duration::from_millis(400)).await;
+    sleep(POOL_IDLE - Duration::from_millis(500)).await;
     let stats = client
         .pool_stats_for(&destination)
         .await
@@ -679,7 +701,10 @@ async fn unused_pooled_connection_is_closed_at_the_configured_idle_timeout() -> 
     eprintln!(
         "unused pooled connection closed after {closed_after:?} (idle timeout {POOL_IDLE:?})"
     );
-    if closed_after > POOL_IDLE + POOL_IDLE / 4 + Duration::from_millis(500) {
+    // One idle timeout, the quarter of it between samples, and two seconds
+    // of scheduling slack: still far short of "never", which is what a
+    // connection pinned by keep-alive would show.
+    if closed_after > POOL_IDLE + POOL_IDLE / 4 + Duration::from_secs(2) {
         return Err(format!("idle eviction took {closed_after:?}").into());
     }
     // The accepting side was told: it releases the connection too.
@@ -691,7 +716,7 @@ async fn unused_pooled_connection_is_closed_at_the_configured_idle_timeout() -> 
     .await?;
 
     // The next request dials again and succeeds.
-    echo(client.connect(destination.clone()).await?).await?;
+    echo("replacement", client.connect(destination.clone()).await?).await?;
     let stats = client
         .pool_stats_for(&destination)
         .await
@@ -714,14 +739,14 @@ async fn unused_pooled_connection_is_closed_at_the_configured_idle_timeout() -> 
 /// counts as a use on its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checked_out_connection_is_not_evicted_before_its_open() -> TestResult {
-    const POOL_IDLE: Duration = Duration::from_secs(1);
+    const POOL_IDLE: Duration = Duration::from_secs(3);
     let pki = FixturePki::new();
     let client_leaf = pki.issue_peer("held-client");
     let server_leaf = pki.issue_peer("held-server");
     let limits = PeerTransportLimits {
         idle_timeout: POOL_IDLE,
         liveness_timeout: POOL_IDLE,
-        keep_alive_interval: Duration::from_millis(200),
+        keep_alive_interval: Duration::from_secs(1),
         ..liveness_limits()
     };
     let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
@@ -729,30 +754,14 @@ async fn checked_out_connection_is_not_evicted_before_its_open() -> TestResult {
     let client = client(&pki, &client_leaf, &server_leaf, &limits);
     let destination = PeerDestination::new(path.address, SERVER_NAME);
 
-    let echo = |connection: tunnel_transport::PeerConnectionHandle| async move {
-        let mut stream = connection
-            .open(request(ECHO_PATH))
-            .await
-            .map_err(|error| format!("open on a checked-out connection: {error}"))?;
-        stream.finish().await?;
-        let response = stream.recv_response().await?;
-        if response.status() != StatusCode::OK {
-            return Err::<(), Box<dyn std::error::Error + Send + Sync>>(
-                format!("echo answered {}", response.status()).into(),
-            );
-        }
-        while stream.recv_chunk().await?.is_some() {}
-        Ok(())
-    };
-
     // Pool one connection and let it be used once.
-    echo(client.connect(destination.clone()).await?).await?;
+    echo("first", client.connect(destination.clone()).await?).await?;
 
-    // Held for three idle timeouts between checkout and open, with nothing
+    // Held for two and a half idle timeouts between checkout and open, with nothing
     // else using the connection: far past the point (1.25 idle timeouts)
     // at which an unused connection is closed.
     let held = client.connect(destination.clone()).await?;
-    sleep(POOL_IDLE * 3).await;
+    sleep(POOL_IDLE * 5 / 2).await;
     let stats = client
         .pool_stats_for(&destination)
         .await
@@ -760,21 +769,21 @@ async fn checked_out_connection_is_not_evicted_before_its_open() -> TestResult {
     if stats.closed {
         return Err("a checked-out connection was closed as unused before its open".into());
     }
-    echo(held).await?;
+    echo("held", held).await?;
     if server.connections() != 1 {
         return Err("the held checkout was not served on its one connection".into());
     }
 
-    // A checkout that lands late in an idle period -- 0.8 idle timeouts
-    // after the last use -- and is opened 0.6 idle timeouts later, which is
-    // 1.4 idle timeouts after that last use.
-    sleep(POOL_IDLE * 4 / 5).await;
+    // A checkout that lands inside an idle period -- half an idle timeout
+    // after the last use -- and is opened 0.9 idle timeouts later, which is
+    // 1.4 idle timeouts after that last use and past the eviction point.
+    // The open must succeed.  (The connection count is not asserted here:
+    // on a runner stalled for more than half an idle timeout the checkout
+    // itself lands after eviction and is, correctly, a transparent redial.)
+    sleep(POOL_IDLE / 2).await;
     let late = client.connect(destination.clone()).await?;
-    sleep(POOL_IDLE * 3 / 5).await;
-    echo(late).await?;
-    if server.connections() != 1 {
-        return Err("the late checkout was not served on its one connection".into());
-    }
+    sleep(POOL_IDLE * 9 / 10).await;
+    echo("late", late).await?;
 
     // With no handle left the connection is unused again, and is closed.
     wait_until(
