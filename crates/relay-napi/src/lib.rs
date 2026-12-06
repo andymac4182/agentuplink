@@ -32,7 +32,10 @@ use std::{
     io,
     path::PathBuf,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -66,6 +69,28 @@ const READ_WINDOW_CHUNKS: usize = 2;
 const WRITE_QUEUE_CHUNKS: usize = 4;
 /// Request body chunks queued before `tryWriteBody` refuses.
 const BODY_QUEUE_CHUNKS: usize = 8;
+
+/// Halves of upgrade streams still held: the relay's end of each stream and
+/// the task delivering to the host.  Zero when every stream is released.
+static LIVE_STREAM_PARTS: AtomicUsize = AtomicUsize::new(0);
+/// Plain requests whose task is still running.
+static LIVE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one live thing in a gauge for as long as it exists.
+struct Live(&'static AtomicUsize);
+
+impl Live {
+    fn new(gauge: &'static AtomicUsize) -> Self {
+        gauge.fetch_add(1, Ordering::Relaxed);
+        Self(gauge)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 fn failed(message: impl std::fmt::Display) -> Error {
     Error::new(Status::GenericFailure, message.to_string())
@@ -239,6 +264,7 @@ fn open_request(router: axum::Router, head: &RequestHead) -> Result<RelayRequest
     let (commands, mut reads) = mpsc::channel::<ReadBody>(1);
     let (abort, mut aborted) = watch::channel(false);
     spawn(async move {
+        let _live = Live::new(&LIVE_REQUESTS);
         // Resolves when the host aborted, or dropped every handle.
         let abandoned = async move {
             let _ = aborted.wait_for(|aborted| *aborted).await;
@@ -447,6 +473,7 @@ struct FromHost {
     ended: bool,
     /// Resolves when the host closed the stream or dropped its handle.
     closed: Pin<Box<dyn Future<Output = ()> + Send>>,
+    _live: Live,
 }
 
 impl AsyncRead for FromHost {
@@ -501,6 +528,7 @@ where
             closed: Box::pin(async move {
                 let _ = host_closed.wait_for(|closed| *closed).await;
             }),
+            _live: Live::new(&LIVE_STREAM_PARTS),
         },
         to_host,
     );
@@ -525,6 +553,7 @@ async fn deliver(
     credits: Arc<Semaphore>,
     mut closed: watch::Receiver<bool>,
 ) {
+    let _live = Live::new(&LIVE_STREAM_PARTS);
     // Resolves when the host closed the stream or dropped its handle;
     // returning then drops the read half, which fails the relay's writes.
     let closed = async move {

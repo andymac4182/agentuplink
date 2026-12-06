@@ -89,6 +89,29 @@ async fn echo(body: Body) -> Response {
     })))
 }
 
+/// An early refusal: answers without reading the request body, as the relay
+/// does before authentication.  `stream` sends the body in chunks instead of
+/// whole with the head.
+async fn early(Query(query): Query<Early>) -> Response {
+    let body = if query.stream.unwrap_or(false) {
+        Body::from_stream(chunks(query.bytes, 16 * 1024).map(Ok::<_, std::convert::Infallible>))
+    } else {
+        Body::from(vec![0x5a_u8; usize::try_from(query.bytes).unwrap_or(0)])
+    };
+    Response::builder()
+        .status(401)
+        .header("www-authenticate", "Bearer realm=\"bench\"")
+        .header("content-length", query.bytes)
+        .body(body)
+        .unwrap_or_default()
+}
+
+#[derive(serde::Deserialize)]
+struct Early {
+    bytes: u64,
+    stream: Option<bool>,
+}
+
 /// Holds the request body unread until the host gives up.
 async fn stall(body: Body) -> &'static str {
     std::future::pending::<()>().await;
@@ -156,6 +179,7 @@ fn router() -> Router {
         .route("/sink", post(sink))
         .route("/echo", post(echo))
         .route("/stall", post(stall))
+        .route("/early", post(early))
         .route("/ws-echo", get(ws_echo))
         .route("/ws-sink", get(ws_sink))
         .route("/ws-source", get(ws_source))
@@ -167,6 +191,9 @@ fn router() -> Router {
 pub struct BenchRelay {
     router: Router,
     cancel: CancellationToken,
+    /// 0: serve; 1: refuse streams as at the connection limit; 2: as when
+    /// shutting down.
+    refuse: std::sync::atomic::AtomicU8,
 }
 
 #[napi]
@@ -174,16 +201,21 @@ pub fn start_bench_relay() -> BenchRelay {
     BenchRelay {
         router: router(),
         cancel: CancellationToken::new(),
+        refuse: std::sync::atomic::AtomicU8::new(0),
     }
 }
 
-/// `[produced, consumed]` byte counts of the benchmark routes.
+/// `[produced, consumed, liveStreamParts, liveRequests]`: byte counts of the
+/// benchmark routes, then what the addon still holds (two parts per open
+/// upgrade stream, one task per plain request in flight).
 #[napi]
 #[allow(clippy::cast_precision_loss)]
 pub fn bench_counters() -> Vec<f64> {
     vec![
         PRODUCED.load(Ordering::Relaxed) as f64,
         CONSUMED.load(Ordering::Relaxed) as f64,
+        crate::LIVE_STREAM_PARTS.load(Ordering::Relaxed) as f64,
+        crate::LIVE_REQUESTS.load(Ordering::Relaxed) as f64,
     ]
 }
 
@@ -198,16 +230,42 @@ impl BenchRelay {
     pub fn connect(&self, on_data: ThreadsafeFunction<Option<Buffer>>) -> RelayStream {
         let router = self.router.clone();
         let cancel = self.cancel.child_token();
+        let refuse = self.refuse.load(Ordering::Relaxed);
         open_stream(on_data, move |relay| async move {
-            let _ = tunnel_transport::serve_io(
+            if refuse != 0 {
+                return;
+            }
+            // One request per stream, as `EmbeddedIngress::serve_io`.
+            let _ = tunnel_transport::serve_io_with_options(
                 relay,
                 router,
                 None,
                 cancel,
                 ListenerTimeouts::default(),
+                tunnel_transport::ServeIoOptions {
+                    single_request: true,
+                },
             )
             .await;
         })
+    }
+
+    /// Refuse the streams opened from now on: `"limit"` as at the connection
+    /// limit, `"shutdown"` as when shutting down, anything else serves.
+    #[napi]
+    pub fn refuse_streams(&self, kind: String) {
+        let refuse = match kind.as_str() {
+            "limit" => 1,
+            "shutdown" => 2,
+            _ => 0,
+        };
+        self.refuse.store(refuse, Ordering::Relaxed);
+    }
+
+    /// What a failing relay task does: cancel the relay from inside.
+    #[napi]
+    pub fn stop_itself(&self, _reason: String) {
+        self.cancel.cancel();
     }
 
     #[napi]
