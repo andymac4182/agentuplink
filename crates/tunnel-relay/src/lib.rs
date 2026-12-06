@@ -85,8 +85,8 @@ pub use peer_fault_diagnostics::{
     TaskClosureCause, TaskClosureEventSnapshot, TaskClosureScope, TaskClosureStage,
 };
 pub use peer_runtime::peer_readiness::{
-    ABSENT_PEER_CONFIRMATIONS, PeerListenerState, PeerProbeState, PeerReadiness,
-    PeerReadinessError, PeerReadinessSnapshot, PeerRouteReadiness, PeerRouteTarget,
+    ABSENT_PEER_CONFIRMATIONS, PEER_PROBE_TIMEOUT, PeerListenerState, PeerProbeState,
+    PeerReadiness, PeerReadinessError, PeerReadinessSnapshot, PeerRouteReadiness, PeerRouteTarget,
 };
 pub use peer_runtime::{
     InboundPeerRequest, PeerBindingProvider, PeerIngressHandler, PeerOpenDiagnosticStage,
