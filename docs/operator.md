@@ -1098,8 +1098,10 @@ that `class`, at `warn`. Before M6-C67 such a relay answered `200` on
 builds without that fix still do. Measured locally with the shipped binaries
 and a Redis container paused, stopped, restarted and replaced by an empty
 one (`scripts/m6-redis-restart-verify.sh`). A cluster relay
-is ready only while its membership is current, its required peer routes are
-probed reachable, it has capacity, **and its set of approved peer keys is not
+is ready only while its membership is current, each required peer route is
+probed reachable or its peer is confirmed stopped by a lapsed liveness beacon
+(E1-14; see [cluster.md](cluster.md#relay-liveness-beacon-and-the-absent-peer-excuse)),
+it has capacity, **and its set of approved peer keys is not
 empty** (M7-C89). Before M7-C89, a relay whose membership went unready had the
 set emptied and already reported `unready`; the fault was on **recovery**: when
 membership returned to ready, nothing republished the set until the next peer
