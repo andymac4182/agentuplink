@@ -102,9 +102,11 @@ const FAIL_CLOSED_BOUND: Duration = Duration::from_secs(14);
 /// with margin for scheduling on a loaded host.
 const ABSENT_PEER_BOUND: Duration = Duration::from_secs(50);
 /// Case 5: the longest a request already riding the pooled peer connection
-/// to a killed owner may wait for its typed answer: the peer transport idle
-/// timeout (60 s by default) with margin.
-const IN_WINDOW_BOUND: Duration = Duration::from_secs(70);
+/// to a killed owner may wait for its typed answer (E1-23): the peer
+/// connection liveness timeout (15 s, kept honest by QUIC keep-alive every
+/// 5 s), with margin for scheduling on a loaded host.  It was the peer idle
+/// timeout, 60 s, before E1-23.
+const IN_WINDOW_BOUND: Duration = Duration::from_secs(22);
 /// Case 5: the excuse can never come sooner than this after a kill.  The
 /// beacon is refreshed every 5 s and lives 15 s, so it outlives its writer
 /// by at least 10 s, and a second confirming pass is at least 5 s later.
@@ -1575,10 +1577,10 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
     let killed_at = Instant::now();
     // Measurement: a consumer request issued at once, before the survivors'
     // next refresh pass has noticed anything.  It rides the pooled peer
-    // connection to the dead owner and is bounded by the peer transport's
-    // idle timeout (`cluster.peer_idle_timeout_seconds`, 60 s by default),
-    // which is longer than this proxy's stream idle timeout, so it is sent
-    // straight to the host, not through Envoy.
+    // connection to the dead owner and is bounded by the peer connection
+    // liveness timeout (15 s, E1-23), which is not safely under this proxy's
+    // 15 s stream idle timeout, so it is sent straight to the host, not
+    // through Envoy.
     let in_window = tokio::spawn(direct_echo(
         deployment.hosts[survivors[0]].port,
         format!(
@@ -1671,10 +1673,15 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
         "e1: case 5 request issued at the kill, before any refresh pass: {window_status} {} after {window_elapsed:?}",
         window_body.trim()
     );
+    // The request left this relay, so its outcome is unknown; and the dead
+    // connection is noticed by liveness, not by the 60 s stream allowance.
     require(
-        window_status == 503 && window_elapsed < IN_WINDOW_BOUND,
+        window_status == 503
+            && window_body.contains("\"PEER_UNAVAILABLE\"")
+            && window_body.contains("\"unknown\"")
+            && window_elapsed < IN_WINDOW_BOUND,
         format!(
-            "a request issued as the owner was killed answered {window_status} after {window_elapsed:?}: {window_body}"
+            "a request issued as the owner was killed answered {window_status} after {window_elapsed:?} (bound {IN_WINDOW_BOUND:?}): {window_body}"
         ),
     )?;
     let while_down: Vec<Value> = deployment.device_events().split_off(kill_from);
