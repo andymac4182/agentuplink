@@ -139,9 +139,8 @@ pub struct RequestHead {
     /// The request target as received: path and query, including the path
     /// prefix the relay is configured under.
     pub target: String,
-    /// Names and values alternating, in the order received (Node's
-    /// `rawHeaders`).
-    pub headers: Vec<String>,
+    /// `[name, value]` pairs in the order received.
+    pub headers: Vec<Vec<String>>,
 }
 
 /// The relay's answer: the response head and, when the relay had it ready
@@ -149,8 +148,8 @@ pub struct RequestHead {
 #[napi(object)]
 pub struct ResponseHead {
     pub status: u16,
-    /// Names and values alternating.
-    pub headers: Vec<String>,
+    /// `[name, value]` pairs.
+    pub headers: Vec<Vec<String>>,
     /// The first body chunk, when it was ready with the head.
     pub body: Option<Buffer>,
     /// The body is complete: there is nothing to read.
@@ -160,7 +159,7 @@ pub struct ResponseHead {
 #[derive(Clone)]
 struct Answer {
     status: u16,
-    headers: Vec<String>,
+    headers: Vec<Vec<String>>,
     body: Option<Bytes>,
     ended: bool,
 }
@@ -207,14 +206,11 @@ fn open_request(router: axum::Router, head: &RequestHead) -> Result<RelayRequest
     let mut builder = http::Request::builder()
         .method(head.method.as_str())
         .uri(head.target.as_str());
-    let mut pairs = head.headers.chunks_exact(2);
-    for pair in &mut pairs {
-        if let [name, value] = pair {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-    }
-    if !pairs.remainder().is_empty() {
-        return Err(failed("headers are names and values alternating"));
+    for pair in &head.headers {
+        let [name, value] = pair.as_slice() else {
+            return Err(failed("each header is a [name, value] pair"));
+        };
+        builder = builder.header(name.as_str(), value.as_str());
     }
     let (body, chunks) = mpsc::channel::<BodyItem>(BODY_QUEUE_CHUNKS);
     let request = builder
@@ -270,11 +266,16 @@ fn open_request(router: axum::Router, head: &RequestHead) -> Result<RelayRequest
             Some(None) => ended = true,
             None => {}
         }
-        let mut headers = Vec::with_capacity(parts.headers.len() * 2);
-        for (name, value) in &parts.headers {
-            headers.push(name.as_str().to_owned());
-            headers.push(String::from_utf8_lossy(value.as_bytes()).into_owned());
-        }
+        let headers = parts
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                vec![
+                    name.as_str().to_owned(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                ]
+            })
+            .collect();
         let _ = answer.send(Some(Answer {
             status: parts.status.as_u16(),
             headers,

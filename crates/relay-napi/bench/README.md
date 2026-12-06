@@ -21,6 +21,26 @@ Node built-ins only. The load generator is a child process on the same machine, 
 
 One row per scenario: the median of the rounds, the lowest and highest round, and `serverCpu`, the server process's CPU time (all threads) per unit of work. Rounds are interleaved across scenarios. On a busy machine compare `serverCpu` first: it moves much less than wall-clock rates do. Compare two builds in the same session, alternating them, and treat a difference smaller than the min–max spread as noise.
 
+The `floor:` rows never reach the addon: the same server answers a small request, or echoes the socket's bytes, in Node alone. The distance from a row to its floor is what the addon and the relay's HTTP stack add.
+
+## Recorded
+
+2026-12-06, macOS arm64 (10 cores, load average 13 to 24 from unrelated builds), Node 26.14.0, three alternated sessions of `--runs 3 --seconds 2` per build; median of the session medians, server CPU per unit of work, lowest to highest session in brackets.
+
+| Scenario | Before | After | Floor |
+|---|---|---|---|
+| http small GET, per 1000 requests | 146 ms [142..151] | 81 ms [71..93] | 20 to 24 ms |
+| http upload, per GiB | 898 ms [890..964] | 569 ms [475..585] | |
+| http download, per GiB | 1142 ms [1083..1144] | 951 ms [876..984] | |
+| ws echo, 64 KiB frames, per GiB each way | 2059 ms [1980..2223] | 1179 ms [1081..1233] | 524 to 538 ms |
+| ws echo, 4 KiB frames, per GiB each way | 3436 ms [3432..3958] | 2858 ms [2711..2875] | |
+| ws upload, 64 KiB frames, per GiB | 1065 ms [1049..1077] | 569 ms [511..647] | |
+| ws download, 64 KiB frames, per GiB | 1253 ms [1166..1320] | 562 ms [526..629] | |
+| ws small frames on 32 sockets, per 1000 messages | 52 ms [52..53] | 27 ms [26..30] | 10 ms |
+| ws round trip of a 64 B frame, median | 69 us [58..72] | 55 us [52..55] | 35 us |
+
+"Before" is the addon at commit `2fd0062c` (a promise per chunk in each direction, a 64 KiB stream buffer); "after" is the commit that added this table. http echo did not move outside its spread (1700 ms against 1617 ms per GiB).
+
 ## Checks
 
 Before the timings, an HTTP echo and WebSocket echoes at every frame-length encoding must return the bytes sent.

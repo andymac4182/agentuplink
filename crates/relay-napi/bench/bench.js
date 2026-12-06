@@ -85,9 +85,25 @@ function sample() {
   })
 }
 
+// What a consumer's API call carries: a bearer token and a browser's usual
+// headers.  Synthetic values.
+const HEADERS = {
+  authorization: `Bearer ${'synthetic-token.'.repeat(48)}`,
+  accept: 'application/json',
+  'accept-encoding': 'gzip, deflate, br',
+  'accept-language': 'en-GB,en;q=0.9',
+  'cache-control': 'no-cache',
+  origin: 'https://app.example.test',
+  referer: 'https://app.example.test/devices',
+  'user-agent': 'relay-napi-bench/1 (synthetic)',
+  'x-request-id': '00000000-0000-4000-8000-000000000000',
+  'x-forwarded-for': '192.0.2.1',
+  'x-forwarded-proto': 'https',
+}
+
 function httpRequest(agent, method, target, write) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port: PORT, method, path: target, agent }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port: PORT, method, path: target, agent, headers: HEADERS }, (res) => {
       let bytes = 0
       res.on('data', (chunk) => (bytes += chunk.length))
       res.on('end', () => resolve({ status: res.statusCode, bytes }))

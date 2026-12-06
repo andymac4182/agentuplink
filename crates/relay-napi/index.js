@@ -14,16 +14,12 @@ const native = require(process.env.RELAY_NAPI_BINARY || path.join(__dirname, 're
 // Headers that describe the host's own connection, not the request.
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te'])
 
-// Node's `rawHeaders` (names and values alternating) without the hop-by-hop
-// ones; the same array when there is nothing to remove.
-function endToEnd(rawHeaders) {
-  let kept = null
+function headerPairs(rawHeaders, keep) {
+  const pairs = []
   for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
-    if (HOP_BY_HOP.has(rawHeaders[index].toLowerCase())) {
-      if (kept === null) kept = rawHeaders.slice(0, index)
-    } else if (kept !== null) kept.push(rawHeaders[index], rawHeaders[index + 1])
+    if (keep(rawHeaders[index].toLowerCase())) pairs.push([rawHeaders[index], rawHeaders[index + 1]])
   }
-  return kept === null ? rawHeaders : kept
+  return pairs
 }
 
 class EmbeddedRelay {
@@ -45,7 +41,7 @@ class EmbeddedRelay {
     const request = this.relay.request({
       method: req.method,
       target: req.originalUrl || req.url,
-      headers: endToEnd(req.rawHeaders),
+      headers: headerPairs(req.rawHeaders, (name) => !HOP_BY_HOP.has(name)),
     })
     let finished = false
     const abort = () => {
@@ -66,7 +62,7 @@ class EmbeddedRelay {
     })()
     try {
       const head = await request.response()
-      res.writeHead(head.status, head.headers)
+      res.writeHead(head.status, head.headers.flat())
       if (head.ended) {
         // The whole answer is here: head and body leave in one write.
         finished = true
@@ -154,8 +150,7 @@ class EmbeddedRelay {
         }, finish)
       }
       let lines = `${req.method} ${req.originalUrl || req.url} HTTP/1.1\r\n`
-      const headers = req.rawHeaders
-      for (let index = 0; index + 1 < headers.length; index += 2) lines += `${headers[index]}: ${headers[index + 1]}\r\n`
+      for (const [name, value] of headerPairs(req.rawHeaders, () => true)) lines += `${name}: ${value}\r\n`
       forward(Buffer.from(lines + '\r\n', 'latin1'))
       if (head && head.length) forward(head)
       socket.on('error', () => {})
