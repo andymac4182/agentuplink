@@ -8116,15 +8116,13 @@ impl M2Actor {
             };
             let data_url = data_url_for(&control_url);
             // E1-34: a `429` or `503` answer to the upgrade itself is not
-            // the loss of a candidate.  It is redialled inside this attempt's
-            // budget with the same ticket; see `candidate_redial`.
-            let started = tokio::time::Instant::now();
-            let mut redials = 0_u32;
-            let socket = loop {
-                let mut refusal = None;
-                let remaining = dial_timeout.saturating_sub(started.elapsed());
-                let outcome = tokio::time::timeout(
-                    remaining,
+            // the loss of a candidate.  It is redialled with the same ticket
+            // inside the sooner of this attempt's deadline and the ticket's
+            // lifetime; see `candidate_redial`.  Every path that supersedes
+            // the attempt aborts and joins this task first.
+            let socket = candidate_redial::dial(
+                || async {
+                    let mut refusal = None;
                     super::open_socket_noting_refusal(
                         &data_url,
                         tls.clone(),
@@ -8133,32 +8131,15 @@ impl M2Actor {
                         MAX_FRAME_LEN,
                         &cancellation,
                         &mut refusal,
-                    ),
-                )
-                .await;
-                match (outcome, refusal) {
-                    (Ok(Ok(socket)), _) => break Some(socket),
-                    (Ok(Err(_)), Some(refusal)) => {
-                        match candidate_redial::decide(
-                            redials,
-                            refusal,
-                            started.elapsed(),
-                            dial_timeout,
-                            crate::supervisor::jitter_random(),
-                        ) {
-                            candidate_redial::Decision::Redial(wait) => {
-                                redials += 1;
-                                tokio::select! {
-                                    _ = cancellation.cancelled() => break None,
-                                    _ = tokio::time::sleep(wait) => {}
-                                }
-                            }
-                            candidate_redial::Decision::GiveUp => break None,
-                        }
-                    }
-                    _ => break None,
-                }
-            };
+                    )
+                    .await
+                    .map_err(|_| refusal)
+                },
+                dial_timeout,
+                &cancellation,
+                crate::supervisor::jitter_random,
+            )
+            .await;
             let event = match socket {
                 Some(socket) => {
                     let local_addr = super::socket_local_addr(&socket);
