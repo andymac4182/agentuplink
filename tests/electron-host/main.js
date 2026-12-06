@@ -7,24 +7,34 @@
 // only.
 //
 // Environment: USER_DATA_DIR, PROFILE_PATH, DEVICE_CERT_PATH,
-// DEVICE_KEY_PATH, SERVER_CA_PATH, HARD_TIMEOUT_MS.  Nothing in the
+// DEVICE_KEY_PATH, SERVER_CA_PATH, HARD_TIMEOUT_MS, DRIVER_PORT.  Nothing in the
 // environment says where the addon is: the utility process requires
 // `@agentuplink/client-napi`.  START_ON_COMMAND=1 holds the client back
 // until a `start` command, for the test of commands that arrive first.
 //
-// Commands, one per line on stdin: `start`, `status`, `stop`,
-// `reconnect-now` (what `powerMonitor`'s `resume` does), and `quit`, which
-// is `app.quit()`: what the application menu, Cmd-Q or a log-out do.  End
-// of input is `stop` first and a kill two seconds later, so a vanished
-// driver leaves nothing.  `stop`, `quit` and end of input all ask through
-// one guard: the utility process is asked to stop once, whichever came
-// first and however many follow.
+// The driver's channel is a loopback TCP connection to DRIVER_PORT, where
+// the test listens.  Not stdin: Electron on Windows is a GUI-subsystem
+// program, and its main process saw a piped stdin end at once (measured on
+// windows-latest: `close` 2 ms after `ready`, before anything was sent).
+// The connection carries the commands and is the driver's liveness: the
+// operating system closes it when the driver dies, however it dies.
+//
+// Commands, one per line: `start`, `status`, `stop`, `reconnect-now` (what
+// `powerMonitor`'s `resume` does), and `quit`, which is `app.quit()`: what
+// the application menu, Cmd-Q or a log-out do.  A connection that ends,
+// fails or cannot be made is `stop` first and a kill two seconds later, so
+// a vanished driver leaves nothing; the `driver_gone` line says which of
+// those it was.  `stop`, `quit` and a lost driver all ask through one
+// guard: the utility process is asked to stop once, whichever came first
+// and however many follow.
 //
 // Exit codes: 0 the utility process exited 0 after an ordered stop; 4 it
 // exited otherwise; 5 the hard timeout; 6 the driver vanished; 7 another
-// instance already runs for this user-data directory.
+// instance already runs for this user-data directory; 8 an uncaught
+// exception in the main process.
 
 const fs = require('node:fs')
+const net = require('node:net')
 const path = require('node:path')
 const readline = require('node:readline')
 const { app, utilityProcess, powerMonitor, BrowserWindow } = require('electron')
@@ -34,7 +44,35 @@ const env = (name) => {
   if (!value) throw new Error(`${name} is required`)
   return value
 }
-const say = (message) => process.stdout.write(`${JSON.stringify({ at: Date.now(), ...message })}\n`)
+// Never throws: when the driver has died its end of stdout is closed, and
+// a write that threw (or an unhandled `error` on the stream) would stop
+// whatever was about to end this process -- measured: the main process
+// outlived a killed driver until this was guarded.
+process.stdout.on('error', () => {})
+process.stderr.on('error', () => {})
+const say = (message) => {
+  try {
+    process.stdout.write(`${JSON.stringify({ at: Date.now(), ...message })}\n`)
+  } catch {
+    // Nobody is listening; what matters is that the caller goes on.
+  }
+}
+
+// An exception nobody caught: Electron's main process would otherwise show
+// a modal dialog and stay until someone dismissed it (measured: a main
+// process that outlived its killed driver was sitting in that dialog).  A
+// headless fixture says it, leaves a file -- stdout may be what failed --
+// and ends.  Exit code 8.
+process.on('uncaughtException', (error) => {
+  const detail = { message: String(error && error.message), code: error && error.code, stack: String(error && error.stack) }
+  say({ type: 'main_uncaught', ...detail })
+  try {
+    fs.appendFileSync(path.join(env('USER_DATA_DIR'), 'main-uncaught.json'), `${JSON.stringify(detail)}\n`)
+  } catch {
+    // Best effort.
+  }
+  app.exit(8)
+})
 
 // How long an ordered stop may take once the application is quitting; after
 // it the utility process is killed.  The client's own drain is bounded too
@@ -172,23 +210,48 @@ function main() {
       finish(code === 0 ? 0 : 4)
     })
 
-    readline
-      .createInterface({ input: process.stdin })
-      .on('line', (line) => {
-        const command = line.trim()
-        if (command === 'start') start()
-        else if (command === 'status') child.postMessage({ type: command })
-        else if (command === 'stop') stopInOrder()
-        else if (command === 'reconnect-now') reconnectNow('command')
-        else if (command === 'quit') app.quit()
+    // The driver: commands in, and its liveness.  Whatever ends the
+    // connection is said once, with the event and the error that did it.
+    let driverGone = false
+    const driverLost = (reason, error) => {
+      if (driverGone) return
+      driverGone = true
+      say({
+        type: 'driver_gone',
+        reason,
+        code: error ? (error.code ?? null) : null,
+        message: error ? String(error.message) : null,
+        connected: driverConnected,
+        bytesRead: driver.bytesRead,
       })
-      .on('close', () => {
-        say({ type: 'driver_gone' })
-        stopInOrder()
-        setTimeout(() => {
-          if (!childExited) child.kill()
-          finish(6)
-        }, 2000)
-      })
+      stopInOrder()
+      setTimeout(() => {
+        if (!childExited) child.kill()
+        finish(6)
+      }, 2000)
+    }
+    let driverConnected = false
+    const driver = net.connect({ host: '127.0.0.1', port: Number(env('DRIVER_PORT')) })
+    driver.on('connect', () => {
+      driverConnected = true
+      say({ type: 'driver_connected' })
+    })
+    // `error` comes before its `close`; `end` is the driver's own close.
+    driver.on('error', (error) => driverLost('error', error))
+    driver.on('end', () => driverLost('end', null))
+    driver.on('close', (hadError) => driverLost(hadError ? 'close_after_error' : 'close', null))
+    const commands = readline.createInterface({ input: driver })
+    // readline passes its input's `error` on to itself; unheard there it is
+    // an uncaught exception (measured: `read ECONNRESET` when the driver was
+    // killed, which the listener on the socket alone did not stop).
+    commands.on('error', (error) => driverLost('error', error))
+    commands.on('line', (line) => {
+      const command = line.trim()
+      if (command === 'start') start()
+      else if (command === 'status') child.postMessage({ type: command })
+      else if (command === 'stop') stopInOrder()
+      else if (command === 'reconnect-now') reconnectNow('command')
+      else if (command === 'quit') app.quit()
+    })
   })
 }

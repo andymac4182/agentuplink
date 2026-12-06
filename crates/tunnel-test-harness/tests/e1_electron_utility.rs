@@ -99,8 +99,8 @@ use rustix::process::{
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
-    process::{Child, ChildStdin, Command},
+    net::{TcpListener, TcpStream},
+    process::{Child, Command},
     sync::mpsc,
     time::{sleep, timeout},
 };
@@ -601,10 +601,19 @@ struct Electron {
     /// carries; none for a second instance, whose end must not take the
     /// first instance's helpers with it.
     marker: Option<String>,
-    stdin: Option<ChildStdin>,
+    /// Where the main process connects for its commands (`DRIVER_PORT`).
+    /// Not its stdin: on Windows the main process of Electron, a
+    /// GUI-subsystem program, saw a piped stdin end at once.  The connection
+    /// is also how it knows this driver is alive: the listener and the
+    /// connection close when this value is dropped, or the process dies.
+    listener: Option<TcpListener>,
+    /// The main process's connection, once accepted.
+    control: Option<TcpStream>,
     lines: mpsc::UnboundedReceiver<Value>,
     /// Every JSON line taken so far, in order.
     seen: Vec<Value>,
+    /// The tasks that hold the read ends of Electron's stdout and stderr.
+    readers: Vec<tokio::task::JoinHandle<()>>,
     started: Instant,
 }
 
@@ -633,6 +642,13 @@ fn user_data_marker(work: &Path) -> String {
 
 impl Electron {
     fn spawn(application: &Application, work: &Path, launch: Launch) -> Self {
+        // The driver's listener, before the process that connects to it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the driver port");
+        listener
+            .set_nonblocking(true)
+            .expect("a non-blocking listener");
+        let port = listener.local_addr().expect("the driver port").port();
+        let listener = TcpListener::from_std(listener).expect("the driver listener");
         let mut command = Command::new(&application.executable);
         // Extra Chromium switches, for a host with no display; see the top.
         if let Ok(extra) = env::var("E1_ELECTRON_ARGS") {
@@ -655,14 +671,15 @@ impl Electron {
                 "HARD_TIMEOUT_MS",
                 ELECTRON_HARD_TIMEOUT.as_millis().to_string(),
             )
-            .stdin(Stdio::piped())
+            .env("DRIVER_PORT", port.to_string())
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
         let marker = (!launch.second_instance).then(|| user_data_marker(work));
-        Self::start(command, marker)
+        Self::start(command, marker, listener)
     }
 
     /// Write the profile, the credentials and the application under `work`.
@@ -760,14 +777,13 @@ impl Electron {
         }
     }
 
-    fn start(mut command: Command, marker: Option<String>) -> Self {
+    fn start(mut command: Command, marker: Option<String>, listener: TcpListener) -> Self {
         let mut child = command.spawn().expect("start Electron");
         let pid = child.id().expect("Electron's process id");
-        let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("stdout");
         let stderr = child.stderr.take().expect("stderr");
         let (sender, lines) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
+        let output = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 // Chromium may print lines of its own; only ours are JSON.
@@ -778,7 +794,7 @@ impl Electron {
                 }
             }
         });
-        tokio::spawn(async move {
+        let errors = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 eprintln!("[electron stderr] {line}");
@@ -788,9 +804,11 @@ impl Electron {
             child,
             pid,
             marker,
-            stdin,
+            listener: Some(listener),
+            control: None,
             lines,
             seen: Vec::new(),
+            readers: vec![output, errors],
             started: Instant::now(),
         }
     }
@@ -836,13 +854,51 @@ impl Electron {
         line["message"]["event"].clone()
     }
 
+    /// Close the driver's side of the channel, as the death of this
+    /// process would.
+    fn vanish(&mut self) {
+        self.control = None;
+        self.listener = None;
+    }
+
+    /// Close everything this process holds of Electron's, as its death
+    /// would: the channel, and the read ends of Electron's stdout and
+    /// stderr, so that whatever Electron writes from here on fails.
+    async fn die(&mut self) {
+        // A reset, not an orderly close: what the main process reads when
+        // the driver is killed with the connection in use.
+        if let Some(control) = &self.control {
+            control.set_zero_linger().expect("make the close a reset");
+        }
+        self.vanish();
+        for reader in self.readers.drain(..) {
+            reader.abort();
+            // The task, and with it the pipe's read end, is gone once this
+            // returns.
+            let _ = reader.await;
+        }
+    }
+
     async fn command(&mut self, command: &str) {
-        let stdin = self.stdin.as_mut().expect("stdin is open");
-        stdin
+        if self.control.is_none() {
+            let listener = self.listener.as_ref().expect("the driver is still there");
+            let (stream, _) = timeout(STEP, listener.accept())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "the main process did not connect to the driver port within {STEP:?}; seen {:#?}",
+                        self.seen
+                    )
+                })
+                .expect("accept the main process's connection");
+            self.control = Some(stream);
+        }
+        let control = self.control.as_mut().expect("the connection");
+        control
             .write_all(format!("{command}\n").as_bytes())
             .await
             .expect("write the command");
-        stdin.flush().await.expect("flush the command");
+        control.flush().await.expect("flush the command");
     }
 }
 
@@ -950,6 +1006,16 @@ async fn scenario(
     // The status snapshot, asked for from the main process.
     electron.command("status").await;
     let status = electron.utility("status").await;
+    // The command went over the driver's connection, and the main process
+    // said it had it.
+    assert!(
+        electron
+            .seen
+            .iter()
+            .any(|line| line["type"] == "driver_connected"),
+        "the main process never said it reached the driver: {:#?}",
+        electron.seen
+    );
     assert_eq!(status["status"]["state"], "ready", "{status}");
     assert_eq!(status["status"]["sessions"], 1, "{status}");
     assert_eq!(
@@ -1128,7 +1194,13 @@ async fn scenario(
         !electron.seen.iter().any(|line| {
             matches!(
                 line["type"].as_str(),
-                Some("utility_error" | "hard_timeout" | "driver_gone" | "stop_bound_exceeded")
+                Some(
+                    "utility_error"
+                        | "hard_timeout"
+                        | "driver_gone"
+                        | "stop_bound_exceeded"
+                        | "main_uncaught"
+                )
             ) || line["message"]["type"] == "failed"
         }),
         "an unexpected line: {:#?}",
@@ -1234,6 +1306,140 @@ async fn commands_before_start_find_no_client_and_do_not_fail() {
             "nothing failed and the addon was never started: {:#?}",
             electron.seen
         );
+    })
+    .await;
+    drop(electron);
+    outcome.unwrap_or_else(|_| panic!("the scenario did not finish within {SCENARIO_BOUND:?}"));
+    deployment.running.shutdown().await.expect("relay shutdown");
+}
+
+/// The driver's channel is its liveness: when it closes -- as it does when
+/// the driving process dies, however it dies -- the application stops the
+/// client in order and exits by itself, and says why it concluded the
+/// driver was gone.  (The exit is 0 because the ordered stop finished inside
+/// the fixture's two seconds; past them it kills the utility process and
+/// exits 6.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Electron installed in tests/electron-host and a built client-napi; see the top of this file"]
+async fn a_vanished_driver_stops_the_application_in_order() {
+    let _ = (electron_executable(), client_addon());
+    let deployment = deploy().await;
+    let work = tempfile::tempdir().expect("work directory");
+    let work_path = resolved(work.path());
+    let marker = user_data_marker(&work_path);
+    let application = Electron::prepare(&deployment, &work_path, Host::Unpackaged);
+    let mut electron = Electron::spawn(&application, &work_path, Launch::default());
+    let outcome = timeout(SCENARIO_BOUND, async {
+        electron.event("ready").await;
+        // A command first, so the connection is one this driver accepted.
+        electron.command("status").await;
+        electron.utility("status").await;
+        assert!(
+            !processes_naming(&process_table(), &marker).is_empty(),
+            "no running process carries the run's user-data directory"
+        );
+
+        electron.vanish();
+        let gone = electron
+            .wait("driver gone", |line| line["type"] == "driver_gone")
+            .await;
+        assert_eq!(gone["connected"], true, "{gone}");
+        assert!(
+            matches!(gone["reason"].as_str(), Some("end" | "close" | "error")),
+            "{gone}"
+        );
+        let stopped = electron.event("stopped").await;
+        assert_eq!(stopped["request"], "stop request", "{stopped}");
+        let exit = electron
+            .wait("utility exit", |line| line["type"] == "utility_exit")
+            .await;
+        assert_eq!(exit["code"], 0, "{exit}");
+        let status = timeout(STEP, electron.child.wait())
+            .await
+            .expect("Electron exits in time")
+            .expect("Electron's exit status");
+        assert_eq!(status.code(), Some(0), "Electron's exit status: {status:?}");
+        assert!(
+            !electron
+                .seen
+                .iter()
+                .any(|line| line["type"] == "utility_error" || line["type"] == "hard_timeout"),
+            "an unexpected line: {:#?}",
+            electron.seen
+        );
+
+        let deadline = Instant::now() + ORPHAN_BOUND;
+        loop {
+            let named = processes_naming(&process_table(), &marker);
+            let group = process_group_has_members(electron.pid);
+            if named.is_empty() && !group {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "processes left after the driver vanished (process group has members: {group}): {named:#?}"
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    drop(electron);
+    outcome.unwrap_or_else(|_| panic!("the scenario did not finish within {SCENARIO_BOUND:?}"));
+    deployment.running.shutdown().await.expect("relay shutdown");
+}
+
+/// The same when the driver is dead rather than only silent: with the
+/// channel, Electron's stdout and its stderr all closed at the other end,
+/// every line the fixture writes fails, and it must still stop and exit.
+/// (Found by killing a driver by hand: a write to the closed stdout threw
+/// in the main process before the call that ends it, and the main process
+/// stayed.)  Nothing can be read from Electron here; what is checked is
+/// that it exits, 0, and leaves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Electron installed in tests/electron-host and a built client-napi; see the top of this file"]
+async fn a_dead_driver_leaves_no_application() {
+    let _ = (electron_executable(), client_addon());
+    let deployment = deploy().await;
+    let work = tempfile::tempdir().expect("work directory");
+    let work_path = resolved(work.path());
+    let marker = user_data_marker(&work_path);
+    let application = Electron::prepare(&deployment, &work_path, Host::Unpackaged);
+    let mut electron = Electron::spawn(&application, &work_path, Launch::default());
+    let outcome = timeout(SCENARIO_BOUND, async {
+        electron.event("ready").await;
+        electron.command("status").await;
+        electron.utility("status").await;
+        assert!(
+            !processes_naming(&process_table(), &marker).is_empty(),
+            "no running process carries the run's user-data directory"
+        );
+
+        electron.die().await;
+        let status = timeout(STEP, electron.child.wait())
+            .await
+            .expect("Electron exits in time")
+            .expect("Electron's exit status");
+        assert_eq!(status.code(), Some(0), "Electron's exit status: {status:?}");
+        // The fixture leaves this file for an exception nobody caught.
+        let uncaught = work_path.join("user-data").join("main-uncaught.json");
+        assert!(
+            !uncaught.exists(),
+            "an uncaught exception in the main process: {}",
+            fs::read_to_string(&uncaught).unwrap_or_default()
+        );
+        let deadline = Instant::now() + ORPHAN_BOUND;
+        loop {
+            let named = processes_naming(&process_table(), &marker);
+            let group = process_group_has_members(electron.pid);
+            if named.is_empty() && !group {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "processes left after the driver died (process group has members: {group}): {named:#?}"
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
     })
     .await;
     drop(electron);
