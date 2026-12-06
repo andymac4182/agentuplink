@@ -53,11 +53,13 @@ use tunnel_protocol::{
 };
 use url::Url;
 
+mod candidate_redial;
 mod forget_barriers;
 #[path = "m2_http.rs"]
 mod m2_http;
 mod stream_state;
 use crate::http_forward::{HttpActorRequest, HttpHandlers};
+pub(crate) use candidate_redial::UpgradeRefusal;
 use forget_barriers::{BarrierEvent, ForgetBarriers};
 use m2_http::{DeviceHttpState, FS_STREAM_OPERATION, HTTP_FORWARD_OPERATION};
 use stream_state::{InputEvent, InputState, OutputEvent, OutputState};
@@ -8113,41 +8115,62 @@ impl M2Actor {
                 }
             };
             let data_url = data_url_for(&control_url);
-            match tokio::time::timeout(
-                dial_timeout,
-                open_socket(
-                    &data_url,
-                    tls,
-                    Some(&ticket),
-                    super::DATA_SUBPROTOCOL,
-                    MAX_FRAME_LEN,
-                    &cancellation,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(socket)) => {
+            // E1-34: a `429` or `503` answer to the upgrade itself is not
+            // the loss of a candidate.  It is redialled inside this attempt's
+            // budget with the same ticket; see `candidate_redial`.
+            let started = tokio::time::Instant::now();
+            let mut redials = 0_u32;
+            let socket = loop {
+                let mut refusal = None;
+                let remaining = dial_timeout.saturating_sub(started.elapsed());
+                let outcome = tokio::time::timeout(
+                    remaining,
+                    super::open_socket_noting_refusal(
+                        &data_url,
+                        tls.clone(),
+                        Some(&ticket),
+                        super::DATA_SUBPROTOCOL,
+                        MAX_FRAME_LEN,
+                        &cancellation,
+                        &mut refusal,
+                    ),
+                )
+                .await;
+                match (outcome, refusal) {
+                    (Ok(Ok(socket)), _) => break Some(socket),
+                    (Ok(Err(_)), Some(refusal)) => {
+                        match candidate_redial::decide(
+                            redials,
+                            refusal,
+                            started.elapsed(),
+                            dial_timeout,
+                            crate::supervisor::jitter_random(),
+                        ) {
+                            candidate_redial::Decision::Redial(wait) => {
+                                redials += 1;
+                                tokio::select! {
+                                    _ = cancellation.cancelled() => break None,
+                                    _ = tokio::time::sleep(wait) => {}
+                                }
+                            }
+                            candidate_redial::Decision::GiveUp => break None,
+                        }
+                    }
+                    _ => break None,
+                }
+            };
+            let event = match socket {
+                Some(socket) => {
                     let local_addr = super::socket_local_addr(&socket);
-                    let _ = send_carrier_event(
-                        &event_tx,
-                        ActorEvent::Data(CarrierEvent::CandidateOpened {
-                            attempt,
-                            socket: Box::new(socket),
-                            local_addr,
-                        }),
-                        &cancellation,
-                    )
-                    .await;
+                    CarrierEvent::CandidateOpened {
+                        attempt,
+                        socket: Box::new(socket),
+                        local_addr,
+                    }
                 }
-                Ok(Err(_)) | Err(_) => {
-                    let _ = send_carrier_event(
-                        &event_tx,
-                        ActorEvent::Data(CarrierEvent::CandidateFailed { attempt }),
-                        &cancellation,
-                    )
-                    .await;
-                }
-            }
+                None => CarrierEvent::CandidateFailed { attempt },
+            };
+            let _ = send_carrier_event(&event_tx, ActorEvent::Data(event), &cancellation).await;
         });
         // Nothing above awaits, so the dial task cannot have delivered its
         // event before the candidate that owns it exists.
