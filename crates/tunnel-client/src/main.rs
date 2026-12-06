@@ -10,13 +10,19 @@ use std::{
 mod doctor;
 
 use serde::Serialize;
-use tokio_util::sync::CancellationToken;
 use tunnel_client::{
-    ClientError, ConnectConfig, ConnectOptions, M1_TRANSPORT_FAILURE_POLICY,
+    ConnectConfig,
     credentials::{create_csr, import_certificate},
     renewal::{self, RenewalError},
+    supervisor::{self, Cause, OfflineStop, StopRequest, SupervisorIpcMode, SupervisorOptions},
 };
 use tunnel_core::ClientConfig;
+
+/// A terminal failure of any command. The type, with its closed `Cause` and
+/// the exit-code table, lives in the library since the supervisor loop moved
+/// there (task row E1-07): `connect`'s failures are the loop's own, and the
+/// other commands report through the same vocabulary.
+type CliError = supervisor::SupervisorError;
 
 const DIAGNOSTICS_SCHEMA_VERSION: u8 = 1;
 
@@ -75,284 +81,6 @@ enum RenewStep {
     },
     /// `--certificate PATH`: check the issued certificate and swap it in.
     Complete { certificate: PathBuf },
-}
-
-/// Every terminal cause `tunnel-client` can report, as a closed set.
-///
-/// **This type exists because a string table could not be checked.** The
-/// previous mapping matched `&'static str` with a `_ => 1` arm, so a cause
-/// whose code was absent from the table silently became exit `1`,
-/// "unexpected internal failure". Eight distinct causes were landing there,
-/// including the two an operator is most likely to meet: another connector
-/// already owns the device (`OWNER_BUSY`), and an interrupted session
-/// (`CANCELLED`). Each needs a different action, and the exit code — the
-/// only thing a supervisor, a script or a tester reads before anything
-/// else — said the same thing about all of them.
-///
-/// Both `code` and `exit_code` below match this enum exhaustively and have
-/// **no fallback arm**, and `from_client` matches `ClientError` exhaustively
-/// for the same reason. A new failure cause therefore cannot compile until
-/// someone states which operator action it implies. That is the whole point:
-/// the old table's defect was not a wrong entry, it was that nothing could
-/// ever report a missing one.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Cause {
-    InvalidInvocation,
-    ConfigError,
-    InvalidConfig,
-    CredentialError,
-    AuthorizationStale,
-    TransportError,
-    SessionClosed,
-    DeadlineExceeded,
-    OwnerBusy,
-    ResourceExhausted,
-    Cancelled,
-    ProtocolError,
-    SupervisorFailed,
-    SignalError,
-    /// `status`: no supervisor is listening for this profile (M6-06).
-    SupervisorAbsent,
-    /// `connect`: another supervisor already holds this profile (M6-06).
-    SupervisorRunning,
-    /// `connect`: the profile lock could not be taken for another reason
-    /// (M6-06 review); the supervisor fails closed.
-    SupervisorLockFailed,
-    /// The local supervisor IPC failed its same-user check (M6-06).
-    IpcUnauthorized,
-    /// `credentials renew --csr-out`: a renewal is already pending (M0-07).
-    RenewalPending,
-    /// `credentials renew --certificate`: no renewal is pending (M0-07).
-    RenewalNotPending,
-    /// Another renewal holds the profile's renewal lock (M0-07).
-    RenewalLocked,
-}
-
-impl Cause {
-    /// The stable diagnostic code published in `--json` output.
-    ///
-    /// These strings are the external vocabulary and are matched by
-    /// operators and scripts; they are not free to drift.
-    fn code(self) -> &'static str {
-        match self {
-            Self::InvalidInvocation => "INVALID_INVOCATION",
-            Self::ConfigError => "CONFIG_ERROR",
-            Self::InvalidConfig => "INVALID_CONFIG",
-            Self::CredentialError => "CREDENTIAL_ERROR",
-            Self::AuthorizationStale => "AUTHORIZATION_STALE",
-            Self::TransportError => "TRANSPORT_ERROR",
-            Self::SessionClosed => "SESSION_CLOSED",
-            Self::DeadlineExceeded => "DEADLINE_EXCEEDED",
-            Self::OwnerBusy => "OWNER_BUSY",
-            Self::ResourceExhausted => "RESOURCE_EXHAUSTED",
-            Self::Cancelled => "CANCELLED",
-            Self::ProtocolError => "PROTOCOL_ERROR",
-            Self::SupervisorFailed => "SUPERVISOR_FAILED",
-            Self::SignalError => "SIGNAL_ERROR",
-            Self::SupervisorAbsent => "SUPERVISOR_ABSENT",
-            Self::SupervisorRunning => "SUPERVISOR_RUNNING",
-            Self::SupervisorLockFailed => "SUPERVISOR_LOCK_FAILED",
-            Self::IpcUnauthorized => "IPC_UNAUTHORIZED",
-            Self::RenewalPending => "RENEWAL_PENDING",
-            Self::RenewalNotPending => "RENEWAL_NOT_PENDING",
-            Self::RenewalLocked => "RENEWAL_LOCKED",
-        }
-    }
-
-    /// The stable process exit code, per the table in `docs/runtime.md`.
-    ///
-    /// Causes share a code only when they imply the *same* operator action.
-    /// Where they imply different actions they are kept apart even though
-    /// that costs a table entry:
-    ///
-    /// * `2` — the invocation or the configuration document is wrong; fix
-    ///   local input. Nothing was attempted.
-    /// * `3` — the credential or the authorization behind it was refused.
-    ///   Nothing else: a retry cannot help, and the fix is to re-enroll or
-    ///   re-authorize.
-    /// * `4` — the relay or the network could not be reached, or closed the
-    ///   session. A retry is meaningful once reachability returns.
-    ///   `AUTHORIZATION_STALE` belongs here and not at `3` (M6-C39, owner
-    ///   decision 2026-09-25): it is produced only when a stream's
-    ///   operation-authorization window lapsed before its queued frame was
-    ///   written, so the session was failed and restarted. Nothing about the
-    ///   credential or grant was refused; the likeliest cause is a stalled or
-    ///   congested data path, and the reconnect loop already retries it.
-    /// * `5` — a bounded deadline elapsed.
-    /// * `7` — the work was **refused before dispatch**: the device owner
-    ///   slot is already held, or a bounded local budget was exhausted. No
-    ///   session work started, so a later retry is safe. This is separated
-    ///   from `4` because nothing is wrong with the network and from `1`
-    ///   because nothing is wrong with the build: the operator's action is
-    ///   to stop the other connector, or to wait.
-    /// * `130` — interrupted before an orderly completion could be
-    ///   recorded: a stop request (SIGINT or SIGTERM) that arrived before
-    ///   the session was ready, a second one that abandoned the drain, or
-    ///   an orderly stop whose join overran its bound.
-    ///   A stop request while the session is live drains and exits `0`
-    ///   with a `stopped` event instead (M6-C23, M6-C27).
-    /// * `8` — `status` found no supervisor running for the profile (M6-06).
-    ///   Not a failure of anything: nothing is running. Kept apart from `4`
-    ///   because the action is to start `connect`, not to check a network.
-    ///   A supervisor socket, lock or peer that fails the same-user check is
-    ///   `3` (`IPC_UNAUTHORIZED`, authorization denied).
-    /// * `9` — `connect` did not start because it cannot hold the profile
-    ///   lock: another supervisor holds it (`SUPERVISOR_RUNNING`), or it
-    ///   could not be taken (`SUPERVISOR_LOCK_FAILED`). Its own status, and
-    ///   not `7`, since the M6-06 review: `7` is restarted by the example
-    ///   service unit (a relay's stale `OWNER_BUSY` heals by waiting), while
-    ///   a second supervisor never heals by restarting, so the unit lists `9`
-    ///   in `RestartPreventExitStatus`.
-    /// * `RENEWAL_PENDING` and `RENEWAL_NOT_PENDING` (M0-07) are `2`:
-    ///   nothing was attempted, and the fix is the command line -- complete
-    ///   the pending renewal or discard it, or request one first. A renewal
-    ///   certificate that fails a check is `CREDENTIAL_ERROR`, `3`, exactly
-    ///   as `credentials import` reports it. `RENEWAL_LOCKED` is `7`: another
-    ///   renewal holds the lock for a few file operations, so waiting and
-    ///   retrying is the action, and a `connect` that met it is restarted.
-    /// * `1` — genuinely unexpected: a protocol violation, a failed
-    ///   supervisor, or a signal subsystem error. After this change `1`
-    ///   means what it says.
-    ///
-    /// Exit `6` (`OUTCOME_UNKNOWN`) stays documented in `docs/runtime.md`
-    /// and is deliberately **absent** here: no path in this binary can
-    /// currently produce it. A variant nothing constructs would be a
-    /// surface that looks covered and is not, so the gap is named in the
-    /// documentation instead of being faked in the type.
-    fn exit_code(self) -> u8 {
-        match self {
-            Self::InvalidInvocation | Self::ConfigError | Self::InvalidConfig => 2,
-            Self::RenewalPending | Self::RenewalNotPending => 2,
-            Self::CredentialError | Self::IpcUnauthorized => 3,
-            Self::TransportError | Self::SessionClosed | Self::AuthorizationStale => 4,
-            Self::DeadlineExceeded => 5,
-            Self::OwnerBusy | Self::ResourceExhausted => 7,
-            Self::RenewalLocked => 7,
-            Self::SupervisorRunning | Self::SupervisorLockFailed => 9,
-            Self::SupervisorAbsent => 8,
-            Self::Cancelled => 130,
-            Self::ProtocolError | Self::SupervisorFailed | Self::SignalError => 1,
-        }
-    }
-
-    /// Classify a connector error. Exhaustive over `ClientError` on purpose:
-    /// a new variant there must be classified here or the binary does not
-    /// build.
-    fn from_client(error: &ClientError) -> Self {
-        match error {
-            ClientError::Config(_) => Self::InvalidConfig,
-            ClientError::Credential(_) => Self::CredentialError,
-            ClientError::Invalid(_) => Self::InvalidInvocation,
-            ClientError::Protocol(_) => Self::ProtocolError,
-            ClientError::Transport { .. } | ClientError::ConnectionLimit { .. } => {
-                Self::TransportError
-            }
-            ClientError::OwnerBusy => Self::OwnerBusy,
-            ClientError::TlsRefused(_) => Self::CredentialError,
-            ClientError::HandshakeTimeout => Self::DeadlineExceeded,
-            ClientError::AuthorizationExpired => Self::AuthorizationStale,
-            ClientError::QueueLimit | ClientError::OpenRetentionFull => Self::ResourceExhausted,
-            ClientError::Cancelled => Self::Cancelled,
-            ClientError::SupervisorPanicked => Self::SupervisorFailed,
-        }
-    }
-}
-
-impl Cause {
-    /// Classify a renewal failure (M0-07). Exhaustive, no fallback.
-    fn from_renewal(error: &RenewalError) -> Self {
-        match error {
-            RenewalError::Pending { .. } => Self::RenewalPending,
-            RenewalError::NotPending => Self::RenewalNotPending,
-            // The CSR output path is a command-line argument: fix it.
-            RenewalError::CsrExists | RenewalError::CsrOutputIsCredential => {
-                Self::InvalidInvocation
-            }
-            RenewalError::Locked => Self::RenewalLocked,
-            // The profile names its files in a way rename cannot renew.
-            RenewalError::Unsupported(_) => Self::ConfigError,
-            // Every credential refusal is `credentials import`'s own class.
-            RenewalError::UnsupportedPlatform
-            | RenewalError::NoCurrentCredential(_)
-            | RenewalError::PendingKeyUnusable(_)
-            | RenewalError::IssuedUnreadable(_)
-            | RenewalError::Refused(_)
-            | RenewalError::IssuerChanged(_)
-            | RenewalError::UntrustedChain(_)
-            | RenewalError::ServerTrust(_)
-            | RenewalError::Io { .. }
-            | RenewalError::Interrupted(_) => Self::CredentialError,
-        }
-    }
-
-    /// Classify a supervisor IPC failure (M6-06). Exhaustive, no fallback.
-    fn from_ipc(error: tunnel_client::supervisor_ipc::IpcError) -> Self {
-        use tunnel_client::supervisor_ipc::IpcError;
-        match error {
-            IpcError::Absent => Self::SupervisorAbsent,
-            IpcError::Busy => Self::SupervisorRunning,
-            IpcError::Unauthorized(_) => Self::IpcUnauthorized,
-            IpcError::PathTooLong => Self::ConfigError,
-            IpcError::Timeout => Self::DeadlineExceeded,
-            IpcError::Malformed => Self::ProtocolError,
-            IpcError::Io(_) => Self::TransportError,
-            IpcError::LockFailed(_) => Self::SupervisorLockFailed,
-            IpcError::Unsupported => Self::InvalidInvocation,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct CliError {
-    cause: Cause,
-    message: String,
-    retryable: bool,
-}
-
-impl CliError {
-    fn usage(message: impl Into<String>) -> Self {
-        Self {
-            cause: Cause::InvalidInvocation,
-            message: message.into(),
-            retryable: false,
-        }
-    }
-
-    fn from_client(error: ClientError) -> Self {
-        Self {
-            cause: Cause::from_client(&error),
-            message: error.to_string(),
-            retryable: error.retryable(),
-        }
-    }
-
-    fn from_renewal(error: &RenewalError) -> Self {
-        Self {
-            cause: Cause::from_renewal(error),
-            message: error.to_string(),
-            retryable: matches!(error, RenewalError::Locked),
-        }
-    }
-
-    fn from_ipc(error: tunnel_client::supervisor_ipc::IpcError) -> Self {
-        Self {
-            cause: Cause::from_ipc(error),
-            message: error.to_string(),
-            retryable: matches!(
-                error,
-                tunnel_client::supervisor_ipc::IpcError::Absent
-                    | tunnel_client::supervisor_ipc::IpcError::Timeout
-            ),
-        }
-    }
-
-    fn code(&self) -> &'static str {
-        self.cause.code()
-    }
-
-    fn exit_code(&self) -> u8 {
-        self.cause.exit_code()
-    }
 }
 
 #[derive(Serialize)]
@@ -689,30 +417,6 @@ fn run_renew(config_path: &Path, step: RenewStep, json: bool) -> Result<(), CliE
     }
 }
 
-/// Pin the profile's credentials for the life of this supervisor (M0-07),
-/// first resolving a renewal interrupted between its two renames.
-///
-/// A pair that already matches is pinned without touching any lock or
-/// file, so a profile never renewed starts exactly as before; a read error
-/// is the credential error the first session would have reported.
-fn pin_credentials(config: &mut ConnectConfig) -> Result<(), CliError> {
-    use renewal::PinError;
-    match renewal::pin_for_supervisor(&mut config.credentials) {
-        Ok(None) => Ok(()),
-        Ok(Some(recovery)) => {
-            eprintln!(
-                "tunnel-client: resolved an interrupted credential renewal ({})",
-                recovery.name()
-            );
-            Ok(())
-        }
-        Err(PinError::Credential(error)) => {
-            Err(CliError::from_client(ClientError::Credential(error)))
-        }
-        Err(PinError::Renewal(error)) => Err(CliError::from_renewal(&error)),
-    }
-}
-
 /// What `disconnect --json` reports on success.
 #[derive(Serialize)]
 struct DisconnectResult {
@@ -963,38 +667,6 @@ fn run_legacy_check_config(path: Option<PathBuf>) -> Result<(), CliError> {
     Ok(())
 }
 
-/// A request to stop, as delivered to this process.
-///
-/// SIGINT and SIGTERM are **one** request with two spellings: Ctrl-C at a
-/// terminal sends the first, and a service manager (systemd, launchd) sends
-/// the second by default. Both take the same orderly path below; the name is
-/// kept only so the diagnostic can say which one arrived.
-///
-/// **`tunnel-client disconnect` is a third spelling of the same request**
-/// (task row M0-03, coordinator decision 2026-09-28): the same-user peer on
-/// the supervisor socket asks, and the request enters this path exactly as
-/// SIGTERM would, with the same bounds and the same second-request rule.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StopSignal {
-    Interrupt,
-    // SIGTERM has no Windows counterpart here: Ctrl-C arrives as `Interrupt`.
-    #[cfg_attr(not(unix), allow(dead_code))]
-    Terminate,
-    /// A `disconnect` request on the supervisor socket (Unix only in
-    /// practice: no other platform has the socket).
-    Disconnect,
-}
-
-impl StopSignal {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Interrupt => "SIGINT",
-            Self::Terminate => "SIGTERM",
-            Self::Disconnect => "disconnect",
-        }
-    }
-}
-
 /// The process's stop requests, armed **before** anything else `connect`
 /// does (task rows M6-C23 and M6-C27).
 ///
@@ -1023,8 +695,6 @@ struct StopSignals {
     terminate: tokio::signal::unix::Signal,
     #[cfg(windows)]
     ctrl_c: tokio::signal::windows::CtrlC,
-    /// `disconnect` requests from the supervisor socket, once it is bound.
-    disconnect: Option<tokio::sync::mpsc::Receiver<()>>,
 }
 
 impl StopSignals {
@@ -1040,21 +710,24 @@ impl StopSignals {
             Ok(Self {
                 interrupt: signal(SignalKind::interrupt()).map_err(signal_error)?,
                 terminate: signal(SignalKind::terminate()).map_err(signal_error)?,
-                disconnect: None,
             })
         }
         #[cfg(windows)]
         {
             Ok(Self {
                 ctrl_c: tokio::signal::windows::ctrl_c().map_err(signal_error)?,
-                disconnect: None,
             })
         }
     }
+}
 
+/// The CLI's stop requests are the process's signals. The third spelling,
+/// `tunnel-client disconnect` on the supervisor socket (M0-03), is merged
+/// in by the library loop, which owns that socket (task row E1-07).
+impl supervisor::StopSource for StopSignals {
     /// Wait for the next stop request. Cancel-safe, so it can sit in a
     /// `select!` loop without losing a delivery.
-    async fn recv(&mut self) -> Result<StopSignal, CliError> {
+    async fn recv(&mut self) -> Result<StopRequest, CliError> {
         let closed = || CliError {
             cause: Cause::SignalError,
             message: "the stop-signal stream closed".to_owned(),
@@ -1062,497 +735,18 @@ impl StopSignals {
         };
         #[cfg(unix)]
         {
-            let disconnect = &mut self.disconnect;
             tokio::select! {
-                received = self.interrupt.recv() => received.map(|()| StopSignal::Interrupt).ok_or_else(closed),
-                received = self.terminate.recv() => received.map(|()| StopSignal::Terminate).ok_or_else(closed),
-                () = next_disconnect(disconnect) => Ok(StopSignal::Disconnect),
+                received = self.interrupt.recv() => received.map(|()| StopRequest::Interrupt).ok_or_else(closed),
+                received = self.terminate.recv() => received.map(|()| StopRequest::Terminate).ok_or_else(closed),
             }
         }
         #[cfg(windows)]
         {
-            // No supervisor IPC on Windows, so `disconnect` stays `None` and
-            // this arm never fires; it is kept so the two platforms read the
-            // same stop requests.
-            let disconnect = &mut self.disconnect;
-            tokio::select! {
-                received = self.ctrl_c.recv() => received.map(|()| StopSignal::Interrupt).ok_or_else(closed),
-                () = next_disconnect(disconnect) => Ok(StopSignal::Disconnect),
-            }
-        }
-    }
-}
-
-impl StopSignals {
-    /// Deliver the supervisor socket's `disconnect` requests as stop
-    /// requests from now on.
-    fn attach_disconnect(&mut self, receiver: Option<tokio::sync::mpsc::Receiver<()>>) {
-        self.disconnect = receiver;
-    }
-}
-
-/// The next `disconnect` request, or never. Cancel-safe (`mpsc::recv` is).
-/// A closed channel -- the IPC server has stopped -- is not a stop request
-/// and not an error: the signals still stop the process.
-async fn next_disconnect(receiver: &mut Option<tokio::sync::mpsc::Receiver<()>>) {
-    if let Some(channel) = receiver.as_mut()
-        && channel.recv().await.is_some()
-    {
-        return;
-    }
-    *receiver = None;
-    std::future::pending::<()>().await;
-}
-
-/// How long a cancelled connect attempt may take to unwind before it is
-/// dropped. The attempt observes its cancellation token at every await, so
-/// this is a ceiling on a defect, not an expected wait; dropping the future
-/// closes whatever socket it still owns either way.
-const CANCELLED_CONNECT_UNWIND: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// The diagnostic for a stop request that arrived before the session was
-/// ready: `CANCELLED`, exit `130`. Nothing was established, so there is no
-/// orderly completion to record -- which is exactly what `130` means.
-fn interrupted_before_ready(signal: StopSignal) -> CliError {
-    CliError {
-        cause: Cause::Cancelled,
-        message: format!(
-            "{} received before the session was ready; the connect attempt was cancelled",
-            signal.name()
-        ),
-        retryable: false,
-    }
-}
-
-/// How a bounded wait ended.
-#[derive(Debug)]
-enum Bounded<T> {
-    Done(T),
-    TimedOut,
-    /// Another stop request arrived first.
-    Interrupted(StopSignal),
-}
-
-/// Wait for `work` for at most `bound`, unless another stop request arrives
-/// first -- **every** wait on the stop path goes through this, so that "a
-/// second signal always exits at once" and "nothing waits forever" hold in
-/// each window rather than in the ones someone remembered (M6-C23 review).
-/// `biased` so a stop request that is already pending wins over work that
-/// happens to be ready in the same poll.
-async fn bounded<F, S>(
-    work: F,
-    bound: std::time::Duration,
-    next_stop: S,
-) -> Result<Bounded<F::Output>, CliError>
-where
-    F: std::future::Future,
-    S: std::future::Future<Output = Result<StopSignal, CliError>>,
-{
-    tokio::select! {
-        biased;
-        second = next_stop => Ok(Bounded::Interrupted(second?)),
-        result = tokio::time::timeout(bound, work) => {
-            Ok(result.map_or(Bounded::TimedOut, Bounded::Done))
-        }
-    }
-}
-
-/// `CANCELLED` for a stop request that abandoned a wait on the stop path.
-fn abandoned(second: StopSignal, first: Option<StopSignal>, waiting_for: &str) -> CliError {
-    let message = match first {
-        Some(first) => format!(
-            "{} received during the orderly stop {} began, while waiting for {waiting_for}; exiting without waiting",
-            second.name(),
-            first.name()
-        ),
-        None => format!(
-            "{} received while waiting for {waiting_for}; exiting without waiting",
-            second.name()
-        ),
-    };
-    CliError {
-        cause: Cause::Cancelled,
-        message,
-        retryable: false,
-    }
-}
-
-/// Join the connector after a stop request: bounded by `bound`, and
-/// abandoned at once by a **second** request.
-///
-/// Once the handlers are installed a signal no longer kills the process, so
-/// without this a drain that hung would leave an operator with nothing short
-/// of `SIGKILL`. Either way out reports `CANCELLED` (exit `130`): the drain
-/// did not complete, which is what that status means. The join's own result
-/// is not the diagnostic: the stop was requested, and the connector reports
-/// a requested stop as success, unchanged from the SIGINT-only path.
-async fn join_after_stop<J, S>(
-    join: J,
-    bound: std::time::Duration,
-    next_stop: S,
-    first: StopSignal,
-) -> Result<(), CliError>
-where
-    J: std::future::Future,
-    S: std::future::Future<Output = Result<StopSignal, CliError>>,
-{
-    match bounded(join, bound, next_stop).await? {
-        Bounded::Done(_) => Ok(()),
-        Bounded::Interrupted(second) => {
-            Err(abandoned(second, Some(first), "the connector to drain"))
-        }
-        Bounded::TimedOut => Err(CliError {
-            cause: Cause::Cancelled,
-            message: format!(
-                "the orderly stop {} began did not complete within {} s; exiting without it",
-                first.name(),
-                bound.as_secs()
-            ),
-            retryable: false,
-        }),
-    }
-}
-
-/// Bound on joining the connector after a stop request: the configured
-/// replacement handshake deadline plus the rotation overlap, the longest a
-/// drain that was mid-rotation can legitimately need (40 s with the
-/// defaults). The same derivation as the M7 liveness gate's join bound,
-/// minus the interval, which a stop does not wait for.
-fn stop_join_bound(config: &ConnectConfig) -> std::time::Duration {
-    std::time::Duration::from_secs(
-        config
-            .rotation
-            .handshake_timeout_seconds
-            .saturating_add(config.rotation.overlap_seconds),
-    )
-}
-
-/// How one session of `connect` ended, as the reconnect loop needs it.
-enum SessionEnd {
-    /// A stop request ended it in order; the `stopped` event is printed.
-    Stopped,
-    /// It ended by itself, or never became ready.
-    Failed {
-        error: CliError,
-        /// The session that was ready, if one was, and for how long.
-        ready: Option<(String, std::time::Duration)>,
-        /// The least wait the relay asked for before a retry: a
-        /// `CONNECTION_LIMIT` refusal's `retry_after_ms` (M6-C194).
-        retry_after: Option<std::time::Duration>,
-    },
-}
-
-/// Whether `connect` may reconnect after a session ended with this cause
-/// (task row M6-C23). **Exhaustive with no fallback arm**, like
-/// `Cause::exit_code`: a new cause cannot compile until someone decides
-/// whether retrying it could ever help. The justification of each arm, from
-/// the code that produces the cause, is in docs/runtime.md ("Reconnecting").
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReconnectClass {
-    Retryable,
-    /// Retryable only while the owner slot the relay reports busy can be
-    /// this process's own previous session, whose lease has not yet lapsed.
-    OwnerBusy,
-    Terminal,
-}
-
-impl Cause {
-    fn reconnect_class(self) -> ReconnectClass {
-        match self {
-            // Local input: nothing a retry does changes the file or the flags,
-            // and the profile is not re-read.
-            Self::InvalidInvocation | Self::ConfigError | Self::InvalidConfig => {
-                ReconnectClass::Terminal
-            }
-            // The local credential could not be loaded, or TLS verification
-            // refused a certificate on either side (`ClientError::TlsRefused`).
-            Self::CredentialError => ReconnectClass::Terminal,
-            // Refused TCP, a reset, EOF, a closed socket, a failed rotation or
-            // retained recovery, a relay that closed the session: exactly what a
-            // relay restart, a network change or a laptop waking produce.
-            Self::TransportError | Self::SessionClosed => ReconnectClass::Retryable,
-            // A handshake that did not finish in 10 s: a blackholed route or a
-            // relay too busy to answer; a later attempt can succeed.
-            Self::DeadlineExceeded => ReconnectClass::Retryable,
-            // Produced when one stream's operation-authorization deadline
-            // lapsed with a frame already queued (lib.rs, the data writer and
-            // `dispatch_fin`): the session is failed so the queued side effect
-            // cannot be replayed. It is not a revoked credential; a fresh
-            // session starts with no streams and fresh authorizations.
-            Self::AuthorizationStale => ReconnectClass::Retryable,
-            // A per-session local budget (queue or OPEN retention); the
-            // library's own doc says the caller must start a fresh session.
-            Self::ResourceExhausted => ReconnectClass::Retryable,
-            Self::OwnerBusy => ReconnectClass::OwnerBusy,
-            // Our own cancellation; a protocol violation (version skew or a
-            // defect: TLS rules out corruption); a panicked supervisor; a
-            // broken signal subsystem. A retry repeats each of them.
-            Self::Cancelled | Self::ProtocolError | Self::SupervisorFailed | Self::SignalError => {
-                ReconnectClass::Terminal
-            }
-            // Supervisor IPC causes arise before the first attempt (the
-            // profile lock) or in `status`, never from a session.
-            Self::SupervisorAbsent
-            | Self::SupervisorRunning
-            | Self::SupervisorLockFailed
-            | Self::IpcUnauthorized => ReconnectClass::Terminal,
-            // Renewal causes arise in `credentials renew`, or in `connect`
-            // before its first attempt (recovering an interrupted renewal).
-            Self::RenewalPending | Self::RenewalNotPending | Self::RenewalLocked => {
-                ReconnectClass::Terminal
-            }
-        }
-    }
-}
-
-/// How long after this process's own session ended an `OWNER_BUSY` refusal
-/// is still read as that session's lease rather than another connector.
-/// The relay bounds its owner lease to 18..=30 s (`owner_lease` in
-/// `tunnel-relay`'s config), which is how long a **dead relay's** owner
-/// record outlives it (measured about 30 s); twice the maximum covers that.
-/// It also covers a relay that is still running and still holds the old
-/// session because the device's side of the path vanished (a network change,
-/// a NAT or VPN drop): since M6-C68 that relay pings the control socket every
-/// `DEVICE_CONTROL_PING_INTERVAL` and ends a session that has sent nothing
-/// for `DEVICE_CONTROL_IDLE_TIMEOUT` (30 s), releasing the owner slot, so the
-/// refusals stop well inside this window (asserted below). Before M6-C68 the
-/// relay never noticed and every reconnect was refused until this window
-/// ended and the process exited 7 (measured by the M6-C23 review: 78
-/// refusals, exit 7 at 60.7 s). Outside the window -- including a
-/// fresh process's first attempt, which has no previous session --
-/// `OWNER_BUSY` is terminal, so a second connector for the same device still
-/// exits 7 at once; the only witness of that first-attempt rule with
-/// reconnect on is the unit test
-/// `owner_busy_is_retried_only_within_the_window_after_our_own_session`.
-const OWNER_BUSY_RECONNECT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
-// M6-C68: a relay that lost the device's path evicts it after at most
-// `DEVICE_CONTROL_IDLE_TIMEOUT` of silence plus its bounded 5 s disconnect
-// hand-off; the window must outlast that with room for a backoff step.
-const _: () = assert!(
-    OWNER_BUSY_RECONNECT_WINDOW.as_secs()
-        >= tunnel_protocol::DEVICE_CONTROL_IDLE_TIMEOUT.as_secs() + 5 + 15
-);
-
-/// The reconnect policy for this run: the profile's `[reconnect]` table,
-/// with `--no-reconnect` able to switch it off.
-#[derive(Clone, Copy, Debug)]
-struct ReconnectPolicy {
-    enabled: bool,
-    initial: std::time::Duration,
-    max: std::time::Duration,
-    max_attempts: u32,
-}
-
-impl ReconnectPolicy {
-    fn new(config: &tunnel_client::ReconnectConfig, no_reconnect: bool) -> Self {
-        Self {
-            enabled: config.enabled && !no_reconnect,
-            initial: std::time::Duration::from_millis(config.initial_delay_ms),
-            max: std::time::Duration::from_millis(config.max_delay_ms),
-            max_attempts: config.max_attempts,
-        }
-    }
-
-    /// The upper bound of the delay before the `attempt`-th consecutive
-    /// retry: `initial * 2^(attempt-1)`, capped at `max`.
-    fn ceiling(&self, attempt: u32) -> std::time::Duration {
-        let factor = 1u32
-            .checked_shl(attempt.saturating_sub(1).min(31))
-            .unwrap_or(u32::MAX);
-        self.initial.saturating_mul(factor).min(self.max)
-    }
-
-    /// The delay before the `attempt`-th consecutive retry: uniform in
-    /// `[ceiling/2, ceiling]` ("equal jitter"). The floor keeps a relay that
-    /// refuses at once from turning the loop into a busy loop; the spread of
-    /// half the ceiling is what separates devices that lost the same relay at
-    /// the same instant.
-    fn delay(&self, attempt: u32, random: u64) -> std::time::Duration {
-        let ceiling = u64::try_from(self.ceiling(attempt).as_millis()).unwrap_or(u64::MAX);
-        let floor = ceiling / 2;
-        let spread = ceiling - floor;
-        std::time::Duration::from_millis(floor + random % (spread + 1))
-    }
-}
-
-/// The `failure_policy` a `ready` or `stopped` event publishes. The library's
-/// [`M1_TRANSPORT_FAILURE_POLICY`] says "no automatic reconnect", which is
-/// true of one `connect` call and was true of this binary before M6-C23; with
-/// the reconnect loop on it is not, so the event says what this process does.
-const RECONNECTING_FAILURE_POLICY: &str = "close control and data and require a fresh session; no retained replay; a retryable end is retried as a fresh session after bounded backoff";
-
-impl ReconnectPolicy {
-    fn failure_policy(&self) -> &'static str {
-        if self.enabled {
-            RECONNECTING_FAILURE_POLICY
-        } else {
-            M1_TRANSPORT_FAILURE_POLICY
-        }
-    }
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
-        })
-}
-
-/// The validity window of this device's certificate chain -- the latest
-/// `notBefore` and the earliest `notAfter`, as unix seconds, the rule
-/// `doctor` applies -- or `None` if it cannot be read.
-fn device_certificate_window(config: &ConnectConfig) -> Option<(i64, i64)> {
-    // The pinned chain when there is one (M0-07): the certificate this
-    // supervisor presents, not whatever a renewal has since put on disk.
-    let chain = match &config.credentials.pinned {
-        Some(pinned) => pinned.certificate_chain().ok()?,
-        None => {
-            tunnel_client::credentials::load_certificates(&config.credentials.client_certificate)
-                .ok()?
-        }
-    };
-    let mut window: Option<(i64, i64)> = None;
-    for certificate in &chain {
-        let (not_before, not_after) = doctor::certificate_validity(certificate.as_ref()).ok()?;
-        window = Some(match window {
-            None => (not_before, not_after),
-            Some((before, after)) => (before.max(not_before), after.min(not_after)),
-        });
-    }
-    window
-}
-
-/// Classify a failed connect attempt, which differs from
-/// `CliError::from_client` in exactly one case (task row M6-C23).
-///
-/// The relay refused this device's certificate with `certificate_expired`,
-/// which rustls sends for an expired **and** for a not-yet-valid
-/// certificate, judged on the relay's clock. The relay cannot say which; this
-/// process can, because it holds the certificate and its own clock:
-///
-/// * `notAfter` has passed here too: the certificate is expired. No retry
-///   fixes that, so it is terminal `CREDENTIAL_ERROR` (exit `3`) naming the
-///   time -- the tester needs to see this error, not a backoff loop.
-/// * Otherwise -- not yet valid here either (a CA clock ahead, or a
-///   `notBefore` stamped at signing time), or valid here (the relay's clock
-///   differs from this host's): retryable `TRANSPORT_ERROR`, and the message
-///   says clock skew is the likely cause. A certificate that becomes valid
-///   is then accepted on a later attempt without anyone restarting anything.
-///
-/// A certificate that cannot be read here keeps the retryable transport
-/// classification: nothing proves it expired.
-fn attempt_error(error: ClientError, config: &ConnectConfig, now: i64) -> CliError {
-    let ClientError::Transport { scope, .. } = &error else {
-        return CliError::from_client(error);
-    };
-    if *scope != tunnel_client::DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE {
-        return CliError::from_client(error);
-    }
-    let reported = error.to_string();
-    match device_certificate_window(config) {
-        Some((_, not_after)) if not_after <= now => CliError {
-            cause: Cause::CredentialError,
-            message: format!(
-                "{reported}; this device's certificate expired at unix time {not_after} on this host's clock too: renew it"
-            ),
-            retryable: false,
-        },
-        Some((not_before, _)) if not_before > now => CliError {
-            cause: Cause::TransportError,
-            message: format!(
-                "{reported}; it is not valid until unix time {not_before} on this host's clock either (its issuer's clock is likely ahead); retrying"
-            ),
-            retryable: true,
-        },
-        Some((not_before, not_after)) => CliError {
-            cause: Cause::TransportError,
-            message: format!(
-                "{reported}; it is valid on this host's clock (unix time {not_before} to {not_after}), so the relay's clock likely differs from this host's; retrying"
-            ),
-            retryable: true,
-        },
-        None => CliError::from_client(error),
-    }
-}
-
-/// A random value for the jitter. `uuid`'s v4 generator draws from the
-/// operating system's generator, which is what jitter needs: independent
-/// across devices, not reproducible.
-fn jitter_random() -> u64 {
-    uuid::Uuid::new_v4().as_u64_pair().0
-}
-
-/// What the loop decided after a session ended.
-#[derive(Debug, Eq, PartialEq)]
-enum ReconnectDecision {
-    Exit,
-    Retry {
-        attempt: u32,
-        delay: std::time::Duration,
-    },
-}
-
-impl ReconnectDecision {
-    /// Never retry sooner than the relay asked (task row M6-C194): a
-    /// `CONNECTION_LIMIT` refusal's `retry_after_ms` is a floor on the
-    /// backoff delay.  The hint is already capped by the library.
-    fn honouring(self, retry_after: Option<std::time::Duration>) -> Self {
-        match (self, retry_after) {
-            (Self::Retry { attempt, delay }, Some(floor)) => Self::Retry {
-                attempt,
-                delay: delay.max(floor),
-            },
-            (decision, _) => decision,
-        }
-    }
-}
-
-/// The loop's memory between sessions.
-#[derive(Debug, Default)]
-struct ReconnectState {
-    /// Consecutive attempts that failed, or whose session did not stay ready
-    /// for `max` (so a relay that accepts and drops at once still backs off).
-    failures: u32,
-    /// Sessions that became ready in this process.
-    sessions: u64,
-    /// When this process's most recent ready session ended.
-    last_ready_end: Option<tokio::time::Instant>,
-}
-
-impl ReconnectState {
-    fn decide(
-        &mut self,
-        policy: &ReconnectPolicy,
-        cause: Cause,
-        ready: Option<std::time::Duration>,
-        now: tokio::time::Instant,
-        random: u64,
-    ) -> ReconnectDecision {
-        if let Some(lasted) = ready {
-            self.sessions += 1;
-            self.last_ready_end = Some(now);
-            if lasted >= policy.max {
-                self.failures = 0;
-            }
-        }
-        let retryable = match cause.reconnect_class() {
-            ReconnectClass::Retryable => true,
-            ReconnectClass::Terminal => false,
-            ReconnectClass::OwnerBusy => self
-                .last_ready_end
-                .is_some_and(|ended| now.duration_since(ended) < OWNER_BUSY_RECONNECT_WINDOW),
-        };
-        if !policy.enabled || !retryable {
-            return ReconnectDecision::Exit;
-        }
-        self.failures = self.failures.saturating_add(1);
-        if policy.max_attempts != 0 && self.failures > policy.max_attempts {
-            return ReconnectDecision::Exit;
-        }
-        ReconnectDecision::Retry {
-            attempt: self.failures,
-            delay: policy.delay(self.failures, random),
+            self.ctrl_c
+                .recv()
+                .await
+                .map(|()| StopRequest::Interrupt)
+                .ok_or_else(closed)
         }
     }
 }
@@ -1677,730 +871,186 @@ impl Serialize for ReconnectEvent<'_> {
     }
 }
 
-/// The supervisor's connection phase: what `status` reports as `state`,
-/// with the data that exists only in that phase.
-///
-/// ```text
-/// Starting --> Connecting --> Ready --> SessionStopping --> Backoff --> Connecting
-///                  |            (session snapshots)            ^
-///                  +-------------------------------------------+
-/// any of those --> ShuttingDown (terminal)
-/// ```
-#[derive(Clone, Debug, PartialEq)]
-enum SupervisorPhase {
-    /// The process started; no connect attempt yet.
-    Starting,
-    /// A connect attempt is in progress; `retry` is set when it follows a
-    /// failure.
-    Connecting { retry: Option<u32> },
-    /// A session is ready. `session` is its latest snapshot, absent until
-    /// the first one is published.
-    Ready {
-        retry: Option<u32>,
-        session: Option<Box<tunnel_client::supervisor_ipc::SessionStatus>>,
-    },
-    /// The session is being stopped and joined; its last snapshot stays
-    /// visible.
-    SessionStopping {
-        retry: Option<u32>,
-        session: Option<Box<tunnel_client::supervisor_ipc::SessionStatus>>,
-    },
-    /// Waiting `delay_ms` before retry `attempt`.
-    Backoff { attempt: u32, delay_ms: u64 },
-    /// The supervisor is exiting. It keeps reporting the attempt, and the
-    /// delay of a backoff it interrupted, exactly as they stood.
-    ShuttingDown {
-        attempt: Option<u32>,
-        retry_delay_ms: Option<u64>,
-    },
-}
-
-/// What moves the supervisor from one phase to the next.
-#[derive(Clone, Debug, PartialEq)]
-enum SupervisorEvent {
-    /// A connect attempt starts: the first, or the retry a backoff awaited.
-    ConnectStarted,
-    /// The attempt produced a ready session.
-    SessionReady,
-    /// The ready session published a status snapshot.
-    SessionSnapshot(Box<tunnel_client::supervisor_ipc::SessionStatus>),
-    /// The session ended or was asked to stop, and is being joined.
-    SessionEnding,
-    /// The attempt or session failed and retry `attempt` waits `delay_ms`.
-    BackoffStarted { attempt: u32, delay_ms: u64 },
-    /// The supervisor is exiting.
-    Shutdown,
-}
-
-/// An event the supervisor's current phase does not accept.
-#[derive(Clone, Debug, PartialEq)]
-struct IllegalSupervisorTransition {
-    from: &'static str,
-    event: SupervisorEvent,
-}
-
-impl SupervisorPhase {
-    /// The `state` string `status` reports. `SessionStopping` and
-    /// `ShuttingDown` are both `stopping`.
-    fn state(&self) -> &'static str {
-        match self {
-            Self::Starting => "starting",
-            Self::Connecting { .. } => "connecting",
-            Self::Ready { .. } => "ready",
-            Self::SessionStopping { .. } | Self::ShuttingDown { .. } => "stopping",
-            Self::Backoff { .. } => "backoff",
-        }
-    }
-
-    /// The reconnect attempt in progress or awaited.
-    fn attempt(&self) -> Option<u32> {
-        match self {
-            Self::Starting => None,
-            Self::Connecting { retry }
-            | Self::Ready { retry, .. }
-            | Self::SessionStopping { retry, .. } => *retry,
-            Self::Backoff { attempt, .. } => Some(*attempt),
-            Self::ShuttingDown { attempt, .. } => *attempt,
-        }
-    }
-
-    fn retry_delay_ms(&self) -> Option<u64> {
-        match self {
-            Self::Backoff { delay_ms, .. } => Some(*delay_ms),
-            Self::ShuttingDown { retry_delay_ms, .. } => *retry_delay_ms,
-            Self::Starting
-            | Self::Connecting { .. }
-            | Self::Ready { .. }
-            | Self::SessionStopping { .. } => None,
-        }
-    }
-
-    fn session(&self) -> Option<&tunnel_client::supervisor_ipc::SessionStatus> {
-        match self {
-            Self::Ready { session, .. } | Self::SessionStopping { session, .. } => {
-                session.as_deref()
-            }
-            Self::Starting
-            | Self::Connecting { .. }
-            | Self::Backoff { .. }
-            | Self::ShuttingDown { .. } => None,
-        }
-    }
-
-    /// Write this phase's fields of the published snapshot. The counters and
-    /// identity fields are not part of the phase and are left alone.
-    fn project(&self, status: &mut tunnel_client::supervisor_ipc::SupervisorStatus) {
-        self.state().clone_into(&mut status.state);
-        status.attempt = self.attempt();
-        status.retry_delay_ms = self.retry_delay_ms();
-        status.session = self.session().cloned();
-    }
-
-    /// The only place the supervisor's phase changes.
-    fn on_event(self, event: SupervisorEvent) -> Result<Self, IllegalSupervisorTransition> {
-        let from = self.state();
-        match (self, event) {
-            (Self::Starting, SupervisorEvent::ConnectStarted) => {
-                Ok(Self::Connecting { retry: None })
-            }
-            (Self::Backoff { attempt, .. }, SupervisorEvent::ConnectStarted) => {
-                Ok(Self::Connecting {
-                    retry: Some(attempt),
-                })
-            }
-            (Self::Connecting { retry }, SupervisorEvent::SessionReady) => Ok(Self::Ready {
-                retry,
-                session: None,
-            }),
-            (Self::Ready { retry, .. }, SupervisorEvent::SessionSnapshot(session)) => {
-                Ok(Self::Ready {
-                    retry,
-                    session: Some(session),
-                })
-            }
-            (Self::Connecting { retry }, SupervisorEvent::SessionEnding) => {
-                Ok(Self::SessionStopping {
-                    retry,
-                    session: None,
-                })
-            }
-            (Self::Ready { retry, session }, SupervisorEvent::SessionEnding) => {
-                Ok(Self::SessionStopping { retry, session })
-            }
-            (
-                Self::Connecting { .. } | Self::SessionStopping { .. },
-                SupervisorEvent::BackoffStarted { attempt, delay_ms },
-            ) => Ok(Self::Backoff { attempt, delay_ms }),
-            (
-                phase @ (Self::Starting
-                | Self::Connecting { .. }
-                | Self::Ready { .. }
-                | Self::SessionStopping { .. }
-                | Self::Backoff { .. }),
-                SupervisorEvent::Shutdown,
-            ) => Ok(Self::ShuttingDown {
-                attempt: phase.attempt(),
-                retry_delay_ms: phase.retry_delay_ms(),
-            }),
-            (_, event) => Err(IllegalSupervisorTransition { from, event }),
-        }
-    }
-}
-
-fn millis(duration: std::time::Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-}
-
-/// `CANCELLED` for a stop request that arrived while waiting to reconnect.
-///
-/// Exit `130`, not `0`: no session is live, so there is no orderly stop to
-/// complete -- the same phase rule as a stop before the first session was
-/// ready, and the same status a stop 1 ms later, during the next attempt's
-/// handshake, gives.
-fn interrupted_during_backoff(signal: StopSignal, attempt: u32, last: &CliError) -> CliError {
-    CliError {
-        cause: Cause::Cancelled,
-        message: format!(
-            "{} received while waiting to reconnect (attempt {attempt}, after {}); no session was live",
-            signal.name(),
-            last.code()
-        ),
-        retryable: false,
-    }
-}
-
-/// The supervisor's side of the local status IPC (M6-06): the snapshot it
-/// publishes and the server task answering `status` and `doctor`.
-struct SupervisorPublisher {
-    status: tokio::sync::watch::Sender<tunnel_client::supervisor_ipc::SupervisorStatus>,
-    /// The phase the published snapshot's `state`, `attempt`,
-    /// `retry_delay_ms` and `session` are projected from.
-    phase: SupervisorPhase,
-    server: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
-    /// `disconnect` requests (M0-03), until `run_connect` hands them to the
-    /// stop signals.
-    disconnect: Option<tokio::sync::mpsc::Receiver<()>>,
-    /// The profile lock, held until the publisher is dropped at the end of
-    /// `run_connect` (and released by the kernel on any exit).
-    _lock: ProfileLockHold,
-}
-
-/// What holds the profile lock: the `flock` on Unix; nothing on other
-/// platforms, which have no supervisor IPC and so no lock yet (documented
-/// in docs/runtime.md, "Supervisor status IPC").
-#[cfg(unix)]
-type ProfileLockHold = Option<tunnel_client::supervisor_ipc::ProfileLock>;
-#[cfg(not(unix))]
-type ProfileLockHold = Option<()>;
-
-type IpcServer = Option<(
-    CancellationToken,
-    tokio::task::JoinHandle<()>,
-    tokio::sync::mpsc::Receiver<()>,
-)>;
-
-impl SupervisorPublisher {
-    /// Take the profile lock, then bind the profile's supervisor socket.
-    ///
-    /// **The lock fails closed** (M6-06 review, task row M6-C132): another
-    /// supervisor holding it is refused `SUPERVISOR_RUNNING`, exit `9`, and
-    /// a lock that cannot be taken for any other reason -- a missing
-    /// directory, one other users can write, a lock file that is a symlink or
-    /// open to others -- refuses to start as well (`SUPERVISOR_LOCK_FAILED`,
-    /// exit `9`, or `IPC_UNAUTHORIZED`, exit `3`): two connectors on one
-    /// profile would share one credential and fight over one owner slot, and
-    /// a supervisor that cannot prove it is alone must not run. **Only the
-    /// socket is optional:** with the lock held, a socket that cannot be
-    /// bound (a path too long for `sun_path`, say) leaves this supervisor
-    /// running without IPC, with one stderr line naming the code; `status`
-    /// then reports no supervisor.
-    fn start(config: &ConnectConfig) -> Result<Self, CliError> {
-        use tunnel_client::supervisor_ipc::{ExportStatus, RotationPolicyStatus, SupervisorStatus};
-        let initial = SupervisorStatus {
-            pid: std::process::id(),
-            device_id: config.device_id.clone(),
-            certificate_expires_at_unix: device_certificate_window(config)
-                .map(|(_, not_after)| not_after),
-            rotation_policy: RotationPolicyStatus {
-                interval_seconds: config.rotation.interval_seconds,
-                handshake_timeout_seconds: config.rotation.handshake_timeout_seconds,
-                overlap_seconds: config.rotation.overlap_seconds,
-            },
-            exports: config
-                .exports
-                .iter()
-                .map(|(name, export)| ExportStatus {
-                    name: name.clone(),
-                    kind: serde_json::to_value(export.kind)
-                        .ok()
-                        .and_then(|kind| kind.as_str().map(str::to_owned))
-                        .unwrap_or_default(),
-                })
-                .collect(),
-            ..SupervisorStatus::default()
-        };
-        let phase = SupervisorPhase::Starting;
-        let mut initial = initial;
-        phase.project(&mut initial);
-        let (status, receiver) = tokio::sync::watch::channel(initial);
-        let (server, lock) = start_ipc_server(config, receiver)?;
-        let (server, disconnect) = match server {
-            Some((cancel, task, disconnect)) => (Some((cancel, task)), Some(disconnect)),
-            None => (None, None),
-        };
-        Ok(Self {
-            status,
-            phase,
-            server,
-            disconnect,
-            _lock: lock,
-        })
-    }
-
-    /// Move to the next phase and publish it, with `change` applied to the
-    /// snapshot's counters in the same publication.
-    ///
-    /// An event the current phase does not accept is a defect in the caller:
-    /// the phase and the published snapshot are left as they were.
-    fn advance_with(
-        &mut self,
-        event: SupervisorEvent,
-        change: impl FnOnce(&mut tunnel_client::supervisor_ipc::SupervisorStatus),
-    ) {
-        match self.phase.clone().on_event(event) {
-            Ok(phase) => {
-                self.phase = phase;
-                let phase = &self.phase;
-                self.status.send_modify(|status| {
-                    phase.project(status);
-                    change(status);
-                });
-            }
-            Err(illegal) => debug_assert!(
-                false,
-                "supervisor phase {} does not accept {:?}",
-                illegal.from, illegal.event
-            ),
-        }
-    }
-
-    fn advance(&mut self, event: SupervisorEvent) {
-        self.advance_with(event, |_| {});
-    }
-
-    /// Stop answering and remove the socket, bounded.
-    async fn shutdown(mut self) {
-        if let Some((cancel, task)) = self.server.take() {
-            cancel.cancel();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
-        }
-    }
-}
-
-#[cfg(unix)]
-fn start_ipc_server(
-    config: &ConnectConfig,
-    receiver: tokio::sync::watch::Receiver<tunnel_client::supervisor_ipc::SupervisorStatus>,
-) -> Result<(IpcServer, ProfileLockHold), CliError> {
-    use tunnel_client::supervisor_ipc::{IpcError, ProfileLock, SupervisorIpc};
-    let socket = config.supervisor_socket_path();
-    let lock = match ProfileLock::acquire(&socket) {
-        Ok(lock) => lock,
-        // Fail closed: never run without the lock.
-        Err(error) => return Err(CliError::from_ipc(error)),
-    };
-    match SupervisorIpc::bind(&socket, &lock) {
-        Ok(ipc) => {
-            let cancel = CancellationToken::new();
-            // One slot: a request is a stop request, and a second one while
-            // the first is undelivered is the same request.
-            let (disconnect, requests) = tokio::sync::mpsc::channel(1);
-            let task = tokio::spawn(
-                ipc.with_disconnect(disconnect)
-                    .serve(receiver, cancel.clone()),
-            );
-            Ok((Some((cancel, task, requests)), Some(lock)))
-        }
-        Err(IpcError::Busy) => Err(CliError::from_ipc(IpcError::Busy)),
-        Err(error) => {
-            eprintln!(
-                "tunnel-client: warning: supervisor status IPC unavailable ({}): {error}; \
-                 `status` will report no supervisor",
-                error.code()
-            );
-            Ok((None, Some(lock)))
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn start_ipc_server(
-    _config: &ConnectConfig,
-    _receiver: tokio::sync::watch::Receiver<tunnel_client::supervisor_ipc::SupervisorStatus>,
-) -> Result<(IpcServer, ProfileLockHold), CliError> {
-    Ok((None, None))
-}
-
+/// `tunnel-client connect`: the library's supervisor loop
+/// (`tunnel_client::supervisor::run`) with this process's signals as its
+/// stop requests and stdout/stderr as its observer. Everything else -- the
+/// profile lock and socket, credential pinning (M0-07), reconnect and
+/// backoff (M6-C23) -- is the loop's, shared with embedding hosts (E1-07).
 async fn run_connect(path: PathBuf, json: bool, no_reconnect: bool) -> Result<(), CliError> {
     // First, before any file is read or socket opened: from here on a stop
     // request in any phase reaches the orderly path below instead of the
     // inherited disposition.
     let mut stop = StopSignals::install()?;
-    let mut config = load_runtime_config(&path)?;
-    let mut publisher = SupervisorPublisher::start(&config)?;
-    stop.attach_disconnect(publisher.disconnect.take());
-    // M0-07: after the profile lock, before the first attempt.
-    let result = match pin_credentials(&mut config) {
-        Ok(()) => run_supervised(&config, &mut stop, &mut publisher, json, no_reconnect).await,
-        Err(error) => Err(error),
+    let config = load_runtime_config(&path)?;
+    let options = SupervisorOptions {
+        config,
+        reconnect: !no_reconnect,
+        // M5 Lane B: the device opts in through the environment; the library
+        // takes the answer as an option and never reads it itself.
+        cua_opt_in: env::var(tunnel_client::CUA_OPT_IN_ENV).is_ok_and(|value| value == "1"),
+        ipc: SupervisorIpcMode::ProfileLockAndSocket,
+        // A signal before a session is ready, or between sessions, is
+        // `CANCELLED` and exit 130, as published.
+        offline_stop: OfflineStop::Cancelled,
+        // A `connect` restarted right after its predecessor was killed (a
+        // service manager's restart, a reboot) meets that predecessor's
+        // owner lease for up to about 30 s. Retried for the first 60 s;
+        // after that `OWNER_BUSY` is exit 7, as published.
+        owner_busy_startup_grace: true,
+        // Nothing in the CLI asks for an early retry.
+        reconnect_now: supervisor::ReconnectNow::default(),
+        // The classification and the codes this command has published: an
+        // unvalidated relay certificate is `CREDENTIAL_ERROR`, exit 3.
+        resilience: supervisor::Resilience::Published,
     };
-    publisher.advance(SupervisorEvent::Shutdown);
-    publisher.shutdown().await;
-    result
+    supervisor::run(options, &mut stop, &mut ConnectOutput { json }).await
 }
 
-async fn run_supervised(
-    config: &ConnectConfig,
-    stop: &mut StopSignals,
-    publisher: &mut SupervisorPublisher,
+/// `connect`'s output: each supervisor event as the line(s) this command
+/// has always printed for it, on the stream it has always used. `--json`
+/// prints one diagnostic object per event on stdout; plain mode prints the
+/// operator's lines and stays silent about status snapshots and the
+/// individual reconnect steps.
+struct ConnectOutput {
     json: bool,
-    no_reconnect: bool,
-) -> Result<(), CliError> {
-    let config = config.clone();
-    let stop_bound = stop_join_bound(&config);
-    let policy = ReconnectPolicy::new(&config.reconnect, no_reconnect);
-    let mut state = ReconnectState::default();
-    // The retry in progress, if this attempt follows a failure.
-    let mut retry: Option<u32> = None;
-    loop {
-        publisher.advance(SupervisorEvent::ConnectStarted);
-        let end = run_one_session(
-            &config,
-            stop,
-            stop_bound,
-            json,
-            policy.failure_policy(),
-            (retry, &state),
-            publisher,
-        )
-        .await?;
-        let (error, ready, retry_after) = match end {
-            SessionEnd::Stopped => return Ok(()),
-            SessionEnd::Failed {
-                error,
-                ready,
-                retry_after,
-            } => (error, ready, retry_after),
-        };
-        let decision = state.decide(
-            &policy,
-            error.cause,
-            ready.as_ref().map(|(_, lasted)| *lasted),
-            tokio::time::Instant::now(),
-            jitter_random(),
-        );
-        let decision = decision.honouring(retry_after);
-        let ReconnectDecision::Retry { attempt, delay } = decision else {
-            if policy.enabled && policy.max_attempts != 0 && state.failures > policy.max_attempts {
-                return Err(CliError {
-                    message: format!(
-                        "{} (gave up after {} consecutive reconnect attempts)",
-                        error.message, policy.max_attempts
-                    ),
-                    ..error
-                });
+}
+
+impl supervisor::Observer for ConnectOutput {
+    fn event(&mut self, event: supervisor::Event<'_>) {
+        use supervisor::Event;
+        let json = self.json;
+        match event {
+            Event::RenewalRecovered { recovery } => {
+                eprintln!("tunnel-client: resolved an interrupted credential renewal ({recovery})");
             }
-            return Err(error);
-        };
-        let session_id = ready.as_ref().map(|(id, _)| id.as_str());
-        publisher.advance_with(
-            SupervisorEvent::BackoffStarted {
+            Event::IpcUnavailable { code, message } => {
+                eprintln!(
+                    "tunnel-client: warning: supervisor status IPC unavailable ({code}): {message}; \
+                     `status` will report no supervisor"
+                );
+            }
+            Event::Ready {
+                session_id,
+                epoch,
+                generation,
+                failure_policy,
+            } => {
+                if json {
+                    print_ok_json(
+                        "connect",
+                        ConnectResult {
+                            state: "ready",
+                            session_id: Some(session_id),
+                            epoch: Some(epoch),
+                            generation: Some(generation),
+                            failure_policy,
+                            signal: None,
+                        },
+                    );
+                } else {
+                    println!(
+                        "Connected: session={session_id} epoch={epoch} generation={generation}"
+                    );
+                }
+            }
+            Event::Status(status) => {
+                if json {
+                    print_connect_status(status);
+                }
+            }
+            Event::Disconnected {
                 attempt,
-                delay_ms: millis(delay),
-            },
-            |status| {
-                status.last_error_code = Some(error.code().to_owned());
-                status.sessions = state.sessions;
-            },
-        );
-        if json {
-            print_ok_json(
-                "connect",
-                ReconnectEvent::Disconnected {
-                    attempt,
-                    sessions: state.sessions,
-                    session_id,
-                    ready_ms: ready.as_ref().map(|(_, lasted)| millis(*lasted)),
-                    code: error.code(),
-                    message: &error.message,
-                },
-            );
-            print_ok_json(
-                "connect",
-                ReconnectEvent::Backoff {
-                    attempt,
-                    sessions: state.sessions,
-                    code: error.code(),
-                    delay_ms: millis(delay),
-                },
-            );
-        } else {
-            eprintln!(
-                "tunnel-client: session ended ({}: {}); reconnecting in {} ms (attempt {attempt})",
-                error.code(),
-                error.message,
-                millis(delay)
-            );
-        }
-        // The wait races the stop request, `biased` toward it: a process
-        // sleeping in backoff exits on the first signal, not after the delay.
-        tokio::select! {
-            biased;
-            signal = stop.recv() => {
-                return Err(interrupted_during_backoff(signal?, attempt, &error));
-            }
-            () = tokio::time::sleep(delay) => {}
-        }
-        if json {
-            print_ok_json(
-                "connect",
-                ReconnectEvent::Reconnecting {
-                    attempt,
-                    sessions: state.sessions,
-                },
-            );
-        }
-        retry = Some(attempt);
-    }
-}
-
-/// One connect attempt and, if it becomes ready, its session, up to its end.
-///
-/// **Handlers, and so supervised MCP and ACP children, are per session.**
-/// They are built here for each attempt and dropped with the connector when
-/// the session ends, which ends every MCP/ACP protocol session and kills each
-/// child's process group; the loop waits (bounded) for MCP children to be
-/// reaped before it backs off. A child therefore never outlives the device
-/// session its consumer's requests arrived on, which is the M3-04 rule, and
-/// a reconnect is to the children exactly what a process restart would be.
-async fn run_one_session(
-    config: &ConnectConfig,
-    stop: &mut StopSignals,
-    stop_bound: std::time::Duration,
-    json: bool,
-    failure_policy: &'static str,
-    // The retry in progress, if this attempt follows a failure, and the
-    // loop's state.
-    (retry, state): (Option<u32>, &ReconnectState),
-    publisher: &mut SupervisorPublisher,
-) -> Result<SessionEnd, CliError> {
-    // Configured MCP and ACP exports become in-process http-forward/1
-    // handlers; an http-forward export without one is still refused at OPEN.
-    // **Both registrations run**, because an `[exports.<id>.acp]` table that
-    // was parsed and validated and then never registered would be an export
-    // the operator configured and the binary silently refused.
-    let handlers = tunnel_client::http_forward::HttpHandlers::new()
-        .with_mcp_exports(config)
-        .map_err(|error| CliError {
-            cause: Cause::ConfigError,
-            message: error.to_string(),
-            retryable: false,
-        })?
-        .with_acp_exports(config)
-        .map_err(|error| CliError {
-            cause: Cause::ConfigError,
-            message: error.to_string(),
-            retryable: false,
-        })?
-        // M5 Lane B: refused unless this build has the `cua` feature and the
-        // device opted in through the environment.
-        .with_cua_exports(
-            config,
-            std::env::var(tunnel_client::CUA_OPT_IN_ENV).is_ok_and(|value| value == "1"),
-        )
-        .map_err(|error| CliError {
-            cause: Cause::ConfigError,
-            message: error.to_string(),
-            retryable: false,
-        })?;
-    // Kept across the move so the stop path can wait for supervised MCP
-    // children to be reaped (M6-C29).
-    let mcp_children = handlers.mcp_diagnostics_source();
-    let cancellation = CancellationToken::new();
-    let options = ConnectOptions {
-        config: config.clone(),
-        cancellation: cancellation.clone(),
-        profile: tunnel_client::TransportProfile::M2,
-    };
-    let connect = tunnel_client::connect_with_http_handlers(options, handlers);
-    tokio::pin!(connect);
-    // `biased`, connect first: when the attempt completes in the same poll
-    // as a stop request, the session **is** ready (`connect_m2` published
-    // `Readiness::Ready` before returning), so it must take the orderly path
-    // and print its `stopped` event rather than be reported as a pre-ready
-    // cancellation. The pending signal is not lost; the session loop's first
-    // poll receives it.
-    let (handle, stop_requested) = tokio::select! {
-        biased;
-        result = &mut connect => match result {
-            Ok(handle) => (handle, None),
-            // The attempt failed before a session was ready; the handlers
-            // went with it, and no child was started.
-            Err(error) => {
-                let retry_after = error.retry_after();
-                return Ok(SessionEnd::Failed {
-                    error: attempt_error(error, config, unix_now()),
-                    ready: None,
-                    retry_after,
-                });
-            }
-        },
-        signal = stop.recv() => {
-            let signal = signal?;
-            // Cancel, then let the attempt unwind so the sockets it opened
-            // are closed by their owner rather than by process exit.
-            cancellation.cancel();
-            match bounded(&mut connect, CANCELLED_CONNECT_UNWIND, stop.recv()).await? {
-                // It finished before it saw the cancellation: that session
-                // was ready, so it is stopped in order, `stopped` included.
-                Bounded::Done(Ok(handle)) => (handle, Some(signal)),
-                Bounded::Interrupted(second) => {
-                    return Err(abandoned(second, Some(signal), "the cancelled connect attempt to unwind"));
+                sessions,
+                session_id,
+                ready_ms,
+                code,
+                message,
+            } => {
+                if json {
+                    print_ok_json(
+                        "connect",
+                        ReconnectEvent::Disconnected {
+                            attempt,
+                            sessions,
+                            session_id,
+                            ready_ms,
+                            code,
+                            message,
+                        },
+                    );
                 }
-                Bounded::Done(Err(_)) | Bounded::TimedOut => {
-                    return Err(interrupted_before_ready(signal));
+            }
+            Event::Backoff {
+                attempt,
+                sessions,
+                code,
+                message,
+                delay_ms,
+            } => {
+                if json {
+                    print_ok_json(
+                        "connect",
+                        ReconnectEvent::Backoff {
+                            attempt,
+                            sessions,
+                            code,
+                            delay_ms,
+                        },
+                    );
+                } else {
+                    eprintln!(
+                        "tunnel-client: session ended ({code}: {message}); reconnecting in {delay_ms} ms (attempt {attempt})"
+                    );
+                }
+            }
+            Event::Reconnecting { attempt, sessions } => {
+                if json {
+                    print_ok_json(
+                        "connect",
+                        ReconnectEvent::Reconnecting { attempt, sessions },
+                    );
+                }
+            }
+            Event::Reconnected {
+                attempt,
+                sessions,
+                session_id,
+            } => {
+                if json {
+                    print_ok_json(
+                        "connect",
+                        ReconnectEvent::Reconnected {
+                            attempt,
+                            sessions,
+                            session_id,
+                        },
+                    );
+                }
+            }
+            Event::ChildrenUnreaped { unreaped, bound_ms } => {
+                report_unreaped(json, unreaped, bound_ms);
+            }
+            Event::Stopped {
+                failure_policy,
+                request,
+            } => {
+                if json {
+                    print_ok_json(
+                        "connect",
+                        ConnectResult {
+                            state: "stopped",
+                            session_id: None,
+                            epoch: None,
+                            generation: None,
+                            failure_policy,
+                            signal: Some(request.name()),
+                        },
+                    );
+                } else {
+                    println!("Stopped.");
                 }
             }
         }
-    };
-    let ready_at = tokio::time::Instant::now();
-    let session_id = handle.status().borrow().session_id.clone();
-    let outcome = match stop_requested {
-        Some(signal) => Ok(signal),
-        None => {
-            if let Some(attempt) = retry
-                && json
-            {
-                print_ok_json(
-                    "connect",
-                    ReconnectEvent::Reconnected {
-                        attempt,
-                        sessions: state.sessions + 1,
-                        session_id: session_id.as_deref(),
-                    },
-                );
-            }
-            publisher.advance_with(SupervisorEvent::SessionReady, |status| {
-                status.sessions = state.sessions + 1;
-            });
-            run_session(&handle, stop, stop_bound, json, failure_policy, publisher).await
-        }
-    };
-    publisher.advance(SupervisorEvent::SessionEnding);
-    match outcome {
-        Ok(first) => {
-            cancellation.cancel();
-            join_after_stop(handle.stop(), stop_bound, stop.recv(), first).await?;
-            let unreaped = wait_for_supervised_children(
-                || mcp_children.children_running(),
-                stop.recv(),
-                Some(first),
-            )
-            .await?;
-            report_unreaped(json, unreaped);
-            if json {
-                print_ok_json(
-                    "connect",
-                    ConnectResult {
-                        state: "stopped",
-                        session_id: None,
-                        epoch: None,
-                        generation: None,
-                        failure_policy,
-                        signal: Some(first.name()),
-                    },
-                );
-            } else {
-                println!("Stopped.");
-            }
-            Ok(SessionEnd::Stopped)
-        }
-        // A second stop request already abandoned the drain; that operator
-        // has asked not to wait, and the children's kill was never requested.
-        Err(error) if error.cause == Cause::Cancelled => Err(error),
-        Err(error) => {
-            let lasted = ready_at.elapsed();
-            let unreaped =
-                wait_for_supervised_children(|| mcp_children.children_running(), stop.recv(), None)
-                    .await?;
-            report_unreaped(json, unreaped);
-            Ok(SessionEnd::Failed {
-                error,
-                ready: Some((session_id.unwrap_or_default(), lasted)),
-                retry_after: None,
-            })
-        }
-    }
-}
-
-/// Bound on waiting for supervised MCP children to be reaped after the
-/// connector stops. Their kill is `SIGKILL` to the process group, so a reap
-/// takes milliseconds; the bound only caps a defect, and when it fires the
-/// process exits anyway and the sentinel, if installed, fires.
-const SUPERVISED_CHILD_REAP_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Wait, bounded, until `running()` reaches zero, unless another stop
-/// request arrives first.
-///
-/// The session actor dropped its handlers inside `handle.stop()`, which
-/// *requests* every supervised MCP child's group kill; the kill, the reap
-/// and the sentinel stand-down run on a spawned task. Returning from `main`
-/// before they ran would tear the runtime down with that task possibly
-/// never polled -- measured (M6-C29) to leave an in-group helper alive in 7
-/// of 50 runs on this runtime flavour, and every time on a current-thread
-/// one, when no sentinel is installed. Since M6-C28 a `ChildHandle` dropped
-/// by that teardown signals its group synchronously, so the helper no longer
-/// survives it; the wait still keeps the reap and the sentinel's stand-down,
-/// rather than its firing, on the orderly path. A timed-out wait is not an error, but
-/// it is not silent either: the result is how many children were still
-/// unreaped at the bound, and the caller reports a non-zero count
-/// (`report_unreaped`).
-async fn wait_for_supervised_children<R, S>(
-    running: R,
-    next_stop: S,
-    first: Option<StopSignal>,
-) -> Result<u64, CliError>
-where
-    R: Fn() -> u64,
-    S: std::future::Future<Output = Result<StopSignal, CliError>>,
-{
-    wait_for_supervised_children_within(running, SUPERVISED_CHILD_REAP_BOUND, next_stop, first)
-        .await
-}
-
-async fn wait_for_supervised_children_within<R, S>(
-    running: R,
-    bound: std::time::Duration,
-    next_stop: S,
-    first: Option<StopSignal>,
-) -> Result<u64, CliError>
-where
-    R: Fn() -> u64,
-    S: std::future::Future<Output = Result<StopSignal, CliError>>,
-{
-    let reaped = async {
-        while running() > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    };
-    match bounded(reaped, bound, next_stop).await? {
-        Bounded::Done(()) => Ok(0),
-        Bounded::TimedOut => Ok(running()),
-        Bounded::Interrupted(second) => Err(abandoned(
-            second,
-            first,
-            "supervised MCP children to be reaped",
-        )),
     }
 }
 
@@ -2414,11 +1064,7 @@ struct UnreapedEvent {
     bound_ms: u64,
 }
 
-fn report_unreaped(json: bool, unreaped: u64) {
-    if unreaped == 0 {
-        return;
-    }
-    let bound_ms = millis(SUPERVISED_CHILD_REAP_BOUND);
+fn report_unreaped(json: bool, unreaped: u64, bound_ms: u64) {
     if json {
         print_ok_json(
             "connect",
@@ -2433,431 +1079,6 @@ fn report_unreaped(json: bool, unreaped: u64) {
             "tunnel-client: {unreaped} supervised MCP child process(es) not reaped within {bound_ms} ms; continuing"
         );
     }
-}
-
-/// Join a connector whose session ended by itself, bounded and abandonable
-/// like every other wait on the stop path. Its supervisor has normally
-/// returned already, so this is immediate; the bound caps a defect.
-async fn join_after_close(
-    handle: &tunnel_client::ConnectionHandle,
-    stop: &mut StopSignals,
-    bound: std::time::Duration,
-) -> Result<Result<(), ClientError>, CliError> {
-    match bounded(handle.stop(), bound, stop.recv()).await? {
-        Bounded::Done(result) => Ok(result),
-        Bounded::Interrupted(second) => {
-            Err(abandoned(second, None, "the closed connector to join"))
-        }
-        Bounded::TimedOut => Err(CliError {
-            cause: Cause::SupervisorFailed,
-            message: format!(
-                "the connector did not join within {} s after its session closed",
-                bound.as_secs()
-            ),
-            retryable: false,
-        }),
-    }
-}
-
-/// The live session, from ready to its end: an orderly stop on request, or
-/// the connector's own terminal cause.
-///
-/// Returns the stop request that ended it; the caller runs the orderly stop,
-/// so the ready-boundary case in `run_connect` shares it exactly.
-async fn run_session(
-    handle: &tunnel_client::ConnectionHandle,
-    stop: &mut StopSignals,
-    bound: std::time::Duration,
-    json: bool,
-    failure_policy: &'static str,
-    publisher: &mut SupervisorPublisher,
-) -> Result<StopSignal, CliError> {
-    let mut readiness = handle.readiness();
-    let initial = readiness.borrow_and_update().clone();
-    if let tunnel_client::Readiness::Closed { reason } = initial {
-        return Err(closed_session_error(
-            reason,
-            join_after_close(handle, stop, bound).await?,
-        ));
-    }
-    if let tunnel_client::Readiness::Ready(info) = &initial {
-        if json {
-            print_ok_json(
-                "connect",
-                ConnectResult {
-                    state: "ready",
-                    session_id: Some(&info.session_id),
-                    epoch: Some(info.epoch),
-                    generation: Some(info.generation),
-                    failure_policy,
-                    signal: None,
-                },
-            );
-        } else {
-            println!(
-                "Connected: session={} epoch={} generation={}",
-                info.session_id, info.epoch, info.generation
-            );
-        }
-    }
-
-    let mut status = handle.status();
-    let last_status = status.borrow().clone();
-    publisher.advance(SupervisorEvent::SessionSnapshot(Box::new(
-        (&last_status).into(),
-    )));
-    if json {
-        // Publish the already-ready snapshot once.  A watch receiver cloned
-        // after connect observes the current value, so waiting only for
-        // `changed()` would otherwise omit the first bounded identity event.
-        print_connect_status(&last_status);
-    }
-    let mut emitter = ConnectStatusEmitter::new(&last_status);
-    // The same orderly path for SIGINT and SIGTERM, and for every phase a
-    // live session can be in, rotation included: this watch runs for the
-    // whole life of the session.
-    let end = watch_session(
-        stop.recv(),
-        &mut readiness,
-        &mut status,
-        &mut emitter,
-        |current| {
-            publisher.advance(SupervisorEvent::SessionSnapshot(Box::new(current.into())));
-        },
-        |current| {
-            if json {
-                print_connect_status(current);
-            }
-        },
-    )
-    .await;
-    match end {
-        SessionWatchEnd::Stop(signal) => signal,
-        SessionWatchEnd::Closed(reason) => Err(closed_session_error(
-            reason,
-            join_after_close(handle, stop, bound).await?,
-        )),
-        SessionWatchEnd::ReadinessStopped => Err(stopped_connector_error(
-            &mut readiness,
-            handle,
-            stop,
-            bound,
-            "connector supervisor stopped",
-        )
-        .await?),
-        // The status publisher stopping must not outrank the typed terminal
-        // cause the readiness channel still holds.
-        SessionWatchEnd::StatusStopped => Err(stopped_connector_error(
-            &mut readiness,
-            handle,
-            stop,
-            bound,
-            "connector status publisher stopped",
-        )
-        .await?),
-    }
-}
-
-/// How a live session's watch ended.
-#[derive(Debug)]
-enum SessionWatchEnd {
-    Stop(Result<StopSignal, CliError>),
-    Closed(String),
-    ReadinessStopped,
-    StatusStopped,
-}
-
-/// Watch a live session until a stop request, a terminal readiness state or a
-/// stopped channel, forwarding every status snapshot to `on_status` and the
-/// ones worth a `connect-status` event to `emit` (through `emitter`).
-///
-/// **The final snapshot is never lost** (M7-C167 review): on every exit the
-/// latest status is read once more, and emitted if it holds anything not yet
-/// printed, including refusal counts still held back by the rate bound. A
-/// dropped status sender keeps its last value, so this also covers the
-/// publisher stopping.
-async fn watch_session<F>(
-    stop: F,
-    readiness: &mut tokio::sync::watch::Receiver<tunnel_client::Readiness>,
-    status: &mut tokio::sync::watch::Receiver<tunnel_client::ConnectionStatus>,
-    emitter: &mut ConnectStatusEmitter,
-    mut on_status: impl FnMut(&tunnel_client::ConnectionStatus),
-    mut emit: impl FnMut(&tunnel_client::ConnectionStatus),
-) -> SessionWatchEnd
-where
-    F: std::future::Future<Output = Result<StopSignal, CliError>>,
-{
-    tokio::pin!(stop);
-    let end = loop {
-        let trailing = emitter.trailing_deadline();
-        tokio::select! {
-            signal = &mut stop => break SessionWatchEnd::Stop(signal),
-            changed = readiness.changed() => {
-                if changed.is_err() {
-                    break SessionWatchEnd::ReadinessStopped;
-                }
-                let state = readiness.borrow_and_update().clone();
-                if let tunnel_client::Readiness::Closed { reason } = state {
-                    break SessionWatchEnd::Closed(reason);
-                }
-            }
-            changed = status.changed() => {
-                if changed.is_err() {
-                    break SessionWatchEnd::StatusStopped;
-                }
-                let current = status.borrow_and_update().clone();
-                on_status(&current);
-                if emitter.observe(&current, tokio::time::Instant::now()) {
-                    emit(&current);
-                }
-            }
-            () = tokio::time::sleep_until(trailing.unwrap_or_else(tokio::time::Instant::now)),
-                if trailing.is_some() =>
-            {
-                if let Some(pending) = emitter.fire(tokio::time::Instant::now()) {
-                    emit(&pending);
-                }
-            }
-        }
-    };
-    let current = status.borrow_and_update().clone();
-    on_status(&current);
-    if emitter.finish(&current) {
-        emit(&current);
-    }
-    end
-}
-
-/// The minimum spacing of `connect-status` events caused **only** by a new
-/// refusal count (M7-C167 review).  A refusal storm would otherwise print one
-/// event per refused OPEN; with this bound it prints at most one per second,
-/// plus a trailing event carrying the final counts.
-const REFUSAL_STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// Decides which status snapshots become `connect-status` events.
-///
-/// A change to any field `should_emit_connect_status` compares is emitted at
-/// once, with the current refusal counts.  A change to `open_refusals_sent`
-/// alone is emitted at most once per [`REFUSAL_STATUS_INTERVAL`]; a change
-/// held back is emitted when the interval ends (the trailing event), or at
-/// the end of the session by `finish`, whichever comes first.
-struct ConnectStatusEmitter {
-    last_observed: tunnel_client::ConnectionStatus,
-    printed_refusals: tunnel_client::OpenRefusalCounts,
-    refusal_rate: RefusalRate,
-}
-
-/// Where the refusal-count rate bound stands.
-///
-/// ```text
-/// Unlimited --printed counts--> Cooling --counts held back--> Holding
-/// Holding --printed counts--> Cooling (window restarts)
-/// Holding --printed, or nothing left to hold--> Cooling (window kept)
-/// ```
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RefusalRate {
-    /// No refusal count has been printed yet: the next one prints at once.
-    Unlimited,
-    /// Counts were printed at `printed_at`; nothing is held back.
-    Cooling { printed_at: tokio::time::Instant },
-    /// Newer counts are held back until the window that began at
-    /// `printed_at` ends.
-    Holding { printed_at: tokio::time::Instant },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RefusalRateEvent {
-    /// A status event was printed at `now`; `refusals_changed` says whether
-    /// it carried refusal counts not printed before.
-    Printed {
-        now: tokio::time::Instant,
-        refusals_changed: bool,
-    },
-    /// A snapshot was observed and not printed; `refusals_unprinted` says
-    /// whether it holds refusal counts not printed yet.
-    Withheld { refusals_unprinted: bool },
-}
-
-/// Counts can only be held back inside a window, and a window only exists
-/// once counts have been printed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct HeldWithoutWindow;
-
-impl RefusalRate {
-    /// When refusal counts were last printed.
-    fn printed_at(self) -> Option<tokio::time::Instant> {
-        match self {
-            Self::Unlimited => None,
-            Self::Cooling { printed_at } | Self::Holding { printed_at } => Some(printed_at),
-        }
-    }
-
-    fn holding(self) -> bool {
-        matches!(self, Self::Holding { .. })
-    }
-
-    /// The only place the rate bound's state changes.
-    fn on_event(self, event: RefusalRateEvent) -> Result<Self, HeldWithoutWindow> {
-        match (self, event) {
-            (
-                _,
-                RefusalRateEvent::Printed {
-                    now,
-                    refusals_changed: true,
-                },
-            ) => Ok(Self::Cooling { printed_at: now }),
-            (
-                Self::Unlimited,
-                RefusalRateEvent::Printed {
-                    refusals_changed: false,
-                    ..
-                }
-                | RefusalRateEvent::Withheld {
-                    refusals_unprinted: false,
-                },
-            ) => Ok(Self::Unlimited),
-            (
-                Self::Cooling { printed_at } | Self::Holding { printed_at },
-                RefusalRateEvent::Printed {
-                    refusals_changed: false,
-                    ..
-                }
-                | RefusalRateEvent::Withheld {
-                    refusals_unprinted: false,
-                },
-            ) => Ok(Self::Cooling { printed_at }),
-            (
-                Self::Cooling { printed_at } | Self::Holding { printed_at },
-                RefusalRateEvent::Withheld {
-                    refusals_unprinted: true,
-                },
-            ) => Ok(Self::Holding { printed_at }),
-            (
-                Self::Unlimited,
-                RefusalRateEvent::Withheld {
-                    refusals_unprinted: true,
-                },
-            ) => Err(HeldWithoutWindow),
-        }
-    }
-}
-
-impl ConnectStatusEmitter {
-    /// Start from the snapshot already printed at ready.
-    fn new(printed: &tunnel_client::ConnectionStatus) -> Self {
-        Self {
-            last_observed: printed.clone(),
-            printed_refusals: printed.open_refusals_sent,
-            refusal_rate: RefusalRate::Unlimited,
-        }
-    }
-
-    fn reportable(status: &tunnel_client::ConnectionStatus) -> bool {
-        status.session_id.is_some() && status.control_local_addr.is_some()
-    }
-
-    fn mark_printed(&mut self, now: tokio::time::Instant, refusals_changed: bool) {
-        self.advance(RefusalRateEvent::Printed {
-            now,
-            refusals_changed,
-        });
-        self.printed_refusals = self.last_observed.open_refusals_sent;
-    }
-
-    fn advance(&mut self, event: RefusalRateEvent) {
-        // Counts are only withheld while a window is open, so the one
-        // refusal cannot arise from `observe`; the state is then kept.
-        if let Ok(next) = self.refusal_rate.on_event(event) {
-            self.refusal_rate = next;
-        }
-    }
-
-    /// Record `current`; `true` means print it now.
-    fn observe(
-        &mut self,
-        current: &tunnel_client::ConnectionStatus,
-        now: tokio::time::Instant,
-    ) -> bool {
-        let other = should_emit_connect_status(&self.last_observed, current);
-        let refusals =
-            Self::reportable(current) && current.open_refusals_sent != self.printed_refusals;
-        self.last_observed = current.clone();
-        let window_open = self
-            .refusal_rate
-            .printed_at()
-            .is_none_or(|last| now >= last + REFUSAL_STATUS_INTERVAL);
-        if other || (refusals && window_open) {
-            self.mark_printed(now, refusals);
-            return true;
-        }
-        self.advance(RefusalRateEvent::Withheld {
-            refusals_unprinted: refusals,
-        });
-        false
-    }
-
-    /// When the held-back refusal counts are due, if any are held back.
-    fn trailing_deadline(&self) -> Option<tokio::time::Instant> {
-        match self.refusal_rate {
-            RefusalRate::Holding { printed_at } => Some(printed_at + REFUSAL_STATUS_INTERVAL),
-            RefusalRate::Unlimited | RefusalRate::Cooling { .. } => None,
-        }
-    }
-
-    /// The trailing event: the latest snapshot, if counts are held back.
-    fn fire(&mut self, now: tokio::time::Instant) -> Option<tunnel_client::ConnectionStatus> {
-        if !self.refusal_rate.holding() {
-            return None;
-        }
-        self.mark_printed(now, true);
-        Some(self.last_observed.clone())
-    }
-
-    /// The session is ending: `true` means print `current`, whatever the rate
-    /// bound, because it holds something not yet printed.
-    fn finish(&mut self, current: &tunnel_client::ConnectionStatus) -> bool {
-        let other = should_emit_connect_status(&self.last_observed, current);
-        let refusals =
-            Self::reportable(current) && current.open_refusals_sent != self.printed_refusals;
-        self.last_observed = current.clone();
-        if other || refusals {
-            self.mark_printed(tokio::time::Instant::now(), refusals);
-            return true;
-        }
-        false
-    }
-}
-
-fn should_emit_connect_status(
-    previous: &tunnel_client::ConnectionStatus,
-    current: &tunnel_client::ConnectionStatus,
-) -> bool {
-    current.session_id.is_some()
-        && current.control_local_addr.is_some()
-        && (previous.session_id != current.session_id
-            || previous.epoch != current.epoch
-            || previous.active_generation != current.active_generation
-            || previous.active_connection_id != current.active_connection_id
-            || previous.candidate_generation != current.candidate_generation
-            || previous.candidate_connection_id != current.candidate_connection_id
-            || previous.phase != current.phase
-            || previous.rotations_completed != current.rotations_completed
-            || previous.recovery_attempt != current.recovery_attempt
-            || previous.recovery_attempt_started_at_ms != current.recovery_attempt_started_at_ms
-            || previous.recovery_attempt_deadline_ms != current.recovery_attempt_deadline_ms
-            || previous.recovery_episode_deadline_ms != current.recovery_episode_deadline_ms
-            || previous.recovery_closed_connection_ids != current.recovery_closed_connection_ids
-            || previous.recovery_reset_reason != current.recovery_reset_reason
-            || previous.recovery_old_generation != current.recovery_old_generation
-            || previous.recovery_old_connection_id != current.recovery_old_connection_id
-            || previous.recovery_successor_generation != current.recovery_successor_generation
-            || previous.recovery_successor_connection_id
-                != current.recovery_successor_connection_id
-            || previous.control_local_addr != current.control_local_addr
-            || previous.active_local_addr != current.active_local_addr
-            || previous.candidate_local_addr != current.candidate_local_addr
-            || previous.drain_fences != current.drain_fences
-            || previous.drain_acks != current.drain_acks)
 }
 
 fn print_connect_status(status: &tunnel_client::ConnectionStatus) {
@@ -2889,61 +1110,6 @@ fn connect_status_result(status: &tunnel_client::ConnectionStatus) -> ConnectSta
         drain_fences: status.drain_fences,
         drain_acks: status.drain_acks,
         open_refusals_sent: OpenRefusalCountsJson(status.open_refusals_sent),
-    }
-}
-
-/// Recover the connector's typed terminal cause after one of its channels
-/// has stopped.
-///
-/// The supervisor publishes its closed status and then `Readiness::Closed`
-/// with the typed reason, and only afterwards returns, which drops both watch
-/// senders.  Both channels therefore become ready at the same moment, and
-/// `tokio::select!` picks a ready branch at random: whichever branch observes
-/// its sender drop first would otherwise report a generic supervisor failure
-/// and discard the typed reason the other channel is still holding.  That is
-/// how an exhausted recovery episode lost its diagnostic under load.
-///
-/// A dropped sender does not erase a watch channel's last value, so the
-/// retained readiness remains authoritative and is consulted first.  `None`
-/// means there really is no terminal reason to report — a panicked or aborted
-/// supervisor that never published one — and the caller's generic failure
-/// stands.
-fn retained_closed_reason(
-    readiness: &mut tokio::sync::watch::Receiver<tunnel_client::Readiness>,
-) -> Option<String> {
-    match readiness.borrow_and_update().clone() {
-        tunnel_client::Readiness::Closed { reason } => Some(reason),
-        _ => None,
-    }
-}
-
-/// Terminal error for a connector channel that has stopped, preferring the
-/// retained typed cause over the generic supervisor failure.
-async fn stopped_connector_error(
-    readiness: &mut tokio::sync::watch::Receiver<tunnel_client::Readiness>,
-    handle: &tunnel_client::ConnectionHandle,
-    stop: &mut StopSignals,
-    bound: std::time::Duration,
-    fallback_message: &'static str,
-) -> Result<CliError, CliError> {
-    Ok(match retained_closed_reason(readiness) {
-        Some(reason) => closed_session_error(reason, join_after_close(handle, stop, bound).await?),
-        None => CliError {
-            cause: Cause::SupervisorFailed,
-            message: fallback_message.to_owned(),
-            retryable: false,
-        },
-    })
-}
-
-fn closed_session_error(reason: String, stop_result: Result<(), ClientError>) -> CliError {
-    match stop_result {
-        Ok(()) => CliError {
-            cause: Cause::SessionClosed,
-            message: reason,
-            retryable: true,
-        },
-        Err(error) => CliError::from_client(error),
     }
 }
 
@@ -3339,349 +1505,7 @@ backoff, or exits at once with --no-reconnect."
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn snapshot_of(phase: &str) -> Box<tunnel_client::supervisor_ipc::SessionStatus> {
-        Box::new(tunnel_client::supervisor_ipc::SessionStatus {
-            phase: phase.to_owned(),
-            session_id: Some("session".to_owned()),
-            ..tunnel_client::supervisor_ipc::SessionStatus::default()
-        })
-    }
-
-    fn every_supervisor_phase() -> Vec<SupervisorPhase> {
-        vec![
-            SupervisorPhase::Starting,
-            SupervisorPhase::Connecting { retry: Some(3) },
-            SupervisorPhase::Ready {
-                retry: Some(3),
-                session: Some(snapshot_of("active")),
-            },
-            SupervisorPhase::SessionStopping {
-                retry: Some(3),
-                session: Some(snapshot_of("active")),
-            },
-            SupervisorPhase::Backoff {
-                attempt: 4,
-                delay_ms: 250,
-            },
-            SupervisorPhase::ShuttingDown {
-                attempt: Some(4),
-                retry_delay_ms: Some(250),
-            },
-        ]
-    }
-
-    fn every_supervisor_event() -> Vec<SupervisorEvent> {
-        vec![
-            SupervisorEvent::ConnectStarted,
-            SupervisorEvent::SessionReady,
-            SupervisorEvent::SessionSnapshot(snapshot_of("draining")),
-            SupervisorEvent::SessionEnding,
-            SupervisorEvent::BackoffStarted {
-                attempt: 5,
-                delay_ms: 500,
-            },
-            SupervisorEvent::Shutdown,
-        ]
-    }
-
-    /// The supervisor phase's whole transition table: each legal transition
-    /// lands on the stated phase, and every other pair is refused.
-    #[test]
-    fn supervisor_phase_transition_table_is_exact() {
-        let expected = |phase: &SupervisorPhase, event: &SupervisorEvent| match (phase, event) {
-            (SupervisorPhase::Starting, SupervisorEvent::ConnectStarted) => {
-                Some(SupervisorPhase::Connecting { retry: None })
-            }
-            (SupervisorPhase::Backoff { .. }, SupervisorEvent::ConnectStarted) => {
-                Some(SupervisorPhase::Connecting { retry: Some(4) })
-            }
-            (SupervisorPhase::Connecting { .. }, SupervisorEvent::SessionReady) => {
-                Some(SupervisorPhase::Ready {
-                    retry: Some(3),
-                    session: None,
-                })
-            }
-            (SupervisorPhase::Ready { .. }, SupervisorEvent::SessionSnapshot(_)) => {
-                Some(SupervisorPhase::Ready {
-                    retry: Some(3),
-                    session: Some(snapshot_of("draining")),
-                })
-            }
-            (SupervisorPhase::Connecting { .. }, SupervisorEvent::SessionEnding) => {
-                Some(SupervisorPhase::SessionStopping {
-                    retry: Some(3),
-                    session: None,
-                })
-            }
-            (SupervisorPhase::Ready { .. }, SupervisorEvent::SessionEnding) => {
-                Some(SupervisorPhase::SessionStopping {
-                    retry: Some(3),
-                    session: Some(snapshot_of("active")),
-                })
-            }
-            (
-                SupervisorPhase::Connecting { .. } | SupervisorPhase::SessionStopping { .. },
-                SupervisorEvent::BackoffStarted { .. },
-            ) => Some(SupervisorPhase::Backoff {
-                attempt: 5,
-                delay_ms: 500,
-            }),
-            (SupervisorPhase::Starting, SupervisorEvent::Shutdown) => {
-                Some(SupervisorPhase::ShuttingDown {
-                    attempt: None,
-                    retry_delay_ms: None,
-                })
-            }
-            (
-                SupervisorPhase::Connecting { .. }
-                | SupervisorPhase::Ready { .. }
-                | SupervisorPhase::SessionStopping { .. },
-                SupervisorEvent::Shutdown,
-            ) => Some(SupervisorPhase::ShuttingDown {
-                attempt: Some(3),
-                retry_delay_ms: None,
-            }),
-            (SupervisorPhase::Backoff { .. }, SupervisorEvent::Shutdown) => {
-                Some(SupervisorPhase::ShuttingDown {
-                    attempt: Some(4),
-                    retry_delay_ms: Some(250),
-                })
-            }
-            _ => None,
-        };
-        let mut legal = 0;
-        for phase in every_supervisor_phase() {
-            for event in every_supervisor_event() {
-                let outcome = phase.clone().on_event(event.clone());
-                match expected(&phase, &event) {
-                    Some(next) => {
-                        legal += 1;
-                        assert_eq!(outcome, Ok(next), "{phase:?} on {event:?}");
-                    }
-                    None => assert_eq!(
-                        outcome,
-                        Err(IllegalSupervisorTransition {
-                            from: phase.state(),
-                            event: event.clone(),
-                        }),
-                        "{phase:?} must refuse {event:?}"
-                    ),
-                }
-            }
-        }
-        assert_eq!(legal, 13, "the table has exactly thirteen transitions");
-    }
-
-    /// What the supervisor published before the phase was an enum: the
-    /// field assignments each call site made by hand. Kept as the reference
-    /// the projection must reproduce byte for byte.
-    fn legacy_publication(
-        status: &mut tunnel_client::supervisor_ipc::SupervisorStatus,
-        event: &SupervisorEvent,
-    ) {
-        match event {
-            SupervisorEvent::ConnectStarted => {
-                // `retry` was the attempt the previous backoff published.
-                let retry = status.attempt.filter(|_| status.state == "backoff");
-                status.state = "connecting".to_owned();
-                status.attempt = retry;
-                status.retry_delay_ms = None;
-                status.session = None;
-            }
-            SupervisorEvent::SessionReady => status.state = "ready".to_owned(),
-            SupervisorEvent::SessionSnapshot(session) => {
-                status.session = Some((**session).clone());
-            }
-            SupervisorEvent::SessionEnding => status.state = "stopping".to_owned(),
-            SupervisorEvent::BackoffStarted { attempt, delay_ms } => {
-                status.state = "backoff".to_owned();
-                status.attempt = Some(*attempt);
-                status.retry_delay_ms = Some(*delay_ms);
-                status.session = None;
-            }
-            SupervisorEvent::Shutdown => {
-                status.state = "stopping".to_owned();
-                status.session = None;
-            }
-        }
-    }
-
-    /// Every path the supervisor loop can take publishes, after each step,
-    /// exactly the bytes the hand-set fields used to.
-    #[test]
-    fn supervisor_phase_publishes_the_same_status_bytes_as_before() {
-        use SupervisorEvent::{
-            BackoffStarted, ConnectStarted, SessionEnding, SessionReady, SessionSnapshot, Shutdown,
-        };
-        let backoff = |attempt| BackoffStarted {
-            attempt,
-            delay_ms: 125 * u64::from(attempt),
-        };
-        let paths: Vec<Vec<SupervisorEvent>> = vec![
-            // Credentials could not be pinned.
-            vec![Shutdown],
-            // A session, stopped in order.
-            vec![
-                ConnectStarted,
-                SessionReady,
-                SessionSnapshot(snapshot_of("active")),
-                SessionSnapshot(snapshot_of("draining")),
-                SessionEnding,
-                Shutdown,
-            ],
-            // A stop request as the attempt completed.
-            vec![ConnectStarted, SessionEnding, Shutdown],
-            // A session that closed before its first snapshot, then retries
-            // that fail before ready, then a stop during the backoff.
-            vec![
-                ConnectStarted,
-                SessionReady,
-                SessionEnding,
-                backoff(1),
-                ConnectStarted,
-                backoff(2),
-                Shutdown,
-            ],
-            // A lost session, a successful retry, and a terminal failure.
-            vec![
-                ConnectStarted,
-                SessionReady,
-                SessionSnapshot(snapshot_of("active")),
-                SessionEnding,
-                backoff(1),
-                ConnectStarted,
-                SessionReady,
-                SessionSnapshot(snapshot_of("active")),
-                SessionEnding,
-                Shutdown,
-            ],
-            // A terminal failure of the first attempt.
-            vec![ConnectStarted, Shutdown],
-        ];
-        for path in paths {
-            let mut phase = SupervisorPhase::Starting;
-            let mut published = tunnel_client::supervisor_ipc::SupervisorStatus::default();
-            phase.project(&mut published);
-            let mut legacy = tunnel_client::supervisor_ipc::SupervisorStatus {
-                state: "starting".to_owned(),
-                ..tunnel_client::supervisor_ipc::SupervisorStatus::default()
-            };
-            assert_eq!(
-                serde_json::to_string(&published).expect("status"),
-                serde_json::to_string(&legacy).expect("status")
-            );
-            for event in &path {
-                phase = phase
-                    .on_event(event.clone())
-                    .unwrap_or_else(|illegal| panic!("{illegal:?} in {path:?}"));
-                phase.project(&mut published);
-                legacy_publication(&mut legacy, event);
-                assert_eq!(
-                    serde_json::to_string(&published).expect("status"),
-                    serde_json::to_string(&legacy).expect("status"),
-                    "after {event:?} in {path:?}"
-                );
-            }
-        }
-    }
-
-    /// The phase fields of the status answer, pinned as literal JSON.
-    #[test]
-    fn supervisor_phase_status_json_is_pinned() {
-        let published = |phase: &SupervisorPhase| {
-            let mut status = tunnel_client::supervisor_ipc::SupervisorStatus::default();
-            phase.project(&mut status);
-            let value = serde_json::to_value(&status).expect("status");
-            format!(
-                r#"{{"state":{},"attempt":{},"retry_delay_ms":{},"session":{}}}"#,
-                value["state"],
-                value["attempt"],
-                value["retry_delay_ms"],
-                if value["session"].is_null() {
-                    "null".to_owned()
-                } else {
-                    value["session"]["phase"].to_string()
-                }
-            )
-        };
-        let pinned = [
-            r#"{"state":"starting","attempt":null,"retry_delay_ms":null,"session":null}"#,
-            r#"{"state":"connecting","attempt":3,"retry_delay_ms":null,"session":null}"#,
-            r#"{"state":"ready","attempt":3,"retry_delay_ms":null,"session":"active"}"#,
-            r#"{"state":"stopping","attempt":3,"retry_delay_ms":null,"session":"active"}"#,
-            r#"{"state":"backoff","attempt":4,"retry_delay_ms":250,"session":null}"#,
-            r#"{"state":"stopping","attempt":4,"retry_delay_ms":250,"session":null}"#,
-        ];
-        for (phase, pinned) in every_supervisor_phase().iter().zip(pinned) {
-            assert_eq!(published(phase), pinned, "{phase:?}");
-        }
-        let mut status = tunnel_client::supervisor_ipc::SupervisorStatus::default();
-        SupervisorPhase::Backoff {
-            attempt: 4,
-            delay_ms: 250,
-        }
-        .project(&mut status);
-        assert_eq!(
-            serde_json::to_string(&status).expect("status"),
-            concat!(
-                r#"{"pid":0,"state":"backoff","device_id":"","sessions":0,"attempt":4,"#,
-                r#""retry_delay_ms":250,"last_error_code":null,"#,
-                r#""certificate_expires_at_unix":null,"rotation_policy":{"interval_seconds":0,"#,
-                r#""handshake_timeout_seconds":0,"overlap_seconds":0},"exports":[],"#,
-                r#""session":null,"ipc":{"requests_served":0,"peers_refused":0,"#,
-                r#""bad_requests":0,"disconnects_requested":0}}"#
-            )
-        );
-    }
-
-    /// The refusal rate bound's whole transition table.
-    #[test]
-    fn refusal_rate_transition_table_is_exact() {
-        let at = tokio::time::Instant::now();
-        let later = at + std::time::Duration::from_secs(2);
-        let cooling = RefusalRate::Cooling { printed_at: at };
-        let holding = RefusalRate::Holding { printed_at: at };
-        let printed = |refusals_changed| RefusalRateEvent::Printed {
-            now: later,
-            refusals_changed,
-        };
-        let withheld = |refusals_unprinted| RefusalRateEvent::Withheld { refusals_unprinted };
-        let restarted = RefusalRate::Cooling { printed_at: later };
-        let table = [
-            (RefusalRate::Unlimited, printed(true), Ok(restarted)),
-            (
-                RefusalRate::Unlimited,
-                printed(false),
-                Ok(RefusalRate::Unlimited),
-            ),
-            (
-                RefusalRate::Unlimited,
-                withheld(false),
-                Ok(RefusalRate::Unlimited),
-            ),
-            (
-                RefusalRate::Unlimited,
-                withheld(true),
-                Err(HeldWithoutWindow),
-            ),
-            (cooling, printed(true), Ok(restarted)),
-            (cooling, printed(false), Ok(cooling)),
-            (cooling, withheld(false), Ok(cooling)),
-            (cooling, withheld(true), Ok(holding)),
-            (holding, printed(true), Ok(restarted)),
-            (holding, printed(false), Ok(cooling)),
-            (holding, withheld(false), Ok(cooling)),
-            (holding, withheld(true), Ok(holding)),
-        ];
-        for (from, event, expected) in table {
-            assert_eq!(from.on_event(event), expected, "{from:?} on {event:?}");
-        }
-        assert_eq!(RefusalRate::Unlimited.printed_at(), None);
-        assert_eq!(cooling.printed_at(), Some(at));
-        assert_eq!(holding.printed_at(), Some(at));
-        assert!(holding.holding() && !cooling.holding() && !RefusalRate::Unlimited.holding());
-    }
+    use tunnel_client::ClientError;
 
     /// The reconnect loop's `--json` events, pinned as literal JSON.
     #[test]
@@ -3749,250 +1573,11 @@ mod tests {
         );
     }
 
-    fn m7c167_ready_status() -> tunnel_client::ConnectionStatus {
-        tunnel_client::ConnectionStatus {
-            phase: "active".to_owned(),
-            session_id: Some("session".to_owned()),
-            control_local_addr: Some("127.0.0.1:1".parse().expect("address")),
-            ..tunnel_client::ConnectionStatus::default()
-        }
-    }
-
-    fn m7c167_ready() -> tunnel_client::Readiness {
-        tunnel_client::Readiness::Ready(tunnel_client::SessionInfo {
-            session_id: "session".to_owned(),
-            epoch: 1,
-            generation: 1,
-        })
-    }
-
-    fn goaway_count(status: &tunnel_client::ConnectionStatus) -> Option<u64> {
-        status.open_refusals_sent.get("GOAWAY")
-    }
-
-    /// M7-C167 review: a refusal storm does not flood `--json`.  1,000
-    /// refusals inside one second print at most two `connect-status` events,
-    /// and the last carries the final count before the session ends.
-    #[tokio::test(start_paused = true)]
-    async fn m7c167_a_refusal_storm_prints_at_most_two_status_events_per_second() {
-        use tunnel_protocol::open_refusal;
-
-        let initial = m7c167_ready_status();
-        let (status_tx, mut status_rx) = tokio::sync::watch::channel(initial.clone());
-        let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(m7c167_ready());
-        status_rx.borrow_and_update();
-        ready_rx.borrow_and_update();
-        let mut emitter = ConnectStatusEmitter::new(&initial);
-        let mut events: Vec<(tokio::time::Instant, tunnel_client::ConnectionStatus)> = Vec::new();
-        let started = tokio::time::Instant::now();
-        let closed_at = std::cell::Cell::new(None);
-
-        let producer = async {
-            let mut refusals = tunnel_client::OpenRefusalCounts::default();
-            for _ in 0..1_000 {
-                refusals.record(open_refusal::CONNECTOR_DRAINING);
-                status_tx.send_modify(|status| status.open_refusals_sent = refusals);
-                tokio::time::advance(std::time::Duration::from_micros(900)).await;
-            }
-            // Well past the trailing event, in small steps so the time an
-            // event is printed is measured, then the session ends.
-            for _ in 0..200 {
-                tokio::time::advance(std::time::Duration::from_millis(10)).await;
-            }
-            closed_at.set(Some(tokio::time::Instant::now()));
-            ready_tx
-                .send(tunnel_client::Readiness::Closed {
-                    reason: "synthetic close".to_owned(),
-                })
-                .expect("watch receiver alive");
-        };
-        let watch = watch_session(
-            std::future::pending(),
-            &mut ready_rx,
-            &mut status_rx,
-            &mut emitter,
-            |_| {},
-            |status| events.push((tokio::time::Instant::now(), status.clone())),
-        );
-        let (end, ()) = tokio::join!(watch, producer);
-        assert!(matches!(end, SessionWatchEnd::Closed(_)), "{end:?}");
-
-        assert!(
-            (1..=2).contains(&events.len()),
-            "a storm of 1,000 refusals printed {} events",
-            events.len()
-        );
-        let (last_at, last) = events.last().expect("an event");
-        assert_eq!(
-            goaway_count(last),
-            Some(1_000),
-            "the last event has the final count"
-        );
-        // The producer advances in 10 ms steps, and the event is printed at
-        // the step after the deadline passes; allow a few steps.
-        assert!(
-            *last_at <= started + REFUSAL_STATUS_INTERVAL + std::time::Duration::from_millis(50),
-            "the final count is printed by the trailing event, not only at the end: {:?} after start",
-            *last_at - started
-        );
-        assert!(Some(*last_at) < closed_at.get());
-    }
-
-    /// M7-C167 re-review: a change to a field other than the counts is never
-    /// delayed by the refusal rate bound.  A count at 0 ms is printed, a count
-    /// at 100 ms is held back, and a generation change at 200 ms must be
-    /// printed at 200 ms carrying the latest counts, leaving nothing for a
-    /// trailing event at 1 s.
-    #[tokio::test(start_paused = true)]
-    async fn m7c167_a_non_count_change_is_printed_at_once_inside_the_refusal_window() {
-        use tunnel_protocol::open_refusal;
-
-        let initial = m7c167_ready_status();
-        let (status_tx, mut status_rx) = tokio::sync::watch::channel(initial.clone());
-        let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(m7c167_ready());
-        status_rx.borrow_and_update();
-        ready_rx.borrow_and_update();
-        let mut emitter = ConnectStatusEmitter::new(&initial);
-        let mut events: Vec<(std::time::Duration, tunnel_client::ConnectionStatus)> = Vec::new();
-        let started = tokio::time::Instant::now();
-        let step = std::time::Duration::from_millis(10);
-        // The watch sees a publication within a couple of producer steps.
-        let promptly = 3 * step;
-        let generation_at = std::cell::Cell::new(None);
-
-        let producer = async {
-            let mut refusals = tunnel_client::OpenRefusalCounts::default();
-            refusals.record(open_refusal::CONNECTOR_DRAINING);
-            status_tx.send_modify(|status| status.open_refusals_sent = refusals);
-            for _ in 0..10 {
-                tokio::time::advance(step).await;
-            }
-            refusals.record(open_refusal::CONNECTOR_DRAINING);
-            status_tx.send_modify(|status| status.open_refusals_sent = refusals);
-            for _ in 0..10 {
-                tokio::time::advance(step).await;
-            }
-            generation_at.set(Some(tokio::time::Instant::now() - started));
-            status_tx.send_modify(|status| status.active_generation = Some(2));
-            // Past where a trailing event would fall (about 1 s).
-            for _ in 0..120 {
-                tokio::time::advance(step).await;
-            }
-            ready_tx
-                .send(tunnel_client::Readiness::Closed {
-                    reason: "synthetic close".to_owned(),
-                })
-                .expect("watch receiver alive");
-        };
-        let watch = watch_session(
-            std::future::pending(),
-            &mut ready_rx,
-            &mut status_rx,
-            &mut emitter,
-            |_| {},
-            |status| events.push((tokio::time::Instant::now() - started, status.clone())),
-        );
-        let (end, ()) = tokio::join!(watch, producer);
-        assert!(matches!(end, SessionWatchEnd::Closed(_)), "{end:?}");
-
-        let summary: Vec<_> = events
-            .iter()
-            .map(|(at, status)| (*at, goaway_count(status), status.active_generation))
-            .collect();
-        assert_eq!(events.len(), 2, "events: {summary:?}");
-        let (first_at, first) = &events[0];
-        assert!(*first_at < promptly, "events: {summary:?}");
-        assert_eq!(goaway_count(first), Some(1));
-        let (second_at, second) = &events[1];
-        let generation_at = generation_at.get().expect("generation published");
-        assert_eq!(generation_at, 20 * step);
-        assert!(
-            *second_at >= generation_at && *second_at < generation_at + promptly,
-            "the generation change was delayed: {summary:?}"
-        );
-        assert_eq!(second.active_generation, Some(2));
-        assert_eq!(
-            goaway_count(second),
-            Some(2),
-            "it carries the latest counts"
-        );
-    }
-
-    /// M7-C167 review: counts published together with the end of the session
-    /// (a readiness close or a stop request) are printed before the watch
-    /// returns, even while the rate bound is holding them back.
-    #[tokio::test(start_paused = true)]
-    async fn m7c167_the_final_refusal_count_is_printed_when_the_session_ends() {
-        use tunnel_protocol::open_refusal;
-
-        for ending in ["closed", "stop"] {
-            let initial = m7c167_ready_status();
-            let (status_tx, mut status_rx) = tokio::sync::watch::channel(initial.clone());
-            let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(m7c167_ready());
-            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-            status_rx.borrow_and_update();
-            ready_rx.borrow_and_update();
-            let mut emitter = ConnectStatusEmitter::new(&initial);
-            let mut events: Vec<tunnel_client::ConnectionStatus> = Vec::new();
-
-            let producer = async {
-                let mut refusals = tunnel_client::OpenRefusalCounts::default();
-                refusals.record(open_refusal::CONNECTOR_DRAINING);
-                status_tx.send_modify(|status| status.open_refusals_sent = refusals);
-                for _ in 0..10 {
-                    tokio::time::advance(std::time::Duration::from_millis(10)).await;
-                }
-                // Inside the rate bound: this count is held back, and the
-                // session ends in the same instant.
-                refusals.record(open_refusal::CONNECTOR_DRAINING);
-                status_tx.send_modify(|status| status.open_refusals_sent = refusals);
-                if ending == "closed" {
-                    ready_tx
-                        .send(tunnel_client::Readiness::Closed {
-                            reason: "relay GOAWAY".to_owned(),
-                        })
-                        .expect("watch receiver alive");
-                } else {
-                    stop_tx.send(()).expect("stop receiver alive");
-                }
-            };
-            let stop = async move {
-                if stop_rx.await.is_err() {
-                    // No stop request in this case.
-                    std::future::pending::<()>().await;
-                }
-                Ok(StopSignal::Terminate)
-            };
-            let watch = watch_session(
-                stop,
-                &mut ready_rx,
-                &mut status_rx,
-                &mut emitter,
-                |_| {},
-                |status| events.push(status.clone()),
-            );
-            let (end, ()) = tokio::join!(watch, producer);
-            match ending {
-                "closed" => assert!(matches!(end, SessionWatchEnd::Closed(_)), "{end:?}"),
-                _ => assert!(matches!(end, SessionWatchEnd::Stop(Ok(_))), "{end:?}"),
-            }
-            assert_eq!(
-                events.first().and_then(goaway_count),
-                Some(1),
-                "{ending}: the first count opens the rate window"
-            );
-            assert_eq!(
-                events.last().and_then(goaway_count),
-                Some(2),
-                "{ending}: the final count was not printed ({} events)",
-                events.len()
-            );
-        }
-    }
-
     /// M7-C167: `connect-status` reports the OPEN refusals the session sent,
     /// one counter per fixed code, every code always present, and nothing
-    /// else changes shape.  A new count also emits a status event.
+    /// else changes shape.  That a new count also emits a status event is
+    /// the library's half since the supervisor loop moved there (E1-07):
+    /// `supervisor::tests::m7c167_a_first_new_refusal_count_emits_a_status_event`.
     #[test]
     fn m7c167_connect_status_reports_open_refusals_by_fixed_code_with_a_stable_schema() {
         use tunnel_protocol::open_refusal;
@@ -4002,14 +1587,9 @@ mod tests {
             control_local_addr: Some("127.0.0.1:1".parse().expect("address")),
             ..tunnel_client::ConnectionStatus::default()
         };
-        let before = status.clone();
         status
             .open_refusals_sent
             .record(open_refusal::CONNECTOR_DRAINING);
-        assert!(
-            ConnectStatusEmitter::new(&before).observe(&status, tokio::time::Instant::now()),
-            "a first new refusal count emits a connect-status event"
-        );
 
         let value = serde_json::to_value(connect_status_result(&status)).expect("serialize");
         let object = value.as_object().expect("result object");
@@ -4066,131 +1646,6 @@ mod tests {
                 "connect-status carries no refusal reason: {text}"
             );
         }
-    }
-
-    // ---------------------------------------------- bounded stop-path waits
-    //
-    // Every wait on the stop path goes through `bounded`, with the next stop
-    // request as its competitor. These drive the three waits the review
-    // named with a synthetic stop request, because reaching them in a real
-    // process needs a relay (and, for the reap, a live MCP session). They
-    // prove the waits' own logic and bounds; that `run_connect` calls them
-    // is source-read (M6-C23).
-
-    /// A stop request that fires after `delay`.
-    async fn stop_after(delay: std::time::Duration) -> Result<StopSignal, CliError> {
-        tokio::time::sleep(delay).await;
-        Ok(StopSignal::Interrupt)
-    }
-
-    async fn never_stops() -> Result<StopSignal, CliError> {
-        std::future::pending().await
-    }
-
-    /// A second signal during the reap wait exits 130 promptly, even while
-    /// a child is still "running" and the 5 s bound is far away.
-    #[tokio::test]
-    async fn a_second_stop_during_the_reap_wait_exits_cancelled_promptly() {
-        let started = std::time::Instant::now();
-        let error = wait_for_supervised_children(
-            || 1,
-            stop_after(std::time::Duration::from_millis(50)),
-            Some(StopSignal::Terminate),
-        )
-        .await
-        .expect_err("a second stop request must abandon the reap wait");
-        assert_eq!(error.exit_code(), 130);
-        assert!(
-            error
-                .message
-                .contains("SIGINT received during the orderly stop SIGTERM began"),
-            "{}",
-            error.message
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "the second stop request must end the wait at once, not at its {SUPERVISED_CHILD_REAP_BOUND:?} bound"
-        );
-    }
-
-    /// A reap wait that runs out its bound reports how many children are
-    /// still running, so the caller can say so, instead of returning as if
-    /// they were reaped.
-    #[tokio::test]
-    async fn a_timed_out_reap_wait_reports_the_unreaped_count() {
-        let unreaped = wait_for_supervised_children_within(
-            || 2,
-            std::time::Duration::from_millis(50),
-            never_stops(),
-            None,
-        )
-        .await
-        .expect("a timed-out reap wait is not an error");
-        assert_eq!(unreaped, 2);
-        let reaped = wait_for_supervised_children_within(
-            || 0,
-            std::time::Duration::from_millis(50),
-            never_stops(),
-            None,
-        )
-        .await
-        .expect("reaped");
-        assert_eq!(reaped, 0);
-    }
-
-    /// A drain that never completes still ends within its bound, as 130.
-    #[tokio::test]
-    async fn a_stop_whose_join_hangs_exits_cancelled_within_the_bound() {
-        let started = std::time::Instant::now();
-        let error = join_after_stop(
-            std::future::pending::<()>(),
-            std::time::Duration::from_millis(100),
-            never_stops(),
-            StopSignal::Terminate,
-        )
-        .await
-        .expect_err("a join that never completes must time out");
-        assert_eq!(error.exit_code(), 130);
-        assert!(
-            error.message.contains("did not complete within"),
-            "{}",
-            error.message
-        );
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
-    }
-
-    /// And a second stop request ends that hung join at once, long before
-    /// its bound.
-    #[tokio::test]
-    async fn a_second_stop_during_a_hung_join_exits_cancelled_promptly() {
-        let started = std::time::Instant::now();
-        let error = join_after_stop(
-            std::future::pending::<()>(),
-            std::time::Duration::from_secs(60),
-            stop_after(std::time::Duration::from_millis(50)),
-            StopSignal::Terminate,
-        )
-        .await
-        .expect_err("a second stop request must abandon the join");
-        assert_eq!(error.exit_code(), 130);
-        assert!(
-            error
-                .message
-                .contains("SIGINT received during the orderly stop"),
-            "{}",
-            error.message
-        );
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
-    }
-
-    /// The default derivation: 10 s handshake plus 30 s overlap.
-    #[test]
-    fn the_stop_join_bound_is_the_handshake_deadline_plus_the_overlap() {
-        let config = ConnectConfig {
-            rotation: tunnel_core::RotationConfig::default(),
-            ..ConnectConfig::default()
-        };
-        assert_eq!(stop_join_bound(&config), std::time::Duration::from_secs(40));
     }
 
     #[test]
@@ -4332,7 +1787,7 @@ mod tests {
     /// string the test chose itself.
     #[test]
     fn every_client_error_variant_maps_to_an_actionable_exit_code() {
-        let cases: [(ClientError, &str, u8); 13] = [
+        let cases: [(ClientError, &str, u8); 16] = [
             (
                 ClientError::Config(tunnel_client::RuntimeConfigError::Invalid("synthetic")),
                 "INVALID_CONFIG",
@@ -4364,6 +1819,27 @@ mod tests {
                 ClientError::TlsRefused("synthetic fixed reason"),
                 "CREDENTIAL_ERROR",
                 3,
+            ),
+            // Retryable, and never reported by `connect` under these names:
+            // `Resilience::Published` folds them into `CREDENTIAL_ERROR`
+            // (3) and `PROTOCOL_ERROR` (1), as published.
+            (
+                ClientError::RelayUntrusted("synthetic fixed reason"),
+                "RELAY_UNTRUSTED",
+                4,
+            ),
+            (
+                ClientError::TlsVersionUnsupported,
+                "TLS_VERSION_UNSUPPORTED",
+                4,
+            ),
+            (
+                ClientError::RetryAfter {
+                    status: 429,
+                    retry_after_ms: 1_000,
+                },
+                "TRANSPORT_ERROR",
+                4,
             ),
             (ClientError::HandshakeTimeout, "DEADLINE_EXCEEDED", 5),
             (ClientError::AuthorizationExpired, "AUTHORIZATION_STALE", 4),
@@ -4398,8 +1874,8 @@ mod tests {
         );
         assert_eq!(
             seen.len(),
-            10,
-            "ten distinct codes across thirteen variants"
+            12,
+            "twelve distinct codes across sixteen variants"
         );
     }
 
@@ -4576,7 +2052,7 @@ mod tests {
     /// exhaustive match with no fallback arm into this array, and the test
     /// below requires the two to agree, so a new variant now fails to build
     /// until it is listed here.
-    const ALL_CAUSES: [Cause; 21] = [
+    const ALL_CAUSES: [Cause; 23] = [
         Cause::InvalidInvocation,
         Cause::ConfigError,
         Cause::InvalidConfig,
@@ -4598,6 +2074,8 @@ mod tests {
         Cause::RenewalPending,
         Cause::RenewalNotPending,
         Cause::RenewalLocked,
+        Cause::RelayUntrusted,
+        Cause::TlsVersionUnsupported,
     ];
 
     fn cause_index(cause: Cause) -> usize {
@@ -4623,6 +2101,8 @@ mod tests {
             Cause::RenewalPending => 18,
             Cause::RenewalNotPending => 19,
             Cause::RenewalLocked => 20,
+            Cause::RelayUntrusted => 21,
+            Cause::TlsVersionUnsupported => 22,
         }
     }
 
@@ -4685,6 +2165,12 @@ mod tests {
             ClientError::ConnectionLimit {
                 retry_after_ms: 1_000,
             },
+            ClientError::RelayUntrusted("s"),
+            ClientError::TlsVersionUnsupported,
+            ClientError::RetryAfter {
+                status: 429,
+                retry_after_ms: 1_000,
+            },
         ]
     }
 
@@ -4706,7 +2192,7 @@ mod tests {
     #[test]
     fn the_cli_and_the_library_publish_the_same_diagnostic_code() {
         let errors = every_client_error();
-        assert_eq!(errors.len(), 13, "one entry per ClientError variant");
+        assert_eq!(errors.len(), 16, "one entry per ClientError variant");
         for error in errors {
             let described = format!("{error:?}");
             assert_eq!(
@@ -4750,339 +2236,6 @@ mod tests {
         );
         assert!(!error.message.contains("token"));
         assert!(!error.message.contains("redis"));
-    }
-
-    #[test]
-    fn closed_session_preserves_the_supervisor_error() {
-        let error =
-            closed_session_error("closed: owner busy".to_owned(), Err(ClientError::OwnerBusy));
-        assert_eq!(error.code(), "OWNER_BUSY");
-        assert!(!error.retryable);
-        assert!(
-            error
-                .message
-                .contains("stop it before starting another session")
-        );
-    }
-
-    #[test]
-    fn closed_session_falls_back_only_after_a_clean_stop() {
-        let error = closed_session_error("stopped".to_owned(), Ok(()));
-        assert_eq!(error.code(), "SESSION_CLOSED");
-        assert!(error.retryable);
-        assert_eq!(error.message, "stopped");
-    }
-
-    /// IN-09: an exhausted recovery episode must report its typed cause even
-    /// when the connector's channels have already stopped.
-    ///
-    /// The supervisor publishes `Readiness::Closed` with the typed reason and
-    /// then returns, dropping both watch senders at once, so the CLI's select
-    /// loop can observe a stopped status publisher in the same poll as the
-    /// retained terminal readiness.  This drops the publisher *before* the
-    /// terminal is consulted -- the exact ordering that made a loaded sweep
-    /// report `SUPERVISOR_FAILED` for an episode that had really exhausted
-    /// its third attempt -- and requires the typed diagnostic to survive.
-    #[test]
-    fn stopped_status_publisher_still_reports_the_typed_terminal_cause() {
-        let terminal = concat!(
-            "retained recovery failed: control socket closed during retained recovery; ",
-            "recovery_trigger=data_reader_closed; recovery_role=active; ",
-            "recovery_generation=1; recovery_attempt=3"
-        );
-        let (readiness_tx, mut readiness) =
-            tokio::sync::watch::channel(tunnel_client::Readiness::Connecting);
-        readiness_tx
-            .send(tunnel_client::Readiness::Closed {
-                reason: terminal.to_owned(),
-            })
-            .expect("the supervisor publishes its typed terminal readiness");
-        // The publisher stops before the caller classifies the failure.
-        drop(readiness_tx);
-
-        let reason = retained_closed_reason(&mut readiness)
-            .expect("a stopped publisher must not erase the retained terminal cause");
-        assert_eq!(reason, terminal);
-
-        // Joining the already-finished supervisor normally yields its own
-        // typed error, which is the same retained-recovery cause.
-        let joined = closed_session_error(
-            reason.clone(),
-            Err(ClientError::Transport {
-                scope: "retained recovery",
-                detail: concat!(
-                    "control socket closed during retained recovery; ",
-                    "recovery_trigger=data_reader_closed; recovery_role=active; ",
-                    "recovery_generation=1; recovery_attempt=3"
-                )
-                .to_owned(),
-            }),
-        );
-        assert_eq!(joined.code(), "TRANSPORT_ERROR");
-        assert!(joined.message.contains("recovery_attempt=3"));
-        assert!(
-            joined
-                .message
-                .contains("recovery_trigger=data_reader_closed")
-        );
-
-        // A supervisor that was already reaped reports a clean stop, and the
-        // retained reason is then the diagnostic itself.
-        let reaped = closed_session_error(reason, Ok(()));
-        assert_eq!(reaped.code(), "SESSION_CLOSED");
-        assert!(reaped.message.contains("recovery_attempt=3"));
-
-        for error in [joined, reaped] {
-            assert_ne!(error.code(), "SUPERVISOR_FAILED");
-            assert!(!error.message.contains("status publisher stopped"));
-        }
-    }
-
-    /// The generic supervisor failure is still the right answer when the
-    /// connector stopped without ever publishing a terminal reason, so the
-    /// fix above cannot invent a typed cause for a panicked supervisor.
-    #[test]
-    fn stopped_publisher_without_a_terminal_reason_stays_a_supervisor_failure() {
-        let (readiness_tx, mut readiness) =
-            tokio::sync::watch::channel(tunnel_client::Readiness::Connecting);
-        readiness_tx
-            .send(tunnel_client::Readiness::Stopping)
-            .expect("a non-terminal readiness is published");
-        drop(readiness_tx);
-        assert!(retained_closed_reason(&mut readiness).is_none());
-    }
-
-    // ------------------------------------------------ reconnect (M6-C23)
-
-    fn policy(initial_ms: u64, max_ms: u64, max_attempts: u32) -> ReconnectPolicy {
-        ReconnectPolicy::new(
-            &tunnel_client::ReconnectConfig {
-                enabled: true,
-                initial_delay_ms: initial_ms,
-                max_delay_ms: max_ms,
-                max_attempts,
-            },
-            false,
-        )
-    }
-
-    /// The classification docs/runtime.md publishes, cause by cause. A
-    /// change to any arm must change this table and the document together.
-    #[test]
-    fn reconnect_classification_matches_the_documented_table() {
-        use ReconnectClass::{OwnerBusy, Retryable, Terminal};
-        let table = [
-            (Cause::InvalidInvocation, Terminal),
-            (Cause::ConfigError, Terminal),
-            (Cause::InvalidConfig, Terminal),
-            (Cause::CredentialError, Terminal),
-            (Cause::AuthorizationStale, Retryable),
-            (Cause::TransportError, Retryable),
-            (Cause::SessionClosed, Retryable),
-            (Cause::DeadlineExceeded, Retryable),
-            (Cause::OwnerBusy, OwnerBusy),
-            (Cause::ResourceExhausted, Retryable),
-            (Cause::Cancelled, Terminal),
-            (Cause::ProtocolError, Terminal),
-            (Cause::SupervisorFailed, Terminal),
-            (Cause::SignalError, Terminal),
-        ];
-        for (cause, class) in table {
-            assert_eq!(cause.reconnect_class(), class, "{cause:?}");
-        }
-        // A TLS certificate refusal is a credential error, so terminal.
-        let refused = CliError::from_client(ClientError::TlsRefused("synthetic"));
-        assert_eq!(refused.cause.reconnect_class(), Terminal);
-        assert!(!refused.retryable);
-    }
-
-    /// `OWNER_BUSY` on a fresh process's first attempt is another
-    /// connector: exit `7` at once, as before. After this process's own
-    /// session ended it is that session's lease, retried -- but only inside
-    /// the window.
-    #[test]
-    fn owner_busy_is_retried_only_within_the_window_after_our_own_session() {
-        let policy = policy(1_000, 60_000, 0);
-        let start = tokio::time::Instant::now();
-        let mut fresh = ReconnectState::default();
-        assert_eq!(
-            fresh.decide(&policy, Cause::OwnerBusy, None, start, 0),
-            ReconnectDecision::Exit
-        );
-
-        let mut state = ReconnectState::default();
-        let lost = start;
-        assert!(matches!(
-            state.decide(
-                &policy,
-                Cause::TransportError,
-                Some(std::time::Duration::from_secs(5)),
-                lost,
-                0
-            ),
-            ReconnectDecision::Retry { attempt: 1, .. }
-        ));
-        assert!(matches!(
-            state.decide(
-                &policy,
-                Cause::OwnerBusy,
-                None,
-                lost + std::time::Duration::from_secs(30),
-                0
-            ),
-            ReconnectDecision::Retry { attempt: 2, .. }
-        ));
-        assert_eq!(
-            state.decide(
-                &policy,
-                Cause::OwnerBusy,
-                None,
-                lost + OWNER_BUSY_RECONNECT_WINDOW,
-                0
-            ),
-            ReconnectDecision::Exit
-        );
-    }
-
-    /// Consecutive failures double the ceiling; a session that stayed ready
-    /// for `max_delay` resets it, a shorter one does not (a relay that
-    /// accepts and drops at once still backs off).
-    #[test]
-    fn a_connection_limit_retry_hint_is_a_floor_on_the_backoff() {
-        // M6-C194 (a): the default policy's first delay is 500..=1000 ms; a
-        // relay at its connection limit asks for 1000 ms, so the retry never
-        // comes sooner, and a longer hint wins over a shorter backoff.
-        let policy = ReconnectPolicy::new(&tunnel_client::ReconnectConfig::default(), false);
-        let now = tokio::time::Instant::now();
-        let error = CliError::from_client(ClientError::ConnectionLimit {
-            retry_after_ms: 1_000,
-        });
-        assert_eq!(error.cause, Cause::TransportError);
-        assert!(error.retryable);
-        for random in [0, 1, 250, u64::MAX] {
-            let mut state = ReconnectState::default();
-            let decision = state
-                .decide(&policy, error.cause, None, now, random)
-                .honouring(
-                    ClientError::ConnectionLimit {
-                        retry_after_ms: 1_000,
-                    }
-                    .retry_after(),
-                );
-            let ReconnectDecision::Retry { delay, .. } = decision else {
-                panic!("a CONNECTION_LIMIT refusal was not retried");
-            };
-            assert!(
-                delay >= std::time::Duration::from_millis(1_000),
-                "{delay:?}"
-            );
-        }
-        let mut state = ReconnectState::default();
-        let ReconnectDecision::Retry { delay, .. } = state
-            .decide(&policy, error.cause, None, now, 0)
-            .honouring(Some(std::time::Duration::from_secs(7)))
-        else {
-            panic!("not retried");
-        };
-        assert_eq!(delay, std::time::Duration::from_secs(7));
-        // No hint, no change.
-        let mut state = ReconnectState::default();
-        let ReconnectDecision::Retry { delay, .. } = state
-            .decide(&policy, error.cause, None, now, 0)
-            .honouring(None)
-        else {
-            panic!("not retried");
-        };
-        assert_eq!(delay, std::time::Duration::from_millis(500));
-    }
-
-    #[test]
-    fn backoff_grows_is_capped_and_resets_only_after_a_stable_session() {
-        let policy = policy(1_000, 60_000, 0);
-        let ceilings: Vec<u64> = (1..=9)
-            .map(|attempt| policy.ceiling(attempt).as_millis() as u64)
-            .collect();
-        assert_eq!(
-            ceilings,
-            [
-                1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000
-            ]
-        );
-        assert_eq!(policy.ceiling(u32::MAX).as_millis(), 60_000);
-        for random in [0, 1, 499, 500, 501, u64::MAX] {
-            let delay = policy.delay(3, random).as_millis() as u64;
-            assert!((2_000..=4_000).contains(&delay), "{random} -> {delay}");
-        }
-        assert_eq!(policy.delay(3, 0).as_millis(), 2_000);
-        assert_eq!(policy.delay(3, 2_000).as_millis(), 4_000);
-
-        let now = tokio::time::Instant::now();
-        let mut state = ReconnectState::default();
-        for expected in 1..=3 {
-            assert!(matches!(
-                state.decide(&policy, Cause::TransportError, None, now, 0),
-                ReconnectDecision::Retry { attempt, .. } if attempt == expected
-            ));
-        }
-        // Ready for 10 s, less than max_delay: keeps counting.
-        assert!(matches!(
-            state.decide(
-                &policy,
-                Cause::SessionClosed,
-                Some(std::time::Duration::from_secs(10)),
-                now,
-                0
-            ),
-            ReconnectDecision::Retry { attempt: 4, .. }
-        ));
-        // Ready for max_delay: starts again at 1.
-        assert!(matches!(
-            state.decide(
-                &policy,
-                Cause::SessionClosed,
-                Some(std::time::Duration::from_secs(60)),
-                now,
-                0
-            ),
-            ReconnectDecision::Retry { attempt: 1, .. }
-        ));
-        assert_eq!(state.sessions, 2);
-    }
-
-    /// `max_attempts` bounds consecutive retries; `--no-reconnect` and a
-    /// terminal cause never retry.
-    #[test]
-    fn attempt_limit_no_reconnect_and_terminal_causes_exit() {
-        let now = tokio::time::Instant::now();
-        let limited = policy(100, 200, 2);
-        let mut state = ReconnectState::default();
-        for _ in 0..2 {
-            assert!(matches!(
-                state.decide(&limited, Cause::TransportError, None, now, 0),
-                ReconnectDecision::Retry { .. }
-            ));
-        }
-        assert_eq!(
-            state.decide(&limited, Cause::TransportError, None, now, 0),
-            ReconnectDecision::Exit
-        );
-
-        let off = ReconnectPolicy::new(&tunnel_client::ReconnectConfig::default(), true);
-        assert!(!off.enabled);
-        assert_eq!(
-            ReconnectState::default().decide(&off, Cause::TransportError, None, now, 0),
-            ReconnectDecision::Exit
-        );
-        assert_eq!(
-            ReconnectState::default().decide(
-                &policy(100, 200, 0),
-                Cause::CredentialError,
-                None,
-                now,
-                0
-            ),
-            ReconnectDecision::Exit
-        );
     }
 
     #[test]

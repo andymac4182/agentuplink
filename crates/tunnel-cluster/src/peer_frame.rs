@@ -27,6 +27,8 @@ pub const MAX_CONTROL_TEXT_BODY: usize = 32_768;
 pub const MAX_CONSUMER_CHUNK_BODY: usize = 65_536;
 /// Maximum body size for a close message, including its code and reason.
 pub const MAX_CLOSE_BODY: usize = 125;
+/// Maximum body size for a keepalive record: it has no body.
+pub const MAX_KEEPALIVE_BODY: usize = 0;
 
 /// Maximum charged bytes retained by one peer stream.
 pub const STREAM_BYTE_BUDGET: usize = 256 * 1024;
@@ -79,6 +81,8 @@ pub const MAX_CONTROL_TEXT_RECORD: usize = PREFIX_LEN + MAX_CONTROL_TEXT_BODY;
 pub const MAX_CONSUMER_CHUNK_RECORD: usize = PREFIX_LEN + MAX_CONSUMER_CHUNK_BODY;
 /// The largest encoded close record.
 pub const MAX_CLOSE_RECORD: usize = PREFIX_LEN + MAX_CLOSE_BODY;
+/// The largest (and only) encoded keepalive record: the bare prefix.
+pub const MAX_KEEPALIVE_RECORD: usize = PREFIX_LEN + MAX_KEEPALIVE_BODY;
 
 /// Kinds in the peer-record registry.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -92,6 +96,13 @@ pub enum PeerRecordKind {
     ConsumerChunk = 3,
     /// A WebSocket close body: two-byte code followed by a UTF-8 reason.
     Close = 4,
+    /// An empty liveness record on a forwarded device-data stream.
+    ///
+    /// It refreshes the receiver's idle bound while the device is idle and
+    /// carries nothing: any body is a frame error.  It is accepted only on
+    /// the forwarded device-data stream, where the owner answers each one
+    /// with exactly one of its own.
+    Keepalive = 5,
 }
 
 impl PeerRecordKind {
@@ -109,6 +120,7 @@ impl PeerRecordKind {
             Self::CompleteControlText => MAX_CONTROL_TEXT_BODY,
             Self::ConsumerChunk => MAX_CONSUMER_CHUNK_BODY,
             Self::Close => MAX_CLOSE_BODY,
+            Self::Keepalive => MAX_KEEPALIVE_BODY,
         }
     }
 
@@ -124,8 +136,15 @@ impl PeerRecordKind {
         matches!(self, Self::CompleteControlText | Self::Close)
     }
 
+    /// Whether this kind is charged to the connection-wide control class.
+    ///
+    /// A keepalive is not: one idle forwarded data stream per device would
+    /// otherwise contend for the sixteen control slots of a connection.
     fn is_control(self) -> bool {
-        matches!(self, Self::CompleteControlText | Self::Close)
+        match self {
+            Self::CompleteControlText | Self::Close => true,
+            Self::CompleteDeviceData | Self::ConsumerChunk | Self::Keepalive => false,
+        }
     }
 }
 
@@ -138,6 +157,7 @@ impl TryFrom<u8> for PeerRecordKind {
             2 => Ok(Self::CompleteControlText),
             3 => Ok(Self::ConsumerChunk),
             4 => Ok(Self::Close),
+            5 => Ok(Self::Keepalive),
             other => Err(Self::Error::UnknownKind(other)),
         }
     }
@@ -1024,6 +1044,16 @@ impl PeerRecord {
         Self::from_slice(PeerRecordKind::CompleteControlText, text.as_bytes())
     }
 
+    /// Construct the empty keepalive record.
+    #[must_use]
+    pub fn keepalive() -> Self {
+        Self {
+            kind: PeerRecordKind::Keepalive,
+            body: Bytes::new(),
+            reservation: None,
+        }
+    }
+
     /// Construct a bounded close record.
     pub fn close(body: &[u8]) -> Result<Self, PeerFrameError> {
         Self::from_slice(PeerRecordKind::Close, body)
@@ -1201,7 +1231,10 @@ fn validate_body(kind: PeerRecordKind, body: &[u8]) -> Result<(), PeerFrameError
                 str::from_utf8(&body[2..]).map_err(|_| PeerFrameError::InvalidUtf8)?;
             }
         }
-        PeerRecordKind::CompleteDeviceData | PeerRecordKind::ConsumerChunk => {}
+        // A keepalive's only rule is its zero-length bound, checked above.
+        PeerRecordKind::CompleteDeviceData
+        | PeerRecordKind::ConsumerChunk
+        | PeerRecordKind::Keepalive => {}
     }
     Ok(())
 }
@@ -1617,6 +1650,7 @@ mod tests {
             (PeerRecordKind::CompleteControlText, MAX_CONTROL_TEXT_BODY),
             (PeerRecordKind::ConsumerChunk, MAX_CONSUMER_CHUNK_BODY),
             (PeerRecordKind::Close, MAX_CLOSE_BODY),
+            (PeerRecordKind::Keepalive, MAX_KEEPALIVE_BODY),
         ] {
             let body = if kind == PeerRecordKind::CompleteControlText {
                 vec![b'x'; maximum]
@@ -1898,6 +1932,119 @@ mod tests {
             assert_eq!(budget.reserved_bytes(), 0);
             assert!(decoder.is_empty());
         }
+    }
+
+    #[test]
+    fn keepalive_is_the_bare_prefix_and_round_trips() {
+        assert_eq!(PeerRecordKind::Keepalive.code(), 5);
+        assert_eq!(
+            PeerRecordKind::try_from(5).expect("kind 5"),
+            PeerRecordKind::Keepalive
+        );
+        assert_eq!(PeerRecordKind::Keepalive.max_body(), 0);
+        assert_eq!(PeerRecordKind::Keepalive.max_record(), PREFIX_LEN);
+        assert_eq!(MAX_KEEPALIVE_RECORD, PREFIX_LEN);
+        assert!(!PeerRecordKind::Keepalive.validates_utf8());
+
+        let wire = PeerRecord::keepalive().encode_vec();
+        assert_eq!(wire, [0, 0, 0, 0, 5, 0, 0, 0]);
+        assert_eq!(encoded(PeerRecordKind::Keepalive, &[]), wire);
+
+        let budget = ConnectionBudget::new();
+        let stream = budget.open_stream().expect("stream");
+        let mut decoder = PeerRecordDecoder::new(stream);
+        // Two back to back, the second split inside its prefix.
+        let mut records = decoder.push(&wire).expect("first keepalive");
+        records.extend(decoder.push(&wire[..3]).expect("split prefix"));
+        records.extend(decoder.push(&wire[3..]).expect("second keepalive"));
+        assert_eq!(records.len(), 2);
+        for record in &records {
+            assert_eq!(record.kind(), PeerRecordKind::Keepalive);
+            assert!(record.body().is_empty());
+            assert!(matches!(
+                record.as_text(),
+                Err(PeerFrameError::TextNotSupported(PeerRecordKind::Keepalive))
+            ));
+        }
+        assert!(decoder.is_empty());
+        decoder.finish().expect("clean end");
+        // Charged as two bare prefixes while held, and as nothing after.
+        assert_eq!(budget.reserved_bytes(), 2 * PREFIX_LEN);
+        drop(records);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn a_keepalive_with_a_body_is_refused_before_allocation() {
+        assert!(matches!(
+            PeerRecord::from_slice(PeerRecordKind::Keepalive, &[0]),
+            Err(PeerFrameError::BodyTooLarge {
+                kind: PeerRecordKind::Keepalive,
+                length: 1,
+                maximum: 0,
+            })
+        ));
+        let budget = ConnectionBudget::new();
+        let stream = budget.open_stream().expect("stream");
+        assert!(matches!(
+            stream.record_from_slice(PeerRecordKind::Keepalive, &[0]),
+            Err(PeerFrameError::BodyTooLarge { .. })
+        ));
+        assert!(matches!(
+            stream.reserve(PeerRecordKind::Keepalive, 1),
+            Err(ResourceError::BodyTooLarge { .. })
+        ));
+        for declared in [1_u32, 2, u32::MAX] {
+            let stream = budget.open_stream().expect("stream");
+            let mut decoder = PeerRecordDecoder::new(stream);
+            let mut wire = declared.to_be_bytes().to_vec();
+            wire.extend_from_slice(&[PeerRecordKind::Keepalive.code(), 0, 0, 0, 0xaa]);
+            assert!(matches!(
+                decoder.push(&wire),
+                Err(PeerFrameError::BodyTooLarge {
+                    kind: PeerRecordKind::Keepalive,
+                    maximum: 0,
+                    ..
+                })
+            ));
+            assert_eq!(budget.reserved_bytes(), 0);
+            assert!(decoder.is_empty());
+        }
+        // The flags and reserved rules hold for the new kind too.
+        for (offset, value) in [(5, 1_u8), (6, 1), (7, 1)] {
+            let stream = budget.open_stream().expect("stream");
+            let mut decoder = PeerRecordDecoder::new(stream);
+            let mut wire = PeerRecord::keepalive().encode_vec();
+            wire[offset] = value;
+            assert!(decoder.push(&wire).is_err());
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn keepalives_do_not_use_the_connection_control_class() {
+        // Sixteen control records exhaust the control class; a keepalive on
+        // every stream of the connection must still be admitted.
+        let budget = ConnectionBudget::new();
+        let stream = budget.open_stream().expect("stream");
+        let held: Vec<_> = (0..MAX_CONTROL_RECORDS)
+            .map(|_| {
+                stream
+                    .record_from_slice(PeerRecordKind::Close, &[])
+                    .expect("control slot")
+            })
+            .collect();
+        assert!(matches!(
+            stream.record_from_slice(PeerRecordKind::Close, &[]),
+            Err(PeerFrameError::Resource(ResourceError::Exhausted { .. }))
+        ));
+        let keepalive = stream
+            .record_from_slice(PeerRecordKind::Keepalive, &[])
+            .expect("a keepalive is not a control record");
+        assert_eq!(keepalive.kind(), PeerRecordKind::Keepalive);
+        drop(keepalive);
+        drop(held);
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 
     #[test]

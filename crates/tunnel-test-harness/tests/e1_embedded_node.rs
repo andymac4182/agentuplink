@@ -1,0 +1,1863 @@
+//! Task row E1-10: the embedded deployment, end to end.
+//!
+//! What runs, all real processes on this host:
+//!
+//! * **Envoy** (a container) terminates TLS and balances every request and
+//!   WebSocket upgrade round-robin across three hosts.  It asks for no client
+//!   certificate and closes any stream silent for [`LB_IDLE_SECONDS`].
+//! * three **Node hosts** (`e1_embedded_node/host.js`): an ordinary web
+//!   application with its own routes and a stub login, each embedding the
+//!   relay through `relay-napi` in cluster mode with a private UDP peer
+//!   listener on loopback;
+//! * the real **`tunnel-authority serve`**: membership publisher and
+//!   checkpoint responder;
+//! * **Redis** behind a local TLS forwarder (the relay requires `rediss://`);
+//! * a headless **device** (`e1_embedded_node/device.js`): the supervised
+//!   client through `client-napi`, with its credentials in memory, proving
+//!   its key in protocol.
+//!
+//! The eight acceptance cases (and case 9, root discovery, E1-12) run in one scenario, in the order the comments
+//! in [`scenario`] number them, because they share the deployment and several
+//! depend on where earlier sockets landed.
+//!
+//! Requirements: `TEST_REDIS_URL` (a disposable loopback Redis with ACL
+//! administration), Docker, `node`, and built `tunnel-relay`,
+//! `tunnel-authority`, `relay-napi` and `client-napi`.  Every certificate,
+//! key and token is generated for the run.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use std::{
+    env, fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{Request, body::Bytes};
+use hyper_util::rt::TokioIo;
+use rsa::{
+    RsaPrivateKey,
+    pkcs8::{EncodePrivateKey, LineEnding},
+    traits::PublicKeyParts,
+};
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName},
+};
+use serde_json::{Value, json};
+use tokio::{
+    net::TcpStream,
+    process::Command,
+    time::{sleep, timeout},
+};
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::{
+    Message, client::IntoClientRequest, http::HeaderValue, protocol::frame::coding::CloseCode,
+};
+use tunnel_catalog::{Catalog, RedisCatalog};
+use tunnel_protocol::device_proof::{
+    CONTROL_KEY_PROOF_SUBPROTOCOL, DEVICE_PROOF_REJECTED_CLOSE_REASON, DeviceProof,
+    DeviceProofMessage, DeviceProofRole, DeviceProofTranscript, decode_device_proof_message,
+    encode_device_proof_message,
+};
+use tunnel_test_harness::{
+    ClusterFixture, DeviceFixture, FixturePki, FixtureTopology, ManagedProcess, OidcFixture,
+    ProcessSpec,
+    node_addon::{install_client_addon_package, install_relay_addon_package},
+};
+use tunnel_transport::{load_server_config_from_pem, sign_key_proof};
+use uuid::Uuid;
+
+#[path = "common/m7_deployment.rs"]
+mod common;
+use common::{
+    FixtureFiles, ProcessConfigFixture, RedisTlsProxy, base64_url, free_tcp_addr,
+    parse_plaintext_upstream, relay_binary_path, toml_path, toml_string, wait_for_exit,
+};
+
+type Gate<T = ()> = Result<T, String>;
+
+/// Envoy's stream idle timeout.  Longer than the relay's 10 s Ping interval,
+/// far shorter than a session is expected to live.
+const LB_IDLE_SECONDS: u64 = 15;
+/// How long the idle case leaves the session silent: several idle timeouts.
+const IDLE_OBSERVATION: Duration = Duration::from_secs(50);
+/// The device's data-socket rotation interval for this run.
+const ROTATION_SECONDS: u64 = 100;
+const ENVOY_IMAGE: &str = "envoyproxy/envoy:v1.33.0";
+const PREFIX: &str = "/tunnel";
+const CANARY: &str = "e1-10-device-canary:";
+const STEP: Duration = Duration::from_secs(60);
+const PROCESS_BOUND: Duration = Duration::from_secs(15);
+const SCENARIO_BOUND: Duration = Duration::from_secs(900);
+const NODE_IDS: [&str; 3] = ["relay-a", "relay-b", "relay-c"];
+/// Case 5: how soon after a member is killed its peers must be unready.  One
+/// refresh pass: a 5 s tick plus a 5 s probe deadline, with margin.
+const FAIL_CLOSED_BOUND: Duration = Duration::from_secs(14);
+/// Case 5: how long after a member is killed its peers may stay unready.
+/// The beacon lifetime (15 s) plus two refresh passes of at most 10 s each,
+/// with margin for scheduling on a loaded host.
+const ABSENT_PEER_BOUND: Duration = Duration::from_secs(50);
+/// Case 5: the longest a request already riding the pooled peer connection
+/// to a killed owner may wait for its typed answer (E1-23): the peer
+/// connection liveness timeout (15 s, kept honest by QUIC keep-alive every
+/// 5 s), with margin for scheduling on a loaded host.  It was the peer idle
+/// timeout, 60 s, before E1-23.
+const IN_WINDOW_BOUND: Duration = Duration::from_secs(22);
+/// Case 5: the excuse can never come sooner than this after a kill.  The
+/// beacon is refreshed every 5 s and lives 15 s, so it outlives its writer
+/// by at least 10 s, and a second confirming pass is at least 5 s later.
+const MIN_EXCUSE_DELAY: Duration = Duration::from_secs(12);
+
+fn fail<T>(message: impl Into<String>) -> Gate<T> {
+    Err(message.into())
+}
+
+fn require(condition: bool, message: impl Into<String>) -> Gate {
+    if condition { Ok(()) } else { fail(message) }
+}
+
+fn here(name: &str) -> String {
+    format!(
+        "{}/tests/e1_embedded_node/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+/// A built artifact beside the test executable's `deps` directory.
+fn built(name: &str) -> Gate<PathBuf> {
+    let executable = env::current_exe().map_err(|error| error.to_string())?;
+    let profile = executable
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("test target directory")?;
+    let path = profile.join(name);
+    if path.is_file() {
+        Ok(path)
+    } else {
+        fail(format!(
+            "{} is not built: run `cargo build -p tunnel-relay -p tunnel-authority -p relay-napi -p client-napi` first",
+            path.display()
+        ))
+    }
+}
+
+fn addon(name: &str) -> Gate<PathBuf> {
+    built(&format!(
+        "{}{name}{}",
+        env::consts::DLL_PREFIX,
+        env::consts::DLL_SUFFIX
+    ))
+}
+
+async fn run(binary: &Path, args: &[String]) -> Gate {
+    let mut spec = ProcessSpec::new(binary);
+    for arg in args {
+        spec = spec.arg(arg);
+    }
+    let mut process = ManagedProcess::spawn("e1-offline-command", spec)
+        .await
+        .map_err(|error| error.to_string())?;
+    let status = wait_for_exit(&mut process, PROCESS_BOUND)
+        .await
+        .map_err(|error| error.to_string())?;
+    let stderr = String::from_utf8_lossy(&process.stderr()).into_owned();
+    let _ = process.shutdown(Duration::from_millis(100)).await;
+    require(
+        status.success(),
+        format!("{} {:?} failed: {stderr}", binary.display(), args.first()),
+    )
+}
+
+async fn docker(args: &[&str]) -> Gate<String> {
+    let output = timeout(STEP, Command::new("docker").args(args).output())
+        .await
+        .map_err(|_| "docker command deadline".to_owned())?
+        .map_err(|error| format!("docker: {error}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else {
+        fail(format!(
+            "docker {:?}: {}",
+            args.first(),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
+
+/// One Node host and the relay it embeds.
+struct Host {
+    index: usize,
+    port: u16,
+    spec: ProcessSpec,
+    process: Option<ManagedProcess>,
+}
+
+struct Deployment {
+    _files: FixtureFiles,
+    pki: FixturePki,
+    lb_port: u16,
+    envoy: String,
+    hosts: Vec<Host>,
+    authority: Option<ManagedProcess>,
+    proxy: Option<RedisTlsProxy>,
+    device_spec: ProcessSpec,
+    device: Option<ManagedProcess>,
+    second_device_spec: ProcessSpec,
+    topology: FixtureTopology,
+    tls: TlsConnector,
+}
+
+/// What one host reports about the tunnel traffic it carried.
+#[derive(Debug, Default, Clone)]
+struct Seen {
+    control: usize,
+    data: usize,
+}
+
+impl Deployment {
+    fn device_fixture(&self, index: usize) -> &DeviceFixture {
+        &self.topology.devices_a[index]
+    }
+
+    fn service(&self, device: usize) -> Uuid {
+        self.topology.service_ids[&self.device_fixture(device).id]
+    }
+
+    /// One HTTPS request through Envoy.  `instance` pins it to one host.
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        user: Option<&str>,
+        instance: Option<usize>,
+        body: &[u8],
+    ) -> Gate<(u16, Vec<u8>)> {
+        let exchange = async {
+            let stream = TcpStream::connect(("127.0.0.1", self.lb_port))
+                .await
+                .map_err(|error| format!("connect to Envoy: {error}"))?;
+            let name = ServerName::try_from("localhost").map_err(|error| error.to_string())?;
+            let stream = self
+                .tls
+                .connect(name, stream)
+                .await
+                .map_err(|error| format!("TLS to Envoy: {error}"))?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(|error| error.to_string())?;
+            let connection = tokio::spawn(connection);
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "localhost");
+            if let Some(user) = user {
+                request = request.header("x-stub-user", user);
+            }
+            if let Some(instance) = instance {
+                request = request.header("x-e1-instance", instance.to_string());
+            }
+            let request = request
+                .body(Full::new(Bytes::copy_from_slice(body)))
+                .map_err(|error| error.to_string())?;
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|error| format!("request through Envoy: {error}"))?;
+            let status = response.status().as_u16();
+            let body = Limited::new(response.into_body(), 1 << 20)
+                .collect()
+                .await
+                .map_err(|error| format!("response body: {error}"))?
+                .to_bytes()
+                .to_vec();
+            connection.abort();
+            Ok((status, body))
+        };
+        timeout(Duration::from_secs(20), exchange)
+            .await
+            .map_err(|_| format!("{method} {path} through Envoy: deadline"))?
+    }
+
+    /// The embedded relay's own `/readyz` status on host `instance`.
+    async fn relay_ready(&self, instance: usize) -> Gate<u16> {
+        let (status, _body) = self
+            .request(
+                "GET",
+                &format!("{PREFIX}/readyz"),
+                Some("alice"),
+                Some(instance),
+                b"",
+            )
+            .await?;
+        require(
+            status == 200 || status == 503,
+            format!("relay {instance} /readyz answered {status}"),
+        )?;
+        Ok(status)
+    }
+
+    /// Wait until every relay in `instances` answers `/readyz` with
+    /// `status`, and return how long that took.
+    async fn wait_relays(
+        &self,
+        instances: &[usize],
+        status: u16,
+        bound: Duration,
+        what: &str,
+    ) -> Gate<Duration> {
+        let started = Instant::now();
+        loop {
+            let mut observed = Vec::new();
+            for instance in instances {
+                observed.push(self.relay_ready(*instance).await?);
+            }
+            if observed.iter().all(|got| *got == status) {
+                return Ok(started.elapsed());
+            }
+            if started.elapsed() > bound {
+                return fail(format!(
+                    "{what}: relays {instances:?} answered {observed:?} after {bound:?}, expected {status}"
+                ));
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// A consumer echo to `device` through host `instance`, as a logged-in
+    /// user of the host application.
+    async fn echo(&self, device: usize, instance: usize, body: &[u8]) -> Gate<(u16, Vec<u8>)> {
+        let path = format!(
+            "{PREFIX}/v1/devices/{}/services/{}/echo",
+            self.device_fixture(device).id,
+            self.service(device)
+        );
+        self.request("POST", &path, Some("alice"), Some(instance), body)
+            .await
+    }
+
+    /// Wait until an echo to `device` through `instance` succeeds.
+    async fn wait_echo(&self, device: usize, instance: usize, label: &str) -> Gate {
+        let deadline = Instant::now() + STEP;
+        let body = format!("{label}-{}", Uuid::new_v4().simple());
+        let mut last = String::new();
+        while Instant::now() < deadline {
+            match self.echo(device, instance, body.as_bytes()).await {
+                Ok((200, answer)) => {
+                    let expected = format!("{CANARY}{body}");
+                    return require(
+                        answer == expected.as_bytes(),
+                        format!("{label}: echo through host {instance} returned other bytes"),
+                    );
+                }
+                Ok((status, answer)) => {
+                    last = format!("{status} {}", String::from_utf8_lossy(&answer));
+                }
+                Err(error) => last = error,
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        fail(format!(
+            "{label}: no echo through host {instance} within {STEP:?}: {last}"
+        ))
+    }
+
+    async fn seen(&self, instance: usize) -> Gate<Seen> {
+        let (status, body) = self
+            .request("GET", "/app/seen", None, Some(instance), b"")
+            .await?;
+        require(
+            status == 200,
+            format!("host {instance} /app/seen: {status}"),
+        )?;
+        let value: Value = serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+        let mut seen = Seen::default();
+        for upgrade in value["upgrades"].as_array().into_iter().flatten() {
+            match upgrade["path"].as_str() {
+                Some("/v1/tunnel/control") => seen.control += 1,
+                Some("/v1/tunnel/data") => seen.data += 1,
+                _ => {}
+            }
+        }
+        Ok(seen)
+    }
+
+    async fn seen_all(&self) -> Gate<Vec<Seen>> {
+        let mut all = Vec::new();
+        for instance in 0..3 {
+            all.push(self.seen(instance).await?);
+        }
+        Ok(all)
+    }
+
+    async fn start_host(&mut self, index: usize) -> Gate {
+        let host = &mut self.hosts[index];
+        require(host.process.is_none(), "host already running")?;
+        host.process = Some(
+            ManagedProcess::spawn(format!("e1-host-{index}"), host.spec.clone())
+                .await
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(())
+    }
+
+    /// Wait until host `index` listens and Envoy routes to it.
+    async fn wait_host(&mut self, index: usize) -> Gate {
+        let deadline = Instant::now() + STEP;
+        loop {
+            let host = &mut self.hosts[index];
+            let process = host.process.as_mut().ok_or("host not started")?;
+            if let Some(status) = process.try_wait().map_err(|error| error.to_string())? {
+                return fail(format!(
+                    "host {index} exited {status}: {}{}",
+                    String::from_utf8_lossy(&process.stdout()),
+                    String::from_utf8_lossy(&process.stderr())
+                ));
+            }
+            let listening =
+                String::from_utf8_lossy(&process.stdout()).contains("\"event\":\"listening\"");
+            if listening
+                && let Ok((200 | 503, body)) = self
+                    .request("GET", "/app/hello", None, Some(index), b"")
+                    .await
+            {
+                let value: Value =
+                    serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+                require(
+                    value["instance"] == json!(index.to_string()),
+                    "Envoy pinned the request to another host",
+                )?;
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                let process = self.hosts[index].process.as_ref().ok_or("host")?;
+                return fail(format!(
+                    "host {index} not serving within {STEP:?}: {}{}",
+                    String::from_utf8_lossy(&process.stdout()),
+                    String::from_utf8_lossy(&process.stderr())
+                ));
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Stop host `index` the way a deploy does: SIGINT/SIGTERM path, relay
+    /// shutdown in order, exit 0.
+    async fn stop_host(&mut self, index: usize) -> Gate {
+        let mut process = self.hosts[index].process.take().ok_or("host not running")?;
+        process
+            .request_stop()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = wait_for_exit(&mut process, Duration::from_secs(30))
+            .await
+            .map_err(|error| format!("host {index} did not exit: {error}"))?;
+        let stdout = String::from_utf8_lossy(&process.stdout()).into_owned();
+        let stderr = String::from_utf8_lossy(&process.stderr()).into_owned();
+        let _ = process.shutdown(Duration::from_millis(100)).await;
+        require(
+            status.success() && stdout.contains("\"event\":\"stopped\""),
+            format!("host {index} did not stop in order: {status} {stdout}{stderr}"),
+        )
+    }
+
+    /// Kill host `index` with no chance to release anything.
+    async fn kill_host(&mut self, index: usize) -> Gate {
+        let process = self.hosts[index].process.take().ok_or("host not running")?;
+        let pid = process.id().ok_or("host pid")?;
+        let status = Command::new("kill")
+            .arg("-KILL")
+            .arg(pid.to_string())
+            .status()
+            .await
+            .map_err(|error| error.to_string())?;
+        require(status.success(), "kill -KILL failed")?;
+        let _ = process.shutdown(Duration::from_secs(5)).await;
+        Ok(())
+    }
+
+    fn device_events(&self) -> Vec<Value> {
+        events(self.device.as_ref())
+    }
+
+    /// Wait for a device event at or after index `from` that `matches`.
+    async fn wait_device_event(
+        &self,
+        from: usize,
+        what: &str,
+        bound: Duration,
+        matches: impl Fn(&Value) -> bool,
+    ) -> Gate<(usize, Value)> {
+        wait_event(self.device.as_ref(), from, what, bound, matches).await
+    }
+
+    async fn cleanup(mut self) -> Gate {
+        let mut failures = Vec::new();
+        if let Some(mut device) = self.device.take() {
+            let _ = device.request_stop().await;
+            let _ = device.shutdown(Duration::from_secs(10)).await;
+        }
+        for index in 0..self.hosts.len() {
+            if self.hosts[index].process.is_some()
+                && let Err(error) = self.stop_host(index).await
+            {
+                failures.push(error);
+            }
+        }
+        if let Some(mut authority) = self.authority.take() {
+            let _ = authority.request_stop().await;
+            let _ = authority.shutdown(PROCESS_BOUND).await;
+        }
+        let _ = docker(&["rm", "-f", &self.envoy]).await;
+        if let Some(proxy) = self.proxy.take() {
+            let _ = proxy.shutdown_allow_unused().await;
+        }
+        require(failures.is_empty(), failures.join("; "))
+    }
+}
+
+fn events(process: Option<&ManagedProcess>) -> Vec<Value> {
+    let Some(process) = process else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&process.stdout())
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+async fn wait_event(
+    process: Option<&ManagedProcess>,
+    from: usize,
+    what: &str,
+    bound: Duration,
+    matches: impl Fn(&Value) -> bool,
+) -> Gate<(usize, Value)> {
+    let deadline = Instant::now() + bound;
+    loop {
+        let all = events(process);
+        if let Some((index, event)) = all
+            .iter()
+            .enumerate()
+            .skip(from)
+            .find(|(_, event)| matches(event))
+        {
+            return Ok((index, event.clone()));
+        }
+        if Instant::now() > deadline {
+            let tail: Vec<String> = all
+                .iter()
+                .rev()
+                .take(12)
+                .rev()
+                .map(Value::to_string)
+                .collect();
+            return fail(format!(
+                "no device event `{what}` within {bound:?}; last events: {}",
+                tail.join(" | ")
+            ));
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn is(kind: &'static str) -> impl Fn(&Value) -> bool {
+    move |event| event["type"] == json!(kind)
+}
+
+/// A session became ready: the first `ready`, or a `reconnected`.
+fn became_ready(event: &Value) -> bool {
+    event["type"] == json!("ready")
+}
+
+fn device_profile(lb_port: u16, device: &DeviceFixture, service: Uuid) -> String {
+    format!(
+        "device_id = {id}\nrelay_url = {url}\n\
+         client_cert = \"unused-device-cert.pem\"\nprivate_key = \"unused-device-key.pem\"\nserver_ca = \"unused-server-ca.pem\"\n\n\
+         [connection]\ndevice_auth = \"key-proof\"\n\n\
+         [rotation]\ninterval_seconds = {ROTATION_SECONDS}\nhandshake_timeout_seconds = 5\noverlap_seconds = 15\n\n\
+         [reconnect]\ninitial_delay_ms = 250\nmax_delay_ms = 2000\n\n\
+         [exports.{service}]\ntype = \"echo\"\ndevice_canary = {canary}\n",
+        id = toml_string(&device.id.to_string()),
+        url = toml_string(&format!(
+            "wss://localhost:{lb_port}{PREFIX}/v1/tunnel/control"
+        )),
+        canary = toml_string(CANARY),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+async fn deploy(
+    upstream_url: &str,
+    upstream: SocketAddr,
+    namespace: &str,
+    username: &str,
+    password: &str,
+    catalog: &RedisCatalog,
+) -> Gate<Deployment> {
+    let text = |error: tunnel_test_harness::HarnessError| error.to_string();
+    let authority_binary = built("tunnel-authority")?;
+    let relay_binary = relay_binary_path().map_err(text)?;
+    let relay_addon = addon("relay_napi")?;
+    let client_addon = addon("client_napi")?;
+    let node = env::var("NODE_BIN").unwrap_or_else(|_| "node".to_owned());
+    let files = FixtureFiles::new().map_err(text)?;
+    let pki = FixturePki::new().map_err(text)?;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let deployment = format!("e1-deployment-{suffix}");
+    let incarnation = "e1-incarnation-a".to_owned();
+    let mut cluster =
+        ClusterFixture::with_deployment(&pki, &deployment, &incarnation).map_err(text)?;
+    let peer_ports: Vec<u16> = cluster
+        .nodes
+        .iter()
+        .map(|node| node.addresses.udp.port())
+        .collect();
+    let ports = peer_ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    // The membership authority: its own signing key, an approved inventory
+    // of the three relays, then the real `serve`.
+    let state = files.state_path().map_err(text)?;
+    let signing = state.with_file_name("membership-signing.der");
+    let trust = state.with_file_name("membership-trust.json");
+    run(
+        &authority_binary,
+        &[
+            "generate-key".into(),
+            "--key-id".into(),
+            "e1-authority".into(),
+            "--private-key".into(),
+            signing.display().to_string(),
+            "--public-keys".into(),
+            trust.display().to_string(),
+            "--purpose".into(),
+            "membership".into(),
+        ],
+    )
+    .await?;
+    let trust_document: Value =
+        serde_json::from_slice(&fs::read(&trust).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+    let public = trust_document["keys"][0]["public_key"]
+        .as_str()
+        .ok_or("emitted membership public key")?
+        .to_owned();
+    let now = Utc::now();
+    let mut nodes = Vec::new();
+    for node in &cluster.nodes {
+        let spki = node.peer_spki_fingerprint().map_err(text)?;
+        nodes.push(json!({
+            "node_id": node.node_id, "peer_endpoint": node.addresses.udp.to_string(),
+            "server_name": "localhost",
+            "keys": [{"key_id": format!("{}-key", node.node_id), "spki_sha256": spki,
+                "not_before": now - chrono::Duration::minutes(1),
+                "expires_at": now + chrono::Duration::hours(2), "revoked": false}],
+            "checkpoint_client_spkis": [spki],
+        }));
+    }
+    let inventory = json!({"schema_version": 1, "deployment_id": deployment,
+        "redis_namespace": namespace, "deployment_incarnation": incarnation, "revision": 1,
+        "publisher_key_id": "e1-authority", "publisher_public_key": public, "nodes": nodes});
+
+    let redis_leaf = pki.issue_server("e1-redis").map_err(text)?;
+    let redis_tls = load_server_config_from_pem(
+        redis_leaf.certificate_pem.as_bytes(),
+        redis_leaf.private_key_pem.as_bytes(),
+        None,
+    )
+    .map_err(|error| error.to_string())?;
+    let proxy = RedisTlsProxy::bind(upstream, redis_tls)
+        .await
+        .map_err(text)?;
+    let relay_redis = proxy.url();
+    let authority_redis =
+        relay_redis.replacen("rediss://", &format!("rediss://{username}:{password}@"), 1);
+    let write = |name: &str, contents: &[u8]| files.write(name, contents).map_err(text);
+    let redis_url = write("redis-url.txt", authority_redis.as_bytes())?;
+    let ca = write("server-ca.pem", pki.server_ca.certificate_pem.as_bytes())?;
+    let peer_ca = write("peer-ca.pem", pki.peer_ca.certificate_pem.as_bytes())?;
+    let device_ca = write("device-ca.pem", pki.device_ca.certificate_pem.as_bytes())?;
+    let authority_leaf = pki.issue_server("e1-authority").map_err(text)?;
+    let authority_cert = write("authority.pem", authority_leaf.certificate_pem.as_bytes())?;
+    let authority_key = write("authority.key", authority_leaf.private_key_pem.as_bytes())?;
+    let authority_bind = free_tcp_addr();
+    let endpoint = format!("https://localhost:{}/v1/checkpoint", authority_bind.port());
+    let authority_config = write(
+        "authority.toml",
+        format!(
+            "schema_version = 1\nbind = {}\nstate_path = {}\nsigning_key_path = {}\nredis_url_path = {}\nredis_ca_path = {}\ntls_cert_chain = {}\ntls_private_key = {}\ntls_client_ca = {}\n[endpoint_policy]\nallowed_hosts = [\"127.0.0.1\"]\nallowed_server_names = [\"localhost\"]\nallowed_ports = [{ports}]\n",
+            toml_string(&authority_bind.to_string()),
+            toml_path(&state),
+            toml_path(&signing),
+            toml_path(&redis_url),
+            toml_path(&ca),
+            toml_path(&authority_cert),
+            toml_path(&authority_key),
+            toml_path(&peer_ca)
+        )
+        .as_bytes(),
+    )?;
+    let inventory_path = write(
+        "inventory.json",
+        &serde_json::to_vec(&inventory).map_err(|error| error.to_string())?,
+    )?;
+    run(
+        &authority_binary,
+        &[
+            "initialize-membership".into(),
+            "--config".into(),
+            authority_config.display().to_string(),
+            "--inventory".into(),
+            inventory_path.display().to_string(),
+            "--expected-redis-run-id".into(),
+            catalog.bound_redis_run_id(),
+        ],
+    )
+    .await?;
+
+    // The host application's own signing key: consumer tokens are minted by
+    // Node, and the relays trust only its public half.
+    let oidc = OidcFixture::new("https://host-app.e1.invalid", "agent-tunnel").map_err(text)?;
+    let jwt_key =
+        RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).map_err(|error| error.to_string())?;
+    let jwt_key_path = write(
+        "host-jwt-key.pem",
+        jwt_key
+            .to_pkcs8_pem(LineEnding::LF)
+            .map_err(|error| error.to_string())?
+            .as_bytes(),
+    )?;
+    let jwt_kid = "host-app-1";
+    let jwks = write(
+        "jwks.json",
+        json!({"keys": [{"kid": jwt_kid, "kty": "RSA", "alg": "RS256",
+            "n": base64_url(&jwt_key.n().to_bytes_be()),
+            "e": base64_url(&jwt_key.e().to_bytes_be())}]})
+        .to_string()
+        .as_bytes(),
+    )?;
+
+    let topology = FixtureTopology::new(&pki).map_err(text)?;
+    catalog
+        .seed_fixture(&topology.catalog_fixture(&oidc).map_err(text)?)
+        .await
+        .map_err(|error| format!("seed catalog: {error}"))?;
+    let consumer = topology.consumers_a.first().ok_or("consumer fixture")?;
+    let users = json!({"alice": {"sub": consumer.name, "tenant_id": consumer.tenant_id, "scope": "echo:invoke"}});
+
+    // Unused by an embedded relay, required by the configuration renderer.
+    let placeholder = write("unused.pem", b"unused")?;
+    // The host application: `host.js` beside a `node_modules` holding the
+    // assembled relay package, so the addon is loaded by name, as an
+    // application loads it, and nothing in the environment says where its
+    // library is.
+    let host_script = write(
+        "host.js",
+        &fs::read(here("host.js")).map_err(|error| error.to_string())?,
+    )?;
+    install_relay_addon_package(
+        host_script.parent().ok_or("host script directory")?,
+        &relay_addon,
+    )
+    .map_err(|error| error.to_string())?;
+    // The device's application: `device.js` beside a `node_modules` holding
+    // the assembled client package, loaded the same way.
+    let device_script = write(
+        "device.js",
+        &fs::read(here("device.js")).map_err(|error| error.to_string())?,
+    )?;
+    install_client_addon_package(
+        device_script.parent().ok_or("device script directory")?,
+        &client_addon,
+    )
+    .map_err(|error| error.to_string())?;
+
+    let mut hosts = Vec::new();
+    let mut host_ports = Vec::new();
+    for (index, node_fixture) in cluster.nodes.iter_mut().enumerate() {
+        let peer_cert = write(
+            &format!("{}-peer.pem", node_fixture.node_id),
+            node_fixture.peer_certificate_chain_pem().as_bytes(),
+        )?;
+        let peer_key = write(
+            &format!("{}-peer.key", node_fixture.node_id),
+            node_fixture.peer_certificate.private_key_pem.as_bytes(),
+        )?;
+        let relay_state = state.with_file_name(format!("{}-versions.json", node_fixture.node_id));
+        let rendered = ProcessConfigFixture {
+            consumer_bind: node_fixture.addresses.tcp,
+            device_bind: node_fixture.addresses.tcp,
+            peer_bind: node_fixture.addresses.udp,
+            redis_url: &relay_redis,
+            namespace,
+            deployment_id: &deployment,
+            deployment_incarnation: &incarnation,
+            oidc: &oidc,
+            oidc_jwks_path: &jwks,
+            server_chain_path: &placeholder,
+            server_key_path: &placeholder,
+            server_ca_path: &ca,
+            device_ca_path: &device_ca,
+            peer_chain_path: &peer_cert,
+            peer_key_path: &peer_key,
+            peer_ca_path: &peer_ca,
+            signer_trust_path: &trust,
+            state_path: &relay_state,
+            checkpoint_endpoint: &endpoint,
+            node_id: &node_fixture.node_id,
+        }
+        .render()
+        .replace(
+            "[cluster.endpoint_policy]",
+            &format!(
+                "checkpoint_authority_client_cert_chain = {}\ncheckpoint_authority_client_private_key = {}\n\n[cluster.endpoint_policy]",
+                toml_path(&peer_cert),
+                toml_path(&peer_key)
+            ),
+        )
+        .replace(
+            &format!("allowed_ports = [{}]", node_fixture.addresses.udp.port()),
+            &format!("allowed_ports = [{ports}]"),
+        );
+        // An embedded relay opens no public listener and holds no listener
+        // TLS material: TLS ended at the load balancer.
+        let embedded: String = rendered
+            .lines()
+            .filter(|line| {
+                ![
+                    "device_tls_cert_chain",
+                    "device_tls_private_key",
+                    "consumer_tls_",
+                ]
+                .iter()
+                .any(|listener| line.starts_with(listener))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let config = write(
+            &format!("{}.toml", node_fixture.node_id),
+            format!(
+                "{embedded}\n\n[embedded]\nrelay_hostnames = [\"localhost\"]\npath_prefix = \"{PREFIX}\"\n\n[http_forward]\nprofiles = [\"mcp-2026-07-28\"]\n"
+            )
+            .as_bytes(),
+        )?;
+        node_fixture.release_ports();
+        run(
+            &relay_binary,
+            &[
+                "initialize".into(),
+                "--config".into(),
+                config.display().to_string(),
+            ],
+        )
+        .await?;
+        let port = free_tcp_addr().port();
+        host_ports.push(port);
+        let spec = ProcessSpec::new(&node)
+            .arg(host_script.display().to_string())
+            .env("PORT", port.to_string())
+            .env("INSTANCE", index.to_string())
+            .env("RELAY_CONFIG", config.display().to_string())
+            .env("JWT_KEY_PATH", jwt_key_path.display().to_string())
+            .env("JWT_KID", jwt_kid)
+            .env("JWT_ISSUER", oidc.issuer.clone())
+            .env("JWT_AUDIENCE", oidc.audience.clone())
+            .env("STUB_USERS", users.to_string())
+            .env("RELAY_LOGS", "1")
+            .env(
+                "RUST_LOG",
+                env::var("E1_HOST_LOG").unwrap_or_else(|_| "warn".to_owned()),
+            );
+        hosts.push(Host {
+            index,
+            port,
+            spec,
+            process: None,
+        });
+    }
+
+    // Envoy: its certificate, its configuration, one container.
+    let lb_leaf = pki.issue_server("localhost").map_err(text)?;
+    let lb_cert = write("envoy/lb-cert.pem", lb_leaf.certificate_pem.as_bytes())?;
+    write("envoy/lb-key.pem", lb_leaf.private_key_pem.as_bytes())?;
+    let mut envoy_config = fs::read_to_string(here("envoy.yaml.template"))
+        .map_err(|error| error.to_string())?
+        .replace("@IDLE_SECONDS@", &LB_IDLE_SECONDS.to_string());
+    for (index, port) in host_ports.iter().enumerate() {
+        envoy_config = envoy_config.replace(&format!("@PORT_{index}@"), &port.to_string());
+    }
+    write("envoy/envoy.yaml", envoy_config.as_bytes())?;
+    let envoy_dir = lb_cert.parent().ok_or("envoy directory")?.to_owned();
+    let lb_port = free_tcp_addr().port();
+    let envoy = format!("e1-envoy-{suffix}");
+    docker(&[
+        "run",
+        "-d",
+        "--name",
+        &envoy,
+        "-p",
+        &format!("127.0.0.1:{lb_port}:8443"),
+        "--add-host",
+        "host.docker.internal:host-gateway",
+        "-e",
+        "ENVOY_UID=0",
+        "-v",
+        &format!("{}:/e1:ro", envoy_dir.display()),
+        ENVOY_IMAGE,
+        "-c",
+        "/e1/envoy.yaml",
+        "--concurrency",
+        "1",
+        "-l",
+        "warn",
+    ])
+    .await?;
+
+    // The devices: the client addon, credentials in memory.
+    let device_spec = |index: usize| -> Gate<ProcessSpec> {
+        let device = &topology.devices_a[index];
+        let service = topology.service_ids[&device.id];
+        let profile = write(
+            &format!("device-{index}.toml"),
+            device_profile(lb_port, device, service).as_bytes(),
+        )?;
+        let certificate = write(
+            &format!("device-{index}.pem"),
+            device.certificate.certificate_pem.as_bytes(),
+        )?;
+        let key = write(
+            &format!("device-{index}.key"),
+            device.certificate.private_key_pem.as_bytes(),
+        )?;
+        Ok(ProcessSpec::new(&node)
+            .arg(device_script.display().to_string())
+            .env("PROFILE_PATH", profile.display().to_string())
+            .env("DEVICE_CERT_PATH", certificate.display().to_string())
+            .env("DEVICE_KEY_PATH", key.display().to_string())
+            .env("SERVER_CA_PATH", ca.display().to_string()))
+    };
+    let first = device_spec(0)?;
+    let second = device_spec(1)?;
+
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(pki.server_ca.certificate_der.clone()))
+        .map_err(|error| error.to_string())?;
+    let tls = TlsConnector::from(Arc::new(
+        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .map_err(|error| error.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+
+    let mut deployment = Deployment {
+        _files: files,
+        pki,
+        lb_port,
+        envoy,
+        hosts,
+        authority: None,
+        proxy: Some(proxy),
+        device_spec: first,
+        device: None,
+        second_device_spec: second,
+        topology,
+        tls,
+    };
+    deployment.authority = Some(
+        ManagedProcess::spawn(
+            "e1-authority",
+            ProcessSpec::new(&authority_binary)
+                .arg("serve")
+                .arg("--config")
+                .arg(authority_config.display().to_string()),
+        )
+        .await
+        .map_err(text)?,
+    );
+    let _ = upstream_url;
+    Ok(deployment)
+}
+
+/// Open a device control socket through Envoy under the key-proof profile
+/// and return it with the relay's challenge.
+async fn open_proof_socket(
+    deployment: &Deployment,
+) -> Gate<(
+    tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>,
+    tunnel_protocol::device_proof::DeviceProofChallenge,
+)> {
+    let stream = TcpStream::connect(("127.0.0.1", deployment.lb_port))
+        .await
+        .map_err(|error| error.to_string())?;
+    let name = ServerName::try_from("localhost").map_err(|error| error.to_string())?;
+    let stream = deployment
+        .tls
+        .connect(name, stream)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut request = format!(
+        "wss://localhost:{}{PREFIX}/v1/tunnel/control",
+        deployment.lb_port
+    )
+    .into_client_request()
+    .map_err(|error| error.to_string())?;
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        HeaderValue::from_static(CONTROL_KEY_PROOF_SUBPROTOCOL),
+    );
+    let (mut socket, _) = tokio_tungstenite::client_async(request, stream)
+        .await
+        .map_err(|error| format!("key-proof upgrade through Envoy: {error}"))?;
+    let challenge = match timeout(Duration::from_secs(10), socket.next()).await {
+        Ok(Some(Ok(Message::Text(text)))) => match decode_device_proof_message(text.as_bytes()) {
+            Ok(DeviceProofMessage::DeviceProofChallenge(challenge)) => challenge,
+            _ => return fail("the relay's first message was not a challenge"),
+        },
+        other => return fail(format!("no challenge: {other:?}")),
+    };
+    Ok((socket, challenge))
+}
+
+fn sign_proof(
+    device: &DeviceFixture,
+    challenge: &tunnel_protocol::device_proof::DeviceProofChallenge,
+    hostname: &str,
+) -> Gate<DeviceProof> {
+    let nonce = challenge
+        .nonce_bytes()
+        .map_err(|_| "challenge nonce".to_owned())?;
+    let connector_id = device.id.to_string();
+    let transcript = DeviceProofTranscript {
+        nonce: &nonce,
+        connector_id: &connector_id,
+        relay_hostname: hostname,
+        role: DeviceProofRole::Control,
+        protocol_major: 1,
+        attachment_ticket: None,
+    }
+    .to_bytes();
+    let key: PrivateKeyDer<'static> =
+        rustls_pemfile::private_key(&mut device.certificate.private_key_pem.as_bytes())
+            .map_err(|error| error.to_string())?
+            .ok_or("device key")?;
+    let (scheme, signature) =
+        sign_key_proof(key, &transcript).map_err(|error| error.to_string())?;
+    let chain: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut device.certificate.certificate_pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .map_err(|error| error.to_string())?;
+    let chain: Vec<&[u8]> = chain.iter().map(AsRef::as_ref).collect();
+    Ok(DeviceProof::new(
+        Uuid::new_v4().to_string(),
+        challenge.message_id.clone(),
+        connector_id,
+        hostname,
+        DeviceProofRole::Control,
+        1,
+        &chain,
+        scheme,
+        &signature,
+    ))
+}
+
+async fn send_proof<S>(socket: &mut S, proof: &DeviceProof) -> Gate
+where
+    S: SinkExt<Message> + Unpin,
+{
+    let bytes = encode_device_proof_message(&DeviceProofMessage::DeviceProof(proof.clone()))
+        .map_err(|_| "encode proof".to_owned())?;
+    socket
+        .send(Message::Text(
+            String::from_utf8(bytes)
+                .map_err(|error| error.to_string())?
+                .into(),
+        ))
+        .await
+        .map_err(|_| "send proof".to_owned())
+}
+
+/// The next message is the typed refusal close.
+async fn expect_rejected<S>(socket: &mut S, label: &str) -> Gate
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    match timeout(Duration::from_secs(10), socket.next()).await {
+        Ok(Some(Ok(Message::Close(Some(frame)))))
+            if frame.code == CloseCode::Policy
+                && frame.reason.as_str() == DEVICE_PROOF_REJECTED_CLOSE_REASON =>
+        {
+            Ok(())
+        }
+        other => fail(format!(
+            "{label}: expected DEVICE_PROOF_REJECTED, got {other:?}"
+        )),
+    }
+}
+
+/// One consumer echo sent straight to a host's own port over plain
+/// HTTP/1.1, bypassing Envoy and its stream idle timeout.  Returns the
+/// status, the body and how long the answer took.
+async fn direct_echo(port: u16, path: String) -> Gate<(u16, String, Duration)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let started = Instant::now();
+    let exchange = async {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map_err(|error| format!("connect to host: {error}"))?;
+        let body = b"case5-in-window";
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nhost: localhost\r\nx-stub-user: alice\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(head.as_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
+        stream
+            .write_all(body)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut answer = Vec::new();
+        stream
+            .read_to_end(&mut answer)
+            .await
+            .map_err(|error| format!("read from host: {error}"))?;
+        let text = String::from_utf8_lossy(&answer).into_owned();
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|status| status.parse::<u16>().ok())
+            .ok_or_else(|| format!("no status line from host: {text}"))?;
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body.to_owned())
+            .unwrap_or_default();
+        Ok::<_, String>((status, body))
+    };
+    let (status, body) = timeout(Duration::from_secs(120), exchange)
+        .await
+        .map_err(|_| "direct echo: no answer within 120 s".to_owned())??;
+    Ok((status, body, started.elapsed()))
+}
+
+async fn owner_node(
+    catalog: &RedisCatalog,
+    device: &DeviceFixture,
+) -> Gate<Option<(usize, String, String)>> {
+    let owner = catalog
+        .current_owner(device.tenant_id, device.id, Utc::now())
+        .await
+        .map_err(|error| format!("read owner: {error}"))?;
+    Ok(owner.and_then(|claim| {
+        NODE_IDS
+            .iter()
+            .position(|node| *node == claim.token.node_id)
+            .map(|index| (index, claim.token.session_id, claim.token.boot_id))
+    }))
+}
+
+async fn wait_owner(
+    catalog: &RedisCatalog,
+    device: &DeviceFixture,
+    label: &str,
+    accept: impl Fn(&(usize, String, String)) -> bool,
+) -> Gate<(usize, String, String)> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut last = None;
+    while Instant::now() < deadline {
+        if let Some(owner) = owner_node(catalog, device).await? {
+            if accept(&owner) {
+                return Ok(owner);
+            }
+            last = Some(owner);
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    fail(format!("{label}: owner did not settle; last {last:?}"))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
+    // Authority first, then all three hosts at once: required peer routes
+    // need every approved node.
+    {
+        let authority = deployment.authority.as_mut().ok_or("authority")?;
+        let deadline = Instant::now() + PROCESS_BOUND;
+        while !String::from_utf8_lossy(&authority.stderr()).contains("authority_started") {
+            if authority
+                .try_wait()
+                .map_err(|error| error.to_string())?
+                .is_some()
+                || Instant::now() > deadline
+            {
+                return fail(format!(
+                    "authority did not start: {}",
+                    String::from_utf8_lossy(&authority.stderr())
+                ));
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+    for index in 0..3 {
+        deployment.start_host(index).await?;
+    }
+    for index in 0..3 {
+        deployment.wait_host(index).await?;
+    }
+    eprintln!("e1: three hosts serving behind Envoy");
+
+    // The host application is still an application: its own route answers,
+    // and the tunnel is closed to a caller who has not logged in to it.
+    let (status, _) = deployment
+        .request("GET", "/app/hello", None, None, b"")
+        .await?;
+    require(status == 200, "the host's own route through Envoy")?;
+    let (status, _) = deployment
+        .request(
+            "POST",
+            &format!(
+                "{PREFIX}/v1/devices/{}/services/{}/echo",
+                deployment.device_fixture(0).id,
+                deployment.service(0)
+            ),
+            None,
+            Some(0),
+            b"anonymous",
+        )
+        .await?;
+    require(status == 401, "an anonymous caller reached the tunnel")?;
+
+    // Case 6 (before any device attaches, so the round-robin order of the
+    // device's own sockets below is undisturbed only if this stays first):
+    // a wrong-host proof and a replayed proof are refused.
+    let device = deployment.device_fixture(0).clone();
+    {
+        let (mut socket, challenge) = open_proof_socket(deployment).await?;
+        let proof = sign_proof(&device, &challenge, "relay.elsewhere.example")?;
+        send_proof(&mut socket, &proof).await?;
+        expect_rejected(&mut socket, "wrong-host proof").await?;
+
+        // A truthful proof for socket A, presented again on socket B: B's
+        // nonce is different, so A's signature does not answer it.
+        let (mut first, first_challenge) = open_proof_socket(deployment).await?;
+        let truthful = sign_proof(&device, &first_challenge, "localhost")?;
+        let (mut second, second_challenge) = open_proof_socket(deployment).await?;
+        require(
+            first_challenge.nonce_bytes().ok() != second_challenge.nonce_bytes().ok(),
+            "two sockets were issued the same nonce",
+        )?;
+        let mut replayed = truthful.clone();
+        replayed.reply_to = second_challenge.message_id.clone();
+        send_proof(&mut second, &replayed).await?;
+        expect_rejected(&mut second, "replayed proof").await?;
+        // The same captured proof, byte for byte, on the second relay socket.
+        let (mut third, _) = open_proof_socket(deployment).await?;
+        send_proof(&mut third, &truthful).await?;
+        expect_rejected(&mut third, "replayed proof, unmodified").await?;
+        let _ = first.close(None).await;
+    }
+    require(
+        owner_node(catalog, &device).await?.is_none(),
+        "a refused proof left an owner",
+    )?;
+    eprintln!("e1: case 6 passed (wrong-host and replayed proofs refused)");
+
+    // Case 1: the device's control and data sockets land on different hosts
+    // and the session reaches ready.
+    let before = deployment.seen_all().await?;
+    deployment.device = Some(
+        ManagedProcess::spawn("e1-device", deployment.device_spec.clone())
+            .await
+            .map_err(|error| error.to_string())?,
+    );
+    let (ready_index, ready) = deployment
+        .wait_device_event(0, "ready", STEP, became_ready)
+        .await?;
+    let first_session = ready["sessionId"].as_str().ok_or("session id")?.to_owned();
+    let after = deployment.seen_all().await?;
+    let delta = |before: &[Seen], after: &[Seen]| -> Vec<Seen> {
+        before
+            .iter()
+            .zip(after)
+            .map(|(before, after)| Seen {
+                control: after.control - before.control,
+                data: after.data - before.data,
+            })
+            .collect()
+    };
+    let landed = delta(&before, &after);
+    let control_host = landed
+        .iter()
+        .position(|seen| seen.control == 1)
+        .ok_or(format!("no host carried the control socket: {landed:?}"))?;
+    let data_host = landed
+        .iter()
+        .position(|seen| seen.data == 1)
+        .ok_or(format!("no host carried the data socket: {landed:?}"))?;
+    require(
+        landed.iter().map(|seen| seen.control).sum::<usize>() == 1
+            && landed.iter().map(|seen| seen.data).sum::<usize>() == 1,
+        format!("expected one control and one data socket: {landed:?}"),
+    )?;
+    require(
+        control_host != data_host,
+        format!("control and data landed on the same host {control_host}"),
+    )?;
+    let owner = wait_owner(catalog, &device, "first session", |owner| {
+        owner.1 == first_session
+    })
+    .await?;
+    eprintln!(
+        "e1: case 1 passed (control on host {control_host}, data on host {data_host}, owner {})",
+        NODE_IDS[owner.0]
+    );
+
+    // Case 2: a consumer request entering at each host reaches the device,
+    // whichever relay owns it.
+    for instance in 0..3 {
+        deployment
+            .wait_echo(0, instance, &format!("case2-host{instance}"))
+            .await?;
+    }
+    let not_owner = (0..3).find(|index| *index != owner.0).ok_or("non-owner")?;
+    let (status, _) = deployment.echo(0, not_owner, b"explicit non-owner").await?;
+    require(
+        status == 200,
+        "echo through a host that does not own the device",
+    )?;
+    eprintln!(
+        "e1: case 2 passed (echo through every host; owner is host {})",
+        owner.0
+    );
+
+    // Case 8: idle sockets outlive Envoy's idle timeout.  Nothing is sent
+    // for several timeouts; the same session and the same two sockets must
+    // still be there, with no reconnect.
+    let idle_from = deployment.device_events().len();
+    let idle_sockets = deployment.seen_all().await?;
+    let started = Instant::now();
+    sleep(IDLE_OBSERVATION).await;
+    let during: Vec<Value> = deployment.device_events().split_off(idle_from);
+    require(
+        !during.iter().any(|event| {
+            [
+                "disconnected",
+                "backoff",
+                "reconnecting",
+                "reconnected",
+                "ready",
+                "exit",
+            ]
+            .iter()
+            .any(|kind| event["type"] == json!(kind))
+        }),
+        format!("the idle session did not survive {LB_IDLE_SECONDS} s idle timeouts: {during:?}"),
+    )?;
+    let still = delta(&idle_sockets, &deployment.seen_all().await?);
+    require(
+        still.iter().all(|seen| seen.control == 0 && seen.data == 0),
+        format!("a socket was reopened while idle: {still:?}"),
+    )?;
+    let owner_after_idle = owner_node(catalog, &device)
+        .await?
+        .ok_or("owner after idle")?;
+    require(
+        owner_after_idle.1 == first_session,
+        "the session changed while idle",
+    )?;
+    deployment
+        .wait_echo(0, not_owner, "case8-after-idle")
+        .await?;
+    eprintln!(
+        "e1: case 8 passed (idle {:?} across a {LB_IDLE_SECONDS} s proxy idle timeout, same session)",
+        started.elapsed()
+    );
+
+    // Case 3: the data socket rotates, and the replacement lands on the
+    // third host -- neither the control socket's nor the first data socket's.
+    // Round-robin does not promise that; draining the two hosts already in
+    // use does.  They fail the balancer's health check, so the next balanced
+    // connection -- the rotation's data socket -- can only reach the third.
+    let third = (0..3)
+        .find(|index| *index != control_host && *index != data_host)
+        .ok_or("third host")?;
+    for busy in [control_host, data_host] {
+        let (status, _) = deployment
+            .request("POST", "/app/drain", None, Some(busy), b"")
+            .await?;
+        require(status == 200, "drain a host")?;
+    }
+    let rotation_sockets = deployment.seen_all().await?;
+    let (_, rotated) = deployment
+        .wait_device_event(
+            ready_index + 1,
+            "rotation committed",
+            Duration::from_secs(ROTATION_SECONDS + 60),
+            |event| {
+                event["type"] == json!("status")
+                    && event["sessionId"] == json!(first_session)
+                    && event["generation"].as_u64().is_some_and(|generation| {
+                        generation > ready["generation"].as_u64().unwrap_or(u64::MAX)
+                    })
+            },
+        )
+        .await?;
+    let rotated_on = delta(&rotation_sockets, &deployment.seen_all().await?);
+    let new_data_host = rotated_on
+        .iter()
+        .position(|seen| seen.data == 1)
+        .ok_or(format!(
+            "no host carried the rotated data socket: {rotated_on:?}"
+        ))?;
+    require(
+        rotated_on.iter().map(|seen| seen.data).sum::<usize>() == 1
+            && rotated_on.iter().all(|seen| seen.control == 0),
+        format!("rotation opened other sockets: {rotated_on:?}"),
+    )?;
+    require(
+        new_data_host != control_host && new_data_host != data_host,
+        format!(
+            "the rotated data socket landed on host {new_data_host}, not the third (control {control_host}, data {data_host})"
+        ),
+    )?;
+    require(
+        new_data_host == third,
+        "the rotated socket missed the third host",
+    )?;
+    for busy in [control_host, data_host] {
+        let (status, _) = deployment
+            .request("POST", "/app/undrain", None, Some(busy), b"")
+            .await?;
+        require(status == 200, "undrain a host")?;
+    }
+    for instance in 0..3 {
+        deployment
+            .wait_echo(0, instance, &format!("case3-host{instance}"))
+            .await?;
+    }
+    let after_rotation = owner_node(catalog, &device)
+        .await?
+        .ok_or("owner after rotation")?;
+    require(
+        after_rotation.1 == first_session,
+        "rotation replaced the session",
+    )?;
+    eprintln!(
+        "e1: case 3 passed (generation {} on host {new_data_host}, same session)",
+        rotated["generation"]
+    );
+
+    // Case 7: a revoked device is refused on its next proof and its streams
+    // close.  A second device, so the first session carries on.
+    let second = deployment.device_fixture(1).clone();
+    let mut second_process =
+        ManagedProcess::spawn("e1-device-revoked", deployment.second_device_spec.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+    wait_event(
+        Some(&second_process),
+        0,
+        "second device ready",
+        STEP,
+        became_ready,
+    )
+    .await?;
+    deployment
+        .wait_echo(1, 0, "case7-before-revocation")
+        .await?;
+    catalog
+        .revoke_device(second.tenant_id, second.id, Utc::now())
+        .await
+        .map_err(|error| format!("revoke device: {error}"))?;
+    // Its session ends, the reconnect proves the key again, and the relay
+    // refuses the revoked device: a terminal credential error, no retry loop.
+    let (_, exit) = wait_event(
+        Some(&second_process),
+        0,
+        "revoked device exit",
+        Duration::from_secs(120),
+        is("exit"),
+    )
+    .await?;
+    require(
+        exit["ok"] == json!(false)
+            && exit["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("CREDENTIAL_ERROR")),
+        format!("the revoked device did not end with a credential error: {exit}"),
+    )?;
+    let status = wait_for_exit(&mut second_process, PROCESS_BOUND)
+        .await
+        .map_err(|error| error.to_string())?;
+    require(status.code() == Some(3), "revoked device exit status")?;
+    let _ = second_process.shutdown(Duration::from_millis(100)).await;
+    let (status, _) = deployment.echo(1, 0, b"after revocation").await?;
+    require(status != 200, "a revoked device still served a request")?;
+    require(
+        owner_node(catalog, &second).await?.is_none(),
+        "a revoked device still has an owner",
+    )?;
+    deployment
+        .wait_echo(0, 1, "case7-first-device-unaffected")
+        .await?;
+    eprintln!("e1: case 7 passed (revoked device refused; its session and owner are gone)");
+
+    // Case 4: a rolling restart.  Each host is stopped in order and started
+    // again; the device re-establishes by itself every time it loses a
+    // socket, and nobody touches it.
+    let sessions_before = deployment.device_events().len();
+    for index in 0..3 {
+        deployment.stop_host(index).await?;
+        deployment.start_host(index).await?;
+        deployment.wait_host(index).await?;
+        // Served again through every host before the next one goes down.
+        for instance in 0..3 {
+            deployment
+                .wait_echo(
+                    0,
+                    instance,
+                    &format!("case4-after-host{index}-via{instance}"),
+                )
+                .await?;
+        }
+        eprintln!("e1: host {index} restarted; device serving through all three");
+    }
+    let during_restart: Vec<Value> = deployment.device_events().split_off(sessions_before);
+    require(
+        during_restart
+            .iter()
+            .any(|event| event["type"] == json!("reconnected")),
+        format!("the rolling restart never dropped the session: {during_restart:?}"),
+    )?;
+    require(
+        !during_restart
+            .iter()
+            .any(|event| event["type"] == json!("exit")),
+        "the device process ended during the rolling restart",
+    )?;
+    let device_process = deployment.device.as_mut().ok_or("device")?;
+    require(
+        device_process
+            .try_wait()
+            .map_err(|error| error.to_string())?
+            .is_none(),
+        "the device process is not running after the rolling restart",
+    )?;
+    eprintln!("e1: case 4 passed (rolling restart; the device reconnected by itself)");
+
+    // Case 5 (task row E1-14): the owning host is killed outright, with no
+    // chance to release its lease or delete its liveness beacon, and is NOT
+    // brought back.  The survivors fail closed at first -- every member is a
+    // required peer route -- and then, once the dead member's beacon has
+    // lapsed and two refresh passes have confirmed it, become ready again
+    // by themselves.  The device gets a fresh session on a survivor without
+    // anyone touching it, the inventory, or the survivors.
+    let settled = wait_owner(catalog, &device, "owner before kill", |owner| {
+        deployment.hosts[owner.0].process.is_some()
+    })
+    .await?;
+    let survivors: Vec<usize> = (0..3).filter(|index| *index != settled.0).collect();
+    for instance in 0..3 {
+        require(
+            deployment.relay_ready(instance).await? == 200,
+            format!("control: relay {instance} is not ready before the kill"),
+        )?;
+    }
+    let kill_from = deployment.device_events().len();
+    deployment.kill_host(settled.0).await?;
+    let killed_at = Instant::now();
+    // Measurement: a consumer request issued at once, before the survivors'
+    // next refresh pass has noticed anything.  It rides the pooled peer
+    // connection to the dead owner and is bounded by the peer connection
+    // liveness timeout (15 s, E1-23), which is not safely under this proxy's
+    // 15 s stream idle timeout, so it is sent straight to the host, not
+    // through Envoy.
+    let in_window = tokio::spawn(direct_echo(
+        deployment.hosts[survivors[0]].port,
+        format!(
+            "{PREFIX}/v1/devices/{}/services/{}/echo",
+            deployment.device_fixture(0).id,
+            deployment.service(0)
+        ),
+    ));
+    deployment
+        .wait_device_event(
+            kill_from,
+            "disconnected after owner kill",
+            STEP,
+            is("disconnected"),
+        )
+        .await?;
+    // Fail closed first: both survivors withdraw readiness while the dead
+    // member's beacon is still present.
+    let unready_after = deployment
+        .wait_relays(&survivors, 503, FAIL_CLOSED_BOUND, "survivors unready")
+        .await?;
+    require(
+        killed_at.elapsed() < Duration::from_secs(15),
+        "the survivors were not observed unready before the beacon could lapse",
+    )?;
+    // A consumer request for the device while the dead owner's lease is
+    // still live and the survivors are unready gets a typed refusal,
+    // promptly: no hang, no success.  (A request in the few seconds before
+    // the survivors' next refresh pass notices the dead peer still rides the
+    // pooled peer connection; that window is older than E1-14 and is not
+    // what this case measures.)
+    let asked_at = Instant::now();
+    let (lease_status, lease_body) = deployment.echo(0, survivors[0], b"case5-lease").await?;
+    require(
+        lease_status == 503 && asked_at.elapsed() < Duration::from_secs(15),
+        format!(
+            "a request for a device whose owner was just killed answered {lease_status} after {:?}: {}",
+            asked_at.elapsed(),
+            String::from_utf8_lossy(&lease_body)
+        ),
+    )?;
+    eprintln!(
+        "e1: case 5 request while the dead owner's lease is live: {lease_status} {} ({:?} after the kill)",
+        String::from_utf8_lossy(&lease_body).trim(),
+        killed_at.elapsed()
+    );
+    // Then ready again with the member still dead and nothing restarted.
+    deployment
+        .wait_relays(
+            &survivors,
+            200,
+            ABSENT_PEER_BOUND.saturating_sub(killed_at.elapsed()),
+            "survivors ready again with a member dead",
+        )
+        .await?;
+    let excused_after = killed_at.elapsed();
+    require(
+        excused_after >= MIN_EXCUSE_DELAY,
+        format!("the survivors excused the dead member after only {excused_after:?}"),
+    )?;
+    require(
+        deployment.hosts[settled.0].process.is_none(),
+        "control: the killed host is still down",
+    )?;
+    let fresh = wait_owner(
+        catalog,
+        &device,
+        "fresh session after owner kill",
+        |owner| owner.0 != settled.0 && owner.1 != settled.1,
+    )
+    .await?;
+    deployment
+        .wait_device_event(
+            kill_from,
+            "reconnected after owner kill",
+            STEP,
+            is("reconnected"),
+        )
+        .await?;
+    let reconnected_after = killed_at.elapsed();
+    for instance in &survivors {
+        deployment
+            .wait_echo(0, *instance, &format!("case5-down-via{instance}"))
+            .await?;
+    }
+    let (window_status, window_body, window_elapsed) = in_window
+        .await
+        .map_err(|error| format!("in-window request task: {error}"))??;
+    eprintln!(
+        "e1: case 5 request issued at the kill, before any refresh pass: {window_status} {} after {window_elapsed:?}",
+        window_body.trim()
+    );
+    // The request left this relay, so its outcome is unknown; and the dead
+    // connection is noticed by liveness, not by the 60 s stream allowance.
+    require(
+        window_status == 503
+            && window_body.contains("\"PEER_UNAVAILABLE\"")
+            && window_body.contains("\"unknown\"")
+            && window_elapsed < IN_WINDOW_BOUND,
+        format!(
+            "a request issued as the owner was killed answered {window_status} after {window_elapsed:?} (bound {IN_WINDOW_BOUND:?}): {window_body}"
+        ),
+    )?;
+    let while_down: Vec<Value> = deployment.device_events().split_off(kill_from);
+    require(
+        !while_down
+            .iter()
+            .any(|event| event["type"] == json!("exit")),
+        format!("the device exited while a member was down: {while_down:?}"),
+    )?;
+    // The dead member returns: a new process, a new relay boot.  Its route
+    // is proven again in the ordinary way and all three serve the device.
+    deployment.start_host(settled.0).await?;
+    deployment.wait_host(settled.0).await?;
+    deployment
+        .wait_relays(&[0, 1, 2], 200, STEP, "all relays ready after the return")
+        .await?;
+    for instance in 0..3 {
+        deployment
+            .wait_echo(0, instance, &format!("case5-via{instance}"))
+            .await?;
+    }
+    eprintln!(
+        "e1: case 5 passed (owner host {} killed; survivors unready after {unready_after:?}, ready again {excused_after:?} after the kill with the host still down; fresh session {} owned by host {} {reconnected_after:?} after the kill; host returned)",
+        settled.0, fresh.1, fresh.0
+    );
+
+    // Case 9 (E1-12): RFC 9728 puts the metadata for a resource under the
+    // prefix at the origin root, outside the prefix.  Every host hands that
+    // one path to its relay unauthenticated; the document names the resource
+    // with the prefix.  The unprefixed location stays the host's own.
+    let route = format!(
+        "/v1/devices/{}/services/{}/http/mcp",
+        deployment.device_fixture(0).id,
+        deployment.service(0)
+    );
+    for instance in 0..deployment.hosts.len() {
+        let (status, body) = deployment
+            .request(
+                "GET",
+                &format!("/.well-known/oauth-protected-resource{PREFIX}{route}"),
+                None,
+                Some(instance),
+                b"",
+            )
+            .await?;
+        require(
+            status == 200,
+            format!("case 9: root metadata via host {instance} answered {status}"),
+        )?;
+        let document: Value =
+            serde_json::from_slice(&body).map_err(|error| format!("case 9: metadata: {error}"))?;
+        let resource = document["resource"].as_str().unwrap_or_default();
+        require(
+            resource == format!("https://localhost{PREFIX}{route}"),
+            format!("case 9: host {instance} named the resource {resource:?}"),
+        )?;
+        let (status, _) = deployment
+            .request(
+                "GET",
+                &format!("/.well-known/oauth-protected-resource{route}"),
+                None,
+                Some(instance),
+                b"",
+            )
+            .await?;
+        require(
+            status == 404,
+            format!("case 9: the unprefixed location via host {instance} answered {status}"),
+        )?;
+    }
+    eprintln!("e1: case 9 passed (root discovery document served by every host)");
+    let _ = deployment.hosts[settled.0].index;
+    let _ = deployment.hosts[settled.0].port;
+    let _ = &deployment.pki;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "E1-10 gate: requires TEST_REDIS_URL (disposable, ACL administration), Docker, node, and built relay/authority binaries and napi addons"]
+async fn embedded_relay_behind_envoy_serves_a_key_proof_device_across_three_hosts() {
+    let upstream_url = env::var("TEST_REDIS_URL").expect("TEST_REDIS_URL is required");
+    let upstream = parse_plaintext_upstream(&upstream_url).expect("disposable loopback Redis");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let namespace = format!("test-e1-embedded-{suffix}");
+    let username = format!("e1-authority-{suffix}");
+    let password = Uuid::new_v4().simple().to_string();
+    let mut admin = redis::Client::open(upstream_url.as_str())
+        .expect("admin Redis client")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("admin Redis connection");
+    redis::cmd("ACL")
+        .arg("SETUSER")
+        .arg(&username)
+        .arg("reset")
+        .arg("on")
+        .arg(format!(">{password}"))
+        .arg(format!("~tunnel-catalog:{namespace}:membership:operator:*"))
+        .arg(&[
+            "+ping", "+info", "+eval", "+hget", "+hlen", "+hset", "+expire",
+        ])
+        .query_async::<()>(&mut admin)
+        .await
+        .expect("create the publisher ACL user");
+    let outcome: Gate = async {
+        let catalog =
+            RedisCatalog::connect_for_recovery(&upstream_url, &namespace, "e1-incarnation-a")
+                .await
+                .map_err(|error| format!("fixture catalog: {error}"))?;
+        catalog
+            .activate_deployment_incarnation()
+            .await
+            .map_err(|error| format!("activate incarnation: {error}"))?;
+        let deployed = deploy(
+            &upstream_url,
+            upstream,
+            &namespace,
+            &username,
+            &password,
+            &catalog,
+        )
+        .await;
+        let result = match deployed {
+            Ok(mut deployment) => {
+                let result = timeout(SCENARIO_BOUND, scenario(&mut deployment, &catalog))
+                    .await
+                    .map_err(|_| "the scenario exceeded its deadline".to_owned())
+                    .and_then(|result| result);
+                if let Err(error) = &result {
+                    eprintln!("e1: FAILED: {error}");
+                    for host in &deployment.hosts {
+                        if let Some(process) = &host.process {
+                            eprintln!(
+                                "e1: host {} stderr tail: {}",
+                                host.index,
+                                tail(&process.stderr())
+                            );
+                        }
+                    }
+                    if let Some(device) = &deployment.device {
+                        eprintln!("e1: device stderr tail: {}", tail(&device.stderr()));
+                    }
+                    eprintln!(
+                        "e1: device events: {}",
+                        deployment
+                            .device_events()
+                            .iter()
+                            .rev()
+                            .take(25)
+                            .rev()
+                            .map(Value::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    );
+                }
+                let cleanup = deployment.cleanup().await;
+                result.and(cleanup)
+            }
+            Err(error) => Err(error),
+        };
+        let _ = catalog.cleanup_fixture_namespace().await;
+        result
+    }
+    .await;
+    let _: redis::RedisResult<i64> = redis::cmd("ACL")
+        .arg("DELUSER")
+        .arg(&username)
+        .query_async(&mut admin)
+        .await;
+    outcome.expect("E1-10 embedded deployment acceptance");
+}
+
+fn tail(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let start = text.len().saturating_sub(4000);
+    text.get(start..).unwrap_or_default().to_owned()
+}

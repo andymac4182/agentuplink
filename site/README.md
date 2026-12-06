@@ -21,8 +21,8 @@ path; keep the two blocks identical.
 
 ## Interactive architecture page
 
-`/docs/architecture` opens with an explainer of three scenes: the relay cluster,
-the daemon connection and an agent request. Its content (scenes, steps, part
+`/docs/architecture` opens with an explainer of four scenes: the relay cluster,
+the daemon connection, an agent request and the relay embedded in a Node server. Its content (scenes, steps, part
 descriptions and diagram geometry) is plain data in `build-architecture.cjs`,
 which `build-docs.cjs` renders into the page as an inline SVG and ordinary
 ordered lists. `architecture.js` holds no content: it reads those lists and adds

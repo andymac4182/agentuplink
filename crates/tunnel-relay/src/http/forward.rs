@@ -166,6 +166,9 @@ pub struct HttpForwardExports {
     /// M3-11: the public origin protected-resource identifiers are built
     /// from.  Absent, a request's own authority is used.
     public_url: Option<String>,
+    /// E1-12: the path prefix an embedding host mounts the relay under.  The
+    /// router sees paths with it stripped; resource identifiers need it back.
+    mount_prefix: Option<String>,
 }
 
 impl core::fmt::Debug for HttpForwardExports {
@@ -175,6 +178,7 @@ impl core::fmt::Debug for HttpForwardExports {
             .field("profiles", &self.exports.keys().collect::<Vec<_>>())
             .field("interposer", &self.interposer.is_some())
             .field("public_url", &self.public_url)
+            .field("mount_prefix", &self.mount_prefix)
             .finish()
     }
 }
@@ -199,6 +203,18 @@ impl HttpForwardExports {
     #[must_use]
     pub fn public_url(&self) -> Option<&str> {
         self.public_url.as_deref()
+    }
+
+    /// Name resources under `prefix`, the validated path prefix an embedded
+    /// relay is mounted under (task row E1-12).
+    pub(crate) fn with_mount_prefix(mut self, prefix: &str) -> Self {
+        self.mount_prefix = Some(prefix.to_owned());
+        self
+    }
+
+    /// The path prefix resource identifiers carry; empty at the root.
+    pub(crate) fn mount_prefix(&self) -> &str {
+        self.mount_prefix.as_deref().unwrap_or("")
     }
 
     /// Serve `export` for services whose capability names `id`.
@@ -2038,7 +2054,7 @@ pub(crate) async fn http_forward_route(
             let origin = authorization::resource_origin(&exports, headers, request.uri());
             if let Some(challenge) = authorization::bearer_challenge(
                 origin.as_deref(),
-                request.uri().path(),
+                &authorization::resource_path(&exports, request.uri()),
                 &error,
                 &authorization::scopes_supported(oidc),
             ) {

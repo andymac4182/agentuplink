@@ -4,8 +4,10 @@ protect, and restore it.
 
 This is the red-then-green evidence behind two of M0-03's client operator
 surfaces: the exit-code vocabulary the row was opened for, and the `doctor`
-report (M6-C07).  The guards live in `crates/tunnel-client/src/main.rs` and
-`crates/tunnel-client/src/doctor.rs` and are witnessed by that binary's unit
+report (M6-C07).  The guards live in `crates/tunnel-client/src/main.rs`,
+`crates/tunnel-client/src/supervisor.rs` (the library module the supervisor
+loop and `Cause` moved to, task row E1-07) and
+`crates/tunnel-client/src/doctor.rs` and are witnessed by that package's unit
 tests plus the real-process fixtures in
 `crates/tunnel-client/tests/exit_codes_cli.rs` and
 `crates/tunnel-client/tests/doctor_cli.rs`.
@@ -111,6 +113,10 @@ REPO = Path(__file__).resolve().parent.parent
 CLIENT = REPO / "crates" / "tunnel-client"
 
 MAIN = CLIENT / "src" / "main.rs"
+#: The supervisor loop, with `Cause`, its exit-code table and the reconnect
+#: policy, moved out of `main.rs` into the library (task row E1-07) so an
+#: embedding host runs the same loop; the guards moved with it.
+SUPERVISOR = CLIENT / "src" / "supervisor.rs"
 LIB = CLIENT / "src" / "lib.rs"
 DOCTOR = CLIENT / "src" / "doctor.rs"
 CREDENTIALS = CLIENT / "src" / "credentials.rs"
@@ -189,7 +195,7 @@ CASES: list[Case] = [
         "a held owner slot is not reported as an internal failure",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "            Self::OwnerBusy | Self::ResourceExhausted => 7,",
                 "            Self::OwnerBusy | Self::ResourceExhausted => 1,",
             )
@@ -208,7 +214,7 @@ CASES: list[Case] = [
         # common non-success outcome a foreground `connect` has, and it was
         # indistinguishable from a crash.
         "an interrupted session is not reported as an internal failure",
-        [(MAIN, "            Self::Cancelled => 130,", "            Self::Cancelled => 1,")],
+        [(SUPERVISOR, "            Self::Cancelled => 130,", "            Self::Cancelled => 1,")],
         # Since M6-C23/M6-C27 the status also has a process-level witness: a
         # real `connect` stopped during its handshake must exit 130, and the
         # unit test alone could not show that value reaching `$?`.  Measured
@@ -241,7 +247,7 @@ CASES: list[Case] = [
         "a lapsed stream authorization window is reported as transport class",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "            Self::TransportError | Self::SessionClosed | Self::AuthorizationStale => 4,",
                 "            Self::TransportError | Self::SessionClosed => 4,\n"
                 "            Self::AuthorizationStale => 3,",
@@ -277,7 +283,7 @@ CASES: list[Case] = [
         "the chosen exit code reaches the process exit status",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "            Self::TransportError | Self::SessionClosed | Self::AuthorizationStale => 4,",
                 "            Self::TransportError | Self::SessionClosed | Self::AuthorizationStale => 1,",
             )
@@ -299,7 +305,7 @@ CASES: list[Case] = [
         "the published diagnostic code is not interchangeable with another",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 '            Self::OwnerBusy => "OWNER_BUSY",',
                 '            Self::OwnerBusy => "SUPERVISOR_FAILED",',
             )
@@ -367,7 +373,7 @@ CASES: list[Case] = [
         "an exit status outside the published vocabulary is refused",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "            Self::OwnerBusy | Self::ResourceExhausted => 7,",
                 # `10`, not `9`: the M6-06 review published `9`
                 # (`SUPERVISOR_RUNNING`), after which this edit stopped
@@ -489,9 +495,9 @@ CASES: list[Case] = [
         "a stop request during the handshake is listened for",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "        signal = stop.recv() => {\n            let signal = signal?;\n            // Cancel, then",
-                "        signal = std::future::pending::<Result<StopSignal, CliError>>() => {\n            let signal = signal?;\n            // Cancel, then",
+                "        signal = std::future::pending::<Result<StopRequest, SupervisorError>>() => {\n            let signal = signal?;\n            // Cancel, then",
             )
         ],
         frozenset(
@@ -515,7 +521,7 @@ CASES: list[Case] = [
         "a stop request cancels the connect attempt rather than waiting it out",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "            cancellation.cancel();\n            match bounded(&mut connect",
                 "            match bounded(&mut connect",
             )
@@ -542,15 +548,15 @@ CASES: list[Case] = [
         "a second stop request ends every wait on the stop path",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "        second = next_stop => Ok(Bounded::Interrupted(second?)),",
-                "        second = std::future::pending::<Result<StopSignal, CliError>>() => Ok(Bounded::Interrupted(second?)),",
+                "        second = std::future::pending::<Result<StopRequest, SupervisorError>>() => Ok(Bounded::Interrupted(second?)),",
             )
         ],
         frozenset(
             {
-                "tests::a_second_stop_during_the_reap_wait_exits_cancelled_promptly",
-                "tests::a_second_stop_during_a_hung_join_exits_cancelled_promptly",
+                "supervisor::tests::a_second_stop_during_the_reap_wait_exits_cancelled_promptly",
+                "supervisor::tests::a_second_stop_during_a_hung_join_exits_cancelled_promptly",
             }
         ),
     ),
@@ -561,12 +567,12 @@ CASES: list[Case] = [
         "a wait on the stop path is bounded",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "        result = tokio::time::timeout(bound, work) => {",
                 "        result = tokio::time::timeout(bound * 30, work) => {",
             )
         ],
-        frozenset({"tests::a_stop_whose_join_hangs_exits_cancelled_within_the_bound"}),
+        frozenset({"supervisor::tests::a_stop_whose_join_hangs_exits_cancelled_within_the_bound"}),
     ),
     # ------------------------------------------------- totality, by compiler
     Case(
@@ -672,7 +678,7 @@ CASES: list[Case] = [
         "every cause must state an exit code or the crate does not compile",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "            Self::DeadlineExceeded => 5,\n",
                 "",
             )
@@ -685,7 +691,7 @@ CASES: list[Case] = [
         "every connector error must be classified or the crate does not compile",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "            ClientError::OwnerBusy => Self::OwnerBusy,\n",
                 "",
             )
@@ -701,9 +707,9 @@ CASES: list[Case] = [
         "a stop request during backoff ends the wait at once",
         [
             (
-                MAIN,
-                "            signal = stop.recv() => {\n                return Err(interrupted_during_backoff(",
-                "            signal = std::future::pending::<Result<StopSignal, CliError>>() => {\n                return Err(interrupted_during_backoff(",
+                SUPERVISOR,
+                "            signal = stop.recv() => {\n                let signal = signal?;\n                return offline_stop.end(",
+                "            signal = std::future::pending::<Result<StopRequest, SupervisorError>>() => {\n                let signal = signal?;\n                return offline_stop.end(",
             )
         ],
         frozenset(
@@ -757,14 +763,14 @@ CASES: list[Case] = [
         "a credential refusal is terminal for the reconnect loop",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "            Self::CredentialError => ReconnectClass::Terminal,",
                 "            Self::CredentialError => ReconnectClass::Retryable,",
             )
         ],
         frozenset(
             {
-                "tests::reconnect_classification_matches_the_documented_table",
+                "supervisor::tests::reconnect_classification_matches_the_documented_table",
                 "an_untrusted_relay_certificate_exits_credential_error_without_retrying",
                 "a_relay_refusing_the_device_certificate_exits_credential_error_without_retrying",
             }
@@ -776,14 +782,14 @@ CASES: list[Case] = [
         "a transport failure or a closed session is retried",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "            Self::TransportError | Self::SessionClosed => ReconnectClass::Retryable,",
                 "            Self::TransportError | Self::SessionClosed => ReconnectClass::Terminal,",
             )
         ],
         frozenset(
             {
-                "tests::reconnect_classification_matches_the_documented_table",
+                "supervisor::tests::reconnect_classification_matches_the_documented_table",
                 "a_refused_relay_backs_off_with_bounded_jittered_delays_and_gives_up_at_the_limit",
                 "a_relay_that_resets_mid_handshake_is_retried",
                 "sigterm_during_backoff_exits_cancelled_promptly",
@@ -796,7 +802,7 @@ CASES: list[Case] = [
         "the backoff delay is jittered",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "fn jitter_random() -> u64 {\n    uuid::Uuid::new_v4().as_u64_pair().0\n}",
                 "fn jitter_random() -> u64 {\n    0\n}",
             )
@@ -809,14 +815,14 @@ CASES: list[Case] = [
         "the attempt limit ends the loop",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "        if policy.max_attempts != 0 && self.failures > policy.max_attempts {\n            return ReconnectDecision::Exit;",
                 "        if false && policy.max_attempts != 0 && self.failures > policy.max_attempts {\n            return ReconnectDecision::Exit;",
             )
         ],
         frozenset(
             {
-                "tests::attempt_limit_no_reconnect_and_terminal_causes_exit",
+                "supervisor::tests::attempt_limit_no_reconnect_and_terminal_causes_exit",
                 "a_refused_relay_backs_off_with_bounded_jittered_delays_and_gives_up_at_the_limit",
             }
         ),
@@ -828,13 +834,29 @@ CASES: list[Case] = [
         "a first-attempt OWNER_BUSY is terminal",
         [
             (
-                MAIN,
-                "            ReconnectClass::OwnerBusy => self\n",
-                "            ReconnectClass::OwnerBusy => true || self\n",
+                SUPERVISOR,
+                "                own_session || previous_process\n",
+                "                true || own_session || previous_process\n",
             )
         ],
         frozenset(
-            {"tests::owner_busy_is_retried_only_within_the_window_after_our_own_session"}
+            {"supervisor::tests::owner_busy_is_retried_only_within_the_window_after_our_own_session"}
+        ),
+    ),
+    Case(
+        # The startup grace without its end (second E1 review, item 1): a
+        # second connector really competing for the device would be retried
+        # for ever instead of ending OWNER_BUSY after 60 s.
+        "the OWNER_BUSY startup grace ends",
+        [
+            (
+                SUPERVISOR,
+                "                        now.duration_since(started) < OWNER_BUSY_STARTUP_GRACE\n",
+                "                        true\n",
+            )
+        ],
+        frozenset(
+            {"supervisor::tests::owner_busy_is_retried_during_the_startup_grace_when_the_host_asks"}
         ),
     ),
     Case(
@@ -843,13 +865,13 @@ CASES: list[Case] = [
         "OWNER_BUSY is retried only inside the stale-lease window",
         [
             (
-                MAIN,
-                "                .is_some_and(|ended| now.duration_since(ended) < OWNER_BUSY_RECONNECT_WINDOW),",
-                "                .is_some_and(|_| true),",
+                SUPERVISOR,
+                "                    .is_some_and(|ended| now.duration_since(ended) < OWNER_BUSY_RECONNECT_WINDOW);",
+                "                    .is_some_and(|_| true);",
             )
         ],
         frozenset(
-            {"tests::owner_busy_is_retried_only_within_the_window_after_our_own_session"}
+            {"supervisor::tests::owner_busy_is_retried_only_within_the_window_after_our_own_session"}
         ),
     ),
     Case(
@@ -859,12 +881,12 @@ CASES: list[Case] = [
         "only a session that stayed ready resets the backoff",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "            if lasted >= policy.max {",
                 "            if lasted >= std::time::Duration::ZERO {",
             )
         ],
-        frozenset({"tests::backoff_grows_is_capped_and_resets_only_after_a_stable_session"}),
+        frozenset({"supervisor::tests::backoff_grows_is_capped_and_resets_only_after_a_stable_session"}),
     ),
     Case(
         # Clock skew, device side: the relay sends `certificate_expired` for
@@ -874,9 +896,9 @@ CASES: list[Case] = [
         "a device certificate not yet valid is not treated as expired",
         [
             (
-                MAIN,
-                "        Some((_, not_after)) if not_after <= now => CliError {",
-                "        Some((_, not_after)) if not_after <= now || true => CliError {",
+                SUPERVISOR,
+                "        Some((_, not_after)) if not_after <= now => SupervisorError {",
+                "        Some((_, not_after)) if not_after <= now || true => SupervisorError {",
             )
         ],
         frozenset({"a_device_certificate_not_yet_valid_is_retried_until_the_relay_accepts_it"}),
@@ -887,9 +909,9 @@ CASES: list[Case] = [
         "an expired device certificate is terminal",
         [
             (
-                MAIN,
-                "        Some((_, not_after)) if not_after <= now => CliError {",
-                "        Some((_, not_after)) if false && not_after <= now => CliError {",
+                SUPERVISOR,
+                "        Some((_, not_after)) if not_after <= now => SupervisorError {",
+                "        Some((_, not_after)) if false && not_after <= now => SupervisorError {",
             )
         ],
         frozenset({"an_expired_device_certificate_exits_credential_error_without_retrying"}),
@@ -934,12 +956,12 @@ CASES: list[Case] = [
         "a timed-out child reap is reported, not silent",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "        Bounded::TimedOut => Ok(running()),",
                 "        Bounded::TimedOut => Ok(0),",
             )
         ],
-        frozenset({"tests::a_timed_out_reap_wait_reports_the_unreaped_count"}),
+        frozenset({"supervisor::tests::a_timed_out_reap_wait_reports_the_unreaped_count"}),
     ),
     Case(
         # The reconnect classification has no fallback arm: a new cause
@@ -948,7 +970,7 @@ CASES: list[Case] = [
         "every cause must state its reconnect class or the crate does not compile",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "            Self::DeadlineExceeded => ReconnectClass::Retryable,\n",
                 "",
             )
@@ -1114,7 +1136,7 @@ OPS_GATE_CASES: list[Case] = [
         "a status snapshot that copies the relay endpoint is noticed",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "            device_id: config.device_id.clone(),\n"
                 "            certificate_expires_at_unix:",
                 "            device_id: format!(\"{} {}\", config.device_id, config.relay_url),\n"
@@ -1130,7 +1152,7 @@ OPS_GATE_CASES: list[Case] = [
         "a status snapshot that copies an export's configuration is noticed",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "                    kind: serde_json::to_value(export.kind)\n"
                 "                        .ok()\n"
                 "                        .and_then(|kind| kind.as_str().map(str::to_owned))\n"
@@ -1205,8 +1227,8 @@ OPS_GATE_CASES: list[Case] = [
         "a supervisor that cannot take the profile lock does not run",
         [
             (
-                MAIN,
-                "        Err(error) => return Err(CliError::from_ipc(error)),",
+                SUPERVISOR,
+                "        Err(error) => return Err(SupervisorError::from_ipc(error)),",
                 "        Err(_) => return Ok((None, None)),",
             ),
         ],
@@ -1239,7 +1261,7 @@ OPS_GATE_CASES: list[Case] = [
     ),
     Case(
         "status with no supervisor is its own exit status",
-        [(MAIN, "            Self::SupervisorAbsent => 8,", "            Self::SupervisorAbsent => 4,")],
+        [(SUPERVISOR, "            Self::SupervisorAbsent => 8,", "            Self::SupervisorAbsent => 4,")],
         frozenset({"status_without_a_supervisor_exits_eight_and_says_so"}),
     ),
     Case(
@@ -1440,7 +1462,7 @@ RENEWAL_CASES: list[Case] = [
         "a pending renewal exits as a credential failure",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "            Self::RenewalPending | Self::RenewalNotPending => 2,",
                 "            Self::RenewalNotPending => 2,\n            Self::RenewalPending => 3,",
             )
@@ -1454,8 +1476,8 @@ RENEWAL_CASES: list[Case] = [
         [
             (
                 CREDENTIALS_RS,
-                "    let pinned = match &credentials.pinned {",
-                "    let pinned = match &None::<PinnedCredentials> {",
+                "    match &credentials.pinned {",
+                "    match &None::<PinnedCredentials> {",
             )
         ],
         frozenset(
@@ -1469,7 +1491,7 @@ RENEWAL_CASES: list[Case] = [
         "connect does not pin its credentials",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "    match renewal::pin_for_supervisor(&mut config.credentials) {",
                 "    match Ok::<Option<renewal::Recovery>, PinError>(None) {",
             )
@@ -1509,7 +1531,7 @@ RENEWAL_CASES: list[Case] = [
         "a refused CSR output path exits as a credential failure",
         [
             (
-                MAIN,
+                SUPERVISOR,
                 "            RenewalError::CsrExists | RenewalError::CsrOutputIsCredential => {\n"
                 "                Self::InvalidInvocation",
                 "            RenewalError::CsrExists | RenewalError::CsrOutputIsCredential => {\n"

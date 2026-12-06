@@ -37,10 +37,11 @@ pub use types::{
     AttachmentTicketIssueRequest, AttachmentTicketLocator, AuthenticatedConsumer, CatalogFixture,
     ConsumedAttachmentTicket, CredentialId, CredentialRecord, DeviceId, DeviceIdentity,
     DeviceListFilter, DeviceSummary, FixtureDevice, GrantConstraints, GrantRevision, GrantSnapshot,
-    GrantSpec, MAX_ATTACHMENT_TICKETS_PER_DEVICE, MAX_SIGNED_MEMBERSHIP_BYTES,
-    MAX_SIGNED_MEMBERSHIP_RECORDS, MembershipRecord, MembershipRole, OwnerClaim, OwnerClaimRequest,
-    OwnerToken, PermissionSet, PrincipalIdentity, ServiceId, ServiceRecord, ServiceSpec,
-    SignedMembershipRecord, TenantId, TenantRecord, UserId, UserRecord,
+    GrantSpec, MAX_ATTACHMENT_TICKETS_PER_DEVICE, MAX_RELAY_BEACON_TTL,
+    MAX_SIGNED_MEMBERSHIP_BYTES, MAX_SIGNED_MEMBERSHIP_RECORDS, MIN_RELAY_BEACON_TTL,
+    MembershipRecord, MembershipRole, OwnerClaim, OwnerClaimRequest, OwnerToken, PermissionSet,
+    PrincipalIdentity, RelayBeacon, ServiceId, ServiceRecord, ServiceSpec, SignedMembershipRecord,
+    TenantId, TenantRecord, UserId, UserRecord,
 };
 
 use async_trait::async_trait;
@@ -244,7 +245,50 @@ pub trait Catalog: Send + Sync {
     async fn authority_time(&self) -> Result<Option<DateTime<Utc>>, CatalogError> {
         Ok(None)
     }
+
+    /// Write or refresh this relay process's liveness beacon with `ttl`
+    /// (task row E1-14).
+    ///
+    /// The beacon is a short-lived coordination key scoped by deployment
+    /// incarnation and node, holding the process's boot identifier.  It is
+    /// availability evidence only and grants nothing: no implementation may
+    /// read it for authorization, ownership, routing or trust.  A newer
+    /// process of the same node overwrites its predecessor's beacon.
+    ///
+    /// A catalog without beacon support refuses, so that a caller can never
+    /// mistake "unsupported" for "absent".
+    async fn refresh_relay_beacon(
+        &self,
+        _beacon: &RelayBeacon,
+        _ttl: std::time::Duration,
+    ) -> Result<(), CatalogError> {
+        Err(CatalogError::Conflict(RELAY_BEACON_UNSUPPORTED))
+    }
+
+    /// Read the boot identifier of the live beacon for `node_id`, if any.
+    ///
+    /// `Ok(None)` means the authority answered and holds no unexpired beacon
+    /// for that node in that incarnation.  Every other outcome -- a failed or
+    /// timed-out read, an inactive incarnation, a changed authority run, an
+    /// unsupported catalog -- is an error and is never evidence of absence.
+    async fn read_relay_beacon(
+        &self,
+        _deployment_incarnation: &str,
+        _node_id: &str,
+    ) -> Result<Option<String>, CatalogError> {
+        Err(CatalogError::Conflict(RELAY_BEACON_UNSUPPORTED))
+    }
+
+    /// Delete this process's beacon if it still holds this exact boot
+    /// identifier.  `Ok(false)` means another boot's beacon, or none, was
+    /// there; a successor's beacon is never deleted.
+    async fn clear_relay_beacon(&self, _beacon: &RelayBeacon) -> Result<bool, CatalogError> {
+        Err(CatalogError::Conflict(RELAY_BEACON_UNSUPPORTED))
+    }
 }
+
+/// The `CatalogError::Conflict` detail of a catalog without relay beacons.
+pub const RELAY_BEACON_UNSUPPORTED: &str = "relay liveness beacon is not supported";
 
 /// The object type used by relay state owners.
 pub type SharedCatalog = std::sync::Arc<dyn Catalog>;
@@ -768,5 +812,94 @@ mod tests {
                 .await,
             Err(CatalogError::InvalidInput("signed membership count"))
         ));
+    }
+
+    /// E1-14 parity with the Redis catalog: write, refresh, successor
+    /// overwrite, exact-boot clear, incarnation scoping and lapse.
+    #[tokio::test]
+    async fn memory_relay_beacon_matches_the_redis_contract() {
+        let catalog = MemoryCatalog::new();
+        let beacon = |incarnation: &str, boot: &str| RelayBeacon {
+            deployment_incarnation: incarnation.into(),
+            node_id: "node-a".into(),
+            boot_id: boot.into(),
+        };
+        let ttl = std::time::Duration::from_secs(30);
+        assert_eq!(
+            catalog.read_relay_beacon("inc", "node-a").await.unwrap(),
+            None
+        );
+        catalog
+            .refresh_relay_beacon(&beacon("inc", "boot-1"), ttl)
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog
+                .read_relay_beacon("inc", "node-a")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("boot-1")
+        );
+        // Scoped by incarnation and by node.
+        assert_eq!(
+            catalog.read_relay_beacon("other", "node-a").await.unwrap(),
+            None
+        );
+        assert_eq!(
+            catalog.read_relay_beacon("inc", "node-b").await.unwrap(),
+            None
+        );
+        // A successor overwrites; the predecessor cannot delete it.
+        catalog
+            .refresh_relay_beacon(&beacon("inc", "boot-2"), ttl)
+            .await
+            .unwrap();
+        assert!(
+            !catalog
+                .clear_relay_beacon(&beacon("inc", "boot-1"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            catalog
+                .read_relay_beacon("inc", "node-a")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("boot-2")
+        );
+        assert!(
+            catalog
+                .clear_relay_beacon(&beacon("inc", "boot-2"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            catalog.read_relay_beacon("inc", "node-a").await.unwrap(),
+            None
+        );
+        // Lapse by lifetime alone.
+        catalog
+            .refresh_relay_beacon(&beacon("inc", "boot-1"), MIN_RELAY_BEACON_TTL)
+            .await
+            .unwrap();
+        tokio::time::sleep(MIN_RELAY_BEACON_TTL + std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            catalog.read_relay_beacon("inc", "node-a").await.unwrap(),
+            None
+        );
+        // Lifetime bounds.
+        for refused in [
+            MIN_RELAY_BEACON_TTL - std::time::Duration::from_millis(1),
+            MAX_RELAY_BEACON_TTL + std::time::Duration::from_millis(1),
+        ] {
+            assert!(matches!(
+                catalog
+                    .refresh_relay_beacon(&beacon("inc", "boot-1"), refused)
+                    .await,
+                Err(CatalogError::InvalidInput(_))
+            ));
+        }
     }
 }

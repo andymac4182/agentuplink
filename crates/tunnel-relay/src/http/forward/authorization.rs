@@ -87,6 +87,12 @@ pub(crate) fn resource_origin(
     authority_is_plain(&authority).then(|| format!("https://{authority}"))
 }
 
+/// The public path of the resource a request names: the path the router saw
+/// with the embedded mount prefix, if any, put back in front (E1-12).
+pub(crate) fn resource_path(exports: &HttpForwardExports, uri: &axum::http::Uri) -> String {
+    format!("{}{}", exports.mount_prefix(), uri.path())
+}
+
 /// Add the protected-resource challenge to either initial authentication or
 /// a known token expiry before dispatch. Preserve the boundary's status and
 /// body, replacing any generic consumer challenge with exactly one header.
@@ -99,7 +105,8 @@ pub(crate) fn with_bearer_challenge(
     scopes: &[String],
 ) -> Response {
     let origin = resource_origin(exports, headers, uri);
-    if let Some(challenge) = bearer_challenge(origin.as_deref(), uri.path(), error, scopes) {
+    let path = resource_path(exports, uri);
+    if let Some(challenge) = bearer_challenge(origin.as_deref(), &path, error, scopes) {
         response
             .headers_mut()
             .insert(header::WWW_AUTHENTICATE, challenge);
@@ -182,7 +189,10 @@ pub(crate) async fn protected_resource_metadata_route(
         return not_found();
     };
     let body = serde_json::json!({
-        "resource": format!("{origin}/v1/devices/{device}/services/{service}/http/{path}"),
+        "resource": format!(
+            "{origin}{}/v1/devices/{device}/services/{service}/http/{path}",
+            exports.mount_prefix()
+        ),
         "authorization_servers": [oidc.config().issuer.clone()],
         "scopes_supported": scopes_supported(oidc),
         "bearer_methods_supported": ["header"],

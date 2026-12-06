@@ -201,7 +201,7 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     let liveness = &evidence.liveness;
                     println!(
-                        "M7 production heartbeat/liveness/shutdown: owner_lease_ms={} heartbeat_window_ms=[{},{}] heartbeat_owner_tokens={} heartbeat_round_trips={} heartbeat_intervals={} longest_heartbeat_run={} observed_interval_ms=[{},{}] intervals_within_bounds={} livez={}/{} readyz_ready={} readyz_unready={}/{} live_while_unready={} cli_shutdown_join_ms={} cli_shutdown_bound_ms={} cli_shutdown_within_bound={} cli_shutdown_graceful_exit={} cli_shutdown_owner_released={}",
+                        "M7 production heartbeat/liveness/shutdown: owner_lease_ms={} heartbeat_window_ms=[{},{}] heartbeat_owner_tokens={} heartbeat_round_trips={} heartbeat_intervals={} longest_heartbeat_run={} observed_interval_ms=[{},{}] intervals_within_bounds={} livez={}/{} readyz_ready={} readyz_unready={}/{} live_while_unready={} cli_shutdown_join_ms={} cli_shutdown_bound_ms={} cli_shutdown_within_bound={} cli_shutdown_graceful_exit={} cli_shutdown_owner_released={} absent_peer_excused={}/{} absent_peer_excuse_ms={} absent_peer_excuse_bound_ms={} readyz_ready_after_excuse={}",
                         liveness.owner_lease_ms,
                         liveness.heartbeat_minimum_interval_ms,
                         liveness.heartbeat_maximum_interval_ms,
@@ -223,6 +223,11 @@ pub(crate) async fn main() -> ExitCode {
                         liveness.cli_shutdown_joined_within_bound,
                         liveness.cli_shutdown_graceful_exit,
                         liveness.cli_shutdown_owner_released,
+                        liveness.absent_peer_excused_survivors,
+                        liveness.absent_peer_survivors,
+                        liveness.absent_peer_excuse_ms,
+                        liveness.absent_peer_excuse_bound_ms,
+                        liveness.readyz_ready_after_excuse,
                     );
                 }),
                 Err(_) => Err(HarnessError::Process(
@@ -1428,13 +1433,19 @@ pub(crate) async fn main() -> ExitCode {
                         &evidence,
                     )?;
                     println!(
-                        "M7 peer readiness passed: relays={} membership_ready={} baseline_echo={} livez_during_loss={} unready_during_loss={} selected_dispatch_not_advanced={} route_recovered={} readyz_after_recovery={} recovery_echo={} elapsed_ms={}",
+                        "M7 peer readiness passed: relays={} membership_ready={} baseline_echo={} livez_during_loss={} unready_during_loss={} selected_dispatch_not_advanced={} target_beacon_present_during_loss={} loss_held_ms={} loss_hold_bound_ms={} excused_samples_during_loss={} unready_after_hold={} route_recovered_after_hold={} route_recovered={} readyz_after_recovery={} recovery_echo={} elapsed_ms={}",
                         evidence.relay_count,
                         evidence.membership_ready_relays,
                         evidence.baseline_echo,
                         evidence.public_livez_ok_during_loss,
                         evidence.public_readyz_unready_during_loss,
                         evidence.selected_dispatch_not_advanced,
+                        evidence.target_beacon_present_during_loss,
+                        evidence.loss_held_ms,
+                        evidence.loss_hold_bound_ms,
+                        evidence.excused_samples_during_loss,
+                        evidence.public_readyz_unready_after_hold,
+                        evidence.route_recovered_after_hold,
                         evidence.route_recovered,
                         evidence.public_readyz_ok_after_recovery,
                         evidence.recovery_echo,

@@ -9,24 +9,31 @@
 
 #![forbid(unsafe_code)]
 
+/// The strict certificate-validity parser `doctor` and the supervisor share.
+pub mod certificate_validity;
 mod config;
 pub mod credentials;
 /// The device half of a `computer.v1` (CUA) export (M5 Lane B). Present only
 /// in a build with the non-default `cua` feature.
 #[cfg(feature = "cua")]
 pub mod cua_export;
+mod device_liveness;
+mod device_transport;
 /// The device half of the filesystem endpoint (M4 gate 4).
 pub mod fs_export;
 pub mod http_forward;
 mod m2_runtime;
 pub mod renewal;
 mod rotation_hooks;
+/// The supervisor loop -- reconnect, backoff, credential pinning and export
+/// wiring -- shared by the CLI and embedding hosts (E1-07).
+pub mod supervisor;
 /// Local, read-only supervisor status IPC (M6-06).
 pub mod supervisor_ipc;
 
 pub use config::FsExportSettings;
 use config::{ExportConfig, ExportKind, RuntimeConfig};
-use credentials::{CredentialError, load_client_config};
+use credentials::CredentialError;
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -67,12 +74,13 @@ use url::Url;
 use uuid::Uuid;
 
 pub use config::{
-    CUA_OPT_IN_ENV, CUA_PROFILE_ID, CredentialConfig, CuaBackendSettings, CuaExportSettings,
-    DEFAULT_SUPERVISOR_SOCKET_NAME, ExportConfig as LocalExport, ExportKind as LocalExportKind,
-    LimitsConfig, ReconnectConfig, RuntimeConfig as ConnectConfig, RuntimeConfigError,
-    SupervisorConfig,
+    CUA_OPT_IN_ENV, CUA_PROFILE_ID, ConnectionConfig, CredentialConfig, CuaBackendSettings,
+    CuaExportSettings, DEFAULT_SUPERVISOR_SOCKET_NAME, DeviceAuth, ExportConfig as LocalExport,
+    ExportKind as LocalExportKind, LimitsConfig, ReconnectConfig, RuntimeConfig as ConnectConfig,
+    RuntimeConfigError, SupervisorConfig,
 };
 pub use credentials::{CsrOutput, ImportedCredential};
+pub use device_liveness::DEVICE_SOCKET_RECEIVE_TIMEOUT;
 pub use tokio_util::sync::CancellationToken as ConnectCancellation;
 
 /// Every process exit status `tunnel-client` can produce to report a
@@ -361,6 +369,11 @@ pub struct ConnectionStatus {
     pub queue_frames: usize,
     pub queue_bytes: usize,
     pub rotations_completed: u64,
+    /// Device sockets of this session, control or data, that the client
+    /// itself declared dead because nothing arrived on them for
+    /// [`DEVICE_SOCKET_RECEIVE_TIMEOUT`] (docs/runtime.md, "Receive
+    /// deadline").  Apart from every close the peer or the kernel reported.
+    pub socket_receive_timeouts: u64,
     /// Current retained-recovery attempt number, or the last completed
     /// attempt carried with a verified successor reset.  This is bounded by
     /// the protocol's maximum recovery attempts and never contains payloads.
@@ -564,6 +577,7 @@ impl Default for ConnectionStatus {
             queue_frames: 0,
             queue_bytes: 0,
             rotations_completed: 0,
+            socket_receive_timeouts: 0,
             recovery_attempt: None,
             recovery_attempt_started_at_ms: None,
             recovery_attempt_deadline_ms: None,
@@ -725,7 +739,7 @@ pub async fn connect(options: ConnectOptions) -> Result<ConnectionHandle, Client
     if options.cancellation.is_cancelled() {
         return Err(ClientError::Cancelled);
     }
-    let tls = load_client_config(&options.config.credentials).map_err(ClientError::Credential)?;
+    let tls = device_transport::DeviceTransport::from_config(&options.config)?;
     let control_url = Url::parse(&options.config.relay_url)
         .map_err(|_| ClientError::Invalid("relay_url is not a valid URL"))?;
     let (readiness_tx, readiness_rx) = watch::channel(Readiness::Connecting);
@@ -848,12 +862,18 @@ fn configured_services(config: &RuntimeConfig) -> Vec<ServiceAdvertisement> {
 
 async fn open_socket(
     url: &Url,
-    tls: Arc<rustls::ClientConfig>,
+    transport: impl Into<device_transport::DeviceTransport>,
     ticket: Option<&str>,
-    subprotocol: &'static str,
+    base_subprotocol: &'static str,
     max_message_size: usize,
     cancellation: &CancellationToken,
 ) -> Result<ClientWebSocket, ClientError> {
+    let transport = transport.into();
+    // Under the key-proof profile the device offers the `+keyproof` form of
+    // the socket's subprotocol and proves its key after the upgrade (E1-06).
+    let subprotocol = transport.subprotocol(base_subprotocol);
+    // The key-proof profile is the one whose subprotocol differs.
+    let key_proof = subprotocol != base_subprotocol;
     let mut request =
         url.as_str()
             .into_client_request()
@@ -872,7 +892,7 @@ async fn open_socket(
     request
         .headers_mut()
         .insert("sec-websocket-protocol", subprotocol_header);
-    let connector = Connector::Rustls(tls);
+    let connector = Connector::Rustls(transport.tls());
     let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
     config.read_buffer_size = 4 * 1024;
     config.write_buffer_size = 0;
@@ -880,18 +900,35 @@ async fn open_socket(
     config.max_message_size = Some(max_message_size);
     config.max_frame_size = Some(max_message_size + 16);
     config.accept_unmasked_frames = false;
-    let handshake = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        // `true` is `disable_nagle`: TCP_NODELAY on the control and data
-        // sockets, which carry small frames that wait for replies (task row
-        // M6-C124; `open_socket_sets_tcp_nodelay` is the gate).
-        connect_async_tls_with_config(request, Some(config), true, Some(connector)),
-    );
+    let proxy_transport = transport.clone();
+    let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
+        match proxy_transport.dial_through_proxy(url).await {
+            // `true` is `disable_nagle`: TCP_NODELAY on the control and data
+            // sockets, which carry small frames that wait for replies (task
+            // row M6-C124; `open_socket_sets_tcp_nodelay` is the gate).
+            Ok(None) => {
+                Ok(
+                    connect_async_tls_with_config(request, Some(config), true, Some(connector))
+                        .await,
+                )
+            }
+            // Through a proxy the tunnel is already up, with TCP_NODELAY
+            // set; TLS and the upgrade run inside it.
+            Ok(Some(stream)) => Ok(tokio_tungstenite::client_async_tls_with_config(
+                request,
+                stream,
+                Some(config),
+                Some(connector),
+            )
+            .await),
+            Err(error) => Err(error),
+        }
+    });
     tokio::pin!(handshake);
-    let (socket, response) = tokio::select! {
+    let (mut socket, response) = tokio::select! {
         _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
         result = &mut handshake => result
-            .map_err(|_| ClientError::HandshakeTimeout)?
+            .map_err(|_| ClientError::HandshakeTimeout)??
             .map_err(|error| match tls_refusal(&error) {
                 // M6-C194 (a): a relay listener at its connection limit
                 // answers `503 CONNECTION_LIMIT`; keep its retry hint.
@@ -901,16 +938,38 @@ async fn open_socket(
                             .unwrap_or(DEFAULT_CONNECTION_LIMIT_RETRY_AFTER_MS),
                     }
                 }
-                // Classified before `sanitize_error` erases it: a certificate
-                // verification refusal is terminal, a certificate that is
-                // only not current on someone's clock is retryable with its
+                // Any other `429` or `503` that names a delay: the same
+                // floor on the retry, without the connection-limit wording.
+                None if upgrade_retry_after_ms(&error).is_some() => {
+                    let (status, retry_after_ms) =
+                        upgrade_retry_after_ms(&error).unwrap_or_default();
+                    ClientError::RetryAfter {
+                        status,
+                        retry_after_ms,
+                    }
+                }
+                // Classified before `sanitize_error` erases it: the relay
+                // refusing this device's certificate is terminal, an endpoint
+                // whose own certificate this client cannot validate is
+                // retryable under its own code, a certificate that is only
+                // not current on someone's clock is retryable with its
                 // reason, and anything else is an opaque retryable failure.
                 Some(TlsFailure::Refused(reason)) => ClientError::TlsRefused(reason),
+                Some(TlsFailure::RelayUntrusted(reason)) => ClientError::RelayUntrusted(reason),
+                // The key-proof profile offers TLS 1.3 only.  A terminator
+                // without it is named as such, and is retryable: whatever
+                // answered may be a proxy or a portal in the path, and a
+                // terminator's TLS policy is changed without touching the
+                // device.  Under mTLS the classification is what it was:
+                // opaque, retryable.
+                Some(TlsFailure::NoCommonVersion) if key_proof => {
+                    ClientError::TlsVersionUnsupported
+                }
                 Some(TlsFailure::NotCurrent { scope, detail }) => ClientError::Transport {
                     scope,
                     detail: detail.to_owned(),
                 },
-                None => ClientError::Transport {
+                None | Some(TlsFailure::NoCommonVersion) => ClientError::Transport {
                     scope: "websocket handshake",
                     detail: sanitize_error(&error.to_string()),
                 },
@@ -925,6 +984,9 @@ async fn open_socket(
             "relay did not select required WebSocket subprotocol {subprotocol}"
         )));
     }
+    transport
+        .prove(&mut socket, base_subprotocol, ticket, cancellation)
+        .await?;
     Ok(socket)
 }
 
@@ -1266,12 +1328,6 @@ impl OutboundQueue {
         self.try_send_with_deadline(message, None)
     }
 
-    /// Free frame slots in the writer queue right now.  Best-effort traffic
-    /// uses it to avoid taking a slot that an atomic OPEN pair still needs.
-    fn capacity(&self) -> usize {
-        self.sender.capacity()
-    }
-
     /// Enqueue without waiting for capacity, while retaining the writer-side
     /// deadline used by authorization-bearing control messages. M1 continues
     /// to use [`Self::send`] and its cancellation/deadline-aware backpressure;
@@ -1529,6 +1585,11 @@ impl AuthContext {
         self.state.refresh_in_flight()
     }
 
+    /// See [`AuthLifecycle::refreshing`].
+    fn refreshing(&self) -> bool {
+        self.state.refreshing()
+    }
+
     /// See [`AuthLifecycle::invalidated`].
     fn invalidated(&self) -> bool {
         self.state.invalidated()
@@ -1641,6 +1702,13 @@ mod auth_lifecycle {
                         was_confirmed: false
                     }
             )
+        }
+
+        /// A previously confirmed stream's fresh challenge is awaiting its
+        /// answer: every record dispatched so far ran under a confirmed
+        /// grant.  False for an OPEN's first challenge and once invalidated.
+        pub(crate) fn refreshing(self) -> bool {
+            self.0 == AuthState::Refreshing
         }
 
         pub(crate) fn invalidated(self) -> bool {
@@ -1838,8 +1906,10 @@ impl SessionActor {
             Message::Binary(_) => Err(ClientError::Protocol(
                 "binary message on control socket".to_owned(),
             )),
-            Message::Ping(payload) => self.control_queue.send(Message::Pong(payload), None).await,
-            Message::Pong(_) | Message::Frame(_) => Ok(()),
+            // The WebSocket layer answers a Ping by itself, before it reads
+            // the next frame; a second Pong queued here reached the relay as
+            // well (task row E1-28).  The data socket below never sent one.
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Ok(()),
             Message::Close(_) => Err(ClientError::Transport {
                 scope: "control read",
                 detail: "control socket closed".to_owned(),
@@ -2556,6 +2626,22 @@ fn checked_echo_output_len(canary_len: usize, payload_len: usize) -> Option<usiz
 /// (task row M6-C23).
 pub const DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE: &str = "device certificate validity";
 
+/// `Transport` scope of a key-proof exchange in which the other end sent
+/// something that is not the exchange's: no challenge first, a malformed
+/// message, a frame of another kind, an acceptance of another proof.
+/// Retryable (second E1 review): that is a connection that reached
+/// something other than this relay -- another backend during a rolling
+/// deploy, a proxy that upgrades anything -- and it says nothing about this
+/// device. Only the relay's `DEVICE_PROOF_REJECTED` close is terminal. The
+/// details under this scope are fixed strings written by this crate.
+pub const DEVICE_KEY_PROOF_UNEXPECTED_SCOPE: &str = "device key proof exchange";
+
+/// The scope of the [`ClientError::Transport`] that ends a session whose
+/// control socket delivered no frame for
+/// [`DEVICE_SOCKET_RECEIVE_TIMEOUT`] after the relay's keepalive had
+/// started on it.  Retryable: the path is dead, not the device.
+pub const DEVICE_SOCKET_SILENT_SCOPE: &str = "device socket receive deadline";
+
 /// `Transport` scope of a `STREAM_FORGET` whose terminal proof was still
 /// waiting for the relay's final data-channel ACK when its bounded
 /// revalidation window ended (task row M6-C105). Everything but that ACK
@@ -2586,15 +2672,28 @@ data path";
 
 /// How a TLS handshake failure is classified before sanitization.
 enum TlsFailure {
-    /// A refusal no retry can fix; the reason is fixed text.
+    /// The relay refused **this device's** certificate with a TLS alert, for
+    /// a reason other than time; the reason is fixed text.
     Refused(&'static str),
+    /// **This client** could not validate the certificate the endpoint
+    /// presented, for a reason other than time; the reason is fixed text.
+    RelayUntrusted(&'static str),
     /// A certificate valid except for the time; retryable, with a fixed
     /// reason under a scope `safe_message` reveals.
     NotCurrent {
         scope: &'static str,
         detail: &'static str,
     },
+    /// The peer and this client have no TLS version in common: the peer's
+    /// `protocol_version` alert, or a ServerHello for a version this client
+    /// does not enable.  What that means depends on the profile; see
+    /// `open_socket`.
+    NoCommonVersion,
 }
+
+/// The fixed message of a key-proof handshake refused for the TLS version.
+const KEY_PROOF_REQUIRES_TLS_1_3: &str =
+    "the relay's TLS endpoint does not support TLS 1.3, which the key-proof profile requires";
 
 /// The retry hint assumed for a `CONNECTION_LIMIT` refusal that carried
 /// none readable (task row M6-C194): the relay's documented value.
@@ -2658,6 +2757,40 @@ fn connection_limit_retry_after_ms(error: &tokio_tungstenite::tungstenite::Error
     Some(hinted.min(MAX_HONOURED_RETRY_AFTER_MS))
 }
 
+/// If a WebSocket upgrade was answered `429` or `503` with a `Retry-After`
+/// in whole seconds (RFC 9110 `delay-seconds`, digits only; an HTTP-date is
+/// not read), the status and the hint in milliseconds, capped at
+/// [`MAX_HONOURED_RETRY_AFTER_MS`].  Whatever the body says: a load
+/// balancer, a rate limiter or a relay refusal other than `CONNECTION_LIMIT`
+/// that names a delay is asking for it, and the hint is only ever a floor on
+/// a wait this client was going to make anyway.  Reads a status and one
+/// header; nothing from the response is logged.
+fn upgrade_retry_after_ms(error: &tokio_tungstenite::tungstenite::Error) -> Option<(u16, u64)> {
+    let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+        return None;
+    };
+    let status = response.status();
+    if status != http::StatusCode::TOO_MANY_REQUESTS
+        && status != http::StatusCode::SERVICE_UNAVAILABLE
+    {
+        return None;
+    }
+    let seconds = response
+        .headers()
+        .get(http::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        // More digits than a `u64` holds is still a request to wait: the cap.
+        .map(|value| value.parse::<u64>().unwrap_or(u64::MAX))?;
+    Some((
+        status.as_u16(),
+        seconds
+            .saturating_mul(1_000)
+            .min(MAX_HONOURED_RETRY_AFTER_MS),
+    ))
+}
+
 /// The certificate-verification failures of a handshake, classified **by
 /// rustls variant and never by message text** (task row M6-C23, reconnect).
 ///
@@ -2665,19 +2798,28 @@ fn connection_limit_retry_after_ms(error: &tokio_tungstenite::tungstenite::Error
 /// failed`, so a reconnecting `connect` could not tell a wrong `server_ca`
 /// from a relay that is still restarting. Three outcomes:
 ///
-/// * **Terminal** (`TlsFailure::Refused`): this client refused the relay's
-///   certificate as from an unknown issuer (the wrong `server_ca`), badly
-///   signed, revoked, not valid for the relay's name, or not for server
-///   authentication; or the relay refused this device's certificate with an
-///   unknown-CA, bad, unsupported, revoked, unknown or required-but-absent
-///   certificate alert. These are properties of the identities, not of time
-///   or the network.
+/// * **Terminal** (`TlsFailure::Refused`): the relay refused this device's
+///   certificate with an unknown-CA, bad, unsupported, revoked, unknown or
+///   required-but-absent certificate alert. A relay that completed a TLS
+///   handshake this client validated said so about this device.
+/// * **The endpoint is not trusted** (`TlsFailure::RelayUntrusted`): this
+///   client refused the certificate it was shown as from an unknown issuer,
+///   badly signed, revoked, not valid for the relay's name, or not for
+///   server authentication. That is a wrong `server_ca` -- and it is equally
+///   a captive portal, a TLS-inspecting network or a load balancer's default
+///   certificate, none of which says anything about the device. Nothing
+///   authenticated was heard, so it is retryable
+///   ([`ClientError::RelayUntrusted`]); a supervisor decides how slowly.
 /// * **Retryable with its reason** (`TlsFailure::NotCurrent`): a certificate
 ///   that is expired or not yet valid **on somebody's clock** -- the relay's
 ///   certificate on ours, or ours on the relay's (the `certificate_expired`
 ///   alert). Clock skew between a CA, a relay and a device is ordinary, and a
 ///   relay certificate can be renewed; `connect` settles the device side
 ///   against its own certificate (see `DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE`).
+/// * **No TLS version in common** (`TlsFailure::NoCommonVersion`): named
+///   under the key-proof profile ([`ClientError::TlsVersionUnsupported`],
+///   retryable); opaque and retryable under mTLS, as before this variant
+///   existed.
 /// * **Opaque and retryable** (`None`): a reset, an EOF, an I/O error, a
 ///   timeout, a middlebox dropping the connection, an unclassified alert such
 ///   as `handshake_failure`, `decrypt_error` or `access_denied`, and
@@ -2702,6 +2844,7 @@ fn tls_refusal(error: &tokio_tungstenite::tungstenite::Error) -> Option<TlsFailu
 fn classify_rustls_refusal(error: &rustls::Error) -> Option<TlsFailure> {
     use rustls::{AlertDescription as Alert, CertificateError as Cert};
     let refused = |reason| Some(TlsFailure::Refused(reason));
+    let untrusted = |reason| Some(TlsFailure::RelayUntrusted(reason));
     let relay_not_current = |detail| {
         Some(TlsFailure::NotCurrent {
             scope: RELAY_CERTIFICATE_NOT_CURRENT_SCOPE,
@@ -2710,17 +2853,17 @@ fn classify_rustls_refusal(error: &rustls::Error) -> Option<TlsFailure> {
     };
     match error {
         rustls::Error::InvalidCertificate(reason) => match reason {
-            Cert::UnknownIssuer => refused(
+            Cert::UnknownIssuer => untrusted(
                 "the relay's certificate was refused: unknown issuer (check credentials.server_ca)",
             ),
-            Cert::BadSignature => refused("the relay's certificate was refused: bad signature"),
-            Cert::Revoked => refused("the relay's certificate was refused: revoked"),
+            Cert::BadSignature => untrusted("the relay's certificate was refused: bad signature"),
+            Cert::Revoked => untrusted("the relay's certificate was refused: revoked"),
             Cert::NotValidForName | Cert::NotValidForNameContext { .. } => {
-                refused("the relay's certificate was refused: not valid for the relay_url host")
+                untrusted("the relay's certificate was refused: not valid for the relay_url host")
             }
-            Cert::InvalidPurpose | Cert::InvalidPurposeContext { .. } => {
-                refused("the relay's certificate was refused: not valid for server authentication")
-            }
+            Cert::InvalidPurpose | Cert::InvalidPurposeContext { .. } => untrusted(
+                "the relay's certificate was refused: not valid for server authentication",
+            ),
             Cert::Expired | Cert::ExpiredContext { .. } => relay_not_current(
                 "the relay's certificate is expired on this host's clock: the relay's certificate needs renewing, or this host's clock is ahead; retrying",
             ),
@@ -2752,8 +2895,13 @@ fn classify_rustls_refusal(error: &rustls::Error) -> Option<TlsFailure> {
                 scope: DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE,
                 detail: "the relay refused this device's certificate as expired or not yet valid on the relay's clock",
             }),
+            Alert::ProtocolVersion => Some(TlsFailure::NoCommonVersion),
             _ => None,
         },
+        rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig
+            | rustls::PeerIncompatible::ServerDoesNotSupportTls12Or13,
+        ) => Some(TlsFailure::NoCommonVersion),
         _ => None,
     }
 }
@@ -2763,6 +2911,43 @@ fn sanitize_error(error: &str) -> String {
     // echo a request URL, Authorization header, certificate, or payload.
     let _ = error;
     "transport failure".to_owned()
+}
+
+/// The longest protocol-error message a host is shown.
+pub const MAX_PROTOCOL_MESSAGE_CHARS: usize = 256;
+
+/// `text` as a host may show it: at most [`MAX_PROTOCOL_MESSAGE_CHARS`]
+/// characters, every one printable ASCII.
+///
+/// A protocol error's message is this crate's own text, except where it
+/// carries a decode error: `serde` quotes an unknown variant, field or
+/// string verbatim, so up to a whole control message (32 KiB) of text the
+/// **peer** chose would otherwise reach a host's log, terminal or event
+/// stream, control characters and escape sequences included.  Everything
+/// outside `' '..='~'` becomes `?`; a cut message ends in `...`.
+fn bounded_peer_text(text: &str) -> String {
+    let mut bounded = String::with_capacity(text.len().min(MAX_PROTOCOL_MESSAGE_CHARS));
+    let mut characters = text.chars();
+    for character in characters.by_ref().take(MAX_PROTOCOL_MESSAGE_CHARS - 3) {
+        bounded.push(if matches!(character, ' '..='~') {
+            character
+        } else {
+            '?'
+        });
+    }
+    let rest: Vec<char> = characters.take(4).collect();
+    if rest.len() > 3 {
+        bounded.push_str("...");
+    } else {
+        bounded.extend(rest.into_iter().map(|character| {
+            if matches!(character, ' '..='~') {
+                character
+            } else {
+                '?'
+            }
+        }));
+    }
+    bounded
 }
 
 /// Map a forget-barrier failure detail onto a bounded label.
@@ -2870,18 +3055,50 @@ pub enum ClientError {
     /// existing owner before starting another session; this is terminal and
     /// never eligible for an automatic reconnect or takeover.
     OwnerBusy,
-    /// TLS certificate verification refused, on either side, for a reason no
-    /// retry can fix (see `tls_refusal`).  The string is a fixed reason
-    /// written by this crate, never peer or certificate content.  Terminal:
-    /// `CREDENTIAL_ERROR`, not retryable, and `connect` does not reconnect
-    /// after it.
+    /// The relay refused **this device's** certificate with a TLS alert, for
+    /// a reason no retry can fix (see `tls_refusal`).  The string is a fixed
+    /// reason written by this crate, never peer or certificate content.
+    /// Terminal: `CREDENTIAL_ERROR`, not retryable, and `connect` does not
+    /// reconnect after it.
     TlsRefused(&'static str),
+    /// **This client** could not validate the certificate the endpoint at
+    /// `relay_url` presented: unknown issuer, bad signature, revoked, not
+    /// valid for the host name or not for server authentication (see
+    /// `tls_refusal`; a certificate that is only expired or not yet valid is
+    /// `Transport`).  The string is a fixed reason written by this crate.
+    ///
+    /// `RELAY_UNTRUSTED`, **retryable**: a wrong `server_ca` produces it, and
+    /// so do a captive portal, a TLS-inspecting network and a load
+    /// balancer's default certificate, which clear without anyone touching
+    /// the device.  It was `TlsRefused` -- terminal -- until the second E1
+    /// review.  `tunnel-client connect` keeps the terminal classification it
+    /// has published (`supervisor::Resilience::Published`).
+    RelayUntrusted(&'static str),
+    /// Under the key-proof profile, which offers TLS 1.3 only: the endpoint
+    /// answered that it has no TLS version in common.
+    /// `TLS_VERSION_UNSUPPORTED`, **retryable** for the same reason as
+    /// [`ClientError::RelayUntrusted`]: what answered may not be the relay's
+    /// terminator, and a terminator's TLS policy is changed without touching
+    /// the device.  It was a terminal `Protocol` error for the few days
+    /// between E1-06's review and the second E1 review.
+    TlsVersionUnsupported,
     /// The relay's listener was at its connection limit and refused the
     /// upgrade `503 CONNECTION_LIMIT` (task rows M6-C153, M6-C194).
     /// Retryable, as `TRANSPORT_ERROR`; a caller that retries must wait at
     /// least `retry_after_ms` first ([`ClientError::retry_after`]).
     ConnectionLimit {
         /// The relay's retry hint, capped at [`MAX_HONOURED_RETRY_AFTER_MS`].
+        retry_after_ms: u64,
+    },
+    /// The upgrade was answered `429` or `503` with a `Retry-After` and it
+    /// was not a `CONNECTION_LIMIT` refusal: a rate limiter, a load balancer
+    /// or another relay refusal asking for a delay.  Retryable, as
+    /// `TRANSPORT_ERROR`; a caller that retries must wait at least
+    /// `retry_after_ms` first ([`ClientError::retry_after`]).
+    RetryAfter {
+        /// `429` or `503`.
+        status: u16,
+        /// The hint, capped at [`MAX_HONOURED_RETRY_AFTER_MS`].
         retry_after_ms: u64,
     },
     HandshakeTimeout,
@@ -2903,9 +3120,13 @@ impl ClientError {
             Self::Credential(_) => "CREDENTIAL_ERROR",
             Self::Invalid(_) => "INVALID_INVOCATION",
             Self::Protocol(_) => "PROTOCOL_ERROR",
-            Self::Transport { .. } | Self::ConnectionLimit { .. } => "TRANSPORT_ERROR",
+            Self::Transport { .. } | Self::ConnectionLimit { .. } | Self::RetryAfter { .. } => {
+                "TRANSPORT_ERROR"
+            }
             Self::OwnerBusy => "OWNER_BUSY",
             Self::TlsRefused(_) => "CREDENTIAL_ERROR",
+            Self::RelayUntrusted(_) => "RELAY_UNTRUSTED",
+            Self::TlsVersionUnsupported => "TLS_VERSION_UNSUPPORTED",
             Self::HandshakeTimeout => "DEADLINE_EXCEEDED",
             Self::AuthorizationExpired => "AUTHORIZATION_STALE",
             Self::QueueLimit | Self::OpenRetentionFull => "RESOURCE_EXHAUSTED",
@@ -2922,17 +3143,21 @@ impl ClientError {
             self,
             Self::Transport { .. }
                 | Self::ConnectionLimit { .. }
+                | Self::RetryAfter { .. }
+                | Self::RelayUntrusted(_)
+                | Self::TlsVersionUnsupported
                 | Self::HandshakeTimeout
                 | Self::OpenRetentionFull
         )
     }
 
     /// The least time to wait before retrying, when the relay said so: a
-    /// `CONNECTION_LIMIT` refusal's `retry_after_ms` (task row M6-C194).
+    /// `CONNECTION_LIMIT` refusal's `retry_after_ms` (task row M6-C194), or
+    /// the `Retry-After` of any other `429` or `503` upgrade answer.
     #[must_use]
     pub fn retry_after(&self) -> Option<std::time::Duration> {
         match self {
-            Self::ConnectionLimit { retry_after_ms } => {
+            Self::ConnectionLimit { retry_after_ms } | Self::RetryAfter { retry_after_ms, .. } => {
                 Some(std::time::Duration::from_millis(*retry_after_ms))
             }
             _ => None,
@@ -2944,7 +3169,10 @@ impl ClientError {
             Self::Config(error) => error.to_string(),
             Self::Credential(error) => error.to_string(),
             Self::Invalid(message) => (*message).to_owned(),
-            Self::Protocol(message) => message.clone(),
+            // A decode error's text can quote what the peer sent (serde names
+            // an unknown variant or field verbatim), so it is bounded and
+            // reduced to printable ASCII before a host sees it.
+            Self::Protocol(message) => bounded_peer_text(message),
             Self::Transport { scope, detail }
                 if *scope == "data rotation" || *scope == "retained recovery" =>
             {
@@ -2964,6 +3192,8 @@ impl ClientError {
             Self::Transport { scope, detail }
                 if *scope == DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE
                     || *scope == RELAY_CERTIFICATE_NOT_CURRENT_SCOPE
+                    || *scope == DEVICE_KEY_PROOF_UNEXPECTED_SCOPE
+                    || *scope == DEVICE_SOCKET_SILENT_SCOPE
                     || *scope == STREAM_FORGET_PROOF_SCOPE =>
             {
                 detail.clone()
@@ -2973,10 +3203,17 @@ impl ClientError {
                 "device already has an active owner; stop it before starting another session"
                     .to_owned()
             }
-            Self::TlsRefused(reason) => (*reason).to_owned(),
+            Self::TlsRefused(reason) | Self::RelayUntrusted(reason) => (*reason).to_owned(),
+            Self::TlsVersionUnsupported => KEY_PROOF_REQUIRES_TLS_1_3.to_owned(),
             Self::ConnectionLimit { retry_after_ms } => {
                 format!("relay listener connection limit reached; retry after {retry_after_ms} ms")
             }
+            Self::RetryAfter {
+                status,
+                retry_after_ms,
+            } => format!(
+                "the relay answered the upgrade {status} and asked to retry after {retry_after_ms} ms"
+            ),
             Self::HandshakeTimeout => "TLS/WebSocket handshake deadline exceeded".to_owned(),
             Self::AuthorizationExpired => AUTHORIZATION_EXPIRED_MESSAGE.to_owned(),
             Self::QueueLimit => "bounded connector queue limit reached".to_owned(),
@@ -3069,6 +3306,125 @@ fn socket_nodelay(socket: &ClientWebSocket) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review round 2, item 11: a control message the relay sent in the
+    /// WELCOME position that does not decode must not put the relay's own
+    /// text -- unbounded, with control characters -- into the error a host
+    /// logs or shows.
+    #[test]
+    fn a_decode_error_reaches_the_host_bounded_and_printable() {
+        let hostile = format!(
+            r#"{{"type":"\u001b[2J\u001b[31mre-enrol at evil.example\r\n{}\u202e"}}"#,
+            "A".repeat(8_000)
+        );
+        let decode = decode_control(hostile.as_bytes()).expect_err("an unknown message type");
+        assert!(
+            decode.to_string().len() > 8_000 && decode.to_string().contains('\u{1b}'),
+            "the decode error quotes the peer's text: this is what must not pass"
+        );
+        let shown = ClientError::Protocol(decode.to_string()).to_string();
+        assert!(
+            shown.chars().count() <= MAX_PROTOCOL_MESSAGE_CHARS,
+            "{}",
+            shown.len()
+        );
+        assert!(shown.chars().all(|c| matches!(c, ' '..='~')), "{shown:?}");
+        assert!(shown.ends_with("..."), "{shown:?}");
+        // This crate's own messages are unchanged.
+        for own in [
+            "WELCOME reply_to does not match HELLO",
+            "expected WELCOME, received PING",
+            KEY_PROOF_REQUIRES_TLS_1_3,
+        ] {
+            assert_eq!(ClientError::Protocol(own.to_owned()).to_string(), own);
+        }
+        let exact = "x".repeat(MAX_PROTOCOL_MESSAGE_CHARS);
+        assert_eq!(ClientError::Protocol(exact.clone()).to_string(), exact);
+    }
+
+    /// Review round 2, item 2: failing to validate the certificate the
+    /// endpoint presented is told apart from the relay refusing this
+    /// device's certificate.  Only the second is something an authenticated
+    /// relay said about the device.
+    #[test]
+    fn an_unvalidated_relay_certificate_is_not_a_refusal_of_the_device() {
+        use rustls::{AlertDescription as Alert, CertificateError as Cert, Error as Tls};
+        for error in [
+            Cert::UnknownIssuer,
+            Cert::BadSignature,
+            Cert::Revoked,
+            Cert::NotValidForName,
+            Cert::InvalidPurpose,
+        ] {
+            let described = format!("{error:?}");
+            let Some(TlsFailure::RelayUntrusted(reason)) =
+                classify_rustls_refusal(&Tls::InvalidCertificate(error))
+            else {
+                panic!("{described} is not classified as an untrusted relay certificate");
+            };
+            let error = ClientError::RelayUntrusted(reason);
+            assert_eq!(error.code(), "RELAY_UNTRUSTED", "{described}");
+            assert!(error.retryable(), "{described}");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("the relay's certificate was refused: ")
+            );
+        }
+        for alert in [
+            Alert::UnknownCA,
+            Alert::BadCertificate,
+            Alert::UnsupportedCertificate,
+            Alert::CertificateRevoked,
+            Alert::CertificateUnknown,
+            Alert::CertificateRequired,
+        ] {
+            let Some(TlsFailure::Refused(reason)) =
+                classify_rustls_refusal(&Tls::AlertReceived(alert))
+            else {
+                panic!("{alert:?} is not classified as the relay refusing the device");
+            };
+            let error = ClientError::TlsRefused(reason);
+            assert_eq!(error.code(), "CREDENTIAL_ERROR", "{alert:?}");
+            assert!(!error.retryable(), "{alert:?}");
+        }
+        let version = ClientError::TlsVersionUnsupported;
+        assert_eq!(version.code(), "TLS_VERSION_UNSUPPORTED");
+        assert!(version.retryable());
+        assert_eq!(version.to_string(), KEY_PROOF_REQUIRES_TLS_1_3);
+    }
+
+    /// A handshake that failed for want of a common TLS version is told
+    /// apart from every other alert and incompatibility, which stay opaque
+    /// (`None`): the key-proof profile names only the former.
+    #[test]
+    fn a_tls_version_mismatch_is_classified_apart_from_other_failures() {
+        use rustls::{AlertDescription as Alert, Error as Tls, PeerIncompatible};
+        for error in [
+            Tls::AlertReceived(Alert::ProtocolVersion),
+            Tls::PeerIncompatible(PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig),
+            Tls::PeerIncompatible(PeerIncompatible::ServerDoesNotSupportTls12Or13),
+        ] {
+            assert!(
+                matches!(
+                    classify_rustls_refusal(&error),
+                    Some(TlsFailure::NoCommonVersion)
+                ),
+                "{error:?}"
+            );
+        }
+        for error in [
+            Tls::AlertReceived(Alert::HandshakeFailure),
+            Tls::AlertReceived(Alert::DecryptError),
+            Tls::AlertReceived(Alert::AccessDenied),
+            Tls::AlertReceived(Alert::InsufficientSecurity),
+            Tls::AlertReceived(Alert::InternalError),
+            Tls::PeerIncompatible(PeerIncompatible::NoCipherSuitesInCommon),
+            Tls::PeerIncompatible(PeerIncompatible::NoKxGroupsInCommon),
+        ] {
+            assert!(classify_rustls_refusal(&error).is_none(), "{error:?}");
+        }
+    }
 
     /// Task row M6-C124: the device's control and data WebSockets are opened
     /// by `open_socket`, which must leave `TCP_NODELAY` set on the socket.
@@ -3324,6 +3680,104 @@ mod tests {
             })
             .collect();
         assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// Review round 2, item 9: `Retry-After` is honoured on any `429` or
+    /// `503` upgrade answer, not only on a `503` whose body is the relay's
+    /// `CONNECTION_LIMIT`: digits only, capped at 300 s.
+    #[test]
+    fn retry_after_is_read_from_any_429_or_503_upgrade_answer() {
+        fn refused(
+            status: u16,
+            body: Option<&str>,
+            retry_after: Option<&str>,
+        ) -> tokio_tungstenite::tungstenite::Error {
+            let mut response = http::Response::builder().status(status);
+            if let Some(value) = retry_after {
+                response = response.header(http::header::RETRY_AFTER, value);
+            }
+            tokio_tungstenite::tungstenite::Error::Http(Box::new(
+                response
+                    .body(body.map(|body| body.as_bytes().to_vec()))
+                    .expect("response"),
+            ))
+        }
+        let freeze = r#"{"error":{"code":"ROTATION_FREEZE","message":"m","requestId":"r"}}"#;
+        /// Status, body, `Retry-After`, expected status and hint.
+        type Case<'a> = (u16, Option<&'a str>, Option<&'a str>, Option<(u16, u64)>);
+        let cases: &[Case<'_>] = &[
+            (429, None, Some("3"), Some((429, 3_000))),
+            (
+                429,
+                Some(r#"{"code":"SOCKET_LIMIT"}"#),
+                Some("2"),
+                Some((429, 2_000)),
+            ),
+            (
+                429,
+                Some("<html>slow down</html>"),
+                Some(" 7 "),
+                Some((429, 7_000)),
+            ),
+            (503, Some(freeze), Some("1"), Some((503, 1_000))),
+            (
+                503,
+                Some(r#"{"code":"RELAY_STOPPED"}"#),
+                Some("1"),
+                Some((503, 1_000)),
+            ),
+            (503, None, Some("0"), Some((503, 0))),
+            // Capped, however large.
+            (429, None, Some("301"), Some((429, 300_000))),
+            (503, None, Some("86400"), Some((503, 300_000))),
+            (
+                429,
+                None,
+                Some("99999999999999999999999999"),
+                Some((429, 300_000)),
+            ),
+            // Not delay-seconds: no hint.  An HTTP-date is not read.
+            (429, None, Some("+5"), None),
+            (429, None, Some("-5"), None),
+            (429, None, Some("1.5"), None),
+            (429, None, Some(""), None),
+            (429, None, Some("Wed, 21 Oct 2026 07:28:00 GMT"), None),
+            (429, None, None, None),
+            (503, Some(freeze), None, None),
+            // Other statuses do not carry a hint this client reads.
+            (500, None, Some("3"), None),
+            (502, None, Some("3"), None),
+            (403, None, Some("3"), None),
+            (301, None, Some("3"), None),
+        ];
+        for (status, body, retry_after, expected) in cases {
+            assert_eq!(
+                upgrade_retry_after_ms(&refused(*status, *body, *retry_after)),
+                *expected,
+                "status={status} body={body:?} retry_after={retry_after:?}"
+            );
+        }
+        // The relay's own connection limit keeps its classification and
+        // its body's hint.
+        assert_eq!(
+            connection_limit_retry_after_ms(&refused(
+                503,
+                Some(r#"{"code":"CONNECTION_LIMIT","retry_after_ms":2500}"#),
+                Some("7")
+            )),
+            Some(2_500)
+        );
+        let error = ClientError::RetryAfter {
+            status: 429,
+            retry_after_ms: 3_000,
+        };
+        assert_eq!(error.code(), "TRANSPORT_ERROR");
+        assert!(error.retryable());
+        assert_eq!(error.retry_after(), Some(Duration::from_millis(3_000)));
+        assert_eq!(
+            error.to_string(),
+            "the relay answered the upgrade 429 and asked to retry after 3000 ms"
+        );
     }
 
     #[test]

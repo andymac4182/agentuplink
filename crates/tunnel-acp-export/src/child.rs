@@ -840,3 +840,197 @@ mod supervisor_gone_tests {
         });
     }
 }
+
+/// **Each half of the synchronous group kill, on its own** (task row E1-22).
+///
+/// "The group is killed from a `Drop`, with no task polled" is held in two
+/// places, one per drop order: [`ChildHandle::drop`](super::ChildHandle) when
+/// the owner goes first, and `ReapGuard::drop` when the supervising task goes
+/// first.  A teardown that reaches both cannot tell them apart -- deleting
+/// either alone was measured green -- so each test here arranges the one order
+/// in which exactly one of them is the only signal the helper can receive.
+///
+/// The helper is an ordinary in-group descendant: `/bin/sh` starts `sleep` in
+/// the background and waits, so the leader dying by itself (`kill_on_drop`)
+/// leaves it running.  Only processes these tests started are ever probed or
+/// signalled.
+#[cfg(all(test, unix))]
+mod group_kill_halves_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+
+    /// How long a killed helper is given to leave the process table.
+    const GONE_WITHIN: Duration = Duration::from_secs(5);
+
+    fn runtime() -> tokio::runtime::Runtime {
+        // Current-thread on purpose: its tasks run only inside `block_on`, so
+        // outside one nothing asynchronous in this crate can act.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    fn config(workspace: &Path) -> super::ChildConfig {
+        super::ChildConfig {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".to_owned(),
+                "sleep 60 & echo $! > helper.pid; wait".to_owned(),
+            ],
+            workspace: workspace.to_path_buf(),
+            inherit_env: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            message_limit: 1 << 20,
+            stderr_cap: 1 << 16,
+        }
+    }
+
+    /// The in-group helper's pid, once the wrapper has written it.
+    fn helper(workspace: &Path) -> Pid {
+        let path = workspace.join("helper.pid");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            if text.ends_with('\n')
+                && let Some(pid) = text.trim().parse::<i32>().ok().and_then(Pid::from_raw)
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "the wrapper started no helper");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn alive(pid: Pid) -> bool {
+        test_kill_process(pid).is_ok()
+    }
+
+    /// Whether `pid` left the process table within [`GONE_WITHIN`].
+    fn gone(pid: Pid) -> bool {
+        let deadline = Instant::now() + GONE_WITHIN;
+        while alive(pid) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// **The owner's half.**  The runtime is alive but idle, so the
+    /// supervising task is neither polled (it cannot act on the kill request)
+    /// nor dropped (its `ReapGuard` and its sentinel both stay armed and
+    /// silent).  The only thing that can signal the group is the handle's own
+    /// `Drop`.
+    #[test]
+    fn dropping_the_handle_kills_the_group_while_no_task_can_run() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let counters = Arc::new(super::ChildCounters::default());
+        let config = config(workspace.path());
+        // Declared before the handle so an unwinding assertion still tears
+        // the runtime down and with it whatever the handle left alive.
+        let idle = runtime();
+        let (handle, _events) = idle
+            .block_on(async { super::spawn(&config, &counters) })
+            .expect("started");
+        let helper = helper(workspace.path());
+        assert!(alive(helper), "the helper is running before the drop");
+        assert!(!handle.phase().is_exited());
+
+        drop(handle);
+
+        assert!(
+            gone(helper),
+            "helper {helper:?} outlived its owner's handle with no task able to run: \
+             `ChildHandle::drop` did not signal the group itself"
+        );
+        assert_eq!(
+            counters.exited.load(Ordering::Relaxed),
+            0,
+            "the supervising task never ran, so it was not what signalled the group"
+        );
+    }
+
+    /// **The supervising task's half.**  The runtime is torn down while the
+    /// owner still holds its handle, so the task is dropped instead of run and
+    /// the handle's `Drop` has not happened.  `kill_on_drop` ends the leader
+    /// only; the helper dies only if `ReapGuard::drop` signals the group.
+    ///
+    /// Run in a child copy of this test binary with the parent-death sentinel
+    /// unlocatable.  Dropping the task also drops its `Deadman` with no
+    /// stand-down token, so an armed sentinel kills the group too and the
+    /// guard's own signal could not be told from it.  This process's
+    /// environment cannot be changed, because other tests read it.
+    #[test]
+    fn tearing_the_runtime_down_kills_the_group_while_the_handle_is_held() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "child::group_kill_halves_tests::runtime_teardown_with_the_handle_held_and_no_sentinel",
+                "--include-ignored",
+                "--test-threads=1",
+            ])
+            .env(
+                tunnel_deadman::SENTINEL_PATH_ENV,
+                scratch.path().join("no-such-sentinel"),
+            )
+            .output()
+            .expect("run the teardown in a child test binary");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "the teardown with the handle held left the group alive or did not run \
+             (status {:?}):\n{stdout}\n{stderr}",
+            output.status
+        );
+    }
+
+    /// Run only by
+    /// [`tearing_the_runtime_down_kills_the_group_while_the_handle_is_held`],
+    /// which starts it with the sentinel unlocatable.  Run directly it may
+    /// arm the sentinel and fail its own zero-armed check, so it is ignored.
+    #[test]
+    #[ignore = "run by tearing_the_runtime_down_kills_the_group_while_the_handle_is_held with no sentinel"]
+    fn runtime_teardown_with_the_handle_held_and_no_sentinel() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let counters = Arc::new(super::ChildCounters::default());
+        let config = config(workspace.path());
+        let doomed = runtime();
+        let (handle, _events) = doomed.block_on(async {
+            let started = super::spawn(&config, &counters).expect("started");
+            // Let the supervising task reach its `select!`.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            started
+        });
+        let helper = helper(workspace.path());
+        assert_eq!(
+            counters.deadman_armed.load(Ordering::Relaxed),
+            0,
+            "no sentinel may be armed, or it would kill the group as well"
+        );
+        assert!(alive(helper), "the helper is running before the teardown");
+
+        drop(doomed);
+
+        // The guard published the terminal phase, so the handle held below
+        // will not signal the group when it is finally dropped either.
+        assert!(handle.phase().is_exited());
+        if !gone(helper) {
+            // Not left behind for a minute: this is the helper this test
+            // started, and it is still running by this test's own reading.
+            let _ = kill_process(helper, Signal::KILL);
+            panic!(
+                "helper {helper:?} outlived the runtime that supervised it while the \
+                 owner still held the handle: `ReapGuard::drop` did not signal the group"
+            );
+        }
+        drop(handle);
+    }
+}

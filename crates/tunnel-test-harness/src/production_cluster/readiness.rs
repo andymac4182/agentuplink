@@ -24,6 +24,7 @@ const INGRESS_NODE: &str = "relay-b";
 const PEER_LOSS_TIMEOUT: Duration = Duration::from_secs(12);
 const PEER_RECOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const LOSS_HOLD_POLL: Duration = Duration::from_millis(250);
 const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Evidence from the real production peer-route loss/recovery gate.
@@ -35,6 +36,22 @@ pub struct PeerReadinessEvidence {
     pub public_livez_ok_during_loss: bool,
     pub public_readyz_unready_during_loss: bool,
     pub selected_dispatch_not_advanced: bool,
+    /// The cut-off target's liveness beacon was present at every sample of
+    /// the loss: this gate is the alive-but-unreachable case (E1-14).
+    pub target_beacon_present_during_loss: bool,
+    /// How long the loss was held; at least `loss_hold_bound_ms`.
+    pub loss_held_ms: u64,
+    /// The absent-peer excuse bound the loss was held past: a stopped relay
+    /// would have been excused within it.
+    pub loss_hold_bound_ms: u64,
+    /// Samples, across the whole hold, in which any relay excused the
+    /// running target.  Must be zero.
+    pub excused_samples_during_loss: usize,
+    /// The ingress still answered the unready envelope after the hold.
+    pub public_readyz_unready_after_hold: bool,
+    /// Every relay was ready again, with nothing excused, once the held
+    /// loss was released.
+    pub route_recovered_after_hold: bool,
     pub route_recovered: bool,
     pub public_readyz_ok_after_recovery: bool,
     pub recovery_echo: bool,
@@ -69,6 +86,18 @@ pub fn validate_peer_readiness_evidence(evidence: &PeerReadinessEvidence) -> Res
             "selected_dispatch_not_advanced",
             evidence.selected_dispatch_not_advanced,
         ),
+        (
+            "target_beacon_present_during_loss",
+            evidence.target_beacon_present_during_loss,
+        ),
+        (
+            "public_readyz_unready_after_hold",
+            evidence.public_readyz_unready_after_hold,
+        ),
+        (
+            "route_recovered_after_hold",
+            evidence.route_recovered_after_hold,
+        ),
         ("route_recovered", evidence.route_recovered),
         (
             "public_readyz_ok_after_recovery",
@@ -79,6 +108,18 @@ pub fn validate_peer_readiness_evidence(evidence: &PeerReadinessEvidence) -> Res
     if let Some((name, false)) = required.into_iter().find(|(_, passed)| !passed) {
         return Err(HarnessError::Process(format!(
             "peer-readiness required gate {name} was false"
+        )));
+    }
+    if evidence.loss_hold_bound_ms == 0 || evidence.loss_held_ms < evidence.loss_hold_bound_ms {
+        return Err(HarnessError::Process(format!(
+            "peer-readiness loss_held_ms={} is below loss_hold_bound_ms={}: the loss ended before a stopped relay would have been excused",
+            evidence.loss_held_ms, evidence.loss_hold_bound_ms
+        )));
+    }
+    if evidence.excused_samples_during_loss != 0 {
+        return Err(HarnessError::Process(format!(
+            "peer-readiness excused_samples_during_loss={}: a running relay behind a cut path was excused",
+            evidence.excused_samples_during_loss
         )));
     }
     Ok(())
@@ -379,6 +420,15 @@ async fn run(
         .await?;
     super::wait_for_fanout_drained(&cluster.device_fanout, "peer-readiness").await?;
 
+    // The fixture's membership records live 60 seconds and this gate runs no
+    // re-signer; refresh them so the held loss below is decided by the
+    // liveness beacon and not by a survivor's own membership lapsing.
+    cluster.resign_membership_now().await?;
+    cluster
+        .wait_for_peer_readiness(PEER_RECOVERY_TIMEOUT)
+        .await?;
+    let held = hold_loss_past_excuse_bound(cluster, ingress_addr, harness).await?;
+
     Ok(PeerReadinessEvidence {
         relay_count: cluster.relays.len(),
         membership_ready_relays,
@@ -386,11 +436,120 @@ async fn run(
         public_livez_ok_during_loss,
         public_readyz_unready_during_loss,
         selected_dispatch_not_advanced,
+        target_beacon_present_during_loss: held.beacon_present,
+        loss_held_ms: held.held_ms,
+        loss_hold_bound_ms: u64::try_from(super::ABSENT_PEER_EXCUSE_BOUND.as_millis())
+            .unwrap_or(u64::MAX),
+        excused_samples_during_loss: held.excused_samples,
+        public_readyz_unready_after_hold: held.unready_after_hold,
+        route_recovered_after_hold: true,
         route_recovered: true,
         public_readyz_ok_after_recovery: true,
         recovery_echo: true,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// What the held loss showed.
+struct HeldLoss {
+    beacon_present: bool,
+    excused_samples: usize,
+    held_ms: u64,
+    unready_after_hold: bool,
+}
+
+/// The alive-but-unreachable case, held for as long as the absent-peer
+/// excuse could take (E1-14, E1-26).
+///
+/// The first loss above is released as soon as its admission refusal is
+/// recorded, so it would pass whether or not a live beacon keeps an
+/// unreachable route required: a *stopped* relay is not excused that quickly
+/// either.  This second loss is what distinguishes the two.  The target is
+/// running, so it keeps its liveness beacon; the survivors read that beacon
+/// on every pass whose probe goes unanswered and never excuse it.  The cut is
+/// held past [`super::ABSENT_PEER_EXCUSE_BOUND`], the bound within which the
+/// fixture's survivors excuse a stopped relay, and sampled throughout: the
+/// beacon stays present, no relay ever holds the target's route `absent`,
+/// the ingress is never ready, and it still answers the unready envelope at
+/// the end.  Releasing the cut then restores every route as a proven one.
+///
+/// It runs after the device session has ended and its owner is released, on
+/// purpose: a cut this long also outlasts the data carrier of a device whose
+/// data socket rides a non-owner ingress, which is a different subject (the
+/// first loss and its same-session recovery echo) and must not be what
+/// decides this one.
+async fn hold_loss_past_excuse_bound(
+    cluster: &ProductionCluster,
+    ingress_addr: std::net::SocketAddr,
+    harness: &RunningHarness,
+) -> Result<HeldLoss> {
+    cluster.set_peer_path_drop(TARGET_NODE, true)?;
+    let loss_started = Instant::now();
+    let held = async {
+        wait_for_public_loss(
+            cluster,
+            ingress_addr,
+            &harness.pki.server_ca.certificate_der,
+        )
+        .await?;
+        let mut beacon_present = true;
+        let mut excused_samples = 0usize;
+        loop {
+            if !cluster.relay_beacon_present(TARGET_NODE).await? {
+                beacon_present = false;
+            }
+            if cluster
+                .require_running_peer_never_excused(TARGET_NODE)
+                .is_err()
+                || cluster.relay(INGRESS_NODE)?.peer_runtime.is_ready()
+            {
+                excused_samples += 1;
+            }
+            if loss_started.elapsed() >= super::ABSENT_PEER_EXCUSE_BOUND {
+                break;
+            }
+            sleep(LOSS_HOLD_POLL).await;
+        }
+        let held_ms = u64::try_from(loss_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let unready_after_hold = super::assert_public_health_unready(
+            ingress_addr,
+            &harness.pki.server_ca.certificate_der,
+        )
+        .await
+        .is_ok();
+        Ok::<_, HarnessError>(HeldLoss {
+            beacon_present,
+            excused_samples,
+            held_ms,
+            unready_after_hold,
+        })
+    }
+    .await;
+    // Restore the path whatever the hold showed.  The restore itself checks
+    // that no relay holds the running target's route `absent`.
+    let restored = cluster.set_peer_path_drop(TARGET_NODE, false);
+    let held = held?;
+    restored?;
+    if !held.beacon_present || held.excused_samples != 0 || !held.unready_after_hold {
+        return Err(HarnessError::Process(format!(
+            "peer-readiness held loss was excused, lost its beacon or did not stay unready (beacon_present={}, excused_samples={}, unready_after_hold={}); {}",
+            held.beacon_present,
+            held.excused_samples,
+            held.unready_after_hold,
+            peer_readiness_context(cluster)
+        )));
+    }
+    cluster
+        .wait_for_peer_readiness(PEER_RECOVERY_TIMEOUT)
+        .await
+        .map_err(|error| {
+            HarnessError::Timeout(format!(
+                "peer-readiness route recovery after the held loss failed: {error}; {}",
+                peer_readiness_context(cluster)
+            ))
+        })?;
+    wait_for_public_health_ready(ingress_addr, &harness.pki.server_ca.certificate_der).await?;
+    Ok(held)
 }
 
 async fn wait_for_public_loss(
@@ -923,6 +1082,12 @@ mod tests {
             public_livez_ok_during_loss: true,
             public_readyz_unready_during_loss: true,
             selected_dispatch_not_advanced: true,
+            target_beacon_present_during_loss: true,
+            loss_held_ms: 24_100,
+            loss_hold_bound_ms: 24_000,
+            excused_samples_during_loss: 0,
+            public_readyz_unready_after_hold: true,
+            route_recovered_after_hold: true,
             route_recovered: true,
             public_readyz_ok_after_recovery: true,
             recovery_echo: true,
@@ -933,7 +1098,16 @@ mod tests {
     #[test]
     fn validation_rejects_each_required_false_gate() {
         type DisabledGate = (&'static str, fn(&mut PeerReadinessEvidence));
-        let fields: [DisabledGate; 7] = [
+        let fields: [DisabledGate; 10] = [
+            ("route_recovered_after_hold", |e| {
+                e.route_recovered_after_hold = false
+            }),
+            ("target_beacon_present_during_loss", |e| {
+                e.target_beacon_present_during_loss = false
+            }),
+            ("public_readyz_unready_after_hold", |e| {
+                e.public_readyz_unready_after_hold = false
+            }),
             ("baseline_echo", |e| e.baseline_echo = false),
             ("public_livez_ok_during_loss", |e| {
                 e.public_livez_ok_during_loss = false
@@ -955,6 +1129,30 @@ mod tests {
             disable(&mut evidence);
             assert_rejected(validate_peer_readiness_evidence(&evidence), name);
         }
+    }
+
+    /// E1-26: the loss must outlast the absent-peer excuse bound with no
+    /// relay ever excusing the running target.
+    #[test]
+    fn validation_requires_the_loss_held_past_the_excuse_bound_unexcused() {
+        let mut evidence = valid_evidence();
+        evidence.loss_held_ms = evidence.loss_hold_bound_ms - 1;
+        assert_rejected(
+            validate_peer_readiness_evidence(&evidence),
+            "below loss_hold_bound_ms",
+        );
+        let mut evidence = valid_evidence();
+        evidence.loss_hold_bound_ms = 0;
+        assert_rejected(
+            validate_peer_readiness_evidence(&evidence),
+            "below loss_hold_bound_ms",
+        );
+        let mut evidence = valid_evidence();
+        evidence.excused_samples_during_loss = 1;
+        assert_rejected(
+            validate_peer_readiness_evidence(&evidence),
+            "a running relay behind a cut path was excused",
+        );
     }
 
     #[test]

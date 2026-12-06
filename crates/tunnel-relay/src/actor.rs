@@ -122,7 +122,10 @@ const CHALLENGE_MISMATCH_REASON: &str = "challenge mismatch";
 /// of holding the stream — and its admission slot — until its independent
 /// grant deadline expires.  It carries the existing `AUTHORIZATION_INVALIDATED`
 /// code like every other reason outside `authorization_failure_code`.
-const TERMINAL_STREAM_CHALLENGE_REASON: &str = "stream closed";
+/// The connector reads this exact reason: with it, a refused refresh waits
+/// for the relay's terminal frame instead of resetting the stream.
+const TERMINAL_STREAM_CHALLENGE_REASON: &str =
+    tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED;
 /// How long before its Redis lease expiry an owner stops relying on it.
 ///
 /// Owner leases are stamped with this relay's wall clock and expired by the
@@ -18939,6 +18942,25 @@ fn validate_hello(message: &Hello, device_id: Uuid) -> Result<(), RelayError> {
     Ok(())
 }
 
+/// The bounds an embedded relay's options must meet before anything starts.
+fn validate_embedded_options(embedded: &EmbeddedOptions) -> Result<(), RelayError> {
+    if embedded.max_connections == 0
+        || embedded.max_connections > 2 * tunnel_transport::MAX_LISTENER_CONNECTIONS
+    {
+        return Err(RelayError::Config(
+            "embedded max_connections must be 1..=8192".to_owned(),
+        ));
+    }
+    if let Some(prefix) = &embedded.path_prefix
+        && !crate::config::embedded_path_prefix_is_valid(prefix)
+    {
+        return Err(RelayError::Config(
+            "embedded path_prefix must be 1..=128 bytes of `/segment` parts using ASCII letters, digits, `.`, `-`, `_` or `~`".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Supervise one public listener and propagate an unexpected exit to every
 /// relay task.  A listener returning while the shared token is still live is
 /// itself a failure: keeping sibling listeners alive would leave a partially
@@ -19013,8 +19035,238 @@ pub struct RunningRelay {
     /// A single relay's Redis authority state (M6-C67) and the clock-offset
     /// state (M7-C175), for the private metrics listener.
     readiness: crate::health::ReadinessChecks,
+    /// The consumer listener's address.  Unspecified (`0.0.0.0:0`) for an
+    /// embedded relay, which opens no public listener.
     pub consumer_addr: std::net::SocketAddr,
+    /// The device listener's address.  Unspecified (`0.0.0.0:0`) for an
+    /// embedded relay, which opens no public listener.
     pub device_addr: std::net::SocketAddr,
+    /// Present only for an embedded relay (task row E1-05).
+    embedded: Option<EmbeddedIngress>,
+}
+
+/// The public surface of a relay embedded in a host web server (task row
+/// E1-05): the consumer and device routes as one router, and a bounded way to
+/// serve it over byte streams the host hands in.
+///
+/// The host terminates TLS and owns the listener.  It passes each plain HTTP
+/// request to [`Self::router`] as a tower service and each connection that
+/// must be upgraded (the device and consumer WebSockets) to
+/// [`Self::serve_io`].  No stream carries a TLS identity, so device sockets
+/// authenticate with the key proof in protocol.
+#[derive(Clone)]
+pub struct EmbeddedIngress {
+    router: Router,
+    cancel: CancellationToken,
+    connections: Arc<tokio::sync::Semaphore>,
+    timeouts: tunnel_transport::ListenerTimeouts,
+}
+
+/// Why [`EmbeddedIngress::serve_io`] did not serve a stream to its end.
+#[derive(Debug)]
+pub enum EmbeddedServeError {
+    /// Every connection permit is in use; the stream was not served.
+    ConnectionLimit,
+    /// The relay is shutting down; the stream was not served.
+    Shutdown,
+    /// The HTTP connection ended with an error.
+    Transport(tunnel_transport::TransportError),
+}
+
+impl std::fmt::Display for EmbeddedServeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConnectionLimit => {
+                formatter.write_str("the embedded relay's connection limit is reached")
+            }
+            Self::Shutdown => formatter.write_str("the embedded relay is shutting down"),
+            Self::Transport(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for EmbeddedServeError {}
+
+/// One plain request admitted by [`EmbeddedIngress::admit_request`].  It
+/// holds one of the relay's connection permits until it is dropped: keep it
+/// until the response body has been read to its end or given up.
+pub struct EmbeddedRequest {
+    router: Router,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl EmbeddedRequest {
+    /// The router to call, once, with the admitted request.
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+}
+
+impl EmbeddedIngress {
+    /// The relay's consumer and device routes, under the configured path
+    /// prefix when there is one.  Cloning is cheap.
+    ///
+    /// Calling this router directly is **not bounded** by the relay: no
+    /// connection permit is taken and a relay that is shutting down is not
+    /// refused.  A host that forwards requests it does not bound itself
+    /// uses [`Self::admit_request`].
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+
+    /// Admit one plain request the host has already parsed, under the same
+    /// bound as [`Self::serve_io`]: it takes one of the same connection
+    /// permits, so plain requests in flight and handed-in streams in their
+    /// HTTP phase together never exceed the configured number.  One more is
+    /// refused, not queued.  The permit is held by the returned value.
+    ///
+    /// The relay's listener deadlines (handshake, first request, request
+    /// head) all end when a request is dispatched, and the host's own server
+    /// has already parsed this one: none of them applies here, and none
+    /// applies after dispatch on the relay's own listeners either.  The
+    /// request's body and response are bounded by the route that serves it.
+    ///
+    /// # Errors
+    /// [`EmbeddedServeError::ConnectionLimit`] or
+    /// [`EmbeddedServeError::Shutdown`]; never
+    /// [`EmbeddedServeError::Transport`].
+    pub fn admit_request(&self) -> Result<EmbeddedRequest, EmbeddedServeError> {
+        if self.cancel.is_cancelled() {
+            return Err(EmbeddedServeError::Shutdown);
+        }
+        let Ok(permit) = self.connections.clone().try_acquire_owned() else {
+            return Err(EmbeddedServeError::ConnectionLimit);
+        };
+        Ok(EmbeddedRequest {
+            router: self.router.clone(),
+            _permit: permit,
+        })
+    }
+
+    /// Serve the router over one byte stream, with the HTTP limits and
+    /// deadlines of the relay's own listeners and upgrades enabled.
+    ///
+    /// The returned future completes when the HTTP connection ends: the peer
+    /// closed it, the relay shut down, or the connection was upgraded.  An
+    /// upgraded WebSocket lives on after that, owned by its handler; it ends
+    /// with its peer, its session or the relay.  The caller must therefore
+    /// not treat completion as "the stream is finished".
+    ///
+    /// A stream carries one request.  The host hands a stream over because
+    /// of one request it inspected, so a request that is not upgraded is
+    /// answered once, with `Connection: close`, and the stream is closed:
+    /// HTTP/1.1 keep-alive is off and HTTP/2 is not spoken here.  Anything
+    /// further the peer wrote is never read.
+    ///
+    /// At most the configured number of streams are in their HTTP phase at
+    /// once; one more is refused, not queued.  As on the relay's own
+    /// listeners, an upgraded socket no longer counts toward that number:
+    /// device and consumer sockets are bounded by the relay's own limits.
+    ///
+    /// # Errors
+    /// [`EmbeddedServeError::ConnectionLimit`] or
+    /// [`EmbeddedServeError::Shutdown`] before serving, or the connection's
+    /// own transport error.
+    pub async fn serve_io<IO>(&self, io: IO) -> Result<(), EmbeddedServeError>
+    where
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        if self.cancel.is_cancelled() {
+            return Err(EmbeddedServeError::Shutdown);
+        }
+        let Ok(_permit) = self.connections.clone().try_acquire_owned() else {
+            return Err(EmbeddedServeError::ConnectionLimit);
+        };
+        // The host handed this stream over for the one request it inspected.
+        // If that request is not upgraded, the stream is answered once and
+        // closed: a keep-alive connection would carry further requests that
+        // never passed the host's own routing, authentication or limits.
+        tunnel_transport::serve_io_with_options(
+            io,
+            self.router.clone(),
+            None,
+            self.cancel.child_token(),
+            self.timeouts,
+            tunnel_transport::ServeIoOptions {
+                single_request: true,
+            },
+        )
+        .await
+        .map_err(EmbeddedServeError::Transport)
+    }
+}
+
+/// What a starting relay serves its public routes on.
+/// The embedded router under `prefix`, plus the one location RFC 9728 fixes
+/// at the origin root (task row E1-12): metadata for the resource
+/// `{prefix}/v1/...` lives at `/.well-known/oauth-protected-resource{prefix}/v1/...`,
+/// which is outside the prefix.  The host hands that path to the relay as it
+/// hands the prefix; the request is answered by the same route.
+fn embedded_prefixed_router(prefix: &str, merged: Router) -> Router {
+    use crate::http::forward::authorization::PROTECTED_RESOURCE_WELL_KNOWN;
+    let inner = merged.clone();
+    let mounted = format!("{PROTECTED_RESOURCE_WELL_KNOWN}{prefix}");
+    let root_metadata = move |mut request: axum::extract::Request| {
+        let inner = inner.clone();
+        let mounted = mounted.clone();
+        async move {
+            // `/.well-known/oauth-protected-resource{prefix}/v1/...` is the
+            // unprefixed route's `/.well-known/oauth-protected-resource/v1/...`.
+            let rewritten = request
+                .uri()
+                .path()
+                .strip_prefix(mounted.as_str())
+                .map(|rest| format!("{PROTECTED_RESOURCE_WELL_KNOWN}{rest}"))
+                .and_then(|path| path.parse::<axum::http::Uri>().ok());
+            let Some(uri) = rewritten else {
+                return axum::response::IntoResponse::into_response(
+                    axum::http::StatusCode::NOT_FOUND,
+                );
+            };
+            *request.uri_mut() = uri;
+            // The outer route's captured parameters would be read by the
+            // inner route's extractor as its own; the metadata route needs
+            // nothing else from the extensions.
+            request.extensions_mut().clear();
+            match tower::ServiceExt::oneshot(inner, request).await {
+                Ok(response) => response,
+                Err(never) => match never {},
+            }
+        }
+    };
+    Router::new().nest(prefix, merged).route(
+        &format!("{PROTECTED_RESOURCE_WELL_KNOWN}{prefix}/{{*rest}}"),
+        // Every method goes to the inner route, so a method it does not
+        // serve (`OPTIONS`, `POST`) gets that route's own typed `405`, the
+        // answer the unprefixed relay gives, not this outer route's bare one.
+        axum::routing::any(root_metadata),
+    )
+}
+
+pub(crate) enum PublicListeners {
+    /// The relay's own TLS listeners.
+    Sockets {
+        consumer_listener: TcpListener,
+        device_listener: TcpListener,
+        consumer_tls: Arc<rustls::ServerConfig>,
+        device_tls: Arc<rustls::ServerConfig>,
+    },
+    /// No listener: the host serves [`EmbeddedIngress`].
+    Embedded(EmbeddedOptions),
+}
+
+/// How an embedded relay exposes its routes.
+#[derive(Clone, Debug)]
+pub struct EmbeddedOptions {
+    /// Key proof in protocol for device sockets.  An embedded relay sees no
+    /// TLS identity, so without this no device can attach.
+    pub device_key_proof: crate::http::DeviceKeyProofConfig,
+    /// Mount every route under this prefix, for example `/tunnel`.  It must
+    /// start with `/`, must not end with `/` and must not be `/` itself.
+    pub path_prefix: Option<String>,
+    /// Streams in their HTTP phase at once through
+    /// [`EmbeddedIngress::serve_io`]; an upgraded socket no longer counts.
+    pub max_connections: usize,
 }
 
 /// Payload-free record of a receive cursor that sits above the connector's
@@ -19027,6 +19279,13 @@ struct BeyondFenceObservation {
 }
 
 impl RunningRelay {
+    /// The routes of an embedded relay; `None` for a relay with its own
+    /// public listeners.
+    #[must_use]
+    pub fn embedded(&self) -> Option<&EmbeddedIngress> {
+        self.embedded.as_ref()
+    }
+
     /// Serve the private metrics listener (task row M6-C24) on `listener`
     /// until this relay is cancelled.  Plain HTTP, `GET /metrics` only, with
     /// aggregate, payload-free series (see `metrics.rs`); it shares no route
@@ -19236,10 +19495,12 @@ impl Relay {
         Self::start_inner(
             options,
             catalog,
-            consumer_listener,
-            device_listener,
-            consumer_tls,
-            device_tls,
+            PublicListeners::Sockets {
+                consumer_listener,
+                device_listener,
+                consumer_tls,
+                device_tls,
+            },
             None,
             ListenerSocketOptions::default(),
         )
@@ -19260,10 +19521,12 @@ impl Relay {
         Self::start_inner(
             options,
             catalog,
-            consumer_listener,
-            device_listener,
-            consumer_tls,
-            device_tls,
+            PublicListeners::Sockets {
+                consumer_listener,
+                device_listener,
+                consumer_tls,
+                device_tls,
+            },
             None,
             listener_options,
         )
@@ -19321,24 +19584,43 @@ impl Relay {
         Self::start_inner(
             options,
             catalog,
-            consumer_listener,
-            device_listener,
-            consumer_tls,
-            device_tls,
+            PublicListeners::Sockets {
+                consumer_listener,
+                device_listener,
+                consumer_tls,
+                device_tls,
+            },
             Some((peer, peer_runtime)),
             listener_options,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Start a relay with no public listener (task row E1-05).  The host
+    /// process serves the returned relay's [`RunningRelay::embedded`] routes.
+    /// With `peer`, the private HTTP/3 peer listener starts exactly as it
+    /// does in [`Self::start_with_peer_and_listener_options`].
+    pub async fn start_embedded(
+        options: RelayOptions,
+        catalog: SharedCatalog,
+        peer: Option<(PeerListenerConfig, Arc<crate::PeerRuntime>)>,
+        listener_options: ListenerSocketOptions,
+        embedded: EmbeddedOptions,
+    ) -> Result<RunningRelay, RelayError> {
+        Self::start_inner(
+            options,
+            catalog,
+            PublicListeners::Embedded(embedded),
+            peer,
+            listener_options,
+        )
+        .await
+    }
+
     async fn start_inner(
         options: RelayOptions,
         catalog: SharedCatalog,
-        consumer_listener: TcpListener,
-        device_listener: TcpListener,
-        consumer_tls: Arc<rustls::ServerConfig>,
-        device_tls: Arc<rustls::ServerConfig>,
+        listeners: PublicListeners,
         peer: Option<(PeerListenerConfig, Arc<crate::PeerRuntime>)>,
         listener_options: ListenerSocketOptions,
     ) -> Result<RunningRelay, RelayError> {
@@ -19354,16 +19636,48 @@ impl Relay {
                 "an http-forward export set must serve at least one profile".to_owned(),
             ));
         }
+        let mut listener_options = listener_options;
+        if let PublicListeners::Embedded(embedded) = &listeners {
+            validate_embedded_options(embedded)?;
+            // An embedded relay always runs the key proof, and a control
+            // socket's message limit is fixed at its upgrade, before the
+            // proof.  A limit below the proof bound would drop proofs the
+            // relay must read.  Refuse it here rather than widen the limit
+            // for the proof: a wider limit would stay in force for every
+            // control message after the proof.
+            // The router constructor applies the same rule; it is applied
+            // here first so nothing has been spawned when it refuses.
+            http::require_key_proof_control_limit(&options.limits)?;
+            // E1-12: the router sees paths with the prefix stripped, so the
+            // resource identifiers it publishes need it put back.
+            if let Some(prefix) = &embedded.path_prefix {
+                listener_options.http_forward = listener_options
+                    .http_forward
+                    .take()
+                    .map(|exports| exports.with_mount_prefix(prefix));
+            }
+        }
         let handle = RelayHandle::spawn(options.clone(), catalog.clone());
         let cancel = options.shutdown.clone();
-        let consumer_addr = consumer_listener.local_addr().map_err(|error| {
-            cancel.cancel();
-            RelayError::Transport(error.to_string())
-        })?;
-        let device_addr = device_listener.local_addr().map_err(|error| {
-            cancel.cancel();
-            RelayError::Transport(error.to_string())
-        })?;
+        let unspecified = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
+        let (consumer_addr, device_addr) = match &listeners {
+            PublicListeners::Sockets {
+                consumer_listener,
+                device_listener,
+                ..
+            } => {
+                let consumer_addr = consumer_listener.local_addr().map_err(|error| {
+                    cancel.cancel();
+                    RelayError::Transport(error.to_string())
+                })?;
+                let device_addr = device_listener.local_addr().map_err(|error| {
+                    cancel.cancel();
+                    RelayError::Transport(error.to_string())
+                })?;
+                (consumer_addr, device_addr)
+            }
+            PublicListeners::Embedded(_) => (unspecified, unspecified),
+        };
         let (peer_runtime, peer_task, peer_diagnostics, peer_planned_cancel) =
             if let Some((peer, peer_runtime)) = peer {
                 let owner_callback = http::peer_ingress_handler_with_control_attach_barrier(
@@ -19462,39 +19776,83 @@ impl Relay {
             listener_options.http_forward.clone(),
             readiness.clone(),
         );
-        let device_router = http::device_router_with_peer_and_barrier(
+        let device_key_proof = match &listeners {
+            PublicListeners::Embedded(embedded) => Some(embedded.device_key_proof.clone()),
+            PublicListeners::Sockets { .. } => None,
+        };
+        let device_router = http::device_router_with_key_proof(
             handle.clone(),
             Some(catalog.clone()),
             options.limits.clone(),
             peer_runtime.clone(),
             listener_options.device_control_attach_barrier.clone(),
-        );
-        let consumer_cancel = cancel.child_token();
-        let device_cancel = cancel.child_token();
-        let mut consumer_socket_options = listener_options.consumer;
-        consumer_socket_options.listener.get_or_insert("consumer");
-        let mut device_socket_options = listener_options.device;
-        device_socket_options.listener.get_or_insert("device");
-        let consumer_task = spawn_transport_listener(cancel.clone(), async move {
-            tunnel_transport::serve_with_socket_options(
+            device_key_proof,
+        )?;
+        let (consumer_task, device_task, embedded) = match listeners {
+            PublicListeners::Sockets {
                 consumer_listener,
-                consumer_router,
-                consumer_tls,
-                consumer_cancel,
-                consumer_socket_options,
-            )
-            .await
-        });
-        let device_task = spawn_transport_listener(cancel.clone(), async move {
-            tunnel_transport::serve_with_socket_options(
                 device_listener,
-                device_router,
+                consumer_tls,
                 device_tls,
-                device_cancel,
-                device_socket_options,
-            )
-            .await
-        });
+            } => {
+                let consumer_cancel = cancel.child_token();
+                let device_cancel = cancel.child_token();
+                let mut consumer_socket_options = listener_options.consumer;
+                consumer_socket_options.listener.get_or_insert("consumer");
+                let mut device_socket_options = listener_options.device;
+                device_socket_options.listener.get_or_insert("device");
+                let consumer_task = spawn_transport_listener(cancel.clone(), async move {
+                    tunnel_transport::serve_with_socket_options(
+                        consumer_listener,
+                        consumer_router,
+                        consumer_tls,
+                        consumer_cancel,
+                        consumer_socket_options,
+                    )
+                    .await
+                });
+                let device_task = spawn_transport_listener(cancel.clone(), async move {
+                    tunnel_transport::serve_with_socket_options(
+                        device_listener,
+                        device_router,
+                        device_tls,
+                        device_cancel,
+                        device_socket_options,
+                    )
+                    .await
+                });
+                (consumer_task, device_task, None)
+            }
+            PublicListeners::Embedded(embedded) => {
+                // The two routers share no path, so one router carries both
+                // roles; the host has one listener, not two.
+                let merged = consumer_router.merge(device_router);
+                let router = match &embedded.path_prefix {
+                    Some(prefix) => embedded_prefixed_router(prefix, merged),
+                    None => merged,
+                };
+                // There is no listener to supervise.  These stand in for the
+                // listener tasks so shutdown joins the same shape: each ends
+                // when the relay is cancelled.
+                let consumer_wait = cancel.clone();
+                let device_wait = cancel.clone();
+                let consumer_task = tokio::spawn(async move {
+                    consumer_wait.cancelled().await;
+                    Ok(())
+                });
+                let device_task = tokio::spawn(async move {
+                    device_wait.cancelled().await;
+                    Ok(())
+                });
+                let ingress = EmbeddedIngress {
+                    router,
+                    cancel: cancel.clone(),
+                    connections: Arc::new(tokio::sync::Semaphore::new(embedded.max_connections)),
+                    timeouts: tunnel_transport::ListenerTimeouts::default(),
+                };
+                (consumer_task, device_task, Some(ingress))
+            }
+        };
         Ok(RunningRelay {
             handle,
             cancel,
@@ -19507,6 +19865,7 @@ impl Relay {
             readiness,
             consumer_addr,
             device_addr,
+            embedded,
         })
     }
 

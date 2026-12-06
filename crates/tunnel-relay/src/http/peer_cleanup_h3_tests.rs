@@ -4335,3 +4335,6 @@ async fn an_unreadable_consumer_catalog_refuses_as_retryable_and_a_bad_token_sti
 #[cfg(test)]
 #[path = "peer_refusal_route_tests.rs"]
 mod peer_refusal_route_tests;
+
+#[path = "remote_data_keepalive_tests.rs"]
+mod remote_data_keepalive_tests;

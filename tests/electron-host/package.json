@@ -1,0 +1,14 @@
+{
+  "name": "@agentuplink/electron-host-smoke",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Test-only harness (task row E1-15): a real Electron main process that forks a utilityProcess running client-napi, driven by crates/tunnel-test-harness/tests/e1_electron_utility.rs. Not a runtime dependency of any package.",
+  "license": "SEE LICENSE IN ../../LICENSE",
+  "main": "main.js",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "devDependencies": {
+    "electron": "45.6.1"
+  }
+}

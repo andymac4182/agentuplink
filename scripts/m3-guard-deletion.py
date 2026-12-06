@@ -764,9 +764,13 @@ ROUTE_PROOF_CASES: list[Case] = [
         [
             (
                 PEER_READINESS,
-                "            required.available_capacity = None;\n"
-                "            required.proven_spki = None;\n",
-                "            required.available_capacity = None;\n",
+                "                }\n"
+                "                route.available_capacity = None;\n"
+                "                route.proven_spki = None;\n"
+                "            }\n",
+                "                }\n"
+                "                route.available_capacity = None;\n"
+                "            }\n",
             )
         ],
         frozenset(
@@ -1073,8 +1077,23 @@ RETIRING_ADMISSION_CASES: list[Case] = [
         [
             (
                 CLIENT / "src" / "m2_runtime.rs",
-                "        self.accepting = resumed;\n",
-                "        self.accepting = self.rotation.phase() == RotationPhase::Active;\n",
+                # Admission and the writer are one `Admission` state since the
+                # lock-removal refactor (56c5e6a6), so "admission closed, writer
+                # running" -- what gating on `Active` produced -- is the
+                # `Closing` state, reached by GOAWAY after the resume.
+                "        self.admission.apply(if resumed {\n"
+                "            AdmissionEvent::Resume\n"
+                "        } else {\n"
+                "            AdmissionEvent::Freeze\n"
+                "        });\n",
+                "        self.admission.apply(if resumed {\n"
+                "            AdmissionEvent::Resume\n"
+                "        } else {\n"
+                "            AdmissionEvent::Freeze\n"
+                "        });\n"
+                "        if self.rotation.phase() != RotationPhase::Active {\n"
+                "            self.admission.apply(AdmissionEvent::GoAway);\n"
+                "        }\n",
             )
         ],
         frozenset(
@@ -1092,10 +1111,23 @@ RETIRING_ADMISSION_CASES: list[Case] = [
         [
             (
                 CLIENT / "src" / "m2_runtime.rs",
-                "            self.accepting = false;\n"
-                "            self.writes_frozen = true;\n"
+                # One `Admission` state now carries both halves (56c5e6a6), so
+                # the unconditional freeze is one event; the `Active`-only
+                # freeze inside the branch below is left in place, which is
+                # exactly "closed in `Active`, not in every phase".
+                #
+                # **Wider than the mutation it replaces, and it cannot be made
+                # exact.**  The old one deleted `accepting = false` and kept
+                # `writes_frozen = true`; "admitting with the writer frozen"
+                # has no `Admission` variant, so dropping the event also drops
+                # M7-C98's writer freeze on a carrier lost outside `Active`.
+                # That second half had no test in this suite's surface until
+                # E1-22; it is the next case, which defeats it alone.  The
+                # alternative -- leaving the event and loosening the one read
+                # in `try_admit_open` -- would admit through a GOAWAY as well,
+                # which is wider in a different direction, so it was not taken.
+                "            self.admission.apply(AdmissionEvent::Freeze);\n"
                 "            if !self.recovery_requested",
-                "            self.writes_frozen = true;\n"
                 "            if !self.recovery_requested",
             )
         ],
@@ -1103,6 +1135,36 @@ RETIRING_ADMISSION_CASES: list[Case] = [
             {
                 "m2_runtime::tests::"
                 "an_open_after_the_active_carrier_dies_while_retiring_is_refused_as_draining"
+            }
+        ),
+    ),
+    Case(
+        # M7-C98 / E1-22: losing the active carrier freezes the *writer* in
+        # every phase, not only admission.  Outside `Active` the freeze is
+        # replaced by GOAWAY's state -- admission closed, writer running --
+        # which is the one `Admission` variant that separates the two halves:
+        # the admission witness of the case above stays green, and a terminal
+        # frame handed to the writer reaches the recovery placeholder and
+        # fails the session.
+        "the writer freezes when the active carrier is lost while retiring",
+        [
+            (
+                CLIENT / "src" / "m2_runtime.rs",
+                "            self.admission.apply(AdmissionEvent::Freeze);\n"
+                "            if !self.recovery_requested",
+                "            self.admission\n"
+                "                .apply(if self.rotation.phase() == RotationPhase::Active {\n"
+                "                    AdmissionEvent::Freeze\n"
+                "                } else {\n"
+                "                    AdmissionEvent::GoAway\n"
+                "                });\n"
+                "            if !self.recovery_requested",
+            )
+        ],
+        frozenset(
+            {
+                "m2_runtime::tests::"
+                "an_output_after_the_active_carrier_dies_while_retiring_is_retained_not_written"
             }
         ),
     ),
@@ -1516,7 +1578,8 @@ RELEASE_RACE_CASES: list[Case] = [
         [
             (
                 BRIDGE_OWNER,
-                "            self.committed.store(false, Ordering::SeqCst);\n",
+                "            self.phase\n"
+                "                .store(HeadPhase::Unclaimed.to_u8(), Ordering::SeqCst);\n",
                 "",
             )
         ],
@@ -1550,7 +1613,7 @@ M7_CONNECTOR_RELAY_CASES: list[Case] = [
         [
             (
                 ACTOR,
-                "        if !stream.terminal || stream.open_pending {\n"
+                "        if !stream.terminal || stream.admission.open_pending() {\n"
                 "            return true;\n"
                 "        }\n",
                 "        if true {\n"
@@ -1640,8 +1703,10 @@ M7_CONNECTOR_RELAY_CASES: list[Case] = [
         [
             (
                 ACTOR,
-                "                        pending.abandon.connector_terminal = true;\n",
-                "",
+                # The terminal also proves admission; only the terminal half
+                # is dropped, as before.
+                "                        pending.connector.apply(UnaryConnectorEvent::Terminal);\n",
+                "                        pending.connector.apply(UnaryConnectorEvent::Admitted);\n",
             )
         ],
         frozenset(
@@ -1657,8 +1722,9 @@ M7_CONNECTOR_RELAY_CASES: list[Case] = [
         [
             (
                 ACTOR,
-                "            let owes_reset =\n"
-                "                !pending.dispatched && !pending.abandon.relay_reset && pending.abandon.admitted;",
+                "            let owes_reset = !pending.exchange.dispatched()\n"
+                "                && !pending.exchange.relay_reset()\n"
+                "                && pending.connector.admitted();",
                 "            let owes_reset = false;",
             )
         ],
@@ -1801,10 +1867,19 @@ M7_CONNECTOR_RELAY_CASES.append(
         [
             (
                 ACTOR,
-                "            let _ = task.join().await;\n"
-                "            self.maintenance_completion.mark_stopped();\n",
-                "            let _ = task.join().await;\n"
-                "            self.maintenance_completion.mark_done(false);\n",
+                # "A recorded outcome is final" is now the completion's own
+                # transition table (56c5e6a6): `mark_stopped` and
+                # `mark_done(false)` are both refused there, so swapping one
+                # for the other on the abort path no longer defeats anything.
+                # The rule is defeated where it now lives -- the table is given
+                # the one cell the old mutation produced, a stop recorded over
+                # a failure -- rather than by storing the phase behind the
+                # table's back, which no regression would be written as.
+                # Measured: the witness below goes red, with the table's own
+                # two `completion_phase_tests`.
+                "            (recorded, _) => Err(CompletionAlreadyRecorded(recorded)),\n",
+                "            (Self::Failed, CompletionEvent::Stopped) => Ok(Self::Stopped),\n"
+                "            (recorded, _) => Err(CompletionAlreadyRecorded(recorded)),\n",
             )
         ],
         frozenset({STRANDED + "aborting_the_maintenance_task_keeps_a_recorded_failure"}),
@@ -1872,12 +1947,14 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         [
             (
                 CLIENT / "src" / "m2_runtime.rs",
-                "                    _ = writer => {\n"
+                "                    _joined = writer => {\n"
+                "                        #[cfg(test)]\n"
+                "                        tests::c240_actor_loop::carrier_task_joined(_joined.is_ok());\n"
                 "                        writer_finished = true;\n"
                 "                        false\n"
                 "                    }\n",
-                "                    _ = std::future::pending::<()>() => {\n"
-                "                        let _ = writer;\n"
+                "                    () = std::future::pending::<()>() => {\n"
+                "                        let _ = &writer;\n"
                 "                        false\n"
                 "                    }\n",
             )
@@ -2058,11 +2135,38 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         # M7-C98: the writer resumes at COMMITTED on the activated carrier.
         "the connector writer resumes after ROTATE_COMMITTED",
         [
+            # The writer and admission are one `Admission` state since
+            # 56c5e6a6, and "admitting while the writer is frozen" -- what the
+            # old one-line mutation (`writes_frozen = true`) produced -- is not
+            # a state it has.  Applying `Freeze` at COMMITTED instead closes
+            # admission with the writer, and was measured to be wider than the
+            # guard: it reddened both M7-C97 admission tests beside this
+            # case's witness.  So the state is left alone and the writer's own
+            # two gates are held through `Retiring`, which is the defect the
+            # row names ("holding the writer until ROTATE_COMPLETE") and
+            # nothing else: measured, only the witness below goes red.  The
+            # HTTP freeze signal in `m2_http.rs` reads the same state and is
+            # not touched; it is not the sequenced writer.
             (
                 CLIENT / "src" / "m2_runtime.rs",
-                "        self.writes_frozen = !resumed;",
-                "        self.writes_frozen = true;",
-            )
+                "        if self.admission.writes_frozen() {\n"
+                "            return self.defer_pending_output(output);\n"
+                "        }\n",
+                "        if self.admission.writes_frozen()\n"
+                "            || self.rotation.phase() == RotationPhase::Retiring\n"
+                "        {\n"
+                "            return self.defer_pending_output(output);\n"
+                "        }\n",
+            ),
+            (
+                CLIENT / "src" / "m2_runtime.rs",
+                "        while !self.admission.writes_frozen() {\n"
+                "            let Some(output) = self.pending_outputs.pop_front() else {\n",
+                "        while !self.admission.writes_frozen()\n"
+                "            && self.rotation.phase() != RotationPhase::Retiring\n"
+                "        {\n"
+                "            let Some(output) = self.pending_outputs.pop_front() else {\n",
+            ),
         ],
         frozenset(
             {
@@ -2167,8 +2271,8 @@ REVOKED_SESSIONS_CASES: list[Case] = [
         [
             (
                 EXPORT_STDIO,
-                "            .filter(|(_, session)| session.binding.as_deref() == Some(binding))\n",
-                "            .filter(|_| false)\n",
+                "            if session.binding.as_deref() == Some(binding) && session.unlist() {\n",
+                "            if false && session.binding.as_deref() == Some(binding) && session.unlist() {\n",
             )
         ],
         frozenset({"a_revoked_principal_loses_its_stdio_sessions_and_only_its_own"}),
@@ -2178,8 +2282,8 @@ REVOKED_SESSIONS_CASES: list[Case] = [
         [
             (
                 EXPORT_HTTP_BACKEND,
-                "            .retain(|_, entry| entry.binding.as_deref() != Some(binding));\n",
-                "            .retain(|_, _| true);\n",
+                "            if bound.binding.as_deref() == Some(binding) && bound.end() {\n",
+                "            if false && bound.binding.as_deref() == Some(binding) && bound.end() {\n",
             )
         ],
         frozenset(

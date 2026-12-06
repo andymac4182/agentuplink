@@ -158,11 +158,13 @@ exercise the actual replacement server SDK's initialization, tools,
 concurrent principal isolation, wrong-audience refusal and HTTP body bound.
 The audience and body-bound tests fail against `2.0.0`.
 
-The scoped just-bash override resolves its `minimatch` dependency to `11.0.1`
-for GHSA-g3hv-75wg-m249. Direct framework pins remain unchanged. The advisory
+The scoped just-bash override resolves its `minimatch` dependency to `11.0.10`
+for GHSA-g3hv-75wg-m249, and to at least `11.0.8` for GHSA-cf2h-pxjq-68xw and
+GHSA-c859-jr93-m5j4 (it was `11.0.1` until 2026-12-06). Direct framework pins remain unchanged. The advisory
 concerns pattern amplification at `optimizationLevel >= 2`; the actual Bash
-matcher normally uses the default level. Peer tests cover the fixed split
-bound and large-set behavior in a bounded child, ordinary match semantics,
+matcher normally uses the default level. Peer tests cover the over-bound
+split, which fixed releases refuse with a `RangeError` where `11.0.1` truncated
+it, and large-set behavior in a bounded child, ordinary match semantics,
 native Bash globs and the remote filesystem view. These controls do not claim
 a reproduced exploit through the remote adapter's default configuration.
 
@@ -182,7 +184,7 @@ using either affected pin must carry its override in its own root manifest
 {
   "overrides": {
     "@mastra/core": { "@modelcontextprotocol/server": "2.3.0" },
-    "just-bash": { "minimatch": "11.0.1" }
+    "just-bash": { "minimatch": "11.0.10" }
   }
 }
 ```
@@ -191,7 +193,7 @@ This private package's overrides do not propagate into a consuming
 application's dependency tree. `npm run test:consumer-overrides` packs this
 package and runs npm's real lockfile resolver for two isolated consumers:
 without the application override, just-bash still resolves minimatch 10.x;
-with it, the dependency resolves to 11.0.1. This explicit CI gate needs registry
+with it, the dependency resolves to 11.0.10. This explicit CI gate needs registry
 access, executes no package scripts and installs no consumer node_modules.
 These checks do not certify the separately packaged `@mastra/mcp` server or
 every application configuration. Run `npm audit --audit-level=high` alongside

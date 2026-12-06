@@ -231,6 +231,26 @@ pub struct OwnerToken {
     pub epoch: u64,
 }
 
+/// One relay process's liveness beacon identity (task row E1-14).
+///
+/// The beacon is availability evidence only: a short-lived, incarnation-scoped
+/// coordination key that says "the relay process with this boot is running
+/// and can reach the authority".  It is never read for authorization,
+/// ownership, routing or trust.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayBeacon {
+    pub deployment_incarnation: String,
+    pub node_id: String,
+    pub boot_id: String,
+}
+
+/// Shortest relay-beacon lifetime a catalog accepts.
+pub const MIN_RELAY_BEACON_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Longest relay-beacon lifetime a catalog accepts.  A beacon is short-lived
+/// by definition: a longer one would keep a dead relay looking alive.
+pub const MAX_RELAY_BEACON_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerClaimRequest {
     pub deployment_incarnation: String,

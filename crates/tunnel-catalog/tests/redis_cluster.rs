@@ -11,7 +11,7 @@ use tunnel_catalog::{
     AttachmentTicketConsumeRequest, AttachmentTicketIssueRequest, Catalog, CatalogFixture,
     CredentialRecord, FixtureDevice, GrantSpec, MembershipRecord, MembershipRole, OwnerClaim,
     OwnerClaimRequest, PermissionSet, PrincipalIdentity, RedisCatalog, RedisMembershipPublisher,
-    ServiceSpec, SignedMembershipRecord, TenantRecord, UserRecord,
+    RelayBeacon, ServiceSpec, SignedMembershipRecord, TenantRecord, UserRecord,
 };
 use uuid::Uuid;
 
@@ -702,4 +702,230 @@ async fn m7_membership_directory_reads_all_nodes_with_per_node_versions() {
         ))
     ));
     catalog.cleanup_fixture_namespace().await.ok();
+}
+
+fn relay_beacon(incarnation: &str, node: &str, boot: &str) -> RelayBeacon {
+    RelayBeacon {
+        deployment_incarnation: incarnation.into(),
+        node_id: node.into(),
+        boot_id: boot.into(),
+    }
+}
+
+/// E1-14: the relay liveness beacon is a TTL-bound, incarnation-scoped
+/// coordination key.  A refresh extends it, a successor boot overwrites it,
+/// only the exact boot can delete it, and it lapses by its TTL alone.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn e1_relay_beacon_has_a_ttl_refreshes_clears_by_boot_and_lapses() {
+    let (catalog, _fixture, namespace) = catalog().await;
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("Redis URL");
+    let client = redis::Client::open(url).expect("Redis client");
+    let mut connection = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("Redis connection");
+    let key = format!("tunnel-catalog:{namespace}:coord:beacon:m7-incarnation:node-a");
+
+    assert_eq!(
+        catalog
+            .read_relay_beacon("m7-incarnation", "node-a")
+            .await
+            .expect("read before any write"),
+        None,
+        "control: no beacon before the first write"
+    );
+    let first = relay_beacon("m7-incarnation", "node-a", "boot-1");
+    catalog
+        .refresh_relay_beacon(&first, std::time::Duration::from_secs(2))
+        .await
+        .expect("first beacon write");
+    assert_eq!(
+        catalog
+            .read_relay_beacon("m7-incarnation", "node-a")
+            .await
+            .expect("read live beacon")
+            .as_deref(),
+        Some("boot-1")
+    );
+    let ttl_ms: i64 = connection.pttl(&key).await.expect("beacon PTTL");
+    assert!(
+        (1..=2_000).contains(&ttl_ms),
+        "the beacon must carry its TTL, observed {ttl_ms} ms"
+    );
+    let value: String = connection.get(&key).await.expect("beacon value");
+    assert_eq!(value, "boot-1", "the beacon holds the boot identifier only");
+
+    // A refresh with a longer lifetime extends the same key.
+    catalog
+        .refresh_relay_beacon(&first, std::time::Duration::from_secs(30))
+        .await
+        .expect("beacon refresh");
+    let extended_ms: i64 = connection.pttl(&key).await.expect("extended PTTL");
+    assert!(
+        extended_ms > 2_000 && extended_ms <= 30_000,
+        "a refresh must extend the TTL, observed {extended_ms} ms"
+    );
+
+    // Another node's beacon is a separate key and is not visible here.
+    assert_eq!(
+        catalog
+            .read_relay_beacon("m7-incarnation", "node-b")
+            .await
+            .expect("read another node"),
+        None
+    );
+
+    // A successor boot overwrites; the predecessor can no longer delete it.
+    let successor = relay_beacon("m7-incarnation", "node-a", "boot-2");
+    catalog
+        .refresh_relay_beacon(&successor, std::time::Duration::from_secs(30))
+        .await
+        .expect("successor beacon");
+    assert!(
+        !catalog
+            .clear_relay_beacon(&first)
+            .await
+            .expect("stale clear result"),
+        "a predecessor boot must not delete its successor's beacon"
+    );
+    assert_eq!(
+        catalog
+            .read_relay_beacon("m7-incarnation", "node-a")
+            .await
+            .expect("read after stale clear")
+            .as_deref(),
+        Some("boot-2")
+    );
+    assert!(
+        catalog
+            .clear_relay_beacon(&successor)
+            .await
+            .expect("exact clear result")
+    );
+    assert_eq!(
+        catalog
+            .read_relay_beacon("m7-incarnation", "node-a")
+            .await
+            .expect("read after clear"),
+        None
+    );
+
+    // Lapse: nothing but the TTL removes an unrefreshed beacon.
+    catalog
+        .refresh_relay_beacon(&first, std::time::Duration::from_secs(1))
+        .await
+        .expect("short beacon");
+    tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
+    assert_eq!(
+        catalog
+            .read_relay_beacon("m7-incarnation", "node-a")
+            .await
+            .expect("read after lapse"),
+        None,
+        "an unrefreshed beacon must lapse by its TTL"
+    );
+
+    // Lifetimes outside the accepted bound are refused before any write.
+    for ttl in [
+        std::time::Duration::from_millis(999),
+        std::time::Duration::from_secs(301),
+    ] {
+        assert!(matches!(
+            catalog.refresh_relay_beacon(&first, ttl).await,
+            Err(tunnel_catalog::CatalogError::InvalidInput(_))
+        ));
+    }
+    let exists: bool = connection.exists(&key).await.expect("beacon exists");
+    assert!(!exists, "a refused lifetime must not write the beacon");
+    cleanup(&catalog).await;
+}
+
+/// E1-14: a beacon is scoped by deployment incarnation, and a catalog that
+/// cannot speak for the active incarnation reports an error -- never
+/// "absent", which is the only answer that can excuse a peer.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn e1_relay_beacon_is_incarnation_scoped_and_errors_are_not_absence() {
+    let (catalog, _fixture, namespace) = catalog().await;
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("Redis URL");
+    let beacon = relay_beacon("m7-incarnation", "node-a", "boot-1");
+    catalog
+        .refresh_relay_beacon(&beacon, std::time::Duration::from_secs(30))
+        .await
+        .expect("beacon write");
+
+    // The same handle asked about another incarnation refuses.
+    assert!(matches!(
+        catalog
+            .read_relay_beacon("other-incarnation", "node-a")
+            .await,
+        Err(tunnel_catalog::CatalogError::Conflict(_))
+    ));
+    assert!(matches!(
+        catalog
+            .refresh_relay_beacon(
+                &relay_beacon("other-incarnation", "node-a", "boot-1"),
+                std::time::Duration::from_secs(30),
+            )
+            .await,
+        Err(tunnel_catalog::CatalogError::Conflict(_))
+    ));
+
+    // A handle configured for an incarnation that is not the active one is
+    // refused by the authority itself, for reads and writes alike.
+    let inactive = RedisCatalog::connect_for_recovery(&url, &namespace, "inactive-incarnation")
+        .await
+        .expect("connect inactive-incarnation handle");
+    assert!(
+        matches!(
+            inactive
+                .read_relay_beacon("inactive-incarnation", "node-a")
+                .await,
+            Err(tunnel_catalog::CatalogError::Conflict(_))
+        ),
+        "an inactive incarnation's read must be an error, not an absent beacon"
+    );
+    assert!(matches!(
+        inactive
+            .refresh_relay_beacon(
+                &relay_beacon("inactive-incarnation", "node-a", "boot-9"),
+                std::time::Duration::from_secs(30),
+            )
+            .await,
+        Err(tunnel_catalog::CatalogError::Conflict(_))
+    ));
+    assert!(
+        !inactive
+            .clear_relay_beacon(&relay_beacon("inactive-incarnation", "node-a", "boot-1"))
+            .await
+            .expect("inactive clear result")
+    );
+    let client = redis::Client::open(url).expect("Redis client");
+    let mut connection = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("Redis connection");
+    let keys: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("tunnel-catalog:{namespace}:coord:beacon:*"))
+        .query_async(&mut connection)
+        .await
+        .expect("beacon keys");
+    assert_eq!(
+        keys,
+        vec![format!(
+            "tunnel-catalog:{namespace}:coord:beacon:m7-incarnation:node-a"
+        )],
+        "only the active incarnation's beacon may exist"
+    );
+    // The active handle still reads its own beacon.
+    assert_eq!(
+        catalog
+            .read_relay_beacon("m7-incarnation", "node-a")
+            .await
+            .expect("active read")
+            .as_deref(),
+        Some("boot-1")
+    );
+    cleanup(&catalog).await;
 }

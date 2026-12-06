@@ -5,7 +5,7 @@
 // here, in the plain objects below.
 //
 // Sources: docs/cluster.md, docs/protocol.md, docs/architecture.md,
-// docs/runtime.md, docs/http-forwarding.md.
+// docs/runtime.md, docs/http-forwarding.md, docs/embedding.md.
 //
 // Placeholders: `$in` is the relay a consumer request enters, `$own` the relay
 // that owns the device, `$new` the relay that takes over after a failure. In
@@ -25,12 +25,12 @@ const parts = {
     name: 'Public load balancer',
     is: 'The public entry to the relays. It may hand any connection to any relay; no sticky routing is needed.',
     holds: 'No Agent Uplink state.',
-    trusted: 'Reachability only. For device sockets it must pass TCP straight through, so mutual TLS ends inside the relay. Certificate headers forwarded from the internet are never trusted.',
+    trusted: 'Reachability only. For device sockets it must pass TCP straight through, so mutual TLS ends inside the relay. Certificate headers forwarded from the internet are never trusted. In the embedded deployment it terminates TLS instead, and devices prove their key in protocol.',
     lost: 'No new connections reach the relays until it returns. Sockets passing through it drop and the client reconnects with backoff.',
   },
   relay: {
     name: 'Relay',
-    is: 'A relay server. It serves public HTTPS for consumers, a mutual-TLS WebSocket listener for devices and a private HTTP/3 listener for other relays. The relay that owns a device is the only one that pairs its sockets, admits streams and coordinates rotation.',
+    is: 'A relay server, run as its own process or embedded in a Node web server. Standalone, it serves public HTTPS for consumers, a mutual-TLS WebSocket listener for devices and a private HTTP/3 listener for other relays. The relay that owns a device is the only one that pairs its sockets, admits streams and coordinates rotation.',
     holds: 'Live sockets, per-stream sequence state and bounded buffers, all in memory, plus its own private keys. It has no catalog of its own.',
     trusted: 'Service traffic. A relay terminates TLS on both legs and can read what passes through it. This is not end-to-end encryption.',
     lost: 'Its device sessions and streams end. Devices it owned reconnect and get a new owner; in-memory state is not moved to another relay. The cluster design has been exercised with three relays in local harness runs, and complete cluster acceptance is still open.',
@@ -93,14 +93,14 @@ const parts = {
   },
   'l-control': {
     name: 'Control socket',
-    is: 'The first outbound WebSocket, with mutual TLS. It carries the handshake, stream admission, cancellation, heartbeats, authorization and ownership confirmations, and rotation coordination.',
+    is: 'The first outbound WebSocket, with mutual TLS, or with a key proof in protocol where TLS ends before the relay. It carries the handshake, stream admission, cancellation, heartbeats, authorization and ownership confirmations, and rotation coordination.',
     holds: 'Small bounded control messages (32 KiB ceiling). No payloads.',
-    trusted: 'The device identity in its certificate, verified before the WebSocket upgrade.',
+    trusted: 'The device identity in its certificate, verified before the WebSocket upgrade, or proved by a signature over the relay\'s challenge before any other message is accepted.',
     lost: 'The relay stops admitting operations for that device. A reconnect starts a fresh session.',
   },
   'l-data': {
     name: 'Data socket',
-    is: 'The second outbound WebSocket, also mutual TLS, admitted only with a single-use ticket issued over the control socket. It multiplexes the payloads of every stream.',
+    is: 'The second outbound WebSocket, with the same device authentication as the control socket, admitted only with a single-use ticket issued over the control socket. It multiplexes the payloads of every stream.',
     holds: 'Binary frames with a sequence number per stream and direction. In a cluster it may be accepted by a different relay, which forwards it to the owner over the peer link.',
     trusted: 'The device certificate and the ticket together. Neither alone attaches a data socket.',
     lost: 'While the control socket is healthy the owner authorizes a replacement and resumes from retained sequence state, within a bounded number of attempts.',
@@ -239,6 +239,33 @@ const scenes = [
         text: 'TLS protects each leg, but the relay terminates it and can see service traffic. This is not end-to-end encryption, and the local allowlist still applies with a trusted relay.' },
     ],
   },
+  {
+    id: 'embedded',
+    tab: 'Embedded in Node',
+    title: 'How the relay runs inside an existing Node web server',
+    intro: 'A second way to deploy the same relay. Each relay in the diagram becomes a Node web server that loads the relay as a native addon, behind a load balancer that terminates TLS. The desktop client can be embedded in an Electron app the same way. This option has local harness evidence only.',
+    ingress: true,
+    main: [
+      { title: 'A relay inside each Node server', nodes: 'relay-a relay-b relay-c',
+        text: 'Each relay shown here is a Node web server that loads the relay as a native addon. Node keeps its HTTP server and its routes; the relay opens no public listener of its own.' },
+      { title: 'TLS ends before Node', nodes: 'lb relay-a relay-b relay-c', links: 'lb-a lb-b lb-c',
+        text: 'The load balancer or proxy terminates TLS and passes plain HTTP and WebSocket upgrades to any instance. No client certificate reaches Node or the relay, so device sockets cannot use mutual TLS in this deployment.' },
+      { title: 'One path prefix belongs to the relay', nodes: 'lb relay-$in', flow: 'lb-$in',
+        text: 'Node hands requests and upgrades under one prefix, for example /tunnel, to the relay in the same process. Everything else stays with the application\'s own routes.' },
+      { title: 'Every instance is a cluster member', nodes: 'authority redis relay-a relay-b relay-c', links: 'trust store-a store-b store-c peer-a-b peer-b-c peer-a-c',
+        text: 'Every instance runs in cluster mode: its own signed membership record, the shared Redis over TLS, and private HTTP/3 peer links over UDP between instances. The cluster rules of the first scene apply unchanged.' },
+      { title: 'The device proves its key in protocol', nodes: 'device relay-$own', flow: 'ctl-$own< ctl-$own', sockets: 'ctl',
+        text: 'On each device socket the relay sends a fresh challenge and the device signs it with its private key. The signature covers the relay hostname, the socket role and, on a data socket, its ticket, so a proof cannot be replayed or used against another host.' },
+      { title: 'Sockets may land on different instances', nodes: 'device lb relay-$in relay-$own', flow: 'peer:$in:$own',
+        text: 'The load balancer needs no sticky routing. A data socket that arrives at an instance other than the owner is carried once over the private peer link, exactly as a consumer request would be.' },
+      { title: 'Node signs the consumer in', nodes: 'consumer lb relay-$in', flow: 'pub lb-$in',
+        text: 'Node authenticates the user with its own login, then signs a token that lives about 60 seconds and that the relay\'s existing token verifier accepts. The relay still checks the grant for the named device and service itself.' },
+      { title: 'The client inside an Electron app', nodes: 'device caps', flow: 'local',
+        text: 'An Electron app loads the client as a native addon in a utility process. It dials out and reconnects by itself with the same supervisor the command-line client uses, and reports its state to the app as events.' },
+      { title: 'If an instance stops', nodes: 'relay-a relay-b relay-c authority',
+        text: 'A restarted instance is ready again only after the authority\'s next publication, up to about 20 seconds. While a member is missing from the peer mesh the other instances refuse new device sockets, until it returns or the operator removes it from the membership.' },
+    ],
+  },
 ];
 
 // Geometry. Two layouts of the same diagram: wide for roomy containers, narrow
@@ -359,7 +386,7 @@ function partsList() {
 }
 
 function render() {
-  return `<section class="ax" data-ax aria-labelledby="ax-title"><h2 id="ax-title">How it fits together</h2><p>Three flows, one diagram: how the relays share a device, how the client daemon connects, and how an agent's request reaches a local capability. This describes the documented design. The cluster profile has local harness evidence only and its acceptance is still open.</p><div class="ax-stage"><figure class="ax-figure">${svg('wide')}${svg('narrow')}<figcaption class="ax-legend">${legend.map(([kind, label]) => `<span class="ax-key"><svg class="ax-key-line ax-k-${kind}" viewBox="0 0 34 8" aria-hidden="true"><path class="ax-link-line" d="M 1 4 L 33 4"/></svg>${esc(label)}</span>`).join('')}</figcaption></figure></div><div class="ax-scenes">${scenes.map(scene).join('')}</div><details class="ax-parts"><summary>Every part of the diagram, in words</summary>${partsList()}</details></section>`;
+  return `<section class="ax" data-ax aria-labelledby="ax-title"><h2 id="ax-title">How it fits together</h2><p>Four views of one diagram: how the relays share a device, how the client daemon connects, how an agent's request reaches a local capability, and how the same relay runs embedded in a Node web server. This describes the documented design. The cluster profile and the embedded deployment have local harness evidence only and their acceptance is still open.</p><div class="ax-stage"><figure class="ax-figure">${svg('wide')}${svg('narrow')}<figcaption class="ax-legend">${legend.map(([kind, label]) => `<span class="ax-key"><svg class="ax-key-line ax-k-${kind}" viewBox="0 0 34 8" aria-hidden="true"><path class="ax-link-line" d="M 1 4 L 33 4"/></svg>${esc(label)}</span>`).join('')}</figcaption></figure></div><div class="ax-scenes">${scenes.map(scene).join('')}</div><details class="ax-parts"><summary>Every part of the diagram, in words</summary>${partsList()}</details></section>`;
 }
 
 module.exports = { render, scenes, parts };

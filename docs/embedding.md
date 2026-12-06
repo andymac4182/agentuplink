@@ -1,0 +1,202 @@
+# Embedding the relay in Node and the client in Electron
+
+Status: implemented on `embed-node-electron`; see task rows E1-01 to E1-11 in [tasks.md](tasks.md) for what is verified and by which gate. Nothing here changes the standalone `tunnel-relay` and `tunnel-client` executables or the mTLS device listener.
+
+Two native addons, built with napi-rs, carry the existing Rust code into a host process. They hold no protocol logic.
+
+| Addon | Crate | What it runs |
+|---|---|---|
+| `relay-napi` | `crates/relay-napi` | A cluster relay with no public listener, served by your Node web server |
+| `client-napi` | `crates/client-napi` | The supervised client (reconnect, backoff, rotation), dialling out by itself |
+
+## The deployment this is for
+
+- Your Node server owns the public HTTP server and its routes. The relay opens **no** public listener; Node forwards tunnel traffic into it.
+- TLS is terminated before Node (a load balancer). **No client certificate reaches Node or the relay**, so devices prove their key in protocol ([protocol.md](protocol.md#key-proof-in-protocol)).
+- Several Node instances run behind the load balancer, so **every instance runs in cluster mode**: its own private UDP peer listener and peer certificate, signed membership, the checkpoint authority, and the shared Redis over TLS, exactly as [cluster.md](cluster.md) and [authority.md](authority.md) describe for the executable. A device's control and data sockets may land on different instances; the private HTTP/3 peer path joins them.
+- The load balancer must allow WebSocket upgrades and must not buffer them. Its idle timeout must exceed 10 s: the relay sends a WebSocket Ping on every device control **and data** socket every 10 s, which is what keeps an idle device connected through it.
+
+## Relay configuration
+
+An embedded relay reads the same `ServeConfig` file as `tunnel-relay serve`, with an `[embedded]` table and without listener TLS material:
+
+```toml
+# ... oidc_*, redis_*, node_id, deployment_incarnation, [cluster], [recovery] as for serve ...
+device_tls_client_ca = "device-ca.pem"   # the authority device key proofs must chain to
+
+[embedded]
+relay_hostnames = ["app.example.com"]    # the public names devices dial; signed into every proof
+path_prefix = "/tunnel"                  # optional: where your server mounts the relay
+```
+
+`[embedded]` requires `[cluster]`, refuses `device_tls_cert_chain`, `device_tls_private_key` and the `consumer_tls_*` paths, and `tunnel-relay serve` refuses a file that has it. `tunnel-relay check-serve-config` and `tunnel-relay initialize` accept it. `relay_hostnames` comes from configuration and never from a request's `Host` header.
+
+### Limits
+
+- **Device sockets.** Device socket capacity is `2 × max_devices`, taken by a device only after its key proof verifies. Sockets still in their proof are bounded separately: 32 per relay instance, each for at most the 10 s proof deadline; one more `+keyproof` upgrade is refused `429 SOCKET_LIMIT` and the client retries with backoff. Unauthenticated sockets therefore cannot use up device capacity, but they can occupy those 32 slots: put a per-source connection limit on the load balancer or in your server, which see the client address; the relay does not ([protocol.md](protocol.md#key-proof-in-protocol)).
+- **Connections in their HTTP phase.** `max_connections` (twice `listener_max_connections`) bounds, together, handed-in streams that have not been upgraded yet and plain requests in flight; an upgraded socket no longer counts, and the pending-proof and device socket limits above take over. A plain request holds its permit from `handleRequest` until its response is complete or its consumer is gone, so a consumer that does not read its response keeps one: your server's own timeouts (`server.requestTimeout`, `headersTimeout`, socket timeouts) are what end such a connection, as the relay's listener relies on its peer or its routes to. One more request or upgrade is answered `503` `CONNECTION_LIMIT` with `Retry-After: 1`, not queued.
+- **What bounds each path.** A handed-in stream (upgrade): the connection permit until upgraded; the relay listener's request-head deadline, first-request deadline and 100-header limit, enforced by the relay's HTTP stack on the bytes you pass; one request per stream. A plain request: the same connection permit until the response is over; the same 100-header limit (more is answered `431`); no relay deadline, because the relay listener's deadlines all end when a request is dispatched and your server has already read the head, under its own limits. After dispatch, on either path and on the relay's own listeners alike, a request is bounded by the route that serves it.
+- **Control message limit.** A device key proof may be up to 28 KiB, and it arrives on a socket whose message limit is the relay's control limit (`RelayLimits::max_control_bytes`, 32 KiB by default; not a `ServeConfig` key). An embedded relay started through the library with a control limit below 28 KiB is refused at startup with a message naming both numbers.
+
+## Server: handing traffic to the relay
+
+```js
+const { EmbeddedRelay } = require('@agentuplink/relay-napi')
+const relay = await EmbeddedRelay.start('relay.toml')
+
+// Plain requests: your middleware decides the path, the relay answers.
+app.use('/tunnel', (req, res) => relay.handleRequest(req, res))
+// Only if you serve MCP over http-forward: RFC 9728 metadata lives at the origin root.
+// It is public; send it to the relay without your authentication.
+app.get('/.well-known/oauth-protected-resource/tunnel/*path', (req, res) => relay.handleRequest(req, res))
+// Upgrades: device sockets and consumer WebSockets.
+server.on('upgrade', (req, socket, head) => {
+  if (req.url.startsWith('/tunnel/')) relay.handleUpgrade(req, socket, head)
+})
+process.on('SIGTERM', async () => { server.close(); await relay.shutdown(); process.exit(0) })
+```
+
+- **Plain HTTP:** the addon is given the method, target, headers and the body as a stream; the relay's router is called as a service and the response is streamed back with backpressure both ways.
+- **The handlers do not reject for anything a client sends.** `handleRequest` and `handleUpgrade` return promises you need not catch: they settle when the exchange is over, whether it completed, the relay refused it, or the client went away. A request the relay's HTTP types cannot represent (a target, method or header that is not valid) is answered `400`, and one with more than 100 headers `431`, with code `BAD_REQUEST` and `Connection: close` by the addon; the relay never sees it. If the relay fails before answering, the client gets `502`; if it fails after the head was sent, the response is destroyed. Only a programming error (calling a handler with something that is not a request) throws.
+- **Hop-by-hop headers stay on their own connection.** On a plain request, `Connection`, `Keep-Alive`, `Transfer-Encoding`, `Upgrade`, `TE`, `Trailer`, every `Proxy-*` header and any header `Connection` nominates are not forwarded to the relay, and the same headers in the relay's answer are not passed to your consumer: your server's connection with its client is its own. An upgrade is different: its request head is passed as received.
+- **Mount the relay before anything that reads request bodies.** `handleRequest` streams the body from the request you pass. If a body parser (`express.json()` and the like) already read it to its end, there is nothing left to stream: the relay is given an **empty body**, not the parsed one, and answers accordingly. A body read only in part reaches the relay without the part already read. A request destroyed before its body ended is not forwarded; its response is destroyed.
+- **`Expect: 100-continue` is answered by Node, not by the relay.** Node's HTTP server sends `100 Continue` itself before your request handler runs, so a client that waits for it starts its upload before the relay has seen the request; the relay's early refusal (`401`, `413`) then arrives as an early answer, below. To decide first, handle the server's `checkContinue` event yourself: answer there, or call `res.writeContinue()` and then `relay.handleRequest(req, res)`.
+- **Early answers:** the relay may answer before it has read the request body (`401`, `413`). The answer is written whole, the rest of the body is read and discarded so the client's connection is not reset under it, and the relay's side is cancelled only when the client's request or response fails or closes.
+- **Refused requests and upgrades:** a plain request or an upgrade over `[embedded].max_connections` is answered `503` with `Retry-After: 1` and the relay listener's `CONNECTION_LIMIT` body; a refused upgrade also carries `Connection: close` and its socket is closed. The addon logs it at `warn`, at most one line a second with the number refused since the last line.
+- **A stopped relay:** `relay.stopped` is a promise that resolves, and never rejects, when the relay has stopped: `{ reason: 'shutdown' }` after your `shutdown()` (with `error` if that failed), or `{ reason: 'failed', error }` when the relay stopped itself because one of its tasks failed (the reason is also logged at `error`). A relay that stopped itself does not come back: take the instance out of rotation and exit so your process manager starts a new one. A relay that was never shut down is still running, and a pending `relay.stopped` keeps the process alive like any other pending work; after `shutdown()` has resolved, nothing of the addon does. From the moment it is stopping, plain requests and upgrades are answered `503` with code `RELAY_STOPPED` and `Retry-After: 1` without reaching the relay. What is still in flight when the relay has finished stopping ends with it: a request the relay had not answered is answered that `503`; a response still streaming is cut (the consumer's connection closes without the body's end, so it is not mistaken for a complete response); an upgraded socket is sent whatever the relay last wrote and is closed. Until then the relay's own ordered shutdown is what closes sessions and answers requests.
+- **Codes the embedding layer produces.** Two error codes in the relay's flat error shape come from the addon, not from the relay, and appear only in an embedded deployment: `BAD_REQUEST` (`400`, a plain request that cannot be represented; `431`, one with more than 100 headers) and `RELAY_STOPPED` (`503`, a plain request or an upgrade once the relay is stopping or has stopped). The `CONNECTION_LIMIT` body of a refused upgrade is the relay listener's own text, written by the addon. Every other code is the relay's.
+- **Known limit: header bytes outside ASCII on plain requests.** Header values cross between Node and the addon as JavaScript strings, so they are not carried byte for byte. A request header value with bytes `0x80`-`0xFF` (obs-text) reaches the relay re-encoded as UTF-8; a response header value that is not ASCII is re-encoded on the way out, and one Node cannot write is answered `502`. ASCII header values, which is everything the relay's own API uses, are unaffected, and upgraded sockets carry the request head as received.
+- **When the relay ends an upgraded stream, the socket is closed.** The relay ending its side (after a refusal, a close frame, or because it stopped) is the end of the stream: the wrapper ends the socket's write side, discards what the peer still sends, closes the socket when the peer ends its side, and destroys it after 2 s if the peer does neither. No upgraded socket is left half-open on a silent peer.
+- **An exception while writing to your response or socket** inside the wrapper ends that one exchange and is reported with `process.emitWarning` (name `RelayDeliveryWarning`, code `RELAY_DELIVERY_THREW`, the thrown value as `cause`); it does not become an uncaught exception of your process.
+- **One relay per process is the supported shape.** The wrapper itself keeps no per-process state, and two instances of it are tested side by side against a stand-in; two real relays in one process are not tested.
+- **WebSocket:** the addon returns a byte stream; the wrapper writes the request head as received and pipes the raw socket. The relay serves that stream with its own HTTP stack.
+- **One request per handed-in stream.** Your server hands a socket over because of the one upgrade request it routed. If the relay refuses that upgrade (`401`, `404`, `426`, `429`), it answers once with `Connection: close` and closes the stream; it does not keep the connection alive, and does not speak HTTP/2 on it. A further request written on the same socket is never read, so nothing reaches the relay without passing your server's own routing, authentication and limits. The stream's `max_connections` permit is released when the answer is written.
+- **Buffering:** every queue between your sockets and the relay is bounded, and a full one stops the side that fills it. Per upgraded socket the addon holds at most 768 KiB toward the socket (a 256 KiB buffer and two delivered chunks of up to 256 KiB awaiting the socket) and four socket reads (64 KiB each from Node) toward the relay; per plain request, eight body chunks toward the relay (socket reads, 64 KiB each from Node) plus the one that found the queue full, and toward the consumer the relay's first body frame plus two delivered chunks of up to 256 KiB awaiting the socket. A side that is not reading is noticed as gone only when something is next written to or read from it: a paused socket is not read, so a peer that leaves while the relay is not reading holds its buffers until the relay reads again or its next keepalive write fails. `crates/relay-napi/bench/` measures the boundary and checks that a stalled reader stalls its writer.
+- `relay.shutdown()` drains in order and releases ownership leases; call it before the process exits on a deploy. It may be called more than once and after the relay stopped: every call gets the same answer. It rejects with `the relay's shutdown failed: …` if the shutdown failed, and with `the relay had already stopped itself: <reason>` if the relay had stopped on its own before the call. Handlers called after it answer `503` as above.
+- **Restarts:** `EmbeddedRelay.start` rejects with `cluster membership bootstrap did not reach ready` while membership is not ready. That is normal for up to about 20 s after a restart: a relay keeps the membership version it had accepted fenced and is ready again only when the membership authority publishes its next round ([cluster.md](cluster.md), [authority.md](authority.md)). Retry the start, or let your process manager restart the process; do not route traffic to the instance until it resolves.
+- **Discovery at the origin root:** RFC 9728 fixes the metadata for a resource `/tunnel/v1/…/http/…` at `/.well-known/oauth-protected-resource/tunnel/v1/…/http/…`, which is outside the prefix. The relay answers that path when you hand it over, names the resource with the prefix, and its `401` challenge points there. Hand over only that path; every other root path stays yours. Set `http_forward.public_url` to your public origin when the `Host` header your server sees is not the public one.
+
+### Consumer authentication
+
+The relay is not changed. Your server authenticates the user however it already does, then signs a short-lived (about 60 s) **RS256** token the relay's ordinary OIDC verifier accepts, and replaces the caller's credentials with it before forwarding:
+
+- claims: `iss`, `aud`, `sub`, `iat`, `exp`, the `scope` for what this user may do (`echo:invoke`, for example; a token without the route's scope is refused `403`), and `tenant_id` where you scope by tenant, matching the relay's `oidc_issuer` / `oidc_audience` and the catalog's user binding;
+- the public key goes in the JWKS file `oidc_jwks_path` names on every instance; the private key stays in your server;
+- never forward the user's own cookie or bearer token to the relay.
+
+`crates/tunnel-test-harness/tests/e1_embedded_node/host.js` is a complete small example.
+
+## Client: Electron
+
+```js
+// In the utility process.
+const { startClient } = require('@agentuplink/client-napi')
+const client = startClient(
+  { profileToml, certificatePem, privateKeyPem, serverCaPem },
+  (event) => { /* ready, status, disconnected, backoff, reconnecting, reconnected, stopped */ },
+)
+client.wait().then(
+  () => process.exit(0),                       // stop() was called
+  (error) => { report(error.code); process.exit(1) },   // a terminal cause
+)
+// on the main process's request: client.stop()
+// when the system resumes from sleep or the network returns: client.reconnectNow()
+```
+
+`startClient` validates its arguments before anything runs and throws an error whose `code` is `INVALID_CONFIG` and whose message names the key, never its value: `options` must be an object; `profileToml`, `certificatePem`, `privateKeyPem` and `serverCaPem` must be non-empty strings of at most 1 048 576 characters; `reconnect` must be a boolean or absent; `onEvent` must be a function or absent; and a key that is not one of those five is refused, so a typo (`reconect`) is not silently ignored. PEM text that is not a usable credential is `CREDENTIAL_ERROR`, and a profile the client refuses is `INVALID_CONFIG`.
+
+The profile is the TOML `tunnel-client` reads, with:
+
+```toml
+[connection]
+device_auth = "key-proof"            # required behind a TLS terminator; default is "mtls"
+# proxy = "http://proxy.corp:3128"   # optional HTTP CONNECT proxy; no proxy authentication, no environment lookup
+```
+
+**What ends an embedded client, and what never does.** Terminal is reserved for what an authenticated relay stated about this device (revoked, unknown, key proof rejected, certificate refused) and for host configuration the client can prove wrong by itself. Everything else is retried, at the profile's maximum delay when it is unlikely to clear soon, with a stable `code` in every `disconnected` and `backoff` event so the application can show it:
+
+| Condition | Embedded client (`client-napi`) | `tunnel-client connect` |
+|---|---|---|
+| The endpoint's certificate does not validate against `serverCaPem`: unknown issuer, wrong name, bad signature (a captive portal, an intercepting proxy, a mis-routed address) | retried at the maximum delay, `RELAY_UNTRUSTED` | terminal `CREDENTIAL_ERROR`, exit 3 |
+| The key-proof profile is TLS 1.3 only and the terminator negotiated less | retried at the maximum delay, `TLS_VERSION_UNSUPPORTED` | terminal `PROTOCOL_ERROR`, exit 1 |
+| A frame that is not the key proof's arrives where the challenge or the acceptance belongs (something other than this relay answered) | retried, `TRANSPORT_ERROR` | retried, `TRANSPORT_ERROR` |
+| The relay refused the key proof on its merits (`DEVICE_PROOF_REJECTED`), the device is revoked or unknown, or the relay refused the device certificate | terminal `CREDENTIAL_ERROR` | terminal `CREDENTIAL_ERROR`, exit 3 |
+| The profile's proxy answers `407` (it demands authentication the profile cannot carry) | terminal `INVALID_CONFIG` | terminal `INVALID_CONFIG`, exit 2 |
+| The relay and this client do not agree on the protocol: no common major version, the subprotocol not selected, a `WELCOME` that does not decode | terminal `PROTOCOL_ERROR` | terminal `PROTOCOL_ERROR`, exit 1 |
+
+The first two rows differ because nobody attends an embedded device: an untrusted certificate or an old TLS terminator says nothing about the device, and both can be caused by the network it happens to be on. The CLI keeps its published exit statuses, which an operator or a service manager reads. A `429` or `503` answer to the upgrade that carries `Retry-After: <seconds>` is waited for at least that long, capped at 300 s.
+
+- **Credentials stay in memory.** Pass the PEM text (from the OS credential store, for example); the profile's credential paths are required by the format and are not read. No profile lock or supervisor socket is used, so run one client per device.
+- **Run it in a `utilityProcess`**, not the main process: `utilityProcess.fork(path.join(__dirname, 'tunnel-worker.js'))`, and exchange events over its message port. The client then cannot stall the UI, and a fault in it cannot take the application down.
+- **Unpack the native files.** In electron-builder set `asarUnpack` for `**/*.node` and for the `tunnel-deadman` executable; an executable cannot be spawned from inside an asar archive. Set `TUNNEL_DEADMAN_BIN` to the unpacked path (`process.resourcesPath/app.asar.unpacked/...`) before starting the client, so supervised child processes are still ended if the application dies.
+- The client supervisor is the library's (`tunnel_client::supervisor::run`), the same loop the CLI runs. A key proof the relay refused on its merits (`DEVICE_PROOF_REJECTED`) or a revoked device ends it with a terminal `CREDENTIAL_ERROR`; network loss, a relay restart, an owner failure and every other close during the key proof (a proof that did not arrive in time, for example) are retried with bounded backoff.
+- Computer-control (CUA) exports are never enabled through the addon.
+- **The addon loads only its own binary:** `client-napi.node` beside the package's `index.js`. No environment variable or option names another library.
+
+### Lifecycle
+
+- **Stopping is `stop()`, then `await wait()`, then `process.exit()`.** `stop()` asks for an ordered stop. It is idempotent: every call is the same request and returns the same promise, which resolves when the client has ended and never rejects, so two handlers reacting to the same quit are one ordered stop. `wait()` says how the client ended.
+- **`abort()` abandons.** It stops without waiting for what an ordered stop waits for: a connect attempt in flight or a live session's drain is given up, `wait()` rejects `CANCELLED`, and no `stopped` event is delivered. If the client was only waiting to reconnect there is nothing to abandon and it is `stop()`. Idempotent, valid after `stop()` (to give up on a stop that takes too long), and it returns the promise `stop()` returns.
+- **A `Client` is single-use.** Once it has ended it stays ended: `stop()`, `abort()` and `reconnectNow()` do nothing, `status()` is the last snapshot it published, and `wait()` keeps its outcome. Call `startClient` again for another; nothing of the first reaches the second.
+- **`wait()` resolves** when the client stopped because `stop()` was called, in any phase: with a live session, during a connect attempt, or while waiting to reconnect.
+- **Ordering.** Every event has been passed to `onEvent` before `wait()` (or the promise of `stop()`) settles, and none is passed afterwards. For an ordered stop the last one is `stopped`, and it is never dropped, however full the event queue is. An `async` callback has been called by then, not awaited.
+- **`reconnectNow()` after a resume or a network change.** While the client waits to reconnect (`state` is `backoff`) the call ends that wait and the next attempt starts at once. In any other state it does nothing and is not remembered, and it changes no retry counter. Call it from `powerMonitor`'s `resume` event and when a renderer reports `online`: the wait is timed by a monotonic clock that, on macOS, does not advance while the machine sleeps, so after a wake most of a long wait would still be ahead. A session that was live when the machine slept needs no call: the client ends a socket on which the relay's keepalive has stopped arriving after 25 s (`socket_receive_timeouts` in `status()` counts those) and reconnects.
+- **`wait()` rejects** when a terminal cause ended the client. The error's `code` is the cause code, the same vocabulary as the `tunnel-client` exit causes; its message is `CODE: message`. Read `code`; do not parse the message. `startClient` throws with a `code` too.
+
+  | `code` | Meaning for the host |
+  |---|---|
+  | `CREDENTIAL_ERROR` | The key proof or a certificate was refused, or the device is revoked. Re-enrol; do not restart with the same credentials. |
+  | `OWNER_BUSY` | Another client still held this device 60 s after this one started. Retried until then, because a relaunch right after a crash or a forced quit meets its own previous session: the relay keeps a dead session's owner lease for up to about 30 s. See the single-instance lock below. |
+  | `INVALID_CONFIG`, `CONFIG_ERROR` | The profile is refused, an export cannot be set up, or the proxy demands authentication. |
+  | `PROTOCOL_ERROR` | The relay and this client do not agree on the protocol. |
+  | `TRANSPORT_ERROR`, `SESSION_CLOSED`, `DEADLINE_EXCEEDED`, `AUTHORIZATION_STALE`, `RESOURCE_EXHAUSTED` | Retried while reconnect is on. Terminal only with `reconnect: false` or after the profile's `max_attempts`. |
+  | `RELAY_UNTRUSTED`, `TLS_VERSION_UNSUPPORTED` | Retried at the profile's maximum delay while reconnect is on (see the table above); the same terminal conditions. Seen in `backoff` events: show them, they usually mean the network, not the device. |
+  | `CANCELLED` | `abort()` abandoned a connect attempt or a drain, or the drain did not finish within its bound (the rotation handshake timeout plus overlap, 40 s by default). |
+  | `SUPERVISOR_FAILED` | An internal failure. |
+
+- **Keeping the returned `Client` is not required to keep the device connected.** Garbage-collecting it does not stop the client. Keep it anyway: without it nothing can call `stop()`, and only the process ending stops the device.
+- **`process.exit()` is required in a utility process.** Measured with Electron 45.6.1 on macOS: a utility process is still running 30 s after `wait()` resolved when the call is omitted. Neither the addon nor the `parentPort` listener is what keeps it: removing the `message` listener after `wait()` settled changed nothing, and a utility script with no addon and no listener at all did not exit either. Under plain Node the same client lets the process exit by itself 2 ms after `wait()` resolves (`e1_client_addon`), so the addon holds nothing once the client has ended.
+- **Handle `before-quit` in the main process.** Quitting the application ends the utility process with it: measured, the utility process exits with no `stopped` event, so the relay sees the device vanish instead of leave. Call `event.preventDefault()`, ask the utility process to `stop()`, and quit when it has exited; bound the wait and kill the utility process after it (`tests/electron-host/main.js` waits 5 s). Send every stop through one guard in the main process (the fixture's `stopInOrder`), whatever asked for it, and refuse a second `start` in the utility process without ending it: a `Client` is single-use and that process runs one.
+- **Take `app.requestSingleInstanceLock()`** before starting the client, and quit if it is refused. A second instance would start a second client for the same device identity, which the relay refuses `OWNER_BUSY` for as long as the first holds the device. The newcomer retries that refusal for its first 60 s (`backoff` events with `code` `OWNER_BUSY`), because it cannot tell a live competitor from its own previous process, whose owner lease the relay keeps for up to about 30 s after a crash or a kill; after 60 s it ends with a terminal `OWNER_BUSY`. Once a client has had a ready session, an `OWNER_BUSY` within 60 s of that session ending is retried the same way. The lock is per user-data directory.
+
+### Events
+
+- `onEvent` receives one object per supervisor event: identifiers, phases, counters and codes only.
+- **The callback must not throw.** If it does, or returns a promise that rejects, the client keeps running and later events still arrive; the error is emitted as a process warning (`process.on('warning', ...)`) with `name` `ClientEventHandlerWarning`, `code` `CLIENT_EVENT_HANDLER_THREW` and the thrown value as `cause`.
+- **The event queue is bounded.** At most `EVENT_QUEUE_CAPACITY` (128) events are held in native memory while the JavaScript thread is busy, and the client never waits for JavaScript. Past the bound events are dropped: `status` events first, then the oldest, so the newest events (the client's last state) are the ones delivered when the thread is free again. The final `stopped` event is not subject to this: it has a slot of its own. `JSON.parse(client.status()).events_dropped` counts the drops; `client.status()` is always the current state.
+- **The private key** is held in one native buffer that is wiped when the client no longer needs it. The JavaScript string you passed is not wiped (V8 owns it); drop your references to it.
+
+### Electron utilityProcess smoke
+
+`crates/tunnel-test-harness/tests/e1_electron_utility.rs` runs the addon in a real Electron `utilityProcess` (task row E1-15). It is an explicit gate, not part of `cargo test --workspace`:
+
+```sh
+(cd tests/electron-host && npm ci && node node_modules/electron/install.js)   # Electron 45.6.1; the binary is ~130 MB to download, ~260 MB unpacked
+CARGO_PROFILE_DEV_STRIP=none cargo build --locked -p client-napi
+CARGO_PROFILE_DEV_STRIP=none cargo test --locked -p tunnel-test-harness --test e1_electron_utility -- --ignored --nocapture
+```
+
+The test starts an embedded relay in its own process (memory catalog, a TLS terminator with no client authentication), then starts Electron on `tests/electron-host`: `main.js` creates no window, forks `utility.js` with `utilityProcess.fork`, and passes the profile and the generated device credentials over the message port. The test runs a copy of that directory with the client package assembled under its `node_modules`, so the fixture requires `@agentuplink/client-napi` as an application does.
+
+- **It proves**, on macOS arm64 with Electron 45.6.1: the addon from a plain `cargo build` loads by its package name in the utility process without a rebuild for Electron (N-API); the supervisor reaches `ready` by key proof; supervisor events and the status snapshot reach the main process over the message port; a consumer echo through the relay is answered by the device in the utility process; `stop()` ends the supervisor in order, the utility process exits 0, Electron quits by itself with 0, and no process of the run is left; `app.quit()` is held until the client has stopped in order; a second instance on the same user-data directory refuses to run and does not disturb the first; `status` and `stop` before `start` do not fail; a second `start` is refused and the client keeps serving; `reconnect-now` reaches the addon and does nothing to a live session; `stop` twice followed by a quit is one stop request and one ordered stop.
+- **It does not prove:** Linux or Windows; a packaged application (`asarUnpack`, `process.resourcesPath`, `TUNNEL_DEADMAN_BIN`); code signing, notarisation or the hardened runtime loading the library; reconnect, rotation or a terminal credential error under Electron (E1-10 covers those under plain Node); `powerMonitor`'s `resume` actually firing, or a real sleep (the fixture's `reconnect-now` command stands in for it); any other Electron version; a renderer or a window. `tests/electron-host` is a test fixture with Electron as its only dependency, not an example application.
+
+## Building
+
+```sh
+cargo build --release -p relay-napi -p client-napi
+# then rename the library to <name>.node beside the package's index.js.  Each package
+# loads that file and no other: no environment variable or option names a library.
+#   target/release/librelay_napi.{so,dylib}  -> crates/relay-napi/relay-napi.node
+#   target/release/libclient_napi.{so,dylib} -> crates/client-napi/client-napi.node
+```
+
+Do not strip the macOS libraries with Xcode's `strip` (Cargo does this when a profile sets `strip`, or `debug = 0` on the dev profile): on the toolchain used for local verification the stripped library was refused by the loader ("mis-aligned LINKEDIT string pool"). Build with `strip = "none"`.
+
+## Verification
+
+`crates/tunnel-test-harness/tests/e1_client_addon.rs` checks the client package's contract from plain Node with no relay (an explicit gate: `cargo build --locked -p client-napi`, then `cargo test --locked -p tunnel-test-harness --test e1_client_addon -- --ignored`): the package loads only the library beside it; a throwing callback does not stop the client; `stop()` while offline resolves `wait()` after a `stopped` event; a terminal cause rejects with its `code`; collecting an unreferenced `Client` does not stop it; a blocked JavaScript thread holds a bounded number of events; Node exits by itself once the client has ended; an untrusted relay certificate and a TLS 1.2 terminator are retried at the maximum delay under their codes; a frame that is not the key proof's is retried; `Retry-After` on a `429` or `503` is honoured; `stop()` three times is one ordered stop and `abort()` rejects `CANCELLED`; a second client starts after the first has ended; `reconnectNow()` cuts a wait short once per call and is not remembered from a connect attempt; invalid options are `INVALID_CONFIG` naming the key; the final `stopped` event is delivered before `wait()` settles while a slow callback has events being dropped; `process.exit()` during a connect attempt to a silent, blackholed or unresolvable relay ends the process promptly.
+
+The receive deadline is checked in `e1_key_proof_client.rs` (`a_path_that_goes_silent_ends_the_session_by_the_receive_deadline`): a TCP path is frozen under a live key-proof session and the session ends within 25 s as a retryable `TRANSPORT_ERROR`, counted in `socket_receive_timeouts`.
+
+`crates/tunnel-test-harness/tests/e1_embedded_node.rs` runs the whole deployment locally: Envoy terminating TLS with a 15 s idle timeout in front of three Node hosts embedding `relay-napi` in cluster mode, the real `tunnel-authority serve`, Redis behind a TLS forwarder, and a headless device through `client-napi`. See task row E1-10 for the command and its recorded result.

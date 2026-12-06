@@ -1147,6 +1147,60 @@ impl SpkiReplacementFixture {
         }
     }
 
+    /// Wait until relay A is ready **and** is not excusing relay B as absent
+    /// (E1-14): its route to B is proven, not excused.
+    ///
+    /// While nothing listens at B's endpoint and B's liveness beacon is gone,
+    /// A may become ready by excusing B after two refresh passes.  That is
+    /// not the recovery this gate is about, so readiness alone is not
+    /// accepted: every excuse A reported must have ended, either by a probe
+    /// B answered or by the excuse being withdrawn.
+    async fn wait_for_a_route_proven(&self, phase: &str, deadline: Instant) -> Result<()> {
+        let end = (Instant::now() + TRANSITION_DEADLINE).min(deadline);
+        loop {
+            let ready = matches!(
+                health_request(self.a_consumer_bind, &self.server_ca_der, "/readyz").await,
+                Ok((200, _))
+            );
+            let (entered, left) = self.slot_absent_peer_transitions("relay-a")?;
+            if ready && entered == left {
+                return Ok(());
+            }
+            if Instant::now() >= end {
+                bail!(
+                    "{phase}: relay A did not become ready with a proven route to relay B before the bounded deadline (ready={ready} excuses_entered={entered} excuses_left={left})"
+                );
+            }
+            sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// How many times `label` reported excusing a peer as absent, and how
+    /// many times it reported that excuse ending.
+    fn slot_absent_peer_transitions(&self, label: &str) -> Result<(usize, usize)> {
+        let process = &self
+            .processes
+            .iter()
+            .find(|slot| slot.label == label)
+            .ok_or_else(|| HarnessError::Process(format!("missing process slot {label}")))?
+            .process;
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&process.stdout()),
+            String::from_utf8_lossy(&process.stderr())
+        );
+        let entered = output
+            .matches("required peer is unreachable and has no liveness beacon")
+            .count();
+        let left = output
+            .matches("excused peer answered its probe again")
+            .count()
+            + output
+                .matches("required peer is unreachable but no longer confirmed absent")
+                .count();
+        Ok((entered, left))
+    }
+
     async fn echo_via_a(&self, phase: &str) -> Result<()> {
         echo_http(EchoProbe {
             consumer_bind: self.a_consumer_bind,
@@ -1683,7 +1737,9 @@ impl SpkiReplacementFixture {
                 "relay-b-replacement",
             )
             .await?;
-        self.wait_for_a_readiness(true, "replacement", deadline)
+        // Readiness alone is not the recovery: with nothing at B's endpoint
+        // and B's beacon gone, A may have become ready by excusing B.
+        self.wait_for_a_route_proven("replacement", deadline)
             .await?;
         let a_ready_after_replacement = true;
         // start_slot already required replacement B's own public readiness.
@@ -2424,6 +2480,7 @@ fn write_client_config(
         rotation: RotationConfig::default(),
         reconnect: Default::default(),
         supervisor: Default::default(),
+        connection: Default::default(),
     };
     config
         .validate()

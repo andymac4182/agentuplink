@@ -1,5 +1,39 @@
 # M7 implementation and verification
 
+## The in-process fixture gains relay liveness; stop and path-loss gates rerun (E1-26) — 2026-12-06T18:50:00+10:00
+
+Local evidence only, on branch `wk-fixture` (from `embed-node-electron` at eab93257), against the shared development Redis at `127.0.0.1:63790`. No hosted CI ran.
+
+Every `verify-m7-*`, `verify-m3-*`, `verify-m4-*` and `verify-m8-*` gate that runs on the in-process `production_cluster` fixture built each relay's `PeerRuntime` without the liveness beacon and absent-peer excuse that `tunnel-relay serve` has had since E1-14. Readiness on that fixture was therefore the pre-E1-14 rule: a stopped relay kept every survivor unready for the rest of the gate. The fixture now installs the production `RelayLiveness` in each relay, starts the beacon when the peer listener is bound, and deletes it at the end of the orderly drain, as `ClusterRelay::shutdown` does. What it models and does not model is in [testing.md](testing.md#relay-liveness-in-the-in-process-production-fixture).
+
+The fixture offers one way to stop a relay, the orderly drain, so every stop deletes the beacon. It has no hard stop; the kill path, where the beacon lapses, is not exercised in process.
+
+Gates that stop or isolate a relay, before (pristine `embed-node-electron` binary) and after, run sequentially on one machine:
+
+| Gate | What it does to a relay | Effect of liveness | Before | After |
+| --- | --- | --- | --- | --- |
+| `verify-m7-production` | stops the CLI's owner relay, then probes a survivor | **assertion extended**: unready, then both survivors excuse the stopped relay and `/readyz` is ready again, within 24 s of the stop | pass 45 s | pass 51-55 s (four runs); excused after 10.65-10.90 s |
+| `verify-m7-peer-readiness` | cuts all peer packets to the owner relay | **alive-but-unreachable, made explicit**: a second cut held 24 s with the beacon present, never excused, still unready | pass 18 s | pass 41-43 s (four runs); 0 excused samples |
+| `verify-m7-owner-loss-effect` (FP-05) | stops the owner relay under an in-flight POST | unaffected: asserts the in-flight outcome and the sibling, not survivor readiness | pass 11 s | pass 2-4 s |
+| `verify-m7-i08-rotation-faults` | stops the relay carrying the active data socket | unaffected: recovery completes before the next refresh pass; `recovered_same_session` both ways | pass 16 s | pass 10 s |
+| `verify-m3-http-forward-rotation` | cuts owner-to-ingress packets; stops the owner relay last | unaffected: both are in-flight `outcome_unknown` cases; the cut is checked never excused | pass 76 s | pass 76-81 s |
+| `verify-m3-mcp-isolation` | cuts owner-to-ingress packets; stops the owner relay last | unaffected, as above | pass 47 s | pass 40-41 s |
+| `verify-m8-acp-cluster` | cuts owner-to-ingress packets; stops the owner relay last | unaffected, as above | pass 27 s, then 1 of 3 further runs | pass in 4 of 5 runs |
+| `verify-m7-admission` | cuts owner-to-ingress packets | alive-but-unreachable; checked never excused on restore | pass 27 s | pass 26-28 s |
+| `verify-m7-ec025-handover` | cuts owner-to-ingress packets | alive-but-unreachable; checked never excused on restore | pass 26 s | pass 19-20 s |
+| `verify-m7-chaos` | cuts all peer packets to the owner relay | alive-but-unreachable; checked never excused on restore | pass 82 s | pass 79-80 s |
+| `verify-m7-side-effect`, `verify-m7-side-effect-late` | cut owner-to-ingress packets | alive-but-unreachable; checked never excused on restore | pass 19 s, 18 s | pass 12-14 s, 12-13 s |
+
+`verify-m8-acp-cluster` is red intermittently on **both** binaries with the same message, raised while the owner-loss case sets up and before it stops anything: `not_dispatched refusal outside a rotation freeze: connector phase="preparing"`, code `DEVICE_REJECTED`. Two of four runs of the pristine binary and one of five of the new one. It is not caused by this change and is not explained here.
+
+Both new assertions were shown able to fail. With the liveness reader removed from the fixture relay, `verify-m7-production` is red at `stopped relay relay-c was not excused by every survivor within 24000 ms`. With the beacon writer replaced by a task that writes nothing, `verify-m7-peer-readiness` is red at `relay relay-b excused running relay relay-a while its peer path was cut`.
+
+Holding the cut in `verify-m7-peer-readiness` while the device was still attached failed twice out of two, and not because of the excuse, which never applied. The device's data socket rides a non-owner ingress, so a 24 second cut of the owner's peer path closes its data carrier; the CLI's retained recovery then ended with `TRANSPORT_ERROR`, `retained recovery failed: recovery candidate phase deadline expired; recovery_trigger=data_reader_closed`, on its first attempt, and `connect` exited (retryable). The gate's same-session recovery echo cannot follow that. The held cut therefore runs after the device session has ended. That a cut longer than the peer liveness timeout ends a device session attached through a non-owner ingress is recorded here as observed, not as verified behaviour of any row.
+
+All 62 `production_cluster` commands were then run once on the final binary. 57 pass. `verify-m8-acp-cluster` failed in that pass with the message above. `verify-m6-ts-fid-ordering` and `verify-m4-fs-adapters-rotation` fail identically on the pristine binary on this machine (its `node` is 26.14.0, not the pinned 24.21.0), and `verify-m7-c11-diagnostics` and `verify-m7-og02-correlation` refuse to start without `C11_SOURCE_ID`; none of the four reached the fixture's liveness.
+
+Also run: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --locked -p tunnel-test-harness --lib` (436 passed, 4 ignored), the same four with `--ignored --test-threads=1` (4 passed in 207 s, two of them `forwarded_control_liveness` cases on this fixture) and `python3 scripts/test_guard_anchors.py`. Not run: `cargo test --workspace --locked`, the process matrix (`m7_deployment_failures`), and any gate outside `production_cluster` (`verify-m2*`, `verify-m7-transport`, `verify-m7-redis-tls`, `verify-m7-cluster`, the peer-frame gates), none of which use this fixture.
+
 ## Session continuation: reviews merged, four repairs integrated, six workers resumed — 2026-09-11T18:53:06+10:00
 
 M7 remains open. Branch `andymac4182/c/m7-cluster-foundations` is pushed (draft PR #12 against main); its head at this checkpoint is fc38699. PR #10 (M1) was merged into main as 3c14b71 after an independent review found no blockers; its five should-fix items are tracker rows M7-C31..C35. PR #11 (M2) is retargeted to main but deliberately not merged standalone: the review found the relay never freezes its old writer at the rotation fence and never reclaimed terminal streams, and read-only verification against d21b116 confirmed the writer freeze (M7-C36), OPEN-during-quiesce (C37), local PREPARE queue failure (C38), the 256-entry connection-history cap (C39), unbounded handler writes (C40) and the Draining/Retiring recovery mismatch (C41) still open, while STREAM_FORGET reclamation, DRAINED reply pinning and abort-reason derivation are fixed with tests. M2 lands through PR #12.

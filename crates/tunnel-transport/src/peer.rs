@@ -71,8 +71,42 @@ const CAPACITY_RELEASE_GRACE: Duration = Duration::from_millis(250);
 /// The default absolute checkout/setup deadline for one request stream.
 pub const DEFAULT_PEER_STREAM_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// The default QUIC and per-operation peer inactivity timeout.
+/// The default per-operation peer inactivity timeout, and how long an unused
+/// pooled connection is kept.
 pub const DEFAULT_PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a private peer connection may receive nothing at all before QUIC
+/// declares the peer gone (E1-23).
+///
+/// This is connection liveness, not stream quietness.  Both ends send a
+/// keep-alive every [`PEER_KEEP_ALIVE_INTERVAL`], so a healthy connection
+/// always has traffic and a stream may stay quiet for as long as its own
+/// per-operation bound ([`PeerTransportLimits::idle_timeout`]) or its
+/// caller's deadline allows.  A peer that vanished without a
+/// `CONNECTION_CLOSE` (killed process, lost host, dropped path) answers no
+/// keep-alive, and every stream on the connection fails once this much time
+/// has passed since the last packet it sent was received -- instead of after
+/// the configured stream allowance, which was 60 s by default.
+///
+/// 15 s matches the relay liveness beacon's lifetime, so a request already in
+/// flight toward a relay that has just stopped is answered in about the time
+/// the rest of the cluster takes to excuse it.  It is three keep-alive
+/// intervals: a ping and two more intervals of QUIC's own loss-probe
+/// retransmissions must all go unanswered before a connection is given up,
+/// which a healthy path with ordinary loss does not produce.
+///
+/// The value advertised is never above the configured idle timeout, so a
+/// deployment that configured a shorter one keeps that shorter detection.
+pub const PEER_LIVENESS_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How often each end of a private peer connection sends a QUIC keep-alive
+/// (a PING frame) when it has received nothing else (E1-23).
+///
+/// Both the dialling and the accepting side send them, so either end notices
+/// the other vanishing whether or not it has anything to send.  One small
+/// packet each way every 5 s per peer connection; it also keeps a NAT or
+/// stateful-firewall mapping on the private path from expiring.
+pub const PEER_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The default bounded budget for a peer connection drain and joined shutdown.
 pub const DEFAULT_PEER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -115,12 +149,25 @@ pub struct PeerTransportLimits {
     /// Long-lived streams are governed by [`Self::idle_timeout`] between
     /// transport operations.
     pub stream_timeout: Duration,
-    /// Maximum allowed inactivity between HTTP/3 operations on a stream and
-    /// the QUIC connection idle timeout advertised to the peer.
+    /// Maximum allowed inactivity between HTTP/3 operations on a stream, and
+    /// how long a pooled client connection with no stream is kept before it
+    /// is closed.
+    ///
+    /// It is not the connection liveness bound: a peer that stopped
+    /// answering is detected by QUIC keep-alive within
+    /// [`Self::effective_liveness_timeout`], which is never above this value.
     pub idle_timeout: Duration,
     /// Absolute budget used while closing a peer connection and joining its
     /// child tasks.
     pub drain_timeout: Duration,
+    /// How long a peer connection may receive nothing before QUIC declares
+    /// the peer gone; [`PEER_LIVENESS_TIMEOUT`] by default.  The value in
+    /// force is [`Self::effective_liveness_timeout`].
+    pub liveness_timeout: Duration,
+    /// How often each end sends a QUIC keep-alive;
+    /// [`PEER_KEEP_ALIVE_INTERVAL`] by default.  The value in force is
+    /// [`Self::effective_keep_alive_interval`].
+    pub keep_alive_interval: Duration,
 }
 
 impl Default for PeerTransportLimits {
@@ -137,6 +184,8 @@ impl Default for PeerTransportLimits {
             stream_timeout: DEFAULT_PEER_STREAM_TIMEOUT,
             idle_timeout: DEFAULT_PEER_IDLE_TIMEOUT,
             drain_timeout: DEFAULT_PEER_DRAIN_TIMEOUT,
+            liveness_timeout: PEER_LIVENESS_TIMEOUT,
+            keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
         }
     }
 }
@@ -155,6 +204,7 @@ impl PeerTransportLimits {
             || self.stream_timeout.is_zero()
             || self.idle_timeout.is_zero()
             || self.drain_timeout.is_zero()
+            || self.effective_keep_alive_interval().is_zero()
             || self.max_chunk_bytes > self.max_stream_body_bytes
             || self.max_stream_body_bytes > self.max_connection_body_bytes
         {
@@ -188,6 +238,8 @@ impl PeerTransportLimits {
             stream_timeout,
             idle_timeout: DEFAULT_PEER_IDLE_TIMEOUT,
             drain_timeout: DEFAULT_PEER_DRAIN_TIMEOUT,
+            liveness_timeout: PEER_LIVENESS_TIMEOUT,
+            keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
         };
         limits.validate()?;
         Ok(limits)
@@ -261,10 +313,32 @@ impl PeerTransportLimits {
         Ok(())
     }
 
+    /// How long a peer connection may receive nothing before QUIC declares
+    /// the peer gone: [`Self::liveness_timeout`], or the idle timeout when
+    /// that is shorter, so a dead peer is never detected later than the
+    /// configured idle timeout.
+    #[must_use]
+    pub fn effective_liveness_timeout(&self) -> Duration {
+        std::cmp::min(self.idle_timeout, self.liveness_timeout)
+    }
+
+    /// How often each end sends a QUIC keep-alive:
+    /// [`Self::keep_alive_interval`], or a third of
+    /// [`Self::effective_liveness_timeout`] when that is shorter, so three
+    /// intervals always fit inside the liveness timeout.
+    #[must_use]
+    pub fn effective_keep_alive_interval(&self) -> Duration {
+        std::cmp::min(
+            self.keep_alive_interval,
+            self.effective_liveness_timeout() / 3,
+        )
+    }
+
     fn quic_transport_config(&self) -> Result<Arc<quinn::TransportConfig>, PeerTransportError> {
         self.validate()?;
-        let idle_timeout = quinn::IdleTimeout::try_from(self.idle_timeout)
+        let idle_timeout = quinn::IdleTimeout::try_from(self.effective_liveness_timeout())
             .map_err(|_| PeerTransportError::InvalidLimits)?;
+        let keep_alive = self.effective_keep_alive_interval();
         let streams = quinn::VarInt::from_u64(self.max_streams_per_connection as u64)
             .map_err(|_| PeerTransportError::InvalidLimits)?;
         // `configure_quic_connection` already uses 16 for H3 control/QPACK
@@ -273,7 +347,12 @@ impl PeerTransportLimits {
         let uni_streams = quinn::VarInt::from_u32(16);
         let mut transport = quinn::TransportConfig::default();
         transport
+            // Liveness, not stream quietness: with keep-alive on both ends a
+            // healthy connection never reaches this, however quiet its
+            // streams are.  An unused pooled connection is closed by the
+            // client's own idle eviction instead (`ConnectionIdleEviction`).
             .max_idle_timeout(Some(idle_timeout))
+            .keep_alive_interval(Some(keep_alive))
             .max_concurrent_bidi_streams(streams)
             .max_concurrent_uni_streams(uni_streams);
         Ok(Arc::new(transport))
@@ -970,16 +1049,139 @@ async fn acquire_stream_permit_until(
     }
 }
 
+/// The value of a pooled connection's use counter once its idle eviction has
+/// claimed it.  No open is admitted after that.
+const CONNECTION_EVICTED: u64 = u64::MAX;
+
+/// Count one request open against a pooled connection's use counter.
+/// Returns `false` when idle eviction has already claimed the connection.
+fn record_connection_use(uses: &AtomicU64) -> bool {
+    uses.fetch_update(Ordering::AcqRel, Ordering::Acquire, |uses| {
+        (uses != CONNECTION_EVICTED).then(|| uses.saturating_add(1).min(CONNECTION_EVICTED - 1))
+    })
+    .is_ok()
+}
+
+/// What the watcher of a pooled client connection needs to close it once it
+/// has gone unused for the configured idle timeout (E1-23).
+///
+/// Before QUIC keep-alive, an unused pooled connection was closed by the
+/// QUIC idle timeout.  Keep-alive holds a healthy connection open
+/// indefinitely, so the pool's idle eviction is explicit: a connection with
+/// no request stream, on which no request has been opened for
+/// `idle_timeout`, is closed by this side.
+struct ConnectionIdleEviction {
+    /// Checkouts and opens counted on the connection;
+    /// [`CONNECTION_EVICTED`] once claimed.
+    uses: Arc<AtomicU64>,
+    /// Handles to the connection that callers currently hold.
+    handles: Arc<AtomicUsize>,
+    stream_permits: Arc<Semaphore>,
+    max_streams: usize,
+    idle_timeout: Duration,
+    phase: watch::Sender<ClientConnectionPhase>,
+}
+
+/// One observation of an unused connection: its use counter and when it was
+/// first seen with that value and no stream.
+#[derive(Clone, Copy)]
+struct IdleMark {
+    uses: u64,
+    since: Instant,
+}
+
+impl ConnectionIdleEviction {
+    /// How often the connection is sampled.  A use is therefore noticed
+    /// within one interval, and eviction happens between one and one and a
+    /// quarter idle timeouts after the last use, never earlier.
+    fn sample_interval(&self) -> Duration {
+        std::cmp::max(self.idle_timeout / 4, Duration::from_millis(1))
+    }
+
+    /// When to look at the connection next: one sample interval on, or the
+    /// instant an unused connection's idle timeout ends if that is sooner.
+    ///
+    /// It keeps sampling while a connection is marked unused.  Sleeping
+    /// straight through to the end of the idle timeout would notice a use
+    /// made in between only then, and restart the idle period from that
+    /// late sample: eviction up to two idle timeouts after the last use.
+    fn next_sample(&self, mark: Option<IdleMark>, now: Instant) -> Instant {
+        let periodic = now + self.sample_interval();
+        match mark {
+            Some(mark) => {
+                std::cmp::max(std::cmp::min(mark.since + self.idle_timeout, periodic), now)
+            }
+            None => periodic,
+        }
+    }
+
+    /// Sample the connection.  Returns `true` once it has been claimed for
+    /// eviction; the caller then closes it.
+    ///
+    /// The claim is one compare-and-swap on the use counter against the
+    /// value first seen `idle_timeout` ago with no stream and no handle out.
+    /// The pool counts a checkout on that counter before it hands the
+    /// connection out ([`ConnectionHandleLease::checkout`]), so a checkout
+    /// either lands first (the claim fails and the connection stays) or
+    /// finds the connection claimed, and the pool dials a replacement.  A
+    /// handle that was handed out is counted in `handles` until its last
+    /// clone is dropped, so it is never claimed under its holder.
+    fn claim_if_idle(&self, mark: &mut Option<IdleMark>, now: Instant) -> bool {
+        // A caller holding a handle may open on it at any moment, however
+        // long ago it was checked out: the connection is in use.
+        if self.stream_permits.available_permits() != self.max_streams
+            || self.handles.load(Ordering::Acquire) != 0
+        {
+            *mark = None;
+            return false;
+        }
+        let uses = self.uses.load(Ordering::Acquire);
+        match *mark {
+            Some(seen) if seen.uses == uses => {
+                if now.saturating_duration_since(seen.since) < self.idle_timeout {
+                    return false;
+                }
+                if self
+                    .uses
+                    .compare_exchange(
+                        uses,
+                        CONNECTION_EVICTED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    return true;
+                }
+                *mark = None;
+                false
+            }
+            _ => {
+                *mark = Some(IdleMark { uses, since: now });
+                false
+            }
+        }
+    }
+}
+
+/// Watch one peer connection for the reasons this side closes it without
+/// being asked: its peer's pin is withdrawn, or (pooled client connections
+/// only) it has gone unused for the configured idle timeout.
 fn spawn_pin_watcher(
     identity: &TlsIdentity,
     pins: &SharedPeerPins,
     connection: &quinn::Connection,
     cancel: CancellationToken,
+    idle: Option<ConnectionIdleEviction>,
 ) -> JoinHandle<()> {
     let pin = identity.spki_sha256();
     let mut updates = pins.subscribe();
     let connection = connection.clone();
     tokio::spawn(async move {
+        // An absolute instant, kept across loop iterations: pin updates
+        // must not be able to postpone the idle sample.
+        let mut mark = None;
+        let mut next_sample = idle.as_ref().map(|_| Instant::now());
         loop {
             if !updates.borrow().contains(pin) {
                 cancel.cancel();
@@ -993,9 +1195,39 @@ fn spawn_pin_watcher(
                         break;
                     }
                 }
+                _ = idle_sample_due(next_sample) => {
+                    let Some(idle) = &idle else { continue };
+                    let now = Instant::now();
+                    if !idle.claim_if_idle(&mut mark, now) {
+                        next_sample = Some(idle.next_sample(mark, now));
+                    } else {
+                        // The same order as every local close: publish the
+                        // phase, cancel, then close QUIC, without yielding.
+                        publish_client_connection_event(
+                            &idle.phase,
+                            ClientConnectionEvent::Shutdown,
+                        );
+                        cancel.cancel();
+                        connection.close(
+                            quinn::VarInt::from_u32(0),
+                            b"peer connection idle",
+                        );
+                        tracing::debug!("closed an unused pooled peer connection");
+                        break;
+                    }
+                }
             }
         }
     })
+}
+
+/// Resolve when the next idle sample is due, or never for a connection that
+/// has no idle eviction.
+async fn idle_sample_due(next_sample: Option<Instant>) {
+    match next_sample {
+        Some(next_sample) => tokio::time::sleep_until(next_sample).await,
+        None => std::future::pending().await,
+    }
 }
 
 fn configure_quic_connection(
@@ -1577,6 +1809,12 @@ pub struct PeerClientRecv {
 }
 
 impl PeerClientRecv {
+    /// The configured peer idle bound applied to each read of this stream.
+    #[must_use]
+    pub fn idle_timeout(&self) -> Duration {
+        self.idle_timeout
+    }
+
     /// Receive response headers before request-end.
     pub async fn recv_response(&mut self) -> Result<Response<()>, PeerTransportError> {
         let result = match timeout(self.idle_timeout, self.inner.recv_response()).await {
@@ -1767,6 +2005,12 @@ struct ClientConnection {
     /// ([`supervise_client_connection`]).
     joins: mpsc::Sender<JoinRequest>,
     stream_permits: Arc<Semaphore>,
+    /// Checkouts and request opens counted on this connection, shared with
+    /// its watcher's idle eviction ([`ConnectionIdleEviction`]).
+    uses: Arc<AtomicU64>,
+    /// Handles to this connection currently held by callers
+    /// ([`ConnectionHandleLease`]).
+    handles: Arc<AtomicUsize>,
     connection_bytes: Arc<AtomicUsize>,
     limits: PeerTransportLimits,
     /// Emergency and local close.  Also cancelled from outside this
@@ -2131,7 +2375,10 @@ impl ClientConnection {
             .snapshot()
             .verify(&self.identity)
             .map_err(map_probe_error)?;
-        if self.connection.close_reason().is_some() {
+        // Counted before anything else can wait: idle eviction claims the
+        // connection only if no open has been counted since it was last
+        // seen unused.
+        if !record_connection_use(&self.uses) || self.connection.close_reason().is_some() {
             return Err(PeerTransportError::Quic(
                 "peer connection is closed".to_owned(),
             ));
@@ -2408,10 +2655,57 @@ impl Drop for ClientConnection {
     }
 }
 
+/// One caller's hold on a pooled connection, shared by every clone of its
+/// [`PeerConnectionHandle`].  While any exists, idle eviction leaves the
+/// connection alone (E1-23).
+struct ConnectionHandleLease {
+    handles: Arc<AtomicUsize>,
+}
+
+impl ConnectionHandleLease {
+    /// Take a lease on a pooled connection that is about to be handed out.
+    /// `None` when idle eviction has already claimed the connection: the
+    /// caller must treat it as unusable and dial a replacement.
+    ///
+    /// The use is counted first.  Once that has succeeded a pending claim
+    /// can no longer win its compare-and-swap, and the next claim needs a
+    /// fresh idle period, by which time the handle count is visible.
+    fn checkout(uses: &AtomicU64, handles: &Arc<AtomicUsize>) -> Option<Arc<Self>> {
+        if !record_connection_use(uses) {
+            return None;
+        }
+        Some(Self::hold(handles))
+    }
+
+    /// Take a lease on a connection this caller has just dialled, which no
+    /// idle period can have elapsed on.
+    fn dialed(uses: &AtomicU64, handles: &Arc<AtomicUsize>) -> Arc<Self> {
+        let lease = Self::hold(handles);
+        let _ = record_connection_use(uses);
+        lease
+    }
+
+    fn hold(handles: &Arc<AtomicUsize>) -> Arc<Self> {
+        handles.fetch_add(1, Ordering::AcqRel);
+        Arc::new(Self {
+            handles: handles.clone(),
+        })
+    }
+}
+
+impl Drop for ConnectionHandleLease {
+    fn drop(&mut self) {
+        self.handles.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A reusable handle to one authenticated, pooled peer connection.
+///
+/// A pooled connection is not closed as unused while a handle to it exists.
 #[derive(Clone)]
 pub struct PeerConnectionHandle {
     inner: Arc<ClientConnection>,
+    _lease: Arc<ConnectionHandleLease>,
 }
 
 impl PeerConnectionHandle {
@@ -2602,7 +2896,7 @@ enum PoolCommand {
 /// The pool's answer to a checkout.
 enum Checkout {
     /// The pooled connection is usable as it is.
-    Reuse(Arc<ClientConnection>),
+    Reuse(PeerConnectionHandle),
     /// The caller holds the destination's dial turn.
     Dial {
         /// An unusable pooled connection the pool removed for this
@@ -2875,6 +3169,11 @@ impl PeerPool {
         let local_generation = local_identity
             .as_ref()
             .map_or(0, |identity| identity.generation());
+        // The lease is taken here, in the pool task, as part of deciding the
+        // connection is usable: a connection idle eviction has claimed is
+        // unusable and is replaced below, and one that is handed out is
+        // already counted as held, so it cannot be claimed before its
+        // caller opens on it.
         let usable = self
             .connections
             .get(destination)
@@ -2883,9 +3182,12 @@ impl PeerPool {
                     && !connection.cancel.is_cancelled()
                     && pins.verify(&connection.identity).is_ok()
             })
-            .cloned();
+            .and_then(|connection| {
+                ConnectionHandleLease::checkout(&connection.uses, &connection.handles)
+                    .map(|lease| (connection.clone(), lease))
+            });
         let previous = match usable {
-            Some(connection) => {
+            Some((connection, lease)) => {
                 // Same local identity: reuse.  A superseded local identity:
                 // drain the predecessor and dial with the current one -- unless
                 // the bounded drain set is full, in which case the predecessor
@@ -2893,7 +3195,10 @@ impl PeerPool {
                 if connection.local_generation >= local_generation
                     || !self.begin_rotation_drain(&connection)
                 {
-                    let _ = reply.send(Ok(Checkout::Reuse(connection)));
+                    let _ = reply.send(Ok(Checkout::Reuse(PeerConnectionHandle {
+                        inner: connection,
+                        _lease: lease,
+                    })));
                     return Served::Reused;
                 }
                 self.connections.remove(destination);
@@ -3173,7 +3478,7 @@ impl PeerClient {
             .await?
             .map_err(|_| PeerTransportError::Cancelled)??;
         let (previous, local_generation, turn) = match checkout {
-            Checkout::Reuse(connection) => return Ok(PeerConnectionHandle { inner: connection }),
+            Checkout::Reuse(handle) => return Ok(handle),
             Checkout::Dial {
                 previous,
                 local_generation,
@@ -3199,10 +3504,16 @@ impl PeerClient {
         turn: DialTurn,
         dialed: Arc<ClientConnection>,
     ) -> Result<PeerConnectionHandle, PeerTransportError> {
+        // Held before the connection is pooled, so it is never pooled
+        // without its dialler's handle counted.
+        let lease = ConnectionHandleLease::dialed(&dialed.uses, &dialed.handles);
         match turn.connected(dialed.clone()).await {
             // No pool task is left to refuse it, which only a stopped
             // runtime causes.
-            Ok(true) | Err(_) => Ok(PeerConnectionHandle { inner: dialed }),
+            Ok(true) | Err(_) => Ok(PeerConnectionHandle {
+                _lease: lease,
+                inner: dialed,
+            }),
             Ok(false) => {
                 let _ = dialed
                     .shutdown_until(Instant::now() + self.limits.drain_timeout)
@@ -3453,11 +3764,21 @@ impl PeerClient {
                 }
             }
         });
+        let uses = Arc::new(AtomicU64::new(0));
+        let handles = Arc::new(AtomicUsize::new(0));
         let pin_watcher = spawn_pin_watcher(
             &identity,
             &self.pin_provider,
             &connection,
             connection_cancel.clone(),
+            Some(ConnectionIdleEviction {
+                uses: uses.clone(),
+                handles: handles.clone(),
+                stream_permits: driver_stream_permits.clone(),
+                max_streams: self.limits.max_streams_per_connection,
+                idle_timeout: self.limits.idle_timeout,
+                phase: phase.clone(),
+            }),
         );
 
         let (joins, join_requests) = mpsc::channel(CONNECTION_JOIN_QUEUE);
@@ -3476,6 +3797,8 @@ impl PeerClient {
             dispatched_sender: OnceLock::new(),
             joins,
             stream_permits: driver_stream_permits,
+            uses,
+            handles,
             connection_bytes: Arc::new(AtomicUsize::new(0)),
             limits: self.limits.clone(),
             cancel: connection_cancel,
@@ -4766,7 +5089,10 @@ where
         .await
         .map_err(|_| PeerTransportError::Timeout)?
         .map_err(|error| PeerTransportError::H3(error.to_string()))?;
-    let pin_watcher = spawn_pin_watcher(&identity, pin_provider, &connection, cancel.clone());
+    // No idle eviction on the accepting side: the dialling side owns the
+    // pooled connection and closes it when unused, and a dialler that
+    // vanished is detected by the QUIC liveness timeout.
+    let pin_watcher = spawn_pin_watcher(&identity, pin_provider, &connection, cancel.clone(), None);
     let stream_permits = Arc::new(Semaphore::new(limits.max_streams_per_connection));
     // The cell lease is held to the end of this connection: dropping it
     // removes the entry registered here.
@@ -5510,6 +5836,133 @@ mod tests {
         drop(fourth_turn);
         observe_ended_turn(&mut pool).await;
         assert!(pool.dials.is_empty());
+    }
+
+    /// The counters of one pooled connection and its idle eviction, with no
+    /// stream out, for the E1-23 claim/checkout races.
+    fn idle_eviction_fixture(idle_timeout: Duration) -> ConnectionIdleEviction {
+        ConnectionIdleEviction {
+            uses: Arc::new(AtomicU64::new(0)),
+            handles: Arc::new(AtomicUsize::new(0)),
+            stream_permits: Arc::new(Semaphore::new(4)),
+            max_streams: 4,
+            idle_timeout,
+            phase: watch::Sender::new(ClientConnectionPhase::Live),
+        }
+    }
+
+    /// A use made early in an idle period is noticed at the next sample,
+    /// not at the end of the period: the connection is evicted between one
+    /// and one and a quarter idle timeouts after its last use, wherever in
+    /// the sampling schedule that use fell.
+    #[tokio::test]
+    async fn idle_eviction_follows_the_last_use_by_at_most_a_quarter_more() {
+        let idle = Duration::from_secs(60);
+        for tenths in 0..=30_u32 {
+            let eviction = idle_eviction_fixture(idle);
+            let start = Instant::now();
+            let last_use = start + idle * tenths / 10 + Duration::from_millis(1);
+            let mut used = false;
+            let mut mark = None;
+            let mut now = start;
+            let claimed_at = loop {
+                if !used && now >= last_use {
+                    assert!(record_connection_use(&eviction.uses));
+                    used = true;
+                }
+                if eviction.claim_if_idle(&mut mark, now) {
+                    break now;
+                }
+                let next = eviction.next_sample(mark, now);
+                assert!(next > now, "the sampling schedule stalled");
+                // A use between two samples happens before the later one.
+                now = next;
+                assert!(now < start + idle * 10, "never evicted");
+            };
+            if used {
+                let after = claimed_at.duration_since(last_use);
+                assert!(
+                    after >= idle - Duration::from_millis(1) && after <= idle * 5 / 4,
+                    "use at {tenths}/10 idle: evicted {after:?} after the last use"
+                );
+            }
+        }
+    }
+
+    /// A checkout served after idle eviction has claimed the connection --
+    /// between the claim and the close that follows it -- is told the
+    /// connection is unusable, so the pool dials a replacement instead of
+    /// handing out a connection that is about to close.
+    #[tokio::test]
+    async fn checkout_after_an_idle_claim_finds_the_connection_unusable() {
+        let idle = Duration::from_secs(60);
+        let eviction = idle_eviction_fixture(idle);
+        let start = Instant::now();
+        let mut mark = None;
+        assert!(!eviction.claim_if_idle(&mut mark, start));
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle / 2));
+        assert!(eviction.claim_if_idle(&mut mark, start + idle));
+        assert!(
+            ConnectionHandleLease::checkout(&eviction.uses, &eviction.handles).is_none(),
+            "a claimed connection was handed out"
+        );
+        assert_eq!(eviction.handles.load(Ordering::Acquire), 0);
+    }
+
+    /// A checkout served just before the idle period ends counts as a use:
+    /// the pending claim loses, and the connection is not claimed again
+    /// before a whole new idle period has passed since it was seen unused.
+    #[tokio::test]
+    async fn checkout_before_an_idle_claim_restarts_the_idle_period() {
+        let idle = Duration::from_secs(60);
+        let eviction = idle_eviction_fixture(idle);
+        let start = Instant::now();
+        let mut mark = None;
+        assert!(!eviction.claim_if_idle(&mut mark, start));
+        let lease = ConnectionHandleLease::checkout(&eviction.uses, &eviction.handles)
+            .expect("an unclaimed connection is handed out");
+        // The handle is dropped at once, without an open: the checkout
+        // alone must have restarted the idle period.
+        drop(lease);
+        assert!(
+            !eviction.claim_if_idle(&mut mark, start + idle),
+            "a connection checked out during the idle period was claimed"
+        );
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle + idle / 2));
+        assert!(eviction.claim_if_idle(&mut mark, start + idle * 2));
+    }
+
+    /// A handle held for many idle periods without an open keeps its
+    /// connection: it is never claimed under its holder, and an open on it
+    /// is still admitted.  Once the last clone is dropped the idle period
+    /// starts over.
+    #[tokio::test]
+    async fn held_handle_is_never_claimed_however_long_it_is_held() {
+        let idle = Duration::from_secs(60);
+        let eviction = idle_eviction_fixture(idle);
+        let start = Instant::now();
+        let mut mark = None;
+        assert!(!eviction.claim_if_idle(&mut mark, start));
+        let lease = ConnectionHandleLease::checkout(&eviction.uses, &eviction.handles)
+            .expect("an unclaimed connection is handed out");
+        let clone = lease.clone();
+        for periods in 1..=5 {
+            assert!(
+                !eviction.claim_if_idle(&mut mark, start + idle * periods),
+                "a held connection was claimed after {periods} idle periods"
+            );
+        }
+        drop(lease);
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle * 6));
+        assert!(
+            record_connection_use(&eviction.uses),
+            "open on a held handle"
+        );
+        drop(clone);
+        assert_eq!(eviction.handles.load(Ordering::Acquire), 0);
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle * 7));
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle * 7 + idle / 2));
+        assert!(eviction.claim_if_idle(&mut mark, start + idle * 8));
     }
 
     #[tokio::test]

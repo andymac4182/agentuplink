@@ -12,11 +12,14 @@
 //!
 //! Peer reachability is the one prerequisite whose documented startup contract
 //! is not "exit with a typed diagnostic".  A relay whose signed membership
-//! names a peer it cannot reach must stay alive and observably live, fail
-//! readiness closed, and then converge to ready when that peer appears, with
-//! no restart: requiring an exit there would make two relays booting together
-//! deadlock on each other.  `Fault::UnreachablePeer` asserts that contract at
-//! process level instead of the exit-and-release flow the other faults use.
+//! names a peer it cannot reach must stay alive and observably live and fail
+//! readiness closed for as long as that peer's liveness beacon is present;
+//! requiring an exit there would make two relays booting together deadlock on
+//! each other.  Once the beacon is gone the peer is excused and the same
+//! process is ready without it (E1-14), and when the peer appears its route
+//! is proven again, with no restart.  `Fault::UnreachablePeer` asserts that
+//! contract at process level instead of the exit-and-release flow the other
+//! faults use.
 
 // The harness library is Unix-only (see `src/entry.rs`).
 #![cfg(unix)]
@@ -33,7 +36,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use http::{Method, Request, Response};
 use tokio::{task::JoinHandle, time::sleep};
 use tokio_util::sync::CancellationToken;
-use tunnel_catalog::{RedisCatalog, RedisMembershipPublisher};
+use tunnel_catalog::{Catalog, RedisCatalog, RedisMembershipPublisher, RelayBeacon};
 use tunnel_test_harness::cluster_fixture::TestMembershipAuthority;
 use tunnel_test_harness::{
     ClusterFixture, FixturePki, HarnessError, ManagedProcess, OidcFixture, ProcessSpec, Result,
@@ -63,6 +66,22 @@ const PEER_HEALTH_PATH: &str = "/internal/v1/health";
 /// two-second reconcile ticks, so a readiness that flips without the peer is
 /// observed rather than missed.
 const UNREADY_OBSERVATION: Duration = Duration::from_secs(6);
+/// How long the unreachable-peer relay must stay unready, measured from its
+/// start, while the unreachable peer's liveness beacon is present.  Longer
+/// than [`ABSENT_PEER_EXCUSE_BOUND`], so the beacon is what holds it.
+const PEER_ALIVE_OBSERVATION: Duration = Duration::from_secs(24);
+/// How soon after the beacon is removed the relay must be ready without its
+/// peer: two refresh passes, each a 2 s tick (this fixture's reconcile
+/// interval) plus a probe of up to 5 s, with margin.
+const ABSENT_PEER_EXCUSE_BOUND: Duration = Duration::from_secs(20);
+/// How soon after the peer starts answering the relay must report its route
+/// proven again: one refresh pass with margin.
+const PEER_RETURN_BOUND: Duration = Duration::from_secs(15);
+/// Lifetime of the fixture's beacon for the unreachable peer; it must cover
+/// [`PEER_ALIVE_OBSERVATION`] without a refresh.
+const PEER_BEACON_TTL: Duration = Duration::from_secs(120);
+const EXCUSED_DIAGNOSTIC: &str = "required peer is unreachable and has no liveness beacon";
+const RETURNED_DIAGNOSTIC: &str = "excused peer answered its probe again";
 
 #[tokio::test]
 #[ignore = "requires TEST_REDIS_URL and the root-built relay binary"]
@@ -266,6 +285,7 @@ struct ProcessFixture {
     relay_redis_url: String,
     namespace: String,
     node_id: String,
+    deployment_incarnation: String,
     checkpoint_endpoint: String,
     peer_chain_path: PathBuf,
     server_chain_path: PathBuf,
@@ -469,6 +489,20 @@ async fn run_unreachable_peer_case(fixture: ProcessFixture) -> Result<()> {
         .await;
     }
 
+    // The unreachable peer is *running* as far as shared evidence goes: its
+    // liveness beacon is present before this relay starts.
+    if let Err(error) = fixture
+        .catalog
+        .refresh_relay_beacon(&absent_peer_beacon(&fixture), PEER_BEACON_TTL)
+        .await
+    {
+        return cleanup_failed_fixture(
+            fixture,
+            HarnessError::Process(format!("publishing the unreachable peer's beacon: {error}")),
+        )
+        .await;
+    }
+
     let mut process = match ManagedProcess::spawn(
         format!("m7-bootstrap-failure-{}", fault.name()),
         common::relay_serve_process_spec(&fixture.relay_binary)
@@ -481,9 +515,15 @@ async fn run_unreachable_peer_case(fixture: ProcessFixture) -> Result<()> {
         Err(error) => return cleanup_failed_fixture(fixture, error).await,
     };
     let started_pid = process.id();
+    let spawned_at = Instant::now();
 
     // Phase one: liveness observable, readiness closed, for the whole window.
-    if let Err(error) = hold_unready_while_peer_is_absent(&mut process, &fixture).await {
+    // The unreachable peer's liveness beacon is present throughout (published
+    // before the relay started), so it is a peer that is running but cannot
+    // be reached, which is never excused (E1-14).
+    if let Err(error) =
+        hold_unready_while_peer_is_unreachable(&mut process, &fixture, UNREADY_OBSERVATION).await
+    {
         return fail_running_case(fixture, process, error).await;
     }
 
@@ -493,8 +533,84 @@ async fn run_unreachable_peer_case(fixture: ProcessFixture) -> Result<()> {
         return fail_running_case(fixture, process, error).await;
     }
 
+    // Phase two, continued: the relay stays unready for as long as the
+    // unreachable peer's beacon is present -- well past the time the excuse
+    // below takes once the beacon is gone.
+    let remaining = PEER_ALIVE_OBSERVATION.saturating_sub(spawned_at.elapsed());
+    if let Err(error) =
+        hold_unready_while_peer_is_unreachable(&mut process, &fixture, remaining).await
+    {
+        return fail_running_case(fixture, process, error).await;
+    }
+
+    // Phase two, E1-14: the peer's beacon is removed while its endpoint is
+    // still not listening.  Shared evidence now says the peer is gone, and
+    // after two confirming refresh passes the same process is ready without
+    // it.
+    let beacon = absent_peer_beacon(&fixture);
+    match fixture.catalog.clear_relay_beacon(&beacon).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return fail_running_case(
+                fixture,
+                process,
+                HarnessError::Process("the unreachable peer's beacon was not present".into()),
+            )
+            .await;
+        }
+        Err(error) => {
+            return fail_running_case(
+                fixture,
+                process,
+                HarnessError::Process(format!("removing the unreachable peer's beacon: {error}")),
+            )
+            .await;
+        }
+    }
+    let beacon_removed_at = Instant::now();
+    let excused = wait_for_ready(&mut process, fixture.consumer_bind, &fixture.server_ca_der).await;
+    let excused_after = beacon_removed_at.elapsed();
+    if let Err(error) = excused {
+        return fail_running_case(
+            fixture,
+            process,
+            HarnessError::Process(format!(
+                "{} did not become ready after its unreachable peer's beacon was removed: {error}",
+                fault.name()
+            )),
+        )
+        .await;
+    }
+    let stderr = String::from_utf8_lossy(&process.stderr()).into_owned();
+    if excused_after > ABSENT_PEER_EXCUSE_BOUND
+        || excused_after >= PEER_ALIVE_OBSERVATION
+        || !stderr.contains(EXCUSED_DIAGNOSTIC)
+    {
+        return fail_running_case(
+            fixture,
+            process,
+            HarnessError::Process(format!(
+                "{} was not excused as documented: ready {excused_after:?} after the beacon was removed (bound {ABSENT_PEER_EXCUSE_BOUND:?}), excuse diagnostic present={}",
+                fault.name(),
+                stderr.contains(EXCUSED_DIAGNOSTIC)
+            )),
+        )
+        .await;
+    }
+    if stderr.contains(RETURNED_DIAGNOSTIC) {
+        return fail_running_case(
+            fixture,
+            process,
+            HarnessError::Process(
+                "the relay reported the peer's return before the peer was started".into(),
+            ),
+        )
+        .await;
+    }
+
     // Phase three: the advertised peer starts answering its authenticated
-    // probe.  Nothing about the relay process changes.
+    // probe.  Nothing about the relay process changes.  The excused route
+    // becomes a proven one again, which the relay reports by node identifier.
     let material = match fixture.peer_recovery.clone() {
         Some(material) => material,
         None => {
@@ -513,11 +629,11 @@ async fn run_unreachable_peer_case(fixture: ProcessFixture) -> Result<()> {
         Err(error) => return fail_running_case(fixture, process, error).await,
     };
 
-    let converged = wait_for_ready(&mut process, fixture.consumer_bind, &fixture.server_ca_der)
+    let converged = wait_for_peer_return(&mut process, &fixture)
         .await
         .map_err(|error| {
             HarnessError::Process(format!(
-                "{} did not become ready after its peer became reachable: {error}",
+                "{} did not prove its peer route after the peer became reachable: {error}",
                 fault.name()
             ))
         });
@@ -559,13 +675,56 @@ async fn run_unreachable_peer_case(fixture: ProcessFixture) -> Result<()> {
     finish_running_case(fixture, fault).await
 }
 
-/// Hold the relay at fail-closed readiness for the observation window,
-/// asserting on every poll that it is alive, live, and unready.
-async fn hold_unready_while_peer_is_absent(
+/// The liveness beacon the fixture keeps for the unreachable peer.
+fn absent_peer_beacon(fixture: &ProcessFixture) -> RelayBeacon {
+    RelayBeacon {
+        deployment_incarnation: fixture.deployment_incarnation.clone(),
+        node_id: "relay-b".to_owned(),
+        boot_id: "m7-fault-unreachable-peer-boot".to_owned(),
+    }
+}
+
+/// Wait until the relay reports that the excused peer answered its probe
+/// again, while it stays ready throughout.
+async fn wait_for_peer_return(
     process: &mut ManagedProcess,
     fixture: &ProcessFixture,
 ) -> Result<()> {
-    let deadline = Instant::now() + UNREADY_OBSERVATION;
+    let deadline = Instant::now() + PEER_RETURN_BOUND;
+    loop {
+        if let Some(status) = process.try_wait()? {
+            return Err(HarnessError::Process(format!(
+                "relay exited {status} while its peer returned"
+            )));
+        }
+        let ready =
+            health_request(fixture.consumer_bind, &fixture.server_ca_der, "/readyz").await?;
+        if ready != (200, br#"{"status":"ready"}"#.to_vec()) {
+            return Err(HarnessError::Process(format!(
+                "relay left readiness while its excused peer returned: status={}",
+                ready.0
+            )));
+        }
+        if String::from_utf8_lossy(&process.stderr()).contains(RETURNED_DIAGNOSTIC) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(HarnessError::Timeout(format!(
+                "the relay did not report its peer's return within {PEER_RETURN_BOUND:?}"
+            )));
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Hold the relay at fail-closed readiness for the observation window,
+/// asserting on every poll that it is alive, live, and unready.
+async fn hold_unready_while_peer_is_unreachable(
+    process: &mut ManagedProcess,
+    fixture: &ProcessFixture,
+    observation: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + observation;
     let mut live_observations = 0_usize;
     loop {
         if let Some(status) = process.try_wait()? {
@@ -1129,6 +1288,7 @@ async fn create_fixture(fault: Fault) -> Result<ProcessFixture> {
         relay_redis_url,
         namespace,
         node_id,
+        deployment_incarnation,
         checkpoint_endpoint,
         peer_chain_path,
         server_chain_path,

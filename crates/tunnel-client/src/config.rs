@@ -51,6 +51,12 @@ pub struct RuntimeConfig {
     pub reconnect: ReconnectConfig,
     /// The local supervisor status IPC endpoint (M6-06).
     pub supervisor: SupervisorConfig,
+    /// `[connection]`: how the device proves its key and whether it dials
+    /// through an HTTP proxy (task row E1-06).  The default is the mTLS
+    /// profile with a direct connection, and is not written to a serialized
+    /// profile.
+    #[serde(skip_serializing_if = "ConnectionConfig::is_default")]
+    pub connection: ConnectionConfig,
 }
 
 impl<'de> Deserialize<'de> for RuntimeConfig {
@@ -132,6 +138,7 @@ impl RuntimeConfig {
         }
 
         self.credentials.validate()?;
+        self.connection.proxy_address()?;
         self.limits.validate()?;
         self.rotation
             .validate()
@@ -335,7 +342,78 @@ impl Default for RuntimeConfig {
             rotation: RotationConfig::default(),
             reconnect: ReconnectConfig::default(),
             supervisor: SupervisorConfig::default(),
+            connection: ConnectionConfig::default(),
         }
+    }
+}
+
+/// Where the device proves possession of its private key.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DeviceAuth {
+    /// In the TLS handshake, as a client certificate.  The relay's own device
+    /// listener requires this.
+    #[default]
+    #[serde(rename = "mtls")]
+    Mtls,
+    /// In the protocol, after the WebSocket upgrade: the device signs the
+    /// relay's single-use challenge.  For a relay behind a TLS-terminating
+    /// proxy, which a client certificate cannot reach.  The TLS handshake
+    /// then presents no client certificate.
+    #[serde(rename = "key-proof")]
+    KeyProof,
+}
+
+/// `[connection]`: the device's authentication profile and optional proxy.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConnectionConfig {
+    /// `"mtls"` (default) or `"key-proof"`.
+    pub device_auth: DeviceAuth,
+    /// An HTTP proxy to reach the relay through, `http://host:port`.  The
+    /// client sends `CONNECT` and runs TLS to the relay inside the tunnel, so
+    /// the proxy sees only the relay's host name and port.  Proxy
+    /// authentication is not supported, and no environment variable is read:
+    /// the proxy is used only when it is named here.
+    pub proxy: Option<String>,
+}
+
+impl ConnectionConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The proxy's host and port, when one is configured.
+    ///
+    /// # Errors
+    /// A proxy URL that is not `http://host:port` with nothing else.
+    pub fn proxy_address(&self) -> Result<Option<(String, u16)>, RuntimeConfigError> {
+        let Some(proxy) = &self.proxy else {
+            return Ok(None);
+        };
+        let invalid = || {
+            RuntimeConfigError::Invalid(
+                "connection.proxy must be http://host:port with no credentials, path, query or fragment",
+            )
+        };
+        let url = Url::parse(proxy).map_err(|_| invalid())?;
+        if url.scheme() != "http"
+            || url.username() != ""
+            || url.password().is_some()
+            || !matches!(url.path(), "" | "/")
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        let host = url.host_str().ok_or_else(invalid)?;
+        // `Url` brackets an IPv6 literal; a socket address wants it bare.
+        let host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned();
+        // `http://host` has an implied port 80, which `port()` hides.
+        let port = url.port_or_known_default().ok_or_else(invalid)?;
+        Ok(Some((host, port)))
     }
 }
 
@@ -789,6 +867,8 @@ struct RawRuntimeConfig {
     reconnect: ReconnectConfig,
     #[serde(default)]
     supervisor: SupervisorConfig,
+    #[serde(default)]
+    connection: ConnectionConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -856,6 +936,7 @@ impl TryFrom<RawRuntimeConfig> for RuntimeConfig {
             rotation: raw.rotation,
             reconnect: raw.reconnect,
             supervisor: raw.supervisor,
+            connection: raw.connection,
         })
     }
 }

@@ -7,6 +7,7 @@
 
 pub mod control;
 pub mod control_journal;
+pub mod device_proof;
 pub mod frame;
 pub mod open_refusal;
 pub mod owner_fencing;

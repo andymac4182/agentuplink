@@ -387,6 +387,49 @@ matrix count is unchanged.
 
 - **M7-C217** (verified local; hosted M7 green on PR #241 run 36359568039, job 108733924828 at `80f45237` -- PR-run evidence, not main): the partial-response I08 gate now exchanges one witnessed, checksummed record between consecutive rotations while the owner shows no attempt, so M2-06's strict fence-advance check measures the product rather than whether the concurrent burst's first request beat the next freeze (hosted run 36354897882 `relay 4->4 connector 2->4`). A later fence below a witnessed sequence is named as a product reset; for this gate those witness bounds imply and shadow M2-06's strict-advance check, which still binds the synthetic gate. Harness defect; the relay fenced and sequenced correctly.
 
+## Absent-peer readiness task row (E1-14)
+
+This row is tracked in [tasks.md](tasks.md). It extends FP-10/EC-010/EC-011
+(route reachability is part of readiness, M7-C20) and EC-023 (owner death). It
+is a task row, not a new matrix row, and the 98-row matrix count is unchanged.
+The design is in
+[cluster.md](cluster.md#relay-liveness-beacon-and-the-absent-peer-excuse).
+Evidence is local only (macOS arm64, Redis 127.0.0.1:63790); no hosted run.
+Completed at: 2026-12-06T13:19:06+10:00 (local).
+
+That timestamp covers the edge cases listed here; the task row E1-14 in
+[tasks.md](tasks.md) was completed at 2026-12-06T16:35:19+10:00 after every
+real-process gate was rerun. Added 2026-12-06 (local): a request toward an excused peer is answered
+at once without dialling (`peer_absent`), and a member that has never started
+is excused like a stopped one.
+
+- **Dead peer excused.** A relay stopped hard is excused by its peers once its
+  liveness beacon has lapsed and two consecutive refresh passes confirm it;
+  the survivors are ready again without a restart or an inventory change and
+  admit a fresh device session. Real processes: `e1_embedded_node` case 5
+  (owner host killed with `kill -KILL`; survivors unready 5.9 s after the
+  kill, ready again 21.0 s after it with the host still down, fresh device
+  session on a survivor at 28.6 s). Real mTLS/H3 probe with a stopped
+  listener: `e1_14_stopped_peer_is_excused_only_while_its_beacon_is_gone`.
+- **Alive but unreachable is not excused.** A peer whose beacon is present is
+  never excused while its probe fails, and a peer that answers (GOAWAY, a
+  refusal) is never excused. Real mTLS/H3 probe, memory beacon store:
+  `e1_14_stopped_peer_is_excused_only_while_its_beacon_is_gone`,
+  `e1_14_peer_that_refuses_the_probe_is_not_excused_while_its_beacon_is_live`,
+  `e1_14_silent_peer_without_a_beacon_is_excused_after_two_passes_and_restored`.
+  Not exercised with three real relay processes and a blocked UDP path.
+- **Redis read failure is not excused.** A failed or hung beacon read is
+  counted, bounded by its 2 s deadline, contributes no confirmation and ends an
+  excuse: `e1_14_failed_or_hung_beacon_read_never_excuses`; an error from the
+  store (wrong incarnation, lost authority) is never "absent":
+  `e1_relay_beacon_is_incarnation_scoped_and_errors_are_not_absence` (real
+  Redis).
+- **Returning peer.** A successful probe makes an excused route `reachable`
+  with its proof; a reappearing beacon with a still-failing probe makes it
+  required on that pass. `e1_embedded_node` case 5 (killed host restarted; all
+  three relays ready and serving the device) and
+  `e1_14_a_successful_probe_restores_an_absent_route_to_reachable`.
+
 ## M7 completion rule
 
 The matrix is complete only when every applicable row has a concrete test or
@@ -512,3 +555,4 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-09-28T04:51:48+10:00: Task-row links M7-C188 and M7-C189 added and verified local (first completions): the chaos fixture's re-signer no longer reuses a record version after an ambiguous publish, and the membership publisher reports a lost reply as `WriteOutcomeUnknown` (EC-014 coverage extended to membership publication). The matrix count and row statuses are unchanged; completions are recorded in [tasks.md](tasks.md#completion-history).
 - 2026-09-28T09:40:48+10:00: Task-row link M7-C217 added and verified local (first completion): the partial-response I08 gate witnesses one record exchange between consecutive rotations, so M2-06's strict fence-advance check no longer depends on the concurrent burst beating the next freeze (hosted run 36354897882). Extends EC-042 and EC-039; the matrix count and row statuses are unchanged; completions are recorded in [tasks.md](tasks.md#completion-history).
 - 2026-09-28T10:37:10+10:00: M7-C217 re-verified with new scope after the Opus review of #241 (bounded re-sample when the next attempt begins after the exchange; witness bounds documented as shadowing M2-06's strict-advance check for the partial gate); hosted M7 green on PR run 36359568039 at `80f45237` (PR-run evidence, not main). The matrix count and row statuses are unchanged; completions are recorded in [tasks.md](tasks.md#completion-history).
+- 2026-12-06T13:19:06+10:00: Task-row link E1-14 added and verified local (first completion): a required peer route whose liveness beacon is absent on two consecutive successful reads is excused from readiness; a present beacon, a failed read and any answer from the peer fail closed. Local evidence only (`e1_embedded_node` case 5 with a real `kill -KILL`, the `e1_14_*` relay tests and the `e1_relay_beacon_*` Redis tests). Extends FP-10/EC-010/EC-011 and EC-023; the matrix count and row statuses are unchanged; completions are recorded in [tasks.md](tasks.md#completion-history).

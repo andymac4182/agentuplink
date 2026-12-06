@@ -8,7 +8,6 @@ use tunnel_protocol::{
     AuthorizationConfirmed, AuthorizationInvalidated, ControlError, ControlMessage, DataReady,
     Frame, FrameError, Open, OwnerFence, Rejected, Welcome, decode_control, encode_control,
 };
-use uuid::Uuid;
 
 /// Maximum consumer/device payload in the M1 echo profile.
 pub const MAX_BODY_BYTES: usize = tunnel_protocol::MAX_PAYLOAD_LEN;
@@ -40,11 +39,33 @@ pub const OWNER_FENCING_FEATURE: &str = "owner-fencing-v1";
 /// M3-16: the connector understands `PRINCIPAL_SESSIONS_END`.
 pub const PRINCIPAL_SESSIONS_END_FEATURE: &str = "principal-sessions-end-v1";
 
+/// Bytes of system randomness in one [`random_token`].
+pub const RANDOM_TOKEN_BYTES: usize = 32;
+
+/// The relay's TLS crypto provider's random source, which is the operating
+/// system's generator.  Resolved once: building a provider allocates its
+/// cipher-suite tables, and tokens are minted per message.
+static SYSTEM_RANDOM: std::sync::LazyLock<&'static dyn rustls::crypto::SecureRandom> =
+    std::sync::LazyLock::new(|| rustls::crypto::ring::default_provider().secure_random);
+
+/// A fresh opaque token: [`RANDOM_TOKEN_BYTES`] bytes from the operating
+/// system's generator, as 43 characters of unpadded URL-safe base64.
+///
+/// Attachment tickets are bearer secrets and are minted here, so every byte
+/// is random (task row E1-24).  The token used to be two version-4 UUIDs,
+/// which fix six bits in every sixteen bytes: 244 random bits in the same 43
+/// characters.  The length, alphabet and wire form are unchanged.
+///
+/// # Panics
+/// When the operating system's generator fails.  `Uuid::new_v4`, which this
+/// replaces, panicked on the same failure; a relay that cannot draw
+/// randomness cannot mint a ticket or an identifier that is safe to use.
+#[must_use]
 pub fn random_token() -> String {
-    let mut bytes = [0_u8; 32];
-    for chunk in bytes.chunks_exact_mut(16) {
-        chunk.copy_from_slice(Uuid::new_v4().as_bytes());
-    }
+    let mut bytes = [0_u8; RANDOM_TOKEN_BYTES];
+    SYSTEM_RANDOM
+        .fill(&mut bytes)
+        .expect("the operating system's random generator failed");
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
@@ -259,6 +280,49 @@ mod tests {
         ControlMessage, Frame,
         sequence::{Direction, StreamState},
     };
+
+    /// Task row E1-24.  The token keeps its wire form -- 43 characters of
+    /// unpadded URL-safe base64 -- and is filled from the system generator.
+    #[test]
+    fn a_random_token_keeps_its_wire_form_and_two_are_never_equal() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let first = super::random_token();
+        let second = super::random_token();
+        assert_ne!(first, second, "two tokens differ");
+        for token in [&first, &second] {
+            assert_eq!(token.len(), 43, "32 bytes are 43 unpadded characters");
+            assert!(
+                token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
+                "unpadded URL-safe base64 only: {token}"
+            );
+            let bytes = URL_SAFE_NO_PAD.decode(token).expect("the token decodes");
+            assert_eq!(bytes.len(), super::RANDOM_TOKEN_BYTES);
+        }
+    }
+
+    /// Every bit is drawn, including the six a version-4 UUID fixes in each
+    /// sixteen bytes.  Sixty-four tokens that all carry the version nibble
+    /// and the variant bits in both halves would be a 2^-768 coincidence, so
+    /// this fails for a token assembled from UUIDs and for nothing else.
+    #[test]
+    fn a_random_token_has_no_fixed_uuid_bits() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let uuid_shaped = |half: &[u8]| half[6] >> 4 == 4 && half[8] >> 6 == 0b10;
+        let all_uuid_shaped = (0..64).all(|_| {
+            let bytes = URL_SAFE_NO_PAD
+                .decode(super::random_token())
+                .expect("the token decodes");
+            bytes.chunks_exact(16).all(uuid_shaped)
+        });
+        assert!(
+            !all_uuid_shaped,
+            "every token carried version-4 UUID bits in both halves"
+        );
+    }
 
     fn open_for(operation: &'static str) -> tunnel_protocol::Open {
         let ControlMessage::Open(open) = open(OpenRequest {

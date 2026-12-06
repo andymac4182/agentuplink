@@ -253,6 +253,9 @@ enum DurableSetClass {
     GrantsDevice { tenant: String, device: String },
 }
 
+/// The identifier bound of a relay boot identifier (the beacon's value).
+const MAX_RELAY_BEACON_VALUE_BYTES: usize = 128;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DurableStringClass {
     Fingerprint { fingerprint: String },
@@ -272,6 +275,15 @@ enum EphemeralHashClass {
         device: String,
         digest: String,
     },
+}
+
+/// Ephemeral string keys.  They are never bound to a recovery approval and
+/// never restored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EphemeralStringClass {
+    /// A relay process's liveness beacon (task row E1-14): availability
+    /// evidence only, holding the writer's boot identifier.
+    RelayBeacon { incarnation: String, node: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -299,6 +311,7 @@ enum ParsedClass {
     DurableSet(DurableSetClass),
     DurableString(DurableStringClass),
     EphemeralHash(EphemeralHashClass),
+    EphemeralString(EphemeralStringClass),
     EphemeralZset(EphemeralZsetClass),
     Metadata(MetadataClass),
     OperatorCurrent,
@@ -320,7 +333,9 @@ impl ParsedClass {
             | Self::OperatorCurrent
             | Self::OperatorDirectory => ObservedRedisType::Hash,
             Self::DurableSet(_) => ObservedRedisType::Set,
-            Self::DurableString(_) | Self::Metadata(_) => ObservedRedisType::String,
+            Self::DurableString(_) | Self::EphemeralString(_) | Self::Metadata(_) => {
+                ObservedRedisType::String
+            }
             Self::EphemeralZset(_) => ObservedRedisType::Zset,
         }
     }
@@ -329,6 +344,7 @@ impl ParsedClass {
         matches!(
             self,
             Self::EphemeralHash(_)
+                | Self::EphemeralString(_)
                 | Self::EphemeralZset(_)
                 | Self::OperatorCurrent
                 | Self::OperatorDirectory
@@ -460,7 +476,7 @@ pub fn validate_observed_catalog(
                     }
                 }
             }
-            ParsedClass::EphemeralHash(_) => {}
+            ParsedClass::EphemeralHash(_) | ParsedClass::EphemeralString(_) => {}
             ParsedClass::EphemeralZset(EphemeralZsetClass::Tickets { .. }) => {
                 let members = zset_value(parsed_key.observed)?;
                 let mut set = HashSet::with_capacity(members.len());
@@ -719,6 +735,15 @@ fn classify_key(prefix: &str, key: &str) -> Result<ParsedClass, SnapshotSchemaEr
             device: uuid_component(&parts[2])?,
         }));
     }
+    if let Some(tail) = rest.strip_prefix("coord:beacon:") {
+        let parts = exact_parts(tail, 2)?;
+        return Ok(ParsedClass::EphemeralString(
+            EphemeralStringClass::RelayBeacon {
+                incarnation: key_component(&parts[0])?,
+                node: key_component(&parts[1])?,
+            },
+        ));
+    }
     if let Some(tail) = rest.strip_prefix("coord:ticket:") {
         let parts = exact_parts(tail, 4)?;
         if !is_lower_hex(&parts[3], 64) {
@@ -915,6 +940,16 @@ fn validate_class_value(
             device,
             digest,
         }) => validate_ticket_fields(incarnation, tenant, device, digest, hash_value(observed)?),
+        ParsedClass::EphemeralString(EphemeralStringClass::RelayBeacon { .. }) => {
+            // The writer's boot identifier: bounded, non-empty, never a
+            // credential.  Its content is otherwise opaque to recovery.
+            let value = string_value(observed)?;
+            if value.is_empty() || value.len() > MAX_RELAY_BEACON_VALUE_BYTES {
+                Err(SnapshotSchemaError::InvalidValue)
+            } else {
+                Ok(())
+            }
+        }
         ParsedClass::EphemeralZset(_) => {
             for (member, score) in zset_value(observed)? {
                 if !is_lower_hex(member, 64) || parse_i64(score)? < 0 {
@@ -1929,6 +1964,50 @@ mod tests {
         assert_eq!(
             validate_observed_catalog(PREFIX, &ttl),
             Err(SnapshotSchemaError::TtlMismatch)
+        );
+    }
+
+    /// E1-14: a relay liveness beacon is a recognized ephemeral key.  It
+    /// must carry a TTL and a bounded value, and it is never part of the
+    /// durable catalog a recovery approval binds.
+    #[test]
+    fn relay_beacon_is_ephemeral_ttl_bound_and_outside_the_durable_snapshot() {
+        let baseline = validate_observed_catalog(PREFIX, &base_catalog()).expect("baseline");
+        let beacon = |ttl_ms: i64, value: &str| {
+            ObservedRedisKey::string(
+                format!("{PREFIX}coord:beacon:incarnation-1:relay-a"),
+                ttl_ms,
+                value,
+            )
+        };
+        let mut with_beacon = base_catalog();
+        with_beacon.push(beacon(9_000, "boot-1"));
+        let snapshot =
+            validate_observed_catalog(PREFIX, &with_beacon).expect("beacon is a known key");
+        assert_eq!(snapshot.durable_key_count(), baseline.durable_key_count());
+        assert_eq!(snapshot.canonical_bytes(), baseline.canonical_bytes());
+
+        let mut without_ttl = base_catalog();
+        without_ttl.push(beacon(-1, "boot-1"));
+        assert_eq!(
+            validate_observed_catalog(PREFIX, &without_ttl),
+            Err(SnapshotSchemaError::TtlMismatch)
+        );
+        let mut empty = base_catalog();
+        empty.push(beacon(9_000, ""));
+        assert_eq!(
+            validate_observed_catalog(PREFIX, &empty),
+            Err(SnapshotSchemaError::InvalidValue)
+        );
+        let mut malformed = base_catalog();
+        malformed.push(ObservedRedisKey::string(
+            format!("{PREFIX}coord:beacon:incarnation-1"),
+            9_000,
+            "boot-1",
+        ));
+        assert_eq!(
+            validate_observed_catalog(PREFIX, &malformed),
+            Err(SnapshotSchemaError::MalformedKey)
         );
     }
 

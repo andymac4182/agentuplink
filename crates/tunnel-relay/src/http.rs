@@ -27,6 +27,9 @@ use tokio::{
     time::{timeout, timeout_at},
 };
 use tunnel_catalog::{DeviceListFilter, OidcError, OidcVerifier, SharedCatalog};
+use tunnel_protocol::device_proof::{
+    CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL, DeviceProofRole,
+};
 use tunnel_protocol::{
     CONTROL_IDENTITY_REJECTED_CLOSE_CODE, CONTROL_IDENTITY_REJECTED_CLOSE_REASON,
     CONTROL_OWNER_BUSY_CLOSE_CODE, CONTROL_OWNER_BUSY_CLOSE_REASON,
@@ -34,6 +37,11 @@ use tunnel_protocol::{
     DEVICE_CONTROL_IDLE_TIMEOUT, DEVICE_CONTROL_PING_INTERVAL,
 };
 use tunnel_transport::{PeerTransportError, TlsIdentity};
+
+pub use device_proof::{
+    DeviceKeyProofConfig, DeviceKeyProofConfigError, MAX_KEY_PROOF_HOSTNAMES,
+    MAX_PENDING_DEVICE_PROOFS,
+};
 use uuid::Uuid;
 
 const CONTROL_SUBPROTOCOL: &str = "agent-tunnel.control.v1";
@@ -522,6 +530,8 @@ use crate::{
     wire::{self, MAX_BODY_BYTES, MAX_CONTROL_BYTES},
 };
 
+/// Key proof in protocol on the device routes (task row E1-04).
+pub(crate) mod device_proof;
 pub(crate) mod forward;
 /// The filesystem endpoint: descriptor, WSS upgrade and byte pump.
 pub(crate) mod fs;
@@ -749,6 +759,9 @@ pub(crate) struct HttpState {
     /// (every production caller today) leaves the HTTP routes answering 404:
     /// per-profile allowlists are implementation gate 5.
     pub(crate) http_forward: Option<crate::http::forward::HttpForwardExports>,
+    /// Key proof in protocol (task row E1-04).  `None` on every relay that
+    /// was not configured for it: device sockets then need a TLS identity.
+    pub(crate) device_key_proof: Option<device_proof::DeviceKeyProof>,
 }
 
 /// Build both public consumer and device WebSocket routes. Run this router
@@ -858,6 +871,7 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
         peer_admission_barrier,
         control_attach_barrier: None,
         http_forward,
+        device_key_proof: None,
     };
     Router::new()
         .merge(health::router::<HttpState>(state.peer.clone(), readiness))
@@ -921,6 +935,74 @@ pub fn device_router_with_peer_and_barrier(
     peer: Option<Arc<PeerRuntime>>,
     control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
 ) -> Router {
+    device_routes(handle, catalog, limits, peer, control_attach_barrier, None)
+}
+
+/// Build device routes that also accept key proof in protocol (task row
+/// E1-04) when `device_key_proof` is `Some`.  A socket that arrives with a
+/// TLS identity is handled exactly as [`device_router_with_peer_and_barrier`]
+/// handles it; one without is accepted only under the `+keyproof`
+/// subprotocol and only after its proof verifies.  `None` reproduces
+/// `device_router_with_peer_and_barrier` exactly.
+///
+/// # Errors
+/// [`RelayError::Config`] when a key proof is configured and
+/// `limits.max_control_bytes` is below
+/// `tunnel_protocol::device_proof::MAX_DEVICE_PROOF_MESSAGE_BYTES` (task row
+/// E1-24).  The control socket's message limit is fixed at the upgrade and
+/// also bounds the proof, so such a router would drop every proof that
+/// large.  An embedded start applies the same rule before it spawns
+/// anything.
+pub fn device_router_with_key_proof(
+    handle: RelayHandle,
+    catalog: Option<SharedCatalog>,
+    limits: RelayLimits,
+    peer: Option<Arc<PeerRuntime>>,
+    control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
+    device_key_proof: Option<DeviceKeyProofConfig>,
+) -> Result<Router, RelayError> {
+    if device_key_proof.is_some() {
+        require_key_proof_control_limit(&limits)?;
+    }
+    Ok(device_routes(
+        handle,
+        catalog,
+        limits,
+        peer,
+        control_attach_barrier,
+        device_key_proof,
+    ))
+}
+
+/// Refuse a control message limit too small to read a device key proof.
+///
+/// The one rule both the embedded start and
+/// [`device_router_with_key_proof`] apply.  The limit is refused rather than
+/// widened for the proof: a wider limit would stay in force for every
+/// control message after it.
+///
+/// # Errors
+/// [`RelayError::Config`] naming the bound and the configured value.
+pub(crate) fn require_key_proof_control_limit(limits: &RelayLimits) -> Result<(), RelayError> {
+    let needed = tunnel_protocol::device_proof::MAX_DEVICE_PROOF_MESSAGE_BYTES;
+    if limits.max_control_bytes < needed {
+        return Err(RelayError::Config(format!(
+            "a relay that accepts device key proofs needs max_control_bytes of at least \
+             {needed} (it is {}): a device key proof may be that large",
+            limits.max_control_bytes
+        )));
+    }
+    Ok(())
+}
+
+fn device_routes(
+    handle: RelayHandle,
+    catalog: Option<SharedCatalog>,
+    limits: RelayLimits,
+    peer: Option<Arc<PeerRuntime>>,
+    control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
+    device_key_proof: Option<DeviceKeyProofConfig>,
+) -> Router {
     let state = HttpState {
         handle,
         catalog,
@@ -939,6 +1021,7 @@ pub fn device_router_with_peer_and_barrier(
         peer_admission_barrier: None,
         control_attach_barrier,
         http_forward: None,
+        device_key_proof: device_key_proof.map(device_proof::DeviceKeyProof::new),
     };
     Router::new()
         .route("/v1/tunnel/control", get(control))
@@ -2847,38 +2930,39 @@ async fn control(
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
-    if !subprotocol_offered(&headers, CONTROL_SUBPROTOCOL) {
-        return error_response(
-            StatusCode::UPGRADE_REQUIRED,
-            "SUBPROTOCOL_REQUIRED",
-            "control WebSocket subprotocol required",
-            "not_dispatched",
-        );
-    }
-    let Some(Extension(identity)) = identity else {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "DEVICE_MTLS_REQUIRED",
-            "device certificate required",
-            "not_dispatched",
-        );
+    let (authentication, accepted_subprotocol) = match device_authentication(
+        &state,
+        identity,
+        &headers,
+        CONTROL_SUBPROTOCOL,
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        "control WebSocket subprotocol required",
+    ) {
+        Ok(authentication) => authentication,
+        Err(response) => return *response,
     };
-    let Ok(permit) = state.admission.clone().try_acquire_owned() else {
-        return error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "SOCKET_LIMIT",
-            "device socket capacity exhausted",
-            "not_dispatched",
-        );
+    let admission = match DeviceSocketAdmission::reserve(&state, authentication) {
+        Ok(admission) => admission,
+        Err(response) => return *response,
     };
     upgrade
-        .protocols([CONTROL_SUBPROTOCOL])
+        .protocols([accepted_subprotocol])
         .max_message_size(state.limits.max_control_bytes)
         .max_frame_size(state.limits.max_control_bytes)
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_CONTROL_BYTES * 2)
-        .on_upgrade(move |socket| async move {
-            let _permit = permit;
+        .on_upgrade(move |mut socket| async move {
+            let Some((identity, _permit)) = admission
+                .authenticate(
+                    &mut socket,
+                    DeviceProofRole::Control,
+                    None,
+                    &state.admission,
+                )
+                .await
+            else {
+                return;
+            };
             handle_control_ingress(socket, identity, state).await;
         })
         .into_response()
@@ -2893,21 +2977,16 @@ async fn data(
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
-    if !subprotocol_offered(&headers, DATA_SUBPROTOCOL) {
-        return error_response(
-            StatusCode::UPGRADE_REQUIRED,
-            "SUBPROTOCOL_REQUIRED",
-            "data WebSocket subprotocol required",
-            "not_dispatched",
-        );
-    }
-    let Some(Extension(identity)) = identity else {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "DEVICE_MTLS_REQUIRED",
-            "device certificate required",
-            "not_dispatched",
-        );
+    let (authentication, accepted_subprotocol) = match device_authentication(
+        &state,
+        identity,
+        &headers,
+        DATA_SUBPROTOCOL,
+        DATA_KEY_PROOF_SUBPROTOCOL,
+        "data WebSocket subprotocol required",
+    ) {
+        Ok(authentication) => authentication,
+        Err(response) => return *response,
     };
     let ticket = headers
         .get(header::AUTHORIZATION)
@@ -2927,25 +3006,156 @@ async fn data(
             "not_dispatched",
         );
     }
-    let Ok(permit) = state.admission.clone().try_acquire_owned() else {
-        return error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "SOCKET_LIMIT",
-            "device socket capacity exhausted",
-            "not_dispatched",
-        );
+    let admission = match DeviceSocketAdmission::reserve(&state, authentication) {
+        Ok(admission) => admission,
+        Err(response) => return *response,
     };
     upgrade
-        .protocols([DATA_SUBPROTOCOL])
+        .protocols([accepted_subprotocol])
         .max_message_size(tunnel_protocol::MAX_FRAME_LEN)
         .max_frame_size(tunnel_protocol::MAX_FRAME_LEN)
         .write_buffer_size(0)
         .max_write_buffer_size(tunnel_protocol::MAX_FRAME_LEN * 2)
-        .on_upgrade(move |socket| async move {
-            let _permit = permit;
+        .on_upgrade(move |mut socket| async move {
+            // The ticket the upgrade carried is part of a key proof's signed
+            // bytes, so a proof cannot be moved to another ticket.
+            let Some((identity, _permit)) = admission
+                .authenticate(
+                    &mut socket,
+                    DeviceProofRole::Data,
+                    Some(&ticket),
+                    &state.admission,
+                )
+                .await
+            else {
+                return;
+            };
             handle_data_ingress(socket, identity, ticket, state).await;
         })
         .into_response()
+}
+
+/// How a device socket proves its key: in the TLS handshake, or in protocol.
+enum DeviceAuthentication {
+    /// The listener verified a client certificate (the mTLS profile).
+    Tls(TlsIdentity),
+    /// No TLS identity reached the relay; the socket must complete the key
+    /// proof after the upgrade (task row E1-04).
+    KeyProof(device_proof::DeviceKeyProof),
+}
+
+/// What a device socket holds across its upgrade.
+///
+/// An mTLS socket is already authenticated, so it takes its device socket
+/// permit before the upgrade, exactly as before key proof existed.  A
+/// key-proof socket is not: it takes a slot in the small pending-proof
+/// budget instead, and its device socket permit only once its proof has
+/// verified, so unauthenticated sockets cannot spend device capacity.
+enum DeviceSocketAdmission {
+    Tls(TlsIdentity, tokio::sync::OwnedSemaphorePermit),
+    KeyProof(device_proof::PendingProof),
+}
+
+impl DeviceSocketAdmission {
+    /// Reserve before the upgrade, or answer the typed `429 SOCKET_LIMIT`.
+    /// Never waits.
+    fn reserve(
+        state: &HttpState,
+        authentication: DeviceAuthentication,
+    ) -> Result<Self, Box<Response>> {
+        let reserved = match authentication {
+            DeviceAuthentication::Tls(identity) => state
+                .admission
+                .clone()
+                .try_acquire_owned()
+                .ok()
+                .map(|permit| Self::Tls(identity, permit))
+                .ok_or("device socket capacity exhausted"),
+            DeviceAuthentication::KeyProof(key_proof) => key_proof
+                .try_begin()
+                .map(Self::KeyProof)
+                .ok_or("device key proof capacity exhausted"),
+        };
+        reserved.map_err(|message| {
+            Box::new(error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "SOCKET_LIMIT",
+                message,
+                "not_dispatched",
+            ))
+        })
+    }
+
+    /// The socket's identity and its device socket permit, after the key
+    /// proof where one is owed.  `None`: the socket was answered with its
+    /// typed close and the caller drops it; no permit is held.
+    async fn authenticate(
+        self,
+        socket: &mut WebSocket,
+        role: DeviceProofRole,
+        attachment_ticket: Option<&str>,
+        admission: &Arc<Semaphore>,
+    ) -> Option<(TlsIdentity, tokio::sync::OwnedSemaphorePermit)> {
+        match self {
+            Self::Tls(identity, permit) => Some((identity, permit)),
+            Self::KeyProof(pending) => {
+                pending
+                    .prove(socket, role, attachment_ticket, admission)
+                    .await
+            }
+        }
+    }
+}
+
+/// Decide a device socket's authentication profile before the upgrade.
+///
+/// A socket with a TLS identity is the mTLS profile and must offer the
+/// route's ordinary subprotocol, exactly as before.  A socket without one is
+/// admitted to the key proof only when this relay is configured for it and
+/// the device offered the `+keyproof` subprotocol; otherwise it is refused
+/// `DEVICE_MTLS_REQUIRED` as before.
+fn device_authentication(
+    state: &HttpState,
+    identity: Option<Extension<TlsIdentity>>,
+    headers: &HeaderMap,
+    subprotocol: &'static str,
+    key_proof_subprotocol: &'static str,
+    subprotocol_required: &'static str,
+) -> Result<(DeviceAuthentication, &'static str), Box<Response>> {
+    let subprotocol_refusal = || {
+        Box::new(error_response(
+            StatusCode::UPGRADE_REQUIRED,
+            "SUBPROTOCOL_REQUIRED",
+            subprotocol_required,
+            "not_dispatched",
+        ))
+    };
+    match identity {
+        Some(Extension(identity)) => {
+            if !subprotocol_offered(headers, subprotocol) {
+                return Err(subprotocol_refusal());
+            }
+            Ok((DeviceAuthentication::Tls(identity), subprotocol))
+        }
+        None => {
+            let offered_key_proof = subprotocol_offered(headers, key_proof_subprotocol);
+            if !offered_key_proof && !subprotocol_offered(headers, subprotocol) {
+                return Err(subprotocol_refusal());
+            }
+            match (&state.device_key_proof, offered_key_proof) {
+                (Some(key_proof), true) => Ok((
+                    DeviceAuthentication::KeyProof(key_proof.clone()),
+                    key_proof_subprotocol,
+                )),
+                _ => Err(Box::new(error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "DEVICE_MTLS_REQUIRED",
+                    "device certificate required",
+                    "not_dispatched",
+                ))),
+            }
+        }
+    }
 }
 
 fn subprotocol_offered(headers: &HeaderMap, required: &str) -> bool {
@@ -3320,8 +3530,30 @@ async fn handle_remote_device_data(
         ticket_record.as_bytes(),
     )
     .await?;
+    // E1-10: keep an idle data socket alive through a proxy's idle timeout.
+    let mut pings = data_keepalive_ticker();
+    // The device's Ping and Pong stop here, so an idle forwarded data socket
+    // would put nothing on the peer stream and the owner's read would reach
+    // the peer idle bound.  One empty Keepalive record per tick is this
+    // side's proof of life; the owner answers each with one of its own, which
+    // is the owner's.  The bound itself is unchanged: a side that hears
+    // nothing at all for `peer_idle_timeout` still resets the stream.
+    let peer_idle_timeout = recv.idle_timeout();
+    let mut keepalives = peer_keepalive_ticker(peer_idle_timeout);
+    let mut last_peer_inbound = tokio::time::Instant::now();
     loop {
+        // One absolute deadline until an owner record arrives: a tick or a
+        // device frame must not restart the owner's idle bound.
+        let peer_deadline = last_peer_inbound + peer_idle_timeout;
         tokio::select! {
+            _ = pings.tick() => {
+                if !send_socket(&mut socket, Message::Ping(Default::default())).await { break; }
+            }
+            _ = keepalives.tick() => {
+                // Bounded by the record send budget like a data record, so a
+                // stalled owner ends this carrier instead of parking the loop.
+                send.send_message(PeerRecordKind::Keepalive, &[]).await?;
+            }
             inbound = socket.next() => {
                 let Some(inbound) = inbound else { break; };
                 let message = inbound.map_err(|_| PeerRuntimeError::Closed)?;
@@ -3337,12 +3569,16 @@ async fn handle_remote_device_data(
                     _ => break,
                 }
             }
-            remote = recv.recv_message() => {
+            remote = recv.recv_message_until(peer_deadline) => {
                 let Some(record) = remote? else { break; };
+                last_peer_inbound = tokio::time::Instant::now();
                 match record.kind() {
                     PeerRecordKind::CompleteDeviceData => {
                         if !send_socket(&mut socket, Message::Binary(record.body().to_vec().into())).await { break; }
                     }
+                    // The owner's answer: it refreshed the deadline above and
+                    // is never answered, so keepalives cannot echo.
+                    PeerRecordKind::Keepalive => {}
                     PeerRecordKind::Close => break,
                     _ => break,
                 }
@@ -4004,6 +4240,14 @@ where
     }
 }
 
+/// The ingress relay's Keepalive schedule on one forwarded device-data
+/// stream: the device keepalive interval, or a third of the peer idle bound
+/// when that is shorter, so two consecutive keepalives can be late or lost
+/// before either side's idle bound runs out.
+fn peer_keepalive_ticker(peer_idle_timeout: Duration) -> tokio::time::Interval {
+    peer_control_ping_ticker(peer_idle_timeout)
+}
+
 fn peer_control_ping_ticker(peer_idle_timeout: Duration) -> tokio::time::Interval {
     // Configured peer idle bounds are 1..=60 seconds. Dividing in Duration
     // retains a subsecond cadence at the one-second minimum. The transport
@@ -4062,6 +4306,8 @@ async fn handle_peer_device_data(
     let carrier = registration.carrier.clone();
     let mut outbound = registration.rx;
     let mut cleanup = handle.data_cleanup_guard(carrier.clone());
+    let peer_idle_timeout = recv.idle_timeout();
+    let mut last_peer_inbound = tokio::time::Instant::now();
     let result: Result<(), PeerRuntimeError> = async {
         if let Err(error) = send.respond(StatusCode::OK).await {
             handle.record_peer_transport_diagnostic(
@@ -4073,8 +4319,11 @@ async fn handle_peer_device_data(
             return Err(error);
         }
         loop {
+            // One absolute deadline until an ingress record arrives: owner
+            // output must not restart the ingress's idle bound.
+            let peer_deadline = last_peer_inbound + peer_idle_timeout;
             tokio::select! {
-                inbound = recv.recv_message() => {
+                inbound = recv.recv_message_until(peer_deadline) => {
                     let record = match inbound {
                         Ok(Some(record)) => record,
                         Ok(None) => {
@@ -4096,6 +4345,24 @@ async fn handle_peer_device_data(
                             Err(error)?
                         }
                     };
+                    last_peer_inbound = tokio::time::Instant::now();
+                    if record.kind() == PeerRecordKind::Keepalive {
+                        // The ingress's proof of life while its device is
+                        // idle.  It is not device data: it never reaches the
+                        // actor.  Answer one for one, so the ingress's own
+                        // idle bound on this stream is refreshed, and never
+                        // send one unprompted.
+                        if let Err(error) = send.send_message(PeerRecordKind::Keepalive, &[]).await {
+                            handle.record_peer_transport_diagnostic(
+                                device_id,
+                                &carrier,
+                                PeerTransportDiagnosticRole::OwnerSend,
+                                peer_transport_diagnostic_outcome(&error),
+                            );
+                            Err(error)?
+                        }
+                        continue;
+                    }
                     if record.kind() == PeerRecordKind::Close {
                         handle.record_peer_transport_diagnostic(
                             device_id,
@@ -4787,6 +5054,22 @@ impl ControlLiveness {
     }
 }
 
+/// The relay's keepalive on one device data socket (task row E1-10): a
+/// WebSocket Ping every [`DEVICE_CONTROL_PING_INTERVAL`], sent by the relay
+/// that holds the socket.
+///
+/// A data socket carries nothing while no stream is open, and a proxy in
+/// front of the relay closes a connection that is silent for its idle
+/// timeout; without this an idle device lost its data socket, and with it the
+/// session, every time that timeout ran out.  Unlike the control socket there
+/// is **no idle deadline** here: a device that stops answering is found by
+/// the control socket's deadline, which ends the session and both sockets.
+/// Every client already answers a Ping on a data socket; the Pong carries
+/// nothing and is dropped.
+fn data_keepalive_ticker() -> tokio::time::Interval {
+    control_ping_ticker()
+}
+
 /// The relay's Ping schedule on one device control socket: the first Ping one
 /// interval after admission, and a late tick is delayed rather than burst.
 fn control_ping_ticker() -> tokio::time::Interval {
@@ -4851,6 +5134,8 @@ async fn handle_data(
     // compiler prove that rather than a comment claim it.  A new exit path
     // that forgets to name its cause fails to compile.
     let closure_cause: TaskClosureCause;
+    // E1-10: keep an idle data socket alive through a proxy's idle timeout.
+    let mut pings = data_keepalive_ticker();
     loop {
         tokio::select! {
             inbound = socket.next() => {
@@ -4859,6 +5144,8 @@ async fn handle_data(
                         let _ = handle.inbound_data(carrier.clone(), bytes.to_vec()).await;
                     }
                     Some(Ok(Message::Ping(payload))) => { if !send_socket(&mut socket, Message::Pong(payload)).await { closure_cause = TaskClosureCause::WriteFailed; break; } }
+                    // The answer to a keepalive Ping; it carries nothing.
+                    Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => { closure_cause = TaskClosureCause::PeerClosed; break; }
                     // The guarded binary arm above took every in-window data
                     // frame, so this arm is exactly the over-window one.
@@ -4879,6 +5166,9 @@ async fn handle_data(
                     }
                     Some(crate::actor::DataOutbound::Close) | None => { let _ = send_socket(&mut socket, Message::Close(None)).await; closure_cause = TaskClosureCause::ServerClose; break; }
                 }
+            }
+            _ = pings.tick() => {
+                if !send_socket(&mut socket, Message::Ping(Default::default())).await { closure_cause = TaskClosureCause::WriteFailed; break; }
             }
         }
     }
@@ -5256,6 +5546,9 @@ fn peer_failure_response(error: PeerRuntimeError) -> Response {
         PeerRuntimeError::OwnerNotReady { retry_after_ms } => {
             return retryable_peer_failure_response(retry_after_ms);
         }
+        PeerRuntimeError::PeerAbsent { retry_after_ms } => {
+            return peer_absent_response(retry_after_ms);
+        }
         PeerRuntimeError::RotationFreeze { retry_after_ms } => {
             return rotation_freeze_response(retry_after_ms);
         }
@@ -5364,6 +5657,31 @@ fn peer_trust_unavailable_response() -> Response {
     )
         .into_response();
     let retry_after_seconds = PEER_TRUST_UNAVAILABLE_RETRY_AFTER_MS.div_ceil(1_000);
+    if let Ok(value) = HeaderValue::from_str(&retry_after_seconds.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+/// The answer for a request whose owner relay is excused as absent (task row
+/// E1-14).  Nothing was dialled: `PEER_UNAVAILABLE` / `not_dispatched` /
+/// retryable.  The hint is one route refresh interval; by then either the
+/// relay has returned and been probed, or its lease is closer to letting the
+/// device establish a fresh owner.
+fn peer_absent_response(retry_after_ms: u64) -> Response {
+    let retry_after_ms = retry_after_ms.clamp(1, crate::peer_runtime::ABSENT_PEER_RETRY_AFTER_MS);
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ErrorBody {
+            code: "PEER_UNAVAILABLE",
+            execution: "not_dispatched",
+            message: "the device's owner relay is not running; retry after the bounded hint",
+            retryable: Some(true),
+            retry_after_ms: Some(retry_after_ms),
+        }),
+    )
+        .into_response();
+    let retry_after_seconds = retry_after_ms.div_ceil(1_000);
     if let Ok(value) = HeaderValue::from_str(&retry_after_seconds.to_string()) {
         response.headers_mut().insert(header::RETRY_AFTER, value);
     }
@@ -6674,6 +6992,38 @@ mod tests {
             RelayError::OwnerNotReady,
         ));
         assert_eq!(count("devices"), other);
+    }
+
+    /// E1-14: a request whose owner relay is excused as absent is answered
+    /// as a not-dispatched, retryable peer-unavailable -- never `unknown`.
+    #[tokio::test]
+    async fn e1_14_absent_owner_relay_response_is_retryable_before_dispatch() {
+        let response = peer_failure_response(PeerRuntimeError::PeerAbsent {
+            retry_after_ms: crate::peer_runtime::ABSENT_PEER_RETRY_AFTER_MS,
+        });
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("5")
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("bounded retry body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("retry response JSON");
+        assert_eq!(body["code"], "PEER_UNAVAILABLE");
+        assert_eq!(body["execution"], "not_dispatched");
+        assert_eq!(body["retryable"], true);
+        assert_eq!(body["retry_after_ms"], 5_000);
+        // The fault record names the cause; it is not a transport fault and
+        // not the owner's decision.
+        let cause = crate::peer_fault_diagnostics::PeerFaultCause::from_error(
+            &PeerRuntimeError::PeerAbsent { retry_after_ms: 1 },
+        );
+        assert_eq!(cause.as_str(), "peer_absent");
+        assert!(!cause.is_owner_decision());
     }
 
     #[tokio::test]

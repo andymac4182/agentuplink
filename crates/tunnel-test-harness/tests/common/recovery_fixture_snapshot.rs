@@ -175,6 +175,7 @@ fn is_durable_key(prefix: &str, key: &str) -> bool {
         return false;
     };
     !suffix.starts_with("coord:owner:")
+        && !suffix.starts_with("coord:beacon:")
         && !suffix.starts_with("coord:ticket:")
         && !suffix.starts_with("coord:tickets:")
         && !suffix.starts_with("membership:operator:")
@@ -557,6 +558,7 @@ mod tests {
             "meta:active_incarnation",
             "meta:redis_run_id",
             "coord:owner:incarnation:tenant:device",
+            "coord:beacon:incarnation:node",
             "coord:ticket:incarnation:ticket",
             "coord:tickets:incarnation:tenant:device",
             "membership:operator:directory",

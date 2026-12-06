@@ -392,6 +392,7 @@ impl Stage {
             peer_admission_barrier: None,
             control_attach_barrier: None,
             http_forward: None,
+            device_key_proof: None,
         };
         let router = Router::new()
             .route(

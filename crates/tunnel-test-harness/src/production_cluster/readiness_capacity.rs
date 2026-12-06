@@ -1672,6 +1672,7 @@ fn peer_admission_harness_error(stage: &str, error: PeerRuntimeError) -> Harness
     let category = match error {
         PeerRuntimeError::Capacity { .. } => "owner_capacity",
         PeerRuntimeError::OwnerNotReady { .. } => "owner_not_ready",
+        PeerRuntimeError::PeerAbsent { .. } => "peer_absent",
         PeerRuntimeError::RotationFreeze { .. } => "rotation_freeze",
         PeerRuntimeError::OwnerChanged { .. } => "owner_changed",
         PeerRuntimeError::RemoteStatus(status) => {

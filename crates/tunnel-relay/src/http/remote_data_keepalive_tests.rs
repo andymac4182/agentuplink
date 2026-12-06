@@ -1,0 +1,600 @@
+//! Task row E1-13, remote-ingress half: the relay that holds a device data
+//! socket for a session owned elsewhere keeps that socket alive with a
+//! WebSocket Ping every [`DEVICE_CONTROL_PING_INTERVAL`].
+//!
+//! Two real relays in one process, as in `peer_refusal_route_tests.rs`: the
+//! owner is the H3 fixture's relay behind the production peer handler and
+//! holds the device's control session; the ingress is a second relay whose
+//! real device router resolves that owner through the fixture's `PeerRuntime`
+//! and forwards the data socket over authenticated HTTP/3
+//! (`handle_remote_device_data`).  The device reaches the ingress on a
+//! loopback socket and proves its key in protocol, which is how a test gets a
+//! device identity without an mTLS listener.
+//!
+//! The owner-local half of the row is
+//! `tests/e1_embedded_ingress.rs::an_idle_data_socket_is_pinged_and_a_pong_leaves_it_open`.
+//!
+//! The fixture's peer transport runs the production limits (60 s idle), not
+//! the other cleanup tests' three-second ones.  A keepalive Ping and its Pong
+//! stop at the ingress and never cross the peer stream; what crosses it while
+//! the device is idle is the ingress's empty `Keepalive` peer record and the
+//! owner's one-for-one answer, which keep each side's peer idle bound from
+//! running out.  The last test holds an idle socket past twice a shortened
+//! bound to show it.
+//!
+//! Every certificate and key is generated at test time.
+
+use super::*;
+
+use crate::{config::RelayLimits, http::device_router_with_key_proof};
+use futures_util::{SinkExt as _, StreamExt as _};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Message as WsMessage, client::IntoClientRequest, http::HeaderValue},
+};
+use tunnel_protocol::{
+    DEVICE_CONTROL_PING_INTERVAL,
+    device_proof::{
+        DATA_KEY_PROOF_SUBPROTOCOL, DeviceProof, DeviceProofMessage, DeviceProofRole,
+        DeviceProofTranscript, decode_device_proof_message, encode_device_proof_message,
+    },
+};
+use tunnel_transport::sign_key_proof;
+
+const HOSTNAME: &str = "relay.example.test";
+const BUDGET: Duration = Duration::from_secs(5);
+const MAJOR: u16 = crate::PROTOCOL_MAJOR as u16;
+
+type DeviceSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// A device certificate for the fixture's device under a fresh authority,
+/// and the key-proof configuration that trusts that authority.
+struct ProvingDevice {
+    der: rustls::pki_types::CertificateDer<'static>,
+    key: KeyPair,
+    config: crate::http::DeviceKeyProofConfig,
+}
+
+impl ProvingDevice {
+    fn new() -> Self {
+        let authority_key = KeyPair::generate().expect("authority key");
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "E1-13 device authority");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let authority = params
+            .self_signed(&authority_key)
+            .expect("authority certificate");
+
+        let key = KeyPair::generate().expect("device key");
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "E1-13 device");
+        params.subject_alt_names.push(SanType::URI(
+            format!("urn:agent-tunnel:device:{}", device_id())
+                .try_into()
+                .expect("role URI"),
+        ));
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let certificate = params
+            .signed_by(&key, &authority, &authority_key)
+            .expect("device certificate");
+        let config = crate::http::DeviceKeyProofConfig::new(authority.pem().as_bytes(), [HOSTNAME])
+            .expect("key proof configuration");
+        Self {
+            der: certificate.der().clone(),
+            key,
+            config,
+        }
+    }
+
+    fn spki(&self) -> String {
+        spki_sha256_from_der(self.der.as_ref())
+            .expect("device SPKI")
+            .to_hex()
+    }
+}
+
+async fn next(socket: &mut DeviceSocket) -> WsMessage {
+    timeout(BUDGET, socket.next())
+        .await
+        .expect("the ingress answered in time")
+        .expect("socket still open")
+        .expect("frame")
+}
+
+/// Complete the data-role key proof bound to `ticket`.
+async fn prove_data(socket: &mut DeviceSocket, device: &ProvingDevice, ticket: &str) {
+    let challenge = match next(socket).await {
+        WsMessage::Text(text) => match decode_device_proof_message(text.as_bytes()) {
+            Ok(DeviceProofMessage::DeviceProofChallenge(challenge)) => challenge,
+            other => panic!("expected a challenge, got {other:?}"),
+        },
+        other => panic!("expected a challenge, got {other:?}"),
+    };
+    let connector_id = device_id().to_string();
+    let transcript = DeviceProofTranscript {
+        nonce: &challenge.nonce_bytes().expect("nonce"),
+        connector_id: &connector_id,
+        relay_hostname: HOSTNAME,
+        role: DeviceProofRole::Data,
+        protocol_major: MAJOR,
+        attachment_ticket: Some(ticket),
+    }
+    .to_bytes();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(device.key.serialize_der()));
+    let (scheme, signature) = sign_key_proof(key, &transcript).expect("sign");
+    let proof = DeviceProof::new(
+        "proof-1",
+        challenge.message_id.clone(),
+        connector_id,
+        HOSTNAME,
+        DeviceProofRole::Data,
+        MAJOR,
+        &[device.der.as_ref()],
+        scheme,
+        &signature,
+    );
+    let bytes =
+        encode_device_proof_message(&DeviceProofMessage::DeviceProof(proof)).expect("encode");
+    socket
+        .send(WsMessage::Text(
+            String::from_utf8(bytes).expect("UTF-8").into(),
+        ))
+        .await
+        .expect("send proof");
+    match next(socket).await {
+        WsMessage::Text(text) => match decode_device_proof_message(text.as_bytes()) {
+            Ok(DeviceProofMessage::DeviceProofAccepted(accepted)) => {
+                assert_eq!(accepted.reply_to, "proof-1");
+            }
+            other => panic!("expected DEVICE_PROOF_ACCEPTED, got {other:?}"),
+        },
+        other => panic!("expected DEVICE_PROOF_ACCEPTED, got {other:?}"),
+    }
+}
+
+/// The owner relay with the device's control session, the ingress relay's
+/// device router on loopback, and the device's data socket attached through
+/// the ingress.
+struct SplitIngress {
+    fixture: H3PeerFixture,
+    ingress: RelayHandle,
+    data: DeviceSocket,
+    /// When the ingress accepted the data socket's proof; the forwarding
+    /// handler starts its keepalive schedule just after.
+    attached: tokio::time::Instant,
+    _control_rx: mpsc::Receiver<ControlOutbound>,
+}
+
+impl SplitIngress {
+    async fn start(label: &str) -> Self {
+        Self::start_with(label, PeerTransportLimits::default()).await
+    }
+
+    async fn start_with(label: &str, limits: PeerTransportLimits) -> Self {
+        let fixture = H3PeerFixture::new_production(limits).await;
+        let device = ProvingDevice::new();
+        let now = Utc::now();
+        // Only the credential: the device and its tenant are already seeded.
+        fixture
+            .catalog
+            .seed_fixture(&CatalogFixture {
+                credentials: vec![CredentialRecord {
+                    tenant_id: tenant_id(),
+                    device_id: device_id(),
+                    credential_id: Uuid::from_u128(0xE113_0000_0000_0000_0000_0000_0000_0001),
+                    spki_fingerprint: device.spki(),
+                    serial: Some("e1-13-device".to_owned()),
+                    not_before: now - ChronoDuration::seconds(1),
+                    expires_at: now + ChronoDuration::minutes(5),
+                    revoked_at: None,
+                    active: true,
+                }],
+                ..CatalogFixture::default()
+            })
+            .await
+            .expect("seed the proving credential");
+
+        // The control session, and with it the owner claim, on the owner.
+        let control = register_control(
+            &fixture,
+            &device.spki(),
+            device_id(),
+            &format!("{label}-hello"),
+        )
+        .await;
+
+        // The ingress relay: its own actor, the shared catalog, and the
+        // fixture's runtime as its peer path to the owner.
+        let (oidc, _token) = oidc_fixture();
+        let mut options = RelayOptions::new(oidc);
+        options.node_id = SOURCE_NODE.to_owned();
+        options.boot_id = SOURCE_BOOT.to_owned();
+        options.deployment_incarnation = DEPLOYMENT_INCARNATION.to_owned();
+        let ingress = RelayHandle::spawn(options, fixture.catalog.clone());
+        let router = device_router_with_key_proof(
+            ingress.clone(),
+            Some(fixture.catalog.clone()),
+            RelayLimits::default(),
+            Some(Arc::clone(&fixture.runtime)),
+            None,
+            Some(device.config.clone()),
+        )
+        .expect("the default limits can read a key proof");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            axum::serve(listener, router.into_make_service())
+                .await
+                .expect("ingress device router");
+        });
+
+        let mut request = format!("ws://{address}/v1/tunnel/data")
+            .into_client_request()
+            .expect("request");
+        request.headers_mut().insert(
+            "sec-websocket-protocol",
+            HeaderValue::from_static(DATA_KEY_PROOF_SUBPROTOCOL),
+        );
+        request.headers_mut().insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {}", control.ticket)).expect("ticket"),
+        );
+        let (mut data, _response) = timeout(BUDGET, connect_async(request))
+            .await
+            .expect("upgrade answered")
+            .expect("data upgrade at the ingress");
+        prove_data(&mut data, &device, &control.ticket).await;
+        let attached = tokio::time::Instant::now();
+
+        // The carrier is the owner's, reached over the peer mesh: the owner's
+        // session has both sockets and the ingress owns no session at all.
+        wait_snapshot(&fixture.handle, |snapshot| {
+            find_session(snapshot, device_id()).is_some_and(|session| {
+                session.session_id == control.session_id
+                    && session.epoch == control.epoch
+                    && session.sockets == 2
+            })
+        })
+        .await;
+        assert!(
+            ingress
+                .snapshot()
+                .await
+                .expect("ingress snapshot")
+                .sessions
+                .is_empty(),
+            "the ingress must forward the data socket, not own a session"
+        );
+        Self {
+            fixture,
+            ingress,
+            data,
+            attached,
+            _control_rx: control.rx,
+        }
+    }
+
+    async fn shutdown(self) {
+        drop(self.data);
+        self.ingress.shutdown().await.expect("ingress shutdown");
+        self.fixture.shutdown().await;
+    }
+}
+
+/// E1-13: an idle data socket forwarded by a non-owner relay gets a Ping from
+/// that relay one interval after it attached, the device's Pong is absorbed,
+/// nothing else arrives, the socket stays open, and the next Ping follows one
+/// interval later.
+#[tokio::test]
+async fn an_idle_forwarded_data_socket_is_pinged_and_a_pong_leaves_it_open() {
+    const INTERVAL: Duration = DEVICE_CONTROL_PING_INTERVAL;
+    let mut split = SplitIngress::start("e1-13-idle").await;
+
+    let mut pings = Vec::new();
+    while pings.len() < 2 {
+        let frame = timeout(INTERVAL * 2, split.data.next())
+            .await
+            .expect("a Ping from the ingress within two intervals")
+            .expect("the idle forwarded data socket is still open")
+            .expect("frame");
+        match frame {
+            WsMessage::Ping(_) => {
+                pings.push(split.attached.elapsed());
+                // tungstenite queued the Pong on read; send it now.
+                split.data.flush().await.expect("answer the Ping");
+            }
+            other => panic!("an idle forwarded data socket carries only Pings, got {other:?}"),
+        }
+    }
+    // The first Ping is one interval after the socket was admitted, not
+    // sooner, and the second follows the answered first by one interval.
+    let slack = Duration::from_secs(3);
+    assert!(pings[0] + slack >= INTERVAL, "first Ping at {:?}", pings[0]);
+    assert!(pings[0] <= INTERVAL + slack, "first Ping at {:?}", pings[0]);
+    let gap = pings[1] - pings[0];
+    assert!(
+        gap + slack >= INTERVAL && gap <= INTERVAL + slack,
+        "second Ping {gap:?} after the first"
+    );
+
+    // The answered Pings changed nothing at the owner: the same session
+    // still holds both sockets, and the ingress still owns none.
+    let owner = split
+        .fixture
+        .handle
+        .snapshot()
+        .await
+        .expect("owner snapshot");
+    assert_eq!(
+        find_session(&owner, device_id())
+            .expect("the owner still holds the session")
+            .sockets,
+        2,
+        "the forwarded carrier must still be attached after two keepalives"
+    );
+    split.shutdown().await;
+}
+
+/// The device's Ping and Pong stop at the ingress, so an idle forwarded data
+/// stream carries no device record over the peer mesh, and both relays read
+/// that stream under the peer idle bound.  The ingress's `Keepalive` record
+/// and the owner's answer are what keep the carrier: without the first the
+/// owner times the carrier out at the bound (measured before the fix with a
+/// 14 s bound: Ping at 10.0 s answered, socket reset at 14.0 s, owner
+/// diagnostics `IngressReceive` / `TimedOut`), and without the second the
+/// ingress does.
+///
+/// The bound is shortened only to keep the test short and inside the
+/// fixture's 30 s membership validity; production's is up to 60 s.  The
+/// socket is held idle for more than twice the bound.
+#[tokio::test]
+async fn an_idle_forwarded_data_socket_outlives_the_peer_idle_timeout() {
+    const INTERVAL: Duration = DEVICE_CONTROL_PING_INTERVAL;
+    const PEER_IDLE: Duration = Duration::from_secs(12);
+    let mut split = SplitIngress::start_with(
+        "e1-13-peer-idle",
+        PeerTransportLimits::default()
+            .with_timeouts(PEER_IDLE, Duration::from_secs(30))
+            .expect("peer limits"),
+    )
+    .await;
+
+    // Idle, every Ping answered, until past twice the peer idle timeout.
+    let observe = PEER_IDLE * 2 + Duration::from_secs(1);
+    assert!(observe > INTERVAL * 2 && observe < INTERVAL * 3);
+    let mut pings = Vec::new();
+    loop {
+        let remaining = observe.saturating_sub(split.attached.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        match timeout(remaining, split.data.next()).await {
+            Err(_) => break,
+            Ok(Some(Ok(WsMessage::Ping(_)))) => {
+                pings.push(split.attached.elapsed());
+                split.data.flush().await.expect("answer the Ping");
+            }
+            Ok(ended) => panic!(
+                "the idle forwarded data socket ended {:?} after attach (peer idle timeout \
+                 {PEER_IDLE:?}, Pings answered at {pings:?}): {ended:?}",
+                split.attached.elapsed()
+            ),
+        }
+    }
+    assert_eq!(pings.len(), 2, "one Ping per interval: {pings:?}");
+    let owner = split
+        .fixture
+        .handle
+        .snapshot()
+        .await
+        .expect("owner snapshot");
+    assert_eq!(
+        find_session(&owner, device_id())
+            .expect("the owner still holds the session")
+            .sockets,
+        2,
+        "the forwarded carrier must outlive the peer idle timeout"
+    );
+    split.shutdown().await;
+}
+
+fn keepalive_record() -> Bytes {
+    encode_peer_record(PeerRecordKind::Keepalive, &[])
+}
+
+/// The owner half on its own, driven by a raw peer stream: every Keepalive
+/// on an admitted forwarded data stream is answered with exactly one
+/// Keepalive, nothing is sent unprompted, and none of it reaches the actor
+/// (an empty record delivered as device data would be a malformed frame and
+/// would cost the session its carrier).
+#[tokio::test]
+async fn the_owner_answers_each_keepalive_once_and_the_actor_never_sees_it() {
+    let fixture = H3PeerFixture::new().await;
+    let control = register_control(&fixture, DEVICE_SPKI, device_id(), "keepalive-owner").await;
+    let _control_rx = control.rx;
+    let mut stream = open_raw(&fixture, InternalRoute::DeviceData).await;
+    let owner = current_target_owner(&fixture).await;
+    admit_device_data(
+        &mut stream,
+        &owner.token,
+        &control.ticket,
+        "keepalive-owner-request",
+        "keepalive-owner-stream",
+    )
+    .await;
+    let before = wait_snapshot(&fixture.handle, |snapshot| {
+        find_session(snapshot, device_id()).is_some_and(|session| session.sockets == 2)
+    })
+    .await;
+    let before = find_session(&before, device_id())
+        .expect("attached session")
+        .clone();
+    let errors_before = fixture.returned_errors.load(Ordering::Acquire);
+
+    // Nothing unprompted: the owner never originates a Keepalive.
+    assert!(
+        timeout(Duration::from_millis(300), stream.recv_chunk())
+            .await
+            .is_err(),
+        "the owner sent a record on an idle data stream before any Keepalive"
+    );
+
+    const SENT: usize = 3;
+    for _ in 0..SENT {
+        stream
+            .send_chunk(keepalive_record())
+            .await
+            .expect("send Keepalive");
+    }
+    let mut answered = Vec::new();
+    while answered.len() < SENT * 8 {
+        let chunk = timeout(Duration::from_secs(2), stream.recv_chunk())
+            .await
+            .expect("a Keepalive answer in time")
+            .expect("answer chunk")
+            .expect("the data stream stays open");
+        answered.extend_from_slice(chunk.as_bytes());
+    }
+    assert_eq!(
+        answered,
+        keepalive_record().repeat(SENT),
+        "one empty Keepalive per Keepalive, and nothing else"
+    );
+    assert!(
+        timeout(Duration::from_millis(300), stream.recv_chunk())
+            .await
+            .is_err(),
+        "the owner answered more Keepalives than it received"
+    );
+
+    let after = fixture.handle.snapshot().await.expect("owner snapshot");
+    let after = find_session(&after, device_id()).expect("the session is still held");
+    assert_eq!(
+        (
+            after.session_id.as_str(),
+            after.epoch,
+            after.phase.as_str(),
+            after.sockets,
+            after.active_generation,
+            after.queue_bytes,
+            after.queue_messages,
+        ),
+        (
+            before.session_id.as_str(),
+            before.epoch,
+            before.phase.as_str(),
+            before.sockets,
+            before.active_generation,
+            before.queue_bytes,
+            before.queue_messages,
+        ),
+        "a Keepalive must not reach the session"
+    );
+    assert_eq!(
+        fixture.returned_errors.load(Ordering::Acquire),
+        errors_before,
+        "a Keepalive is not a handler error on the forwarded data stream"
+    );
+    fixture.shutdown().await;
+}
+
+/// A Keepalive is a record of the forwarded data stream only.  On a
+/// forwarded control stream it is an unexpected kind and is handled as that
+/// stream handles any other: the stream ends, the registration is closed,
+/// and no Keepalive comes back.
+#[tokio::test]
+async fn a_keepalive_on_a_forwarded_control_stream_ends_it_unanswered() {
+    let fixture = H3PeerFixture::new_component_control().await;
+    let mut stream = open_raw(&fixture, InternalRoute::DeviceControl).await;
+    admit_component_control(
+        &mut stream,
+        "keepalive-control-request",
+        "keepalive-control-stream",
+        "keepalive-control-hello",
+    )
+    .await;
+    wait_snapshot(&fixture.handle, |snapshot| {
+        find_session(snapshot, device_id()).is_some()
+    })
+    .await;
+
+    stream
+        .send_chunk(keepalive_record())
+        .await
+        .expect("send Keepalive on the control stream");
+    let mut rest = Vec::new();
+    while let Ok(Some(chunk)) = timeout(Duration::from_secs(2), stream.recv_chunk())
+        .await
+        .expect("the control stream ends within the budget")
+    {
+        rest.extend_from_slice(chunk.as_bytes());
+    }
+    // Whatever the owner flushed before ending the stream, none of it is a
+    // Keepalive: walk the records and check every kind.
+    let mut offset = 0;
+    while offset + 8 <= rest.len() {
+        let length = u32::from_be_bytes(rest[offset..offset + 4].try_into().expect("length"));
+        assert_ne!(
+            rest[offset + 4],
+            PeerRecordKind::Keepalive.code(),
+            "a control stream answered a Keepalive"
+        );
+        offset += 8 + length as usize;
+    }
+    wait_snapshot(&fixture.handle, |snapshot| {
+        find_session(snapshot, device_id()).is_none()
+    })
+    .await;
+    fixture.shutdown().await;
+}
+
+/// Nor does a Keepalive stand in for the attachment ticket: as the first
+/// record of a forwarded data stream it is refused as an unexpected record
+/// before the attach is attempted, and the session is left as it was (a
+/// carrier that attached and was then lost would leave it `recovering`).
+#[tokio::test]
+async fn a_keepalive_in_place_of_the_data_ticket_is_an_unexpected_record() {
+    let fixture = H3PeerFixture::new().await;
+    let control = register_control(&fixture, DEVICE_SPKI, device_id(), "keepalive-ticket").await;
+    let _control_rx = control.rx;
+    let mut stream = open_raw(&fixture, InternalRoute::DeviceData).await;
+    let owner = current_target_owner(&fixture).await;
+    let envelope = device_envelope(
+        InternalRoute::DeviceData,
+        "keepalive-ticket-request",
+        "keepalive-ticket-stream",
+        &owner.token,
+    );
+    let before = fixture.handle.snapshot().await.expect("owner snapshot");
+    let before = find_session(&before, device_id())
+        .expect("the control session")
+        .clone();
+    let errors_before = fixture.returned_errors.load(Ordering::Acquire);
+    stream
+        .send_chunk(encode_peer_record(
+            PeerRecordKind::CompleteControlText,
+            &envelope.encode().expect("encode data envelope"),
+        ))
+        .await
+        .expect("send data envelope");
+    stream
+        .send_chunk(keepalive_record())
+        .await
+        .expect("send Keepalive as the first record");
+    wait_handler_error(&fixture, errors_before).await;
+    let after = fixture.handle.snapshot().await.expect("owner snapshot");
+    let after = find_session(&after, device_id()).expect("the control session is untouched");
+    assert_eq!(
+        (after.phase.as_str(), after.sockets),
+        (before.phase.as_str(), before.sockets),
+        "a refused first record must leave the session as it was"
+    );
+    fixture.shutdown().await;
+}

@@ -1,0 +1,344 @@
+//! Relay liveness beacons (task row E1-14).
+//!
+//! Every membership node is a required peer route, so before this module one
+//! dead relay left every surviving relay unready until it returned or an
+//! operator removed it from the reviewed inventory.  The membership authority,
+//! the signed inventory and what is trusted are deliberately unchanged.  What
+//! changes is the availability gate, and only for a peer that *shared*
+//! evidence says is gone:
+//!
+//! - Each cluster relay process keeps a short-lived beacon key in Redis for
+//!   its `(deployment incarnation, node)`, holding its boot identifier, from
+//!   the moment its private peer listener is bound for as long as its Redis
+//!   connection works.  The beacon does not follow the relay's own readiness:
+//!   a relay that is alive but unready still looks alive, so its peers never
+//!   excuse it.
+//! - When a peer's authenticated probe fails without any answer, the refresh
+//!   pass reads that peer's beacon.  A **successful** read that finds no
+//!   beacon, on [`ABSENT_PEER_CONFIRMATIONS`] consecutive passes, excuses the
+//!   route ([`PeerProbeState::Absent`]).  A present beacon, a failed or
+//!   timed-out read, or any probe outcome in which the peer answered keeps the
+//!   route unready exactly as before.
+//!
+//! The beacon grants nothing.  It is never read for authorization, ownership,
+//! routing or trust: an absent peer is not routable, and a present beacon
+//! admits no one.  A partition still fails closed, because a partitioned but
+//! running peer keeps its beacon.  A false excuse needs two independent
+//! faults at once: the peer unable to write Redis for a whole beacon lifetime
+//! (in which case it cannot renew its owner leases either and is itself
+//! unready) *and* unreachable from this relay.
+//!
+//! [`ABSENT_PEER_CONFIRMATIONS`]: crate::peer_runtime::peer_readiness::ABSENT_PEER_CONFIRMATIONS
+//! [`PeerProbeState::Absent`]: crate::PeerProbeState::Absent
+
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tunnel_catalog::{MAX_RELAY_BEACON_TTL, MIN_RELAY_BEACON_TTL, RelayBeacon, SharedCatalog};
+
+/// Default lifetime of one beacon write.  A hard-stopped relay's beacon is
+/// gone at most this long after its last refresh.
+pub const DEFAULT_RELAY_BEACON_TTL: Duration = Duration::from_secs(15);
+
+/// Default period between beacon refreshes.  With the default lifetime one
+/// failed refresh is tolerated before the beacon can lapse.
+pub const DEFAULT_RELAY_BEACON_REFRESH: Duration = Duration::from_secs(5);
+
+/// Shortest refresh period accepted.
+pub const MIN_RELAY_BEACON_REFRESH: Duration = Duration::from_millis(100);
+
+/// The lifetime must cover at least this many refresh periods, so a single
+/// late or failed refresh never lets a running relay's beacon lapse.
+pub const RELAY_BEACON_TTL_REFRESH_PERIODS: u32 = 2;
+
+/// Deadline for one beacon write, read or delete: the registry RPC deadline.
+/// A read that exceeds it is a failed read, never an absent beacon.
+pub const RELAY_BEACON_OPERATION_DEADLINE: Duration = Duration::from_secs(2);
+
+const _: () = assert!(
+    DEFAULT_RELAY_BEACON_TTL.as_millis()
+        >= DEFAULT_RELAY_BEACON_REFRESH.as_millis() * RELAY_BEACON_TTL_REFRESH_PERIODS as u128
+);
+
+/// Validated beacon timing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RelayBeaconTiming {
+    ttl: Duration,
+    refresh: Duration,
+}
+
+/// A refused beacon timing or identity.  Payload-free.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RelayBeaconError {
+    /// The lifetime is outside the catalog's accepted bound.
+    InvalidTtl,
+    /// The refresh period is below [`MIN_RELAY_BEACON_REFRESH`].
+    InvalidRefresh,
+    /// The lifetime covers fewer than
+    /// [`RELAY_BEACON_TTL_REFRESH_PERIODS`] refresh periods.
+    TtlShorterThanRefreshPeriods,
+    /// The deployment incarnation, node or boot identifier is empty.
+    InvalidIdentity,
+}
+
+impl fmt::Display for RelayBeaconError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidTtl => "relay beacon lifetime is out of bounds",
+            Self::InvalidRefresh => "relay beacon refresh period is too short",
+            Self::TtlShorterThanRefreshPeriods => {
+                "relay beacon lifetime is shorter than two refresh periods"
+            }
+            Self::InvalidIdentity => "relay beacon identity is invalid",
+        })
+    }
+}
+
+impl std::error::Error for RelayBeaconError {}
+
+impl RelayBeaconTiming {
+    /// Validate a lifetime and refresh period.
+    ///
+    /// # Errors
+    /// A lifetime outside `MIN_RELAY_BEACON_TTL..=MAX_RELAY_BEACON_TTL`, a
+    /// refresh period below [`MIN_RELAY_BEACON_REFRESH`], or a lifetime
+    /// shorter than [`RELAY_BEACON_TTL_REFRESH_PERIODS`] refresh periods.
+    pub fn new(ttl: Duration, refresh: Duration) -> Result<Self, RelayBeaconError> {
+        if !(MIN_RELAY_BEACON_TTL..=MAX_RELAY_BEACON_TTL).contains(&ttl) {
+            return Err(RelayBeaconError::InvalidTtl);
+        }
+        if refresh < MIN_RELAY_BEACON_REFRESH {
+            return Err(RelayBeaconError::InvalidRefresh);
+        }
+        if ttl < refresh.saturating_mul(RELAY_BEACON_TTL_REFRESH_PERIODS) {
+            return Err(RelayBeaconError::TtlShorterThanRefreshPeriods);
+        }
+        Ok(Self { ttl, refresh })
+    }
+
+    /// The lifetime of one beacon write.
+    #[must_use]
+    pub const fn ttl(self) -> Duration {
+        self.ttl
+    }
+
+    /// The period between refreshes.
+    #[must_use]
+    pub const fn refresh(self) -> Duration {
+        self.refresh
+    }
+}
+
+impl Default for RelayBeaconTiming {
+    fn default() -> Self {
+        Self {
+            ttl: DEFAULT_RELAY_BEACON_TTL,
+            refresh: DEFAULT_RELAY_BEACON_REFRESH,
+        }
+    }
+}
+
+/// What one bounded beacon read said about a peer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PeerBeaconObservation {
+    /// The authority answered and holds no unexpired beacon for the peer.
+    Absent,
+    /// The authority answered and the peer's beacon is live: the peer is
+    /// running, so its unreachability is this relay's or the path's fault.
+    Present,
+    /// The read failed or exceeded its deadline.  Never evidence of absence.
+    ReadFailed,
+}
+
+/// Payload-free counters of this relay's beacon activity.  No key, boot
+/// identifier or peer identity is exposed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RelayLivenessDiagnostics {
+    /// Beacon writes the authority acknowledged.
+    pub beacon_writes: u64,
+    /// Beacon writes that failed or exceeded their deadline.  Each is
+    /// retried on the next refresh period and never changes readiness.
+    pub beacon_write_failures: u64,
+    /// Reads of a peer's beacon that failed or exceeded their deadline.  A
+    /// failed read never excuses the peer.
+    pub beacon_read_failures: u64,
+    /// Whether the last beacon write was acknowledged.
+    pub last_write_ok: bool,
+}
+
+/// This relay process's liveness beacon and its view of its peers' beacons.
+pub struct RelayLiveness {
+    catalog: SharedCatalog,
+    beacon: RelayBeacon,
+    timing: RelayBeaconTiming,
+    writes: AtomicU64,
+    write_failures: AtomicU64,
+    read_failures: AtomicU64,
+    last_write_ok: AtomicBool,
+}
+
+impl fmt::Debug for RelayLiveness {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RelayLiveness")
+            .field("node_id", &self.beacon.node_id)
+            .field("timing", &self.timing)
+            .field("diagnostics", &self.diagnostics())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RelayLiveness {
+    /// Build the liveness state for one relay process.  Nothing is written
+    /// until [`Self::spawn_refresh`].
+    ///
+    /// # Errors
+    /// An empty deployment incarnation, node or boot identifier.
+    pub fn new(
+        catalog: SharedCatalog,
+        deployment_incarnation: impl Into<String>,
+        node_id: impl Into<String>,
+        boot_id: impl Into<String>,
+        timing: RelayBeaconTiming,
+    ) -> Result<Arc<Self>, RelayBeaconError> {
+        let beacon = RelayBeacon {
+            deployment_incarnation: deployment_incarnation.into(),
+            node_id: node_id.into(),
+            boot_id: boot_id.into(),
+        };
+        if beacon.deployment_incarnation.trim().is_empty()
+            || beacon.node_id.trim().is_empty()
+            || beacon.boot_id.trim().is_empty()
+        {
+            return Err(RelayBeaconError::InvalidIdentity);
+        }
+        Ok(Arc::new(Self {
+            catalog,
+            beacon,
+            timing,
+            writes: AtomicU64::new(0),
+            write_failures: AtomicU64::new(0),
+            read_failures: AtomicU64::new(0),
+            last_write_ok: AtomicBool::new(false),
+        }))
+    }
+
+    /// The validated timing this beacon is written with.
+    #[must_use]
+    pub fn timing(&self) -> RelayBeaconTiming {
+        self.timing
+    }
+
+    /// The current counters.
+    #[must_use]
+    pub fn diagnostics(&self) -> RelayLivenessDiagnostics {
+        RelayLivenessDiagnostics {
+            beacon_writes: self.writes.load(Ordering::Relaxed),
+            beacon_write_failures: self.write_failures.load(Ordering::Relaxed),
+            beacon_read_failures: self.read_failures.load(Ordering::Relaxed),
+            last_write_ok: self.last_write_ok.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Write the beacon once, bounded by
+    /// [`RELAY_BEACON_OPERATION_DEADLINE`].  A failure is counted and left
+    /// to the next refresh; it never changes this relay's readiness.
+    pub async fn refresh_once(&self) -> bool {
+        let written = matches!(
+            tokio::time::timeout(
+                RELAY_BEACON_OPERATION_DEADLINE,
+                self.catalog
+                    .refresh_relay_beacon(&self.beacon, self.timing.ttl),
+            )
+            .await,
+            Ok(Ok(()))
+        );
+        if written {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.write_failures.fetch_add(1, Ordering::Relaxed);
+        }
+        let previous = self.last_write_ok.swap(written, Ordering::Relaxed);
+        if previous && !written {
+            tracing::warn!(
+                node_id = %self.beacon.node_id,
+                "relay liveness beacon write failed; retrying on the next refresh period"
+            );
+        } else if !previous && written && self.writes.load(Ordering::Relaxed) > 1 {
+            tracing::info!(
+                node_id = %self.beacon.node_id,
+                "relay liveness beacon write recovered"
+            );
+        }
+        written
+    }
+
+    /// Start the one task that keeps this process's beacon alive.  It writes
+    /// at once and then every refresh period until `cancel` fires.  It does
+    /// not delete the beacon: a graceful shutdown calls [`Self::clear`] after
+    /// the relay has drained and released ownership.
+    pub fn spawn_refresh(self: &Arc<Self>, cancel: CancellationToken) -> JoinHandle<()> {
+        let liveness = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(liveness.timing.refresh);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break,
+                            _ = liveness.refresh_once() => {}
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// Best-effort delete of this process's own beacon, so a planned restart
+    /// is excused by its peers without waiting out the lifetime.  Only this
+    /// exact boot's beacon is removed; a failure leaves it to lapse.
+    pub async fn clear(&self) -> bool {
+        matches!(
+            tokio::time::timeout(
+                RELAY_BEACON_OPERATION_DEADLINE,
+                self.catalog.clear_relay_beacon(&self.beacon),
+            )
+            .await,
+            Ok(Ok(true))
+        )
+    }
+
+    /// One bounded read of a peer's beacon for the route refresh pass.
+    pub(crate) async fn observe_peer(&self, node_id: &str) -> PeerBeaconObservation {
+        match tokio::time::timeout(
+            RELAY_BEACON_OPERATION_DEADLINE,
+            self.catalog
+                .read_relay_beacon(&self.beacon.deployment_incarnation, node_id),
+        )
+        .await
+        {
+            Ok(Ok(None)) => PeerBeaconObservation::Absent,
+            Ok(Ok(Some(_))) => PeerBeaconObservation::Present,
+            Ok(Err(_)) | Err(_) => {
+                self.read_failures.fetch_add(1, Ordering::Relaxed);
+                PeerBeaconObservation::ReadFailed
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "relay_beacon_tests.rs"]
+pub(crate) mod tests;

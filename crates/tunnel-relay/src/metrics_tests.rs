@@ -152,6 +152,17 @@ fn rendered() -> String {
                 recycled: 5,
             },
         ],
+        peer_routes: Some(PeerRouteMetrics {
+            required: 3,
+            reachable: 2,
+            excused: 1,
+            liveness: Some(crate::RelayLivenessDiagnostics {
+                beacon_writes: 21,
+                beacon_write_failures: 4,
+                beacon_read_failures: 6,
+                last_write_ok: true,
+            }),
+        }),
     })
 }
 
@@ -325,11 +336,36 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
             queue_capacity: 1,
         },
         listeners: Vec::new(),
+        peer_routes: None,
     });
     assert!(
         !text.contains("tunnel_relay_membership_readiness"),
         "{text}"
     );
+    // E1-14: a relay without peer readiness renders no peer-route or
+    // liveness beacon series either.
+    assert!(!text.contains("tunnel_relay_peer_routes"), "{text}");
+    assert!(!text.contains("tunnel_relay_beacon"), "{text}");
+}
+
+/// E1-14: the required, reachable and excused peer route counts and the
+/// liveness beacon counters are scraped as plain counts.
+#[test]
+fn e1_14_peer_route_and_beacon_counters_are_scraped() {
+    let text = rendered();
+    for line in [
+        "tunnel_relay_peer_routes_required 3",
+        "tunnel_relay_peer_routes_reachable 2",
+        "tunnel_relay_peer_routes_excused 1",
+        "tunnel_relay_beacon_writes_total 21",
+        "tunnel_relay_beacon_write_failures_total 4",
+        "tunnel_relay_beacon_read_failures_total 6",
+    ] {
+        assert!(
+            text.lines().any(|candidate| candidate == line),
+            "missing `{line}`:\n{text}"
+        );
+    }
 }
 
 /// The hold's partition (every held OPEN leaves exactly once) can be checked

@@ -17,6 +17,8 @@ members = [
     "crates/tunnel-fs-ninep",
     "crates/tunnel-fs-provider",
     "crates/tunnel-http-bridge",
+    "crates/client-napi",
+    "crates/relay-napi",
     "crates/tunnel-http-forward",
     "crates/tunnel-mcp",
     "crates/tunnel-mcp-export",

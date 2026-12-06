@@ -33,18 +33,20 @@ mod peer_transport_diagnostics;
 pub mod provisioning;
 pub mod recovery;
 pub mod redis_connection;
+pub mod relay_beacon;
 pub mod routing;
 mod runtime;
+pub mod startup;
 mod wire;
 
 pub use actor::{
-    ListenerSocketOptions, OwnershipSurrenderCheck, PeerListenerConfig, Relay, RelayError,
-    RelayHandle, RunningRelay,
+    EmbeddedIngress, EmbeddedOptions, EmbeddedRequest, EmbeddedServeError, ListenerSocketOptions,
+    OwnershipSurrenderCheck, PeerListenerConfig, Relay, RelayError, RelayHandle, RunningRelay,
 };
 pub use config::{
-    ClusterConfig, DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER, HttpForwardServeConfig,
-    MAX_PENDING_OPERATIONS_PER_OWNER_CEILING, PrivateEndpointPolicyConfig, RecoveryConfig,
-    RelayLimits, RelayOptions, ServeConfig,
+    ClusterConfig, DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER, EmbeddedConfig,
+    HttpForwardServeConfig, MAX_PENDING_OPERATIONS_PER_OWNER_CEILING, PrivateEndpointPolicyConfig,
+    RecoveryConfig, RelayLimits, RelayOptions, ServeConfig,
 };
 pub use consumer_write_diagnostics::{
     ConsumerIngressKind, ConsumerWriteDiagnosticSnapshot, ConsumerWriteScope,
@@ -56,8 +58,10 @@ pub use http::forward::{
     PEER_HOP_WINDOW_RECORDS,
 };
 pub use http::{
-    ConsumerUpgradeBarrier, ControlAttachBarrier, PeerAdmissionBarrier, PeerAdmissionScope,
-    consumer_router, device_router, device_router_with_peer_and_barrier, peer_ingress_handler,
+    ConsumerUpgradeBarrier, ControlAttachBarrier, DeviceKeyProofConfig, DeviceKeyProofConfigError,
+    MAX_KEY_PROOF_HOSTNAMES, MAX_PENDING_DEVICE_PROOFS, PeerAdmissionBarrier, PeerAdmissionScope,
+    consumer_router, device_router, device_router_with_key_proof,
+    device_router_with_peer_and_barrier, peer_ingress_handler,
     peer_ingress_handler_with_http_forward, router, router_with_peer,
 };
 pub use membership_runtime::{
@@ -81,8 +85,8 @@ pub use peer_fault_diagnostics::{
     TaskClosureCause, TaskClosureEventSnapshot, TaskClosureScope, TaskClosureStage,
 };
 pub use peer_runtime::peer_readiness::{
-    PeerListenerState, PeerProbeState, PeerReadiness, PeerReadinessError, PeerReadinessSnapshot,
-    PeerRouteReadiness, PeerRouteTarget,
+    ABSENT_PEER_CONFIRMATIONS, PeerListenerState, PeerProbeState, PeerReadiness,
+    PeerReadinessError, PeerReadinessSnapshot, PeerRouteReadiness, PeerRouteTarget,
 };
 pub use peer_runtime::{
     InboundPeerRequest, PeerBindingProvider, PeerIngressHandler, PeerOpenDiagnosticStage,
@@ -95,6 +99,10 @@ pub use peer_transport_diagnostics::{
 pub use recovery::{
     QuiescenceAcknowledgement, QuiescenceStatus, RecoverRequest, RecoveryObservation,
     RecoveryOutcome, RecoveryWorkflowConfig, RecoveryWorkflowError,
+};
+pub use relay_beacon::{
+    DEFAULT_RELAY_BEACON_REFRESH, DEFAULT_RELAY_BEACON_TTL, RelayBeaconError, RelayBeaconTiming,
+    RelayLiveness, RelayLivenessDiagnostics,
 };
 pub use runtime::{
     OwnerUnregisterEvent, OwnerUnregisterKind, RelayCarrierSnapshot, RelayRotationSnapshot,

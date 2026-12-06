@@ -1,0 +1,337 @@
+'use strict'
+// Embed the relay in an existing Node web server (task row E1-08).
+//
+// This file is glue between Node's HTTP objects and the addon: it carries
+// bytes and nothing else.  The relay authenticates, authorizes and routes.
+//
+// The addon is `relay-napi.node` beside this file (a `cargo build -p
+// relay-napi` output, renamed) and nothing else: no environment variable or
+// option names another library, so whatever can set the server's environment
+// cannot make it load one.
+
+const path = require('node:path')
+
+const native = require(path.join(__dirname, 'relay-napi.node'))
+
+// How long an upgraded socket whose stream the relay has ended is given to
+// end its own side before it is destroyed.
+const CLOSE_GRACE_MS = 2000
+
+// Headers that describe the consumer's connection with the host, not the
+// request (RFC 9110 section 7.6.1, and the Proxy-* family): never forwarded
+// on a plain request.  The relay's answer is filtered the same way natively.
+const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'te', 'trailer'])
+
+/** The end-to-end headers of a plain request, as `[name, value]` pairs. */
+function endToEndHeaders(rawHeaders) {
+  // `Connection` nominates further hop-by-hop headers by name.
+  const nominated = new Set()
+  for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
+    if (rawHeaders[index].toLowerCase() !== 'connection') continue
+    for (const name of rawHeaders[index + 1].split(',')) nominated.add(name.trim().toLowerCase())
+  }
+  return headerPairs(rawHeaders, (name) => !HOP_BY_HOP.has(name) && !name.startsWith('proxy-') && !nominated.has(name))
+}
+
+function headerPairs(rawHeaders, keep) {
+  const pairs = []
+  for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
+    if (keep(rawHeaders[index].toLowerCase())) pairs.push([rawHeaders[index], rawHeaders[index + 1]])
+  }
+  return pairs
+}
+
+/**
+ * Report an exception thrown while the relay's bytes were being written to
+ * the host's response or socket: a process warning with code
+ * `RELAY_DELIVERY_THREW`, the thrown value as its `cause`.  That one
+ * exchange is ended; the relay keeps running.
+ */
+function reportDeliveryError(thrown) {
+  const detail = thrown instanceof Error ? thrown.message : String(thrown)
+  const warning = new Error(`writing the relay's bytes to the host threw; that exchange was ended: ${detail}`)
+  warning.name = 'RelayDeliveryWarning'
+  warning.code = 'RELAY_DELIVERY_THREW'
+  warning.cause = thrown
+  process.emitWarning(warning)
+}
+
+class EmbeddedRelay {
+  /** @param {string} configPath a relay ServeConfig file with an [embedded] table */
+  static async start(configPath) {
+    return new EmbeddedRelay(await native.startRelay(configPath))
+  }
+
+  constructor(relay) {
+    this.relay = relay
+  }
+
+  /**
+   * Forward one plain request to the relay and write its response.
+   * `req.originalUrl` (Express) is used when present, so the relay sees the
+   * path prefix it is configured under.
+   */
+  async handleRequest(req, res) {
+    // Nobody to answer: the consumer is gone already.
+    if (res.destroyed) return
+    // A request destroyed before its body ended can never be completed.
+    // (After `end`, Node itself marks a request destroyed: that one is fine.)
+    if (req.destroyed && !req.readableEnded) {
+      res.destroy()
+      return
+    }
+    const request = this.relay.request({
+      method: req.method,
+      target: req.originalUrl || req.url,
+      headers: endToEndHeaders(req.rawHeaders),
+    })
+    let finished = false
+    const abort = () => {
+      if (!finished) request.abort().catch(() => {})
+    }
+    // The consumer went away before the answer was complete: cancel the
+    // relay's side rather than let it run.  Nothing else aborts: the relay
+    // not reading the body is not a failure of the request.
+    res.once('close', abort)
+    // Request body to the relay.  The calls that do not wait are tried first;
+    // a full queue pauses the consumer's upload until the relay has room.
+    // Once the relay stops reading (it may answer without reading the body
+    // at all: 401, 413) the rest is read and discarded, so the answer is
+    // never held up or cut by a body still arriving.
+    let discard = false
+    const drain = () => {
+      discard = true
+      req.resume()
+    }
+    req.on('error', () => {})
+    // A write waiting for room in the relay's queue.  Node can still emit
+    // `end` (and, across a resume, `data`) while it waits, so whatever
+    // follows goes behind it: the relay sees the body in order.
+    let waiting = null
+    req.on('data', (chunk) => {
+      if (discard) return
+      try {
+        if (waiting === null && request.tryWriteBody(chunk)) return
+      } catch {
+        discard = true
+        return
+      }
+      req.pause()
+      const write = (waiting || Promise.resolve()).then(() => request.writeBody(chunk))
+      waiting = write
+      write.then(() => {
+        if (waiting !== write) return
+        waiting = null
+        req.resume()
+      }, drain)
+    })
+    const ended = () => {
+      const end = () => {
+        if (!discard && !request.tryEndBody()) request.endBody().catch(() => {})
+      }
+      if (waiting === null) end()
+      else waiting.then(end, () => {})
+    }
+    // A body already read to its end (a body parser ran before this handler)
+    // emits nothing more: the relay is given an empty body rather than left
+    // waiting for one.  Mount the relay before anything that reads bodies.
+    if (req.readableEnded) ended()
+    else req.once('end', ended)
+    try {
+      const head = await request.response()
+      // The consumer left while the relay was answering.  Its `close` has
+      // been and gone, so nothing later would say so.
+      if (res.destroyed) {
+        finished = true
+        request.abort().catch(() => {})
+        return
+      }
+      res.writeHead(head.status, head.headers.flat())
+      if (head.ended) {
+        // The whole answer is here: head and body leave in one write.
+        finished = true
+        res.end(head.body)
+        drain()
+      } else {
+        // Send the head now: a streamed response may wait long for a first chunk.
+        if (head.body) res.write(head.body)
+        else res.flushHeaders()
+        // The rest is pushed by the relay, a bounded number of chunks ahead
+        // of their acknowledgement, so a consumer that is not reading stops
+        // the relay's body being read.  Ends with the body, or with the
+        // consumer going away (its `close` has already aborted the relay's
+        // side; a destroyed response never emits `drain`).
+        await new Promise((resolve, reject) => {
+          res.once('close', resolve)
+          request.pumpBody((error, chunk) => {
+            try {
+              // The last call is always an error or the end, so this settles
+              // even if the consumer's `close` was missed.
+              if (error) reject(error)
+              else if (chunk === null) resolve()
+              else if (res.destroyed) return
+              else if (res.write(chunk)) request.ackBody()
+              else res.once('drain', () => request.ackBody())
+            } catch (thrown) {
+              // Thrown here it would be an uncaught exception of the whole
+              // process, with the chunk never acknowledged.
+              reportDeliveryError(thrown)
+              reject(thrown)
+            }
+          })
+        })
+        finished = true
+        res.end()
+        drain()
+      }
+    } catch (error) {
+      finished = true
+      request.abort().catch(() => {})
+      drain()
+      if (res.headersSent) res.destroy(error)
+      else {
+        res.writeHead(502, { 'content-type': 'text/plain' })
+        res.end('relay unavailable\n')
+      }
+    }
+  }
+
+  /**
+   * Hand an upgrade to the relay: for `server.on('upgrade', ...)`.
+   * The request head is written to the relay as received, then the socket's
+   * bytes go both ways.  Resolves when the socket is finished.
+   */
+  handleUpgrade(req, socket, head) {
+    return new Promise((resolve) => {
+      let stream
+      let done = false
+      // Releases the relay's side and the socket.  `flush` keeps what was
+      // already written to the socket (the relay's last bytes, a refusal):
+      // it is destroyed once that is out.
+      let grace = null
+      const finish = (flush) => {
+        if (done) return
+        done = true
+        clearTimeout(grace)
+        stream.close()
+        if (flush === true) socket.destroySoon()
+        else socket.destroy()
+        resolve()
+      }
+      // The stream is finished when both sides have ended theirs.
+      let relayEnded = false
+      let peerEnded = false
+      const ended = () => {
+        if (relayEnded && peerEnded) finish(true)
+      }
+      try {
+        // Relay to socket.  The relay delivers a bounded number of chunks
+        // ahead of their acknowledgement, so a socket that is not draining
+        // stops the relay's writes.
+        stream = this.relay.connect((error, chunk) => {
+          if (done) return
+          try {
+            deliver(error, chunk)
+          } catch (thrown) {
+            // As for a response: not an uncaught exception, not a stream
+            // left waiting for an acknowledgement.
+            reportDeliveryError(thrown)
+            finish()
+          }
+        })
+        const deliver = (error, chunk) => {
+          if (error) finish()
+          else if (chunk === null) {
+            // The relay is finished with the stream: it reads nothing more
+            // and has nothing more to send.  The socket's write side is
+            // ended; what the peer still sends is discarded, so the relay's
+            // last bytes (a refusal, a close frame) are not lost to a reset.
+            // A peer that then neither ends nor closes is not waited for
+            // beyond the grace.
+            relayEnded = true
+            socket.end()
+            stopSending()
+            grace = setTimeout(finish, CLOSE_GRACE_MS)
+            grace.unref()
+            ended()
+          } else if (socket.write(chunk)) stream.ack()
+          else socket.once('drain', () => stream.ack())
+        }
+      } catch {
+        socket.destroy()
+        resolve()
+        return
+      }
+      // Socket to relay.  `tryWrite` does not wait; when the relay's queue is
+      // full the socket is paused until the waiting `write` is through.  A
+      // relay that has stopped reading (it refused the upgrade, or its side
+      // ended) is not a failure: what the peer still sends is discarded and
+      // the relay's answer, still on its way, is what ends the socket.
+      let sending = true
+      let waiting = null
+      const stopSending = () => {
+        sending = false
+        socket.resume()
+      }
+      const forward = (chunk) => {
+        if (!sending) return
+        try {
+          if (waiting === null && stream.tryWrite(chunk)) return
+        } catch {
+          stopSending()
+          return
+        }
+        socket.pause()
+        const write = (waiting || Promise.resolve()).then(() => stream.write(chunk))
+        waiting = write
+        write.then(() => {
+          if (waiting !== write) return
+          waiting = null
+          socket.resume()
+        }, stopSending)
+      }
+      let lines = `${req.method} ${req.originalUrl || req.url} HTTP/1.1\r\n`
+      for (const [name, value] of headerPairs(req.rawHeaders, () => true)) lines += `${name}: ${value}\r\n`
+      forward(Buffer.from(lines + '\r\n', 'latin1'))
+      if (head && head.length) forward(head)
+      socket.on('error', () => {})
+      socket.on('data', forward)
+      socket.once('end', () => {
+        peerEnded = true
+        // The relay may still send: it is told the peer is done sending.
+        if (sending) (waiting || Promise.resolve()).then(() => stream.end()).catch(stopSending)
+        ended()
+      })
+      // The socket closing, for any reason, ends both directions.
+      socket.once('close', () => finish())
+    })
+  }
+
+  /**
+   * Shut the relay down in order: it stops admitting, closes sessions and
+   * releases its ownership leases.  Resolves when that is done; calling it
+   * again, or after the relay stopped, gives the same answer and is safe.
+   * Rejects if the shutdown failed, and if the relay had already stopped
+   * itself, with the reason.  From the call on, requests and upgrades are
+   * answered 503.
+   */
+  shutdown() {
+    return this.relay.shutdown()
+  }
+
+  /**
+   * Resolves when the relay has stopped, for any reason, and never rejects:
+   * `{ reason: 'shutdown' }` after `shutdown()` (with `error` if it failed),
+   * or `{ reason: 'failed', error }` when the relay stopped itself because
+   * one of its tasks failed.  A relay that stopped itself does not come back:
+   * exit and let the process manager start a new one.
+   */
+  get stopped() {
+    if (!this.stopping) {
+      this.stopping = this.relay.stopped().then(({ reason, error }) => (error == null ? { reason } : { reason, error }))
+    }
+    return this.stopping
+  }
+}
+
+module.exports = { EmbeddedRelay, initLogging: native.initLogging }

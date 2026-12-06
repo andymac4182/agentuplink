@@ -138,6 +138,10 @@ CAPTURE = CRATE / "src" / "capture.rs"
 FIXTURE_LIB = FIXTURE / "src" / "lib.rs"
 FIXTURE_PROCESS = FIXTURE / "src" / "process.rs"
 CLIENT = FIXTURE / "src" / "client.rs"
+# The task that owns the device's registries (leases and capture identities)
+# since the lock-removal refactor (56c5e6a6); the lease and capture guards
+# that `client.rs` used to apply under its own lock are applied here.
+REGISTRIES = FIXTURE / "src" / "registries.rs"
 
 # Chunk 4.
 EXPORT = REPO / "crates" / "tunnel-cua-export"
@@ -1940,14 +1944,12 @@ CASES_C9: list[tuple[str, list[Edit], bool]] = [
         "M5-C05: learning a grant revision frees the lease it superseded in the same step",
         [
             (
-                CLIENT,
-                """        self.grant_revision = revision;
-        leases.reconcile_grant(self.session, revision)
-    }""",
-                """        self.grant_revision = revision;
-        let _ = &mut leases;
-        Vec::new()
-    }""",
+                REGISTRIES,
+                """                let _ = reply.send(self.leases.reconcile_grant(session, revision));""",
+                """                let _ = reply.send({
+                    let _ = (session, revision);
+                    Vec::new()
+                });""",
             )
         ],
         False,
@@ -2015,9 +2017,20 @@ CASES_C9: list[tuple[str, list[Edit], bool]] = [
         "M5-C14: the device records an undeclared scale rather than assuming 1x",
         [
             (
-                CLIENT,
-                """            None => captures.record_undeclared_scale(&self.target, display, width, height),""",
-                """            None => captures.record(&self.target, display, width, height, 100),""",
+                REGISTRIES,
+                """                    None => self.captures.record_undeclared_scale(
+                        &capture.target,
+                        capture.display,
+                        capture.width,
+                        capture.height,
+                    ),""",
+                """                    None => self.captures.record(
+                        &capture.target,
+                        capture.display,
+                        capture.width,
+                        capture.height,
+                        100,
+                    ),""",
             )
         ],
         False,
@@ -2051,13 +2064,12 @@ CASES_C9: list[tuple[str, list[Edit], bool]] = [
         "M5-C05: ending a session releases the leases it holds",
         [
             (
-                CLIENT,
-                """            .release_all_for_session(session)
-    }""",
-                """            .holder(&TargetSession::new(""))
-            .map(|_| Vec::new())
-            .unwrap_or_default()
-    }""",
+                REGISTRIES,
+                """                let _ = reply.send(self.leases.release_all_for_session(session));""",
+                """                let _ = reply.send({
+                    let _ = session;
+                    Vec::new()
+                });""",
             )
         ],
         False,

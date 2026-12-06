@@ -61,6 +61,7 @@ use self::peer_readiness::{
     PeerReadiness, PeerReadinessError, PeerRouteTarget,
 };
 use crate::owner_task::OwnerTask;
+use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
 use crate::{
     http::{PeerAdmissionBarrier, PeerAdmissionScope},
     membership_runtime::PeerAdmissionCancellation,
@@ -159,6 +160,10 @@ const PEER_ERROR_CODE_HEADER: &str = "x-agent-tunnel-error-code";
 const PEER_RETRYABLE_HEADER: &str = "x-agent-tunnel-retryable";
 const PEER_RETRY_AFTER_MS_HEADER: &str = "x-agent-tunnel-retry-after-ms";
 pub(crate) const OWNER_NOT_READY_RETRY_AFTER_MS: u64 = 250;
+/// Retry hint for a request whose owner relay is excused as absent
+/// (E1-14).  One route refresh interval: the soonest a returned peer can be
+/// probed, and about when a dead owner's lease lets a successor claim.
+pub(crate) const ABSENT_PEER_RETRY_AFTER_MS: u64 = 5_000;
 pub(crate) const STREAM_LIMIT_RETRY_AFTER_MS: u64 = 250;
 const MAX_OWNER_NOT_READY_RETRY_AFTER_MS: u64 = 5_000;
 const MAX_STREAM_LIMIT_RETRY_AFTER_MS: u64 = 5_000;
@@ -396,6 +401,13 @@ pub enum PeerRuntimeError {
     /// named (task row M7-C110).  Pre-admission; the ingress has dropped its
     /// cached route, so a consumer retry performs a fresh owner lookup.
     OwnerChanged { retry_after_ms: u64 },
+    /// The owner's relay is currently excused as absent (task row E1-14):
+    /// its probe gets no answer and the shared authority holds no liveness
+    /// beacon for it.  Nothing was dialled, so nothing was dispatched.  This
+    /// is a statement about this relay's fresh route evidence, not a
+    /// transport fault against the peer; the route refresh pass alone
+    /// notices the peer's return.
+    PeerAbsent { retry_after_ms: u64 },
     /// The authenticated peer membership admission expired.
     MembershipExpired,
     /// The peer stream was already completed or cancelled.
@@ -422,6 +434,9 @@ impl fmt::Display for PeerRuntimeError {
                 formatter.write_str("peer stream has an invalid first record")
             }
             Self::OwnerNotReady { .. } => formatter.write_str("peer owner is not ready"),
+            Self::PeerAbsent { .. } => {
+                formatter.write_str("owner relay is absent; its route is not routable")
+            }
             Self::RotationFreeze { .. } => {
                 formatter.write_str("peer owner is in a data-rotation freeze")
             }
@@ -542,6 +557,7 @@ fn peer_transport_error(error: PeerRuntimeError) -> PeerTransportError {
         | PeerRuntimeError::RemoteStatus(_)
         | PeerRuntimeError::UnexpectedRecord(_)
         | PeerRuntimeError::OwnerNotReady { .. }
+        | PeerRuntimeError::PeerAbsent { .. }
         | PeerRuntimeError::RotationFreeze { .. }
         | PeerRuntimeError::Capacity { .. }
         | PeerRuntimeError::OwnerChanged { .. } => {
@@ -802,6 +818,10 @@ pub struct PeerRuntime {
     bindings: Arc<dyn PeerBindingProvider>,
     source: PeerIdentity,
     readiness: Option<Arc<PeerReadiness>>,
+    /// This relay's liveness beacon and its bounded reads of its peers'
+    /// beacons (task row E1-14).  `None` keeps the gate exactly as it was:
+    /// an unreachable required route is never excused.
+    liveness: Option<Arc<RelayLiveness>>,
     /// Cluster-level record budgets are shared by all request streams on one
     /// direct destination.  The transport applies an independent connection
     /// budget to the encoded HTTP/3 body.
@@ -1061,6 +1081,40 @@ fn stream_limit_retry_after(response: &Response<()>) -> Option<u64> {
         .then_some(retry_after_ms)
 }
 
+/// Whether a failed route probe leaves open that the peer process is gone
+/// (task row E1-14).
+///
+/// Only a probe that ended without a typed answer from the peer qualifies:
+/// its deadline elapsed, or the QUIC or HTTP/3 layer failed.  Everything in
+/// which the peer, or this relay, positively answered is excluded and can
+/// never lead to an excuse, whatever the beacon says:
+///
+/// - `Capacity` is a transport bound, recorded as capacity exhaustion.
+/// - `Authentication` and [`PeerRuntimeError::PeerIdentityMismatch`]: a
+///   peer completed the handshake with a role, node or key the signed route
+///   does not approve.  It is present, not absent.
+/// - `GoAway`, a non-success status and an unexpected body: the peer
+///   answered.
+/// - `PinsUnavailable`, `Cancelled`, `LocalIdentityRetired` and an invalid
+///   endpoint are conditions of this relay, not of the peer.
+///
+/// The untyped QUIC and HTTP/3 failures are included because that is how a
+/// closed, refused or idle-timed-out connection to a stopped peer surfaces.
+/// They are also how two failures of a *running* peer surface, which this
+/// function therefore cannot tell apart: a handshake that failed below the
+/// pin check (for example a certificate outside the peer CA), and a peer
+/// that refuses the probe by finishing the stream without response headers.
+/// Neither can produce an excuse by itself.  The running peer keeps its
+/// beacon, and the beacon must be absent on consecutive passes.
+fn probe_failure_may_be_absence(error: &PeerRuntimeError) -> bool {
+    matches!(
+        error,
+        PeerRuntimeError::Transport(
+            PeerTransportError::Timeout | PeerTransportError::Quic(_) | PeerTransportError::H3(_)
+        )
+    )
+}
+
 impl PeerRuntime {
     /// Construct a peer runtime around an already configured HTTP/3 client.
     ///
@@ -1118,8 +1172,31 @@ impl PeerRuntime {
             bindings,
             source: PeerIdentity::new(source_node_id, source_boot_id),
             readiness,
+            liveness: None,
             budgets: Arc::new(DestinationBudgets::new()),
         }
+    }
+
+    /// Install relay liveness evidence (task row E1-14), before the runtime
+    /// is shared.
+    ///
+    /// With it, a required route whose authenticated probe got no answer is
+    /// excused from the readiness gate once the shared authority has
+    /// reported that peer's liveness beacon absent on consecutive refresh
+    /// passes.  It changes nothing else: the beacon is never an input to
+    /// routing, binding, admission or trust, and an excused peer is never
+    /// routable.
+    #[must_use]
+    pub fn with_relay_liveness(mut self, liveness: Arc<RelayLiveness>) -> Self {
+        self.liveness = Some(liveness);
+        self
+    }
+
+    /// The relay liveness state behind the absent-peer excuse, when
+    /// installed.  Diagnostics only.
+    #[must_use]
+    pub fn relay_liveness(&self) -> Option<&Arc<RelayLiveness>> {
+        self.liveness.as_ref()
     }
 
     /// Build the transport adapter for the owner-side private listener.
@@ -1308,20 +1385,39 @@ impl PeerRuntime {
             let result = self
                 .probe_route_with_deadline(&target, PEER_PROBE_TIMEOUT)
                 .await;
-            (target, result)
+            // Only a probe that got no answer from the peer asks the shared
+            // authority whether the peer process is still alive (E1-14).
+            // The read rides the probe's bounded concurrency and has its own
+            // deadline; it is evidence for this pass alone.
+            let beacon = match (&result, &self.liveness) {
+                (Err(error), Some(liveness)) if probe_failure_may_be_absence(error) => {
+                    Some(liveness.observe_peer(target.node_id()).await)
+                }
+                _ => None,
+            };
+            (target, result, beacon)
         }))
         .buffer_unordered(MAX_CONCURRENT_PEER_PROBES);
         let mut first_error = None;
-        while let Some((target, result)) = probes.next().await {
+        while let Some((target, result, beacon)) = probes.next().await {
             match result {
                 Ok(observed_spki) => {
                     // Record which approved key proved the route, so a later
                     // record that only changes *other* keys of this peer
                     // keeps the proof instead of dropping readiness (M8-C30).
-                    let _published = readiness
+                    let was_absent = readiness
+                        .route_readiness(target.node_id())
+                        .is_some_and(|route| route.state == PeerProbeState::Absent);
+                    let published = readiness
                         .record_probe_proven_at(revision, &target, &observed_spki)
                         .await
                         .map_err(peer_readiness_error)?;
+                    if was_absent && published {
+                        tracing::info!(
+                            node_id = %target.node_id(),
+                            "excused peer answered its probe again; its route is proven and routable"
+                        );
+                    }
                     // A successful health stream proves one slot for this
                     // route only; stale results are deliberately ignored.
                 }
@@ -1334,16 +1430,47 @@ impl PeerRuntime {
                     } else {
                         PeerProbeState::Unreachable
                     };
+                    let was_absent = readiness
+                        .route_readiness(target.node_id())
+                        .is_some_and(|route| route.state == PeerProbeState::Absent);
                     // Keep the publication fence: an older refresh must not
                     // overwrite a newer route revision.  Its transport
                     // outcome still belongs to this caller, though.  Dropping
                     // a stale Capacity error here turns an overlapping
                     // refresh into a false Ok(()) and hides the real probe
                     // failure from readiness reconciliation.
-                    let _published = readiness
-                        .record_probe_at(revision, &target, probe_state)
-                        .await
-                        .map_err(peer_readiness_error)?;
+                    let _published = if beacon == Some(PeerBeaconObservation::Absent) {
+                        // The probe got no answer and the authority, read
+                        // successfully just now, holds no beacon for the
+                        // peer.  The table counts the confirmations; the
+                        // route is excused only after consecutive passes.
+                        readiness
+                            .record_absence_at(revision, &target)
+                            .await
+                            .map_err(peer_readiness_error)?
+                    } else {
+                        // Capacity, an answer from the peer, a live beacon
+                        // (the peer is running, so the fault is here or on
+                        // the path) and a failed beacon read all fail closed.
+                        readiness
+                            .record_probe_at(revision, &target, probe_state)
+                            .await
+                            .map_err(peer_readiness_error)?
+                    };
+                    let is_absent = readiness
+                        .route_readiness(target.node_id())
+                        .is_some_and(|route| route.state == PeerProbeState::Absent);
+                    if is_absent && !was_absent {
+                        tracing::warn!(
+                            node_id = %target.node_id(),
+                            "required peer is unreachable and has no liveness beacon; its route is excused from readiness and is not routable"
+                        );
+                    } else if was_absent && !is_absent {
+                        tracing::warn!(
+                            node_id = %target.node_id(),
+                            "required peer is unreachable but no longer confirmed absent; its route is required again"
+                        );
+                    }
                     first_error.get_or_insert(error);
                 }
             }
@@ -1653,6 +1780,22 @@ impl PeerRuntime {
             .body(())
             .map_err(|_| PeerRuntimeError::Closed)?;
         let readiness_target = PeerRouteTarget::from_verified_binding(binding);
+        // A route the refresh pass currently excuses as absent is not
+        // routable (E1-14).  Answer at once instead of spending the peer
+        // handshake deadline dialling a relay that shared evidence says is
+        // gone.  Only a fresh `Absent` route is refused here -- the same
+        // check cluster readiness uses -- so a reachable, pending or merely
+        // unreachable route is dialled exactly as before, and a returned
+        // peer is routable again as soon as one refresh pass has probed it.
+        if self
+            .readiness
+            .as_ref()
+            .is_some_and(|readiness| readiness.route_excused(&readiness_target))
+        {
+            return Err(PeerRuntimeError::PeerAbsent {
+                retry_after_ms: ABSENT_PEER_RETRY_AFTER_MS,
+            });
+        }
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::PoolConnect);
         }
@@ -2194,6 +2337,14 @@ pub struct PeerExchangeRecv {
 }
 
 impl PeerExchangeRecv {
+    /// Configured peer idle bound.  A caller whose loop has other wakeups
+    /// keeps one absolute deadline from it with [`Self::recv_message_until`]:
+    /// [`Self::recv_message`] restarts the bound on every call.
+    #[must_use]
+    pub fn idle_timeout(&self) -> Duration {
+        self.recv.idle_timeout()
+    }
+
     /// Accept the owner's response headers before reading records.
     pub async fn accept_response(&mut self) -> Result<Response<()>, PeerRuntimeError> {
         let response =

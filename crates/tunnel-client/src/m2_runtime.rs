@@ -12,6 +12,7 @@ use super::{
     QueueBudget, Readiness, RuntimeConfig, SessionInfo, WriterKind, data_url_for, encode_control,
     message_id, open_socket, sanitize_error, send_control_direct,
 };
+use crate::device_liveness::{Received, Watched};
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -110,7 +111,27 @@ const M2_DEADLINE_POLL: Duration = Duration::from_millis(100);
 const M2_RECOVERY_RESET_FENCED_SUCCESSOR: &str = "fenced_successor_activated";
 const M2_EVENT_CAPACITY: usize = 256;
 const M2_CARRIER_QUEUE_FRAMES: usize = 128;
-const M2_MAX_WEBSOCKET_CONTROL_PAYLOAD: usize = 125;
+// **Who answers the relay's WebSocket Ping** (task row E1-28): the WebSocket
+// layer, once, and nothing in this module.
+//
+// `tungstenite` queues a Pong the moment it reads a Ping and writes it before
+// it reads the next frame, or with the next write on that socket, whichever
+// comes first.  This client used to queue a Pong of its own to the socket's
+// writer task as well, so the relay received two for every Ping: the
+// reader's next poll flushed the automatic one before the writer got to the
+// second.  (Written before any further read, a Pong *replaces* the automatic
+// one, which is why the handshake loops that answer on the unsplit socket
+// send exactly one.)
+//
+// The automatic Pong is enough because every device socket is read
+// continuously: each data socket has a reader task that polls again as soon
+// as it has handed a frame to the actor, and the actor polls the control
+// socket on every turn of its loop.  Where a read is held back -- the actor
+// is behind, or the control read gate is closed for want of spill headroom --
+// the old Pong was held back with it, behind the same actor; and any frame
+// this client writes meanwhile carries the queued Pong and is itself the
+// inbound frame the relay's idle deadline asks for.  The Pong costs no queue
+// slot and no budget: the layer keeps at most one, the latest.
 // Keep a small part of the existing carrier queue available for cumulative
 // control and terminal frames while bulk DATA is backpressured.  This is a
 // reservation inside the fixed queue, not additional capacity.
@@ -285,8 +306,7 @@ pub(super) async fn connect_m2(
     if options.cancellation.is_cancelled() {
         return Err(ClientError::Cancelled);
     }
-    let tls =
-        super::load_client_config(&options.config.credentials).map_err(ClientError::Credential)?;
+    let tls = crate::device_transport::DeviceTransport::from_config(&options.config)?;
     let control_url = Url::parse(&options.config.relay_url)
         .map_err(|_| ClientError::Invalid("relay_url is not a valid URL"))?;
     let (readiness_tx, readiness_rx) = watch::channel(Readiness::Connecting);
@@ -662,7 +682,6 @@ impl CarrierKey {
 #[derive(Debug)]
 enum CarrierCommand {
     Frame(QueuedCarrierFrame),
-    Message(Message),
     Barrier,
     Close(oneshot::Sender<()>),
 }
@@ -705,6 +724,8 @@ enum CarrierEvent {
     ReaderClosed {
         key: CarrierKey,
         peer_closed: bool,
+        /// The reader gave the socket up at its receive deadline.
+        silent: bool,
     },
     WriterClosed {
         key: CarrierKey,
@@ -1686,6 +1707,17 @@ struct M2Stream {
     /// what the actor sees, without the provider ever holding the actor's lock
     /// or caching a decision.
     fs_authority: Option<std::sync::Arc<crate::fs_export::StreamAuthority>>,
+    /// The relay refused this stream's refresh challenge because it had
+    /// already ended the stream, and its terminal frame has not been taken
+    /// from the data carrier yet.  The authorization is invalidated; the
+    /// connector answers the relay's FIN with its own, and resets instead if
+    /// a record arrives first or the refused challenge's deadline passes.
+    /// See `finish_stream_closed_during_refresh`.
+    peer_close_awaited: bool,
+    /// The relay's RESET discarded a record this stream was withholding
+    /// behind an unanswered challenge.  Read only when that challenge is
+    /// then refused as `stream closed`; see `stream_closed_refusal_lost_nothing`.
+    peer_reset_discarded_record: bool,
 }
 
 /// Consume as many complete length-prefixed echo records as are available.
@@ -1825,10 +1857,6 @@ struct M2Actor {
     control_queue: OutboundQueue,
     pending_critical_controls: VecDeque<PendingCriticalControl>,
     pending_critical_control_bytes: usize,
-    /// The latest unanswered WebSocket Ping on the control socket, answered
-    /// best-effort: at most one is retained, the next Ping replaces it, and
-    /// it has no deadline, so a late Pong can never end the session.
-    pending_control_pong: Option<Message>,
     data_budget: Arc<QueueBudget>,
     events: mpsc::Sender<ActorEvent>,
     /// Registered in-process HTTP exports and their diagnostics.
@@ -1913,7 +1941,6 @@ struct M2Actor {
     sent_drain_proof: bool,
     quiesce: QuiesceStep<RotateQuiesce>,
     pending_retire: Option<RotateRetire>,
-    pending_pongs: BTreeMap<CarrierKey, Message>,
     pending_forgets: BTreeMap<u64, PendingStreamForget>,
     /// When this session first refused an OPEN because its retention (the
     /// OPEN journal, or the retained stream table full of terminal streams)
@@ -1940,6 +1967,8 @@ struct M2Actor {
     peer_fence_message_id: Option<String>,
     rotation_started: Instant,
     rotations_completed: u64,
+    /// Sockets this session declared dead by the receive deadline.
+    socket_receive_timeouts: u64,
     /// The filesystem mutation ledger, summed over completed exchanges.
     ///
     /// Folded in exactly once from the completed report slot at retirement or
@@ -2047,7 +2076,6 @@ async fn run_m2_session(
         control_queue,
         pending_critical_controls: VecDeque::new(),
         pending_critical_control_bytes: 0,
-        pending_control_pong: None,
         data_budget,
         events: events_tx.clone(),
         http_handlers,
@@ -2098,7 +2126,6 @@ async fn run_m2_session(
         sent_drain_proof: false,
         quiesce: QuiesceStep::Idle,
         pending_retire: None,
-        pending_pongs: BTreeMap::new(),
         pending_forgets: BTreeMap::new(),
         open_retention_exhausted_since: None,
         open_retention_paused_at: None,
@@ -2109,6 +2136,7 @@ async fn run_m2_session(
         peer_fence_message_id: None,
         rotation_started: Instant::now(),
         rotations_completed: 0,
+        socket_receive_timeouts: 0,
         fs_counters: crate::FsCounters::default(),
         status,
         cancellation: cancellation.clone(),
@@ -2122,6 +2150,7 @@ async fn run_m2_session(
         M2_DEADLINE_POLL,
     );
     deadline_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut control_watch = Watched::new(&mut control_stream);
     let result = loop {
         // The same gate the control branch below is guarded by: note a pause
         // or a resume for the M7-C95 give-up clock (task row M6-C148).
@@ -2141,12 +2170,6 @@ async fn run_m2_session(
                     break Err(error);
                 }
                 if let Err(error) = actor.flush_pending_critical_controls() {
-                    break Err(error);
-                }
-                if let Err(error) = actor.flush_pending_control_pong() {
-                    break Err(error);
-                }
-                if let Err(error) = actor.flush_pending_pongs() {
                     break Err(error);
                 }
                 if let Err(error) = actor.flush_pending_carrier_controls() {
@@ -2193,7 +2216,7 @@ async fn run_m2_session(
             }
             // Back-pressure the owner rather than fail the session when the
             // critical spill is short of headroom (task row M6-C120).
-            control = control_stream.next(), if actor.control_read_ready() => {
+            control = control_watch.next(), if actor.control_read_ready() => {
                 if let Err(error) = actor.flush_pending_open() {
                     break Err(error);
                 }
@@ -2201,13 +2224,16 @@ async fn run_m2_session(
                     break Err(error);
                 }
                 match control {
-                    Some(Ok(message)) => {
+                    Received::Item(Some(Ok(message))) => {
                         if let Err(error) = actor.handle_control_message(message).await {
                             break Err(error);
                         }
                     }
-                    Some(Err(error)) => break Err(actor.control_lost_error(sanitize_error(&error.to_string()))),
-                    None => break Err(actor.control_lost_error("control socket closed".to_owned())),
+                    Received::Item(Some(Err(error))) => break Err(actor.control_lost_error(sanitize_error(&error.to_string()))),
+                    Received::Item(None) => break Err(actor.control_lost_error("control socket closed".to_owned())),
+                    // The relay's keepalive stopped arriving and nothing
+                    // else did: the path is dead and no close will come.
+                    Received::Silent => break Err(actor.control_silent_error()),
                 }
             }
             Some(request) = http_requests_rx.recv() => {
@@ -2333,15 +2359,26 @@ async fn send_carrier_event(
 
 async fn carrier_reader_loop(
     key: CarrierKey,
-    mut stream: ClientStream,
+    stream: ClientStream,
     events: mpsc::Sender<ActorEvent>,
     cancellation: CancellationToken,
 ) {
+    let mut stream = Watched::new(stream);
     let mut peer_closed = false;
+    let mut silent = false;
     loop {
         let next = tokio::select! {
             _ = cancellation.cancelled() => break,
             item = stream.next() => item,
+        };
+        let next = match next {
+            Received::Item(item) => item,
+            // Every data socket has this reader, a rotation's candidate
+            // included, so each is held to the deadline on its own.
+            Received::Silent => {
+                silent = true;
+                break;
+            }
         };
         match next {
             Some(Ok(Message::Close(_))) => {
@@ -2367,7 +2404,11 @@ async fn carrier_reader_loop(
     }
     let _ = send_carrier_event(
         &events,
-        ActorEvent::Data(CarrierEvent::ReaderClosed { key, peer_closed }),
+        ActorEvent::Data(CarrierEvent::ReaderClosed {
+            key,
+            peer_closed,
+            silent,
+        }),
         &cancellation,
     )
     .await;
@@ -2414,19 +2455,6 @@ async fn carrier_writer_loop(
                         };
                         return;
                     }
-                }
-            }
-            CarrierCommand::Message(message) => {
-                let result = tokio::time::timeout(M2_WRITER_TIMEOUT, sink.send(message)).await;
-                if !matches!(result, Ok(Ok(()))) {
-                    let _ = tokio::select! {
-                        _ = cancellation.cancelled() => false,
-                        result = events.send(ActorEvent::Data(CarrierEvent::WriterFailed {
-                            key: key.clone(),
-                            detail: "data writer stopped",
-                        })) => result.is_ok(),
-                    };
-                    return;
                 }
             }
             CarrierCommand::Barrier => {
@@ -2851,6 +2879,7 @@ impl M2Actor {
             queue_frames: self.pending_outputs.len(),
             queue_bytes: self.aggregate_retained_bytes(),
             rotations_completed: self.rotations_completed,
+            socket_receive_timeouts: self.socket_receive_timeouts,
             fs: self.fs_counters,
             open_refusals_sent: self.open_refusals_sent,
             recovery_attempt,
@@ -3141,34 +3170,6 @@ impl M2Actor {
                     return Err(error);
                 }
             }
-        }
-    }
-
-    /// Offer the retained control-socket WebSocket Pong to the writer queue.
-    /// It is not ordered behind a deferred OPEN or spilled critical response
-    /// (WebSocket control frames carry no application ordering), but while
-    /// an OPEN waits for its atomic pair the Pong never takes a slot the pair
-    /// needs. A full queue keeps the Pong for the next timer tick; it has no
-    /// deadline and is replaced by the next Ping, so it can be late or lost
-    /// but never ends the session.
-    fn flush_pending_control_pong(&mut self) -> Result<(), ClientError> {
-        let Some(pong) = self.pending_control_pong.take() else {
-            return Ok(());
-        };
-        if self.pending_open.is_some() && self.control_queue.capacity() <= 2 {
-            self.pending_control_pong = Some(pong);
-            return Ok(());
-        }
-        match self
-            .control_queue
-            .try_send_with_deadline(pong.clone(), None)
-        {
-            Ok(()) => Ok(()),
-            Err(ClientError::QueueLimit) => {
-                self.pending_control_pong = Some(pong);
-                Ok(())
-            }
-            Err(error) => Err(error),
         }
     }
 
@@ -3867,16 +3868,9 @@ impl M2Actor {
             Message::Binary(_) => Err(ClientError::Protocol(
                 "binary message on control socket".to_owned(),
             )),
-            Message::Ping(payload) => {
-                // A WebSocket Pong is a liveness hint, not an ordered
-                // response: the relay evicts only after a full idle window
-                // with no inbound frame at all. Answer it best-effort rather
-                // than through the critical spill, whose deadline would end
-                // the session if an OPEN stayed deferred for too long.
-                self.pending_control_pong = Some(Message::Pong(payload));
-                self.flush_pending_control_pong()
-            }
-            Message::Pong(_) | Message::Frame(_) => Ok(()),
+            // The WebSocket layer has already queued the Pong ("Who answers
+            // the relay's WebSocket Ping", above).  Nothing is sent from here.
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Ok(()),
             Message::Close(_) => Err(self.control_lost_error("control socket closed".to_owned())),
         }
     }
@@ -3888,6 +3882,20 @@ impl M2Actor {
     /// the terminal diagnostic must keep the original data-carrier trigger
     /// and the attempt number instead of collapsing into an anonymous
     /// control failure that looks like a fresh abnormal close.
+    /// The control socket passed its receive deadline: counted, published,
+    /// and a retryable transport error whatever else the session was doing.
+    fn control_silent_error(&mut self) -> ClientError {
+        self.socket_receive_timeouts = self.socket_receive_timeouts.saturating_add(1);
+        self.publish_status();
+        ClientError::Transport {
+            scope: crate::DEVICE_SOCKET_SILENT_SCOPE,
+            detail: format!(
+                "no frame arrived on the control socket for {} s after the relay's keepalive started",
+                crate::DEVICE_SOCKET_RECEIVE_TIMEOUT.as_secs()
+            ),
+        }
+    }
+
     fn control_lost_error(&self, detail: String) -> ClientError {
         let Some(recovery) = self.recovery.as_ref() else {
             return ClientError::Transport {
@@ -4963,6 +4971,8 @@ impl M2Actor {
             output: OutputState::Open,
             http: None,
             fs_authority: None,
+            peer_close_awaited: false,
+            peer_reset_discarded_record: false,
         };
         let mut stream = stream;
         if let Some(http_export) = http_export {
@@ -5306,6 +5316,21 @@ impl M2Actor {
         for stream_id in expired_ids {
             self.expire_stream(stream_id).await?;
         }
+        // A stream waiting for the relay's terminal frame after a refused
+        // refresh waits no longer than that challenge's deadline.
+        let overdue_closes: Vec<u64> = self
+            .streams
+            .iter()
+            .filter_map(|(&stream_id, stream)| {
+                (stream.peer_close_awaited
+                    && (stream.auth.deadline.expired_at(now, wall_now)
+                        || stream.auth.operation_deadline.expired_at(now, wall_now)))
+                .then_some(stream_id)
+            })
+            .collect();
+        for stream_id in overdue_closes {
+            self.reset_stream_awaiting_peer_close(stream_id).await?;
+        }
         let refresh_ids: Vec<(u64, String, String, u64)> = self
             .streams
             .iter()
@@ -5481,10 +5506,208 @@ impl M2Actor {
             .get(&invalidated.stream_id)
             .is_some_and(|stream| stream.auth.challenge_id == invalidated.challenge_id)
         {
+            if self.peer_fin_waits_only_on_refresh(invalidated.stream_id) {
+                return self
+                    .finish_stream_closed_during_refresh(invalidated.stream_id)
+                    .await;
+            }
+            if self
+                .streams
+                .get(&invalidated.stream_id)
+                .is_some_and(|stream| stream.peer_close_awaited)
+            {
+                // A repeat of the answer already taken.
+                return Ok(());
+            }
+            // The same close with the two sockets read in the other order:
+            // the relay says it ended the stream, and its terminal frame is
+            // still on the data carrier.  Wait for it rather than reset.
+            if invalidated.reason
+                == tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED
+                && let Some(stream) = self.streams.get_mut(&invalidated.stream_id)
+                && !stream.is_http()
+                && stream.auth.refreshing()
+                && !stream.input.fin()
+                && !stream.input.reset()
+                && !stream.terminal()
+                && stream.pending.is_empty()
+            {
+                // Refreshing accepts an invalidation; see `AuthLifecycle`.
+                // The refused challenge's own deadline stays in
+                // `auth.deadline` and bounds the wait.
+                let _ = stream.auth.transition(AuthEvent::Invalidate);
+                stream.peer_close_awaited = true;
+                return Ok(());
+            }
+            if invalidated.reason
+                == tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED
+                && self.stream_closed_refusal_lost_nothing(invalidated.stream_id)
+            {
+                return self
+                    .end_stream_the_relay_closed(invalidated.stream_id)
+                    .await;
+            }
             self.invalidate_stream(invalidated.stream_id, M2_RESET_AUTH_EXPIRED)
                 .await?;
         }
         Ok(())
+    }
+
+    /// Whether a refresh the relay refused as `stream closed` cost this
+    /// stream nothing, judged from what is already in hand.
+    ///
+    /// **When a refused refresh is an authorization lapse** (task row E1-28).
+    /// The rule is about what the relay sent and what this connector had
+    /// sent, never about which of the two sockets was read first:
+    ///
+    /// * A refusal for any reason other than `stream closed` is a lapse.
+    /// * `stream closed` means the relay's stream was already terminal when
+    ///   the challenge reached it.  That is **not** a lapse when the refusal
+    ///   cost the exchange nothing:
+    ///   * a record stream ends by the relay's own terminal frame -- its FIN
+    ///     or its RESET -- with no record withheld behind the challenge;
+    ///   * an HTTP stream's response was already complete.
+    /// * `stream closed` **is** a lapse otherwise: a record was withheld and
+    ///   never dispatched, the relay's terminal frame did not arrive by the
+    ///   refused challenge's deadline, or an HTTP response was cut short.
+    ///
+    /// The relay's FIN is handled before this is asked
+    /// (`finish_stream_closed_during_refresh`, in either order).  This holds
+    /// the two cases that used to count in one order only: the relay's RESET
+    /// read before the refusal, where the other order waits for it uncounted
+    /// (`peer_close_awaited`); and a complete HTTP response whose request FIN
+    /// is still on the data socket, where the other order finds the exchange
+    /// settled and counts nothing.
+    fn stream_closed_refusal_lost_nothing(&self, stream_id: u64) -> bool {
+        let response_fin_retained = self
+            .pending_outputs
+            .iter()
+            .any(|output| output.stream_id == stream_id && output.kind == FrameKind::Fin);
+        self.streams.get(&stream_id).is_some_and(|stream| {
+            if stream.is_http() {
+                // The response half of `http_exchange_settled`: the request
+                // half is the relay's own direction, which it says is closed.
+                (stream.output.fin() || response_fin_retained) && !stream.output.reset()
+            } else {
+                stream.auth.refreshing()
+                    && stream.input.reset()
+                    && !stream.peer_reset_discarded_record
+            }
+        })
+    }
+
+    /// End a stream whose refresh the relay refused as `stream closed` at no
+    /// cost to the exchange (`stream_closed_refusal_lost_nothing`): the
+    /// authorization is invalidated without counting a lapse, and input still
+    /// withheld behind the challenge is dropped, because nothing can ever
+    /// dispatch it and the owner's STREAM_FORGET refuses a stream that holds
+    /// any.
+    ///
+    /// A record stream then takes the ordinary invalidation, which finds the
+    /// transition already made and so counts nothing; its RESET was queued
+    /// when the relay's was taken.  A complete HTTP exchange gets no RESET
+    /// and no abort: one after its FIN is a RESET the owner, holding both
+    /// terminals, never acknowledges (see `http_exchange_settled`).
+    async fn end_stream_the_relay_closed(&mut self, stream_id: u64) -> Result<(), ClientError> {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return Ok(());
+        };
+        // Refreshing accepts an invalidation; see `AuthLifecycle`.
+        let _ = stream.auth.transition(AuthEvent::Invalidate);
+        if stream.is_http() {
+            stream.pending.clear();
+            stream.pending_bytes = 0;
+            return Ok(());
+        }
+        self.invalidate_stream(stream_id, M2_RESET_AUTH_EXPIRED)
+            .await
+    }
+
+    /// The relay's FIN, and nothing else, is buffered behind a refresh
+    /// challenge on a record stream whose own direction is still open.
+    ///
+    /// A long-lived stream re-challenges its authorization every refresh
+    /// interval, and input that arrives while a challenge is outstanding is
+    /// buffered for the confirmation.  When the consumer closes in that
+    /// window the relay's FIN is buffered here, and the relay -- whose stream
+    /// is already terminal -- answers the challenge with an invalidation
+    /// (`answer_terminal_stream_challenge` in the relay actor).
+    fn peer_fin_waits_only_on_refresh(&self, stream_id: u64) -> bool {
+        self.streams.get(&stream_id).is_some_and(|stream| {
+            !stream.is_http()
+                && stream.auth.refreshing()
+                && !stream.input.fin()
+                && !stream.input.reset()
+                && !stream.terminal()
+                && stream.pending_bytes == 0
+                && matches!(stream.pending.front(), Some(BufferedInput::Fin))
+                && stream.pending.len() == 1
+        })
+    }
+
+    /// End a stream the relay closed cleanly while a refresh challenge was
+    /// outstanding, with the FIN a confirmed stream would have answered.
+    ///
+    /// Before this the refused refresh reset the stream
+    /// `AUTHORIZATION_EXPIRED` and counted an authorization lapse: a clean
+    /// close was reported as an expiry whenever it landed inside the refresh
+    /// round trip, which is every 500 ms of a stream's life under the relay's
+    /// default two-second grant (seen as an intermittent missing device FIN
+    /// in the E1-13 key-proof test).  No authorization is needed to finish:
+    /// every record received was dispatched under a grant confirmed at the
+    /// time, no input is withheld, and a FIN carries nothing to dispatch.
+    /// The authorization is still invalidated, so nothing further is
+    /// dispatched or refreshed and the expiry pass leaves the stream alone;
+    /// it is not counted as a lapse because none occurred.
+    async fn finish_stream_closed_during_refresh(
+        &mut self,
+        stream_id: u64,
+    ) -> Result<(), ClientError> {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return Ok(());
+        };
+        // Refreshing accepts an invalidation; a stream that was waiting for
+        // this FIN is invalidated already.  See `AuthLifecycle`.
+        let _ = stream.auth.transition(AuthEvent::Invalidate);
+        stream.peer_close_awaited = false;
+        stream.pending.clear();
+        let incomplete_record = stream.is_streaming()
+            && (stream.record_expected.is_some() || !stream.record_buffer.is_empty());
+        stream.input.transition(InputEvent::Fin);
+        // As `dispatch_fin`: a FIN inside a record is a truncated request.
+        let (kind, reset_reason) = if incomplete_record {
+            (FrameKind::Reset, Some(M2_RESET_RECORD_LIMIT))
+        } else {
+            (FrameKind::Fin, None)
+        };
+        self.emit_or_defer(PendingOutput {
+            stream_id,
+            kind,
+            payload: Vec::new(),
+            reset_reason,
+        })
+        .await
+    }
+
+    /// Stop waiting for the terminal frame of a stream the relay said it had
+    /// closed, and reset it as a refused refresh otherwise does: a record
+    /// arrived that can never be dispatched, or the refused challenge's
+    /// deadline passed with no terminal frame.
+    async fn reset_stream_awaiting_peer_close(
+        &mut self,
+        stream_id: u64,
+    ) -> Result<(), ClientError> {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return Ok(());
+        };
+        if !std::mem::take(&mut stream.peer_close_awaited) {
+            return Ok(());
+        }
+        // `invalidate_stream` counts a lapse only at the invalidating
+        // transition, which this stream already made uncounted.
+        self.auth_expired_streams = self.auth_expired_streams.saturating_add(1);
+        self.invalidate_stream(stream_id, M2_RESET_AUTH_EXPIRED)
+            .await
     }
 
     /// Remove deferred OPENs for the operation being forgotten before its
@@ -6361,7 +6584,15 @@ impl M2Actor {
             CarrierEvent::Message { key, message } => {
                 self.handle_carrier_message(key, *message).await
             }
-            CarrierEvent::ReaderClosed { key, peer_closed } => {
+            CarrierEvent::ReaderClosed {
+                key,
+                peer_closed,
+                silent,
+            } => {
+                if silent {
+                    self.socket_receive_timeouts = self.socket_receive_timeouts.saturating_add(1);
+                    self.publish_status();
+                }
                 self.remember_recovery_trigger(RecoveryTriggerClass::ReaderClosed, &key);
                 self.mark_carrier_closed(&key, false, peer_closed).await
             }
@@ -6524,8 +6755,9 @@ impl M2Actor {
                 }
                 self.handle_frame(key, frame).await
             }
-            Message::Ping(payload) => self.send_carrier_message(&key, Message::Pong(payload)),
-            Message::Pong(_) | Message::Frame(_) => Ok(()),
+            // The WebSocket layer has already queued the Pong ("Who answers
+            // the relay's WebSocket Ping", above).  Nothing is sent from here.
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Ok(()),
             Message::Text(_) => Err(ClientError::Protocol(
                 "text message on data socket".to_owned(),
             )),
@@ -6595,6 +6827,10 @@ impl M2Actor {
         // rather than logical records: the sequence layer charges encoded
         // DATA payloads, including a length prefix or a fragmented record.
         let mut released_receive_bytes = 0usize;
+        // What the relay's frames mean for a stream waiting on its terminal
+        // frame after a refused refresh (`peer_close_awaited`).
+        let mut awaited_close_fin = false;
+        let mut awaited_close_record = false;
         if !confirmed {
             for ready_frame in &ready {
                 let sequence = ready_frame.sequence;
@@ -6614,7 +6850,9 @@ impl M2Actor {
                         })?;
                 }
                 match ready_frame.kind {
-                    FrameKind::Data if invalidated => {}
+                    FrameKind::Data if invalidated => {
+                        awaited_close_record |= stream.peer_close_awaited;
+                    }
                     FrameKind::Data => {
                         if stream.pending_bytes.saturating_add(payload.len())
                             > self.config.limits.max_queue_bytes
@@ -6627,7 +6865,9 @@ impl M2Actor {
                         stream.pending_bytes += payload.len();
                         stream.pending.push_back(BufferedInput::Data(payload));
                     }
-                    FrameKind::Fin if invalidated => {}
+                    FrameKind::Fin if invalidated => {
+                        awaited_close_fin |= stream.peer_close_awaited;
+                    }
                     FrameKind::Fin => stream.pending.push_back(BufferedInput::Fin),
                     FrameKind::Reset => {
                         stream.input.transition(InputEvent::Reset);
@@ -6676,10 +6916,18 @@ impl M2Actor {
                 }
             }
         }
+        if awaited_close_record {
+            // A record the refused refresh withholds for good: a FIN would
+            // report it as part of a completed exchange.
+            self.reset_stream_awaiting_peer_close(stream_id).await?;
+        } else if awaited_close_fin {
+            self.finish_stream_closed_during_refresh(stream_id).await?;
+        }
         if reset_ready
             && !reset_delivered
             && let Some(stream) = self.streams.get_mut(&stream_id)
         {
+            stream.peer_close_awaited = false;
             // The relay reset the request direction before this stream's
             // authorization was confirmed.  Input buffered for that
             // confirmation is discarded with the reset: the relay may already
@@ -6691,6 +6939,14 @@ impl M2Actor {
             // would end the whole session with a protocol error (task rows
             // M6-C256, M6-C296).  The frames were marked delivered above, so
             // the sequence evidence both sides compare is unchanged.
+            //
+            // Whether a record went with it is remembered: the refusal of
+            // that challenge may still be on the control socket, and what it
+            // counts must not depend on which socket was read first.
+            stream.peer_reset_discarded_record |= stream
+                .pending
+                .iter()
+                .any(|input| matches!(input, BufferedInput::Data(_)));
             stream.pending.clear();
             stream.pending_bytes = 0;
         }
@@ -7131,75 +7387,6 @@ impl M2Actor {
             .encode()
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
         self.queue_reserved_carrier_bytes(key, encoded)
-    }
-
-    fn send_carrier_message(
-        &mut self,
-        key: &CarrierKey,
-        message: Message,
-    ) -> Result<(), ClientError> {
-        if let Message::Pong(payload) = &message
-            && payload.len() > M2_MAX_WEBSOCKET_CONTROL_PAYLOAD
-        {
-            return Err(ClientError::Protocol(
-                "data ping payload exceeds websocket control bound".to_owned(),
-            ));
-        }
-        let Some(tx) = self.carrier_for_key(key).map(|carrier| carrier.tx.clone()) else {
-            return Ok(());
-        };
-        // Heartbeats may use ordinary queue capacity, but never consume the
-        // four slots reserved for ACK/WINDOW/terminal traffic.  If the
-        // ordinary portion is full, retain only the latest bounded Pong and
-        // let the timer retry it after the writer drains.
-        let is_pong = matches!(&message, Message::Pong(_));
-        if is_pong && tx.capacity() <= M2_CARRIER_RESERVED_FRAMES {
-            self.pending_pongs.insert(key.clone(), message);
-            return Ok(());
-        }
-        match tx.try_reserve_owned() {
-            Ok(permit) => {
-                permit.send(CarrierCommand::Message(message));
-                Ok(())
-            }
-            Err(mpsc::error::TrySendError::Full(_)) if is_pong => {
-                self.pending_pongs.insert(key.clone(), message);
-                Ok(())
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => Err(ClientError::QueueLimit),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(ClientError::Transport {
-                scope: "data writer",
-                detail: "data writer stopped".to_owned(),
-            }),
-        }
-    }
-
-    fn flush_pending_pongs(&mut self) -> Result<(), ClientError> {
-        let pending = std::mem::take(&mut self.pending_pongs);
-        for (key, message) in pending {
-            let Some(tx) = self.carrier_for_key(&key).map(|carrier| carrier.tx.clone()) else {
-                continue;
-            };
-            if tx.capacity() <= M2_CARRIER_RESERVED_FRAMES {
-                self.pending_pongs.insert(key, message);
-                continue;
-            }
-            match tx.try_reserve_owned() {
-                Ok(permit) => {
-                    permit.send(CarrierCommand::Message(message));
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.pending_pongs.insert(key, message);
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Err(ClientError::Transport {
-                        scope: "data writer",
-                        detail: "data writer stopped".to_owned(),
-                    });
-                }
-            }
-        }
-        Ok(())
     }
 
     fn queue_carrier_bytes(&self, key: &CarrierKey, bytes: Vec<u8>) -> Result<(), ClientError> {
@@ -7746,7 +7933,7 @@ impl M2Actor {
                 cancellation.cancelled().await;
                 return;
             }
-            let tls = match super::load_client_config(&config.credentials) {
+            let tls = match crate::device_transport::DeviceTransport::from_config(&config) {
                 Ok(tls) => tls,
                 Err(_) => {
                     let _ = send_carrier_event(
@@ -9894,7 +10081,7 @@ mod tests {
         messages
     }
 
-    fn test_actor_with_carrier(
+    pub(super) fn test_actor_with_carrier(
         capacity: usize,
     ) -> (
         M2Actor,
@@ -9973,7 +10160,6 @@ mod tests {
             control_queue,
             pending_critical_controls: VecDeque::new(),
             pending_critical_control_bytes: 0,
-            pending_control_pong: None,
             data_budget,
             events,
             http_handlers: HttpHandlers::default(),
@@ -10023,7 +10209,6 @@ mod tests {
             sent_drain_proof: false,
             quiesce: QuiesceStep::Idle,
             pending_retire: None,
-            pending_pongs: BTreeMap::new(),
             pending_forgets: BTreeMap::new(),
             open_retention_exhausted_since: None,
             open_retention_paused_at: None,
@@ -10034,6 +10219,7 @@ mod tests {
             peer_fence_message_id: None,
             rotation_started: Instant::now(),
             rotations_completed: 0,
+            socket_receive_timeouts: 0,
             fs_counters: crate::FsCounters::default(),
             status,
             cancellation,
@@ -11323,7 +11509,7 @@ mod tests {
         // part of the fixed carrier queue while bulk work remains saturated.
         for _ in 0..M2_CARRIER_RESERVED_FRAMES {
             sender
-                .try_send(CarrierCommand::Message(Message::Pong(Vec::new().into())))
+                .try_send(CarrierCommand::Barrier)
                 .expect("reserved carrier slot should accept control traffic");
         }
         assert_eq!(sender.capacity(), 0);
@@ -11340,10 +11526,28 @@ mod tests {
         while receiver.recv().await.is_some() {}
     }
 
+    /// Task row E1-28: a WebSocket Ping on a data socket is answered by the
+    /// WebSocket layer, once.  The actor queues nothing for it -- a Pong of
+    /// its own was a second one on the wire -- so a Ping costs no carrier
+    /// slot, even with only the reserved slots left.
     #[tokio::test]
-    async fn pong_flood_coalesces_without_consuming_critical_slots() {
+    async fn a_data_socket_ping_queues_nothing_on_the_carrier() {
         let (mut actor, key, mut receiver, _control_receiver) =
             test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let ping = |payload: Vec<u8>| CarrierEvent::Message {
+            key: key.clone(),
+            message: Box::new(Message::Ping(payload.into())),
+        };
+        actor
+            .handle_carrier_event(ping(vec![1]))
+            .await
+            .expect("a data-socket Ping is accepted");
+        assert_eq!(
+            actor.active.tx.capacity(),
+            M2_CARRIER_QUEUE_FRAMES,
+            "no Pong was queued for the writer"
+        );
+
         for _ in 0..(M2_CARRIER_QUEUE_FRAMES - M2_CARRIER_RESERVED_FRAMES) {
             actor
                 .active
@@ -11352,24 +11556,22 @@ mod tests {
                 .expect("bulk queue should accept its non-reserved capacity");
         }
         actor
-            .send_carrier_message(&key, Message::Pong(vec![1].into()))
-            .expect("first full heartbeat is deferred");
-        actor
-            .send_carrier_message(&key, Message::Pong(vec![2].into()))
-            .expect("later heartbeat replaces the pending one");
-        assert_eq!(actor.pending_pongs.len(), 1);
-
-        let ack = Frame::ack(1, 1, 1, 1).encode().expect("ACK frame encodes");
-        for _ in 0..M2_CARRIER_RESERVED_FRAMES {
-            actor
-                .queue_reserved_carrier_bytes(&key, ack.clone())
-                .expect("critical ACK uses the reserved slot");
-        }
-        assert_eq!(actor.active.tx.capacity(), 0);
-        assert_eq!(actor.pending_pongs.len(), 1);
+            .handle_carrier_event(ping(vec![2]))
+            .await
+            .expect("a Ping on a saturated carrier is accepted");
+        assert_eq!(
+            actor.active.tx.capacity(),
+            M2_CARRIER_RESERVED_FRAMES,
+            "the reserved slots are untouched"
+        );
 
         drop(actor);
-        while receiver.recv().await.is_some() {}
+        let mut queued = 0;
+        while let Some(command) = receiver.recv().await {
+            assert!(matches!(command, CarrierCommand::Barrier));
+            queued += 1;
+        }
+        assert_eq!(queued, M2_CARRIER_QUEUE_FRAMES - M2_CARRIER_RESERVED_FRAMES);
     }
 
     /// A relay FIN can arrive after the connector has already reset a stream
@@ -11403,6 +11605,277 @@ mod tests {
 
         drop(actor);
         while receiver.recv().await.is_some() {}
+    }
+
+    /// What the connector did with one stream whose refresh challenge the
+    /// relay refused.
+    struct RefusedRefresh {
+        /// The FIN and RESET frames the connector put on the carrier.
+        terminals: Vec<FrameKind>,
+        /// `auth_expired_streams`.
+        lapses: u64,
+        input_fin: bool,
+        awaiting_close: bool,
+    }
+
+    /// Drive stream 7, confirmed and then refreshing, through `before` (relay
+    /// frames taken while the challenge is outstanding), the invalidation
+    /// with `reason`, `after` (relay frames taken once it is refused), and
+    /// optionally the refused challenge's deadline.
+    async fn refused_refresh(
+        before: Vec<Frame>,
+        reason: &str,
+        after: Vec<Frame>,
+        deadline_passes: bool,
+    ) -> RefusedRefresh {
+        let (mut actor, key, mut receiver, _control_receiver) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut stream = test_stream();
+        stream.sequence = StreamState::new(7, 1_024).expect("test stream sequence");
+        stream.auth.transition(AuthEvent::Confirm).expect("confirm");
+        stream.auth.transition(AuthEvent::Refresh).expect("refresh");
+        let long = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+            .expect("test deadline");
+        stream.auth.deadline = long;
+        stream.auth.operation_deadline = long;
+        actor.streams.insert(7, stream);
+        for frame in before {
+            actor
+                .handle_frame(key.clone(), frame)
+                .await
+                .expect("the relay frame is buffered behind the refresh");
+        }
+        let session_id = actor.session.session_id.clone();
+        let epoch = actor.session.epoch;
+        // Twice: a repeated answer must change nothing.
+        for message_id in ["invalidation", "invalidation-again"] {
+            actor
+                .handle_authorization_invalidated(AuthorizationInvalidated::new(
+                    message_id,
+                    session_id.clone(),
+                    epoch,
+                    7,
+                    "challenge",
+                    1,
+                    reason,
+                ))
+                .await
+                .expect("the invalidation is handled");
+        }
+        for frame in after {
+            actor
+                .handle_frame(key.clone(), frame)
+                .await
+                .expect("the relay frame is taken after the refusal");
+        }
+        if deadline_passes {
+            let past = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("a past instant");
+            actor.streams.get_mut(&7).expect("stream").auth.deadline = DualDeadline::new(
+                past,
+                SystemTime::now() - Duration::from_secs(1),
+                Duration::from_millis(1),
+            )
+            .expect("an expired deadline");
+            actor
+                .refresh_authorizations()
+                .await
+                .expect("the deadline pass");
+        }
+        let mut terminals = Vec::new();
+        while let Ok(command) = receiver.try_recv() {
+            if let CarrierCommand::Frame(frame) = command {
+                let frame = Frame::decode(&frame.bytes).expect("frame decodes");
+                if matches!(frame.kind, FrameKind::Fin | FrameKind::Reset) {
+                    terminals.push(frame.kind);
+                }
+            }
+        }
+        let stream = &actor.streams[&7];
+        assert!(
+            stream.auth.invalidated(),
+            "a refused refresh can never be confirmed"
+        );
+        assert!(
+            stream.pending.is_empty() && stream.pending_bytes == 0,
+            "nothing undrainable is retained"
+        );
+        let outcome = RefusedRefresh {
+            terminals,
+            lapses: actor.auth_expired_streams,
+            input_fin: stream.input.fin(),
+            awaiting_close: stream.peer_close_awaited,
+        };
+        drop(actor);
+        while receiver.recv().await.is_some() {}
+        outcome
+    }
+
+    const STREAM_CLOSED: &str = tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED;
+
+    fn one_record() -> Frame {
+        Frame::data(1, 1, 7, 1, 0, vec![0, 0, 0, 1, 0x2a])
+    }
+
+    /// Task row E1-13 (the intermittent missing device FIN): the consumer
+    /// closes a long-lived stream while the connector's periodic refresh
+    /// challenge is outstanding.  The relay's FIN is buffered behind that
+    /// challenge and the relay, whose stream is already terminal, answers
+    /// the challenge with an invalidation.  The connector must finish the
+    /// stream with its own FIN, as it does outside the refresh window, and
+    /// must not report a clean close as an authorization lapse.  The FIN
+    /// travels on the data socket and the invalidation on the control
+    /// socket, so both orders are driven.
+    #[tokio::test]
+    async fn e1_13_a_clean_close_during_a_refresh_is_answered_with_fin() {
+        let fin = || Frame::fin(1, 1, 7, 1, 0);
+        for (order, before, after) in [
+            ("the FIN first", vec![fin()], Vec::new()),
+            ("the invalidation first", Vec::new(), vec![fin()]),
+        ] {
+            let outcome = refused_refresh(before, STREAM_CLOSED, after, false).await;
+            assert_eq!(outcome.terminals, [FrameKind::Fin], "{order}");
+            assert!(outcome.input_fin, "{order}: the relay's FIN was taken");
+            assert!(!outcome.awaiting_close, "{order}");
+            assert_eq!(
+                outcome.lapses, 0,
+                "{order}: a clean close is not an authorization lapse"
+            );
+        }
+        // The FIN in hand is local evidence of the close: the answer's reason
+        // does not matter then.
+        let outcome =
+            refused_refresh(vec![fin()], "authorization changed", Vec::new(), false).await;
+        assert_eq!(outcome.terminals, [FrameKind::Fin]);
+    }
+
+    /// While the relay's terminal frame is still on its way the connector
+    /// sends no terminal of its own, and it waits no longer than the refused
+    /// challenge's deadline before resetting as it did before.
+    #[tokio::test]
+    async fn e1_13_the_wait_for_the_relay_terminal_is_bounded_by_the_challenge_deadline() {
+        let waiting = refused_refresh(Vec::new(), STREAM_CLOSED, Vec::new(), false).await;
+        assert!(waiting.terminals.is_empty(), "{:?}", waiting.terminals);
+        assert!(waiting.awaiting_close);
+        assert_eq!(waiting.lapses, 0);
+
+        let overdue = refused_refresh(Vec::new(), STREAM_CLOSED, Vec::new(), true).await;
+        assert_eq!(overdue.terminals, [FrameKind::Reset]);
+        assert!(!overdue.awaiting_close);
+        assert_eq!(overdue.lapses, 1);
+    }
+
+    /// The controls: a record the refused refresh withheld was never
+    /// dispatched, so the stream is still reset -- a FIN there would report a
+    /// dropped record as a completed exchange -- in either order; and any
+    /// other refusal with no relay FIN in hand is still an immediate reset
+    /// and an authorization lapse.
+    #[tokio::test]
+    async fn e1_13_a_refused_refresh_with_withheld_input_or_a_real_refusal_still_resets() {
+        let fin_after_record = || Frame::fin(1, 1, 7, 2, 0);
+        for (case, before, reason, after) in [
+            (
+                "a record and the FIN buffered",
+                vec![one_record(), fin_after_record()],
+                STREAM_CLOSED,
+                Vec::new(),
+            ),
+            (
+                "a record and the FIN after the refusal",
+                Vec::new(),
+                STREAM_CLOSED,
+                vec![one_record(), fin_after_record()],
+            ),
+            (
+                "a real refusal",
+                Vec::new(),
+                "authorization changed",
+                vec![Frame::fin(1, 1, 7, 1, 0)],
+            ),
+        ] {
+            let outcome = refused_refresh(before, reason, after, false).await;
+            assert_eq!(outcome.terminals, [FrameKind::Reset], "{case}");
+            assert!(!outcome.input_fin, "{case}");
+            assert!(!outcome.awaiting_close, "{case}");
+            assert_eq!(outcome.lapses, 1, "{case}");
+        }
+    }
+
+    /// Task row E1-28: the relay itself RESETs a stream while a refresh is
+    /// outstanding, and answers the challenge `stream closed`.  The RESET
+    /// travels on the data socket and the answer on the control socket.  With
+    /// the answer read first the connector waited for the terminal frame and
+    /// counted nothing; with the RESET read first the same answer counted an
+    /// authorization lapse.  Nothing lapsed in either: the relay ended the
+    /// stream and no record was withheld.  Both orders are driven, and both
+    /// put the same single RESET on the carrier.
+    #[tokio::test]
+    async fn e1_28_a_relay_reset_during_a_refresh_is_no_lapse_in_either_order() {
+        let reset = || Frame::reset(1, 1, 7, 1, 0, tunnel_protocol::reset_reason::CANCELLED);
+        for (order, before, after) in [
+            ("the RESET first", vec![reset()], Vec::new()),
+            ("the refusal first", Vec::new(), vec![reset()]),
+        ] {
+            let outcome = refused_refresh(before, STREAM_CLOSED, after, false).await;
+            assert_eq!(
+                outcome.lapses, 0,
+                "{order}: the relay ending the stream is not an authorization lapse"
+            );
+            assert_eq!(outcome.terminals, [FrameKind::Reset], "{order}");
+            assert!(!outcome.input_fin, "{order}");
+            assert!(!outcome.awaiting_close, "{order}");
+        }
+    }
+
+    /// The other half of the rule, in every order the two sockets allow: a
+    /// record withheld behind the refused refresh was never dispatched, so
+    /// the refusal is a lapse whether the relay's RESET discarded the record
+    /// before the answer was read, arrived after it, or both frames followed
+    /// it; and a refusal for any reason other than `stream closed` is a
+    /// lapse wherever the RESET falls.
+    #[tokio::test]
+    async fn e1_28_a_withheld_record_or_a_real_refusal_is_a_lapse_in_every_order() {
+        let reset_after_record =
+            || Frame::reset(1, 1, 7, 2, 0, tunnel_protocol::reset_reason::CANCELLED);
+        let reset = || Frame::reset(1, 1, 7, 1, 0, tunnel_protocol::reset_reason::CANCELLED);
+        for (case, before, reason, after) in [
+            (
+                "the record and the RESET first",
+                vec![one_record(), reset_after_record()],
+                STREAM_CLOSED,
+                Vec::new(),
+            ),
+            (
+                "the record, the refusal, the RESET",
+                vec![one_record()],
+                STREAM_CLOSED,
+                vec![reset_after_record()],
+            ),
+            (
+                "the refusal first",
+                Vec::new(),
+                STREAM_CLOSED,
+                vec![one_record(), reset_after_record()],
+            ),
+            (
+                "a real refusal after the RESET",
+                vec![reset()],
+                "authorization changed",
+                Vec::new(),
+            ),
+            (
+                "a real refusal before the RESET",
+                Vec::new(),
+                "authorization changed",
+                vec![reset()],
+            ),
+        ] {
+            let outcome = refused_refresh(before, reason, after, false).await;
+            assert_eq!(outcome.lapses, 1, "{case}");
+            assert_eq!(outcome.terminals, [FrameKind::Reset], "{case}");
+            assert!(!outcome.awaiting_close, "{case}");
+        }
     }
 
     /// Task row M6-C296 (the cause of the M6-C256 hosted failure): the relay
@@ -11856,6 +12329,8 @@ mod tests {
             output: OutputState::Open,
             http: None,
             fs_authority: None,
+            peer_close_awaited: false,
+            peer_reset_discarded_record: false,
         }
     }
 
@@ -15712,12 +16187,13 @@ mod tests {
         )));
     }
 
-    /// M6-C75: a relay WebSocket Ping on the control socket that arrives
-    /// while an OPEN waits for its atomic pair must not inherit the critical
-    /// response deadline. `DualDeadline` reads the std clocks, so the test
-    /// waits out the real 5 s critical deadline instead of pausing tokio time.
+    /// M6-C75 and E1-28: a relay WebSocket Ping on the control socket takes
+    /// nothing from the actor.  The WebSocket layer answers it, so it has no
+    /// slot in the control queue, no place in the critical spill and no
+    /// deadline: a Ping that arrives while an OPEN waits for its atomic pair
+    /// can neither take the pair's slot nor end the session.
     #[tokio::test]
-    async fn control_websocket_ping_behind_pending_open_never_ends_the_session() {
+    async fn a_control_websocket_ping_takes_no_queue_slot_and_no_spill() {
         let (mut actor, _active_key, _carrier_receiver, mut control_receiver) =
             test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
         fill_control_queue_before_open(&mut actor)
@@ -15728,55 +16204,29 @@ mod tests {
             .await
             .expect("queue pressure should defer one bounded OPEN");
         assert!(actor.pending_open.is_some());
-        actor
-            .handle_control_message(Message::Ping(vec![1].into()))
-            .await
-            .expect("a WebSocket Ping behind a pending OPEN is accepted");
-        actor
-            .handle_control_message(Message::Ping(vec![2].into()))
-            .await
-            .expect("a second WebSocket Ping replaces the first");
-
-        // No flush for longer than the critical response deadline. The
-        // critical spill and the retained Pong are inspected while the OPEN
-        // is still the head; the OPEN's own operation deadline is a separate
-        // bounded path, exercised only afterwards.
-        tokio::time::sleep(M2_CRITICAL_CONTROL_TIMEOUT + Duration::from_millis(250)).await;
-        actor
-            .flush_pending_critical_controls()
-            .expect("a late WebSocket Pong must not end the session");
-        actor
-            .flush_pending_control_pong()
-            .expect("a retained WebSocket Pong must not end the session");
-        assert!(actor.pending_open.is_some());
+        let queued = control_receiver.len();
+        for payload in [vec![1], vec![2]] {
+            actor
+                .handle_control_message(Message::Ping(payload.into()))
+                .await
+                .expect("a WebSocket Ping behind a pending OPEN is accepted");
+        }
+        assert_eq!(control_receiver.len(), queued, "no Pong was queued");
         assert!(actor.pending_critical_controls.is_empty());
-        assert!(matches!(
-            &actor.pending_control_pong,
-            Some(Message::Pong(payload)) if payload.as_ref() == [2]
-        ));
-        // The Pong never took the slot the OPEN pair is waiting for.
-        assert_eq!(control_receiver.len(), 15);
+        assert!(actor.pending_open.is_some());
 
-        let mut pongs = Vec::new();
+        let mut pongs = 0;
         while let Ok(item) = control_receiver.try_recv() {
-            if let Message::Pong(payload) = &item.message {
-                pongs.push(payload.to_vec());
-            }
+            pongs += usize::from(matches!(item.message, Message::Pong(_)));
         }
         actor
             .flush_pending_open()
             .expect("a drained queue resolves the deferred OPEN");
-        actor
-            .flush_pending_control_pong()
-            .expect("the retained Pong should reach the writer queue");
         assert!(actor.pending_open.is_none());
-        assert!(actor.pending_control_pong.is_none());
         while let Ok(item) = control_receiver.try_recv() {
-            if let Message::Pong(payload) = &item.message {
-                pongs.push(payload.to_vec());
-            }
+            pongs += usize::from(matches!(item.message, Message::Pong(_)));
         }
-        assert_eq!(pongs, vec![vec![2_u8]]);
+        assert_eq!(pongs, 0, "the actor sends no WebSocket Pong of its own");
     }
 
     #[tokio::test]
@@ -15987,72 +16437,6 @@ mod tests {
                 < rejection_index.expect("expired OPEN should have an index"),
             "critical responses must retain their receive order"
         );
-    }
-
-    /// M6-C75: at full control capacity a raw WebSocket Ping is answered
-    /// best-effort -- retained outside the critical spill, with no deadline,
-    /// and delivered once the queue has room.
-    #[tokio::test]
-    async fn raw_websocket_ping_is_retained_best_effort_at_full_control_capacity() {
-        let (mut actor, _active_key, _carrier_receiver, mut control_receiver) =
-            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
-        fill_control_queue_before_open(&mut actor)
-            .await
-            .expect("initial OPEN burst should be admitted");
-        actor
-            .handle_control(ControlMessage::Ping(Ping::new(
-                "fill-control-queue",
-                "session",
-                1,
-                1,
-            )))
-            .await
-            .expect("last control slot should accept the logical PING");
-        actor
-            .handle_control(ControlMessage::Open(test_open(9)))
-            .await
-            .expect("OPEN should be retained once its pair cannot fit");
-
-        actor
-            .handle_control_message(Message::Ping(b"ws-ping".to_vec().into()))
-            .await
-            .expect("raw WebSocket PING is retained best-effort, not failed");
-        assert_eq!(control_receiver.len(), 16);
-        assert!(actor.pending_critical_controls.is_empty());
-        assert!(matches!(
-            &actor.pending_control_pong,
-            Some(Message::Pong(payload)) if payload.as_ref() == b"ws-ping"
-        ));
-
-        control_receiver
-            .try_recv()
-            .expect("first queued response should drain");
-        control_receiver
-            .try_recv()
-            .expect("second queued response should drain");
-        actor
-            .flush_pending_open()
-            .expect("drained queue should admit the pending OPEN");
-        control_receiver
-            .try_recv()
-            .expect("first OPEN response should drain");
-        control_receiver
-            .try_recv()
-            .expect("second OPEN response should drain");
-        actor
-            .flush_pending_control_pong()
-            .expect("raw WebSocket PONG should drain once the queue has room");
-        assert!(actor.pending_control_pong.is_none());
-
-        let mut saw_pong = false;
-        while let Ok(item) = control_receiver.try_recv() {
-            if let Message::Pong(payload) = &item.message
-                && payload.as_ref() == b"ws-ping"
-            {
-                saw_pong = true;
-            }
-        }
-        assert!(saw_pong, "raw WebSocket PING should receive a bounded PONG");
     }
 
     #[tokio::test]
@@ -19463,6 +19847,68 @@ mod tests {
             "an OPEN after the active carrier died must be refused: {responses:?}"
         );
         assert!(!actor.streams.contains_key(&open.stream_id));
+    }
+
+    /// Task rows M7-C98 and E1-22.  Since M7-C98 the writer runs in
+    /// `Retiring`, so losing the active (new) carrier there must freeze it as
+    /// it does in `Active`: the carrier is replaced by a placeholder whose
+    /// sender is closed from the moment it is made.  A terminal frame is the
+    /// one that shows it -- it may use the carrier's reserved slots, so an
+    /// unfrozen writer hands it straight to the placeholder and fails the
+    /// session as `data writer stopped` instead of retaining it for the
+    /// recovered carrier.  (A DATA frame is deferred by the placeholder's
+    /// one-slot queue whether or not the writer is frozen, and would prove
+    /// nothing.)
+    #[tokio::test]
+    async fn an_output_after_the_active_carrier_dies_while_retiring_is_retained_not_written() {
+        let (
+            mut actor,
+            _attempt,
+            candidate_key,
+            _old_closed,
+            _old_carrier_task,
+            _candidate_receiver,
+            _control_receiver,
+        ) = retiring_connector_actor().await;
+        assert_eq!(actor.rotation.phase(), RotationPhase::Retiring);
+        assert!(
+            !actor.admission.writes_frozen(),
+            "the writer runs while retiring"
+        );
+        actor
+            .mark_carrier_closed(&candidate_key, true, true)
+            .await
+            .expect("the active carrier's loss is recorded");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Retiring);
+        assert!(is_recovery_placeholder(&actor.active.key));
+        assert!(
+            actor.admission.writes_frozen(),
+            "losing the active carrier freezes the writer outside `Active` too"
+        );
+
+        actor
+            .emit_or_defer(PendingOutput {
+                stream_id: 1,
+                kind: FrameKind::Fin,
+                payload: Vec::new(),
+                reset_reason: None,
+            })
+            .await
+            .expect("an output with no carrier to take it is retained, not a session failure");
+        assert_eq!(
+            actor.pending_outputs.len(),
+            1,
+            "the FIN waits for the recovered carrier"
+        );
+        assert_eq!(actor.pending_outputs[0].kind, FrameKind::Fin);
+        assert_eq!(
+            actor.streams[&1]
+                .sequence
+                .direction(Direction::ConnectorToRelay)
+                .last_emitted(),
+            0,
+            "no sequence was spent on a frame that could not be sent"
+        );
     }
 
     /// protocol.md, reply-target table: "Owner COMPLETE | Connector RETIRED;

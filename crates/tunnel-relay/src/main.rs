@@ -7,41 +7,27 @@ use std::{
     error::Error,
     ffi::{OsStr, OsString},
     fs,
-    io::Cursor,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
     time::Duration,
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use jsonwebtoken::{Algorithm, DecodingKey};
-use serde::Deserialize;
 use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{EnvFilter, fmt};
-use tunnel_catalog::{
-    ApprovedJwk, CatalogConnectionFailure, OidcConfig, OidcVerifier, RedisCatalog, SharedCatalog,
-};
-use tunnel_cluster::membership::TrustedPublisherKey;
+use tunnel_catalog::{CatalogConnectionFailure, RedisCatalog, SharedCatalog};
 use tunnel_core::RelayConfig;
 use tunnel_relay::{
-    MembershipReadiness, MembershipRuntime, MembershipRuntimeConfig, MembershipRuntimeError,
-    MembershipUnreadyReason, MembershipVersionStateIdentity, MembershipVersionStateStore,
-    PeerListenerConfig, PeerListenerState, PeerReadiness, PeerRouteTarget, PeerRuntime,
-    RelayOptions, ServeConfig,
-    peer_rekey::{PeerRekey, PeerRekeyConfig},
+    MembershipVersionStateIdentity, MembershipVersionStateStore, RelayOptions, ServeConfig,
+    peer_rekey::PeerRekey,
     recovery::{
         QuiescenceAcknowledgement, RecoverRequest, RecoveryApprovalVersionStore,
         RecoveryFenceIdentity, RecoveryWorkflowConfig,
     },
-    redis_connection::{self, RedisConnectionError, RedisConnectionStage, RedisTlsMaterialPaths},
-    routing::{OwnerRouter, RelayIdentity},
+    redis_connection::RedisTlsMaterialPaths,
+    startup::{self, ClusterListeners, ClusterRelay},
 };
-use tunnel_transport::{
-    PeerClient, PeerTransportLimits, RotatingPeerIdentity, SharedPeerPins, SpkiSha256,
-    load_server_config_from_pem, spki_sha256_from_der,
-};
+use tunnel_transport::load_server_config_from_pem;
 
 /// How long `main` waits, after the command has returned, for work still
 /// running on the runtime's **blocking** pool before exiting anyway.
@@ -478,6 +464,22 @@ async fn run() -> Result<(), Box<dyn Error>> {
 /// a proposal for the relay until CLI parsing and its compatibility tests land.
 fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
     let config = ServeConfig::parse(&fs::read_to_string(path)?)?;
+    if let Some(embedded) = &config.embedded {
+        // An embedded relay has no listener of its own to name.
+        println!(
+            "Relay embedded configuration is valid: relay_hostnames={} path_prefix={} cluster=configured recovery={}. \
+             It is for a relay embedded in a host process; `serve` does not run it. \
+             This command validated the configuration document only; it opened no socket, contacted no Redis authority, and read no credential material.",
+            embedded.relay_hostnames.len(),
+            embedded.path_prefix.as_deref().unwrap_or("/"),
+            if config.recovery.is_some() {
+                "configured"
+            } else {
+                "absent"
+            },
+        );
+        return Ok(());
+    }
     println!(
         "Relay serving configuration is valid: consumer_bind={} device_bind={} cluster={} recovery={}. \
          This command validated the configuration document only; it opened no socket, contacted no Redis authority, and read no credential material.",
@@ -771,42 +773,26 @@ enum Serving {
     Cluster(ClusterServing),
 }
 
+/// A library startup error as this executable's error type.  The concrete
+/// error is unchanged, so typed causes still downcast.
+fn boxed(error: startup::StartupError) -> Box<dyn Error> {
+    error
+}
+
 async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     let config = ServeConfig::parse(&fs::read_to_string(path)?)?;
-    let jwks = parse_jwks(&fs::read(&config.oidc_jwks_path)?)?;
-    let oidc = Arc::new(OidcVerifier::new(OidcConfig::new(
-        config.oidc_issuer.clone(),
-        config.oidc_audience.clone(),
-        jwks,
-    )?)?);
-    let redis_tls_material = RedisTlsMaterialPaths {
-        root_ca_path: config.redis_tls_root_ca_path.clone(),
-        client_cert_path: config.redis_tls_client_cert_path.clone(),
-        client_key_path: config.redis_tls_client_key_path.clone(),
-    };
-    let catalog = redis_connection::connect(
-        &config.redis_url,
-        &config.redis_namespace,
-        &config.deployment_incarnation,
-        &redis_tls_material,
-    )
-    .await?;
-    // M6-C34: refuse a namespace that was activated but never provisioned,
-    // before anything below (continuity token, cluster records, listeners)
-    // can write to it and make `provision-catalog` refuse it as occupied.
-    if let Err(error) = catalog.ensure_provisioned().await {
-        let failure = CatalogConnectionFailure::classify(&error);
-        let stage = match failure {
-            CatalogConnectionFailure::Unprovisioned => RedisConnectionStage::AuthorityIdentity,
-            _ => RedisConnectionStage::AuthorityConnection,
-        };
-        return Err(RedisConnectionError::CatalogConnectionFailed {
-            stage,
-            lane: None,
-            failure,
-        }
-        .into());
+    if config.embedded.is_some() {
+        return Err(
+            "this configuration has an [embedded] table: it is for a relay embedded in a host process and opens no public listener; `serve` cannot run it"
+                .into(),
+        );
     }
+    let oidc = startup::oidc_verifier(&config).map_err(boxed)?;
+    // M6-C34: `open_catalog` refuses a namespace that was activated but never
+    // provisioned, before anything below (continuity token, cluster records,
+    // listeners) can write to it and make `provision-catalog` refuse it as
+    // occupied.
+    let catalog = startup::open_catalog(&config).await.map_err(boxed)?;
     // M6-C65: a single relay may adopt a restarted Redis run the namespace
     // allows; a cluster relay never does (recovery stays the cluster's path).
     if config.cluster.is_none() {
@@ -866,23 +852,32 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     let device_key = fs::read(&config.device_tls_private_key)?;
     let device_ca = fs::read(&config.device_tls_client_ca)?;
     let device_tls = load_server_config_from_pem(&device_cert, &device_key, Some(&device_ca))?;
-    if config.cluster.is_some() {
-        return start_cluster(
+    if let Some(cluster) = &config.cluster {
+        let relay = startup::start_cluster(
             &config,
             options,
             catalog,
-            consumer_listener,
-            device_listener,
-            consumer_tls,
-            device_tls,
+            ClusterListeners::Public {
+                consumer_listener,
+                device_listener,
+                consumer_tls,
+                device_tls,
+            },
         )
         .await
-        .map(|cluster| {
-            if let Some(listener) = metrics_listener {
-                start_metrics(&cluster.running, listener);
-            }
-            Serving::Cluster(cluster)
-        });
+        .map_err(boxed)?;
+        let rekey_trigger = RekeyTrigger::install(cluster, Arc::clone(&relay.rekey))?;
+        eprintln!(
+            "tunnel-relay listening: consumer={} device={} peer={}",
+            relay.running.consumer_addr, relay.running.device_addr, cluster.peer_bind
+        );
+        if let Some(listener) = metrics_listener {
+            start_metrics(&relay.running, listener);
+        }
+        return Ok(Serving::Cluster(ClusterServing {
+            relay,
+            rekey_trigger,
+        }));
     }
     let running = config
         .start(
@@ -1033,230 +1028,6 @@ async fn restart_continuity_loop(catalog: RedisCatalog, interval: Duration) {
     }
 }
 
-/// Start the M7 private peer path after constructing every trust input from
-/// operator-provisioned files and a fresh checkpoint authority response.
-///
-/// Cluster startup deliberately lives at the executable boundary: this is the
-/// only place that reads private TLS keys and membership trust files.  The
-/// relay library receives already-authenticated TLS configs, an empty-or
-/// verified dynamic pin set, and a typed owner runtime.  Redis records never
-/// become trust anchors and an unready membership runtime never starts public
-/// listeners.
-async fn start_cluster(
-    config: &ServeConfig,
-    mut options: RelayOptions,
-    catalog: SharedCatalog,
-    consumer_listener: TcpListener,
-    device_listener: TcpListener,
-    consumer_tls: Arc<rustls::ServerConfig>,
-    device_tls: Arc<rustls::ServerConfig>,
-) -> Result<ClusterServing, Box<dyn Error>> {
-    let cluster = config
-        .cluster
-        .as_ref()
-        .ok_or("cluster startup requested without cluster configuration")?;
-
-    // ServeConfig::start_with_peer applies these fields too, but the owner
-    // router and membership runtime must use the exact same fresh identity.
-    options.node_id = config.node_id.clone();
-    options.deployment_incarnation = config.deployment_incarnation.clone();
-    let shutdown = options.shutdown.clone();
-
-    let peer_cert = fs::read(&cluster.peer_tls_cert_chain)?;
-    let peer_key = fs::read(&cluster.peer_tls_private_key)?;
-    let peer_ca = fs::read(&cluster.peer_tls_client_ca)?;
-    let local_spki = first_certificate_spki(&peer_cert)?;
-
-    let trusted_publishers = load_membership_publishers(cluster)?;
-    let authority = tunnel_relay::HttpsCheckpointAuthority::from_cluster_config(cluster)?;
-    let membership_config = MembershipRuntimeConfig::from_cluster_config(
-        cluster,
-        options.node_id.clone(),
-        options.boot_id.clone(),
-        options.deployment_incarnation.clone(),
-    )?
-    .with_local_spki_sha256(local_spki.to_hex())?;
-    let state_path = cluster.membership_version_state_path.clone();
-    let state_identity = MembershipVersionStateIdentity::new(
-        &cluster.deployment_id,
-        &config.deployment_incarnation,
-        &config.node_id,
-    )?;
-    let authority: Arc<dyn tunnel_relay::CheckpointAuthority> = Arc::new(authority);
-    let membership_catalog = catalog.clone();
-    let membership = tokio::task::spawn_blocking(move || {
-        let store = MembershipVersionStateStore::open(state_path, state_identity)
-            .map_err(tunnel_relay::MembershipRuntimeError::Persistence)?;
-        MembershipRuntime::new_with_store(
-            membership_catalog,
-            authority,
-            membership_config,
-            trusted_publishers,
-            Arc::new(store),
-        )
-    })
-    .await
-    .map_err(|_| "membership state load task failed")??;
-
-    let pins = SharedPeerPins::empty();
-
-    let peer_limits = PeerTransportLimits::default().with_timeouts(
-        Duration::from_secs(cluster.peer_idle_timeout_seconds),
-        Duration::from_secs(cluster.peer_drain_timeout_seconds),
-    )?;
-    // One replaceable identity slot backs both directions, so a live
-    // peer-key rotation (M8-C45) changes what new handshakes present without
-    // a restart.  The private key stays in this process's memory.
-    let peer_identity = RotatingPeerIdentity::from_pem_at_startup(&peer_cert, &peer_key)?;
-    drop(peer_key);
-    let mut peer_server_config = peer_identity.quinn_server_config(&peer_ca)?;
-    peer_limits.apply_to_server_config(&mut peer_server_config)?;
-    let mut peer_client_config = peer_identity.quinn_client_config(&peer_ca)?;
-    peer_limits.apply_to_client_config(&mut peer_client_config)?;
-    let peer_server_endpoint = quinn::Endpoint::server(peer_server_config, cluster.peer_bind)?;
-    let client_bind = std::net::SocketAddr::new(cluster.peer_bind.ip(), 0);
-    let mut peer_client_endpoint = quinn::Endpoint::client(client_bind)?;
-    peer_client_endpoint.set_default_client_config(peer_client_config);
-    let peer_client =
-        PeerClient::new_with_pin_provider(peer_client_endpoint, pins.clone(), peer_limits.clone())?
-            .with_local_identity(Arc::clone(&peer_identity));
-    let rekey = PeerRekey::new(
-        Arc::clone(&peer_identity),
-        Arc::clone(&membership),
-        Some(peer_client.clone()),
-        peer_ca.clone(),
-        PeerRekeyConfig::from_cluster_config(cluster),
-    );
-
-    let local_identity = RelayIdentity::new(
-        options.deployment_incarnation.clone(),
-        options.node_id.clone(),
-        options.boot_id.clone(),
-    )?;
-    let owner_router = Arc::new(OwnerRouter::new(catalog.clone(), local_identity)?);
-    let bindings: Arc<dyn tunnel_relay::PeerBindingProvider> = membership.clone();
-    let peer_capacity = peer_limits
-        .max_connections
-        .min(peer_limits.max_streams_per_connection);
-    let peer_readiness = Arc::new(PeerReadiness::new(1)?);
-    let peer_runtime = Arc::new(PeerRuntime::new_with_readiness(
-        peer_client,
-        owner_router,
-        bindings,
-        options.node_id.clone(),
-        options.boot_id.clone(),
-        Arc::clone(&peer_readiness),
-    ));
-
-    // `start` performs the nonce-bound bootstrap before spawning its joined
-    // reconciliation task.  Refuse to bind any listener unless that first
-    // pass reached Ready; an unready supervisor is useful for an explicit
-    // operator restart but is unsafe for a serving process.
-    let membership_handle = membership.start().await?;
-    let membership_readiness = membership.readiness();
-    if !matches!(&membership_readiness, MembershipReadiness::Ready) {
-        membership_handle.cancel();
-        let shutdown_result = membership_handle.shutdown().await;
-        return Err(membership_bootstrap_error(
-            &membership_readiness,
-            shutdown_result.as_ref().err(),
-        )
-        .into());
-    }
-    if let Err(error) = publish_membership_pins(&membership, &pins) {
-        membership_handle.cancel();
-        let _ = membership_handle.shutdown().await;
-        return Err(std::io::Error::other(error.to_string()).into());
-    }
-    if pins.snapshot().is_empty() {
-        membership_handle.cancel();
-        let _ = membership_handle.shutdown().await;
-        return Err("cluster membership contains no approved peer keys".into());
-    }
-    peer_readiness
-        .replace_required_routes(required_peer_routes(&membership, &config.node_id))
-        .await?;
-
-    // Membership changes revoke the dynamic SPKI snapshot immediately.  The
-    // transport's pin watcher closes connections whose certificate is no
-    // longer approved, while the admission token carried by each forwarded
-    // stream handles same-pin record/deadline changes.  Do not clear the
-    // entire readiness route set for one peer: unrelated owner routes remain
-    // usable and every new request still performs its exact binding check.
-    let pin_membership = Arc::clone(&membership);
-    let pin_updates = pins.clone();
-    membership
-        .set_invalidation_callback(Some(Arc::new(move |_identity, _reason| {
-            if let Err(error) = publish_membership_pins(&pin_membership, &pin_updates) {
-                tracing::warn!(?error, "membership pin publication failed closed");
-                let _ = pin_updates.replace(std::iter::empty::<SpkiSha256>());
-            }
-        })))
-        .await;
-    let running = match config
-        .start_with_peer(
-            options,
-            catalog,
-            consumer_listener,
-            device_listener,
-            consumer_tls,
-            device_tls,
-            PeerListenerConfig {
-                endpoint: peer_server_endpoint,
-                pins: pins.clone(),
-                limits: peer_limits,
-            },
-            Arc::clone(&peer_runtime),
-        )
-        .await
-    {
-        Ok(running) => running,
-        Err(error) => {
-            shutdown.cancel();
-            membership_handle.cancel();
-            let _ = membership_handle.shutdown().await;
-            return Err(error.into());
-        }
-    };
-
-    // Private health requests can be served before outbound probes succeed.
-    // Public admission remains unready until the first authenticated pass,
-    // avoiding a startup dependency cycle between otherwise trusted relays.
-    let peer_task = tokio::spawn(peer_refresh_loop(
-        Arc::clone(&membership),
-        pins,
-        Arc::clone(&peer_runtime),
-        config.node_id.clone(),
-        peer_capacity,
-        Duration::from_secs(cluster.membership_reconcile_seconds),
-        shutdown.clone(),
-    ));
-
-    // A relay whose membership no longer entitles it to serve surrenders the
-    // device ownership it holds, once confirmed: its served key retired
-    // (M7-C181), its node removed or its record left below the checkpoint
-    // minimum (M7-C182), or unready past the bound with Redis reachable
-    // (M7-C184).
-    let surrender_task = running.spawn_ownership_surrender(Arc::clone(&membership));
-    let rekey_task = rekey.spawn(shutdown.clone());
-    let rekey_trigger = RekeyTrigger::install(cluster, Arc::clone(&rekey))?;
-
-    eprintln!(
-        "tunnel-relay listening: consumer={} device={} peer={}",
-        running.consumer_addr, running.device_addr, cluster.peer_bind
-    );
-    Ok(ClusterServing {
-        running,
-        peer_runtime,
-        peer_task,
-        surrender_task,
-        rekey_task,
-        rekey_trigger,
-        membership_handle,
-        shutdown,
-    })
-}
-
 /// The operator's peer-key rotation trigger: `SIGHUP` (task row M8-C46).
 ///
 /// Of the three triggers the design left open -- a signal, an admin command,
@@ -1344,30 +1115,19 @@ impl RekeyTrigger {
     }
 }
 
-/// A serving cluster relay and everything its orderly shutdown must join.
+/// A serving cluster relay and the operator's peer-key rotation trigger.
 struct ClusterServing {
-    running: tunnel_relay::RunningRelay,
-    peer_runtime: Arc<PeerRuntime>,
-    peer_task: tokio::task::JoinHandle<()>,
-    surrender_task: tokio::task::JoinHandle<()>,
-    rekey_task: tokio::task::JoinHandle<()>,
+    relay: ClusterRelay,
     rekey_trigger: RekeyTrigger,
-    membership_handle: tunnel_relay::MembershipRuntimeHandle,
-    shutdown: CancellationToken,
 }
 
 impl ClusterServing {
     async fn run_until_stopped(self, stop: &mut StopSignals) -> Result<(), Box<dyn Error>> {
         let Self {
-            running,
-            peer_runtime,
-            peer_task,
-            surrender_task,
-            rekey_task,
+            relay,
             mut rekey_trigger,
-            membership_handle,
-            shutdown,
         } = self;
+        let shutdown = relay.shutdown_token();
         // The relay's own shutdown token takes the same drain as a stop
         // request, as it did before M6-C23.  A rekey trigger stages and loops.
         let requested = loop {
@@ -1389,22 +1149,11 @@ impl ClusterServing {
                 StopSignal::Terminate
             }
         };
-        drain_unless_interrupted(stop, first, async move {
-            peer_runtime.set_peer_listener_state(PeerListenerState::Draining);
-            shutdown.cancel();
-            membership_handle.cancel();
-            let running_result = running.shutdown().await;
-            let peer_result = peer_task
-                .await
-                .map_err(|error| format!("peer readiness task failed: {error}"));
-            let _ = rekey_task.await;
-            let _ = surrender_task.await;
-            let membership_result = membership_handle.shutdown().await;
-            running_result?;
-            peer_result?;
-            membership_result?;
-            Ok(())
-        })
+        drain_unless_interrupted(
+            stop,
+            first,
+            async move { relay.shutdown().await.map_err(boxed) },
+        )
         .await?;
         match requested {
             Some(requested) => {
@@ -1414,306 +1163,6 @@ impl ClusterServing {
         }
         Ok(())
     }
-}
-
-fn membership_bootstrap_error(
-    readiness: &MembershipReadiness,
-    shutdown_error: Option<&MembershipRuntimeError>,
-) -> String {
-    let (readiness_state, reason, category) = membership_readiness_code(readiness);
-    let mut message = format!(
-        "cluster membership bootstrap did not reach ready: readiness={readiness_state} reason={reason} category={category}"
-    );
-    if let Some(error) = shutdown_error {
-        message.push_str(&format!(
-            "; cleanup=membership_shutdown_failed reason={}",
-            membership_shutdown_code(error)
-        ));
-    }
-    message
-}
-
-fn membership_readiness_code(
-    readiness: &MembershipReadiness,
-) -> (&'static str, &'static str, &'static str) {
-    // The reason word is the library's `code()`, shared with the metrics
-    // listener's `tunnel_relay_membership_readiness` label (M0-03), so the
-    // bootstrap diagnostic and the scrape cannot name one cause two ways.
-    match readiness {
-        MembershipReadiness::Starting => ("starting", readiness.code(), "bootstrap"),
-        MembershipReadiness::Ready => ("ready", readiness.code(), "bootstrap"),
-        MembershipReadiness::Unready(reason) => (
-            "unready",
-            reason.code(),
-            match reason {
-                MembershipUnreadyReason::UnknownAuthority => "authority",
-                MembershipUnreadyReason::CheckpointExpired => "checkpoint",
-                MembershipUnreadyReason::CatalogUnavailable => "catalog",
-                MembershipUnreadyReason::MembershipRejected
-                | MembershipUnreadyReason::MissingLocalMembership
-                | MembershipUnreadyReason::MissingLocalKey => "membership",
-                MembershipUnreadyReason::PersistenceUnavailable => "persistence",
-                MembershipUnreadyReason::Cancelled => "lifecycle",
-            },
-        ),
-    }
-}
-
-fn membership_shutdown_code(error: &MembershipRuntimeError) -> &'static str {
-    match error {
-        MembershipRuntimeError::InvalidConfiguration => "invalid_configuration",
-        MembershipRuntimeError::Authority(_) => "authority",
-        MembershipRuntimeError::Source(_) => "source",
-        MembershipRuntimeError::Membership(_) => "membership",
-        MembershipRuntimeError::Persistence(_) => "persistence",
-        MembershipRuntimeError::PersistenceTimeout => "persistence_timeout",
-        MembershipRuntimeError::NotReady => "not_ready",
-        MembershipRuntimeError::PeerRejected => "peer_rejected",
-        MembershipRuntimeError::CheckpointExpired => "checkpoint_expired",
-        MembershipRuntimeError::Cancelled => "cancelled",
-        MembershipRuntimeError::Join => "join",
-    }
-}
-
-/// Reconcile the transport's dynamic pins from verifier-filtered current
-/// route targets. Any malformed digest or unready state publishes an empty
-/// snapshot, which makes both peer directions fail closed.
-fn publish_membership_pins(
-    membership: &MembershipRuntime,
-    pins: &SharedPeerPins,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    if !matches!(membership.readiness(), MembershipReadiness::Ready) {
-        pins.replace(std::iter::empty::<SpkiSha256>())?;
-        return Ok(());
-    }
-    // Derive the pin set from current, verifier-filtered route targets rather
-    // than the redacted diagnostic snapshot.  The latter intentionally keeps
-    // bounded historical key metadata, so publishing it could retain an
-    // expired/revoked SPKI in the transport trust set until the next full
-    // candidate swap.  Route targets filter record/key windows at `now` and
-    // are the same evidence used by readiness probes.
-    let mut digests = Vec::new();
-    for target in membership.verified_peer_route_targets() {
-        for digest in target.approved_spki_sha256() {
-            let bytes = decode_hex_digest(digest).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid membership SPKI digest",
-                )
-            })?;
-            digests.push(SpkiSha256::from_bytes(bytes));
-        }
-    }
-    pins.replace(digests)?;
-    Ok(())
-}
-
-fn required_peer_routes(
-    membership: &MembershipRuntime,
-    local_node_id: &str,
-) -> Vec<PeerRouteTarget> {
-    membership
-        .verified_peer_route_targets()
-        .into_iter()
-        .filter(|target| target.node_id() != local_node_id)
-        .collect()
-}
-
-async fn peer_refresh_loop(
-    membership: Arc<MembershipRuntime>,
-    pins: SharedPeerPins,
-    peer: Arc<PeerRuntime>,
-    local_node_id: String,
-    configured_capacity: usize,
-    interval: Duration,
-    shutdown: CancellationToken,
-) {
-    let mut ticker = tokio::time::interval(interval.min(Duration::from_secs(5)));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => break,
-            _ = ticker.tick() => {
-                if let Err(error) = publish_membership_pins(&membership, &pins) {
-                    tracing::warn!(?error, "membership pin refresh failed closed");
-                    let _ = pins.replace(std::iter::empty::<SpkiSha256>());
-                }
-                if let Err(error) = peer.refresh_peer_pins().await {
-                    tracing::warn!(?error, "stale peer pin connection cleanup failed");
-                }
-                if pins.snapshot().is_empty() {
-                    // No current signed peer key material could be published,
-                    // so there is no trust evidence for any peer at all.
-                    peer.withdraw_peer_trust().await;
-                    continue;
-                }
-                if !matches!(membership.readiness(), MembershipReadiness::Ready) {
-                    // This relay's own cluster prerequisites are unmet, so
-                    // readiness and admission fail closed. The verified route
-                    // and pin set stays installed so an authenticated peer's
-                    // bounded reachability probe is still answered; otherwise
-                    // two relays wait on each other and neither converges.
-                    peer.withdraw_peer_readiness().await;
-                    continue;
-                }
-                // The configured ceiling supplies the global capacity floor;
-                // every successful route probe separately proves an actual
-                // HTTP/3 request slot and response path for that destination.
-                peer.set_peer_capacity(configured_capacity).await;
-                let targets = required_peer_routes(&membership, &local_node_id);
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    result = peer.refresh_required_routes(targets) => {
-                        if result.is_err() {
-                            tracing::warn!("authenticated peer readiness probe failed");
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn first_certificate_spki(certificate_pem: &[u8]) -> Result<SpkiSha256, Box<dyn Error>> {
-    let mut reader = Cursor::new(certificate_pem);
-    let certificate = rustls_pemfile::certs(&mut reader)
-        .next()
-        .ok_or("peer certificate chain is empty")??;
-    Ok(spki_sha256_from_der(certificate.as_ref())?)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MembershipTrustDocument {
-    keys: Vec<MembershipTrustKey>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MembershipTrustKey {
-    key_id: String,
-    public_key: String,
-}
-
-fn load_membership_publishers(
-    cluster: &tunnel_relay::ClusterConfig,
-) -> Result<Vec<TrustedPublisherKey>, Box<dyn Error>> {
-    let mut publishers = Vec::new();
-    if let Some(path) = &cluster.membership_signer_trust_path {
-        let bytes = fs::read(path)?;
-        if bytes.len() > tunnel_cluster::membership::MAX_RECORD_BYTES {
-            return Err("membership signer trust document is too large".into());
-        }
-        let document: MembershipTrustDocument = serde_json::from_slice(&bytes)?;
-        if document.keys.is_empty()
-            || document.keys.len() > tunnel_cluster::membership::MAX_AUTHORIZED_NODES
-        {
-            return Err("membership signer trust document has an invalid key count".into());
-        }
-        for key in document.keys {
-            let public_key = decode_public_key(key.public_key.as_bytes())?;
-            publishers.push(TrustedPublisherKey::new(key.key_id, public_key)?);
-        }
-    }
-    // A direct public-key file is intentionally only accepted when its key ID
-    // is explicit.  If a named trust document was supplied, the legacy direct
-    // path is ignored so a placeholder cannot silently become authority.
-    if cluster.membership_signer_trust_path.is_none()
-        && let (Some(path), Some(key_id)) = (
-            &cluster.membership_signer_public_key_path,
-            cluster.membership_signer_key_id.as_deref(),
-        )
-    {
-        let bytes = fs::read(path)?;
-        publishers.push(TrustedPublisherKey::new(
-            key_id,
-            decode_public_key(&bytes)?,
-        )?);
-    }
-    if publishers.is_empty() {
-        return Err("no membership signer public keys were configured".into());
-    }
-    Ok(publishers)
-}
-
-fn decode_public_key(bytes: &[u8]) -> Result<[u8; 32], Box<dyn Error>> {
-    if bytes.len() == 32 {
-        let mut key = [0_u8; 32];
-        key.copy_from_slice(bytes);
-        return Ok(key);
-    }
-    let text = std::str::from_utf8(bytes)?.trim();
-    if text.len() == 64 {
-        return decode_hex_digest(text).ok_or_else(|| "invalid public-key hex".into());
-    }
-    let decoded = URL_SAFE_NO_PAD
-        .decode(text)
-        .map_err(|_| "public key must be raw, lower-case hex, or URL-safe base64")?;
-    if decoded.len() != 32 {
-        return Err("decoded membership public key must contain 32 bytes".into());
-    }
-    let mut key = [0_u8; 32];
-    key.copy_from_slice(&decoded);
-    Ok(key)
-}
-
-fn decode_hex_digest(value: &str) -> Option<[u8; 32]> {
-    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut bytes = [0_u8; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
-        let high = hex_nibble(pair[0])?;
-        let low = hex_nibble(pair[1])?;
-        bytes[index] = (high << 4) | low;
-    }
-    Some(bytes)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-#[derive(Deserialize)]
-struct Jwks {
-    keys: Vec<Jwk>,
-}
-
-#[derive(Deserialize)]
-struct Jwk {
-    kid: String,
-    kty: String,
-    alg: Option<String>,
-    n: Option<String>,
-    e: Option<String>,
-}
-
-fn parse_jwks(bytes: &[u8]) -> Result<Vec<ApprovedJwk>, Box<dyn Error>> {
-    let jwks: Jwks = serde_json::from_slice(bytes)?;
-    let mut approved = Vec::with_capacity(jwks.keys.len());
-    for key in jwks.keys {
-        if key.kty != "RSA" || key.alg.as_deref().unwrap_or("RS256") != "RS256" {
-            return Err("OIDC JWKS contains a non-RS256 key; configure an approved RSA key".into());
-        }
-        let decoding = DecodingKey::from_rsa_components(
-            key.n.as_deref().ok_or("OIDC RSA key has no modulus")?,
-            key.e.as_deref().ok_or("OIDC RSA key has no exponent")?,
-        )?;
-        approved.push(ApprovedJwk::from_decoding_key(
-            key.kid,
-            Algorithm::RS256,
-            decoding,
-        )?);
-    }
-    if approved.is_empty() {
-        return Err("OIDC JWKS contains no approved keys".into());
-    }
-    Ok(approved)
 }
 
 /// Every subcommand `run` dispatches, for the subcommand `--help` arm.
@@ -1806,12 +1255,10 @@ mod continuity_supervision_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MembershipReadiness, MembershipRuntimeError, MembershipUnreadyReason,
-        membership_bootstrap_error, membership_readiness_code, parse_jwks,
-    };
+    use super::startup::{membership_bootstrap_error, membership_readiness_code, parse_jwks};
     use jsonwebtoken::Algorithm;
     use serde_json::{Value, json};
+    use tunnel_relay::{MembershipReadiness, MembershipRuntimeError, MembershipUnreadyReason};
 
     /// JWK `n` of a throwaway 2048-bit RSA key generated with OpenSSL; the
     /// private half was discarded.

@@ -1,0 +1,11 @@
+{
+  "name": "@agentuplink/relay-napi",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Embed the agentuplink relay in an existing Node web server",
+  "license": "MIT",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": ["index.js", "index.d.ts", "relay-napi.node"],
+  "engines": { "node": ">=20" }
+}

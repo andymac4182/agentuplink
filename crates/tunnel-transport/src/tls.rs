@@ -3,10 +3,10 @@
 use std::{fmt, io::Cursor, sync::Arc};
 
 use rustls::{
-    ClientConfig, RootCertStore, ServerConfig,
-    crypto::{self, CryptoProvider},
-    pki_types::{CertificateDer, PrivateKeyDer},
-    server::{NoServerSessionStorage, WebPkiClientVerifier},
+    ClientConfig, RootCertStore, ServerConfig, SignatureScheme,
+    crypto::{self, CryptoProvider, WebPkiSupportedAlgorithms},
+    pki_types::{CertificateDer, PrivateKeyDer, UnixTime},
+    server::{NoServerSessionStorage, WebPkiClientVerifier, danger::ClientCertVerifier},
     version,
 };
 use sha2::{Digest, Sha256};
@@ -300,6 +300,214 @@ pub fn leaf_identity_from_der(der: &[u8]) -> Result<TlsIdentity, TlsIdentityErro
     parse_leaf_identity(&[CertificateDer::from(der)])
 }
 
+/// Largest certificate chain a key proof may carry: the leaf and at most
+/// three intermediates.
+pub const MAX_KEY_PROOF_CHAIN: usize = 4;
+
+/// The signature schemes a key proof may use, in the order a signer prefers
+/// them.  They are the TLS 1.3 certificate schemes, so a device key that can
+/// authenticate an mTLS handshake can also sign a proof.
+const KEY_PROOF_SCHEMES: &[SignatureScheme] = &[
+    SignatureScheme::ED25519,
+    SignatureScheme::ECDSA_NISTP256_SHA256,
+    SignatureScheme::ECDSA_NISTP384_SHA384,
+    SignatureScheme::RSA_PSS_SHA256,
+    SignatureScheme::RSA_PSS_SHA384,
+    SignatureScheme::RSA_PSS_SHA512,
+];
+
+/// Why a key proof was refused.
+#[derive(Debug, Error)]
+pub enum KeyProofError {
+    /// The proof carried no certificate.
+    #[error("key proof carried no certificate")]
+    EmptyChain,
+    /// The proof carried more than [`MAX_KEY_PROOF_CHAIN`] certificates.
+    #[error("key proof certificate chain is too long")]
+    ChainTooLong,
+    /// The chain did not verify against the device certificate authority
+    /// (untrusted issuer, wrong usage, and every failure other than
+    /// [`Self::NotCurrent`]).
+    #[error("key proof certificate chain was refused: {0}")]
+    Chain(String),
+    /// The chain is expired or not yet valid at the supplied time.  These
+    /// are exactly the verifier results for which the mTLS listener's
+    /// handshake sends the TLS `certificate_expired` alert, so a caller that
+    /// reports this separately tells the device no more than that alert.
+    #[error("key proof certificate chain is expired or not yet valid")]
+    NotCurrent,
+    /// The leaf certificate's role metadata could not be read.
+    #[error(transparent)]
+    Identity(#[from] TlsIdentityError),
+    /// The leaf certificate is not a device certificate.
+    #[error("key proof certificate is not a device certificate")]
+    NotDevice,
+    /// The signature scheme is not one a key proof may use.
+    #[error("key proof signature scheme is not supported")]
+    UnsupportedScheme,
+    /// The signature does not verify over the transcript under the leaf key.
+    #[error("key proof signature does not verify")]
+    Signature,
+    /// The supplied verification time precedes the Unix epoch.
+    #[error("key proof verification time is before the Unix epoch")]
+    Time,
+    /// The private key could not be loaded or could not sign.
+    #[error("key proof signing failed: {0}")]
+    Signing(String),
+}
+
+/// Verifies "key proof in protocol": a device certificate chain plus a
+/// signature over a transcript, presented inside an already-open stream
+/// instead of in the TLS handshake.
+///
+/// It applies the checks the mTLS device listener applies in its handshake,
+/// with the same rustls verifier: the chain must reach the configured device
+/// certificate authority, be inside its validity and be usable for client
+/// authentication, and the signature must verify under the leaf key.  It then
+/// requires the device role.  The result is the same [`TlsIdentity`] the
+/// listener produces, so the caller's catalog checks are unchanged.
+///
+/// The verifier does not build or interpret the transcript.  The caller must
+/// sign and verify bytes that bind a single-use nonce and the context the
+/// proof is for; replay protection lives there.
+pub struct KeyProofVerifier {
+    verifier: Arc<dyn ClientCertVerifier>,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl fmt::Debug for KeyProofVerifier {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("KeyProofVerifier")
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeyProofVerifier {
+    /// Build a verifier that trusts the certificate authorities in `ca_pem`,
+    /// the same bundle an mTLS device listener is given.
+    pub fn from_client_ca_pem(ca_pem: &[u8]) -> Result<Self, TlsConfigError> {
+        let provider = ring_provider();
+        let algorithms = provider.signature_verification_algorithms;
+        let verifier = require_client_ca_with_provider(ca_pem, provider)?;
+        Ok(Self {
+            verifier,
+            algorithms,
+        })
+    }
+
+    /// Verify a device's key proof and return its identity.
+    ///
+    /// `chain` is leaf first.  `scheme` is the TLS `SignatureScheme` code
+    /// point the device signed with, and `signature` its signature over
+    /// exactly `transcript`.  `now` is the time the chain's validity is
+    /// judged at.
+    pub fn verify_device(
+        &self,
+        chain: &[CertificateDer<'_>],
+        scheme: u16,
+        signature: &[u8],
+        transcript: &[u8],
+        now: std::time::SystemTime,
+    ) -> Result<TlsIdentity, KeyProofError> {
+        let (leaf, intermediates) = chain.split_first().ok_or(KeyProofError::EmptyChain)?;
+        if chain.len() > MAX_KEY_PROOF_CHAIN {
+            return Err(KeyProofError::ChainTooLong);
+        }
+        let now = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(UnixTime::since_unix_epoch)
+            .map_err(|_| KeyProofError::Time)?;
+        self.verifier
+            .verify_client_cert(leaf, intermediates, now)
+            .map_err(|error| match error {
+                // The set rustls maps to the `certificate_expired` alert.
+                rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::Expired
+                    | rustls::CertificateError::ExpiredContext { .. }
+                    | rustls::CertificateError::NotValidYet
+                    | rustls::CertificateError::NotValidYetContext { .. },
+                ) => KeyProofError::NotCurrent,
+                error => KeyProofError::Chain(error.to_string()),
+            })?;
+        let scheme = SignatureScheme::from(scheme);
+        if !KEY_PROOF_SCHEMES.contains(&scheme) {
+            return Err(KeyProofError::UnsupportedScheme);
+        }
+        let algorithm = self
+            .algorithms
+            .mapping
+            .iter()
+            .find(|(candidate, _)| *candidate == scheme)
+            .and_then(|(_, algorithms)| algorithms.first())
+            .ok_or(KeyProofError::UnsupportedScheme)?;
+        let certificate = webpki::EndEntityCert::try_from(leaf)
+            .map_err(|error| KeyProofError::Chain(error.to_string()))?;
+        certificate
+            .verify_signature(*algorithm, transcript, signature)
+            .map_err(|_| KeyProofError::Signature)?;
+        let identity = parse_leaf_identity(chain)?;
+        if !identity.role().is_device() {
+            return Err(KeyProofError::NotDevice);
+        }
+        Ok(identity)
+    }
+}
+
+/// A device private key loaded once for signing key proofs.
+///
+/// A connector answers a challenge on its control socket and on every data
+/// socket, for as long as it runs.  Holding the loaded key means the PEM is
+/// parsed and the DER copied once, not once per proof.  `Debug` shows
+/// nothing of the key.
+#[derive(Clone)]
+pub struct KeyProofSigner {
+    key: Arc<dyn rustls::sign::SigningKey>,
+}
+
+impl fmt::Debug for KeyProofSigner {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("KeyProofSigner(<redacted>)")
+    }
+}
+
+impl KeyProofSigner {
+    /// Load `key`.  It is only borrowed, so the caller decides what happens
+    /// to the DER afterwards (wiping it, for one).
+    pub fn new(key: &PrivateKeyDer<'_>) -> Result<Self, KeyProofError> {
+        // What the ring provider's `load_private_key` does, without taking
+        // ownership of the DER.
+        let key = crypto::ring::sign::any_supported_type(key)
+            .map_err(|error| KeyProofError::Signing(error.to_string()))?;
+        Ok(Self { key })
+    }
+
+    /// Sign a key-proof transcript.
+    ///
+    /// Returns the TLS `SignatureScheme` code point chosen for the key and
+    /// the signature over exactly `transcript`, in the form
+    /// [`KeyProofVerifier::verify_device`] accepts.
+    pub fn sign(&self, transcript: &[u8]) -> Result<(u16, Vec<u8>), KeyProofError> {
+        let signer = self
+            .key
+            .choose_scheme(KEY_PROOF_SCHEMES)
+            .ok_or(KeyProofError::UnsupportedScheme)?;
+        let signature = signer
+            .sign(transcript)
+            .map_err(|error| KeyProofError::Signing(error.to_string()))?;
+        Ok((u16::from(signer.scheme()), signature))
+    }
+}
+
+/// Sign one key-proof transcript with a device private key: a
+/// [`KeyProofSigner`] used once.
+pub fn sign_key_proof(
+    key: PrivateKeyDer<'static>,
+    transcript: &[u8],
+) -> Result<(u16, Vec<u8>), KeyProofError> {
+    KeyProofSigner::new(&key)?.sign(transcript)
+}
+
 /// Derive an SPKI SHA-256 pin from a DER-encoded leaf certificate.
 pub fn spki_sha256_from_der(der: &[u8]) -> Result<SpkiSha256, TlsIdentityError> {
     let (_, certificate) = parse_x509_certificate(der)
@@ -485,6 +693,34 @@ pub fn load_client_config_from_pem_with_alpn(
         .with_root_certificates(roots)
         .with_client_auth_cert(certificate_chain, private_key)
         .map_err(TlsConfigError::Rustls)?;
+    config.alpn_protocols = alpn_protocols
+        .iter()
+        .map(|protocol| protocol.to_vec())
+        .collect();
+    config.resumption = rustls::client::Resumption::disabled();
+    config.enable_early_data = false;
+    Ok(Arc::new(config))
+}
+
+/// Build a TLS 1.3 client configuration that verifies the server against a
+/// dedicated trust bundle and presents **no** client certificate.
+///
+/// For a device whose relay sits behind a TLS-terminating proxy: the proxy
+/// never forwards a client certificate, so the device proves its key in the
+/// protocol instead (`tunnel_protocol::device_proof`).  Server verification
+/// is exactly [`load_client_config_from_pem_with_alpn`]'s; resumption and
+/// early data are disabled.
+pub fn load_server_auth_client_config_from_pem_with_alpn(
+    server_ca_pem: &[u8],
+    alpn_protocols: &[&[u8]],
+) -> Result<Arc<ClientConfig>, TlsConfigError> {
+    let roots = require_root_certificates(server_ca_pem)?;
+    let provider = ring_provider();
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(TLS13)
+        .map_err(TlsConfigError::Rustls)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     config.alpn_protocols = alpn_protocols
         .iter()
         .map(|protocol| protocol.to_vec())

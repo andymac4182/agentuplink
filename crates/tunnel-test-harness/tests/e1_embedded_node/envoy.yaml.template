@@ -1,0 +1,102 @@
+# Envoy for the E1-10 harness: the load balancer in front of the Node hosts.
+#
+# It terminates TLS (no client certificate is requested, and none could reach
+# a host), balances every request and WebSocket upgrade round-robin across
+# the three hosts, and closes any stream that is silent for @IDLE_SECONDS@
+# seconds.  `--concurrency 1` makes the round-robin order one sequence.
+#
+# A request carrying `x-e1-instance: <n>` is pinned to host n, so the harness
+# can ask one particular instance; device sockets never carry it.
+#
+# Placeholders are filled by the harness.  Certificates are generated per run.
+static_resources:
+  listeners:
+    - name: public
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8443 }
+      filter_chains:
+        - transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              common_tls_context:
+                alpn_protocols: ["http/1.1"]
+                tls_certificates:
+                  - certificate_chain: { filename: /e1/lb-cert.pem }
+                    private_key: { filename: /e1/lb-key.pem }
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: public
+                codec_type: HTTP1
+                stream_idle_timeout: @IDLE_SECONDS@s
+                upgrade_configs:
+                  - upgrade_type: websocket
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                route_config:
+                  name: hosts
+                  virtual_hosts:
+                    - name: hosts
+                      domains: ["*"]
+                      routes:
+                        - match:
+                            prefix: /
+                            headers: [{ name: x-e1-instance, string_match: { exact: "0" } }]
+                          route: { cluster: host_0, timeout: 0s }
+                        - match:
+                            prefix: /
+                            headers: [{ name: x-e1-instance, string_match: { exact: "1" } }]
+                          route: { cluster: host_1, timeout: 0s }
+                        - match:
+                            prefix: /
+                            headers: [{ name: x-e1-instance, string_match: { exact: "2" } }]
+                          route: { cluster: host_2, timeout: 0s }
+                        - match: { prefix: / }
+                          route: { cluster: hosts, timeout: 0s }
+  clusters:
+    - name: hosts
+      type: STRICT_DNS
+      connect_timeout: 1s
+      lb_policy: ROUND_ROBIN
+      health_checks:
+        - timeout: 1s
+          interval: 0.5s
+          no_traffic_interval: 0.5s
+          unhealthy_threshold: 1
+          healthy_threshold: 1
+          http_health_check: { path: /app/hello }
+      load_assignment:
+        cluster_name: hosts
+        endpoints:
+          - lb_endpoints:
+              - endpoint: { address: { socket_address: { address: host.docker.internal, port_value: @PORT_0@ } } }
+              - endpoint: { address: { socket_address: { address: host.docker.internal, port_value: @PORT_1@ } } }
+              - endpoint: { address: { socket_address: { address: host.docker.internal, port_value: @PORT_2@ } } }
+    - name: host_0
+      type: STRICT_DNS
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: host_0
+        endpoints:
+          - lb_endpoints:
+              - endpoint: { address: { socket_address: { address: host.docker.internal, port_value: @PORT_0@ } } }
+    - name: host_1
+      type: STRICT_DNS
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: host_1
+        endpoints:
+          - lb_endpoints:
+              - endpoint: { address: { socket_address: { address: host.docker.internal, port_value: @PORT_1@ } } }
+    - name: host_2
+      type: STRICT_DNS
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: host_2
+        endpoints:
+          - lb_endpoints:
+              - endpoint: { address: { socket_address: { address: host.docker.internal, port_value: @PORT_2@ } } }

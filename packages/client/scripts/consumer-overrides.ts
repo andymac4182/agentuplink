@@ -36,7 +36,7 @@ function digest(path: string): string {
 
 try {
   const manifest = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
-  assert.deepEqual(manifest.overrides['just-bash'], { minimatch: '11.0.1' });
+  assert.deepEqual(manifest.overrides['just-bash'], { minimatch: '11.0.10' });
   assert.equal(manifest.peerDependencies['just-bash'], '3.4.2');
   const packed: { filename: string }[] = JSON.parse(command([
     'pack', '--ignore-scripts', '--json', '--pack-destination', work,
@@ -57,7 +57,7 @@ try {
         '@agent-tunnel/client': `file:${archive}`,
         'just-bash': '3.4.2',
       },
-      ...(rootOverride ? { overrides: { 'just-bash': { minimatch: '11.0.1' } } } : {}),
+      ...(rootOverride ? { overrides: { 'just-bash': { minimatch: '11.0.10' } } } : {}),
     }, null, 2) + '\n');
     command([
       'install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund',
@@ -68,7 +68,7 @@ try {
     const matcher = lock.packages['node_modules/just-bash/node_modules/minimatch']
       ?? lock.packages['node_modules/minimatch'];
     assert.ok(matcher?.version);
-    if (rootOverride) assert.equal(matcher.version, '11.0.1');
+    if (rootOverride) assert.equal(matcher.version, '11.0.10');
     else assert.match(matcher.version, /^10\./u, 'the packaged override must not masquerade as consumer protection');
     observations.push({
       rootOverride, matcher: matcher.version, lockSha256: digest(lockPath),

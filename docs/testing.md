@@ -107,6 +107,15 @@ liveness and shutdown evidence, printed as a
   and `/readyz` before and after the owner relay is shut down and requires
   both a ready and an unready observation, with the live envelope still served
   at the moment readiness failed closed.
+- **The stopped relay is then excused (E1-14).** The gate does not end at
+  unready. The stop is the fixture's orderly drain, which deletes the relay's
+  liveness beacon, so both survivors must become ready again without it:
+  the stopped relay's route `absent` on each, one excused route, never a
+  reachable one, its beacon gone, and `/readyz` answering ready, all within
+  24 seconds of the stop returning (`ABSENT_PEER_EXCUSE_BOUND`; see
+  [the fixture's liveness model](#relay-liveness-in-the-in-process-production-fixture)).
+  The gate re-signs membership before this phase, because the fixture's
+  60-second records would otherwise lapse inside the wait.
 - **Shutdown.** A dedicated real CLI epoch on its own device fanout (so the
   shared fixture's ordered route schedule and socket accounting are unchanged)
   is interrupted with `SIGINT`, and its join is *measured*. The measured
@@ -114,6 +123,66 @@ liveness and shutdown evidence, printed as a
   (`interval + handshake_timeout + overlap` from the fixture's `ROTATION`), the
   process must exit through its own stop path rather than be force-killed, and
   the stopped CLI must have released its Redis owner.
+
+### Relay liveness in the in-process production fixture
+
+The three-relay fixture behind `verify-m7-production` and every other
+`production_cluster` gate (the M7, M3, M4 and M8 real-path gates) builds each
+relay in the harness process rather than running `tunnel-relay serve`. Since
+E1-26 it installs relay liveness the way `serve` does, with the production
+code and the production timing (15 second beacon lifetime, 5 second refresh),
+so these gates exercise cluster readiness with the absent-peer excuse of
+[cluster.md](cluster.md#relay-liveness-beacon-and-the-absent-peer-excuse):
+
+- Each fixture relay writes its own liveness beacon from the moment its peer
+  listener is bound, and its peer runtime reads its peers' beacons on a route
+  refresh pass whose probe got no answer.
+- **Stopping a relay** (`shutdown_node`, and cluster teardown) is the orderly
+  drain, and ends as `ClusterRelay::shutdown` ends: the beacon is deleted, for
+  that boot only, after the relay has drained and released its ownership. The
+  survivors fail closed first and are ready again after two consecutive passes
+  that read no beacon. The fixture refreshes routes every second, so the bound
+  is 3 x (1 s interval + 5 s probe deadline + 2 s beacon read deadline) =
+  24 seconds from the return of the stop: two confirming passes, plus the pass
+  that was in flight and may have read the beacon before it was deleted.
+  Measured: 10.7 to 10.9 seconds.
+- **Cutting a peer path** (`set_peer_path_drop`, `set_peer_path_drop_from`)
+  leaves the target running, so its beacon stays present and it is never
+  excused: this is the alive-but-unreachable case, and it fails closed for as
+  long as the cut lasts. The fixture checks that on every restore of a cut
+  path -- no running relay may hold the target's route `absent` -- so each
+  gate that cuts a path (`verify-m7-peer-readiness`, `verify-m7-admission`,
+  `verify-m7-chaos`, `verify-m7-ec025-handover`, `verify-m7-side-effect`,
+  `verify-m7-side-effect-late`, and the lost-acknowledgement and path-loss
+  cases of `verify-m3-http-forward-rotation`, `verify-m3-mcp-isolation` and
+  `verify-m8-acp-cluster`) is known to be exercising that case.
+  `verify-m7-peer-readiness` also holds a second cut, with no device attached,
+  for the whole 24 second bound and requires the target's beacon present, no
+  relay excusing it at any sample and the ingress still unready at the end;
+  its first cut is released within a few seconds and would pass either way.
+
+What the fixture does **not** model:
+
+- **A killed relay.** The fixture has no hard stop: it cannot leave a beacon
+  to lapse, so the 15 to 35 second path after a kill is not exercised by any
+  in-process gate. The `unreachable-peer` case of the
+  [process matrix](#process-bootstrap-and-capacity-fault-matrix) covers a
+  beacon that is present and then removed against the real executable.
+- **A request toward an excused relay.** The orderly stop releases the
+  stopped relay's ownership, so no fixture device is ever left owned by an
+  absent relay and the `PEER_UNAVAILABLE` / `peer_absent` fast refusal is not
+  reached; the gates see the no-owner answer instead. That refusal is covered
+  by the relay crate's own tests.
+- **The production refresh interval.** The fixture refreshes routes every
+  second where `serve` uses `min(membership_reconcile_seconds, 5)`, so its
+  bound is 24 seconds where production's clean-stop bound has 5 in place of 1.
+- **A member that has never started.** All three relays are always started.
+
+The two catalog decorators that gates wrap around the real Redis catalog
+(`AuthorizationDelayCatalog` in `verify-m7-timing-boundaries` and
+`verify-m7-credential-expiry-rotation`) forward the three beacon operations.
+The trait's defaults refuse, which would leave every beacon read failed and
+those gates silently without the excuse.
 
 ### Bounded multi-fault chaos classification (`verify-m7-chaos`)
 
@@ -165,7 +234,7 @@ owner, or an unexpected HTTP status) is recorded as `unclassified`.
 A `tunnel-client` that exits before readiness on the establish path is
 classified rather than surfaced as an opaque harness error: the CLI's exit codes
 are their own closed vocabulary (`CliError::exit_code` in
-`crates/tunnel-client/src/main.rs` — 1 other, 2 invocation/config, 3 credential,
+`crates/tunnel-client/src/supervisor.rs` — 1 other, 2 invocation/config, 3 credential,
 4 transport or supervisor-absent, 5 deadline exceeded, 6 outcome unknown), and
 its typed `--json` diagnostic code is carried alongside. Such an exit is counted
 in `client_exit_before_ready`; the validator requires every one of them to have
@@ -458,13 +527,18 @@ with the exact named bound.
 
 The `unreachable-peer` case is the one fault whose documented outcome is not a
 bounded exit. Signed membership names a second relay whose advertised peer
-endpoint has no listener, and the relay must stay alive, live and unready while
-emitting its typed probe-failure diagnostic. The case then binds a real peer
-listener at that exact advertised address, presenting the second relay's own
-signed peer certificate and answering the reserved authenticated health route,
-and requires the same process (same pid, no restart) to converge to ready
-before releasing its ports. Requiring an exit instead would deadlock two relays
-booting together, so the matrix asserts convergence rather than failure there.
+endpoint has no listener, and whose liveness beacon the fixture keeps present
+in Redis: a peer that is running but unreachable. The relay must stay alive,
+live and unready for 24 seconds while emitting its typed probe-failure
+diagnostic. The fixture then removes the beacon, and the same process must be
+ready without its peer within 20 seconds and say so (E1-14: two refresh passes
+confirm the peer is gone). Last, the case binds a real peer listener at that
+exact advertised address, presenting the second relay's own signed peer
+certificate and answering the reserved authenticated health route, and
+requires the same process (same pid, no restart) to stay ready and report the
+route proven again before releasing its ports. Requiring an exit instead would
+deadlock two relays booting together, so the matrix asserts convergence rather
+than failure there.
 Loss of an authority *after* a ready start is
 `m7_deployment_runtime_faults.rs`.
 
@@ -818,7 +892,7 @@ The `real_cluster_harness` EC011 public `/livez` 200, `/readyz` 503 during an ac
 
 Verify independent device `AUTHORIZATION_CHALLENGE`/`AUTHORIZATION_CONFIRMED` for every frozen stream context: grant scope/digest/revision and owner binding, latest one-use nonce, and deadline anchored at device challenge creation before queueing. The owner supplies only remaining lifetime from the original Redis catalog read-start deadline; cached reads cannot renew it. Test the five-second authorization ceiling while ownership permission remains valid for 20 seconds, two-second refresh/timeout, delayed/duplicate/reordered confirmations, snapshot predating the challenge, and clock suspension. Buffered decoded 9P requests and later privileged steps must recheck after every await and expire without dispatch; reset stale streams, discard undispatched work, and preserve already-started outcomes. Late confirmation cannot revive a closed context, and changed grants require fresh OPEN. Exercise the 64-context, one-outstanding-nonce, 2 KiB single-context message and bounded renewal-queue limits during saturated rotation/cancellation traffic.
 
-Send the maximum legal complete device data WebSocket through a non-owner ingress: 64-byte header plus 65,536-byte payload is 65,600 bytes, and its eight-byte peer record prefix makes 65,608 charged bytes. Fragment the HTTP/3 body at every parser boundary, verify intact delivery, and reject 65,601-byte bodies before allocation. Separately test 32,768-byte control, 65,536-byte consumer-chunk and 125-byte close body ceilings and malformed peer kinds/flags/reserved fields. Charge reassembly, queued records and copies across both directions: a 256 KiB stream holds three maximum data records and blocks the fourth; an 8 MiB connection holds 127 and blocks the 128th across its streams. Transfers between parser and queue transfer ownership of the charge, while copies consume additional budget; cancellation/errors release reservations.
+Send the maximum legal complete device data WebSocket through a non-owner ingress: 64-byte header plus 65,536-byte payload is 65,600 bytes, and its eight-byte peer record prefix makes 65,608 charged bytes. Fragment the HTTP/3 body at every parser boundary, verify intact delivery, and reject 65,601-byte bodies before allocation. Separately test 32,768-byte control, 65,536-byte consumer-chunk and 125-byte close body ceilings and malformed peer kinds/flags/reserved fields. A keepalive record is the bare eight-byte prefix: test its round trip, refuse any declared body before allocation, and confirm it is not charged to the control forwarding class. Hold an idle data socket forwarded through a non-owner ingress for more than twice a shortened peer idle timeout with every Ping answered and require the owner's session to keep its carrier; confirm the owner answers each keepalive exactly once, and that a keepalive on a forwarded control stream or in place of the data attachment ticket is refused. Charge reassembly, queued records and copies across both directions: a 256 KiB stream holds three maximum data records and blocks the fourth; an 8 MiB connection holds 127 and blocks the 128th across its streams. Transfers between parser and queue transfer ownership of the charge, while copies consume additional budget; cancellation/errors release reservations.
 
 Kill owner and ingress processes independently, reconnect devices to a new owner, and rotate peer keys during tunnel drain. Owner loss creates fresh sessions and invalidates filesystem fids/adapter state as specified; no HTTP/3 route cache or durable catalog restores replay buffers or ACP subprocess state. Distinguish readiness from liveness under dependency loss. Rerun tenant isolation, quotas, cancellation and unknown-side-effect fixtures through both forwarding segments with saturated traffic, and record bounded per-hop as well as end-to-end memory.
 

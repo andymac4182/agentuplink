@@ -16,6 +16,8 @@ pub mod cluster_transport;
 pub mod http_relay_hold;
 pub mod m2_acceptance;
 pub mod mcp_demo_client;
+/// The client addon's npm package, assembled for a test (E1-09).
+pub mod node_addon;
 pub mod peer;
 pub mod peer_fragmentation;
 pub mod peer_frames;

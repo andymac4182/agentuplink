@@ -720,13 +720,31 @@ pub struct ServeConfig {
     pub redis_tls_client_cert_path: Option<PathBuf>,
     #[serde(default)]
     pub redis_tls_client_key_path: Option<PathBuf>,
+    /// The device listener's certificate chain.  Required unless
+    /// `[embedded]` is present, which opens no listener and must omit it.
+    #[serde(default)]
     pub device_tls_cert_chain: PathBuf,
+    /// The device listener's private key; as `device_tls_cert_chain`.
+    #[serde(default)]
     pub device_tls_private_key: PathBuf,
+    /// The device certificate authority.  Always required: the mTLS listener
+    /// uses it as its client CA, and an embedded relay verifies key proofs
+    /// against it.
     pub device_tls_client_ca: PathBuf,
+    /// The consumer listener's certificate chain; as `device_tls_cert_chain`.
+    #[serde(default)]
     pub consumer_tls_cert_chain: PathBuf,
+    /// The consumer listener's private key; as `device_tls_cert_chain`.
+    #[serde(default)]
     pub consumer_tls_private_key: PathBuf,
     #[serde(default)]
     pub consumer_tls_client_ca: Option<PathBuf>,
+    /// Task row E1-05: run inside a host web server.  Present, the relay
+    /// opens no consumer or device listener; the host terminates TLS and
+    /// hands connections in, and device sockets authenticate with the key
+    /// proof in protocol.  Requires `[cluster]`.
+    #[serde(default)]
+    pub embedded: Option<EmbeddedConfig>,
     #[serde(default)]
     pub node_id: String,
     #[serde(default)]
@@ -798,6 +816,61 @@ pub struct ServeConfig {
     /// since the pressure began.  `1..=1000000`, default 1000.
     #[serde(default = "default_listener_turnover_max_requests")]
     pub listener_turnover_max_requests: u64,
+}
+
+/// The `[embedded]` table (task row E1-05).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddedConfig {
+    /// The public host names devices dial this deployment by, without a
+    /// port, `1..=16` of them.  A device's key proof is bound to the host
+    /// name in its relay URL and is refused unless that name is listed here.
+    /// The relay never takes this from a request's `Host` header.
+    pub relay_hostnames: Vec<String>,
+    /// Mount every relay route under this path, for example `/tunnel`.
+    /// Absent, routes are at the root as they are on the relay's own
+    /// listeners.
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+}
+
+impl EmbeddedConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.relay_hostnames.is_empty()
+            || self.relay_hostnames.len() > crate::MAX_KEY_PROOF_HOSTNAMES
+            || self.relay_hostnames.iter().any(|hostname| {
+                tunnel_protocol::device_proof::normalize_relay_hostname(hostname).is_none()
+            })
+        {
+            return Err(ConfigError::Invalid(
+                "embedded.relay_hostnames must list 1..=16 host names without a port",
+            ));
+        }
+        if let Some(prefix) = &self.path_prefix
+            && !embedded_path_prefix_is_valid(prefix)
+        {
+            return Err(ConfigError::Invalid(
+                "embedded.path_prefix must be 1..=128 bytes of `/segment` parts using ASCII letters, digits, `.`, `-`, `_` or `~`",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether `prefix` can mount the relay's routes: one or more `/segment`
+/// parts, no trailing slash, unreserved URL characters only.
+pub(crate) fn embedded_path_prefix_is_valid(prefix: &str) -> bool {
+    if prefix.len() > 128 || !prefix.starts_with('/') {
+        return false;
+    }
+    prefix[1..].split('/').all(|segment| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'~')
+            })
+    })
 }
 
 /// Whether `address` may carry the unauthenticated metrics listener: a
@@ -993,13 +1066,40 @@ impl ServeConfig {
             )
         })?;
         if self.oidc_jwks_path.as_os_str().is_empty()
-            || self.device_tls_cert_chain.as_os_str().is_empty()
-            || self.device_tls_private_key.as_os_str().is_empty()
             || self.device_tls_client_ca.as_os_str().is_empty()
-            || self.consumer_tls_cert_chain.as_os_str().is_empty()
-            || self.consumer_tls_private_key.as_os_str().is_empty()
         {
             return Err(ConfigError::Invalid("TLS and OIDC paths must not be empty"));
+        }
+        let listener_tls = [
+            &self.device_tls_cert_chain,
+            &self.device_tls_private_key,
+            &self.consumer_tls_cert_chain,
+            &self.consumer_tls_private_key,
+        ];
+        match &self.embedded {
+            None => {
+                if listener_tls.iter().any(|path| path.as_os_str().is_empty()) {
+                    return Err(ConfigError::Invalid("TLS and OIDC paths must not be empty"));
+                }
+            }
+            Some(embedded) => {
+                embedded.validate()?;
+                if self.cluster.is_none() {
+                    return Err(ConfigError::Invalid(
+                        "[embedded] requires [cluster]: every embedded instance runs in cluster mode",
+                    ));
+                }
+                // An embedded relay opens no listener.  Listener TLS material
+                // it would never read is refused, so the file cannot suggest
+                // a certificate is in use when it is not.
+                if listener_tls.iter().any(|path| !path.as_os_str().is_empty())
+                    || self.consumer_tls_client_ca.is_some()
+                {
+                    return Err(ConfigError::Invalid(
+                        "[embedded] opens no public listener: remove device_tls_cert_chain, device_tls_private_key, consumer_tls_cert_chain, consumer_tls_private_key and consumer_tls_client_ca",
+                    ));
+                }
+            }
         }
         if self.max_devices_per_user == 0 || self.max_devices_per_user > 64 {
             return Err(ConfigError::Invalid("max_devices_per_user must be 1..=64"));
@@ -1316,6 +1416,72 @@ impl ServeConfig {
             peer,
             peer_runtime,
             listener_options,
+        )
+        .await
+    }
+}
+
+impl ServeConfig {
+    /// Start an `[embedded]` relay: the private peer listener and no public
+    /// one (task row E1-05).  The host serves the returned relay's
+    /// [`crate::RunningRelay::embedded`] routes.  `device_ca_pem` is the
+    /// content of `device_tls_client_ca`; the caller reads it, as it reads
+    /// every other trust input.
+    ///
+    /// # Errors
+    /// A configuration without `[embedded]` and `[cluster]`, a device CA
+    /// bundle that is refused, or any error of the relay start itself.
+    pub async fn start_embedded_with_peer(
+        &self,
+        options: RelayOptions,
+        catalog: tunnel_catalog::SharedCatalog,
+        peer: crate::PeerListenerConfig,
+        peer_runtime: Arc<crate::PeerRuntime>,
+        device_ca_pem: &[u8],
+    ) -> Result<crate::RunningRelay, crate::RelayError> {
+        let Some(embedded) = &self.embedded else {
+            return Err(crate::RelayError::Config(
+                "an embedded start requires the [embedded] table".to_owned(),
+            ));
+        };
+        if self.cluster.is_none() {
+            return Err(crate::RelayError::Config(
+                "an embedded start requires the [cluster] table".to_owned(),
+            ));
+        }
+        let device_key_proof =
+            crate::DeviceKeyProofConfig::new(device_ca_pem, &embedded.relay_hostnames)
+                .map_err(|error| crate::RelayError::Config(error.to_string()))?;
+        let listener_options = self
+            .listener_options()
+            .map_err(|error| crate::RelayError::Config(error.to_string()))?;
+        let mut options = options;
+        if !self.node_id.is_empty() {
+            options.node_id = self.node_id.clone();
+        }
+        if !self.boot_id.is_empty() {
+            options.boot_id = self.boot_id.clone();
+        }
+        if !self.deployment_incarnation.is_empty() {
+            options.deployment_incarnation = self.deployment_incarnation.clone();
+        }
+        options.limits.max_devices_per_user = self.max_devices_per_user;
+        options.limits.max_pending_operations_per_owner = self.max_pending_operations_per_owner;
+        options.limits.max_queue_bytes = self.max_queue_bytes;
+        options.rotation = self.rotation.clone();
+        options.cluster = self.cluster.clone();
+        crate::Relay::start_embedded(
+            options,
+            catalog,
+            Some((peer, peer_runtime)),
+            listener_options,
+            crate::EmbeddedOptions {
+                device_key_proof,
+                path_prefix: embedded.path_prefix.clone(),
+                // One host listener carries both roles, so it is given what
+                // the consumer and device listeners have together.
+                max_connections: self.listener_max_connections.saturating_mul(2),
+            },
         )
         .await
     }
@@ -1744,6 +1910,117 @@ device_tls_client_ca = "device-ca.pem"
 consumer_tls_cert_chain = "consumer-cert.pem"
 consumer_tls_private_key = "consumer-key.pem"
 "#
+    }
+
+    /// A valid `[embedded]` configuration: `[cluster]`, the device CA, and
+    /// no listener TLS material.  `embedded` is the table's body.
+    fn embedded_toml(embedded: &str) -> String {
+        let base: String = valid_cluster_toml()
+            .lines()
+            .filter(|line| {
+                ![
+                    "device_tls_cert_chain",
+                    "device_tls_private_key",
+                    "consumer_tls_",
+                ]
+                .iter()
+                .any(|listener| line.starts_with(listener))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{base}\n\n[embedded]\n{embedded}\n")
+    }
+
+    #[test]
+    fn an_embedded_table_needs_no_listener_tls_material() {
+        let config = ServeConfig::parse(&embedded_toml(
+            "relay_hostnames = [\"relay.example.test\"]\npath_prefix = \"/tunnel\"",
+        ))
+        .expect("embedded configuration");
+        let embedded = config.embedded.expect("embedded table");
+        assert_eq!(embedded.relay_hostnames, ["relay.example.test"]);
+        assert_eq!(embedded.path_prefix.as_deref(), Some("/tunnel"));
+        assert!(config.device_tls_cert_chain.as_os_str().is_empty());
+        assert_eq!(config.device_tls_client_ca, PathBuf::from("device-ca.pem"));
+
+        let rootless =
+            ServeConfig::parse(&embedded_toml("relay_hostnames = [\"relay.example.test\"]"))
+                .expect("the prefix is optional");
+        assert_eq!(rootless.embedded.expect("table").path_prefix, None);
+    }
+
+    #[test]
+    fn an_embedded_table_requires_cluster_and_refuses_listener_tls() {
+        // Listener TLS material beside [embedded] would never be read.
+        let with_listener_tls = format!(
+            "{}\n\n[embedded]\nrelay_hostnames = [\"relay.example.test\"]\n",
+            valid_cluster_toml()
+        );
+        let error = ServeConfig::parse(&with_listener_tls).expect_err("listener TLS refused");
+        assert!(
+            error.to_string().contains("opens no public listener"),
+            "{error}"
+        );
+
+        // Every embedded instance runs in cluster mode.
+        let single = "oidc_issuer = \"https://issuer.example.test/\"\noidc_audience = [\"agent-tunnel\"]\noidc_jwks_path = \"oidc-jwks.json\"\nredis_url = \"rediss://redis.example.test:6379/0\"\nredis_namespace = \"agent-tunnel-test\"\ndeployment_incarnation = \"test-incarnation\"\ndevice_tls_client_ca = \"device-ca.pem\"\n\n[embedded]\nrelay_hostnames = [\"relay.example.test\"]\n";
+        let error = ServeConfig::parse(single).expect_err("cluster required");
+        assert!(error.to_string().contains("requires [cluster]"), "{error}");
+    }
+
+    #[test]
+    fn embedded_hostnames_and_prefix_are_bounded() {
+        for embedded in [
+            "relay_hostnames = []",
+            "relay_hostnames = [\"relay.example.test:443\"]",
+            "relay_hostnames = [\"https://relay.example.test\"]",
+            "relay_hostnames = [\"relay.example.test\"]\npath_prefix = \"/\"",
+            "relay_hostnames = [\"relay.example.test\"]\npath_prefix = \"tunnel\"",
+            "relay_hostnames = [\"relay.example.test\"]\npath_prefix = \"/tunnel/\"",
+            "relay_hostnames = [\"relay.example.test\"]\npath_prefix = \"/a/../b\"",
+            "relay_hostnames = [\"relay.example.test\"]\nunknown = true",
+        ] {
+            assert!(
+                ServeConfig::parse(&embedded_toml(embedded)).is_err(),
+                "{embedded} must be refused"
+            );
+        }
+        let many = (0..17)
+            .map(|index| format!("\"relay-{index}.example.test\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            ServeConfig::parse(&embedded_toml(&format!("relay_hostnames = [{many}]"))).is_err()
+        );
+    }
+
+    #[test]
+    fn a_listener_relay_still_requires_its_tls_material() {
+        for missing in [
+            "device_tls_cert_chain",
+            "device_tls_private_key",
+            "consumer_tls_cert_chain",
+            "consumer_tls_private_key",
+        ] {
+            let toml: String = valid_toml()
+                .lines()
+                .filter(|line| !line.starts_with(missing))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let error = ServeConfig::parse(&toml).expect_err("listener TLS material required");
+            assert!(
+                error
+                    .to_string()
+                    .contains("TLS and OIDC paths must not be empty"),
+                "{missing}: {error}"
+            );
+        }
+        let toml: String = valid_toml()
+            .lines()
+            .filter(|line| !line.starts_with("device_tls_client_ca"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(ServeConfig::parse(&toml).is_err());
     }
 
     fn valid_cluster_toml() -> String {
