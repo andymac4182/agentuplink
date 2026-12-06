@@ -5615,6 +5615,11 @@ impl M2Actor {
         };
         // Refreshing accepts an invalidation; see `AuthLifecycle`.
         let _ = stream.auth.transition(AuthEvent::Invalidate);
+        // A filesystem provider reads this before every host call: it must
+        // see the authorization end where the runtime ends it.
+        if let Some(authority) = stream.fs_authority.as_ref() {
+            authority.invalidate();
+        }
         if stream.is_http() {
             stream.pending.clear();
             stream.pending_bytes = 0;
@@ -5992,6 +5997,11 @@ impl M2Actor {
         // Unconfirmed and refreshing accept an invalidation; an invalidated
         // stream buffers nothing.  See `AuthLifecycle`.
         let _ = stream.auth.transition(AuthEvent::Invalidate);
+        // A filesystem provider reads this before every host call: it must
+        // see the authorization end where the runtime ends it.
+        if let Some(authority) = stream.fs_authority.as_ref() {
+            authority.invalidate();
+        }
         stream.peer_close_awaited = false;
         stream.pending.clear();
         stream.pending_bytes = 0;
@@ -7661,6 +7671,11 @@ impl M2Actor {
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             // An already invalidated authorization stays invalidated.
             let _ = stream.auth.transition(AuthEvent::Invalidate);
+            // A filesystem provider reads this before every host call: it
+            // must see the authorization end where the runtime ends it.
+            if let Some(authority) = stream.fs_authority.as_ref() {
+                authority.invalidate();
+            }
             stream.peer_close_awaited = false;
             stream.pending.clear();
             stream.pending_bytes = 0;

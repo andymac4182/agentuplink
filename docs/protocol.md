@@ -312,7 +312,11 @@ ignores the answer to a challenge already in flight, so what the stream counts
 does not depend on whether that answer or the owner's `STREAM_FORGET` arrives
 first. Every RESET the connector queues also frees a partly reassembled record
 (a record of the maximum size spans two DATA frames, and a revocation or an
-expiry can land between them), so none is held until the FORGET.
+expiry can land between them), so none is held until the FORGET. For a
+filesystem stream every one of these ends -- the connector's own RESET, the
+relay's `stream closed` answer, the FORGET-time release -- is published to the
+authority its provider reads before each host call at the same step, so no
+filesystem operation starts under an authorization the connector has ended.
 
 The connector also keeps a bounded monotonic record of reclaimed stream IDs,
 which covers the IDs it refused before journaling them: those can be above the

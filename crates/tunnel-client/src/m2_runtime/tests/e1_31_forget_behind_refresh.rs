@@ -80,6 +80,32 @@ impl Fixture {
         &self.actor.streams[&STREAM]
     }
 
+    /// A filesystem stream: the raw-stream state of an HTTP exchange plus
+    /// the authority its provider reads before every host call.  Returns
+    /// that authority as the provider holds it.
+    fn filesystem() -> (Self, crate::fs_export::SharedAuthority) {
+        let mut fixture = Self::new(true);
+        let authority = std::sync::Arc::new(crate::fs_export::StreamAuthority::new(
+            1,
+            tunnel_fs_core::CapabilitySet::DENY,
+        ));
+        let stream = fixture.actor.streams.get_mut(&STREAM).expect("stream");
+        stream.operation = FS_STREAM_OPERATION.to_owned();
+        stream.fs_authority = Some(std::sync::Arc::clone(&authority));
+        (fixture, crate::fs_export::SharedAuthority::new(authority))
+    }
+
+    /// Control messages the connector queued since the last look.
+    fn connector_controls(&mut self) -> Vec<ControlMessage> {
+        let mut messages = Vec::new();
+        while let Ok(queued) = self.control.try_recv() {
+            if let Message::Text(text) = &queued.message {
+                messages.push(decode_control(text.as_bytes()).expect("control decodes"));
+            }
+        }
+        messages
+    }
+
     /// The connector's periodic refresh pass.  Returns the challenge it put
     /// on the control socket, if it sent one.
     async fn refresh(&mut self) -> Option<AuthorizationChallenge> {
@@ -1063,4 +1089,160 @@ async fn forget_before_the_owners_final_ack() -> Fixture {
         "the control: the proof is retained awaiting the owner's ACK"
     );
     fixture
+}
+
+/// A filesystem stream's provider reads a `StreamAuthority` before every
+/// host call, and the connector actor publishes each change of the stream's
+/// authorization to it.  Wherever the runtime ends a filesystem stream's
+/// authorization the provider must see it at the same instant: a filesystem
+/// operation never continues under an authorization the runtime considers
+/// ended.  The ends this change added or relies on are driven here, each
+/// with a refresh challenge outstanding and in both arrival orders of the
+/// relay's answer and the owner's FORGET.
+#[tokio::test]
+async fn e1_31_a_filesystem_stream_whose_authorization_ends_stops_its_provider() {
+    use tunnel_fs_provider::Authority as _;
+
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        /// The exchange fails and the connector resets the stream itself.
+        OwnReset,
+        /// The response is complete and the request FIN waits behind the
+        /// refresh.
+        CompleteResponse,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Order {
+        AnswerThenForget,
+        ForgetThenAnswer,
+    }
+    let mut wrong = Vec::new();
+    for end in [End::OwnReset, End::CompleteResponse] {
+        for order in [Order::AnswerThenForget, Order::ForgetThenAnswer] {
+            let case = format!("{end:?} {order:?}");
+            let (mut fixture, provider) = Fixture::filesystem();
+            if matches!(end, End::CompleteResponse) {
+                fixture.response_completes(b"reply").await;
+            }
+            let challenge = fixture.outstanding_challenge().await;
+            fixture.owner_data(b"request bytes".to_vec()).await;
+            assert_eq!(fixture.stream().pending.len(), 1, "{case}: buffered");
+            assert!(
+                provider.current().fresh,
+                "{case}: the control: a refresh in flight leaves the provider authorized"
+            );
+            match end {
+                End::OwnReset => {
+                    let (reply, _done) = oneshot::channel();
+                    fixture
+                        .actor
+                        .handle_http_request(crate::http_forward::HttpActorRequest::Reset {
+                            stream_id: STREAM,
+                            reason: tunnel_protocol::reset_reason::ADAPTER_FAILURE,
+                            outcome: "failed",
+                            code: "FS_EXCHANGE_FAILED",
+                            execution: "unknown",
+                            reply,
+                        })
+                        .await
+                        .expect("the exchange's reset is taken");
+                    // The ambiguous operation has its explicit outcome on
+                    // control before the RESET.
+                    let reported = fixture.connector_controls().into_iter().any(|message| {
+                        matches!(message, ControlMessage::ResultStatus(status)
+                            if status.stream_id == STREAM
+                                && status
+                                    .detail
+                                    .as_ref()
+                                    .is_some_and(|detail| detail.execution == "unknown"))
+                    });
+                    if !reported {
+                        wrong.push(format!("{case}: no RESULT_STATUS with the execution"));
+                    }
+                    if !fixture.stream().auth.invalidated() {
+                        wrong.push(format!("{case}: authorization still live after the RESET"));
+                    }
+                    if provider.current().fresh {
+                        wrong.push(format!(
+                            "{case}: the provider is still authorized after the connector's RESET"
+                        ));
+                    }
+                    fixture.owner_reset().await;
+                }
+                End::CompleteResponse => fixture.owner_fin().await,
+            }
+            fixture.owner_acks().await;
+            let answer = fixture.answer_stream_closed(&challenge);
+            let first = match order {
+                Order::AnswerThenForget => fixture.actor.handle_control(answer).await,
+                Order::ForgetThenAnswer => fixture.forget().await,
+            };
+            if let Err(error) = first {
+                wrong.push(format!("{case}: the session ended: {error:?}"));
+                continue;
+            }
+            // Whichever arrived first ended the authorization.
+            if !fixture.stream().auth.invalidated() || provider.current().fresh {
+                wrong.push(format!(
+                    "{case}: after the first of the two, invalidated={} provider fresh={}",
+                    fixture.stream().auth.invalidated(),
+                    provider.current().fresh
+                ));
+            }
+            let answer = fixture.answer_stream_closed(&challenge);
+            let second = match order {
+                Order::AnswerThenForget => fixture.forget().await,
+                Order::ForgetThenAnswer => fixture.actor.handle_control(answer).await,
+            };
+            if let Err(error) = second {
+                wrong.push(format!("{case}: the session ended: {error:?}"));
+                continue;
+            }
+            // A late confirmation must not re-authorize the provider.
+            let late = fixture.answer_confirmed(&challenge);
+            if let Err(error) = fixture.actor.handle_control(late).await {
+                wrong.push(format!("{case}: late confirmation: {error:?}"));
+                continue;
+            }
+            if provider.current().fresh {
+                wrong.push(format!(
+                    "{case}: a late confirmation re-authorized the provider"
+                ));
+            }
+            fixture.reclaim();
+            let expected = match end {
+                End::OwnReset => FrameKind::Reset,
+                End::CompleteResponse => FrameKind::Fin,
+            };
+            if fixture.actor.auth_expired_streams != 0 || fixture.connector_terminals != [expected]
+            {
+                wrong.push(format!(
+                    "{case}: lapses={} terminals={:?}",
+                    fixture.actor.auth_expired_streams, fixture.connector_terminals
+                ));
+            }
+            fixture.session_survives().await;
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The control for the test above: a confirmed refresh keeps a filesystem
+/// stream's provider authorized and dispatches what was withheld.
+#[tokio::test]
+async fn e1_31_a_confirmed_refresh_keeps_a_filesystem_provider_authorized() {
+    use tunnel_fs_provider::Authority as _;
+
+    let (mut fixture, provider) = Fixture::filesystem();
+    let challenge = fixture.outstanding_challenge().await;
+    fixture.owner_data(b"request bytes".to_vec()).await;
+    let confirmed = fixture.answer_confirmed(&challenge);
+    fixture
+        .actor
+        .handle_control(confirmed)
+        .await
+        .expect("the confirmation is handled");
+    assert!(fixture.stream().auth.is_current());
+    assert!(provider.current().fresh);
+    assert!(fixture.stream().pending.is_empty());
 }

@@ -167,7 +167,10 @@ pub struct StreamAuthority {
     /// The provider-visible projection of the stream's `AuthLifecycle`, which
     /// the connector actor owns: `true` (fresh) from admission and after each
     /// accepted confirmation, `false` (stale) once the actor invalidates the
-    /// authorization by a CANCEL, an expiry or a revocation.  The actor is
+    /// authorization: by a CANCEL, an expiry or a revocation, at a RESET the
+    /// connector sends for its own reason, when the relay answers a refresh
+    /// `stream closed`, and when the owner's STREAM_FORGET finds input still
+    /// buffered behind a challenge (task row E1-31).  The actor is
     /// the only writer and calls [`Self::confirm`] and [`Self::invalidate`]
     /// only next to the lifecycle transition they publish; the lifecycle
     /// refuses a confirmation after an invalidation, so in the actor stale is
