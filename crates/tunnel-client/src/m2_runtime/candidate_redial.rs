@@ -60,6 +60,11 @@ pub(super) const CEILING: Duration = Duration::from_secs(1);
 /// Redials in one attempt, whatever the budget.  With the waits above this
 /// is about nine seconds, inside the default ten-second handshake window.
 pub(super) const MAX_REDIALS: u32 = 12;
+/// The least time a redial must have left to dial in.  A redial is a TCP
+/// connect, an mTLS handshake and an upgrade round trip, then the ticket
+/// and the owner's answer: granted with a millisecond left it cannot
+/// complete, and only delays the report that the candidate failed.
+pub(super) const MIN_DIAL: Duration = Duration::from_millis(250);
 
 /// A `429` or `503` answer to the upgrade request itself.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,8 +89,9 @@ pub(super) enum Decision {
 /// The wait is uniform over the upper half of a ceiling that doubles from
 /// [`INITIAL`] to [`CEILING`], so connectors refused together do not redial
 /// together, and is never shorter than a delay the relay named.  A wait that
-/// would not leave time to dial before the budget ends gives up at once, so
-/// a refusal late in the window is reported promptly and not slept on.
+/// would not leave [`MIN_DIAL`] to dial in before the budget ends gives up
+/// at once, so a refusal late in the window is reported promptly and not
+/// slept on, and no redial is started that could not finish.
 pub(super) fn decide(
     redials: u32,
     refusal: UpgradeRefusal,
@@ -103,8 +109,11 @@ pub(super) fn decide(
     let floor_ms = ceiling_ms / 2;
     let jittered = floor_ms + random % (ceiling_ms - floor_ms + 1);
     let wait = Duration::from_millis(jittered.max(refusal.retry_after_ms.unwrap_or(0)));
-    match elapsed.checked_add(wait) {
-        Some(resume) if resume < budget => Decision::Redial(wait),
+    match elapsed
+        .checked_add(wait)
+        .and_then(|resume| resume.checked_add(MIN_DIAL))
+    {
+        Some(needed) if needed <= budget => Decision::Redial(wait),
         _ => Decision::GiveUp,
     }
 }
@@ -171,6 +180,61 @@ mod tests {
         status: 503,
         retry_after_ms: None,
     };
+
+    /// Task row E1-34 (third review, 6).  A redial is granted only if the
+    /// wait leaves [`MIN_DIAL`] before the budget ends.  It was granted
+    /// whenever the wait ended a millisecond inside the budget, a dial that
+    /// could not complete and only delayed the candidate's failure.
+    #[test]
+    fn a_redial_is_not_granted_without_time_to_dial() {
+        let budget = Duration::from_secs(10);
+        // First refusal: the wait is 50..=100 ms; `random` 0 picks 50 ms.
+        let wait = Duration::from_millis(50);
+        let latest = budget - wait - MIN_DIAL;
+        assert_eq!(
+            decide(0, REFUSED, latest, budget, 0),
+            Decision::Redial(wait),
+            "exactly the minimum dial time left"
+        );
+        for elapsed in [
+            latest + Duration::from_millis(1),
+            budget - wait - Duration::from_millis(1),
+            budget - wait,
+            budget,
+        ] {
+            assert_eq!(
+                decide(0, REFUSED, elapsed, budget, 0),
+                Decision::GiveUp,
+                "{:?} left after the wait is not enough to dial",
+                budget.saturating_sub(elapsed + wait)
+            );
+        }
+        // A named delay counts the same way.
+        let hinted = UpgradeRefusal {
+            status: 429,
+            retry_after_ms: Some(2_000),
+        };
+        let hint = Duration::from_secs(2);
+        assert_eq!(
+            decide(0, hinted, budget - hint - MIN_DIAL, budget, 0),
+            Decision::Redial(hint)
+        );
+        assert_eq!(
+            decide(
+                0,
+                hinted,
+                budget - hint - MIN_DIAL + Duration::from_millis(1),
+                budget,
+                0
+            ),
+            Decision::GiveUp
+        );
+        // A budget shorter than the minimum dial time grants nothing.
+        assert_eq!(
+            decide(0, REFUSED, Duration::ZERO, MIN_DIAL, 0),
+            Decision::GiveUp
+        );
+    }
 
     #[test]
     fn the_wait_doubles_to_the_ceiling_and_stays_in_its_upper_half() {
