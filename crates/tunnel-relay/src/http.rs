@@ -38,7 +38,10 @@ use tunnel_protocol::{
 };
 use tunnel_transport::{PeerTransportError, TlsIdentity};
 
-pub use device_proof::{DeviceKeyProofConfig, DeviceKeyProofConfigError, MAX_KEY_PROOF_HOSTNAMES};
+pub use device_proof::{
+    DeviceKeyProofConfig, DeviceKeyProofConfigError, MAX_KEY_PROOF_HOSTNAMES,
+    MAX_PENDING_DEVICE_PROOFS,
+};
 use uuid::Uuid;
 
 const CONTROL_SUBPROTOCOL: &str = "agent-tunnel.control.v1";
@@ -758,7 +761,7 @@ pub(crate) struct HttpState {
     pub(crate) http_forward: Option<crate::http::forward::HttpForwardExports>,
     /// Key proof in protocol (task row E1-04).  `None` on every relay that
     /// was not configured for it: device sockets then need a TLS identity.
-    pub(crate) device_key_proof: Option<device_proof::DeviceKeyProofConfig>,
+    pub(crate) device_key_proof: Option<device_proof::DeviceKeyProof>,
 }
 
 /// Build both public consumer and device WebSocket routes. Run this router
@@ -973,7 +976,7 @@ pub fn device_router_with_key_proof(
         peer_admission_barrier: None,
         control_attach_barrier,
         http_forward: None,
-        device_key_proof,
+        device_key_proof: device_key_proof.map(device_proof::DeviceKeyProof::new),
     };
     Router::new()
         .route("/v1/tunnel/control", get(control))
@@ -2893,13 +2896,9 @@ async fn control(
         Ok(authentication) => authentication,
         Err(response) => return *response,
     };
-    let Ok(permit) = state.admission.clone().try_acquire_owned() else {
-        return error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "SOCKET_LIMIT",
-            "device socket capacity exhausted",
-            "not_dispatched",
-        );
+    let admission = match DeviceSocketAdmission::reserve(&state, authentication) {
+        Ok(admission) => admission,
+        Err(response) => return *response,
     };
     upgrade
         .protocols([accepted_subprotocol])
@@ -2908,22 +2907,16 @@ async fn control(
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_CONTROL_BYTES * 2)
         .on_upgrade(move |mut socket| async move {
-            let _permit = permit;
-            let identity = match authentication {
-                DeviceAuthentication::Tls(identity) => identity,
-                DeviceAuthentication::KeyProof(config) => {
-                    match device_proof::prove_device(
-                        &mut socket,
-                        &config,
-                        DeviceProofRole::Control,
-                        None,
-                    )
-                    .await
-                    {
-                        Some(identity) => identity,
-                        None => return,
-                    }
-                }
+            let Some((identity, _permit)) = admission
+                .authenticate(
+                    &mut socket,
+                    DeviceProofRole::Control,
+                    None,
+                    &state.admission,
+                )
+                .await
+            else {
+                return;
             };
             handle_control_ingress(socket, identity, state).await;
         })
@@ -2968,13 +2961,9 @@ async fn data(
             "not_dispatched",
         );
     }
-    let Ok(permit) = state.admission.clone().try_acquire_owned() else {
-        return error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "SOCKET_LIMIT",
-            "device socket capacity exhausted",
-            "not_dispatched",
-        );
+    let admission = match DeviceSocketAdmission::reserve(&state, authentication) {
+        Ok(admission) => admission,
+        Err(response) => return *response,
     };
     upgrade
         .protocols([accepted_subprotocol])
@@ -2983,24 +2972,18 @@ async fn data(
         .write_buffer_size(0)
         .max_write_buffer_size(tunnel_protocol::MAX_FRAME_LEN * 2)
         .on_upgrade(move |mut socket| async move {
-            let _permit = permit;
-            let identity = match authentication {
-                DeviceAuthentication::Tls(identity) => identity,
-                DeviceAuthentication::KeyProof(config) => {
-                    // The ticket the upgrade carried is part of the signed
-                    // bytes, so a proof cannot be moved to another ticket.
-                    match device_proof::prove_device(
-                        &mut socket,
-                        &config,
-                        DeviceProofRole::Data,
-                        Some(&ticket),
-                    )
-                    .await
-                    {
-                        Some(identity) => identity,
-                        None => return,
-                    }
-                }
+            // The ticket the upgrade carried is part of a key proof's signed
+            // bytes, so a proof cannot be moved to another ticket.
+            let Some((identity, _permit)) = admission
+                .authenticate(
+                    &mut socket,
+                    DeviceProofRole::Data,
+                    Some(&ticket),
+                    &state.admission,
+                )
+                .await
+            else {
+                return;
             };
             handle_data_ingress(socket, identity, ticket, state).await;
         })
@@ -3013,7 +2996,70 @@ enum DeviceAuthentication {
     Tls(TlsIdentity),
     /// No TLS identity reached the relay; the socket must complete the key
     /// proof after the upgrade (task row E1-04).
-    KeyProof(DeviceKeyProofConfig),
+    KeyProof(device_proof::DeviceKeyProof),
+}
+
+/// What a device socket holds across its upgrade.
+///
+/// An mTLS socket is already authenticated, so it takes its device socket
+/// permit before the upgrade, exactly as before key proof existed.  A
+/// key-proof socket is not: it takes a slot in the small pending-proof
+/// budget instead, and its device socket permit only once its proof has
+/// verified, so unauthenticated sockets cannot spend device capacity.
+enum DeviceSocketAdmission {
+    Tls(TlsIdentity, tokio::sync::OwnedSemaphorePermit),
+    KeyProof(device_proof::PendingProof),
+}
+
+impl DeviceSocketAdmission {
+    /// Reserve before the upgrade, or answer the typed `429 SOCKET_LIMIT`.
+    /// Never waits.
+    fn reserve(
+        state: &HttpState,
+        authentication: DeviceAuthentication,
+    ) -> Result<Self, Box<Response>> {
+        let reserved = match authentication {
+            DeviceAuthentication::Tls(identity) => state
+                .admission
+                .clone()
+                .try_acquire_owned()
+                .ok()
+                .map(|permit| Self::Tls(identity, permit))
+                .ok_or("device socket capacity exhausted"),
+            DeviceAuthentication::KeyProof(key_proof) => key_proof
+                .try_begin()
+                .map(Self::KeyProof)
+                .ok_or("device key proof capacity exhausted"),
+        };
+        reserved.map_err(|message| {
+            Box::new(error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "SOCKET_LIMIT",
+                message,
+                "not_dispatched",
+            ))
+        })
+    }
+
+    /// The socket's identity and its device socket permit, after the key
+    /// proof where one is owed.  `None`: the socket was answered with its
+    /// typed close and the caller drops it; no permit is held.
+    async fn authenticate(
+        self,
+        socket: &mut WebSocket,
+        role: DeviceProofRole,
+        attachment_ticket: Option<&str>,
+        admission: &Arc<Semaphore>,
+    ) -> Option<(TlsIdentity, tokio::sync::OwnedSemaphorePermit)> {
+        match self {
+            Self::Tls(identity, permit) => Some((identity, permit)),
+            Self::KeyProof(pending) => {
+                pending
+                    .prove(socket, role, attachment_ticket, admission)
+                    .await
+            }
+        }
+    }
 }
 
 /// Decide a device socket's authentication profile before the upgrade.
@@ -3052,8 +3098,8 @@ fn device_authentication(
                 return Err(subprotocol_refusal());
             }
             match (&state.device_key_proof, offered_key_proof) {
-                (Some(config), true) => Ok((
-                    DeviceAuthentication::KeyProof(config.clone()),
+                (Some(key_proof), true) => Ok((
+                    DeviceAuthentication::KeyProof(key_proof.clone()),
                     key_proof_subprotocol,
                 )),
                 _ => Err(Box::new(error_response(

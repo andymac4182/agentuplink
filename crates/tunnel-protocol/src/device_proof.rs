@@ -76,6 +76,15 @@ pub const DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_CODE: u16 = 1008;
 pub const DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_REASON: &str =
     "DEVICE_CERTIFICATE_NOT_CURRENT";
 
+/// WebSocket close code (`Try Again Later`) for a proven device the relay
+/// has no socket capacity for.
+pub const DEVICE_PROOF_SOCKET_LIMIT_CLOSE_CODE: u16 = 1013;
+/// WebSocket close reason when the proof verified but every device socket
+/// permit is in use.  It is sent in place of `DEVICE_PROOF_ACCEPTED` and is
+/// the post-upgrade form of the `429 SOCKET_LIMIT` an mTLS socket is
+/// refused with before its upgrade.  **Not terminal**: capacity returns.
+pub const DEVICE_PROOF_SOCKET_LIMIT_CLOSE_REASON: &str = "SOCKET_LIMIT";
+
 const TRANSCRIPT_DOMAIN: &[u8] = b"agent-tunnel device key proof v1\0";
 const MAX_ID_BYTES: usize = 256;
 

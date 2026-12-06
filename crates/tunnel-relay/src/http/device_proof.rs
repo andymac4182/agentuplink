@@ -22,17 +22,53 @@ use std::{sync::Arc, time::SystemTime};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::StreamExt;
-use tokio::time::timeout_at;
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::timeout_at,
+};
 use tunnel_protocol::device_proof::{
     DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_CODE,
     DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_REASON, DEVICE_PROOF_INCOMPLETE_CLOSE_CODE,
-    DEVICE_PROOF_INCOMPLETE_CLOSE_REASON, DEVICE_PROOF_NONCE_BYTES, DEVICE_PROOF_REJECTED_CLOSE_CODE, DEVICE_PROOF_REJECTED_CLOSE_REASON,
+    DEVICE_PROOF_INCOMPLETE_CLOSE_REASON, DEVICE_PROOF_NONCE_BYTES,
+    DEVICE_PROOF_REJECTED_CLOSE_CODE, DEVICE_PROOF_REJECTED_CLOSE_REASON,
+    DEVICE_PROOF_SOCKET_LIMIT_CLOSE_CODE, DEVICE_PROOF_SOCKET_LIMIT_CLOSE_REASON,
     DEVICE_PROOF_TIMEOUT, DeviceProof, DeviceProofAccepted, DeviceProofChallenge,
     DeviceProofMessage, DeviceProofRole, DeviceProofTranscript, decode_device_proof_message,
     encode_device_proof_message, normalize_relay_hostname,
 };
 use tunnel_transport::{KeyProofError, KeyProofVerifier, TlsIdentity};
 use uuid::Uuid;
+
+/// How many device sockets one relay holds in their key proof at once: the
+/// budget for sockets that have been upgraded and have not yet proved a key.
+///
+/// It is separate from the device socket permits (`2 * max_devices`), which
+/// a key-proof socket takes only after its proof verifies.  Before a proof
+/// there is no identity to bound by, so without a budget of its own anyone
+/// who can reach the relay could hold every device socket permit with
+/// sockets that offer `+keyproof` and then say nothing, and every real
+/// device would be refused `429 SOCKET_LIMIT`.  (The mTLS listener has no
+/// such state: a client certificate is verified before a request exists.)
+///
+/// The number is a fixed constant, not a share of `max_devices`:
+///
+/// * what it bounds is unauthenticated memory and tasks, which should not
+///   grow with a deployment's device count: 32 sockets, each holding at most
+///   one buffered message up to its socket's read limit;
+/// * an honest proof occupies a slot for one round trip and one signature
+///   check (milliseconds to a network round trip), so 32 slots admit
+///   hundreds of proofs per second, and a device refused for want of a slot
+///   retries with backoff, as for any `429 SOCKET_LIMIT`;
+/// * a silent socket holds its slot for at most [`DEVICE_PROOF_TIMEOUT`] plus
+///   the bounded sends around it.
+///
+/// What it does not do: tell honest sockets from hostile ones.  Someone who
+/// keeps 32 silent sockets open still delays key-proof upgrades (they are
+/// refused `429` and retried) until the deadline frees slots; limiting
+/// connections per source is the terminating load balancer's or the host
+/// server's job, since only they see the source.  It no longer costs any
+/// attached or mTLS device anything, and it cannot hold device capacity.
+pub const MAX_PENDING_DEVICE_PROOFS: usize = 32;
 
 /// Largest number of relay hostnames a key-proof configuration may name.
 pub const MAX_KEY_PROOF_HOSTNAMES: usize = 16;
@@ -47,6 +83,62 @@ pub const MAX_KEY_PROOF_HOSTNAMES: usize = 16;
 pub struct DeviceKeyProofConfig {
     verifier: Arc<KeyProofVerifier>,
     relay_hostnames: Arc<[String]>,
+}
+
+/// The key-proof profile as one device router runs it: the configuration
+/// and that router's budget of sockets still in their proof
+/// ([`MAX_PENDING_DEVICE_PROOFS`]).
+#[derive(Clone, Debug)]
+pub(crate) struct DeviceKeyProof {
+    config: DeviceKeyProofConfig,
+    pending: Arc<Semaphore>,
+}
+
+impl DeviceKeyProof {
+    pub(crate) fn new(config: DeviceKeyProofConfig) -> Self {
+        Self {
+            config,
+            pending: Arc::new(Semaphore::new(MAX_PENDING_DEVICE_PROOFS)),
+        }
+    }
+
+    /// Reserve one pending-proof slot for a socket about to be upgraded, or
+    /// `None` when the budget is spent.  Never waits.
+    pub(crate) fn try_begin(&self) -> Option<PendingProof> {
+        let permit = self.pending.clone().try_acquire_owned().ok()?;
+        Some(PendingProof {
+            config: self.config.clone(),
+            _permit: permit,
+        })
+    }
+}
+
+/// One socket's slot in the pending-proof budget.  The slot is released
+/// when this value is dropped: when [`Self::prove`] returns, whatever the
+/// outcome, or when an upgrade that never completes drops its handler.
+pub(crate) struct PendingProof {
+    config: DeviceKeyProofConfig,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl PendingProof {
+    /// Run the exchange on the freshly upgraded `socket`.
+    ///
+    /// A device socket permit is taken from `admission` only once the proof
+    /// has verified, and before `DEVICE_PROOF_ACCEPTED` is sent, so the
+    /// device never hears "accepted" on a socket the relay has no room for.
+    /// Returns the proven identity and that permit; on any refusal the
+    /// socket has been answered with its typed close and the caller drops
+    /// it.  The pending slot is released on return either way.
+    pub(crate) async fn prove(
+        self,
+        socket: &mut WebSocket,
+        role: DeviceProofRole,
+        attachment_ticket: Option<&str>,
+        admission: &Arc<Semaphore>,
+    ) -> Option<(TlsIdentity, OwnedSemaphorePermit)> {
+        prove_device(socket, &self.config, role, attachment_ticket, admission).await
+    }
 }
 
 /// Why a [`DeviceKeyProofConfig`] could not be built.
@@ -146,6 +238,8 @@ pub(crate) enum ProofRefusal {
     Unverified,
     /// The certificate's device is not the one the proof named.
     DeviceMismatch,
+    /// The proof verified, but every device socket permit is in use.
+    SocketLimit,
 }
 
 impl ProofRefusal {
@@ -163,6 +257,7 @@ impl ProofRefusal {
             Self::CertificateNotCurrent => "proof_certificate_not_current",
             Self::Unverified => "proof_unverified",
             Self::DeviceMismatch => "proof_device_mismatch",
+            Self::SocketLimit => "proof_socket_limit",
         }
     }
 
@@ -184,6 +279,11 @@ impl ProofRefusal {
             Self::CertificateNotCurrent => (
                 DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_CODE,
                 DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_REASON,
+            ),
+            // Nothing is wrong with the proof; capacity returns.
+            Self::SocketLimit => (
+                DEVICE_PROOF_SOCKET_LIMIT_CLOSE_CODE,
+                DEVICE_PROOF_SOCKET_LIMIT_CLOSE_REASON,
             ),
             // A proof was received and refused on its merits: terminal.
             Self::Malformed
@@ -355,13 +455,14 @@ async fn receive_proof(
 
 /// Run the exchange on a freshly upgraded socket.  On refusal the socket is
 /// answered with the cause's typed close and `None` is returned; the caller
-/// drops it.
-pub(crate) async fn prove_device(
+/// drops it.  See [`PendingProof::prove`].
+async fn prove_device(
     socket: &mut WebSocket,
     config: &DeviceKeyProofConfig,
     role: DeviceProofRole,
     attachment_ticket: Option<&str>,
-) -> Option<TlsIdentity> {
+    admission: &Arc<Semaphore>,
+) -> Option<(TlsIdentity, OwnedSemaphorePermit)> {
     let stage = match role {
         DeviceProofRole::Control => "control_proof",
         DeviceProofRole::Data => "data_proof",
@@ -377,12 +478,21 @@ pub(crate) async fn prove_device(
     let outcome = match receive_proof(socket, deadline).await {
         Ok(proof) => challenge
             .verify(config, role, attachment_ticket, &proof, SystemTime::now())
-            .map(|identity| (identity, proof.message_id.clone()))
-            .map_err(|refusal| (refusal, proof.connector_id)),
+            .map_err(|refusal| (refusal, proof.connector_id.clone()))
+            .and_then(|identity| {
+                // The device is authenticated: only now does it take a
+                // device socket permit.  The verified identity is not a
+                // claim, so the capacity refusal logs no claimed device.
+                admission
+                    .clone()
+                    .try_acquire_owned()
+                    .map(|permit| (identity, permit, proof.message_id.clone()))
+                    .map_err(|_| (ProofRefusal::SocketLimit, String::new()))
+            }),
         Err(refusal) => Err((refusal, String::new())),
     };
     match outcome {
-        Ok((identity, proof_id)) => {
+        Ok((identity, permit, proof_id)) => {
             let accepted = DeviceProofMessage::DeviceProofAccepted(DeviceProofAccepted {
                 message_id: Uuid::new_v4().to_string(),
                 reply_to: proof_id,
@@ -392,7 +502,7 @@ pub(crate) async fn prove_device(
                 .and_then(|bytes| String::from_utf8(bytes).ok())?;
             super::send_socket(socket, Message::Text(encoded.into()))
                 .await
-                .then_some(identity)
+                .then_some((identity, permit))
         }
         Err((refusal, claimed_device)) => {
             log_proof_refusal(stage, refusal, &claimed_device);

@@ -35,17 +35,17 @@ use tunnel_protocol::{
         CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL,
         DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_CODE,
         DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_REASON, DEVICE_PROOF_INCOMPLETE_CLOSE_CODE,
-        DEVICE_PROOF_INCOMPLETE_CLOSE_REASON,
-        DEVICE_PROOF_REJECTED_CLOSE_CODE, DEVICE_PROOF_REJECTED_CLOSE_REASON,
-        DEVICE_PROOF_TIMEOUT, DeviceProof, DeviceProofChallenge, DeviceProofMessage,
-        DeviceProofRole, DeviceProofTranscript, decode_device_proof_message,
-        encode_device_proof_message,
+        DEVICE_PROOF_INCOMPLETE_CLOSE_REASON, DEVICE_PROOF_REJECTED_CLOSE_CODE,
+        DEVICE_PROOF_REJECTED_CLOSE_REASON, DEVICE_PROOF_SOCKET_LIMIT_CLOSE_CODE,
+        DEVICE_PROOF_SOCKET_LIMIT_CLOSE_REASON, DEVICE_PROOF_TIMEOUT, DeviceProof,
+        DeviceProofChallenge, DeviceProofMessage, DeviceProofRole, DeviceProofTranscript,
+        decode_device_proof_message, encode_device_proof_message,
     },
 };
 use tunnel_transport::{sign_key_proof, spki_sha256_from_der};
 use uuid::Uuid;
 
-use super::{DeviceKeyProofConfig, IssuedChallenge, ProofRefusal};
+use super::{DeviceKeyProofConfig, IssuedChallenge, MAX_PENDING_DEVICE_PROOFS, ProofRefusal};
 use crate::{
     actor::RelayHandle,
     config::{RelayLimits, RelayOptions},
@@ -323,9 +323,7 @@ fn a_proof_made_for_another_challenge_is_refused() {
 /// bits), which is 244 random bits where the protocol says 256.
 #[test]
 fn every_nonce_bit_is_random() {
-    let nonces = (0..64)
-        .map(|_| issued().nonce)
-        .collect::<Vec<_>>();
+    let nonces = (0..64).map(|_| issued().nonce).collect::<Vec<_>>();
     for half in [0, 16] {
         assert!(
             nonces.iter().any(|nonce| nonce[half + 6] >> 4 != 4),
@@ -524,6 +522,10 @@ fn oidc() -> Arc<OidcVerifier> {
 /// `key_proof` decides whether the profile is configured; `tls_identity`
 /// stands in for the mTLS listener's extension on the unchanged path.
 async fn start(key_proof: bool, tls_identity: bool) -> Relay {
+    start_with(key_proof, tls_identity, RelayLimits::default()).await
+}
+
+async fn start_with(key_proof: bool, tls_identity: bool, limits: RelayLimits) -> Relay {
     let authority = Authority::new();
     let device = authority.issue(device_id());
     let now = Utc::now();
@@ -572,7 +574,7 @@ async fn start(key_proof: bool, tls_identity: bool) -> Relay {
     let mut router = crate::http::device_router_with_key_proof(
         handle,
         None,
-        RelayLimits::default(),
+        limits,
         None,
         None,
         key_proof.then(|| authority.config()),
@@ -912,7 +914,8 @@ async fn a_frame_that_is_not_a_proof_gets_the_non_terminal_close() {
     );
     let text = captured.text();
     assert_eq!(
-        text.matches("refusal=\"proof_not_a_proof_message\"").count(),
+        text.matches("refusal=\"proof_not_a_proof_message\"")
+            .count(),
         2,
         "{text}"
     );
@@ -1360,4 +1363,202 @@ async fn a_claimed_device_that_is_not_an_identifier_is_not_logged() {
     assert!(!text.contains(CLAIM), "{text}");
     assert!(!line.contains("claimed_device_unverified"), "{line}");
     assert!(!line.contains("certificate_device"), "{line}");
+}
+
+/// A relay with room for one device: two device socket permits.
+fn one_device() -> RelayLimits {
+    RelayLimits {
+        max_devices: 1,
+        ..RelayLimits::default()
+    }
+}
+
+/// Attach a data socket for `ticket` by key proof and wait for the relay's
+/// DATA_READY on the device's control socket.
+async fn attach_data(relay: &Relay, control: &mut Socket, ticket: &str) -> Socket {
+    let mut data = open(
+        relay,
+        "/v1/tunnel/data",
+        DATA_KEY_PROOF_SUBPROTOCOL,
+        Some(ticket),
+    )
+    .await
+    .expect("data upgrade");
+    let issued = challenge(&mut data).await;
+    let proof = relay
+        .device
+        .prove(&answer(&issued, DeviceProofRole::Data, Some(ticket)));
+    let proof_id = proof.message_id.clone();
+    send_proof(&mut data, proof).await;
+    accepted(&mut data, &proof_id).await;
+    loop {
+        match next(control).await {
+            ClientMessage::Text(text) => match crate::wire::parse_control(text.as_bytes()) {
+                Ok(ControlMessage::DataReady(_)) => return data,
+                other => panic!("expected DATA_READY, got {other:?}"),
+            },
+            ClientMessage::Ping(_) | ClientMessage::Pong(_) => {}
+            other => panic!("expected DATA_READY, got {other:?}"),
+        }
+    }
+}
+
+/// Sockets that offer the key proof and then say nothing hold no device
+/// socket permit.  They are bounded by their own budget, each is closed at
+/// the proof deadline, and while they wait a real device still attaches.
+///
+/// The relay here has two device socket permits.  Before the pending budget
+/// existed every upgraded socket took one of them before proving anything,
+/// so the third silent socket, and every real device after it, was refused
+/// `429 SOCKET_LIMIT`.
+#[tokio::test]
+async fn silent_proof_sockets_do_not_spend_device_socket_permits() {
+    let relay = start_with(true, false, one_device()).await;
+    let silent = |index: usize| {
+        let relay = &relay;
+        async move {
+            let mut socket = open(
+                relay,
+                "/v1/tunnel/control",
+                CONTROL_KEY_PROOF_SUBPROTOCOL,
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("silent socket {index} was refused: {error:?}"));
+            challenge(&mut socket).await;
+            socket
+        }
+    };
+
+    // All but one slot of the pending budget, far more than the two device
+    // socket permits, held by sockets that never prove.
+    let mut waiting = Vec::new();
+    for index in 0..MAX_PENDING_DEVICE_PROOFS - 1 {
+        waiting.push(silent(index).await);
+    }
+
+    // A real device attaches beside them, with both of its sockets: WELCOME
+    // on control, then DATA_READY for its data socket.  Those are the
+    // relay's two device socket permits.
+    let (mut control, welcome) = registered(&relay).await;
+    assert_eq!(welcome.reply_to, "hello-1");
+    let _data = attach_data(&relay, &mut control, &welcome.attachment_ticket).await;
+
+    // The budget's last slot, then one over: refused before the upgrade with
+    // the typed 429, and nothing the device holds is disturbed.
+    waiting.push(silent(MAX_PENDING_DEVICE_PROOFS - 1).await);
+    let error = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect_err("one unauthenticated socket over the pending budget");
+    let (status, body) = refused_status(error);
+    assert_eq!(status, 429);
+    assert!(body.contains("SOCKET_LIMIT"), "{body}");
+
+    // Each silent socket is closed at the proof deadline, with the
+    // non-terminal close.
+    for mut socket in waiting {
+        let closed = timeout(DEVICE_PROOF_TIMEOUT + BUDGET, socket.next())
+            .await
+            .expect("closed at the proof deadline")
+            .expect("a close frame")
+            .expect("frame");
+        assert_close(
+            closed,
+            DEVICE_PROOF_INCOMPLETE_CLOSE_CODE,
+            DEVICE_PROOF_INCOMPLETE_CLOSE_REASON,
+        );
+    }
+
+    // Their slots are free again.
+    silent(MAX_PENDING_DEVICE_PROOFS).await;
+}
+
+/// The device socket permit is taken after the proof, so a proven device
+/// can find none left.  It is told so with the typed non-terminal close in
+/// place of `DEVICE_PROOF_ACCEPTED`, and the permit it did not get is not
+/// leaked: when capacity returns, the same device attaches.
+#[tokio::test]
+async fn a_proven_device_over_capacity_gets_the_typed_non_terminal_close() {
+    let (mut captured, _guard) = capture();
+    let relay = start_with(true, false, one_device()).await;
+    let (mut control, welcome) = registered(&relay).await;
+    let data = attach_data(&relay, &mut control, &welcome.attachment_ticket).await;
+
+    // Both permits are held.  A third socket proves its key and is refused
+    // for capacity, not for its proof.
+    let mut third = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("the upgrade spends no device permit");
+    let issued = challenge(&mut third).await;
+    send_proof(
+        &mut third,
+        relay
+            .device
+            .prove(&answer(&issued, DeviceProofRole::Control, None)),
+    )
+    .await;
+    assert_close(
+        next(&mut third).await,
+        DEVICE_PROOF_SOCKET_LIMIT_CLOSE_CODE,
+        DEVICE_PROOF_SOCKET_LIMIT_CLOSE_REASON,
+    );
+    let text = captured.text();
+    assert!(text.contains("refusal=\"proof_socket_limit\""), "{text}");
+
+    // Capacity returns when the device's sockets end; nothing leaked.
+    drop(data);
+    drop(control);
+    let reattached = timeout(BUDGET * 2, async {
+        loop {
+            let mut socket = open(
+                &relay,
+                "/v1/tunnel/control",
+                CONTROL_KEY_PROOF_SUBPROTOCOL,
+                None,
+            )
+            .await
+            .expect("upgrade");
+            let issued = challenge(&mut socket).await;
+            let proof = relay
+                .device
+                .prove(&answer(&issued, DeviceProofRole::Control, None));
+            send_proof(&mut socket, proof).await;
+            match next(&mut socket).await {
+                ClientMessage::Text(_) => break socket,
+                ClientMessage::Close(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    })
+    .await;
+    assert!(reattached.is_ok(), "device capacity never returned");
+}
+
+/// The mTLS profile is untouched: its permit is taken before the upgrade,
+/// and a socket over capacity is refused `429 SOCKET_LIMIT` there.
+#[tokio::test]
+async fn the_mtls_profile_still_takes_its_permit_before_the_upgrade() {
+    let relay = start_with(true, true, one_device()).await;
+    let _first = open(&relay, "/v1/tunnel/control", CONTROL_SUBPROTOCOL, None)
+        .await
+        .expect("first");
+    let _second = open(&relay, "/v1/tunnel/control", CONTROL_SUBPROTOCOL, None)
+        .await
+        .expect("second");
+    let error = open(&relay, "/v1/tunnel/control", CONTROL_SUBPROTOCOL, None)
+        .await
+        .expect_err("a third mTLS socket over two permits");
+    let (status, body) = refused_status(error);
+    assert_eq!(status, 429);
+    assert!(body.contains("SOCKET_LIMIT"), "{body}");
 }

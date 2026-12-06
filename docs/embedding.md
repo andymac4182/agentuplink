@@ -33,6 +33,8 @@ path_prefix = "/tunnel"                  # optional: where your server mounts th
 
 ### Limits
 
+- **Device sockets.** Device socket capacity is `2 × max_devices`, taken by a device only after its key proof verifies. Sockets still in their proof are bounded separately: 32 per relay instance, each for at most the 10 s proof deadline; one more `+keyproof` upgrade is refused `429 SOCKET_LIMIT` and the client retries with backoff. Unauthenticated sockets therefore cannot use up device capacity, but they can occupy those 32 slots: put a per-source connection limit on the load balancer or in your server, which see the client address; the relay does not ([protocol.md](protocol.md#key-proof-in-protocol)).
+- **Connections in their HTTP phase.** `max_connections` (twice `listener_max_connections`) bounds handed-in streams that have not been upgraded yet; an upgraded socket no longer counts, and the pending-proof and device socket limits above take over.
 - **Control message limit.** A device key proof may be up to 28 KiB, and it arrives on a socket whose message limit is the relay's control limit (`RelayLimits::max_control_bytes`, 32 KiB by default; not a `ServeConfig` key). An embedded relay started through the library with a control limit below 28 KiB is refused at startup with a message naming both numbers.
 
 ## Server: handing traffic to the relay
