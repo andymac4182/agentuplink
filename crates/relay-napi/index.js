@@ -4,12 +4,14 @@
 // This file is glue between Node's HTTP objects and the addon: it carries
 // bytes and nothing else.  The relay authenticates, authorizes and routes.
 //
-// The addon is `relay-napi.node` beside this file, or the file
-// RELAY_NAPI_BINARY names (a `cargo build -p relay-napi` output, renamed).
+// The addon is `relay-napi.node` beside this file (a `cargo build -p
+// relay-napi` output, renamed) and nothing else: no environment variable or
+// option names another library, so whatever can set the server's environment
+// cannot make it load one.
 
 const path = require('node:path')
 
-const native = require(process.env.RELAY_NAPI_BINARY || path.join(__dirname, 'relay-napi.node'))
+const native = require(path.join(__dirname, 'relay-napi.node'))
 
 // Headers that describe the host's own connection, not the request.
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te'])

@@ -66,7 +66,8 @@ use tunnel_protocol::device_proof::{
 };
 use tunnel_test_harness::{
     ClusterFixture, DeviceFixture, FixturePki, FixtureTopology, ManagedProcess, OidcFixture,
-    ProcessSpec, node_addon::install_client_addon_package,
+    ProcessSpec,
+    node_addon::{install_client_addon_package, install_relay_addon_package},
 };
 use tunnel_transport::{load_server_config_from_pem, sign_key_proof};
 use uuid::Uuid;
@@ -755,15 +756,21 @@ async fn deploy(
 
     // Unused by an embedded relay, required by the configuration renderer.
     let placeholder = write("unused.pem", b"unused")?;
-    let relay_addon_path = files
-        .write(
-            "relay-napi.node",
-            &fs::read(&relay_addon).map_err(|error| error.to_string())?,
-        )
-        .map_err(text)?;
+    // The host application: `host.js` beside a `node_modules` holding the
+    // assembled relay package, so the addon is loaded by name, as an
+    // application loads it, and nothing in the environment says where its
+    // library is.
+    let host_script = write(
+        "host.js",
+        &fs::read(here("host.js")).map_err(|error| error.to_string())?,
+    )?;
+    install_relay_addon_package(
+        host_script.parent().ok_or("host script directory")?,
+        &relay_addon,
+    )
+    .map_err(|error| error.to_string())?;
     // The device's application: `device.js` beside a `node_modules` holding
-    // the assembled client package, so the addon is loaded by name and
-    // nothing in the environment says where its library is.
+    // the assembled client package, loaded the same way.
     let device_script = write(
         "device.js",
         &fs::read(here("device.js")).map_err(|error| error.to_string())?,
@@ -856,15 +863,10 @@ async fn deploy(
         let port = free_tcp_addr().port();
         host_ports.push(port);
         let spec = ProcessSpec::new(&node)
-            .arg(here("host.js"))
+            .arg(host_script.display().to_string())
             .env("PORT", port.to_string())
             .env("INSTANCE", index.to_string())
             .env("RELAY_CONFIG", config.display().to_string())
-            .env(
-                "RELAY_NAPI_DIR",
-                format!("{}/../relay-napi", env!("CARGO_MANIFEST_DIR")),
-            )
-            .env("RELAY_NAPI_BINARY", relay_addon_path.display().to_string())
             .env("JWT_KEY_PATH", jwt_key_path.display().to_string())
             .env("JWT_KID", jwt_kid)
             .env("JWT_ISSUER", oidc.issuer.clone())

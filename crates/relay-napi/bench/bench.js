@@ -23,11 +23,7 @@ function option(name, fallback) {
 // ---------------------------------------------------------------- server
 
 async function server() {
-  const binary = process.env.RELAY_NAPI_BINARY
-  if (!binary) throw new Error('set RELAY_NAPI_BINARY to an addon built with --features bench')
-  const native = require(path.resolve(binary))
-  if (!native.startBenchRelay) throw new Error(`${binary} was built without --features bench`)
-  const { EmbeddedRelay } = require('..')
+  const { native, EmbeddedRelay } = require('../test/support/addon').load()
   const relay = new EmbeddedRelay(native.startBenchRelay())
 
   // `/node/...` never reaches the addon: the same work done by Node alone,

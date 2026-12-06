@@ -12,13 +12,12 @@
 // changed and never sees the host's own credential.
 //
 // Synthetic data only.  Configuration is by environment:
-//   PORT, INSTANCE, RELAY_CONFIG, RELAY_NAPI_DIR,
+//   PORT, INSTANCE, RELAY_CONFIG,
 //   JWT_KEY_PATH, JWT_KID, JWT_ISSUER, JWT_AUDIENCE, STUB_USERS (JSON)
 
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const http = require('node:http')
-const path = require('node:path')
 
 const env = (name) => {
   const value = process.env[name]
@@ -26,7 +25,9 @@ const env = (name) => {
   return value
 }
 
-const { EmbeddedRelay, initLogging } = require(path.resolve(env('RELAY_NAPI_DIR')))
+// The harness copies this file beside a `node_modules` directory holding
+// the assembled package, so the addon is loaded by name.
+const { EmbeddedRelay, initLogging } = require('@agentuplink/relay-napi')
 const instance = env('INSTANCE')
 const jwtKey = crypto.createPrivateKey(fs.readFileSync(env('JWT_KEY_PATH')))
 // The host's user directory: login name -> { sub, tenant_id }.
