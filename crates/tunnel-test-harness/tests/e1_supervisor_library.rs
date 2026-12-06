@@ -572,9 +572,11 @@ async fn the_library_supervisor_reconnects_after_its_connections_are_dropped() {
     else {
         panic!("expected backoff after the end, saw {backoff:?}");
     };
+    // An unattended host's first retry is drawn from zero up to
+    // `FIRST_RETRY_SPREAD`, capped at the profile's 200 ms maximum.
     assert!(
-        (50..=100).contains(&delay_ms),
-        "the first delay is jittered within the profile's 100 ms: {delay_ms}"
+        delay_ms <= 200,
+        "the first delay is spread within the profile's 200 ms maximum: {delay_ms}"
     );
     let status = embedded
         .status_where(|status| status.last_error_code.is_some())
@@ -692,6 +694,10 @@ fn offline_options(
     options.config.relay_url = format!("wss://localhost:{port}{PREFIX}/v1/tunnel/control");
     options.config.reconnect.initial_delay_ms = reconnect_delay_ms;
     options.config.reconnect.max_delay_ms = reconnect_delay_ms;
+    // The published delays: the first wait is at least half the delay, so a
+    // stop request sent "during the backoff" finds one.  An unattended
+    // host's first retry is spread from zero and could already be over.
+    options.resilience = tunnel_client::supervisor::Resilience::Published;
     options.config.validate().expect("valid offline profile");
     options.offline_stop = offline_stop;
     options
