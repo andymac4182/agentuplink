@@ -11,7 +11,8 @@ use rcgen::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tunnel_transport::{
-    CertificateRole, KeyProofError, KeyProofVerifier, MAX_KEY_PROOF_CHAIN, sign_key_proof,
+    CertificateRole, KeyProofError, KeyProofSigner, KeyProofVerifier, MAX_KEY_PROOF_CHAIN,
+    sign_key_proof,
 };
 
 const DEVICE_ID: &str = "0f6c3a5e-7b1d-4c2a-9e8f-1a2b3c4d5e6f";
@@ -100,6 +101,33 @@ fn a_valid_proof_yields_the_identity_the_listener_would() {
     // The same metadata the mTLS listener derives from the same leaf.
     let from_der = tunnel_transport::leaf_identity_from_der(device.der.as_ref()).expect("leaf");
     assert_eq!(identity, from_der);
+}
+
+/// A signer is loaded from a borrowed key once and signs any number of
+/// transcripts: what a connector does for its control socket and every data
+/// socket.  Its debug output shows nothing of the key.
+#[test]
+fn a_signer_loaded_once_signs_every_proof() {
+    let authority = Authority::new("device authority");
+    let verifier = KeyProofVerifier::from_client_ca_pem(authority.pem().as_bytes()).expect("ca");
+    let device = authority.issue(&device_uri());
+    let key = device.private_key();
+    let signer = KeyProofSigner::new(&key).expect("load the key");
+    // The signer does not borrow the DER: the caller may wipe or drop it.
+    drop(key);
+    for transcript in [b"control socket".as_slice(), b"data socket", b"rotation"] {
+        let (scheme, signature) = signer.sign(transcript).expect("sign");
+        verifier
+            .verify_device(
+                std::slice::from_ref(&device.der),
+                scheme,
+                &signature,
+                transcript,
+                SystemTime::now(),
+            )
+            .expect("each proof verifies");
+    }
+    assert_eq!(format!("{signer:?}"), "KeyProofSigner(<redacted>)");
 }
 
 #[test]

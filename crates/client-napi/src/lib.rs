@@ -82,7 +82,8 @@ pub struct ClientOptions {
     pub profile_toml: String,
     /// The device certificate chain, PEM.
     pub certificate_pem: String,
-    /// The device private key, PEM.  Kept in memory; never logged.
+    /// The device private key, PEM.  Kept in memory, in one buffer that is
+    /// wiped when the client no longer needs it; never logged.
     pub private_key_pem: String,
     /// The certificate authority the relay's TLS certificate chains to, PEM.
     pub server_ca_pem: String,
@@ -298,9 +299,11 @@ pub fn start_client(options: ClientOptions, on_event: EventCallback) -> Result<C
     let mut config = ConnectConfig::parse(&options.profile_toml)
         .map_err(|error| refused(ClientError::Config(error)))?;
     config.credentials.pinned = Some(
-        PinnedCredentials::from_pem(
+        // The key's buffer is handed over, not copied: it becomes the
+        // pinned copy, which is wiped when the client is done with it.
+        PinnedCredentials::from_pem_owning_key(
             options.certificate_pem.as_bytes(),
-            options.private_key_pem.as_bytes(),
+            options.private_key_pem.into_bytes(),
             options.server_ca_pem.as_bytes(),
         )
         .map_err(|error| refused(ClientError::Credential(error)))?,

@@ -454,26 +454,58 @@ impl KeyProofVerifier {
     }
 }
 
-/// Sign a key-proof transcript with a device private key.
+/// A device private key loaded once for signing key proofs.
 ///
-/// Returns the TLS `SignatureScheme` code point chosen for the key and the
-/// signature over exactly `transcript`, in the form
-/// [`KeyProofVerifier::verify_device`] accepts.
+/// A connector answers a challenge on its control socket and on every data
+/// socket, for as long as it runs.  Holding the loaded key means the PEM is
+/// parsed and the DER copied once, not once per proof.  `Debug` shows
+/// nothing of the key.
+#[derive(Clone)]
+pub struct KeyProofSigner {
+    key: Arc<dyn rustls::sign::SigningKey>,
+}
+
+impl fmt::Debug for KeyProofSigner {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("KeyProofSigner(<redacted>)")
+    }
+}
+
+impl KeyProofSigner {
+    /// Load `key`.  It is only borrowed, so the caller decides what happens
+    /// to the DER afterwards (wiping it, for one).
+    pub fn new(key: &PrivateKeyDer<'_>) -> Result<Self, KeyProofError> {
+        // What the ring provider's `load_private_key` does, without taking
+        // ownership of the DER.
+        let key = crypto::ring::sign::any_supported_type(key)
+            .map_err(|error| KeyProofError::Signing(error.to_string()))?;
+        Ok(Self { key })
+    }
+
+    /// Sign a key-proof transcript.
+    ///
+    /// Returns the TLS `SignatureScheme` code point chosen for the key and
+    /// the signature over exactly `transcript`, in the form
+    /// [`KeyProofVerifier::verify_device`] accepts.
+    pub fn sign(&self, transcript: &[u8]) -> Result<(u16, Vec<u8>), KeyProofError> {
+        let signer = self
+            .key
+            .choose_scheme(KEY_PROOF_SCHEMES)
+            .ok_or(KeyProofError::UnsupportedScheme)?;
+        let signature = signer
+            .sign(transcript)
+            .map_err(|error| KeyProofError::Signing(error.to_string()))?;
+        Ok((u16::from(signer.scheme()), signature))
+    }
+}
+
+/// Sign one key-proof transcript with a device private key: a
+/// [`KeyProofSigner`] used once.
 pub fn sign_key_proof(
     key: PrivateKeyDer<'static>,
     transcript: &[u8],
 ) -> Result<(u16, Vec<u8>), KeyProofError> {
-    let key = ring_provider()
-        .key_provider
-        .load_private_key(key)
-        .map_err(|error| KeyProofError::Signing(error.to_string()))?;
-    let signer = key
-        .choose_scheme(KEY_PROOF_SCHEMES)
-        .ok_or(KeyProofError::UnsupportedScheme)?;
-    let signature = signer
-        .sign(transcript)
-        .map_err(|error| KeyProofError::Signing(error.to_string()))?;
-    Ok((u16::from(signer.scheme()), signature))
+    KeyProofSigner::new(&key)?.sign(transcript)
 }
 
 /// Derive an SPKI SHA-256 pin from a DER-encoded leaf certificate.

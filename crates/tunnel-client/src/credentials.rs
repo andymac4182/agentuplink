@@ -230,10 +230,10 @@ pub fn verify_certificate_key(
             version.0.saturating_add(1),
         ));
     }
-    let provider = rustls::crypto::ring::default_provider();
-    let signing_key = provider
-        .key_provider
-        .load_private_key(key)
+    // The ring provider's `load_private_key`, on a borrow: the DER this
+    // function was given is wiped when it returns, on every path.
+    let key = zeroize::Zeroizing::new(key);
+    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
         .map_err(|error| CredentialError::UnsupportedPrivateKey(error.to_string()))?;
     // The same comparison `CertifiedKey::from_der` makes, taken apart so a
     // certificate the TLS stack refuses is not reported as a key mismatch.
@@ -408,9 +408,25 @@ impl PinnedCredentials {
         key_pem: &[u8],
         server_ca_pem: &[u8],
     ) -> Result<Self, CredentialError> {
+        Self::from_pem_owning_key(certificate_pem, key_pem.to_vec(), server_ca_pem)
+    }
+
+    /// [`Self::from_pem`], taking the key's buffer instead of copying it:
+    /// `key_pem` itself becomes the pinned copy and is wiped when the last
+    /// clone is dropped -- or here, if the credentials are refused.  For a
+    /// host that received the key in a buffer of its own (an embedding
+    /// addon), so that no unwiped second copy is left behind.
+    ///
+    /// # Errors
+    /// As [`Self::from_pem`].
+    pub fn from_pem_owning_key(
+        certificate_pem: &[u8],
+        key_pem: Vec<u8>,
+        server_ca_pem: &[u8],
+    ) -> Result<Self, CredentialError> {
         let pinned = Self {
             certificate_pem: certificate_pem.into(),
-            key_pem: std::sync::Arc::new(zeroize::Zeroizing::new(key_pem.to_vec())),
+            key_pem: std::sync::Arc::new(zeroize::Zeroizing::new(key_pem)),
             server_ca_pem: server_ca_pem.into(),
         };
         let chain = pinned.certificate_chain()?;
@@ -429,9 +445,15 @@ impl PinnedCredentials {
         Ok(pinned)
     }
 
-    /// The pinned private key, parsed.  For signing a key proof.
-    pub(crate) fn private_key(&self) -> Result<PrivateKeyDer<'static>, CredentialError> {
-        private_key_from_pem(&self.key_pem)
+    /// The pinned private key, loaded for signing key proofs.  The DER
+    /// parsed on the way is wiped before this returns; the caller holds the
+    /// signer, not a copy of the key's encoding.
+    pub(crate) fn key_proof_signer(
+        &self,
+    ) -> Result<tunnel_transport::KeyProofSigner, CredentialError> {
+        let key = zeroize::Zeroizing::new(private_key_from_pem(&self.key_pem)?);
+        tunnel_transport::KeyProofSigner::new(&key)
+            .map_err(|error| CredentialError::Tls(error.to_string()))
     }
 
     /// The pinned server trust bundle, as PEM.

@@ -40,8 +40,7 @@ use crate::{
     CONTROL_SUBPROTOCOL, ClientError, ClientWebSocket, DATA_SUBPROTOCOL, PROTOCOL_MAJOR,
     config::{DeviceAuth, RuntimeConfig, RuntimeConfigError},
     credentials::{
-        CredentialError, PinnedCredentials, load_client_config, load_key_proof_client_config,
-        pinned_or_read,
+        CredentialError, load_client_config, load_key_proof_client_config, pinned_or_read,
     },
     sanitize_error,
 };
@@ -67,7 +66,9 @@ struct KeyProofIdentity {
     connector_id: String,
     relay_hostname: String,
     chain: Vec<Vec<u8>>,
-    credentials: PinnedCredentials,
+    /// The device key, loaded once: neither its PEM nor its DER is kept
+    /// here or re-parsed for a proof.
+    signer: tunnel_transport::KeyProofSigner,
 }
 
 /// The mTLS profile over a direct connection.  Used by tests that build
@@ -109,7 +110,9 @@ impl DeviceTransport {
                     ));
                 }
                 // Fail now, not at the first challenge, if the key is unusable.
-                credentials.private_key().map_err(ClientError::Credential)?;
+                let signer = credentials
+                    .key_proof_signer()
+                    .map_err(ClientError::Credential)?;
                 let relay_hostname = Url::parse(&config.relay_url)
                     .ok()
                     .and_then(|url| url.host_str().and_then(normalize_relay_hostname))
@@ -117,14 +120,14 @@ impl DeviceTransport {
                         "relay_url has no host name a key proof can be bound to",
                     ))?;
                 let mut pinned = config.credentials.clone();
-                pinned.pinned = Some(credentials.clone());
+                pinned.pinned = Some(credentials);
                 Ok(Self {
                     tls: load_key_proof_client_config(&pinned).map_err(ClientError::Credential)?,
                     key_proof: Some(Arc::new(KeyProofIdentity {
                         connector_id: config.device_id.clone(),
                         relay_hostname,
                         chain: chain.iter().map(|der| der.as_ref().to_vec()).collect(),
-                        credentials,
+                        signer,
                     })),
                     proxy,
                 })
@@ -254,14 +257,9 @@ impl DeviceTransport {
                 attachment_ticket: ticket,
             }
             .to_bytes();
-            let key = identity
-                .credentials
-                .private_key()
-                .map_err(ClientError::Credential)?;
-            let (scheme, signature) =
-                tunnel_transport::sign_key_proof(key, &transcript).map_err(|error| {
-                    ClientError::Credential(CredentialError::Tls(error.to_string()))
-                })?;
+            let (scheme, signature) = identity.signer.sign(&transcript).map_err(|error| {
+                ClientError::Credential(CredentialError::Tls(error.to_string()))
+            })?;
             let proof_id = crate::message_id();
             let proof = DeviceProofMessage::DeviceProof(DeviceProof::new(
                 proof_id.clone(),

@@ -1123,4 +1123,21 @@ fn in_memory_credentials_are_checked_when_pinned() {
     )
     .expect("pinned");
     assert!(format!("{pinned:?}").contains("<redacted>"));
+    // Handing the key's buffer over pins the same credentials, and applies
+    // the same checks.
+    let owning = PinnedCredentials::from_pem_owning_key(
+        device.certificate.certificate_pem.as_bytes(),
+        device.certificate.private_key_pem.clone().into_bytes(),
+        ca,
+    )
+    .expect("pinned from an owned key buffer");
+    assert_eq!(owning, pinned);
+    assert!(
+        PinnedCredentials::from_pem_owning_key(
+            device.certificate.certificate_pem.as_bytes(),
+            other.certificate.private_key_pem.clone().into_bytes(),
+            ca,
+        )
+        .is_err()
+    );
 }
