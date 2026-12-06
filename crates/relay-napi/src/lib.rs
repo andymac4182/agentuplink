@@ -34,7 +34,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
 };
@@ -53,7 +53,7 @@ use tokio::{
     sync::{Semaphore, mpsc, oneshot, watch},
 };
 use tower::ServiceExt;
-use tunnel_relay::{EmbeddedIngress, ServeConfig, startup};
+use tunnel_relay::{EmbeddedIngress, EmbeddedServeError, ServeConfig, startup};
 
 /// Bytes the relay may write toward the host before its writes wait for the
 /// host to take them.  Room for three full tunnel frames: at one frame's
@@ -206,7 +206,11 @@ impl Relay {
     pub fn connect(&self, on_data: ThreadsafeFunction<Option<Buffer>>) -> RelayStream {
         let ingress = self.ingress.clone();
         open_stream(on_data, move |relay| async move {
-            let _ = ingress.serve_io(relay).await;
+            match ingress.serve_io(relay).await {
+                Err(EmbeddedServeError::ConnectionLimit) => Some(Refusal::ConnectionLimit),
+                Err(EmbeddedServeError::Shutdown) => Some(Refusal::Stopped),
+                Ok(()) | Err(EmbeddedServeError::Transport(_)) => None,
+            }
         })
     }
 
@@ -547,14 +551,95 @@ impl AsyncRead for FromHost {
     }
 }
 
+/// Why the relay did not serve a stream it was handed.
+#[derive(Clone, Copy)]
+enum Refusal {
+    /// Every connection permit is in use.
+    ConnectionLimit,
+    /// The relay is shutting down or has stopped.
+    Stopped,
+}
+
+/// The body of the answer to anything handed to a relay that has stopped.
+/// Its shape is the relay's flat error body.
+const RELAY_STOPPED_BODY: &str = concat!(
+    r#"{"code":"RELAY_STOPPED","execution":"not_dispatched","#,
+    r#""message":"the relay has stopped","retryable":true,"retry_after_ms":1000}"#
+);
+/// `Retry-After` of a refusal, in seconds: the relay listener's own value
+/// for a connection it refuses at its limit.
+const REFUSAL_RETRY_AFTER_SECONDS: u64 =
+    tunnel_transport::CONNECTION_LIMIT_RETRY_AFTER_MS.div_ceil(1_000);
+
+impl Refusal {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::ConnectionLimit => "connection_limit",
+            Self::Stopped => "relay_stopped",
+        }
+    }
+
+    /// The `503` a refused upgrade is answered with: the status, headers and
+    /// body the relay's own listener answers a connection over its limit
+    /// with, as HTTP/1.1 bytes.  Built from constants only.
+    fn response(self) -> Vec<u8> {
+        let body = match self {
+            Self::ConnectionLimit => tunnel_transport::CONNECTION_LIMIT_BODY,
+            Self::Stopped => RELAY_STOPPED_BODY,
+        };
+        format!(
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\nretry-after: {REFUSAL_RETRY_AFTER_SECONDS}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// One warning per refusal, at most one line a second: a relay at its
+    /// limit is refusing many, and each line would be the same.
+    fn log(self) {
+        static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        static NEXT_LINE_AT_MS: AtomicU64 = AtomicU64::new(0);
+        static UNLOGGED: AtomicU64 = AtomicU64::new(0);
+        let now = u64::try_from(
+            STARTED
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let due = NEXT_LINE_AT_MS.load(Ordering::Relaxed);
+        if now < due
+            || NEXT_LINE_AT_MS
+                .compare_exchange(
+                    due,
+                    now.saturating_add(1_000),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+        {
+            UNLOGGED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        tracing::warn!(
+            reason = self.label(),
+            refused_since_last_line = UNLOGGED.swap(0, Ordering::Relaxed),
+            "embedded relay refused an upgrade stream: answered 503"
+        );
+    }
+}
+
 /// The relay's end of an upgrade stream.
 type RelayIo = tokio::io::Join<FromHost, DuplexStream>;
 
-/// Open a byte stream and hand the relay's end to `serve`.
+/// Open a byte stream and hand the relay's end to `serve`, which resolves
+/// with the reason if the relay refused the stream without serving it.  A
+/// refused stream is answered `503` here: the host's socket was accepted, so
+/// it is not closed unanswered.
 fn open_stream<F, S>(on_data: ThreadsafeFunction<Option<Buffer>>, serve: F) -> RelayStream
 where
     F: FnOnce(RelayIo) -> S,
-    S: Future<Output = ()> + Send + 'static,
+    S: Future<Output = Option<Refusal>> + Send + 'static,
 {
     let (writes, chunks) = mpsc::channel(WRITE_QUEUE_CHUNKS);
     // Only the relay-to-host direction of this pipe is used.  It is a duplex
@@ -579,9 +664,19 @@ where
     // The future ends at the upgrade hand-off, not when the stream does:
     // the upgraded socket lives on with its handler, so nothing here may
     // close the host's half when it completes.
-    spawn(serve(relay));
+    let (outcome, served) = oneshot::channel();
+    let serve = serve(relay);
+    spawn(async move {
+        let _ = outcome.send(serve.await);
+    });
     let credits = Arc::new(Semaphore::new(READ_WINDOW_CHUNKS));
-    spawn(deliver(from_relay, on_data, Arc::clone(&credits), closed));
+    spawn(deliver(
+        from_relay,
+        on_data,
+        Arc::clone(&credits),
+        closed,
+        served,
+    ));
     RelayStream {
         writes,
         credits,
@@ -596,8 +691,11 @@ async fn deliver(
     on_data: ThreadsafeFunction<Option<Buffer>>,
     credits: Arc<Semaphore>,
     mut closed: watch::Receiver<bool>,
+    served: oneshot::Receiver<Option<Refusal>>,
 ) {
     let _live = Live::new(&LIVE_STREAM_PARTS);
+    // Taken by the one check below: the end of a stream that carried nothing.
+    let mut served = Some(served);
     // Resolves when the host closed the stream or dropped its handle;
     // returning then drops the read half, which fails the relay's writes.
     let closed = async move {
@@ -620,13 +718,28 @@ async fn deliver(
             () = &mut closed => return,
         };
         let (chunk, done) = match read {
-            Ok(0) => (Ok(None), true),
-            Ok(count) => (
-                Ok(Some(Buffer::from(
-                    buffer.get(..count).unwrap_or_default().to_vec(),
-                ))),
-                false,
-            ),
+            Ok(0) => {
+                // The relay let go of the stream having written nothing.  It
+                // does that only when it refused it, and then `serve` has
+                // returned or is returning: answer for it.
+                if let Some(served) = served.take()
+                    && let Ok(Some(refusal)) = served.await
+                {
+                    refusal.log();
+                    let answer = Ok(Some(Buffer::from(refusal.response())));
+                    let _ = on_data.call(answer, ThreadsafeFunctionCallMode::NonBlocking);
+                }
+                (Ok(None), true)
+            }
+            Ok(count) => {
+                served = None;
+                (
+                    Ok(Some(Buffer::from(
+                        buffer.get(..count).unwrap_or_default().to_vec(),
+                    ))),
+                    false,
+                )
+            }
             Err(error) => (Err(failed(error)), true),
         };
         // Non-blocking: this task never waits inside JavaScript's queue; the

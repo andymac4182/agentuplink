@@ -138,18 +138,21 @@ class EmbeddedRelay {
   handleUpgrade(req, socket, head) {
     return new Promise((resolve) => {
       let stream
-      let open = 2 // directions not yet ended
       let done = false
-      const finish = () => {
+      // Releases the relay's side and the socket.  `flush` keeps what was
+      // already written to the socket (the relay's last bytes, a refusal):
+      // it is destroyed once that is out.
+      const finish = (flush) => {
         if (done) return
         done = true
-        // Ends the relay's side both ways; a no-op when it already ended.
         stream.close()
-        socket.destroy()
+        if (flush === true) socket.destroySoon()
+        else socket.destroy()
         resolve()
       }
+      let open = 2 // directions not yet ended
       const ended = () => {
-        if (--open === 0) finish()
+        if (--open === 0) finish(true)
       }
       try {
         // Relay to socket.  The relay delivers a bounded number of chunks
@@ -170,13 +173,24 @@ class EmbeddedRelay {
         return
       }
       // Socket to relay.  `tryWrite` does not wait; when the relay's queue is
-      // full the socket is paused until the waiting `write` is through.
+      // full the socket is paused until the waiting `write` is through.  A
+      // relay that has stopped reading (it refused the upgrade, or its side
+      // ended) is not a failure: what the peer still sends is discarded and
+      // the relay's answer, still on its way, is what ends the socket.
+      let sending = true
       let waiting = null
+      const stopSending = () => {
+        if (!sending) return
+        sending = false
+        socket.resume()
+        ended()
+      }
       const forward = (chunk) => {
+        if (!sending) return
         try {
           if (waiting === null && stream.tryWrite(chunk)) return
         } catch {
-          finish() // the relay closed the stream
+          stopSending()
           return
         }
         socket.pause()
@@ -186,7 +200,7 @@ class EmbeddedRelay {
           if (waiting !== write) return
           waiting = null
           socket.resume()
-        }, finish)
+        }, stopSending)
       }
       let lines = `${req.method} ${req.originalUrl || req.url} HTTP/1.1\r\n`
       for (const [name, value] of headerPairs(req.rawHeaders, () => true)) lines += `${name}: ${value}\r\n`
@@ -194,9 +208,11 @@ class EmbeddedRelay {
       if (head && head.length) forward(head)
       socket.on('error', () => {})
       socket.on('data', forward)
-      socket.once('end', () => (waiting || Promise.resolve()).then(() => stream.end()).then(ended, finish))
-      // Either direction failing ends both.
-      socket.once('close', finish)
+      socket.once('end', () => {
+        if (sending) (waiting || Promise.resolve()).then(() => stream.end()).then(stopSending, stopSending)
+      })
+      // The socket closing, for any reason, ends both directions.
+      socket.once('close', () => finish())
     })
   }
 

@@ -28,12 +28,13 @@ axum = { version = "0.8.9" }
 tunnel-relay = { path = "../tunnel-relay" }
 serde = { workspace = true, optional = true }
 tokio-util = { version = "0.7", optional = true }
-tunnel-transport = { path = "../tunnel-transport", optional = true }
+tracing = "0.1"
+tunnel-transport = { path = "../tunnel-transport" }
 
 [features]
 # Benchmark entry point only (`bench/README.md`); never enabled in a shipped
 # addon.
-bench = ["axum/ws", "dep:serde", "dep:tokio-util", "dep:tunnel-transport", "tokio/time"]
+bench = ["axum/ws", "dep:serde", "dep:tokio-util", "tokio/time"]
 
 [build-dependencies]
 napi-build = "2"

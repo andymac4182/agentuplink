@@ -30,7 +30,7 @@ use napi_derive::napi;
 use tokio_util::sync::CancellationToken;
 use tunnel_transport::ListenerTimeouts;
 
-use crate::{RelayRequest, RelayStream, RequestHead, open_request, open_stream};
+use crate::{Refusal, RelayRequest, RelayStream, RequestHead, open_request, open_stream};
 
 /// The largest tunnel frame: what a device data socket carries per message.
 const FRAME_BYTES: usize = 64 + 64 * 1024;
@@ -252,8 +252,10 @@ impl BenchRelay {
         let cancel = self.cancel.child_token();
         let refuse = self.refuse.load(Ordering::Relaxed);
         open_stream(on_data, move |relay| async move {
-            if refuse != 0 {
-                return;
+            match refuse {
+                0 => {}
+                1 => return Some(Refusal::ConnectionLimit),
+                _ => return Some(Refusal::Stopped),
             }
             // One request per stream, as `EmbeddedIngress::serve_io`.
             let _ = tunnel_transport::serve_io_with_options(
@@ -267,6 +269,7 @@ impl BenchRelay {
                 },
             )
             .await;
+            None
         })
     }
 
