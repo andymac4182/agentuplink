@@ -383,6 +383,67 @@ fn scrub(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
     (text, withheld)
 }
 
+/// [`scrub`] for the newest-bytes tail of a stream that outgrew its capture.
+///
+/// The tail starts at an arbitrary byte, so a line-by-line scrub that
+/// begins there is wrong twice.  Its first line is a fragment: the word that
+/// would have withheld it (`Bearer`, the first part of a JWT) may be the
+/// part that was cut off, so it is always withheld.  And the cut may fall
+/// inside a PEM block, whose `-----BEGIN` line is then missing: if an
+/// `-----END ` appears before any `-----BEGIN `, everything up to and
+/// including that line is withheld.  A stream with no newline at all is one
+/// fragment.
+fn scrub_tail(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
+    const WITHHELD: &str = "[line withheld]\n";
+    let Some(first_newline) = bytes.iter().position(|byte| *byte == b'\n') else {
+        return (WITHHELD.to_owned(), 1);
+    };
+    let rest = String::from_utf8_lossy(&bytes[first_newline + 1..]);
+    let begin = rest.find("-----BEGIN ");
+    let orphan_end = rest
+        .find("-----END ")
+        .filter(|end| begin.is_none_or(|begin| *end < begin));
+    let body_from = orphan_end.map_or(0, |end| {
+        rest[end..]
+            .find('\n')
+            .map_or(rest.len(), |newline| end + newline + 1)
+    });
+    let block_lines = rest[..body_from].lines().count();
+    let (body, body_withheld) = scrub(rest[body_from..].as_bytes(), secrets);
+    let mut text = String::with_capacity(body.len() + (block_lines + 1) * WITHHELD.len());
+    for _ in 0..=block_lines {
+        text.push_str(WITHHELD);
+    }
+    text.push_str(&body);
+    (text, 1 + block_lines + body_withheld)
+}
+
+/// [`scrub`] for the capture of a stream that outgrew it: the capture ends
+/// at an arbitrary byte, so an unfinished last line is withheld.
+fn scrub_head(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
+    let complete = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |newline| newline + 1);
+    let (mut text, mut withheld) = scrub(&bytes[..complete], secrets);
+    if complete < bytes.len() {
+        text.push_str("[line withheld]\n");
+        withheld += 1;
+    }
+    (text, withheld)
+}
+
+/// Which end of a kept stream was cut by the capture bound.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Cut {
+    /// The whole stream.
+    Neither,
+    /// The first mebibyte of a longer stream.
+    End,
+    /// The newest bytes of a longer stream.
+    Start,
+}
+
 /// Whether `line` holds a compact JWT with no label: `eyJ`, then three
 /// base64url parts separated by dots.
 fn looks_like_a_jwt(line: &str) -> bool {
@@ -617,19 +678,31 @@ impl Deployment {
             use std::os::unix::fs::PermissionsExt as _;
             fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).ok()?;
         }
-        let mut streams: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut streams: Vec<(String, Vec<u8>, Cut)> = Vec::new();
+        // A stream with a newest-bytes tail outgrew its capture: the capture
+        // is cut at its end and the tail at its start.
+        let mut push = |stem: &str, suffix: &str, head: Vec<u8>, newest: Vec<u8>| {
+            if newest.is_empty() {
+                streams.push((format!("{stem}.{suffix}.log"), head, Cut::Neither));
+            } else {
+                streams.push((format!("{stem}.{suffix}.log"), head, Cut::End));
+                streams.push((format!("{stem}.{suffix}.newest.log"), newest, Cut::Start));
+            }
+        };
         for (index, kept) in self.kept.iter().enumerate() {
             let stem = format!("ended-{index:02}-{}", kept.name);
-            streams.push((format!("{stem}.stdout.log"), kept.stdout.clone()));
-            streams.push((format!("{stem}.stderr.log"), kept.stderr.clone()));
-            for (suffix, newest) in [
-                ("stdout", &kept.stdout_newest),
-                ("stderr", &kept.stderr_newest),
-            ] {
-                if !newest.is_empty() {
-                    streams.push((format!("{stem}.{suffix}.newest.log"), newest.clone()));
-                }
-            }
+            push(
+                &stem,
+                "stdout",
+                kept.stdout.clone(),
+                kept.stdout_newest.clone(),
+            );
+            push(
+                &stem,
+                "stderr",
+                kept.stderr.clone(),
+                kept.stderr_newest.clone(),
+            );
         }
         let mut live: Vec<(String, &ManagedProcess)> = Vec::new();
         for host in &self.hosts {
@@ -647,19 +720,21 @@ impl Deployment {
             live.push(("live-authority".to_owned(), authority));
         }
         for (stem, process) in live {
-            streams.push((format!("{stem}.stdout.log"), process.stdout()));
-            streams.push((format!("{stem}.stderr.log"), process.stderr()));
             // The capture keeps the first mebibyte.  A process that wrote
-            // more has its newest output here: those are the lines from the
-            // time of the failure.
-            for (suffix, tail) in [
-                ("stdout", process.stdout_overflow_tail()),
-                ("stderr", process.stderr_overflow_tail()),
-            ] {
-                if !tail.is_empty() {
-                    streams.push((format!("{stem}.{suffix}.newest.log"), tail));
-                }
-            }
+            // more has its newest output beside it: those are the lines
+            // from the time of the failure.
+            push(
+                &stem,
+                "stdout",
+                process.stdout(),
+                process.stdout_overflow_tail(),
+            );
+            push(
+                &stem,
+                "stderr",
+                process.stderr(),
+                process.stderr_overflow_tail(),
+            );
         }
         // Envoy's access log and its own warnings.  The container is removed
         // by cleanup, which runs after this.
@@ -670,18 +745,20 @@ impl Deployment {
         .await
         {
             Ok(Ok(output)) => {
-                streams.push(("envoy.stdout.log".to_owned(), output.stdout));
-                streams.push(("envoy.stderr.log".to_owned(), output.stderr));
+                streams.push(("envoy.stdout.log".to_owned(), output.stdout, Cut::Neither));
+                streams.push(("envoy.stderr.log".to_owned(), output.stderr, Cut::Neither));
             }
             _ => streams.push((
                 "envoy.stdout.log".to_owned(),
                 b"docker logs did not answer".to_vec(),
+                Cut::Neither,
             )),
         }
         if let Some(pressure) = self.pressure.take() {
             streams.push((
                 "gate-pressure.log".to_owned(),
                 pressure.finish().await.join("\n").into_bytes(),
+                Cut::Neither,
             ));
         }
         let mut summary = format!(
@@ -689,8 +766,12 @@ impl Deployment {
             scrub(error.as_bytes(), secrets).0.trim_end(),
             Utc::now().timestamp_millis()
         );
-        for (name, bytes) in streams {
-            let (text, withheld) = scrub(&bytes, secrets);
+        for (name, bytes, cut) in streams {
+            let (text, withheld) = match cut {
+                Cut::Neither => scrub(&bytes, secrets),
+                Cut::End => scrub_head(&bytes, secrets),
+                Cut::Start => scrub_tail(&bytes, secrets),
+            };
             let written = fs::write(directory.join(&name), text).is_ok();
             summary.push_str(&format!(
                 "{name}: bytes={} lines_withheld={withheld} written={written}\n",
@@ -2277,6 +2358,82 @@ fn evidence_withholds_secret_and_payload_lines() {
         "kept\n[line withheld]\n[line withheld]\n[line withheld]\n"
     );
     assert_eq!(withheld, 3);
+}
+
+/// E1-29: the newest-bytes tail of a stream that outgrew its capture starts
+/// at an arbitrary byte.  Scrubbed as a fresh stream, a PEM block whose
+/// BEGIN line precedes the cut kept its body, and a cut `Bearer` or JWT line
+/// kept its remainder.
+#[test]
+fn a_tail_cut_mid_line_or_mid_pem_block_withholds_what_the_cut_hid() {
+    const KEY_BODY: &str = "MC4CAQAwBQYDK2VwBCIEIKeyMaterialAfterTheCut";
+    // The cut fell inside the first body line of a private key.
+    let mid_pem = format!(
+        "IEIFragmentOfTheLineThatWasCut\n\
+         {KEY_BODY}\n\
+         MoreKeyMaterial==\n\
+         -----END PRIVATE KEY-----\n\
+         {{\"phase\":\"session_closed\"}}\n\
+         -----BEGIN CERTIFICATE-----\n\
+         MIIBlaterblock\n\
+         -----END CERTIFICATE-----\n\
+         e1-access code=101\n"
+    );
+    let (text, withheld) = scrub_tail(mid_pem.as_bytes(), &[]);
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            "[line withheld]",
+            "[line withheld]",
+            "[line withheld]",
+            "[line withheld]",
+            "{\"phase\":\"session_closed\"}",
+            "[line withheld]",
+            "[line withheld]",
+            "[line withheld]",
+            "e1-access code=101",
+        ]
+    );
+    assert_eq!(withheld, 7);
+    for forbidden in ["KeyMaterial", "Fragment", "PRIVATE KEY", "laterblock"] {
+        assert!(!text.contains(forbidden), "{forbidden} survived the scrub");
+    }
+    // The defect: the plain scrub keeps the key body.
+    assert!(scrub(mid_pem.as_bytes(), &[]).0.contains(KEY_BODY));
+
+    // The cut fell inside a credential line: what is left names no marker.
+    let jwt_rest = "zdWIiOiJkZXZpY2UifQ.c2lnbmF0dXJl";
+    let mid_line = format!("{jwt_rest}\nkept line\n");
+    let (text, withheld) = scrub_tail(mid_line.as_bytes(), &[]);
+    assert_eq!(text, "[line withheld]\nkept line\n");
+    assert_eq!(withheld, 1);
+    assert!(scrub(mid_line.as_bytes(), &[]).0.contains(jwt_rest));
+
+    // A BEGIN before the first END is an ordinary block, not an orphan.
+    let (text, withheld) = scrub_tail(
+        b"cut\nkept\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\nalso kept\n",
+        &[],
+    );
+    assert_eq!(
+        text,
+        "[line withheld]\nkept\n[line withheld]\n[line withheld]\n[line withheld]\nalso kept\n"
+    );
+    assert_eq!(withheld, 4);
+
+    // No newline at all: the whole tail is one fragment.
+    assert_eq!(
+        scrub_tail(b"abc.def", &[]),
+        ("[line withheld]\n".to_owned(), 1)
+    );
+
+    // The capture of the same stream is cut at its end.
+    let (text, withheld) = scrub_head(b"kept\nauthorization: Bea", &[]);
+    assert_eq!(text, "kept\n[line withheld]\n");
+    assert_eq!(withheld, 1);
+    let (text, withheld) = scrub_head(b"kept\neyJhbGciOiJFZERTQSJ9.eyJzdWIi", &[]);
+    assert_eq!(text, "kept\n[line withheld]\n");
+    assert_eq!(withheld, 1);
+    assert_eq!(scrub_head(b"kept\n", &[]), ("kept\n".to_owned(), 0));
 }
 
 fn tail(bytes: &[u8]) -> String {
