@@ -1447,7 +1447,8 @@ async fn lost_carrier_fin_episode(successor: bool) {
             session.rotation = None;
             session.attach_data_for_test(successor_tx);
         }
-        fixture.actor.retry_failed_terminals(&key);
+        // The production call site of the ordered retry: the actor's tick.
+        fixture.actor.tick().await;
         assert_eq!(
             sequenced(&drain_data(&mut successor_rx))
                 .into_iter()
@@ -1486,6 +1487,18 @@ async fn e1_33_a_fin_refused_by_a_lost_carrier_waits_for_the_recovery_episode() 
     lost_carrier_fin_episode(false).await;
 }
 
+/// What the successor half proves: a FIN retained through the episode is
+/// published by the actor's tick (the production call site of
+/// `retry_failed_terminals`) on whatever carrier the session then has, with
+/// the continuing sequence, and clears the fail-closed window.
+///
+/// NOT EXERCISED: how the session gets that carrier.  The test ends the
+/// episode by hand (`session.rotation = None`) and attaches a channel as the
+/// data carrier (`attach_data_for_test`); it does not drive a real recovery
+/// candidate through authentication, fence exchange and commit.  No gate
+/// drives a retained FIN across a real recovery activation:
+/// `verify-e1-33-held-cut-recovery` recovers a real carrier with a record in
+/// flight across the cut, not a FIN.
 #[tokio::test]
 async fn e1_33_a_fin_retained_through_recovery_reaches_the_successor_in_order() {
     lost_carrier_fin_episode(true).await;
