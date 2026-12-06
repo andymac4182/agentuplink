@@ -3907,6 +3907,11 @@ struct DeviceSession {
     http_freeze_published: bool,
     rotation: Option<RotationRuntime>,
     last_rotation: Instant,
+    /// When the policy timer first held this session's due rotation back
+    /// (task row E1-34): the relay would have refused the candidate, or the
+    /// cap on scheduled rotations still preparing was reached.  Cleared when
+    /// a rotation starts or the session is no longer due.
+    rotation_deferred_since: Option<Instant>,
     rotations_completed: u64,
     total_replayed_frames: u64,
     /// Why the most recent retained recovery of this session was entered,
@@ -3949,6 +3954,16 @@ struct DeviceSession {
 /// called on the actor task at most once for each due session on each
 /// maintenance tick.
 /// A relay with no peer runtime installs nothing and is always ready.
+/// Scheduled rotations this relay lets sit in `Preparing` at once (task row
+/// E1-34).  Every one of them is a candidate dial about to arrive: it takes a
+/// device socket permit and, under the key-proof profile, one of the 32
+/// pending proofs.  Sessions that became due together -- all released by the
+/// same return of readiness, or all attached by the same reconnect storm --
+/// would otherwise dial together, be refused `429 SOCKET_LIMIT`, and stay in
+/// step afterwards.  The rest stay due and start as these attach or abort.
+/// A connector-requested rotation is not counted against this and not held.
+pub(crate) const MAX_SCHEDULED_ROTATIONS_PREPARING: usize = 8;
+
 pub(crate) type CandidateAttachReadiness = Arc<dyn Fn() -> bool + Send + Sync>;
 
 enum Command {
@@ -4497,6 +4512,7 @@ impl RelayHandle {
             lifecycle: ActorLifecycle::Running,
             freeze_hold: freeze_hold::FreezeHold::default(),
             candidate_attach_readiness: None,
+            scheduled_rotations_deferred: 0,
             actor_load,
         };
         // Keep the actor failure boundary attached to the relay-wide
@@ -4567,17 +4583,38 @@ impl RelayHandle {
     }
 
     /// Install the readiness of this relay's device data route (task row
-    /// E1-34; [`CandidateAttachReadiness`]).  Sent before any listener
-    /// starts, so it precedes every session.  Returns whether the actor
-    /// accepted it.
-    pub(crate) async fn install_candidate_attach_readiness(
+    /// E1-34; [`CandidateAttachReadiness`]).  Called where the device routes
+    /// are built with a peer runtime, so every relay that refuses device
+    /// sockets while unready also defers on the same reading; there is no
+    /// second place to remember.  Synchronous because that builder is: the
+    /// command queue is empty when routes are built, and a full or closed
+    /// queue only loses the deferral, never correctness.  Returns whether
+    /// the actor accepted it.
+    pub(crate) fn install_candidate_attach_readiness(
         &self,
         readiness: CandidateAttachReadiness,
     ) -> bool {
         self.tx
-            .send(Command::InstallCandidateAttachReadiness(readiness))
-            .await
+            .try_send(Command::InstallCandidateAttachReadiness(readiness))
             .is_ok()
+    }
+
+    /// What the installed reader says now, or `None` when none is installed.
+    #[cfg(test)]
+    pub(crate) async fn candidate_attach_reading_for_test(&self) -> Option<bool> {
+        let (done_tx, done_rx) = oneshot::channel();
+        self.tx
+            .send(Command::TestMutate(Box::new(move |actor| {
+                let _ = done_tx.send(
+                    actor
+                        .candidate_attach_readiness
+                        .as_ref()
+                        .map(|ready| ready()),
+                );
+            })))
+            .await
+            .expect("actor accepts the test mutation");
+        done_rx.await.expect("the reading was taken")
     }
 
     /// Wait for one command's reply, bounded by the actor's own completion
@@ -5553,6 +5590,9 @@ struct RelayActor {
     /// E1-34: whether this relay's own device data route admits a rotation
     /// candidate.  `None` (no peer runtime) is always ready.
     candidate_attach_readiness: Option<CandidateAttachReadiness>,
+    /// E1-34: sessions whose due scheduled rotation the policy timer held
+    /// back at least once, counted once for each such episode.
+    scheduled_rotations_deferred: u64,
     actor_load: Arc<ActorLoad>,
     /// Test hook (task row M6-C214): block this long after a unary
     /// challenge's dispatch deadline is fixed, so a test can make the
@@ -6785,6 +6825,7 @@ impl RelayActor {
                 http_freeze_published: false,
                 rotation,
                 last_rotation: Instant::now(),
+                rotation_deferred_since: None,
                 rotations_completed: 0,
                 total_replayed_frames: 0,
                 last_activated_recovery_reason: None,
@@ -9777,6 +9818,65 @@ impl RelayActor {
 
     /// Whether a rotation candidate dialled now would pass this relay's own
     /// device data route (task row E1-34; [`CandidateAttachReadiness`]).
+    /// Decide whether a due scheduled rotation starts on this tick, and keep
+    /// the deferral record (task row E1-34).
+    ///
+    /// Held back while this relay's own device data route would refuse the
+    /// candidate, but for no longer than one candidate handshake window: the
+    /// reading is this relay's, and the candidate may land on another relay
+    /// that would accept it, so past that bound the rotation is attempted
+    /// anyway.  Held back, without a bound, while
+    /// [`MAX_SCHEDULED_ROTATIONS_PREPARING`] scheduled rotations have not
+    /// attached a candidate yet; that count falls as they attach or abort.
+    fn release_scheduled_rotation(&mut self, key: &SessionKey, due: bool) -> bool {
+        if !due {
+            if let Some(session) = self.session_mut(key) {
+                session.rotation_deferred_since = None;
+            }
+            return false;
+        }
+        let deferred_for = self
+            .session_for(key)
+            .and_then(|session| session.rotation_deferred_since)
+            .map(|since| since.elapsed());
+        let ceiling = self
+            .session_for(key)
+            .and_then(|session| session.rotation.as_ref())
+            .map(|rotation| Duration::from_millis(rotation.state.config().handshake_timeout_ms));
+        let past_ceiling = matches!(
+            (deferred_for, ceiling),
+            (Some(waited), Some(ceiling)) if waited >= ceiling
+        );
+        let release = (past_ceiling || self.candidate_attach_admitted(key))
+            && self.scheduled_rotations_preparing() < MAX_SCHEDULED_ROTATIONS_PREPARING;
+        let first_deferral = !release && deferred_for.is_none();
+        if let Some(session) = self.session_mut(key) {
+            if release {
+                session.rotation_deferred_since = None;
+            } else if first_deferral {
+                session.rotation_deferred_since = Some(Instant::now());
+            }
+        }
+        if first_deferral {
+            self.scheduled_rotations_deferred = self.scheduled_rotations_deferred.saturating_add(1);
+        }
+        release
+    }
+
+    /// Sessions whose rotation is `Preparing`: PREPARE is out, or its ticket
+    /// is being issued, and no candidate has attached.
+    fn scheduled_rotations_preparing(&self) -> usize {
+        self.sessions
+            .values()
+            .filter(|session| {
+                session
+                    .rotation
+                    .as_ref()
+                    .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Preparing)
+            })
+            .count()
+    }
+
     fn candidate_attach_admitted(&self, key: &SessionKey) -> bool {
         let admitted = self
             .candidate_attach_readiness
@@ -16761,9 +16861,10 @@ impl RelayActor {
                     })
             });
             // E1-34: a scheduled rotation waits while this relay would refuse
-            // its own candidate.  The session stays due, so the first tick
-            // after readiness returns starts it; nothing is skipped.
-            let rotation_due = rotation_due && self.candidate_attach_admitted(&key);
+            // its own candidate, or while enough scheduled rotations are
+            // still preparing.  The session stays due, so a later tick
+            // starts it; nothing is skipped.
+            let rotation_due = self.release_scheduled_rotation(&key, rotation_due);
             if rotation_due
                 && let RotationStart::Failed(close_reason) =
                     self.start_rotation(&key, None, "policy_timer", None)
@@ -18257,6 +18358,9 @@ impl RelayActor {
                 rotation_deadline_forced_retirement,
                 rotation_connector_retirement_missing,
                 rotation_diagnostics,
+                scheduled_rotation_deferred_ms: session
+                    .rotation_deferred_since
+                    .map(|since| u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)),
                 streams,
             });
         }
@@ -18266,6 +18370,7 @@ impl RelayActor {
             lifetime_application_dispatches: self.lifetime_application_dispatches,
             lifetime_consumer_chunk_reads: self.consumer_chunk_reads.load(Ordering::Acquire),
             control_registration_conflicts: self.control_registration_conflicts,
+            scheduled_rotations_deferred: self.scheduled_rotations_deferred,
             http_writer_parks: self.http_maintenance.writer_parks_total,
             http_writer_reparks: self.http_maintenance.writer_reparks_total,
             consumer_write_diagnostics: self.consumer_write_diagnostics.snapshot(),
@@ -19728,19 +19833,6 @@ impl Relay {
             }
         }
         let handle = RelayHandle::spawn(options.clone(), catalog.clone());
-        // E1-34: the same reading the device routes refuse on
-        // (`http::peer_admits_public_work`), installed before any listener
-        // exists so no session can precede it.
-        if let Some((_, peer_runtime)) = &peer {
-            let peer_runtime = peer_runtime.clone();
-            if !handle
-                .install_candidate_attach_readiness(Arc::new(move || peer_runtime.is_ready()))
-                .await
-            {
-                options.shutdown.cancel();
-                return Err(RelayError::Shutdown);
-            }
-        }
         let cancel = options.shutdown.clone();
         let unspecified = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
         let (consumer_addr, device_addr) = match &listeners {
@@ -20870,6 +20962,7 @@ mod stream_identity_tests {
             http_freeze_published: false,
             rotation: None,
             last_rotation: std::time::Instant::now(),
+            rotation_deferred_since: None,
             rotations_completed: 0,
             total_replayed_frames: 0,
             last_activated_recovery_reason: None,
@@ -20932,6 +21025,7 @@ mod stream_identity_tests {
             lifecycle: super::ActorLifecycle::Running,
             freeze_hold: super::freeze_hold::FreezeHold::default(),
             candidate_attach_readiness: None,
+            scheduled_rotations_deferred: 0,
             actor_load: Arc::default(),
         };
         (
@@ -22848,6 +22942,7 @@ mod stream_identity_tests {
                     http_freeze_published: false,
                     rotation: None,
                     last_rotation: std::time::Instant::now(),
+                    rotation_deferred_since: None,
                     rotations_completed: 0,
                     total_replayed_frames: 0,
                     last_activated_recovery_reason: None,
@@ -26848,6 +26943,7 @@ mod stream_identity_tests {
             http_freeze_published: false,
             rotation: None,
             last_rotation: std::time::Instant::now(),
+            rotation_deferred_since: None,
             rotations_completed: 0,
             total_replayed_frames: 0,
             last_activated_recovery_reason: None,
@@ -28895,10 +28991,16 @@ mod stream_identity_tests {
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (reader, reader_asked) = (ready.clone(), asked.clone());
-        actor.candidate_attach_readiness = Some(Arc::new(move || {
-            reader_asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            reader.load(std::sync::atomic::Ordering::SeqCst)
-        }));
+        // Installed through the command the listener sends, not by writing
+        // the field: deleting that command's handler must turn this red.
+        actor
+            .handle(super::Command::InstallCandidateAttachReadiness(Arc::new(
+                move || {
+                    reader_asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    reader.load(std::sync::atomic::Ordering::SeqCst)
+                },
+            )))
+            .await;
         let phase = |actor: &RelayActor| {
             actor
                 .sessions
@@ -28942,6 +29044,223 @@ mod stream_identity_tests {
             Ok(ControlOutbound::Text(mut queued)) => queued.release(),
             _ => panic!("PREPARE was queued for the connector"),
         }
+    }
+
+    /// One more rotation-due M2 session in `actor`, on a device of its own.
+    fn add_rotation_due_session(
+        actor: &mut RelayActor,
+        identity: &DeviceIdentity,
+        tenant_id: Uuid,
+        index: usize,
+    ) -> (
+        SessionKey,
+        ControlRegistration,
+        mpsc::Receiver<DataOutbound>,
+    ) {
+        let now_ms = super::monotonic_millis();
+        let key = SessionKey {
+            tenant_id,
+            device_id: Uuid::new_v4(),
+            session_id: format!("e134-session-{index}"),
+            epoch: 1,
+        };
+        let (mut donor, registration) = admitted_control_actor(identity.clone(), key.clone());
+        let session = donor
+            .sessions
+            .remove(&key.scope())
+            .expect("the donor actor holds the session");
+        let owner_id = super::runtime::owner_id(&session.owner);
+        actor.sessions.insert(key.scope(), session);
+        let attempt = session_attempt(&key, &owner_id, &format!("e134-attempt-{index}"), 1);
+        let old_connection_id = attempt.old_connection_id.clone();
+        let mut rotation =
+            test_rotation_runtime_with_config(now_ms, attempt, now_ms + 60_000, due_test_config());
+        rotation.attempt = None;
+        rotation.attempt_deadline_ms = None;
+        rotation.old_connection_id = old_connection_id.clone();
+        let budget = QueueBudget::new(actor.options.limits.max_queue_bytes);
+        let data_rx =
+            install_rotation_due_session(actor, &key, rotation, &old_connection_id, budget);
+        (key, registration, data_rx)
+    }
+
+    fn preparing(actor: &RelayActor) -> usize {
+        actor
+            .sessions
+            .values()
+            .filter(|session| {
+                session
+                    .rotation
+                    .as_ref()
+                    .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Preparing)
+            })
+            .count()
+    }
+
+    /// Task row E1-34 (review M2).  Forty sessions due on one tick -- more
+    /// than the 32 pending key proofs a relay admits -- do not all start:
+    /// at most [`super::MAX_SCHEDULED_ROTATIONS_PREPARING`] are preparing at
+    /// once, the rest stay due and are counted as deferred, and they start
+    /// as the earlier ones leave `Preparing`.  Before this every one of them
+    /// sent PREPARE on the same tick.
+    #[tokio::test]
+    async fn e134_sessions_due_together_start_a_bounded_number_of_rotations_at_once() {
+        let (fixture, _device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
+        let catalog = MemoryCatalog::new();
+        catalog.seed_fixture(&fixture).await.expect("seed fixture");
+        let identity = catalog
+            .resolve_device(&spki, Utc::now())
+            .await
+            .expect("resolve identity")
+            .expect("identity present");
+        let first = SessionKey {
+            tenant_id,
+            device_id: Uuid::new_v4(),
+            session_id: "e134-cap-seed".to_owned(),
+            epoch: 1,
+        };
+        let (mut actor, _seed_registration) =
+            admitted_control_actor(identity.clone(), first.clone());
+        actor.sessions.remove(&first.scope());
+        const DUE: usize = 40;
+        let mut held = Vec::new();
+        for index in 0..DUE {
+            held.push(add_rotation_due_session(
+                &mut actor, &identity, tenant_id, index,
+            ));
+        }
+        let cap = super::MAX_SCHEDULED_ROTATIONS_PREPARING;
+        assert!(
+            cap < 32 && DUE > 32,
+            "the case is about more sessions than proofs"
+        );
+
+        actor.tick().await;
+        assert_eq!(
+            preparing(&actor),
+            cap,
+            "one tick starts the cap and no more"
+        );
+        assert_eq!(
+            actor.tickets.len(),
+            cap,
+            "one candidate ticket for each started"
+        );
+        let snapshot = actor.snapshot();
+        assert_eq!(snapshot.scheduled_rotations_deferred, (DUE - cap) as u64);
+        assert_eq!(
+            snapshot
+                .sessions
+                .iter()
+                .filter(|session| session.scheduled_rotation_deferred_ms.is_some())
+                .count(),
+            DUE - cap,
+            "every held session reports that it is deferred"
+        );
+
+        actor.tick().await;
+        assert_eq!(
+            preparing(&actor),
+            cap,
+            "nothing more starts while those prepare"
+        );
+        assert_eq!(
+            actor.snapshot().scheduled_rotations_deferred,
+            (DUE - cap) as u64,
+            "a session still held is one episode, not one per tick"
+        );
+
+        // Those rotations leave `Preparing` (here: their sessions end).
+        let started: Vec<_> = actor
+            .sessions
+            .iter()
+            .filter(|(_, session)| {
+                session
+                    .rotation
+                    .as_ref()
+                    .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Preparing)
+            })
+            .map(|(scope, _)| scope.clone())
+            .collect();
+        for scope in started {
+            actor.sessions.remove(&scope);
+        }
+        actor.tick().await;
+        assert_eq!(
+            preparing(&actor),
+            cap,
+            "the next batch starts once the first has left"
+        );
+        assert_eq!(actor.sessions.len(), DUE - cap);
+    }
+
+    /// Task row E1-34 (review L1).  The deferral for this relay's own
+    /// unreadiness has a ceiling of one candidate handshake window: the
+    /// candidate may land on a relay that would accept it, so past the
+    /// ceiling the rotation is attempted anyway.  The session reports how
+    /// long it has been deferred until then.
+    #[tokio::test]
+    async fn e134_a_deferred_rotation_is_attempted_after_one_handshake_window() {
+        let (fixture, _device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
+        let catalog = MemoryCatalog::new();
+        catalog.seed_fixture(&fixture).await.expect("seed fixture");
+        let identity = catalog
+            .resolve_device(&spki, Utc::now())
+            .await
+            .expect("resolve identity")
+            .expect("identity present");
+        let seed = SessionKey {
+            tenant_id,
+            device_id: Uuid::new_v4(),
+            session_id: "e134-ceiling-seed".to_owned(),
+            epoch: 1,
+        };
+        let (mut actor, _seed_registration) =
+            admitted_control_actor(identity.clone(), seed.clone());
+        actor.sessions.remove(&seed.scope());
+        let (key, _registration, _data_rx) =
+            add_rotation_due_session(&mut actor, &identity, tenant_id, 0);
+        actor
+            .handle(super::Command::InstallCandidateAttachReadiness(Arc::new(
+                || false,
+            )))
+            .await;
+
+        actor.tick().await;
+        assert_eq!(preparing(&actor), 0, "an unready relay defers");
+        let snapshot = actor.snapshot();
+        assert_eq!(snapshot.scheduled_rotations_deferred, 1);
+        assert!(
+            snapshot.sessions[0]
+                .scheduled_rotation_deferred_ms
+                .is_some()
+        );
+
+        let window = actor
+            .sessions
+            .get(&key.scope())
+            .and_then(|session| session.rotation.as_ref())
+            .map(|rotation| {
+                std::time::Duration::from_millis(rotation.state.config().handshake_timeout_ms)
+            })
+            .expect("rotation config");
+        let session = actor.sessions.get_mut(&key.scope()).expect("session");
+        session.rotation_deferred_since = Some(
+            std::time::Instant::now()
+                .checked_sub(window)
+                .expect("the monotonic clock is older than one handshake window"),
+        );
+        actor.tick().await;
+        assert_eq!(
+            preparing(&actor),
+            1,
+            "past the ceiling the rotation is attempted although the relay still reads unready"
+        );
+        assert_eq!(
+            actor.snapshot().sessions[0].scheduled_rotation_deferred_ms,
+            None,
+            "a started rotation is no longer deferred"
+        );
     }
 
     #[tokio::test]
