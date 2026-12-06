@@ -24,13 +24,14 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::StreamExt;
 use tokio::time::timeout_at;
 use tunnel_protocol::device_proof::{
-    DEVICE_PROOF_INCOMPLETE_CLOSE_CODE, DEVICE_PROOF_INCOMPLETE_CLOSE_REASON,
-    DEVICE_PROOF_NONCE_BYTES, DEVICE_PROOF_REJECTED_CLOSE_CODE, DEVICE_PROOF_REJECTED_CLOSE_REASON,
+    DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_CODE,
+    DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_REASON, DEVICE_PROOF_INCOMPLETE_CLOSE_CODE,
+    DEVICE_PROOF_INCOMPLETE_CLOSE_REASON, DEVICE_PROOF_NONCE_BYTES, DEVICE_PROOF_REJECTED_CLOSE_CODE, DEVICE_PROOF_REJECTED_CLOSE_REASON,
     DEVICE_PROOF_TIMEOUT, DeviceProof, DeviceProofAccepted, DeviceProofChallenge,
     DeviceProofMessage, DeviceProofRole, DeviceProofTranscript, decode_device_proof_message,
     encode_device_proof_message, normalize_relay_hostname,
 };
-use tunnel_transport::{KeyProofVerifier, TlsIdentity};
+use tunnel_transport::{KeyProofError, KeyProofVerifier, TlsIdentity};
 use uuid::Uuid;
 
 /// Largest number of relay hostnames a key-proof configuration may name.
@@ -139,7 +140,9 @@ pub(crate) enum ProofRefusal {
     WrongProtocol,
     /// It was bound to a hostname this relay is not configured for.
     WrongHostname,
-    /// The chain, validity, device role or signature did not verify.
+    /// The chain is expired or not yet valid on this relay's clock.
+    CertificateNotCurrent,
+    /// The chain, device role or signature did not verify.
     Unverified,
     /// The certificate's device is not the one the proof named.
     DeviceMismatch,
@@ -157,6 +160,7 @@ impl ProofRefusal {
             Self::WrongRole => "proof_wrong_role",
             Self::WrongProtocol => "proof_wrong_protocol",
             Self::WrongHostname => "proof_wrong_hostname",
+            Self::CertificateNotCurrent => "proof_certificate_not_current",
             Self::Unverified => "proof_unverified",
             Self::DeviceMismatch => "proof_device_mismatch",
         }
@@ -169,6 +173,17 @@ impl ProofRefusal {
             Self::NoProof | Self::PeerClosed | Self::StreamError | Self::NotAProof => (
                 DEVICE_PROOF_INCOMPLETE_CLOSE_CODE,
                 DEVICE_PROOF_INCOMPLETE_CLOSE_REASON,
+            ),
+            // The proof's certificate is outside its validity window on
+            // this relay's clock.  The mTLS listener answers that with the
+            // TLS `certificate_expired` alert, which a device retries unless
+            // the certificate is expired on its own clock too (a relay clock
+            // behind a fresh `notBefore` is the usual cause).  Only that
+            // verifier result gets this close, so it reveals what the alert
+            // reveals and nothing else about the chain.
+            Self::CertificateNotCurrent => (
+                DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_CODE,
+                DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_REASON,
             ),
             // A proof was received and refused on its merits: terminal.
             Self::Malformed
@@ -265,7 +280,10 @@ impl IssuedChallenge {
         let identity = config
             .verifier
             .verify_device(&chain, proof.signature_scheme, &signature, &transcript, now)
-            .map_err(|_| ProofRefusal::Unverified)?;
+            .map_err(|error| match error {
+                KeyProofError::NotCurrent => ProofRefusal::CertificateNotCurrent,
+                _ => ProofRefusal::Unverified,
+            })?;
         if identity.role_id() != proof.connector_id {
             return Err(ProofRefusal::DeviceMismatch);
         }

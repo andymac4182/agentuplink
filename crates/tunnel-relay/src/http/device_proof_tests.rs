@@ -33,7 +33,9 @@ use tunnel_protocol::{
     ControlMessage, Hello,
     device_proof::{
         CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL,
-        DEVICE_PROOF_INCOMPLETE_CLOSE_CODE, DEVICE_PROOF_INCOMPLETE_CLOSE_REASON,
+        DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_CODE,
+        DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_REASON, DEVICE_PROOF_INCOMPLETE_CLOSE_CODE,
+        DEVICE_PROOF_INCOMPLETE_CLOSE_REASON,
         DEVICE_PROOF_REJECTED_CLOSE_CODE, DEVICE_PROOF_REJECTED_CLOSE_REASON,
         DEVICE_PROOF_TIMEOUT, DeviceProof, DeviceProofChallenge, DeviceProofMessage,
         DeviceProofRole, DeviceProofTranscript, decode_device_proof_message,
@@ -67,6 +69,9 @@ fn credential_id() -> Uuid {
     Uuid::from_u128(0xE104_0000_0000_0000_0000_0000_0000_0003)
 }
 
+/// A calendar day: year, month, day.
+type Day = (i32, u8, u8);
+
 struct Authority {
     certificate: rcgen::Certificate,
     key: KeyPair,
@@ -91,8 +96,19 @@ impl Authority {
     }
 
     fn issue(&self, device_id: Uuid) -> Device {
+        self.issue_valid(device_id, None)
+    }
+
+    /// A device certificate valid only inside `window` (`notBefore`,
+    /// `notAfter`, each a year, month and day); `None` is rcgen's default,
+    /// 1975 to 4096.
+    fn issue_valid(&self, device_id: Uuid, window: Option<(Day, Day)>) -> Device {
         let key = KeyPair::generate().expect("device key");
         let mut params = CertificateParams::default();
+        if let Some(((from_year, from_month, from_day), (to_year, to_month, to_day))) = window {
+            params.not_before = rcgen::date_time_ymd(from_year, from_month, from_day);
+            params.not_after = rcgen::date_time_ymd(to_year, to_month, to_day);
+        }
         params
             .distinguished_name
             .push(DnType::CommonName, "E1-04 device");
@@ -493,6 +509,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 struct Relay {
     address: SocketAddr,
     catalog: Arc<MemoryCatalog>,
+    authority: Authority,
     device: Device,
 }
 
@@ -575,6 +592,7 @@ async fn start(key_proof: bool, tls_identity: bool) -> Relay {
     Relay {
         address,
         catalog,
+        authority,
         device,
     }
 }
@@ -1004,6 +1022,130 @@ async fn a_close_before_the_proof_is_not_a_rejection() {
     }
     let text = captured.text();
     assert!(text.contains("refusal=\"proof_peer_closed\""), "{text}");
+}
+
+/// A certificate outside its validity window on the relay's clock is the
+/// one chain failure with a close of its own, so the device can apply the
+/// rule it applies to the mTLS listener's `certificate_expired` alert: a
+/// certificate stamped `notBefore = now` by an issuer whose clock is ahead of
+/// the relay's is retried, not ended as a bad credential.
+#[tokio::test]
+async fn a_certificate_outside_its_validity_gets_the_not_current_close() {
+    let (mut captured, _guard) = capture();
+    let relay = start(true, false).await;
+    for window in [
+        // Not yet valid.
+        ((2090, 1, 1), (2091, 1, 1)),
+        // Expired.
+        ((2001, 1, 1), (2002, 1, 1)),
+    ] {
+        let device = relay.authority.issue_valid(device_id(), Some(window));
+        let mut socket = open(
+            &relay,
+            "/v1/tunnel/control",
+            CONTROL_KEY_PROOF_SUBPROTOCOL,
+            None,
+        )
+        .await
+        .expect("upgrade");
+        let issued = challenge(&mut socket).await;
+        send_proof(
+            &mut socket,
+            device.prove(&answer(&issued, DeviceProofRole::Control, None)),
+        )
+        .await;
+        assert_close(
+            next(&mut socket).await,
+            DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_CODE,
+            DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_REASON,
+        );
+    }
+    let text = captured.text();
+    assert_eq!(
+        text.matches("refusal=\"proof_certificate_not_current\"")
+            .count(),
+        2,
+        "{text}"
+    );
+
+    // The verifier judges validity before the issuer, as it does in the
+    // mTLS handshake (it is the same rustls client-certificate verifier), so
+    // an expired certificate from an authority this relay does not trust
+    // gets the same answer the alert would give it.  The close therefore
+    // says "this certificate's dates are outside the relay's clock" and
+    // nothing about who issued it.
+    let stranger = Authority::new();
+    let device = stranger.issue_valid(device_id(), Some(((2001, 1, 1), (2002, 1, 1))));
+    let mut socket = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("upgrade");
+    let issued = challenge(&mut socket).await;
+    send_proof(
+        &mut socket,
+        device.prove(&answer(&issued, DeviceProofRole::Control, None)),
+    )
+    .await;
+    assert_close(
+        next(&mut socket).await,
+        DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_CODE,
+        DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_REASON,
+    );
+}
+
+/// Every other chain or signature failure keeps the terminal close: the
+/// validity close must not tell an unauthenticated caller more than the
+/// mTLS alert does.
+#[tokio::test]
+async fn other_chain_and_signature_failures_keep_the_terminal_close() {
+    let relay = start(true, false).await;
+    let stranger = Authority::new();
+    for case in ["bad signature", "unknown issuer", "another device named"] {
+        let mut socket = open(
+            &relay,
+            "/v1/tunnel/control",
+            CONTROL_KEY_PROOF_SUBPROTOCOL,
+            None,
+        )
+        .await
+        .expect("upgrade");
+        let issued = challenge(&mut socket).await;
+        let signed = answer(&issued, DeviceProofRole::Control, None);
+        let proof = match case {
+            "bad signature" => {
+                // Signed over another nonce: the chain is fine, the
+                // signature is not this socket's.
+                let mut other = answer(&issued, DeviceProofRole::Control, None);
+                other.nonce = [0x5a; 32];
+                relay.device.prove(&other)
+            }
+            "unknown issuer" => stranger.issue(device_id()).prove(&signed),
+            // A current certificate of this authority under a `connector_id`
+            // that is not the certificate's (and that the signature did not
+            // cover).
+            _ => {
+                let mut proof = relay.device.prove(&signed);
+                proof.connector_id = device_id().to_string();
+                proof
+            }
+        };
+        send_proof(&mut socket, proof).await;
+        match next(&mut socket).await {
+            ClientMessage::Close(Some(frame)) => {
+                assert_eq!(
+                    frame.reason.as_str(),
+                    DEVICE_PROOF_REJECTED_CLOSE_REASON,
+                    "{case}"
+                );
+                assert_eq!(u16::from(frame.code), DEVICE_PROOF_REJECTED_CLOSE_CODE);
+            }
+            other => panic!("{case}: expected the rejected close, got {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]

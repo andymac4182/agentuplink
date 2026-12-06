@@ -63,6 +63,19 @@ pub const DEVICE_PROOF_INCOMPLETE_CLOSE_CODE: u16 = 1008;
 /// the deadline produces it), so the device retries with backoff.
 pub const DEVICE_PROOF_INCOMPLETE_CLOSE_REASON: &str = "DEVICE_PROOF_INCOMPLETE";
 
+/// WebSocket close code for a key proof whose certificate is outside its
+/// validity window.
+pub const DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_CODE: u16 = 1008;
+/// WebSocket close reason when the proof's certificate chain is expired or
+/// not yet valid **on the relay's clock**, and for no other chain failure.
+/// It is the key-proof profile's form of the TLS `certificate_expired` alert
+/// the mTLS listener sends for the same condition, and says no more than
+/// that alert does.  **Not terminal** by itself: the device applies the rule
+/// it applies to the alert, retrying unless the certificate is expired on
+/// its own clock too.
+pub const DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_REASON: &str =
+    "DEVICE_CERTIFICATE_NOT_CURRENT";
+
 const TRANSCRIPT_DOMAIN: &[u8] = b"agent-tunnel device key proof v1\0";
 const MAX_ID_BYTES: usize = 256;
 

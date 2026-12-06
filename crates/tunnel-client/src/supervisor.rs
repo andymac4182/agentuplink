@@ -1006,7 +1006,11 @@ fn device_certificate_window(config: &ConnectConfig) -> Option<(i64, i64)> {
 ///
 /// A certificate that cannot be read here keeps the retryable transport
 /// classification: nothing proves it expired.
-fn attempt_error(error: ClientError, config: &ConnectConfig, now: i64) -> SupervisorError {
+pub(crate) fn attempt_error(
+    error: ClientError,
+    config: &ConnectConfig,
+    now: i64,
+) -> SupervisorError {
     let ClientError::Transport { scope, .. } = &error else {
         return SupervisorError::from_client(error);
     };

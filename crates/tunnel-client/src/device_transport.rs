@@ -27,7 +27,9 @@ use tokio::{
 use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
 use tokio_util::sync::CancellationToken;
 use tunnel_protocol::device_proof::{
-    CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL, DEVICE_PROOF_REJECTED_CLOSE_CODE,
+    CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL,
+    DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_CODE,
+    DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_REASON, DEVICE_PROOF_REJECTED_CLOSE_CODE,
     DEVICE_PROOF_REJECTED_CLOSE_REASON, DEVICE_PROOF_TIMEOUT, DeviceProof, DeviceProofMessage,
     DeviceProofRole, DeviceProofTranscript, MAX_DEVICE_PROOF_CHAIN, decode_device_proof_message,
     encode_device_proof_message, normalize_relay_hostname,
@@ -300,8 +302,9 @@ impl DeviceTransport {
     }
 }
 
-/// The next key-proof message, skipping WebSocket pings.  The relay's typed
-/// refusal close becomes the terminal credential error.
+/// The next key-proof message, skipping WebSocket pings.  The relay's
+/// `DEVICE_PROOF_REJECTED` close, and only that close, becomes the terminal
+/// credential error.
 async fn next_proof_message(
     socket: &mut ClientWebSocket,
 ) -> Result<DeviceProofMessage, ClientError> {
@@ -321,6 +324,23 @@ async fn next_proof_message(
                     CredentialError::RelayRefusedKeyProof,
                 ));
             }
+            // The key-proof form of the mTLS listener's `certificate_expired`
+            // alert: the same transport scope, so the supervisor's rule for
+            // that scope (retry unless the certificate is expired on this
+            // device's clock too) applies identically in both profiles.
+            Some(Ok(Message::Close(Some(frame))))
+                if frame.code
+                    == CloseCode::from(DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_CODE)
+                    && &*frame.reason == DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_REASON =>
+            {
+                return Err(ClientError::Transport {
+                    scope: crate::DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE,
+                    detail: "the relay refused this device's certificate as expired or not yet valid on the relay's clock".to_owned(),
+                });
+            }
+            // Every other close, known or not, is a transport failure the
+            // supervisor retries with backoff: only the exact rejected close
+            // above is terminal.
             Some(Ok(Message::Close(_))) | None => {
                 return Err(ClientError::Transport {
                     scope: "device key proof",

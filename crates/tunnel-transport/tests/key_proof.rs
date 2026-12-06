@@ -182,7 +182,33 @@ fn a_certificate_outside_its_validity_is_refused() {
             after_expiry,
         )
         .expect_err("expired");
-    assert!(matches!(error, KeyProofError::Chain(_)), "{error:?}");
+    assert!(matches!(error, KeyProofError::NotCurrent), "{error:?}");
+
+    // rcgen's default validity starts in 1975; judge the chain before that.
+    let before_validity = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
+    let error = verifier
+        .verify_device(
+            std::slice::from_ref(&device.der),
+            scheme,
+            &signature,
+            transcript,
+            before_validity,
+        )
+        .expect_err("not yet valid");
+    assert!(matches!(error, KeyProofError::NotCurrent), "{error:?}");
+
+    // The validity failure is reported whether or not the signature is the
+    // device's, as the TLS alert is: the chain is judged first.
+    let error = verifier
+        .verify_device(
+            std::slice::from_ref(&device.der),
+            scheme,
+            &signature,
+            b"another transcript",
+            after_expiry,
+        )
+        .expect_err("expired, bad signature");
+    assert!(matches!(error, KeyProofError::NotCurrent), "{error:?}");
 }
 
 #[test]

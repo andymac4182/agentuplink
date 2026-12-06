@@ -325,11 +325,17 @@ pub enum KeyProofError {
     /// The proof carried more than [`MAX_KEY_PROOF_CHAIN`] certificates.
     #[error("key proof certificate chain is too long")]
     ChainTooLong,
-    /// The chain did not verify against the device certificate authority at
-    /// the supplied time (untrusted issuer, outside its validity, wrong
-    /// usage).
+    /// The chain did not verify against the device certificate authority
+    /// (untrusted issuer, wrong usage, and every failure other than
+    /// [`Self::NotCurrent`]).
     #[error("key proof certificate chain was refused: {0}")]
     Chain(String),
+    /// The chain is expired or not yet valid at the supplied time.  These
+    /// are exactly the verifier results for which the mTLS listener's
+    /// handshake sends the TLS `certificate_expired` alert, so a caller that
+    /// reports this separately tells the device no more than that alert.
+    #[error("key proof certificate chain is expired or not yet valid")]
+    NotCurrent,
     /// The leaf certificate's role metadata could not be read.
     #[error(transparent)]
     Identity(#[from] TlsIdentityError),
@@ -414,7 +420,16 @@ impl KeyProofVerifier {
             .map_err(|_| KeyProofError::Time)?;
         self.verifier
             .verify_client_cert(leaf, intermediates, now)
-            .map_err(|error| KeyProofError::Chain(error.to_string()))?;
+            .map_err(|error| match error {
+                // The set rustls maps to the `certificate_expired` alert.
+                rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::Expired
+                    | rustls::CertificateError::ExpiredContext { .. }
+                    | rustls::CertificateError::NotValidYet
+                    | rustls::CertificateError::NotValidYetContext { .. },
+                ) => KeyProofError::NotCurrent,
+                error => KeyProofError::Chain(error.to_string()),
+            })?;
         let scheme = SignatureScheme::from(scheme);
         if !KEY_PROOF_SCHEMES.contains(&scheme) {
             return Err(KeyProofError::UnsupportedScheme);
