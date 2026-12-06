@@ -14,23 +14,48 @@
 //! there is no profile directory; the host must run one client per device.
 
 use napi::{
-    bindgen_prelude::{Error, Result, Status, spawn},
+    bindgen_prelude::{Error, Result, spawn},
     threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
 };
 use napi_derive::napi;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tunnel_client::{
-    ConnectConfig,
+    ClientError, ConnectConfig,
     credentials::PinnedCredentials,
     supervisor::{
-        self, Event, Observer, StopChannel, StopHandle, SupervisorIpcMode, SupervisorOptions,
+        self, Cause, Event, Observer, OfflineStop, StopChannel, StopHandle, SupervisorError,
+        SupervisorIpcMode, SupervisorOptions,
     },
     supervisor_ipc::SupervisorStatus,
 };
 
-fn failed(message: impl std::fmt::Display) -> Error {
-    Error::new(Status::GenericFailure, message.to_string())
+/// A cause code -- the `tunnel-client` executable's vocabulary
+/// (`tunnel_client::supervisor::Cause::code`) -- as the `code` property of
+/// the JavaScript error `startClient` throws.
+pub struct CauseCode(&'static str);
+
+impl AsRef<str> for CauseCode {
+    fn as_ref(&self) -> &str {
+        self.0
+    }
+}
+
+/// The error `startClient` throws for options the library refuses, with the
+/// library's own cause code and message.
+fn refused(error: ClientError) -> Error<CauseCode> {
+    let error = SupervisorError::from_client(error);
+    Error::new(CauseCode(error.code()), error.message)
+}
+
+/// The terminal cause that ended the client, as `wait()` reports it.
+#[napi(object)]
+pub struct Failure {
+    /// The cause code, in the `tunnel-client` executable's vocabulary:
+    /// `CREDENTIAL_ERROR`, `TRANSPORT_ERROR`, `OWNER_BUSY`, `CANCELLED`, ...
+    pub code: String,
+    /// A bounded human-readable message.  No payload or credential.
+    pub message: String,
 }
 
 /// What the host supplies to run a client.
@@ -50,8 +75,9 @@ pub struct ClientOptions {
     pub reconnect: Option<bool>,
 }
 
-/// How the supervisor ended, once it has.
-type Outcome = Option<std::result::Result<(), (String, String)>>;
+/// How the supervisor ended, once it has: in order, or with a cause's code
+/// and message.
+type Outcome = Option<std::result::Result<(), (&'static str, String)>>;
 
 /// A running supervised client.
 #[napi]
@@ -160,15 +186,16 @@ impl Observer for Forward {
 pub fn start_client(
     options: ClientOptions,
     on_event: ThreadsafeFunction<String>,
-) -> Result<Client> {
-    let mut config = ConnectConfig::parse(&options.profile_toml).map_err(failed)?;
+) -> Result<Client, CauseCode> {
+    let mut config = ConnectConfig::parse(&options.profile_toml)
+        .map_err(|error| refused(ClientError::Config(error)))?;
     config.credentials.pinned = Some(
         PinnedCredentials::from_pem(
             options.certificate_pem.as_bytes(),
             options.private_key_pem.as_bytes(),
             options.server_ca_pem.as_bytes(),
         )
-        .map_err(failed)?,
+        .map_err(|error| refused(ClientError::Credential(error)))?,
     );
     let (stop, mut stops) = StopChannel::new();
     let (ended, outcome) = watch::channel(None);
@@ -183,12 +210,13 @@ pub fn start_client(
         // Computer control is never switched on from here.
         cua_opt_in: false,
         ipc: SupervisorIpcMode::Disabled,
+        // The host's own `stop()` is an ordered stop in whatever phase it
+        // arrives: a `stopped` event, and `wait()` resolves.
+        offline_stop: OfflineStop::Ordered,
     };
     spawn(async move {
         let result = supervisor::run(options, &mut stops, &mut forward).await;
-        ended.send_replace(Some(
-            result.map_err(|error| (error.code().to_owned(), error.message.clone())),
-        ));
+        ended.send_replace(Some(result.map_err(|error| (error.code(), error.message))));
     });
     Ok(Client {
         stop,
@@ -205,19 +233,27 @@ impl Client {
         self.stop.request();
     }
 
-    /// Resolves when the supervisor has ended in order; rejects with
-    /// `CODE: message` when a terminal cause ended it.
+    /// Resolves when the supervisor has ended: with `null` when it stopped
+    /// in order (the host's `stop()`, in any phase), or with the terminal
+    /// cause that ended it.  `index.js` turns a cause into a rejection whose
+    /// `code` is the cause code.
     #[napi]
-    pub async fn wait(&self) -> Result<()> {
+    pub async fn wait(&self) -> Option<Failure> {
         let mut outcome = self.outcome.clone();
-        let outcome = outcome
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| failed("the supervisor task was lost"))?
-            .clone();
-        match outcome {
-            Some(Ok(())) | None => Ok(()),
-            Some(Err((code, message))) => Err(failed(format!("{code}: {message}"))),
+        let failure = |code: &str, message: String| {
+            Some(Failure {
+                code: code.to_owned(),
+                message,
+            })
+        };
+        match outcome.wait_for(Option::is_some).await.as_deref() {
+            Ok(Some(Ok(())) | None) => None,
+            Ok(Some(Err((code, message)))) => failure(code, message.clone()),
+            // The task ended without recording an outcome: it panicked.
+            Err(_) => failure(
+                Cause::SupervisorFailed.code(),
+                "the supervisor task was lost".to_owned(),
+            ),
         }
     }
 

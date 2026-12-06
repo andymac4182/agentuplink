@@ -14,7 +14,7 @@ use tunnel_client::{
     ConnectConfig,
     credentials::{create_csr, import_certificate},
     renewal::{self, RenewalError},
-    supervisor::{self, Cause, StopRequest, SupervisorIpcMode, SupervisorOptions},
+    supervisor::{self, Cause, OfflineStop, StopRequest, SupervisorIpcMode, SupervisorOptions},
 };
 use tunnel_core::ClientConfig;
 
@@ -889,6 +889,9 @@ async fn run_connect(path: PathBuf, json: bool, no_reconnect: bool) -> Result<()
         // takes the answer as an option and never reads it itself.
         cua_opt_in: env::var(tunnel_client::CUA_OPT_IN_ENV).is_ok_and(|value| value == "1"),
         ipc: SupervisorIpcMode::ProfileLockAndSocket,
+        // A signal before a session is ready, or between sessions, is
+        // `CANCELLED` and exit 130, as published.
+        offline_stop: OfflineStop::Cancelled,
     };
     supervisor::run(options, &mut stop, &mut ConnectOutput { json }).await
 }

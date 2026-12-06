@@ -39,8 +39,8 @@ use tunnel_client::{
     LocalExport, LocalExportKind, ReconnectConfig,
     credentials::PinnedCredentials,
     supervisor::{
-        self, Cause, Event, Observer, StopChannel, StopHandle, StopRequest, SupervisorError,
-        SupervisorIpcMode, SupervisorOptions, TokenStop,
+        self, Cause, Event, Observer, OfflineStop, StopChannel, StopHandle, StopRequest,
+        SupervisorError, SupervisorIpcMode, SupervisorOptions, TokenStop,
     },
     supervisor_ipc::SupervisorStatus,
 };
@@ -248,6 +248,8 @@ impl Deployment {
             cua_opt_in: false,
             // No profile directory: no lock, no socket.
             ipc: SupervisorIpcMode::Disabled,
+            // The host's stop is an ordered stop in any phase.
+            offline_stop: OfflineStop::Ordered,
         }
     }
 
@@ -672,4 +674,155 @@ async fn the_library_supervisor_does_not_retry_a_terminal_cause() {
         started.elapsed()
     );
     assert!(!token.is_cancelled());
+}
+
+/// Options for a supervisor whose relay is `127.0.0.1:port`, where no relay
+/// is: only the address and the reconnect delay differ from an embedder's
+/// ordinary profile.
+fn offline_options(
+    deployment: &Deployment,
+    port: u16,
+    reconnect_delay_ms: u64,
+    offline_stop: OfflineStop,
+) -> SupervisorOptions {
+    let mut options = deployment.options();
+    options.config.relay_url = format!("wss://localhost:{port}{PREFIX}/v1/tunnel/control");
+    options.config.reconnect.initial_delay_ms = reconnect_delay_ms;
+    options.config.reconnect.max_delay_ms = reconnect_delay_ms;
+    options.config.validate().expect("valid offline profile");
+    options.offline_stop = offline_stop;
+    options
+}
+
+/// Case 4: a stop request during a connect attempt -- the "relay" accepts
+/// the connection and never answers, so the attempt hangs in the TLS
+/// handshake.  For an embedder that is the stop it asked for: a `stopped`
+/// event and `Ok(())`.  Under the CLI's rule it stays `CANCELLED`, exit 130,
+/// with no `stopped` event.
+#[tokio::test]
+async fn a_stop_request_during_a_connect_attempt_ends_as_the_host_selected() {
+    let deployment = deploy(&["localhost"]).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    for offline_stop in [OfflineStop::Ordered, OfflineStop::Cancelled] {
+        let (stop, source) = embedder_stop();
+        let options = offline_options(&deployment, port, 100, offline_stop);
+        let mut embedded = Embedded::start(options, source).await;
+        embedded
+            .status_where(|status| status.state == "connecting")
+            .await;
+        // Long enough for the attempt to be inside the handshake.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = std::time::Instant::now();
+        stop.request();
+        let (result, seen) = embedded.join().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{offline_stop:?}: the stop is prompt: {:?}",
+            started.elapsed()
+        );
+        match offline_stop {
+            OfflineStop::Ordered => {
+                result.expect("an embedder's stop before ready is an ordered stop");
+                assert_eq!(
+                    seen,
+                    vec![Seen::Stopped {
+                        request: StopRequest::Embedder
+                    }],
+                    "exactly the final stopped event"
+                );
+            }
+            OfflineStop::Cancelled => {
+                let error = result.expect_err("the CLI's rule: nothing was established");
+                assert_eq!(error.cause, Cause::Cancelled, "{error:?}");
+                assert_eq!(error.exit_code(), 130);
+                assert!(
+                    error.message.contains("before the session was ready"),
+                    "{}",
+                    error.message
+                );
+                assert_eq!(seen, Vec::<Seen>::new(), "no stopped event");
+            }
+        }
+    }
+    silent.abort();
+    deployment.running.shutdown().await.expect("relay shutdown");
+}
+
+/// Case 5: a stop request during the wait to reconnect -- nothing listens,
+/// so the first attempt is refused and the supervisor backs off for a
+/// minute.  The same two endings as case 4.
+#[tokio::test]
+async fn a_stop_request_during_backoff_ends_as_the_host_selected() {
+    let deployment = deploy(&["localhost"]).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    drop(listener);
+
+    for offline_stop in [OfflineStop::Ordered, OfflineStop::Cancelled] {
+        let (stop, source) = embedder_stop();
+        let options = offline_options(&deployment, port, 60_000, offline_stop);
+        let mut embedded = Embedded::start(options, source).await;
+        let disconnected = embedded.next().await;
+        assert!(
+            matches!(
+                disconnected,
+                Seen::Disconnected {
+                    attempt: 1,
+                    sessions: 0,
+                    session_id: None,
+                    code: "TRANSPORT_ERROR",
+                }
+            ),
+            "{disconnected:?}"
+        );
+        let backoff = embedded.next().await;
+        assert!(
+            matches!(backoff, Seen::Backoff { attempt: 1, delay_ms, .. } if delay_ms >= 30_000),
+            "{backoff:?}"
+        );
+        embedded
+            .status_where(|status| status.state == "backoff")
+            .await;
+        let started = std::time::Instant::now();
+        stop.request();
+        let (result, seen) = embedded.join().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{offline_stop:?}: the stop ends the wait at once: {:?}",
+            started.elapsed()
+        );
+        match offline_stop {
+            OfflineStop::Ordered => {
+                result.expect("an embedder's stop during backoff is an ordered stop");
+                assert_eq!(
+                    seen.last(),
+                    Some(&Seen::Stopped {
+                        request: StopRequest::Embedder
+                    }),
+                    "{seen:?}"
+                );
+                assert_eq!(seen.len(), 3, "disconnected, backoff, stopped: {seen:?}");
+            }
+            OfflineStop::Cancelled => {
+                let error = result.expect_err("the CLI's rule: no session was live");
+                assert_eq!(error.cause, Cause::Cancelled, "{error:?}");
+                assert_eq!(error.exit_code(), 130);
+                assert!(
+                    error.message.contains("while waiting to reconnect"),
+                    "{}",
+                    error.message
+                );
+                assert_eq!(seen.len(), 2, "no stopped event: {seen:?}");
+            }
+        }
+    }
+    deployment.running.shutdown().await.expect("relay shutdown");
 }

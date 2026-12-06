@@ -184,3 +184,40 @@ async fn the_package_loads_only_the_library_beside_it() {
 async fn a_throwing_event_callback_does_not_take_the_client_down() {
     run_scenario("throwing_callback", Relay::Refusing, 100, &[], &[]).await;
 }
+
+/// `stop()` during the first connect attempt: `wait()` resolves, after a
+/// final `stopped` event.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn stop_during_a_connect_attempt_resolves_wait_after_a_stopped_event() {
+    run_scenario(
+        "stop_offline",
+        Relay::Silent,
+        100,
+        &[],
+        &[("STOP_DURING", "connect")],
+    )
+    .await;
+}
+
+/// `stop()` during the wait to reconnect: the same.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn stop_during_backoff_resolves_wait_after_a_stopped_event() {
+    run_scenario(
+        "stop_offline",
+        Relay::Refusing,
+        60_000,
+        &[],
+        &[("STOP_DURING", "backoff")],
+    )
+    .await;
+}
+
+/// A terminal cause rejects `wait()` with the cause code as `error.code`,
+/// and `startClient` throws with one.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn a_terminal_cause_rejects_wait_with_its_cause_code() {
+    run_scenario("terminal_code", Relay::Refusing, 100, &[], &[]).await;
+}

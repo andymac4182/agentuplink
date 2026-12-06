@@ -708,8 +708,8 @@ CASES: list[Case] = [
         [
             (
                 SUPERVISOR,
-                "            signal = stop.recv() => {\n                return Err(interrupted_during_backoff(",
-                "            signal = std::future::pending::<Result<StopRequest, SupervisorError>>() => {\n                return Err(interrupted_during_backoff(",
+                "            signal = stop.recv() => {\n                let signal = signal?;\n                return offline_stop.end(",
+                "            signal = std::future::pending::<Result<StopRequest, SupervisorError>>() => {\n                let signal = signal?;\n                return offline_stop.end(",
             )
         ],
         frozenset(

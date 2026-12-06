@@ -31,12 +31,50 @@ function reportHandlerError(thrown) {
 }
 
 /**
+ * A running supervised client.  A thin wrapper over the native object: it
+ * turns the terminal cause `wait()` reports into a rejection with a `code`.
+ */
+class Client {
+  #native
+
+  constructor(native) {
+    this.#native = native
+  }
+
+  /** Ask the client to stop in order.  A second call abandons the drain. */
+  stop() {
+    this.#native.stop()
+  }
+
+  /**
+   * Resolves when the client has stopped because `stop()` was called, in
+   * whatever phase that was.  Rejects when a terminal cause ended it, with an
+   * Error whose `code` is the cause code (`CREDENTIAL_ERROR`, `OWNER_BUSY`,
+   * `TRANSPORT_ERROR`, ...) and whose message is `CODE: message`.
+   */
+  async wait() {
+    const failure = await this.#native.wait()
+    if (failure) {
+      const error = new Error(`${failure.code}: ${failure.message}`)
+      error.code = failure.code
+      throw error
+    }
+  }
+
+  /** The supervisor status snapshot as JSON, or null before it exists. */
+  status() {
+    return this.#native.status()
+  }
+}
+
+/**
  * Start the supervised client.  It dials the relay itself and keeps the
  * device connected -- reconnecting with backoff as the profile says -- until
- * `stop()` is called or a terminal cause ends it.
+ * `stop()` is called or a terminal cause ends it.  Throws, with the cause
+ * code as `code`, when the options are refused.
  */
 function startClient(options, onEvent) {
-  return native.startClient(options, (error, json) => {
+  const native_client = native.startClient(options, (error, json) => {
     if (error || !onEvent) return
     try {
       const returned = onEvent(JSON.parse(json))
@@ -48,6 +86,7 @@ function startClient(options, onEvent) {
       reportHandlerError(thrown)
     }
   })
+  return new Client(native_client)
 }
 
 module.exports = { startClient }

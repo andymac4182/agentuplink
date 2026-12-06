@@ -64,6 +64,50 @@ pub struct SupervisorOptions {
     pub cua_opt_in: bool,
     /// The profile lock and supervisor socket, or neither.
     pub ipc: SupervisorIpcMode,
+    /// How a stop request that finds no live session ends the supervisor.
+    pub offline_stop: OfflineStop,
+}
+
+/// How [`run`] ends when a stop request arrives while no session is live:
+/// during a connect attempt, or during the wait to reconnect.
+///
+/// A stop request that finds a ready session always ends in order
+/// ([`Event::Stopped`], then `Ok(())`), and one that abandons a bounded wait
+/// on the stop path is always [`Cause::Cancelled`]; neither depends on this.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OfflineStop {
+    /// [`Cause::Cancelled`], with no [`Event::Stopped`]: the CLI's published
+    /// behaviour (exit `130`; nothing was established, so there is no
+    /// orderly completion to record).
+    Cancelled,
+    /// [`Event::Stopped`], then `Ok(())`: for an embedding host, whose own
+    /// request to stop is honoured in whatever phase it arrives. The host
+    /// reads no exit status, and would otherwise have to tell its own stop
+    /// from a failure by parsing a message.
+    Ordered,
+}
+
+impl OfflineStop {
+    /// End the supervisor for `request`, which found no live session:
+    /// `cancelled` as the error, or the `stopped` event and `Ok(())`.
+    fn end<O: Observer>(
+        self,
+        request: StopRequest,
+        failure_policy: &'static str,
+        observer: &mut O,
+        cancelled: SupervisorError,
+    ) -> Result<(), SupervisorError> {
+        match self {
+            Self::Cancelled => Err(cancelled),
+            Self::Ordered => {
+                observer.event(Event::Stopped {
+                    failure_policy,
+                    request,
+                });
+                Ok(())
+            }
+        }
+    }
 }
 
 /// A source of stop requests for [`run`].
@@ -248,7 +292,9 @@ pub enum Event<'a> {
     /// to back off and reconnect -- and the sentinel, if installed, is what
     /// ends them.
     ChildrenUnreaped { unreaped: u64, bound_ms: u64 },
-    /// A stop request ended the session in order; [`run`] returns `Ok(())`.
+    /// A stop request ended the session in order -- or, under
+    /// [`OfflineStop::Ordered`], found no session to end; [`run`] returns
+    /// `Ok(())`.
     Stopped {
         failure_policy: &'static str,
         request: StopRequest,
@@ -280,8 +326,8 @@ pub trait Observer {
 ///
 /// The terminal cause: a refused lock, an unreadable or refused credential,
 /// a session end that is not retried, an exhausted attempt limit, or
-/// [`Cause::Cancelled`] for a stop request that found no live session or
-/// abandoned a drain.
+/// [`Cause::Cancelled`] for a stop request that abandoned a drain, or that
+/// found no live session under [`OfflineStop::Cancelled`].
 pub async fn run<S, O>(
     options: SupervisorOptions,
     stop: &mut S,
@@ -296,6 +342,7 @@ where
         reconnect,
         cua_opt_in,
         ipc,
+        offline_stop,
     } = options;
     let mut publisher = SupervisorPublisher::start(&config, ipc, observer)?;
     let mut stop = Stops {
@@ -310,7 +357,7 @@ where
                 &mut stop,
                 &mut publisher,
                 observer,
-                !reconnect,
+                (!reconnect, offline_stop),
                 cua_opt_in,
             )
             .await
@@ -1547,7 +1594,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
     stop: &mut Stops<'_, S>,
     publisher: &mut SupervisorPublisher,
     observer: &mut O,
-    no_reconnect: bool,
+    (no_reconnect, offline_stop): (bool, OfflineStop),
     cua_opt_in: bool,
 ) -> Result<(), SupervisorError> {
     let config = config.clone();
@@ -1563,7 +1610,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
             stop,
             stop_bound,
             cua_opt_in,
-            policy.failure_policy(),
+            (policy.failure_policy(), offline_stop),
             (retry, &state),
             publisher,
             observer,
@@ -1628,7 +1675,13 @@ async fn run_supervised<S: StopSource, O: Observer>(
         tokio::select! {
             biased;
             signal = stop.recv() => {
-                return Err(interrupted_during_backoff(signal?, attempt, &error));
+                let signal = signal?;
+                return offline_stop.end(
+                    signal,
+                    policy.failure_policy(),
+                    observer,
+                    interrupted_during_backoff(signal, attempt, &error),
+                );
             }
             () = tokio::time::sleep(delay) => {}
         }
@@ -1660,7 +1713,7 @@ async fn run_one_session<S: StopSource, O: Observer>(
     // Whether this device opted in to serving CUA exports; the host's
     // decision (the CLI reads `AGENT_TUNNEL_CUA_LANE_B`), never read here.
     cua_opt_in: bool,
-    failure_policy: &'static str,
+    (failure_policy, offline_stop): (&'static str, OfflineStop),
     // The retry in progress, if this attempt follows a failure, and the
     // loop's state.
     (retry, state): (Option<u32>, &ReconnectState),
@@ -1738,7 +1791,9 @@ async fn run_one_session<S: StopSource, O: Observer>(
                     return Err(abandoned(second, Some(signal), "the cancelled connect attempt to unwind"));
                 }
                 Bounded::Done(Err(_)) | Bounded::TimedOut => {
-                    return Err(interrupted_before_ready(signal));
+                    return offline_stop
+                        .end(signal, failure_policy, observer, interrupted_before_ready(signal))
+                        .map(|()| SessionEnd::Stopped);
                 }
             }
         }

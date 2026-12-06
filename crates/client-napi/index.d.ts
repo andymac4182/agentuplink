@@ -24,10 +24,42 @@ export type ClientEvent =
   | { type: 'renewal_recovered'; recovery: string }
   | { type: 'ipc_unavailable'; code: string; message: string }
 
+/**
+ * The cause codes a rejection of `wait()` or a throw of `startClient` carries
+ * as `code`: the vocabulary of the `tunnel-client` executable's exit causes.
+ * The list names the ones an embedded client can meet; treat any other
+ * string as terminal too.
+ */
+export type ClientCauseCode =
+  | 'INVALID_CONFIG'
+  | 'CONFIG_ERROR'
+  | 'CREDENTIAL_ERROR'
+  | 'AUTHORIZATION_STALE'
+  | 'TRANSPORT_ERROR'
+  | 'SESSION_CLOSED'
+  | 'DEADLINE_EXCEEDED'
+  | 'OWNER_BUSY'
+  | 'RESOURCE_EXHAUSTED'
+  | 'CANCELLED'
+  | 'PROTOCOL_ERROR'
+  | 'SUPERVISOR_FAILED'
+  | (string & {})
+
+/** What `wait()` rejects with and `startClient` throws: `message` is `CODE: message` for `wait()`. */
+export interface ClientError extends Error {
+  code: ClientCauseCode
+}
+
 export class Client {
   /** Ask the client to stop in order. A second call abandons the drain. */
   stop(): void
-  /** Resolves when the client stopped in order; rejects with `CODE: message` on a terminal cause. */
+  /**
+   * Resolves when the client has stopped because `stop()` was called -- with
+   * a live session, during a connect attempt or while waiting to reconnect;
+   * a final `stopped` event is delivered first. Rejects with a `ClientError`
+   * when a terminal cause ended it: read `error.code`, do not parse the
+   * message. A second `stop()` that abandons the drain rejects `CANCELLED`.
+   */
   wait(): Promise<void>
   /** The supervisor status snapshot as JSON, or null before it exists. */
   status(): string | null
@@ -41,5 +73,8 @@ export class Client {
  * warning (`process.on('warning', ...)`) with `name`
  * `ClientEventHandlerWarning`, `code` `CLIENT_EVENT_HANDLER_THREW` and the
  * thrown value as `cause`.
+ *
+ * Throws a `ClientError` (`INVALID_CONFIG`, `CREDENTIAL_ERROR`) when the
+ * options are refused.
  */
 export function startClient(options: ClientOptions, onEvent?: (event: ClientEvent) => void | Promise<void>): Client
