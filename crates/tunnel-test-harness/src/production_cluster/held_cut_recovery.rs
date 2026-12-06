@@ -5,8 +5,9 @@
 //! the owner (`relay-a`) and its data socket rides a non-owner ingress, so
 //! the data carrier and every recovery candidate reach the owner over the
 //! owner's private peer path.  The fixture cuts that path (all UDP to the
-//! owner's peer endpoint is dropped) and holds the cut.  Membership, Redis,
-//! the control socket and the consumer's own connection to the owner stay up.
+//! owner's peer endpoint is dropped) and holds the cut.  Membership, Redis and
+//! the control socket stay up; so does the consumer's stream, except in the
+//! episode that sends it through a non-owner ingress on purpose.
 //!
 //! What a held cut does, measured (see docs/m7-verification.md): the owner
 //! loses the data carrier when the peer transport's idle timeout expires and
@@ -16,13 +17,21 @@
 //! E1-33 both ends then ended the episode at the first candidate's attempt
 //! deadline (2 seconds into a 30 second episode with this fixture's policy).
 //!
-//! Two episodes, each on a fresh cluster:
+//! Three episodes, each on a fresh cluster:
 //!
 //! * `released_mid_episode`: the cut is held through the whole of attempt 1
 //!   and released when the connector reports attempt 2, a signal and not a
 //!   timer.  The same process, session, epoch, control socket and stream
 //!   must come back on a later candidate, and the record sent after recovery
 //!   is dispatched exactly once on cursors that never rewound.
+//! * `released_through_ingress`: the same release, with the consumer's stream
+//!   entering at a non-owner relay so that it crosses the cut too.  That
+//!   stream is lost with the path, at about the instant the data carrier is,
+//!   and its terminal cannot be published until a successor carrier exists.
+//!   The session must still recover (before E1-33 an unpublishable FIN ended
+//!   it 5 seconds into the episode, `TERMINAL_FIN_TIMEOUT`), the lost stream
+//!   must end explicitly, and a fresh stream through the same ingress must
+//!   carry the next record exactly once.
 //! * `held_past_budget`: the cut is never released.  Attempts 1, 2 and 3
 //!   must each be reported under one immutable episode deadline, spaced by
 //!   the coordinator's unattached-candidate window, before the CLI exits with
@@ -70,6 +79,8 @@ const EPISODE_ROTATION: RotationConfig = RotationConfig {
     overlap_seconds: 2,
 };
 const OWNER_NODE: &str = "relay-a";
+/// The non-owner relay the consumer enters at in `released_through_ingress`.
+const CONSUMER_INGRESS_NODE: &str = "relay-c";
 /// Whole-episode bound: startup is separate; this covers the idle-timeout
 /// detection (10 s), the 30 s episode and the observations around it.
 const EPISODE_TIMEOUT: Duration = Duration::from_secs(100);
@@ -95,6 +106,7 @@ const RETRYABLE_EXIT_CODE: i32 = 4;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Mode {
     ReleasedMidEpisode,
+    ReleasedThroughIngress,
     HeldPastBudget,
 }
 
@@ -102,6 +114,7 @@ impl Mode {
     const fn scope(self) -> &'static str {
         match self {
             Self::ReleasedMidEpisode => "released_mid_episode",
+            Self::ReleasedThroughIngress => "released_through_ingress",
             Self::HeldPastBudget => "held_past_budget",
         }
     }
@@ -117,13 +130,17 @@ pub struct HeldCutCursors {
 }
 
 impl HeldCutCursors {
-    fn never_rewound_from(&self, previous: &Self) -> bool {
-        self.last_emitted_relay_to_connector >= previous.last_emitted_relay_to_connector
-            && self.peer_acked_relay_to_connector >= previous.peer_acked_relay_to_connector
+    /// Every cursor moved by exactly `records` since `previous`: one echo
+    /// record is one sequenced frame each way.  `>=` would hide a rewind of
+    /// one that the next record then covered.
+    fn advanced_exactly(&self, previous: &Self, records: u64) -> bool {
+        self.last_emitted_relay_to_connector == previous.last_emitted_relay_to_connector + records
+            && self.peer_acked_relay_to_connector
+                == previous.peer_acked_relay_to_connector + records
             && self.recv_contiguous_connector_to_relay
-                >= previous.recv_contiguous_connector_to_relay
+                == previous.recv_contiguous_connector_to_relay + records
             && self.delivered_contiguous_connector_to_relay
-                >= previous.delivered_contiguous_connector_to_relay
+                == previous.delivered_contiguous_connector_to_relay + records
     }
 }
 
@@ -133,6 +150,11 @@ pub struct HeldCutEpisodeEvidence {
     pub scope: &'static str,
     pub relay_count: usize,
     pub data_route_through_non_owner: bool,
+    /// The consumer's stream entered at a non-owner relay and crossed the cut.
+    pub consumer_through_ingress: bool,
+    /// The stream that crossed the cut ended with an explicit outcome, not a
+    /// harness timeout.  `None` when the stream did not cross the cut.
+    pub cut_stream_ended_explicitly: Option<bool>,
     pub session_id: String,
     pub epoch: u64,
     pub stream_id: u64,
@@ -183,10 +205,14 @@ impl HeldCutEpisodeEvidence {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "scope={} relays={} data_via_non_owner={} session={} epoch={} stream={} fault_generation={} detection_ms={} cut_held_ms={} cut_released={} attempts={:?} attempt_starts_ms={:?} attempt_deadlines_ms={:?} episode_deadline_ms={:?} unattached_window_ms={} never_attached={} outcome={} recovered_attempt={:?} recovered_generation={:?} reset_reason={:?} same_control={} stream_survived={} exit_code={:?} failure_code={:?} failure_retryable={:?} failure_detail={:?} exit_after_first_attempt_ms={:?} owner_terminal_reason={:?} owner_released={} in_flight_failed_explicitly={:?} pre_dispatch={} post_dispatch={} records_acknowledged={} fanout_accepted={} fanout_accepted_after_quiet={} pid_stable={} cleanup_joined={} elapsed_ms={}",
+            "scope={} relays={} data_via_non_owner={} consumer_via_non_owner={} cut_stream_ended_explicitly={:?} cursors_before={:?} cursors_after={:?} session={} epoch={} stream={} fault_generation={} detection_ms={} cut_held_ms={} cut_released={} attempts={:?} attempt_starts_ms={:?} attempt_deadlines_ms={:?} episode_deadline_ms={:?} unattached_window_ms={} never_attached={} outcome={} recovered_attempt={:?} recovered_generation={:?} reset_reason={:?} same_control={} stream_survived={} exit_code={:?} failure_code={:?} failure_retryable={:?} failure_detail={:?} exit_after_first_attempt_ms={:?} owner_terminal_reason={:?} owner_released={} in_flight_failed_explicitly={:?} pre_dispatch={} post_dispatch={} records_acknowledged={} fanout_accepted={} fanout_accepted_after_quiet={} pid_stable={} cleanup_joined={} elapsed_ms={}",
             self.scope,
             self.relay_count,
             self.data_route_through_non_owner,
+            self.consumer_through_ingress,
+            self.cut_stream_ended_explicitly,
+            self.cursors_before,
+            self.cursors_after,
             self.session_id,
             self.epoch,
             self.stream_id,
@@ -230,6 +256,7 @@ impl HeldCutEpisodeEvidence {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HeldCutRecoveryEvidence {
     pub released: HeldCutEpisodeEvidence,
+    pub released_through_ingress: HeldCutEpisodeEvidence,
     pub held: HeldCutEpisodeEvidence,
     pub elapsed_ms: u64,
 }
@@ -243,6 +270,7 @@ pub fn validate_held_cut_episode_evidence(evidence: &HeldCutEpisodeEvidence) -> 
     let scope = evidence.scope;
     let mode = match scope {
         "released_mid_episode" => Mode::ReleasedMidEpisode,
+        "released_through_ingress" => Mode::ReleasedThroughIngress,
         "held_past_budget" => Mode::HeldPastBudget,
         other => return Err(refused(other, "unexpected scope")),
     };
@@ -259,6 +287,10 @@ pub fn validate_held_cut_episode_evidence(evidence: &HeldCutEpisodeEvidence) -> 
         (
             "failed candidates never attached at the owner",
             evidence.failed_candidates_never_attached,
+        ),
+        (
+            "consumer route for this scope",
+            evidence.consumer_through_ingress == (mode == Mode::ReleasedThroughIngress),
         ),
         ("one CLI process throughout", evidence.cli_pid_stable),
         ("cleanup joined", evidence.cleanup_joined),
@@ -337,7 +369,20 @@ pub fn validate_held_cut_episode_evidence(evidence: &HeldCutEpisodeEvidence) -> 
         ));
     }
     match mode {
-        Mode::ReleasedMidEpisode => {
+        Mode::ReleasedMidEpisode | Mode::ReleasedThroughIngress => {
+            // A stream that did not cross the cut must survive, its cursors
+            // moved by exactly the one record sent after recovery.  One that
+            // did cross it is lost with the path: it must end explicitly, and
+            // the record that follows travels on a fresh stream.
+            let stream_outcome = if mode == Mode::ReleasedThroughIngress {
+                !evidence.stream_survived && evidence.cut_stream_ended_explicitly == Some(true)
+            } else {
+                evidence.stream_survived
+                    && evidence.cut_stream_ended_explicitly.is_none()
+                    && evidence
+                        .cursors_after
+                        .is_some_and(|after| after.advanced_exactly(&evidence.cursors_before, 1))
+            };
             let recovered = [
                 ("outcome", evidence.outcome == "recovered_same_session"),
                 ("cut released", evidence.cut_released),
@@ -358,19 +403,16 @@ pub fn validate_held_cut_episode_evidence(evidence: &HeldCutEpisodeEvidence) -> 
                         && evidence.reset_reason == Some("fenced_successor_activated"),
                 ),
                 ("same control socket", evidence.same_control_socket),
-                ("stream survived", evidence.stream_survived),
+                (
+                    "stream survived on exact cursors, or the stream that crossed the cut ended explicitly",
+                    stream_outcome,
+                ),
                 (
                     "no exit and no diagnostic",
                     evidence.exit_code.is_none()
                         && evidence.failure_code.is_none()
                         && evidence.owner_terminal_reason.is_none()
                         && !evidence.catalog_owner_released,
-                ),
-                (
-                    "cursors never rewound",
-                    evidence
-                        .cursors_after
-                        .is_some_and(|after| after.never_rewound_from(&evidence.cursors_before)),
                 ),
                 (
                     "exactly one post-recovery dispatch",
@@ -455,8 +497,10 @@ pub fn validate_held_cut_episode_evidence(evidence: &HeldCutEpisodeEvidence) -> 
 
 pub fn validate_held_cut_recovery_evidence(evidence: &HeldCutRecoveryEvidence) -> Result<()> {
     validate_held_cut_episode_evidence(&evidence.released)?;
+    validate_held_cut_episode_evidence(&evidence.released_through_ingress)?;
     validate_held_cut_episode_evidence(&evidence.held)?;
     if evidence.released.scope != "released_mid_episode"
+        || evidence.released_through_ingress.scope != "released_through_ingress"
         || evidence.held.scope != "held_past_budget"
     {
         return Err(refused("gate", "both episode scopes are required"));
@@ -649,15 +693,19 @@ async fn run_episode(
             ..OidcTokenOptions::default()
         },
     )?;
-    // The consumer connects to the owner itself, so its stream does not
-    // cross the path that is about to be cut and can be followed through the
-    // whole episode.  The device's data socket still rides a non-owner
-    // ingress, which is the subject.
-    let owner_consumer_addr = cluster.relay(OWNER_NODE)?.consumer_addr()?;
+    // Except in `released_through_ingress`, the consumer connects to the
+    // owner itself, so its stream does not cross the path that is about to be
+    // cut and can be followed through the whole episode.  The device's data
+    // socket rides a non-owner ingress in every episode.
+    let consumer_addr = if mode == Mode::ReleasedThroughIngress {
+        cluster.relay(CONSUMER_INGRESS_NODE)?.consumer_addr()?
+    } else {
+        cluster.relay(OWNER_NODE)?.consumer_addr()?
+    };
     let (mut process, mut stream) = start_cli_smoke(
         harness,
         cluster.device_fanout.local_addr(),
-        owner_consumer_addr,
+        consumer_addr,
         &profile,
         &token,
         device.id,
@@ -673,6 +721,12 @@ async fn run_episode(
         tenant_id: device.tenant_id,
         device_id: device.id,
         canary: &canary,
+        reopen: Reopen {
+            consumer_addr,
+            server_ca_der: &harness.pki.server_ca.certificate_der,
+            token: &token,
+            service_id,
+        },
         started,
         deadline,
     })
@@ -702,6 +756,14 @@ async fn run_episode(
     Ok(evidence)
 }
 
+/// What a fresh consumer stream needs.
+struct Reopen<'a> {
+    consumer_addr: std::net::SocketAddr,
+    server_ca_der: &'a [u8],
+    token: &'a str,
+    service_id: uuid::Uuid,
+}
+
 struct DriveContext<'a> {
     cluster: &'a mut ProductionCluster,
     process: &'a mut ManagedProcess,
@@ -710,6 +772,7 @@ struct DriveContext<'a> {
     tenant_id: uuid::Uuid,
     device_id: uuid::Uuid,
     canary: &'a str,
+    reopen: Reopen<'a>,
     started: Instant,
     deadline: Instant,
 }
@@ -723,6 +786,7 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<HeldCutEpisodeEviden
         tenant_id,
         device_id,
         canary,
+        reopen,
         started,
         deadline,
     } = context;
@@ -817,6 +881,8 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<HeldCutEpisodeEviden
         scope,
         relay_count: cluster.relays.len(),
         data_route_through_non_owner,
+        consumer_through_ingress: mode == Mode::ReleasedThroughIngress,
+        cut_stream_ended_explicitly: None,
         session_id: initial.session_id.clone(),
         epoch: initial.epoch,
         stream_id,
@@ -857,7 +923,7 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<HeldCutEpisodeEviden
     };
     let recovery: RecoveryStatusEvidence;
     match mode {
-        Mode::ReleasedMidEpisode => {
+        Mode::ReleasedMidEpisode | Mode::ReleasedThroughIngress => {
             // Attempt 2 is reported: the cut has been held through the whole
             // first attempt.  Release it and let the product recover.
             cluster.set_peer_path_drop(OWNER_NODE, false)?;
@@ -901,14 +967,68 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<HeldCutEpisodeEviden
             evidence.same_control_socket = status.session_id == initial.session_id
                 && status.epoch == initial.epoch
                 && status.control_local_addr == initial.control_local_addr;
-            evidence.stream_survived = cursors(&session, stream_id).is_some();
-            // The same stream carries the next record, exactly once.
-            send_record(stream, 1, canary.as_bytes(), outcome_deadline).await?;
-            records_acknowledged += 1;
-            let after = relay_snapshot_until(cluster, OWNER_NODE, outcome_deadline).await?;
-            evidence.post_fault_dispatches = after.lifetime_application_dispatches;
-            let after_session = session_for_status(after, &status, device_id)?;
-            evidence.cursors_after = cursors(&after_session, stream_id);
+            if mode == Mode::ReleasedThroughIngress {
+                // The stream crossed the cut and was lost with it.  It must
+                // end explicitly: the product closing the exchange, not this
+                // bound and not the harness's own exchange timeout.
+                let lost = timeout_at(
+                    tokio::time::Instant::from_std(
+                        outcome_deadline.min(Instant::now() + EXPLICIT_OUTCOME_BOUND),
+                    ),
+                    stream.round_trip(b"e1-33-held-cut-lost-stream", canary.as_bytes()),
+                )
+                .await;
+                evidence.cut_stream_ended_explicitly = Some(matches!(
+                    &lost,
+                    Ok(Err(error)) if !matches!(error, HarnessError::Timeout(_))
+                ));
+                evidence.stream_survived = matches!(lost, Ok(Ok(())));
+                // A fresh stream through the same non-owner ingress carries
+                // the next record, exactly once, once the ingress has proved
+                // the restored path again.
+                cluster.wait_for_peer_readiness(STARTUP_TIMEOUT).await?;
+                let mut fresh = loop {
+                    match super::open_consumer_stream(
+                        reopen.consumer_addr,
+                        reopen.server_ca_der,
+                        reopen.token,
+                        device_id,
+                        reopen.service_id,
+                    )
+                    .await
+                    {
+                        Ok(fresh) => break fresh,
+                        Err(_) if Instant::now() < outcome_deadline => sleep(POLL).await,
+                        Err(_) => {
+                            return Err(HarnessError::Timeout(format!(
+                                "E1-33 held-cut {scope}: no fresh consumer stream through the ingress after recovery"
+                            )));
+                        }
+                    }
+                };
+                let sent = send_record(&mut fresh, 1, canary.as_bytes(), outcome_deadline).await;
+                let closed = timeout_at(
+                    tokio::time::Instant::from_std(Instant::now() + CLEANUP_TIMEOUT),
+                    fresh.close(),
+                )
+                .await;
+                sent?;
+                if closed.is_err() {
+                    return Err(refused(scope, "fresh consumer stream cleanup timed out"));
+                }
+                records_acknowledged += 1;
+                let after = relay_snapshot_until(cluster, OWNER_NODE, outcome_deadline).await?;
+                evidence.post_fault_dispatches = after.lifetime_application_dispatches;
+            } else {
+                evidence.stream_survived = cursors(&session, stream_id).is_some();
+                // The same stream carries the next record, exactly once.
+                send_record(stream, 1, canary.as_bytes(), outcome_deadline).await?;
+                records_acknowledged += 1;
+                let after = relay_snapshot_until(cluster, OWNER_NODE, outcome_deadline).await?;
+                evidence.post_fault_dispatches = after.lifetime_application_dispatches;
+                let after_session = session_for_status(after, &status, device_id)?;
+                evidence.cursors_after = cursors(&after_session, stream_id);
+            }
             if process.try_wait()?.is_some() {
                 return Err(refused(scope, "the CLI exited after recovering"));
             }
@@ -937,9 +1057,21 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<HeldCutEpisodeEviden
                 .await
             };
             let exit = async {
+                let mut never_attached = true;
                 loop {
                     if let Some(exit) = process.try_wait()? {
-                        return Ok::<_, HarnessError>(exit);
+                        return Ok::<_, HarnessError>((exit, never_attached));
+                    }
+                    // The final candidate must not become a second socket at
+                    // the owner either, right up to the exit.
+                    if let Ok(snapshot) =
+                        relay_snapshot_until(cluster, OWNER_NODE, outcome_deadline).await
+                        && snapshot
+                            .sessions
+                            .iter()
+                            .any(|session| session.phase == "recovering" && session.sockets > 1)
+                    {
+                        never_attached = false;
                     }
                     if Instant::now() >= outcome_deadline {
                         return Err(HarnessError::Timeout(format!(
@@ -950,7 +1082,8 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<HeldCutEpisodeEviden
                 }
             };
             let (in_flight, exit) = tokio::join!(in_flight, exit);
-            let exit = exit?;
+            let (exit, held) = exit?;
+            never_attached &= held;
             evidence.exit_after_first_attempt_ms =
                 Some(u64::try_from(first_attempt_at.elapsed().as_millis()).unwrap_or(u64::MAX));
             evidence.cut_held_ms = u64::try_from(cut_at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1048,9 +1181,12 @@ async fn run_episode_on_fresh_cluster(mode: Mode) -> Result<HeldCutEpisodeEviden
 pub async fn verify() -> Result<HeldCutRecoveryEvidence> {
     let started = Instant::now();
     let released = run_episode_on_fresh_cluster(Mode::ReleasedMidEpisode).await?;
+    let released_through_ingress =
+        run_episode_on_fresh_cluster(Mode::ReleasedThroughIngress).await?;
     let held = run_episode_on_fresh_cluster(Mode::HeldPastBudget).await?;
     let evidence = HeldCutRecoveryEvidence {
         released,
+        released_through_ingress,
         held,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     };
@@ -1076,6 +1212,8 @@ mod tests {
             scope: "released_mid_episode",
             relay_count: 3,
             data_route_through_non_owner: true,
+            consumer_through_ingress: false,
+            cut_stream_ended_explicitly: None,
             session_id: "session".to_owned(),
             epoch: 1,
             stream_id: 1,
@@ -1113,6 +1251,17 @@ mod tests {
             cli_pid_stable: true,
             cleanup_joined: true,
             elapsed_ms: 40_000,
+        }
+    }
+
+    fn through_ingress() -> HeldCutEpisodeEvidence {
+        HeldCutEpisodeEvidence {
+            scope: "released_through_ingress",
+            consumer_through_ingress: true,
+            cut_stream_ended_explicitly: Some(true),
+            stream_survived: false,
+            cursors_after: None,
+            ..released()
         }
     }
 
@@ -1154,9 +1303,11 @@ mod tests {
     #[test]
     fn complete_evidence_is_accepted() {
         validate_held_cut_episode_evidence(&released()).expect("released episode");
+        validate_held_cut_episode_evidence(&through_ingress()).expect("ingress episode");
         validate_held_cut_episode_evidence(&held()).expect("held episode");
         validate_held_cut_recovery_evidence(&HeldCutRecoveryEvidence {
             released: released(),
+            released_through_ingress: through_ingress(),
             held: held(),
             elapsed_ms: 1,
         })
@@ -1208,7 +1359,7 @@ mod tests {
             (|evidence| evidence.post_fault_dispatches = 1, "exactly one"),
             (
                 |evidence| evidence.cursors_after = Some(cursors(0)),
-                "never rewound",
+                "exact cursors",
             ),
             (
                 |evidence| evidence.recovered_generation = Some(1),
@@ -1225,6 +1376,40 @@ mod tests {
             let message = refusal(&evidence);
             assert!(message.contains(expected), "{message} lacks {expected}");
         }
+    }
+
+    #[test]
+    fn a_stream_that_crossed_the_cut_must_end_explicitly_and_the_session_recover() {
+        type Mutation = fn(&mut HeldCutEpisodeEvidence);
+        let cases: [(Mutation, &str); 6] = [
+            (
+                |evidence| evidence.cut_stream_ended_explicitly = Some(false),
+                "ended explicitly",
+            ),
+            (
+                |evidence| evidence.cut_stream_ended_explicitly = None,
+                "ended explicitly",
+            ),
+            (
+                |evidence| evidence.consumer_through_ingress = false,
+                "consumer route",
+            ),
+            (|evidence| evidence.exit_code = Some(4), "no exit"),
+            (
+                |evidence| evidence.owner_terminal_reason = Some("TERMINAL_FIN_TIMEOUT".to_owned()),
+                "no exit",
+            ),
+            (|evidence| evidence.post_fault_dispatches = 1, "exactly one"),
+        ];
+        for (mutate, expected) in cases {
+            let mut evidence = through_ingress();
+            mutate(&mut evidence);
+            let message = refusal(&evidence);
+            assert!(message.contains(expected), "{message} lacks {expected}");
+        }
+        let mut wrong_route = released();
+        wrong_route.consumer_through_ingress = true;
+        assert!(refusal(&wrong_route).contains("consumer route"));
     }
 
     #[test]
