@@ -960,9 +960,8 @@ async fn key_proof_cost() {
     let transcript = [0x5a_u8; 128];
     let started = Instant::now();
     for _ in 0..200 {
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-            fixture.device.key.serialize_der(),
-        ));
+        let key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(fixture.device.key.serialize_der()));
         let _ = sign_key_proof(key, &transcript).expect("sign");
     }
     println!(

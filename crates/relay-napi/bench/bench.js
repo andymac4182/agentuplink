@@ -129,6 +129,7 @@ class RawSocket {
     this.payloadBytes = 0
     this.closed = false
     this.onFrame = null
+    this.capture = null // set to [] to keep payload bytes
     this.head = Buffer.alloc(0)
     this.header = Buffer.alloc(14)
     this.headerHave = 0
@@ -165,6 +166,7 @@ class RawSocket {
     while (at < chunk.length) {
       if (this.inPayload) {
         const take = Math.min(this.payloadLeft, chunk.length - at)
+        if (this.capture) this.capture.push(chunk.subarray(at, at + take))
         at += take
         this.payloadLeft -= take
         this.payloadBytes += take
@@ -380,6 +382,38 @@ async function wsSmallMany({ seconds, sockets, frame = 64, target = '/ws-echo' }
   return { value: count / elapsed, unit: 'msg/s', work: count / 1000, per: 'k msg' }
 }
 
+// ---------------------------------------------------------- integrity
+
+// The bytes that come back are the bytes that went in, at every frame-length
+// encoding and across chunk boundaries, in order.
+async function checkIntegrity() {
+  const { randomBytes } = require('node:crypto')
+  const small = await httpRequest(undefined, 'GET', '/small')
+  if (small.status !== 200 || small.bytes !== 2) throw new Error('small GET')
+
+  const body = randomBytes(3 * MIB + 17)
+  const echoed = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: PORT, method: 'POST', path: '/echo' }, (res) => {
+      const chunks = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.on('end', () => resolve(Buffer.concat(chunks)))
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    req.end(body)
+  })
+  if (!echoed.equals(body)) throw new Error('http echo returned different bytes')
+
+  const socket = await RawSocket.open('/ws-echo')
+  socket.capture = []
+  const frames = [1, 125, 126, 4096, 65535, 65536, FRAME_BYTES, 7, FRAME_BYTES, FRAME_BYTES, 300].map((size) => randomBytes(size))
+  for (const frame of frames) socket.send(frame)
+  while (socket.frames < frames.length && !socket.closed) await socket.nextFrame()
+  if (!Buffer.concat(socket.capture).equals(Buffer.concat(frames))) throw new Error('ws echo returned different bytes')
+  await socket.close()
+  console.log('integrity: http and ws echoes returned the bytes sent')
+}
+
 // ------------------------------------------------------- backpressure
 
 // A stalled reader must stall the writer on the far side.  Each check lets a
@@ -506,6 +540,7 @@ async function client() {
   ].filter(([name]) => name.includes(only))
 
   const report = []
+  await checkIntegrity()
   if (only !== 'backpressure') {
     const progress = process.argv.includes('--progress') ? (text) => console.error(text) : () => {}
     for (const [name, run] of scenarios) {

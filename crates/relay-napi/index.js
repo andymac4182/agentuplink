@@ -14,12 +14,16 @@ const native = require(process.env.RELAY_NAPI_BINARY || path.join(__dirname, 're
 // Headers that describe the host's own connection, not the request.
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te'])
 
-function headerPairs(rawHeaders, keep) {
-  const pairs = []
+// Node's `rawHeaders` (names and values alternating) without the hop-by-hop
+// ones; the same array when there is nothing to remove.
+function endToEnd(rawHeaders) {
+  let kept = null
   for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
-    if (keep(rawHeaders[index].toLowerCase())) pairs.push([rawHeaders[index], rawHeaders[index + 1]])
+    if (HOP_BY_HOP.has(rawHeaders[index].toLowerCase())) {
+      if (kept === null) kept = rawHeaders.slice(0, index)
+    } else if (kept !== null) kept.push(rawHeaders[index], rawHeaders[index + 1])
   }
-  return pairs
+  return kept === null ? rawHeaders : kept
 }
 
 class EmbeddedRelay {
@@ -38,10 +42,10 @@ class EmbeddedRelay {
    * path prefix it is configured under.
    */
   async handleRequest(req, res) {
-    const request = await this.relay.request({
+    const request = this.relay.request({
       method: req.method,
       target: req.originalUrl || req.url,
-      headers: headerPairs(req.rawHeaders, (name) => !HOP_BY_HOP.has(name)),
+      headers: endToEnd(req.rawHeaders),
     })
     let finished = false
     const abort = () => {
@@ -51,8 +55,10 @@ class EmbeddedRelay {
     res.once('close', abort)
     const upload = (async () => {
       try {
-        for await (const chunk of req) await request.writeBody(chunk)
-        await request.endBody()
+        // The calls that do not wait are tried first; the relay's queue being
+        // full is what makes this loop, and so the consumer's upload, wait.
+        for await (const chunk of req) if (!request.tryWriteBody(chunk)) await request.writeBody(chunk)
+        if (!request.tryEndBody()) await request.endBody()
       } catch {
         // The relay answered without reading the body, or the upload broke.
         if (!req.complete) abort()
@@ -60,16 +66,23 @@ class EmbeddedRelay {
     })()
     try {
       const head = await request.response()
-      res.writeHead(head.status, head.headers.flat())
-      // Send the head now: a streamed response may wait long for a first chunk.
-      res.flushHeaders()
-      for (;;) {
-        const chunk = await request.readBody()
-        if (chunk === null) break
-        if (!res.write(chunk)) await new Promise((resolve) => res.once('drain', resolve))
+      res.writeHead(head.status, head.headers)
+      if (head.ended) {
+        // The whole answer is here: head and body leave in one write.
+        finished = true
+        res.end(head.body)
+      } else {
+        // Send the head now: a streamed response may wait long for a first chunk.
+        if (head.body) res.write(head.body)
+        else res.flushHeaders()
+        for (;;) {
+          const chunk = await request.readBody()
+          if (chunk === null) break
+          if (!res.write(chunk)) await new Promise((resolve) => res.once('drain', resolve))
+        }
+        finished = true
+        res.end()
       }
-      finished = true
-      res.end()
     } catch (error) {
       finished = true
       request.abort().catch(() => {})
@@ -84,42 +97,73 @@ class EmbeddedRelay {
 
   /**
    * Hand an upgrade to the relay: for `server.on('upgrade', ...)`.
-   * The request head is written to the relay as received, then the socket
-   * is piped both ways.
+   * The request head is written to the relay as received, then the socket's
+   * bytes go both ways.  Resolves when the socket is finished.
    */
-  async handleUpgrade(req, socket, head) {
-    let stream
-    try {
-      stream = await this.relay.connect()
-    } catch {
-      socket.destroy()
-      return
-    }
-    let lines = `${req.method} ${req.originalUrl || req.url} HTTP/1.1\r\n`
-    for (const [name, value] of headerPairs(req.rawHeaders, () => true)) lines += `${name}: ${value}\r\n`
-    const toRelay = (async () => {
-      await stream.write(Buffer.from(lines + '\r\n', 'latin1'))
-      if (head && head.length) await stream.write(head)
-      // Async iteration pauses the socket while a write is pending.
-      for await (const chunk of socket) await stream.write(chunk)
-      await stream.end()
-    })()
-    const fromRelay = (async () => {
-      for (;;) {
-        const chunk = await stream.read()
-        if (chunk === null) break
-        if (!socket.write(chunk)) await new Promise((resolve) => socket.once('drain', resolve))
+  handleUpgrade(req, socket, head) {
+    return new Promise((resolve) => {
+      let stream
+      let open = 2 // directions not yet ended
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        // Ends the relay's side both ways; a no-op when it already ended.
+        stream.close()
+        socket.destroy()
+        resolve()
       }
-      socket.end()
-    })()
-    socket.on('error', () => {})
-    // Either direction failing ends both: destroying the socket ends the
-    // iteration above, and ending the stream closes the relay's side.
-    await Promise.allSettled([
-      toRelay.catch(() => stream.end().catch(() => {})),
-      fromRelay.catch(() => {}),
-    ])
-    socket.destroy()
+      const ended = () => {
+        if (--open === 0) finish()
+      }
+      try {
+        // Relay to socket.  The relay delivers a bounded number of chunks
+        // ahead of their acknowledgement, so a socket that is not draining
+        // stops the relay's writes.
+        stream = this.relay.connect((error, chunk) => {
+          if (done) return
+          if (error) finish()
+          else if (chunk === null) {
+            socket.end()
+            ended()
+          } else if (socket.write(chunk)) stream.ack()
+          else socket.once('drain', () => stream.ack())
+        })
+      } catch {
+        socket.destroy()
+        resolve()
+        return
+      }
+      // Socket to relay.  `tryWrite` does not wait; when the relay's queue is
+      // full the socket is paused until the waiting `write` is through.
+      let waiting = null
+      const forward = (chunk) => {
+        try {
+          if (waiting === null && stream.tryWrite(chunk)) return
+        } catch {
+          finish() // the relay closed the stream
+          return
+        }
+        socket.pause()
+        const write = (waiting || Promise.resolve()).then(() => stream.write(chunk))
+        waiting = write
+        write.then(() => {
+          if (waiting !== write) return
+          waiting = null
+          socket.resume()
+        }, finish)
+      }
+      let lines = `${req.method} ${req.originalUrl || req.url} HTTP/1.1\r\n`
+      const headers = req.rawHeaders
+      for (let index = 0; index + 1 < headers.length; index += 2) lines += `${headers[index]}: ${headers[index + 1]}\r\n`
+      forward(Buffer.from(lines + '\r\n', 'latin1'))
+      if (head && head.length) forward(head)
+      socket.on('error', () => {})
+      socket.on('data', forward)
+      socket.once('end', () => (waiting || Promise.resolve()).then(() => stream.end()).then(ended, finish))
+      // Either direction failing ends both.
+      socket.once('close', finish)
+    })
   }
 
   /** Shut the relay down in order. */

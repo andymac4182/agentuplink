@@ -22,7 +22,10 @@ use axum::{
 };
 use futures_util::{StreamExt, stream};
 use http_body_util::BodyExt;
-use napi::bindgen_prelude::Result;
+use napi::{
+    bindgen_prelude::{Buffer, Result},
+    threadsafe_function::ThreadsafeFunction,
+};
 use napi_derive::napi;
 use tokio_util::sync::CancellationToken;
 use tunnel_transport::ListenerTimeouts;
@@ -187,15 +190,15 @@ pub fn bench_counters() -> Vec<f64> {
 #[napi]
 impl BenchRelay {
     #[napi]
-    pub async fn request(&self, head: RequestHead) -> Result<RelayRequest> {
-        open_request(self.router.clone(), head)
+    pub fn request(&self, head: RequestHead) -> Result<RelayRequest> {
+        open_request(self.router.clone(), &head)
     }
 
     #[napi]
-    pub async fn connect(&self) -> Result<RelayStream> {
+    pub fn connect(&self, on_data: ThreadsafeFunction<Option<Buffer>>) -> RelayStream {
         let router = self.router.clone();
         let cancel = self.cancel.child_token();
-        Ok(open_stream(move |relay| async move {
+        open_stream(on_data, move |relay| async move {
             let _ = tunnel_transport::serve_io(
                 relay,
                 router,
@@ -204,7 +207,7 @@ impl BenchRelay {
                 ListenerTimeouts::default(),
             )
             .await;
-        }))
+        })
     }
 
     #[napi]

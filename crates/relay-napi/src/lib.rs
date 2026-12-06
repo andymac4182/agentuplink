@@ -15,34 +15,56 @@
 //! `tunnel_relay::startup::start_embedded`, the same code the `tunnel-relay`
 //! executable runs for a cluster member.
 //!
-//! Each JavaScript object is a handle to one task that owns its Rust state;
-//! methods send that task a command and await the reply.  Dropping the handle
-//! closes the command channel, which ends the task and releases what it held.
+//! No JavaScript object owns mutable Rust state: each is a handle to bounded
+//! queues whose other ends a task owns.  On the paths every chunk takes, the
+//! host's calls do not wait: `tryWrite` and `tryWriteBody` queue or refuse,
+//! and an upgrade stream's bytes are pushed to a callback, a bounded number
+//! of chunks ahead of the host's acknowledgement.  A refusal or a missing
+//! acknowledgement is the backpressure signal in each direction.  Closing or
+//! dropping a handle ends its tasks and releases what they held.
+//! `bench/README.md` has the measurements behind this shape.
 
 #[cfg(feature = "bench")]
 mod bench;
 
-use std::{io, path::PathBuf};
+use std::{
+    future::Future,
+    io,
+    path::PathBuf,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
-use axum::body::Body;
+use axum::body::{Body, HttpBody};
 use bytes::Bytes;
-use futures_util::stream;
+use futures_util::{FutureExt, stream};
 use http_body_util::BodyExt;
-use napi::bindgen_prelude::{Buffer, Error, Result, Status};
+use napi::{
+    bindgen_prelude::{Buffer, Error, Result, Status, spawn},
+    threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
+};
 use napi_derive::napi;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
-    sync::{mpsc, oneshot, watch},
+    io::{AsyncRead, AsyncReadExt, ReadBuf, SimplexStream},
+    sync::{Semaphore, mpsc, oneshot, watch},
 };
 use tower::ServiceExt;
 use tunnel_relay::{EmbeddedIngress, ServeConfig, startup};
 
-/// Bytes buffered in each direction of an upgrade stream before the writer
-/// waits.
-const STREAM_BUFFER_BYTES: usize = 64 * 1024;
-/// Largest chunk one `read` returns.
-const READ_CHUNK_BYTES: usize = 64 * 1024;
-/// Request body chunks queued before `writeBody` waits.
+/// Bytes the relay may write toward the host before its writes wait for the
+/// host to take them.  Room for three full tunnel frames: at one frame's
+/// worth every frame was split over two deliveries.
+const STREAM_BUFFER_BYTES: usize = 256 * 1024;
+/// Largest chunk one delivery to the host carries.
+const READ_CHUNK_BYTES: usize = 256 * 1024;
+/// Chunks delivered to the host and not yet acknowledged before the relay's
+/// side stops being read.
+const READ_WINDOW_CHUNKS: usize = 2;
+/// Host chunks queued toward the relay before `tryWrite` refuses.  A chunk is
+/// one read of the host's socket: at most 64 KiB from Node.
+const WRITE_QUEUE_CHUNKS: usize = 4;
+/// Request body chunks queued before `tryWriteBody` refuses.
 const BODY_QUEUE_CHUNKS: usize = 8;
 
 fn failed(message: impl std::fmt::Display) -> Error {
@@ -117,17 +139,30 @@ pub struct RequestHead {
     /// The request target as received: path and query, including the path
     /// prefix the relay is configured under.
     pub target: String,
-    /// `[name, value]` pairs in the order received.
-    pub headers: Vec<Vec<String>>,
+    /// Names and values alternating, in the order received (Node's
+    /// `rawHeaders`).
+    pub headers: Vec<String>,
 }
 
-/// The head of the relay's response.
+/// The relay's answer: the response head and, when the relay had it ready
+/// with the head, the first body chunk.
 #[napi(object)]
-#[derive(Clone)]
 pub struct ResponseHead {
     pub status: u16,
-    /// `[name, value]` pairs.
-    pub headers: Vec<Vec<String>>,
+    /// Names and values alternating.
+    pub headers: Vec<String>,
+    /// The first body chunk, when it was ready with the head.
+    pub body: Option<Buffer>,
+    /// The body is complete: there is nothing to read.
+    pub ended: bool,
+}
+
+#[derive(Clone)]
+struct Answer {
+    status: u16,
+    headers: Vec<String>,
+    body: Option<Bytes>,
+    ended: bool,
 }
 
 #[napi]
@@ -135,19 +170,20 @@ impl Relay {
     /// Hand the relay one plain request.  Write the body, then end it; the
     /// response head and body are pulled from the returned handle.
     #[napi]
-    pub async fn request(&self, head: RequestHead) -> Result<RelayRequest> {
-        open_request(self.ingress.router(), head)
+    pub fn request(&self, head: RequestHead) -> Result<RelayRequest> {
+        open_request(self.ingress.router(), &head)
     }
 
     /// Open a byte stream the relay serves as one HTTP connection, for an
-    /// upgrade.  Write the request head the host received, then pipe the
-    /// socket both ways.
+    /// upgrade.  Write the request head the host received, then the socket's
+    /// bytes.  `onData(error, chunk)` receives the relay's bytes, `null` when
+    /// it closed the stream; acknowledge each chunk once the socket took it.
     #[napi]
-    pub async fn connect(&self) -> Result<RelayStream> {
+    pub fn connect(&self, on_data: ThreadsafeFunction<Option<Buffer>>) -> RelayStream {
         let ingress = self.ingress.clone();
-        Ok(open_stream(move |relay| async move {
+        open_stream(on_data, move |relay| async move {
             let _ = ingress.serve_io(relay).await;
-        }))
+        })
     }
 
     /// Shut the relay down in order: stop admitting, close sessions, release
@@ -167,15 +203,18 @@ impl Relay {
 }
 
 /// Call `router` as a service with one request whose body the host writes.
-fn open_request(router: axum::Router, head: RequestHead) -> Result<RelayRequest> {
+fn open_request(router: axum::Router, head: &RequestHead) -> Result<RelayRequest> {
     let mut builder = http::Request::builder()
         .method(head.method.as_str())
         .uri(head.target.as_str());
-    for pair in &head.headers {
-        let [name, value] = pair.as_slice() else {
-            return Err(failed("each header is a [name, value] pair"));
-        };
-        builder = builder.header(name.as_str(), value.as_str());
+    let mut pairs = head.headers.chunks_exact(2);
+    for pair in &mut pairs {
+        if let [name, value] = pair {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+    }
+    if !pairs.remainder().is_empty() {
+        return Err(failed("headers are names and values alternating"));
     }
     let (body, chunks) = mpsc::channel::<BodyItem>(BODY_QUEUE_CHUNKS);
     let request = builder
@@ -200,10 +239,10 @@ fn open_request(router: axum::Router, head: RequestHead) -> Result<RelayRequest>
             },
         )))
         .map_err(failed)?;
-    let (head, response_head) = watch::channel(None);
+    let (answer, response) = watch::channel(None);
     let (commands, mut reads) = mpsc::channel::<ReadBody>(1);
     let (abort, mut aborted) = watch::channel(false);
-    tokio::spawn(async move {
+    spawn(async move {
         // Resolves when the host aborted, or dropped every handle.
         let abandoned = async move {
             let _ = aborted.wait_for(|aborted| *aborted).await;
@@ -217,19 +256,34 @@ fn open_request(router: axum::Router, head: RequestHead) -> Result<RelayRequest>
             () = &mut abandoned => return,
         };
         let (parts, mut body) = response.into_parts();
-        let _ = head.send(Some(ResponseHead {
+        // A body the relay already holds (every fixed-size answer) goes with
+        // the head, so a small response costs the host one call, not three.
+        let mut first = None;
+        let mut ended = false;
+        let mut failure = None;
+        match body.frame().now_or_never() {
+            Some(Some(Ok(frame))) => {
+                first = frame.into_data().ok();
+                ended = body.is_end_stream();
+            }
+            Some(Some(Err(error))) => failure = Some(error.to_string()),
+            Some(None) => ended = true,
+            None => {}
+        }
+        let mut headers = Vec::with_capacity(parts.headers.len() * 2);
+        for (name, value) in &parts.headers {
+            headers.push(name.as_str().to_owned());
+            headers.push(String::from_utf8_lossy(value.as_bytes()).into_owned());
+        }
+        let _ = answer.send(Some(Answer {
             status: parts.status.as_u16(),
-            headers: parts
-                .headers
-                .iter()
-                .map(|(name, value)| {
-                    vec![
-                        name.as_str().to_owned(),
-                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                    ]
-                })
-                .collect(),
+            headers,
+            body: first,
+            ended,
         }));
+        if ended {
+            return;
+        }
         // One frame per pull: the host's pace is the relay's.
         loop {
             let reply = tokio::select! {
@@ -240,6 +294,9 @@ fn open_request(router: axum::Router, head: RequestHead) -> Result<RelayRequest>
                 () = &mut abandoned => return,
             };
             let next = loop {
+                if let Some(error) = failure.take() {
+                    break Err(error);
+                }
                 let frame = tokio::select! {
                     frame = body.frame() => frame,
                     // Dropping the body cancels the relay's side.
@@ -264,29 +321,10 @@ fn open_request(router: axum::Router, head: RequestHead) -> Result<RelayRequest>
     });
     Ok(RelayRequest {
         body,
-        response_head,
+        response,
         commands,
         abort,
     })
-}
-
-/// Open a byte stream and hand the relay's end to `serve`.
-fn open_stream<F, S>(serve: F) -> RelayStream
-where
-    F: FnOnce(tokio::io::DuplexStream) -> S,
-    S: Future<Output = ()> + Send + 'static,
-{
-    let (host, relay) = tokio::io::duplex(STREAM_BUFFER_BYTES);
-    // The future ends at the upgrade hand-off, not when the stream does:
-    // the upgraded socket lives on with its handler, so nothing here may
-    // close the host's half when it completes.
-    tokio::spawn(serve(relay));
-    let (read_half, write_half) = tokio::io::split(host);
-    let (reads, read_commands) = mpsc::channel(1);
-    let (writes, write_commands) = mpsc::channel(1);
-    tokio::spawn(read_stream(read_half, read_commands));
-    tokio::spawn(write_stream(write_half, write_commands));
-    RelayStream { reads, writes }
 }
 
 enum BodyItem {
@@ -301,13 +339,29 @@ type ReadBody = oneshot::Sender<std::result::Result<Option<Bytes>, String>>;
 #[napi]
 pub struct RelayRequest {
     body: mpsc::Sender<BodyItem>,
-    response_head: watch::Receiver<Option<ResponseHead>>,
+    response: watch::Receiver<Option<Answer>>,
     commands: mpsc::Sender<ReadBody>,
     abort: watch::Sender<bool>,
 }
 
 #[napi]
 impl RelayRequest {
+    /// Queue one chunk of the request body without waiting.  `false` when the
+    /// queue is full: wait with `writeBody` instead.
+    #[napi]
+    pub fn try_write_body(&self, chunk: &[u8]) -> Result<bool> {
+        match self.body.try_reserve() {
+            Ok(permit) => {
+                permit.send(BodyItem::Chunk(Bytes::copy_from_slice(chunk)));
+                Ok(true)
+            }
+            Err(mpsc::error::TrySendError::Full(())) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                Err(failed("the relay stopped reading the request body"))
+            }
+        }
+    }
+
     /// Queue one chunk of the request body.  Resolves when the relay has room
     /// for more.
     #[napi]
@@ -316,6 +370,17 @@ impl RelayRequest {
             .send(BodyItem::Chunk(Bytes::copy_from_slice(&chunk)))
             .await
             .map_err(|_| failed("the relay stopped reading the request body"))
+    }
+
+    /// The request body is complete, if that can be said without waiting.
+    /// `false` when the queue is full: wait with `endBody` instead.
+    #[napi]
+    pub fn try_end_body(&self) -> bool {
+        // The relay may have answered without reading the body.
+        !matches!(
+            self.body.try_send(BodyItem::End),
+            Err(mpsc::error::TrySendError::Full(_))
+        )
     }
 
     /// The request body is complete.
@@ -338,12 +403,19 @@ impl RelayRequest {
     /// The response head, once the relay has answered.
     #[napi]
     pub async fn response(&self) -> Result<ResponseHead> {
-        let mut head = self.response_head.clone();
-        let head = head
+        let mut response = self.response.clone();
+        let answer = response
             .wait_for(Option::is_some)
             .await
-            .map_err(|_| failed("the relay dropped the request"))?;
-        head.clone().ok_or_else(closed)
+            .map_err(|_| failed("the relay dropped the request"))?
+            .clone()
+            .ok_or_else(closed)?;
+        Ok(ResponseHead {
+            status: answer.status,
+            headers: answer.headers,
+            body: answer.body.map(|chunk| Buffer::from(Vec::from(chunk))),
+            ended: answer.ended,
+        })
     }
 
     /// The next chunk of the response body, or `null` at its end.
@@ -354,107 +426,209 @@ impl RelayRequest {
             return Ok(None);
         }
         match chunk.await {
-            Ok(Ok(chunk)) => Ok(chunk.map(|chunk| Buffer::from(chunk.to_vec()))),
+            Ok(Ok(chunk)) => Ok(chunk.map(|chunk| Buffer::from(Vec::from(chunk)))),
             Ok(Err(error)) => Err(failed(error)),
             Err(_) => Ok(None),
         }
     }
 }
 
-type ReadStream = oneshot::Sender<io::Result<Option<Bytes>>>;
-
-enum WriteStream {
-    Chunk(Bytes, oneshot::Sender<io::Result<()>>),
+enum HostBytes {
+    Chunk(Bytes),
     /// No more bytes from the host; the relay still may send.
-    End(oneshot::Sender<io::Result<()>>),
+    End,
 }
 
-async fn read_stream(
-    mut stream: ReadHalf<tokio::io::DuplexStream>,
-    mut commands: mpsc::Receiver<ReadStream>,
-) {
-    let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
-    while let Some(reply) = commands.recv().await {
-        let read = stream.read(&mut buffer).await.map(|count| {
-            (count != 0).then(|| Bytes::copy_from_slice(buffer.get(..count).unwrap_or_default()))
-        });
-        let done = !matches!(read, Ok(Some(_)));
-        let _ = reply.send(read);
-        if done {
-            break;
-        }
-    }
+/// The relay's read side of an upgrade stream: the chunks the host queued.
+struct FromHost {
+    chunks: mpsc::Receiver<HostBytes>,
+    current: Bytes,
+    ended: bool,
+    /// Resolves when the host closed the stream or dropped its handle.
+    closed: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
-async fn write_stream(
-    mut stream: WriteHalf<tokio::io::DuplexStream>,
-    mut commands: mpsc::Receiver<WriteStream>,
-) {
-    while let Some(command) = commands.recv().await {
-        match command {
-            WriteStream::Chunk(chunk, reply) => {
-                let written = stream.write_all(&chunk).await;
-                let failed = written.is_err();
-                let _ = reply.send(written);
-                if failed {
-                    break;
+impl AsyncRead for FromHost {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if !self.current.is_empty() {
+                let take = self.current.len().min(buffer.remaining());
+                buffer.put_slice(&self.current.split_to(take));
+                return Poll::Ready(Ok(()));
+            }
+            if self.ended {
+                return Poll::Ready(Ok(()));
+            }
+            match self.chunks.poll_recv(context) {
+                Poll::Ready(Some(HostBytes::Chunk(chunk))) => self.current = chunk,
+                Poll::Ready(Some(HostBytes::End) | None) => self.ended = true,
+                Poll::Pending => {
+                    // Checked only once the queue is empty, so what the host
+                    // wrote before closing is still read.
+                    if self.closed.as_mut().poll(context).is_pending() {
+                        return Poll::Pending;
+                    }
+                    self.ended = true;
                 }
             }
-            WriteStream::End(reply) => {
-                let _ = reply.send(stream.shutdown().await);
-                break;
-            }
         }
     }
-    // Dropping the half here closes the relay's read side.
+}
+
+/// Open a byte stream and hand the relay's end to `serve`.
+fn open_stream<F, S>(on_data: ThreadsafeFunction<Option<Buffer>>, serve: F) -> RelayStream
+where
+    F: FnOnce(tokio::io::Join<FromHost, tokio::io::WriteHalf<SimplexStream>>) -> S,
+    S: Future<Output = ()> + Send + 'static,
+{
+    let (writes, chunks) = mpsc::channel(WRITE_QUEUE_CHUNKS);
+    let (to_host, from_relay) = {
+        let (reader, writer) = tokio::io::simplex(STREAM_BUFFER_BYTES);
+        (writer, reader)
+    };
+    let (close, closed) = watch::channel(false);
+    let mut host_closed = closed.clone();
+    let relay = tokio::io::join(
+        FromHost {
+            chunks,
+            current: Bytes::new(),
+            ended: false,
+            closed: Box::pin(async move {
+                let _ = host_closed.wait_for(|closed| *closed).await;
+            }),
+        },
+        to_host,
+    );
+    // The future ends at the upgrade hand-off, not when the stream does:
+    // the upgraded socket lives on with its handler, so nothing here may
+    // close the host's half when it completes.
+    spawn(serve(relay));
+    let credits = Arc::new(Semaphore::new(READ_WINDOW_CHUNKS));
+    spawn(deliver(from_relay, on_data, Arc::clone(&credits), closed));
+    RelayStream {
+        writes,
+        credits,
+        close,
+    }
+}
+
+/// Push the relay's bytes to the host, at most `READ_WINDOW_CHUNKS`
+/// unacknowledged chunks ahead of it.
+async fn deliver(
+    mut stream: tokio::io::ReadHalf<SimplexStream>,
+    on_data: ThreadsafeFunction<Option<Buffer>>,
+    credits: Arc<Semaphore>,
+    mut closed: watch::Receiver<bool>,
+) {
+    // Resolves when the host closed the stream or dropped its handle;
+    // returning then drops the read half, which fails the relay's writes.
+    let closed = async move {
+        let _ = closed.wait_for(|closed| *closed).await;
+    };
+    tokio::pin!(closed);
+    let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
+    loop {
+        // Waiting for the host here, not after the read, lets the relay's
+        // bytes gather into one larger chunk meanwhile.
+        tokio::select! {
+            credit = credits.acquire() => match credit {
+                Ok(credit) => credit.forget(),
+                Err(_) => return,
+            },
+            () = &mut closed => return,
+        }
+        let read = tokio::select! {
+            read = stream.read(&mut buffer) => read,
+            () = &mut closed => return,
+        };
+        let (chunk, done) = match read {
+            Ok(0) => (Ok(None), true),
+            Ok(count) => (
+                Ok(Some(Buffer::from(
+                    buffer.get(..count).unwrap_or_default().to_vec(),
+                ))),
+                false,
+            ),
+            Err(error) => (Err(failed(error)), true),
+        };
+        // Non-blocking: this task never waits inside JavaScript's queue; the
+        // credits above are what bound it.
+        let _ = on_data.call(chunk, ThreadsafeFunctionCallMode::NonBlocking);
+        if done {
+            return;
+        }
+    }
 }
 
 /// One byte stream between the host and the relay.
 #[napi]
 pub struct RelayStream {
-    reads: mpsc::Sender<ReadStream>,
-    writes: mpsc::Sender<WriteStream>,
+    writes: mpsc::Sender<HostBytes>,
+    credits: Arc<Semaphore>,
+    close: watch::Sender<bool>,
 }
 
 #[napi]
 impl RelayStream {
-    /// Write bytes the host received.  Resolves when the relay has taken
-    /// them, which is the backpressure signal.
+    /// Queue bytes the host received without waiting.  `false` when the
+    /// queue is full, which is the backpressure signal: wait with `write`.
     #[napi]
-    pub async fn write(&self, chunk: Buffer) -> Result<()> {
-        let (reply, written) = oneshot::channel();
-        self.writes
-            .send(WriteStream::Chunk(Bytes::copy_from_slice(&chunk), reply))
-            .await
-            .map_err(|_| failed("the relay closed the stream"))?;
-        written
-            .await
-            .map_err(|_| failed("the relay closed the stream"))?
-            .map_err(failed)
+    pub fn try_write(&self, chunk: &[u8]) -> Result<bool> {
+        match self.writes.try_reserve() {
+            Ok(permit) => {
+                permit.send(HostBytes::Chunk(Bytes::copy_from_slice(chunk)));
+                Ok(true)
+            }
+            Err(mpsc::error::TrySendError::Full(())) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                Err(failed("the relay closed the stream"))
+            }
+        }
     }
 
-    /// The host's side is finished sending.
+    /// Queue bytes the host received.  Resolves when the relay had room for
+    /// them.
+    #[napi]
+    pub async fn write(&self, chunk: Buffer) -> Result<()> {
+        let mut closed = self.close.subscribe();
+        tokio::select! {
+            sent = self.writes.send(HostBytes::Chunk(Bytes::copy_from_slice(&chunk))) => {
+                sent.map_err(|_| failed("the relay closed the stream"))
+            }
+            // A relay that never reads must not hold a closed stream's
+            // writer forever.
+            _ = closed.wait_for(|closed| *closed) => Err(failed("the stream is closed")),
+        }
+    }
+
+    /// The host's side is finished sending; the relay still may send.
     #[napi]
     pub async fn end(&self) -> Result<()> {
-        let (reply, ended) = oneshot::channel();
-        if self.writes.send(WriteStream::End(reply)).await.is_err() {
-            return Ok(());
+        let mut closed = self.close.subscribe();
+        tokio::select! {
+            _ = self.writes.send(HostBytes::End) => {}
+            _ = closed.wait_for(|closed| *closed) => {}
         }
-        let _ = ended.await;
         Ok(())
     }
 
-    /// The next bytes from the relay, or `null` when it closed the stream.
+    /// The host took one delivered chunk: the relay may deliver another.
     #[napi]
-    pub async fn read(&self) -> Result<Option<Buffer>> {
-        let (reply, read) = oneshot::channel();
-        if self.reads.send(reply).await.is_err() {
-            return Ok(None);
+    pub fn ack(&self) {
+        // Never more than the window, whatever the host calls.
+        if self.credits.available_permits() < READ_WINDOW_CHUNKS {
+            self.credits.add_permits(1);
         }
-        match read.await {
-            Ok(Ok(chunk)) => Ok(chunk.map(|chunk| Buffer::from(chunk.to_vec()))),
-            Ok(Err(error)) => Err(failed(error)),
-            Err(_) => Ok(None),
-        }
+    }
+
+    /// The host's socket is gone: end both directions.  The relay reads what
+    /// was already queued, then the end of the stream, and its writes fail.
+    #[napi]
+    pub fn close(&self) {
+        self.close.send_replace(true);
     }
 }

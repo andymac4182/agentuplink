@@ -21,7 +21,11 @@ Node built-ins only. The load generator is a child process on the same machine, 
 
 One row per scenario: the median of the rounds, the lowest and highest round, and `serverCpu`, the server process's CPU time (all threads) per unit of work. Rounds are interleaved across scenarios. On a busy machine compare `serverCpu` first: it moves much less than wall-clock rates do. Compare two builds in the same session, alternating them, and treat a difference smaller than the min–max spread as noise.
 
-## Backpressure check
+## Checks
+
+Before the timings, an HTTP echo and WebSocket echoes at every frame-length encoding must return the bytes sent.
+
+### Backpressure check
 
 After the timings (or alone with `--only backpressure`) four writers run against a reader that never reads: a plain response and an upgraded stream with a consumer that stops reading, and a plain request and an upgraded stream the relay side never reads. Each offers 4 GiB. The check fails, with exit status 1, unless what was written stops growing and stays under 64 MiB, and the server's resident memory grows by less than 64 MiB.
 
