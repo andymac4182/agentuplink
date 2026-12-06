@@ -5278,7 +5278,8 @@ impl M2Actor {
                 return self.expire_stream(stream_id).await;
             }
         }
-        self.pending_output_bytes = self.pending_output_bytes.saturating_sub(pending_bytes);
+        // `pending_bytes` is buffered input, counted per stream; it was
+        // never part of `pending_output_bytes` (deferred output only).
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             stream.pending_bytes = 0;
         }
@@ -5614,6 +5615,11 @@ impl M2Actor {
         };
         // Refreshing accepts an invalidation; see `AuthLifecycle`.
         let _ = stream.auth.transition(AuthEvent::Invalidate);
+        // A filesystem provider reads this before every host call: it must
+        // see the authorization end where the runtime ends it.
+        if let Some(authority) = stream.fs_authority.as_ref() {
+            authority.invalidate();
+        }
         if stream.is_http() {
             stream.pending.clear();
             stream.pending_bytes = 0;
@@ -5800,7 +5806,7 @@ impl M2Actor {
         }
         if matches_operation {
             self.http_abort(cancel.stream_id, tunnel_protocol::reset_reason::CANCELLED);
-            let pending_bytes = {
+            {
                 let stream = self
                     .streams
                     .get_mut(&cancel.stream_id)
@@ -5814,11 +5820,8 @@ impl M2Actor {
                 stream.record_buffer.clear();
                 stream.record_expected = None;
                 stream.pending.clear();
-                let pending_bytes = stream.pending_bytes;
                 stream.pending_bytes = 0;
-                pending_bytes
-            };
-            self.pending_output_bytes = self.pending_output_bytes.saturating_sub(pending_bytes);
+            }
             self.emit_or_defer(PendingOutput {
                 stream_id: cancel.stream_id,
                 kind: FrameKind::Reset,
@@ -5869,6 +5872,7 @@ impl M2Actor {
                 "STREAM_FORGET changed while carrier barriers were pending".to_owned(),
             ));
         }
+        self.release_input_withheld_from_a_forgotten_stream(&forget);
         // The control and data sockets are independent. An owner can publish
         // a fully authenticated FORGET after it has observed the peer's
         // terminal/ACK while this connector has not yet observed the final ACK
@@ -5922,6 +5926,85 @@ impl M2Actor {
         self.queue_pending_forget_barriers(vec![stream_id])?;
         self.publish_status();
         Ok(())
+    }
+
+    /// Drop relay input still buffered behind an authorization challenge on
+    /// a stream whose `STREAM_FORGET` already proves both terminals (task
+    /// row E1-31).
+    ///
+    /// Input that arrives while a challenge is outstanding is buffered for
+    /// the confirmation.  The owner publishes `STREAM_FORGET` as soon as the
+    /// stream's own close makes it provable -- both terminals and the final
+    /// ACKs -- and an outstanding challenge is no part of that proof
+    /// (docs/protocol.md, "OPEN retry horizon").  So the FORGET can arrive
+    /// before the challenge's answer, or with none at all: a challenge that
+    /// reaches the owner after it reclaimed the stream is dropped.  Kept,
+    /// that input failed the FORGET as "adapter input debt" and one stream's
+    /// race ended the whole device session with a protocol error.  The
+    /// shape is an HTTP exchange whose response completed while its request
+    /// FIN, or unread request bytes and the FIN, waited behind a refresh.
+    ///
+    /// The buffer is not debt once the proof holds.  The check below is the
+    /// FORGET's own sequence validation, with only the owner's final ACK
+    /// allowed to be pending: the owner's terminal is received and marked
+    /// delivered in order, nothing sits in a reorder or ready set, and this
+    /// connector's own terminal is already sequenced.  The stream's outcome
+    /// is therefore already on the wire -- the complete response's FIN --
+    /// and no dispatch of the withheld input could
+    /// change it or reach the owner, which has declared the stream finished.
+    /// Nothing is dispatched: unconfirmed input is dropped, never delivered.
+    /// A FORGET that does not prove both terminals releases nothing and
+    /// stays the protocol error it is.
+    ///
+    /// The authorization is invalidated as it is when the relay answers
+    /// `stream closed` for the same close (`end_stream_the_relay_closed`),
+    /// so the two arrival orders leave the stream in the same state: no
+    /// lapse is counted, a late confirmation dispatches nothing, the
+    /// refresh and expiry passes leave the stream alone, and a handler
+    /// still reading the request is refused rather than handed a short
+    /// body as complete.  Sequence state is untouched: the frames were
+    /// marked delivered and acknowledged when they were buffered.
+    ///
+    /// Only an exchange that ended with its own FIN reaches this with input
+    /// buffered: a stream this connector reset has its authorization ended
+    /// and its buffer dropped at that RESET
+    /// (`end_authorization_at_own_reset`), as a relay RESET and an
+    /// invalidation already did.  A partly reassembled record is not
+    /// released here either: every RESET frees it when it is queued
+    /// (`emit_or_defer`), and a stream that ended with its own FIN while
+    /// holding part of a record would have reported a truncated request as
+    /// complete, so that state is left to fail closed.
+    fn release_input_withheld_from_a_forgotten_stream(
+        &mut self,
+        forget: &tunnel_protocol::rotation_control::StreamForget,
+    ) {
+        let Some(stream) = self.streams.get_mut(&forget.stream_id) else {
+            return;
+        };
+        if stream.pending.is_empty()
+            || stream.auth.confirmed()
+            || stream.operation_id != forget.operation_id
+            || Self::validate_owner_stream_forget_state_with(
+                &stream.sequence,
+                forget.direction,
+                &forget.final_state,
+                true,
+            )
+            .is_err()
+        {
+            return;
+        }
+        // Unconfirmed and refreshing accept an invalidation; an invalidated
+        // stream buffers nothing.  See `AuthLifecycle`.
+        let _ = stream.auth.transition(AuthEvent::Invalidate);
+        // A filesystem provider reads this before every host call: it must
+        // see the authorization end where the runtime ends it.
+        if let Some(authority) = stream.fs_authority.as_ref() {
+            authority.invalidate();
+        }
+        stream.peer_close_awaited = false;
+        stream.pending.clear();
+        stream.pending_bytes = 0;
     }
 
     /// Return whether a failed STREAM_FORGET proof can still become valid from
@@ -7549,6 +7632,7 @@ impl M2Actor {
                 stream.record_buffer.clear();
                 stream.record_expected = None;
             }
+            self.end_authorization_at_own_reset(stream_id);
             return self
                 .emit_or_defer(PendingOutput {
                     stream_id,
@@ -7562,6 +7646,40 @@ impl M2Actor {
             self.emit_payload(stream_id, response).await?;
         }
         Ok(())
+    }
+
+    /// End a stream's authorization because this connector is about to
+    /// reset the stream for a reason of its own -- a record over the limit,
+    /// a request truncated inside a record, a failed HTTP handler.
+    ///
+    /// Such a stream has nothing left to authorize: its outcome is the RESET
+    /// and nothing more is dispatched.  Left current, it was re-challenged
+    /// by the next refresh pass and the relay's remaining frames were
+    /// buffered behind that challenge; what the stream then counted depended
+    /// on which arrived first, the relay's `stream closed` answer (an
+    /// authorization lapse) or the owner's STREAM_FORGET (none) (task row
+    /// E1-31, review).  Invalidated here, uncounted, it is never
+    /// re-challenged, the relay's later frames are acknowledged and dropped
+    /// as for any invalidated stream, an answer to a challenge already in
+    /// flight changes nothing, and input already buffered behind such a
+    /// challenge is dropped with it.
+    ///
+    /// A RESET that answers the relay's own RESET does not come through
+    /// here: whether that one is a lapse is decided by the rule in
+    /// `stream_closed_refusal_lost_nothing`.
+    fn end_authorization_at_own_reset(&mut self, stream_id: u64) {
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
+            // An already invalidated authorization stays invalidated.
+            let _ = stream.auth.transition(AuthEvent::Invalidate);
+            // A filesystem provider reads this before every host call: it
+            // must see the authorization end where the runtime ends it.
+            if let Some(authority) = stream.fs_authority.as_ref() {
+                authority.invalidate();
+            }
+            stream.peer_close_awaited = false;
+            stream.pending.clear();
+            stream.pending_bytes = 0;
+        }
     }
 
     async fn dispatch_fin(&mut self, stream_id: u64) -> Result<(), ClientError> {
@@ -7598,6 +7716,7 @@ impl M2Actor {
             stream.input.transition(InputEvent::Fin);
         }
         if incomplete_record {
+            self.end_authorization_at_own_reset(stream_id);
             return self
                 .emit_or_defer(PendingOutput {
                     stream_id,
@@ -7665,6 +7784,15 @@ impl M2Actor {
             if !queue_reset_once(stream) {
                 return Ok(());
             }
+            // A RESET ends record reassembly.  Every RESET of a known stream
+            // is queued here, and each caller has already closed dispatch --
+            // the input is reset or the authorization invalidated -- so
+            // nothing refills the buffer.  Freed here, a partial record (up
+            // to one maximum-size record) is not held until the owner's
+            // STREAM_FORGET, which refuses a stream that still holds one
+            // (task row E1-31).
+            stream.record_buffer.clear();
+            stream.record_expected = None;
         }
         // A same-stream output already retained for the carrier must be sent
         // first.  Keeping the new output deferred preserves sequence order;
@@ -9484,10 +9612,8 @@ impl M2Actor {
             if let Some(authority) = stream.fs_authority.as_ref() {
                 authority.invalidate();
             }
-            let pending_bytes = stream.pending_bytes;
             stream.pending.clear();
             stream.pending_bytes = 0;
-            self.pending_output_bytes = self.pending_output_bytes.saturating_sub(pending_bytes);
         }
         self.emit_or_defer(PendingOutput {
             stream_id,
@@ -10017,8 +10143,10 @@ mod tests {
     use super::*;
     pub(super) mod c240_actor_loop;
     mod c240_queue_boundary;
+    mod e1_31_forget_behind_refresh;
     #[cfg(unix)]
     mod fs_report_retirement;
+    mod retained_output_accounting;
     use crate::test_hooks;
     use futures_util::{SinkExt, StreamExt};
     use std::sync::{Arc, atomic::AtomicBool};
@@ -10914,7 +11042,6 @@ mod tests {
         };
         stream.pending.push_back(BufferedInput::Data(vec![0x2a]));
         stream.pending_bytes = 1;
-        actor.pending_output_bytes = 1;
         actor.streams.insert(7, stream);
         actor.admission.apply(if frozen {
             AdmissionEvent::Freeze
@@ -13961,6 +14088,13 @@ mod tests {
         assert!(carrier_receiver.try_recv().is_err());
     }
 
+    /// A proven FORGET releases input buffered behind an unanswered
+    /// challenge (task row E1-31, `tests/e1_31_forget_behind_refresh.rs`).
+    /// Every other form is state nothing legitimate produces, and still
+    /// fails closed: input queued on a stream whose grant is confirmed,
+    /// which dispatches instead of buffering; a byte count with no input
+    /// behind it; and a partly reassembled record, which every RESET frees
+    /// when it is queued and a FIN never leaves behind.
     #[test]
     fn stream_forget_rejects_local_adapter_input_debt() {
         for debt in 0..4 {
@@ -13969,6 +14103,7 @@ mod tests {
             let (mut stream, final_state) = test_stream_with_owner_forget_proof(1);
             match debt {
                 0 => {
+                    stream.auth.transition(AuthEvent::Confirm).expect("confirm");
                     stream.pending.push_back(BufferedInput::Fin);
                     stream.pending_bytes = 1;
                 }
@@ -13990,7 +14125,11 @@ mod tests {
                     final_state,
                 })
                 .expect_err("local adapter debt must block physical reclamation");
-            assert!(matches!(error, ClientError::Protocol(_)));
+            assert!(
+                matches!(&error, ClientError::Protocol(message)
+                    if message == "STREAM_FORGET before local adapter input debt drained"),
+                "debt {debt}: {error:?}"
+            );
             assert!(actor.pending_forgets.is_empty());
             assert!(carrier_receiver.try_recv().is_err());
         }

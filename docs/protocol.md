@@ -282,6 +282,42 @@ Evidence that **contradicts** the proof -- a mismatched cursor, byte count,
 terminal or identity -- or an owner snapshot that is invalid in itself stays a
 non-retryable protocol error, before or after the window.
 
+An outstanding `AUTHORIZATION_CHALLENGE` is no part of the owner's proof. The
+owner publishes `STREAM_FORGET` once both terminals and the final ACKs are in
+place, whether or not it has answered the connector's latest challenge for
+that stream: the answer may follow the FORGET on control, and a challenge that
+reaches the owner after it reclaimed the stream is dropped unanswered. The
+connector buffers relay input that arrives while a challenge is outstanding,
+so the FORGET can find input still buffered: an HTTP exchange whose response
+completed while its request FIN (or unread request bytes and the FIN) waited
+behind a refresh. That input is not adapter debt once the FORGET's own
+sequence evidence holds -- the owner's terminal received and delivered in
+order, the connector's own terminal already sequenced, with only the owner's
+final ACK allowed to be outstanding -- because the stream's outcome is already
+on the wire and the owner has declared the stream finished. The connector then
+drops the buffered input undispatched, invalidates the stream's authorization
+without counting a lapse, and validates the FORGET as usual; it sends no
+further frame for the stream, and a late answer to the challenge changes
+nothing. A FORGET whose evidence does not prove both terminals releases
+nothing and remains a protocol error, as does any other undrained adapter
+input (task row E1-31; before this, the buffered input failed the proof and
+one stream's race ended the device session).
+
+A stream the connector resets for a reason of its own -- a record over the
+limit, a request truncated inside a record, a failed HTTP handler -- has
+nothing left to authorize. Its authorization ends at that RESET without
+counting a lapse: the connector sends no further challenge for it,
+acknowledges and drops the relay's later frames instead of buffering them, and
+ignores the answer to a challenge already in flight, so what the stream counts
+does not depend on whether that answer or the owner's `STREAM_FORGET` arrives
+first. Every RESET the connector queues also frees a partly reassembled record
+(a record of the maximum size spans two DATA frames, and a revocation or an
+expiry can land between them), so none is held until the FORGET. For a
+filesystem stream every one of these ends -- the connector's own RESET, the
+relay's `stream closed` answer, the FORGET-time release -- is published to the
+authority its provider reads before each host call at the same step, so no
+filesystem operation starts under an authorization the connector has ended.
+
 The connector also keeps a bounded monotonic record of reclaimed stream IDs,
 which covers the IDs it refused before journaling them: those can be above the
 watermark, since nothing was ever forgotten for them. That record is held as
