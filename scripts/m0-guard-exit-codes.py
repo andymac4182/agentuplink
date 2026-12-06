@@ -835,12 +835,28 @@ CASES: list[Case] = [
         [
             (
                 SUPERVISOR,
-                "            ReconnectClass::OwnerBusy => self\n",
-                "            ReconnectClass::OwnerBusy => true || self\n",
+                "                own_session || previous_process\n",
+                "                true || own_session || previous_process\n",
             )
         ],
         frozenset(
             {"supervisor::tests::owner_busy_is_retried_only_within_the_window_after_our_own_session"}
+        ),
+    ),
+    Case(
+        # The startup grace without its end (second E1 review, item 1): a
+        # second connector really competing for the device would be retried
+        # for ever instead of ending OWNER_BUSY after 60 s.
+        "the OWNER_BUSY startup grace ends",
+        [
+            (
+                SUPERVISOR,
+                "                        now.duration_since(started) < OWNER_BUSY_STARTUP_GRACE\n",
+                "                        true\n",
+            )
+        ],
+        frozenset(
+            {"supervisor::tests::owner_busy_is_retried_during_the_startup_grace_when_the_host_asks"}
         ),
     ),
     Case(
@@ -850,8 +866,8 @@ CASES: list[Case] = [
         [
             (
                 SUPERVISOR,
-                "                .is_some_and(|ended| now.duration_since(ended) < OWNER_BUSY_RECONNECT_WINDOW),",
-                "                .is_some_and(|_| true),",
+                "                    .is_some_and(|ended| now.duration_since(ended) < OWNER_BUSY_RECONNECT_WINDOW);",
+                "                    .is_some_and(|_| true);",
             )
         ],
         frozenset(
