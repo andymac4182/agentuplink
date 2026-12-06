@@ -34,7 +34,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
 };
@@ -52,6 +52,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, DuplexStream, ReadBuf},
     sync::{Semaphore, mpsc, oneshot, watch},
 };
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use tunnel_relay::{EmbeddedIngress, EmbeddedServeError, ServeConfig, startup};
 
@@ -114,11 +115,149 @@ pub fn init_logging() {
         .try_init();
 }
 
+/// How a relay came to be stopped.
+#[derive(Clone)]
+struct Stop {
+    /// The host asked (`shutdown()`, or it dropped the handle); otherwise the
+    /// relay stopped itself, because one of its tasks failed.
+    requested: bool,
+    /// Why it stopped itself, or what failed while it shut down.
+    error: Option<String>,
+}
+
+/// How the relay stopped: what `stopped()` resolves with.
+#[napi(object)]
+pub struct Stopped {
+    /// `"shutdown"`: the host shut it down.  `"failed"`: it stopped itself.
+    pub reason: String,
+    /// Why it stopped itself, or what failed during an ordered shutdown.
+    pub error: Option<String>,
+}
+
+/// What every handle to a relay knows about its life.  One task owns the
+/// relay itself; this is how the handles ask it to stop and learn that it
+/// has, for whatever reason.
+pub(crate) struct Life {
+    /// Cancelled by an ordered shutdown and by any relay task that fails.
+    cancel: CancellationToken,
+    ask: mpsc::Sender<()>,
+    asked: AtomicBool,
+    stop: watch::Receiver<Option<Stop>>,
+}
+
+impl Life {
+    /// Own a relay: shut it down with `shut_down` when a handle asks, when
+    /// every handle is gone, or when `cancel` says it stopped itself, and
+    /// keep how that went.
+    pub(crate) fn watch_over<F, S>(cancel: CancellationToken, shut_down: F) -> Self
+    where
+        F: FnOnce() -> S + Send + 'static,
+        S: Future<Output = std::result::Result<(), String>> + Send,
+    {
+        let (ask, mut asks) = mpsc::channel::<()>(1);
+        let (stopped, stop) = watch::channel(None);
+        let itself = cancel.clone();
+        spawn(async move {
+            let requested = tokio::select! {
+                _ = asks.recv() => true,
+                () = itself.cancelled() => false,
+            };
+            if !requested {
+                tracing::error!("embedded relay stopped itself; shutting down what is left of it");
+            }
+            let result = shut_down().await;
+            let error = match (requested, result) {
+                (true, Ok(())) => None,
+                (true, Err(error)) => {
+                    tracing::error!(%error, "embedded relay shutdown failed");
+                    Some(error)
+                }
+                (false, result) => {
+                    let error = result
+                        .err()
+                        .unwrap_or_else(|| "a relay task ended the relay".to_owned());
+                    tracing::error!(%error, "embedded relay stopped itself");
+                    Some(error)
+                }
+            };
+            stopped.send_replace(Some(Stop { requested, error }));
+        });
+        Self {
+            cancel,
+            ask,
+            asked: AtomicBool::new(false),
+            stop,
+        }
+    }
+
+    /// Nothing more may be routed into the relay: it is stopping or stopped.
+    pub(crate) fn stopping(&self) -> bool {
+        self.asked.load(Ordering::Relaxed)
+            || self.cancel.is_cancelled()
+            || self.stop.borrow().is_some()
+    }
+
+    async fn stop(&self) -> Option<Stop> {
+        let mut stop = self.stop.clone();
+        // A closed channel still holds what the owning task last sent.
+        let _ = stop.wait_for(Option::is_some).await;
+        stop.borrow().clone()
+    }
+
+    pub(crate) async fn stopped(&self) -> Stopped {
+        match self.stop().await {
+            Some(Stop {
+                requested: true,
+                error,
+            }) => Stopped {
+                reason: "shutdown".to_owned(),
+                error,
+            },
+            Some(Stop {
+                requested: false,
+                error,
+            }) => Stopped {
+                reason: "failed".to_owned(),
+                error,
+            },
+            // The owning task is gone without a word: the runtime ended.
+            None => Stopped {
+                reason: "failed".to_owned(),
+                error: Some("the relay's runtime ended".to_owned()),
+            },
+        }
+    }
+
+    pub(crate) async fn shutdown(&self) -> Result<()> {
+        self.asked.store(true, Ordering::Relaxed);
+        // Full or closed: it has been asked already, or has stopped.
+        let _ = self.ask.try_send(());
+        match self.stop().await {
+            Some(Stop {
+                requested: true,
+                error: None,
+            })
+            | None => Ok(()),
+            Some(Stop {
+                requested: true,
+                error: Some(error),
+            }) => Err(failed(format!("the relay's shutdown failed: {error}"))),
+            Some(Stop {
+                requested: false,
+                error,
+            }) => Err(failed(format!(
+                "the relay had already stopped itself: {}",
+                error.unwrap_or_default()
+            ))),
+        }
+    }
+}
+
 /// A running embedded relay.
 #[napi]
 pub struct Relay {
     ingress: EmbeddedIngress,
-    shutdown: mpsc::Sender<oneshot::Sender<std::result::Result<(), String>>>,
+    life: Life,
 }
 
 /// Start a cluster relay with no public listener from a `ServeConfig` file
@@ -136,25 +275,10 @@ pub async fn start_relay(config_path: String) -> Result<Relay> {
         .embedded()
         .cloned()
         .ok_or_else(|| failed("the relay started without an embedded ingress"))?;
-    let stopped = relay.shutdown_token();
-    let (shutdown, mut requests) = mpsc::channel::<oneshot::Sender<_>>(1);
-    // The task that owns the relay: it shuts it down in order when asked, or
-    // when the handle is dropped, or when a relay task failed.
-    tokio::spawn(async move {
-        let reply = tokio::select! {
-            request = requests.recv() => request,
-            () = stopped.cancelled() => None,
-        };
-        let result = relay.shutdown().await.map_err(|error| error.to_string());
-        if let Some(reply) = reply {
-            let _ = reply.send(result);
-        }
-        // A caller that asked after the relay had already stopped itself.
-        while let Some(reply) = requests.recv().await {
-            let _ = reply.send(Ok(()));
-        }
+    let life = Life::watch_over(relay.shutdown_token(), move || async move {
+        relay.shutdown().await.map_err(|error| error.to_string())
     });
-    Ok(Relay { ingress, shutdown })
+    Ok(Relay { ingress, life })
 }
 
 /// The head of a plain request the host received.
@@ -195,6 +319,9 @@ impl Relay {
     /// response head and body are pulled from the returned handle.
     #[napi]
     pub fn request(&self, head: RequestHead) -> RelayRequest {
+        if self.life.stopping() {
+            return refused_request();
+        }
         open_request(self.ingress.router(), &head)
     }
 
@@ -215,18 +342,18 @@ impl Relay {
     }
 
     /// Shut the relay down in order: stop admitting, close sessions, release
-    /// ownership leases.  Resolves when everything is joined.
+    /// ownership leases.  Resolves when everything is joined; calling it
+    /// again gives the same answer.  Rejects if the shutdown failed, and if
+    /// the relay had already stopped itself, with why.
     #[napi]
     pub async fn shutdown(&self) -> Result<()> {
-        let (reply, result) = oneshot::channel();
-        // A closed channel means the owning task already finished.
-        if self.shutdown.send(reply).await.is_err() {
-            return Ok(());
-        }
-        match result.await {
-            Ok(Ok(())) | Err(_) => Ok(()),
-            Ok(Err(error)) => Err(failed(error)),
-        }
+        self.life.shutdown().await
+    }
+
+    /// Resolves when the relay has stopped, for any reason, with the reason.
+    #[napi]
+    pub async fn stopped(&self) -> Stopped {
+        self.life.stopped().await
     }
 }
 
@@ -236,6 +363,13 @@ const BAD_REQUEST_BODY: &str = concat!(
     r#"{"code":"BAD_REQUEST","execution":"not_dispatched","#,
     r#""message":"the request target, method or a header is not valid"}"#
 );
+
+/// The answer to a plain request handed to a relay that is stopping or has
+/// stopped: the router is not called.
+pub(crate) fn refused_request() -> RelayRequest {
+    let retry_after = REFUSAL_RETRY_AFTER_SECONDS.to_string();
+    answered(503, &[("retry-after", &retry_after)], RELAY_STOPPED_BODY)
+}
 
 /// A request the relay never sees, already answered.  Its body is refused,
 /// so the host discards what the consumer still sends.

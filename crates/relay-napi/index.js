@@ -216,9 +216,30 @@ class EmbeddedRelay {
     })
   }
 
-  /** Shut the relay down in order. */
+  /**
+   * Shut the relay down in order: it stops admitting, closes sessions and
+   * releases its ownership leases.  Resolves when that is done; calling it
+   * again, or after the relay stopped, gives the same answer and is safe.
+   * Rejects if the shutdown failed, and if the relay had already stopped
+   * itself, with the reason.  From the call on, requests and upgrades are
+   * answered 503.
+   */
   shutdown() {
     return this.relay.shutdown()
+  }
+
+  /**
+   * Resolves when the relay has stopped, for any reason, and never rejects:
+   * `{ reason: 'shutdown' }` after `shutdown()` (with `error` if it failed),
+   * or `{ reason: 'failed', error }` when the relay stopped itself because
+   * one of its tasks failed.  A relay that stopped itself does not come back:
+   * exit and let the process manager start a new one.
+   */
+  get stopped() {
+    if (!this.stopping) {
+      this.stopping = this.relay.stopped().then(({ reason, error }) => (error == null ? { reason } : { reason, error }))
+    }
+    return this.stopping
   }
 }
 

@@ -30,7 +30,10 @@ use napi_derive::napi;
 use tokio_util::sync::CancellationToken;
 use tunnel_transport::ListenerTimeouts;
 
-use crate::{Refusal, RelayRequest, RelayStream, RequestHead, open_request, open_stream};
+use crate::{
+    Life, Refusal, RelayRequest, RelayStream, RequestHead, Stopped, open_request, open_stream,
+    refused_request,
+};
 
 /// The largest tunnel frame: what a device data socket carries per message.
 const FRAME_BYTES: usize = 64 + 64 * 1024;
@@ -211,17 +214,32 @@ fn router() -> Router {
 pub struct BenchRelay {
     router: Router,
     cancel: CancellationToken,
+    life: Life,
     /// 0: serve; 1: refuse streams as at the connection limit; 2: as when
     /// shutting down.
     refuse: std::sync::atomic::AtomicU8,
+    /// Why the stand-in "failed", when `stopItself` said so.
+    failure: std::sync::Arc<std::sync::OnceLock<String>>,
 }
 
 #[napi]
 pub fn start_bench_relay() -> BenchRelay {
+    let cancel = CancellationToken::new();
+    let failure = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let life = Life::watch_over(cancel.clone(), {
+        let cancel = cancel.clone();
+        let failure = std::sync::Arc::clone(&failure);
+        move || async move {
+            cancel.cancel();
+            failure.get().cloned().map_or(Ok(()), Err)
+        }
+    });
     BenchRelay {
         router: router(),
-        cancel: CancellationToken::new(),
+        cancel,
+        life,
         refuse: std::sync::atomic::AtomicU8::new(0),
+        failure,
     }
 }
 
@@ -243,6 +261,9 @@ pub fn bench_counters() -> Vec<f64> {
 impl BenchRelay {
     #[napi]
     pub fn request(&self, head: RequestHead) -> RelayRequest {
+        if self.life.stopping() {
+            return refused_request();
+        }
         open_request(self.router.clone(), &head)
     }
 
@@ -250,7 +271,11 @@ impl BenchRelay {
     pub fn connect(&self, on_data: ThreadsafeFunction<Option<Buffer>>) -> RelayStream {
         let router = self.router.clone();
         let cancel = self.cancel.child_token();
-        let refuse = self.refuse.load(Ordering::Relaxed);
+        let refuse = if self.life.stopping() {
+            2
+        } else {
+            self.refuse.load(Ordering::Relaxed)
+        };
         open_stream(on_data, move |relay| async move {
             match refuse {
                 0 => {}
@@ -285,15 +310,21 @@ impl BenchRelay {
         self.refuse.store(refuse, Ordering::Relaxed);
     }
 
-    /// What a failing relay task does: cancel the relay from inside.
+    /// What a failing relay task does: cancel the relay from inside.  The
+    /// reason is what the relay's own shutdown then reports.
     #[napi]
-    pub fn stop_itself(&self, _reason: String) {
+    pub fn stop_itself(&self, reason: String) {
+        let _ = self.failure.set(reason);
         self.cancel.cancel();
     }
 
     #[napi]
     pub async fn shutdown(&self) -> Result<()> {
-        self.cancel.cancel();
-        Ok(())
+        self.life.shutdown().await
+    }
+
+    #[napi]
+    pub async fn stopped(&self) -> Stopped {
+        self.life.stopped().await
     }
 }
