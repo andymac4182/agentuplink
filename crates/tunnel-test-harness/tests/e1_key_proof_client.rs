@@ -574,10 +574,7 @@ where
         // Relay to device: never delayed, only read for the relay's answers.
         let mut parser = WireParser::default();
         let mut buffer = vec![0_u8; 16 * 1024];
-        loop {
-            let Ok(read) = from_relay.read(&mut buffer).await else {
-                break;
-            };
+        while let Ok(read) = from_relay.read(&mut buffer).await {
             if read == 0 {
                 break;
             }
