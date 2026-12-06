@@ -7,6 +7,18 @@
 //! bounded authenticated probe, and a non-zero amount of peer capacity is
 //! available.  It deliberately stores only bounded state and never exposes
 //! endpoint or certificate details through its status snapshot.
+//!
+//! One required route may be satisfied without a successful probe (task row
+//! E1-14): a route whose authenticated probe failed as unreachable **and**
+//! whose relay liveness beacon the shared authority reported absent on
+//! [`ABSENT_PEER_CONFIRMATIONS`] consecutive refresh passes is
+//! [`PeerProbeState::Absent`].  An absent peer is excused from the readiness
+//! gate while that observation is fresh; it is never routable, carries no
+//! reachability proof and no capacity, and any other observation -- a beacon
+//! that is present, a beacon read that failed, a capacity or identity
+//! failure -- leaves or keeps the route unready exactly as before.  The
+//! excuse changes availability only: signed membership, the pin set and what
+//! is trusted are untouched.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -46,6 +58,13 @@ pub const DEFAULT_PEER_PROBE_TTL: Duration = Duration::from_secs(15);
 /// sends periodic unrelated bytes cannot keep readiness admission alive.
 pub const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Consecutive refresh passes that must each find a required route's probe
+/// unreachable and its relay liveness beacon absent before the route is
+/// excused as [`PeerProbeState::Absent`] (task row E1-14).  One pass is never
+/// enough, so a single read cannot excuse a peer; the passes are independent
+/// reads of the shared authority.
+pub const ABSENT_PEER_CONFIRMATIONS: u8 = 2;
+
 /// Revision of the currently installed verified route and pin set.
 pub type PeerReadinessRevision = u64;
 
@@ -71,6 +90,13 @@ pub enum PeerProbeState {
     Unreachable,
     /// The route could not obtain bounded transport capacity.
     CapacityExhausted,
+    /// The route's probe failed as unreachable and the shared authority
+    /// reported the peer's liveness beacon absent on
+    /// [`ABSENT_PEER_CONFIRMATIONS`] consecutive passes (task row E1-14).
+    /// The peer process is gone as far as shared evidence can tell.  The
+    /// route is excused from the readiness gate while the observation is
+    /// fresh; it is not reachable, not routable, and holds no proof.
+    Absent,
 }
 
 /// Redacted state for one uniquely identified signed peer route.
@@ -244,6 +270,11 @@ pub struct PeerReadinessSnapshot {
     pub required_capacity: usize,
     /// Monotonic revision of the installed route and pin set.
     pub revision: PeerReadinessRevision,
+    /// Number of required routes currently excused as absent: state
+    /// [`PeerProbeState::Absent`] with a fresh absence observation.  These
+    /// are counted in `required_routes` and never in `reachable_routes` or
+    /// `capacity_ready_routes`.
+    pub excused_routes: usize,
 }
 
 /// Bounded readiness errors.  They do not include endpoints, pins, payloads,
@@ -307,6 +338,32 @@ struct RequiredRoute {
     /// How many of those marks this table already reflects.  A route whose
     /// two counts differ reads unreachable until the owner folds the rest.
     marks_folded: u64,
+    /// Consecutive passes that found the probe unreachable and the liveness
+    /// beacon absent, capped at [`ABSENT_PEER_CONFIRMATIONS`].  Any other
+    /// published probe outcome resets it.
+    absence_confirmations: u8,
+    /// When the route was last confirmed absent.  Set only in
+    /// [`PeerProbeState::Absent`]; its freshness is measured at read time
+    /// against the probe freshness bound.
+    last_absence: Option<Instant>,
+}
+
+impl RequiredRoute {
+    /// Drop every absence observation.  Called whenever the route leaves, or
+    /// fails to reach, [`PeerProbeState::Absent`] by any observation other
+    /// than another confirmed absence.
+    fn clear_absence(&mut self) {
+        self.absence_confirmations = 0;
+        self.last_absence = None;
+    }
+
+    /// Whether this route is excused as absent right now.
+    fn excused(&self, freshness: Duration) -> bool {
+        self.state == PeerProbeState::Absent
+            && self
+                .last_absence
+                .is_some_and(|last_absence| last_absence.elapsed() <= freshness)
+    }
 }
 
 /// Table-wide withdrawals issued so far.  Each is raised synchronously by
@@ -393,6 +450,12 @@ enum RouteTableChange {
         probe: PeerProbeState,
         proven_spki: Option<String>,
     },
+    /// One refresh pass found the route's probe unreachable and its relay
+    /// liveness beacon absent.  `revision` as for `RecordProbe`.
+    RecordAbsence {
+        revision: Option<PeerReadinessRevision>,
+        target: PeerRouteTarget,
+    },
     SetRouteCapacity {
         revision: Option<PeerReadinessRevision>,
         target: PeerRouteTarget,
@@ -440,7 +503,15 @@ impl RouteTable {
         for (route, marks) in self.routes.values_mut().zip(&issued.marks) {
             if route.marks_folded != *marks {
                 route.marks_folded = *marks;
-                route.state = PeerProbeState::Unreachable;
+                // A failed open is exactly what an absent peer produces, so
+                // it is no evidence against the absence and does not end the
+                // excuse: the route already holds no proof and no capacity,
+                // and only the refresh pass -- which re-reads the beacon --
+                // decides whether it stays excused.  Every other state reads
+                // unreachable, as before.
+                if route.state != PeerProbeState::Absent {
+                    route.state = PeerProbeState::Unreachable;
+                }
                 route.available_capacity = None;
                 route.proven_spki = None;
             }
@@ -456,6 +527,7 @@ impl RouteTable {
                 route.last_probe = None;
                 route.available_capacity = None;
                 route.proven_spki = None;
+                route.clear_absence();
             }
         }
         if issued.withdrawals.capacity_clears != self.folded.capacity_clears {
@@ -516,6 +588,15 @@ impl RouteTable {
                         // success was issued; the mark stands.
                         published = false;
                     } else {
+                        // `Absent` is reached only through `RecordAbsence`,
+                        // which counts confirmations; a caller that names it
+                        // here has no beacon evidence and records the plain
+                        // failure instead.
+                        let probe = if probe == PeerProbeState::Absent {
+                            PeerProbeState::Unreachable
+                        } else {
+                            probe
+                        };
                         required.state = probe;
                         required.proven_spki =
                             proven_spki.filter(|_| probe == PeerProbeState::Reachable);
@@ -524,8 +605,45 @@ impl RouteTable {
                         required.available_capacity = match probe {
                             PeerProbeState::Reachable => Some(1),
                             PeerProbeState::CapacityExhausted => Some(0),
-                            PeerProbeState::Pending | PeerProbeState::Unreachable => None,
+                            PeerProbeState::Pending
+                            | PeerProbeState::Unreachable
+                            | PeerProbeState::Absent => None,
                         };
+                        // Any published outcome other than another confirmed
+                        // absence restarts the confirmation run: a beacon
+                        // that is present again, a failed beacon read and a
+                        // successful probe all arrive here.
+                        required.clear_absence();
+                    }
+                }
+            }
+            RouteTableChange::RecordAbsence { revision, target } => {
+                // Fenced by revision, trust and probe resets exactly as a
+                // probe result is.  It is not fenced by the route's failure
+                // marks: a failed open agrees with an absence, so a mark
+                // issued after this observation does not contradict it.
+                if revision.is_some_and(|revision| revision != self.revision)
+                    || seen.trust != self.folded.trust
+                    || seen.probe_resets != self.folded.probe_resets
+                {
+                    published = false;
+                } else {
+                    let required = self.required_route_mut(&target)?;
+                    required.absence_confirmations = required
+                        .absence_confirmations
+                        .saturating_add(1)
+                        .min(ABSENT_PEER_CONFIRMATIONS);
+                    // An absent or unreachable route carries no proof, no
+                    // successful probe and no capacity.
+                    required.proven_spki = None;
+                    required.last_probe = None;
+                    required.available_capacity = None;
+                    if required.absence_confirmations >= ABSENT_PEER_CONFIRMATIONS {
+                        required.state = PeerProbeState::Absent;
+                        required.last_absence = Some(Instant::now());
+                    } else {
+                        required.state = PeerProbeState::Unreachable;
+                        required.last_absence = None;
                     }
                 }
             }
@@ -552,6 +670,7 @@ impl RouteTable {
                         required.available_capacity = Some(available_capacity);
                         if available_capacity < required_capacity {
                             required.state = PeerProbeState::CapacityExhausted;
+                            required.clear_absence();
                         }
                     }
                 }
@@ -605,6 +724,12 @@ impl RouteTable {
             let last_probe = previous.and_then(|previous| previous.last_probe);
             let available_capacity = previous.and_then(|previous| previous.available_capacity);
             let proven_spki = previous.and_then(|previous| previous.proven_spki.clone());
+            // Absence evidence follows the same rule as probe evidence: it
+            // is kept only while the pin set is unchanged (an absent route
+            // holds no proof, so any pin change restarts its confirmations).
+            let absence_confirmations =
+                previous.map_or(0, |previous| previous.absence_confirmations);
+            let last_absence = previous.and_then(|previous| previous.last_absence);
             next.entry(key).or_insert(RequiredRoute {
                 target,
                 state: route_state,
@@ -613,6 +738,8 @@ impl RouteTable {
                 proven_spki,
                 marks,
                 marks_folded,
+                absence_confirmations,
+                last_absence,
             });
         }
         self.routes = next;
@@ -624,16 +751,22 @@ impl RouteTable {
     /// freshness is measured here, at read time, against the stored
     /// monotonic instants, so a stale probe withdraws readiness without any
     /// owner-task tick.
+    ///
+    /// A route excused as absent (task row E1-14) satisfies the gate without
+    /// a probe or per-route capacity, under the same freshness rule: a stale
+    /// absence observation withdraws readiness just as a stale probe does.
+    /// This relay's own capacity floor below is required either way.
     fn routes_ready(&self) -> bool {
         self.routes_known
             && self.routes.values().all(|route| {
-                route.state == PeerProbeState::Reachable
-                    && route
-                        .last_probe
-                        .is_some_and(|last_probe| last_probe.elapsed() <= self.probe_ttl)
-                    && route
-                        .available_capacity
-                        .is_some_and(|available| available >= self.required_capacity)
+                route.excused(self.probe_ttl)
+                    || (route.state == PeerProbeState::Reachable
+                        && route
+                            .last_probe
+                            .is_some_and(|last_probe| last_probe.elapsed() <= self.probe_ttl)
+                        && route
+                            .available_capacity
+                            .is_some_and(|available| available >= self.required_capacity))
             })
             && self
                 .available_capacity
@@ -1066,6 +1199,32 @@ impl PeerReadiness {
         .map(|applied| applied.published)
     }
 
+    /// Record that one refresh pass found `target`'s probe unreachable and
+    /// its relay liveness beacon absent (task row E1-14).
+    ///
+    /// The caller must have completed an authenticated probe that failed
+    /// without any answer from the peer, and then a **successful** read of
+    /// the shared authority that found no beacon.  After
+    /// [`ABSENT_PEER_CONFIRMATIONS`] consecutive such passes the route is
+    /// [`PeerProbeState::Absent`]; before that it reads unreachable.  Any
+    /// other observation is recorded with [`Self::record_probe_at`], which
+    /// restarts the count.  `false` means the result was stale and ignored.
+    pub async fn record_absence_at(
+        &self,
+        revision: PeerReadinessRevision,
+        target: &PeerRouteTarget,
+    ) -> Result<bool, PeerReadinessError> {
+        self.change(
+            RouteTableChange::RecordAbsence {
+                revision: Some(revision),
+                target: target.clone(),
+            },
+            Some(target),
+        )
+        .await
+        .map(|applied| applied.published)
+    }
+
     /// Return the current route-set revision.
     #[must_use]
     pub fn current_revision(&self) -> PeerReadinessRevision {
@@ -1189,6 +1348,11 @@ impl PeerReadiness {
             available_capacity: table.available_capacity,
             required_capacity: table.required_capacity,
             revision: table.revision,
+            excused_routes: table
+                .routes
+                .values()
+                .filter(|route| route.excused(table.probe_ttl))
+                .count(),
         }
     }
 
@@ -1864,5 +2028,480 @@ mod tests {
             readiness.is_ready(),
             "a mark issued before the success erased it"
         );
+    }
+
+    // ---- E1-14: a peer that shared evidence says is gone is excused ----
+
+    /// A relay with two required routes, both proven reachable.
+    async fn ready_with_two_routes(
+        probe_ttl: Duration,
+    ) -> (PeerReadiness, PeerRouteTarget, PeerRouteTarget) {
+        let readiness = PeerReadiness::new_with_probe_ttl(1, probe_ttl).expect("capacity floor");
+        readiness.set_listener_state(PeerListenerState::Bound);
+        readiness.set_available_capacity(1).await;
+        let alive = target("peer-a", "a");
+        let dead = target("peer-bb", "b");
+        let revision = readiness
+            .replace_required_routes_with_revision([alive.clone(), dead.clone()])
+            .await
+            .expect("route set");
+        for route in [&alive, &dead] {
+            readiness
+                .record_probe_at(revision, route, PeerProbeState::Reachable)
+                .await
+                .expect("probe");
+        }
+        assert!(readiness.is_ready(), "control: ready with both reachable");
+        assert_eq!(readiness.snapshot().excused_routes, 0);
+        (readiness, alive, dead)
+    }
+
+    fn state_of(readiness: &PeerReadiness, node_id: &str) -> PeerProbeState {
+        readiness
+            .route_readiness(node_id)
+            .map(|route| route.state)
+            .expect("route state")
+    }
+
+    /// One refresh pass as the runtime performs it: a fresh revision, the
+    /// live peer proven again, and `dead` recorded by `record`.
+    async fn pass_with_absent_beacon(
+        readiness: &PeerReadiness,
+        alive: &PeerRouteTarget,
+        dead: &PeerRouteTarget,
+    ) {
+        let revision = readiness
+            .replace_required_routes_with_revision([alive.clone(), dead.clone()])
+            .await
+            .expect("pass revision");
+        readiness
+            .record_probe_at(revision, alive, PeerProbeState::Reachable)
+            .await
+            .expect("live probe");
+        assert!(
+            readiness
+                .record_absence_at(revision, dead)
+                .await
+                .expect("absence"),
+            "control: the absence observation was published"
+        );
+    }
+
+    async fn pass_with_probe(
+        readiness: &PeerReadiness,
+        alive: &PeerRouteTarget,
+        dead: &PeerRouteTarget,
+        probe: PeerProbeState,
+    ) {
+        let revision = readiness
+            .replace_required_routes_with_revision([alive.clone(), dead.clone()])
+            .await
+            .expect("pass revision");
+        readiness
+            .record_probe_at(revision, alive, PeerProbeState::Reachable)
+            .await
+            .expect("live probe");
+        readiness
+            .record_probe_at(revision, dead, probe)
+            .await
+            .expect("dead probe");
+    }
+
+    /// One confirmation is never enough; the second consecutive one excuses
+    /// the route, and the relay is ready again with the peer still gone.
+    #[tokio::test]
+    async fn e1_14_one_absent_confirmation_is_not_enough_and_two_excuse_the_route() {
+        let (readiness, alive, dead) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        // The dead peer's probe fails with its beacon still present.
+        pass_with_probe(&readiness, &alive, &dead, PeerProbeState::Unreachable).await;
+        assert!(!readiness.is_ready(), "control: an unreachable route gates");
+
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Unreachable);
+        assert!(
+            !readiness.is_ready(),
+            "a single absent-beacon pass excused the peer"
+        );
+        assert_eq!(readiness.snapshot().excused_routes, 0);
+
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Absent);
+        assert!(
+            readiness.is_ready(),
+            "two consecutive absent-beacon passes did not excuse the peer"
+        );
+        let snapshot = readiness.snapshot();
+        assert_eq!(snapshot.required_routes, 2);
+        assert_eq!(
+            snapshot.reachable_routes, 1,
+            "an absent route is not reachable"
+        );
+        assert_eq!(snapshot.capacity_ready_routes, 1, "nor capacity-ready");
+        assert_eq!(snapshot.excused_routes, 1);
+        assert!(!route_carries_any_proof(&readiness, "peer-bb"));
+        // A third pass keeps it excused and refreshes the observation.
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert!(readiness.is_ready());
+    }
+
+    fn route_carries_any_proof(readiness: &PeerReadiness, node_id: &str) -> bool {
+        readiness
+            .current_table()
+            .routes
+            .values()
+            .filter(|route| route.target.node_id() == node_id)
+            .any(|route| {
+                route.proven_spki.is_some()
+                    || route.last_probe.is_some()
+                    || route.available_capacity.is_some()
+            })
+    }
+
+    /// The two confirmations must be consecutive: a present beacon or a
+    /// failed read between them (both arrive as a plain unreachable result)
+    /// restarts the count.
+    #[tokio::test]
+    async fn e1_14_a_present_beacon_or_failed_read_restarts_the_confirmations() {
+        let (readiness, alive, dead) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        // Beacon present, or the beacon read failed: not excused, count reset.
+        pass_with_probe(&readiness, &alive, &dead, PeerProbeState::Unreachable).await;
+        assert!(!readiness.is_ready());
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Unreachable);
+        assert!(
+            !readiness.is_ready(),
+            "non-consecutive absent passes excused the peer"
+        );
+        // Any number of passes with the beacon present never excuses.
+        for _ in 0..4 {
+            pass_with_probe(&readiness, &alive, &dead, PeerProbeState::Unreachable).await;
+            assert!(!readiness.is_ready(), "a live beacon excused the peer");
+            assert_eq!(readiness.snapshot().excused_routes, 0);
+        }
+    }
+
+    /// A beacon that reappears while the probe still fails withdraws the
+    /// excuse at once: the peer is alive, so the fault is here or on the path.
+    #[tokio::test]
+    async fn e1_14_a_reappearing_beacon_withdraws_the_excuse_at_once() {
+        let (readiness, alive, dead) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert!(readiness.is_ready(), "control: excused");
+
+        pass_with_probe(&readiness, &alive, &dead, PeerProbeState::Unreachable).await;
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Unreachable);
+        assert!(
+            !readiness.is_ready(),
+            "a present beacon left an unreachable peer excused"
+        );
+        // And the excuse needs two fresh confirmations again.
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert!(!readiness.is_ready());
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert!(readiness.is_ready());
+    }
+
+    /// A successful probe makes an excused route reachable again in the
+    /// ordinary way, with its proof.
+    #[tokio::test]
+    async fn e1_14_a_successful_probe_restores_an_absent_route_to_reachable() {
+        let (readiness, alive, dead) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Absent);
+
+        let revision = readiness
+            .replace_required_routes_with_revision([alive.clone(), dead.clone()])
+            .await
+            .expect("pass revision");
+        readiness
+            .record_probe_at(revision, &alive, PeerProbeState::Reachable)
+            .await
+            .expect("live probe");
+        assert!(
+            readiness
+                .record_probe_proven_at(revision, &dead, "b")
+                .await
+                .expect("returned peer probe")
+        );
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Reachable);
+        assert!(readiness.is_ready());
+        let snapshot = readiness.snapshot();
+        assert_eq!(snapshot.reachable_routes, 2);
+        assert_eq!(snapshot.excused_routes, 0);
+        // If it fails again the confirmations start from zero.
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert!(!readiness.is_ready());
+    }
+
+    /// A stale absence observation withdraws readiness at read time, with no
+    /// owner-task tick, exactly as a stale probe does.
+    #[tokio::test]
+    async fn e1_14_a_stale_absence_withdraws_readiness_without_a_tick() {
+        let (readiness, alive, dead) = ready_with_two_routes(Duration::from_millis(250)).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert!(readiness.is_ready(), "control: excused while fresh");
+        std::thread::sleep(Duration::from_millis(120));
+        // Keep the live route fresh so only the absence can be what lapses.
+        readiness
+            .record_probe(&alive, PeerProbeState::Reachable)
+            .await
+            .expect("live probe stays fresh");
+        assert!(readiness.is_ready(), "control: still inside the bound");
+        std::thread::sleep(Duration::from_millis(180));
+        readiness
+            .record_probe(&alive, PeerProbeState::Reachable)
+            .await
+            .expect("live probe stays fresh");
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Absent);
+        assert!(
+            !readiness.is_ready(),
+            "a stale absence observation kept the relay ready"
+        );
+        assert_eq!(
+            readiness.snapshot().excused_routes,
+            0,
+            "a stale absence is not counted as excused"
+        );
+    }
+
+    /// Capacity exhaustion and a pending probe are never excused, whatever
+    /// came before: they are recorded as probe results and restart the count.
+    #[tokio::test]
+    async fn e1_14_capacity_exhaustion_and_pending_are_never_excused() {
+        let (readiness, alive, dead) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        pass_with_probe(&readiness, &alive, &dead, PeerProbeState::CapacityExhausted).await;
+        assert_eq!(
+            state_of(&readiness, "peer-bb"),
+            PeerProbeState::CapacityExhausted
+        );
+        assert!(!readiness.is_ready());
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert!(
+            !readiness.is_ready(),
+            "capacity exhaustion did not restart the confirmations"
+        );
+
+        // A route-capacity failure on an excused route ends the excuse.
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert!(readiness.is_ready(), "control: excused");
+        readiness
+            .set_route_capacity(&dead, 0)
+            .await
+            .expect("route capacity");
+        assert_eq!(
+            state_of(&readiness, "peer-bb"),
+            PeerProbeState::CapacityExhausted
+        );
+        assert!(!readiness.is_ready());
+
+        // A probe reset (this relay's own prerequisites were lost) returns an
+        // excused route to pending and forgets every confirmation.
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert!(readiness.is_ready(), "control: excused");
+        readiness.reset_route_probes().await;
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Pending);
+        assert!(!readiness.is_ready());
+        readiness.set_available_capacity(1).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Unreachable);
+        assert!(
+            !readiness.is_ready(),
+            "a probe reset kept an earlier absence confirmation"
+        );
+
+        // A caller cannot name `Absent` as a probe result to skip the count.
+        let (readiness, _alive, dead) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        readiness
+            .record_probe(&dead, PeerProbeState::Absent)
+            .await
+            .expect("probe");
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Unreachable);
+        assert!(!readiness.is_ready());
+    }
+
+    /// The excuse never replaces this relay's own prerequisites: listener,
+    /// its own capacity floor, an installed route set and every other route.
+    #[tokio::test]
+    async fn e1_14_an_excused_route_does_not_replace_local_prerequisites() {
+        let (readiness, alive, dead) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert!(readiness.is_ready(), "control: excused");
+
+        readiness.set_listener_state(PeerListenerState::Draining);
+        assert!(!readiness.is_ready(), "a draining listener stayed ready");
+        readiness.set_listener_state(PeerListenerState::Bound);
+        assert!(readiness.is_ready());
+
+        readiness.clear_available_capacity().await;
+        assert!(!readiness.is_ready(), "no local capacity stayed ready");
+        readiness.set_available_capacity(1).await;
+        assert!(readiness.is_ready());
+
+        // The other route failing is not excused by this one.
+        readiness.mark_route_unreachable(&alive).await;
+        assert!(
+            !readiness.is_ready(),
+            "an unrelated failed route was excused"
+        );
+
+        // An absent peer is not an approved-probe exemption either: the pin
+        // set is untouched, so its certificate is still what admits a probe.
+        assert!(readiness.accepts_probe("peer-bb", "b"));
+        assert!(!readiness.accepts_probe("peer-bb", "unapproved"));
+    }
+
+    /// A failed open toward an excused peer is what its absence predicts.  It
+    /// neither ends the excuse nor gives the route any proof, in either order
+    /// of issue, and the withdrawal bookkeeping stays consistent.
+    #[tokio::test]
+    async fn e1_14_marks_and_absence_keep_the_withdrawal_ordering() {
+        let (readiness, alive, dead) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert!(readiness.is_ready(), "control: excused");
+
+        // A mark on the excused route: still absent, still no proof.
+        readiness.mark_route_unreachable(&dead).await;
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Absent);
+        assert!(readiness.is_ready(), "a failed open ended the excuse");
+        assert!(!route_carries_any_proof(&readiness, "peer-bb"));
+        assert_eq!(readiness.snapshot().reachable_routes, 1);
+
+        // A success issued *before* that mark still cannot publish over it:
+        // the mark fences an older reachable result exactly as before.
+        let revision = readiness.current_revision();
+        let mut older_success = Box::pin(readiness.record_probe_proven_at(revision, &dead, "b"));
+        assert!(futures_util::poll!(older_success.as_mut()).is_pending());
+        readiness.mark_route_unreachable(&dead).await;
+        assert!(
+            !older_success.await.expect("older success is handled"),
+            "a success issued before a mark was published over it"
+        );
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Absent);
+        assert!(!route_carries_any_proof(&readiness, "peer-bb"));
+
+        // A mark issued before an absence observation does not erase it.
+        let (readiness, alive, dead) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        let revision = readiness.current_revision();
+        let mut older_mark = Box::pin(readiness.mark_route_unreachable(&dead));
+        assert!(futures_util::poll!(older_mark.as_mut()).is_pending());
+        assert!(
+            readiness
+                .record_absence_at(revision, &dead)
+                .await
+                .expect("absence")
+        );
+        older_mark.await;
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Absent);
+        assert!(readiness.is_ready());
+
+        // A mark on a merely unreachable route (one confirmation) keeps it
+        // unreachable and keeps the confirmation it already has.
+        let (readiness, alive, dead) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        readiness.mark_route_unreachable(&dead).await;
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Unreachable);
+        assert!(!readiness.is_ready());
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert!(readiness.is_ready());
+    }
+
+    /// Absence is fenced by revision, by the probe reset and by the trust
+    /// withdrawal exactly as a probe result is, and survives a full queue.
+    #[tokio::test]
+    async fn e1_14_absence_is_fenced_by_revision_and_table_withdrawals() {
+        let (readiness, alive, dead) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        let stale = readiness.current_revision();
+        let current = readiness
+            .replace_required_routes_with_revision([alive.clone(), dead.clone()])
+            .await
+            .expect("newer pass");
+        assert!(current > stale);
+        assert!(
+            !readiness
+                .record_absence_at(stale, &dead)
+                .await
+                .expect("stale absence is handled"),
+            "an absence from an older pass was published"
+        );
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Unreachable);
+        assert!(!readiness.is_ready());
+
+        // An absence issued before a probe reset must not undo the reset.
+        let mut older_absence = Box::pin(readiness.record_absence_at(current, &dead));
+        let queued = fill_owner_queue!(readiness);
+        assert!(futures_util::poll!(older_absence.as_mut()).is_pending());
+        drop({
+            let mut reset = Box::pin(readiness.reset_route_probes());
+            assert!(futures_util::poll!(reset.as_mut()).is_pending());
+            reset
+        });
+        for change in queued {
+            change.await;
+        }
+        assert!(
+            !older_absence.await.expect("older absence is handled"),
+            "an absence issued before a probe reset was published after it"
+        );
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Pending);
+        assert!(!readiness.is_ready());
+
+        // A pin change on an excused route restarts it: an absent route
+        // holds no proof that could carry across a changed pin set.
+        let (readiness, alive, dead) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert!(readiness.is_ready(), "control: excused");
+        let repinned = target("peer-bb", "c");
+        readiness
+            .replace_required_routes([alive.clone(), repinned.clone()])
+            .await
+            .expect("re-pinned route set");
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Pending);
+        assert!(!readiness.is_ready());
+
+        // The trust withdrawal removes excused routes with every other.
+        let (readiness, alive, dead) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        readiness
+            .replace_required_routes([])
+            .await
+            .expect("trust withdrawal");
+        assert_eq!(readiness.snapshot().required_routes, 0);
+        assert_eq!(readiness.snapshot().excused_routes, 0);
+        assert!(readiness.route_readiness("peer-bb").is_none());
+    }
+
+    /// Every peer absent leaves a lone survivor ready; nothing about the
+    /// excuse needs a reachable peer.
+    #[tokio::test]
+    async fn e1_14_a_lone_survivor_is_ready_when_every_peer_is_absent() {
+        let (readiness, alive, dead) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        for _ in 0..2 {
+            let revision = readiness
+                .replace_required_routes_with_revision([alive.clone(), dead.clone()])
+                .await
+                .expect("pass revision");
+            for route in [&alive, &dead] {
+                readiness
+                    .record_absence_at(revision, route)
+                    .await
+                    .expect("absence");
+            }
+        }
+        assert!(readiness.is_ready());
+        let snapshot = readiness.snapshot();
+        assert_eq!(snapshot.reachable_routes, 0);
+        assert_eq!(snapshot.excused_routes, 2);
     }
 }

@@ -1,0 +1,364 @@
+//! Task row E1-14: the route refresh pass excuses a peer only when its
+//! authenticated probe got no answer *and* the shared authority, read
+//! successfully, holds no liveness beacon for it on consecutive passes.
+//!
+//! Every test drives the real mTLS/HTTP/3 probe.  The beacon store is a
+//! memory catalog whose beacon reads can be made to fail or hang.
+//!
+//! Two kinds of unanswering peer are used.  A *stopped listener* is the
+//! peer's QUIC endpoint really closed: a probe then fails with an untyped
+//! QUIC error or runs into the probe deadline, so those tests can take one
+//! `PEER_PROBE_TIMEOUT` per pass.
+//! A *blackholed* peer is alive and holds probe streams open; after two
+//! timeouts it sends GOAWAY, which is an answer and is never excused.
+
+use super::*;
+use crate::relay_beacon::{
+    RELAY_BEACON_OPERATION_DEADLINE,
+    tests::{BeaconFault, SwitchableBeacons, liveness_for},
+};
+
+const DESTINATION_BEACON_BOOT: &str = "probe-destination-beacon-boot";
+
+struct AbsenceFixture {
+    h3: H3Fixture,
+    beacons: Arc<SwitchableBeacons>,
+    /// The source relay's runtime with the liveness state installed.  It
+    /// shares the fixture's readiness table and peer client.
+    runtime: Arc<PeerRuntime>,
+}
+
+impl AbsenceFixture {
+    /// A source relay that has proven its one required route.
+    async fn ready() -> Self {
+        let h3 = H3Fixture::new(ProbeMode::Runtime, 2).await;
+        let beacons = SwitchableBeacons::new();
+        let runtime = Arc::new(
+            PeerRuntime::clone(&h3.client_runtime)
+                .with_relay_liveness(liveness_for(&beacons, SOURCE_NODE)),
+        );
+        let fixture = Self {
+            h3,
+            beacons,
+            runtime,
+        };
+        fixture
+            .pass()
+            .await
+            .expect("control: the peer answers its probe");
+        assert!(fixture.h3.client_readiness.is_ready());
+        assert_eq!(fixture.state(), PeerProbeState::Reachable);
+        fixture
+    }
+
+    async fn pass(&self) -> Result<(), PeerRuntimeError> {
+        self.runtime
+            .refresh_required_routes(vec![self.h3.target.clone()])
+            .await
+    }
+
+    fn state(&self) -> PeerProbeState {
+        self.h3
+            .client_readiness
+            .route_readiness(DESTINATION_NODE)
+            .map(|route| route.state)
+            .expect("destination route state")
+    }
+
+    fn is_ready(&self) -> bool {
+        self.h3.client_readiness.is_ready()
+    }
+
+    fn read_failures(&self) -> u64 {
+        self.runtime
+            .relay_liveness()
+            .expect("liveness")
+            .diagnostics()
+            .beacon_read_failures
+    }
+
+    async fn publish_destination_beacon(&self) {
+        self.beacons
+            .publish(
+                DESTINATION_NODE,
+                DESTINATION_BEACON_BOOT,
+                Duration::from_secs(60),
+            )
+            .await;
+    }
+
+    async fn withdraw_destination_beacon(&self) {
+        self.beacons
+            .withdraw(DESTINATION_NODE, DESTINATION_BEACON_BOOT)
+            .await;
+    }
+
+    /// Close the peer's QUIC endpoint for good: its listener is gone.
+    async fn stop_peer_listener(&mut self) {
+        self.h3.cancel.cancel();
+        timeout(Duration::from_secs(3), &mut self.h3.server_task)
+            .await
+            .expect("peer listener shutdown deadline")
+            .expect("peer listener join")
+            .expect("peer listener result");
+    }
+
+    /// One pass against a stopped listener.  The probe must have failed
+    /// without an answer the prober can type: a deadline, or the untyped
+    /// QUIC error a closed or refused connection produces.
+    async fn unanswered_pass(&self) {
+        let result = self.pass().await;
+        let error = result.expect_err("control: a stopped listener answered a probe");
+        assert!(
+            super::super::probe_failure_may_be_absence(&error),
+            "control: a stopped listener's probe failure was typed as an answer: {error:?}"
+        );
+    }
+
+    async fn shutdown(self) {
+        self.h3.shutdown().await;
+    }
+
+    async fn shutdown_stopped(self) {
+        self.h3
+            .client_runtime
+            .shutdown()
+            .await
+            .expect("client runtime shutdown");
+        self.h3
+            .server_runtime
+            .shutdown()
+            .await
+            .expect("server runtime shutdown");
+    }
+}
+
+/// A peer that stops answering and has no beacon is excused on the second
+/// consecutive pass, not the first.  An answer from it of any kind (here the
+/// GOAWAY the blackholed peer sends) ends the excuse at once, and a
+/// successful probe makes the route reachable again.
+#[tokio::test]
+async fn e1_14_silent_peer_without_a_beacon_is_excused_after_two_passes_and_restored() {
+    let fixture = AbsenceFixture::ready().await;
+    fixture.h3.set_mode(ProbeMode::Blackhole);
+
+    let first = fixture.pass().await;
+    assert!(
+        matches!(
+            first,
+            Err(PeerRuntimeError::Transport(PeerTransportError::Timeout))
+        ),
+        "control: the silent peer's probe timed out: {first:?}"
+    );
+    assert_eq!(fixture.state(), PeerProbeState::Unreachable);
+    assert!(!fixture.is_ready(), "one absent pass excused the peer");
+
+    let second = fixture.pass().await;
+    assert!(
+        second.is_err(),
+        "an excused pass still reports the probe failure"
+    );
+    assert_eq!(fixture.state(), PeerProbeState::Absent);
+    assert!(
+        fixture.is_ready(),
+        "two absent passes did not excuse the peer"
+    );
+    let snapshot = fixture.h3.client_readiness.snapshot();
+    assert_eq!(snapshot.reachable_routes, 0);
+    assert_eq!(snapshot.excused_routes, 1);
+    // Nothing was proven about an excused peer: it has no admission capacity.
+    assert_eq!(snapshot.capacity_ready_routes, 0);
+    assert_eq!(fixture.read_failures(), 0);
+
+    // The blackholed peer is alive and now answers with GOAWAY.  A peer
+    // that answers is not absent, whatever its beacon says.
+    let third = fixture.pass().await;
+    assert!(
+        matches!(
+            third,
+            Err(PeerRuntimeError::Transport(PeerTransportError::GoAway))
+        ),
+        "control: the live peer answered with GOAWAY: {third:?}"
+    );
+    assert_eq!(fixture.state(), PeerProbeState::Unreachable);
+    assert!(!fixture.is_ready(), "an answering peer stayed excused");
+
+    fixture.h3.set_mode(ProbeMode::Runtime);
+    let started = Instant::now();
+    while fixture.pass().await.is_err() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the returned peer was not probed successfully within ten seconds"
+        );
+        assert!(!fixture.is_ready());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(fixture.state(), PeerProbeState::Reachable);
+    assert!(fixture.is_ready());
+    assert_eq!(fixture.h3.client_readiness.snapshot().excused_routes, 0);
+    fixture.shutdown().await;
+}
+
+/// Fail-closed control: a peer whose beacon is live is never excused while
+/// unreachable.  The same peer is excused two passes after its beacon is
+/// gone, never one, and is required again on the very next pass once the
+/// beacon reappears.
+#[tokio::test]
+async fn e1_14_stopped_peer_is_excused_only_while_its_beacon_is_gone() {
+    let mut fixture = AbsenceFixture::ready().await;
+    fixture.publish_destination_beacon().await;
+    fixture.stop_peer_listener().await;
+    for pass in 0..2 {
+        fixture.unanswered_pass().await;
+        assert_eq!(
+            fixture.state(),
+            PeerProbeState::Unreachable,
+            "pass {pass} excused a peer whose beacon is live"
+        );
+        assert!(!fixture.is_ready());
+    }
+    assert_eq!(fixture.read_failures(), 0, "control: the reads succeeded");
+
+    fixture.withdraw_destination_beacon().await;
+    fixture.unanswered_pass().await;
+    assert_eq!(fixture.state(), PeerProbeState::Unreachable);
+    assert!(!fixture.is_ready(), "one absent pass excused the peer");
+    fixture.unanswered_pass().await;
+    assert_eq!(fixture.state(), PeerProbeState::Absent);
+    assert!(
+        fixture.is_ready(),
+        "a stopped peer with no beacon was not excused after two passes"
+    );
+
+    fixture.publish_destination_beacon().await;
+    fixture.unanswered_pass().await;
+    assert_eq!(fixture.state(), PeerProbeState::Unreachable);
+    assert!(
+        !fixture.is_ready(),
+        "a reappearing beacon left an unreachable peer excused"
+    );
+    fixture.shutdown_stopped().await;
+}
+
+/// A failed or hung beacon read is never absence.  It is counted, bounded,
+/// and contributes no confirmation.
+#[tokio::test]
+async fn e1_14_failed_or_hung_beacon_read_never_excuses() {
+    let mut fixture = AbsenceFixture::ready().await;
+    fixture.stop_peer_listener().await;
+
+    fixture.beacons.set_reads(BeaconFault::Fail);
+    fixture.unanswered_pass().await;
+    assert_eq!(fixture.state(), PeerProbeState::Unreachable);
+    assert!(!fixture.is_ready(), "a failed beacon read excused the peer");
+    assert_eq!(fixture.read_failures(), 1);
+
+    fixture.beacons.set_reads(BeaconFault::Hang);
+    let started = Instant::now();
+    fixture.unanswered_pass().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= RELAY_BEACON_OPERATION_DEADLINE
+            && elapsed
+                < PEER_PROBE_TIMEOUT + RELAY_BEACON_OPERATION_DEADLINE + Duration::from_secs(3),
+        "a hung beacon read held the pass for {elapsed:?}"
+    );
+    assert_eq!(fixture.state(), PeerProbeState::Unreachable);
+    assert!(!fixture.is_ready(), "a hung beacon read excused the peer");
+    assert_eq!(fixture.read_failures(), 2);
+
+    // The failed reads were not confirmations: two answered reads are still
+    // needed, and a failed read between them restarts the count.
+    fixture.beacons.set_reads(BeaconFault::None);
+    fixture.unanswered_pass().await;
+    assert!(!fixture.is_ready(), "failed reads counted as confirmations");
+    fixture.beacons.set_reads(BeaconFault::Fail);
+    fixture.unanswered_pass().await;
+    assert!(!fixture.is_ready());
+    fixture.beacons.set_reads(BeaconFault::None);
+    fixture.unanswered_pass().await;
+    assert!(
+        !fixture.is_ready(),
+        "a failed read between two absent reads did not restart the count"
+    );
+    fixture.unanswered_pass().await;
+    assert!(fixture.is_ready(), "control: two consecutive absent reads");
+    assert_eq!(fixture.read_failures(), 3);
+    fixture.shutdown_stopped().await;
+}
+
+/// A peer that is running and refuses this relay's probe is not excused
+/// while its beacon is live.
+///
+/// The refusal reaches the prober as an untyped HTTP/3 error (the peer
+/// finishes the stream without response headers), so the prober cannot tell
+/// it from a lost connection and does consult the beacon.  The beacon is
+/// what keeps the route required.
+#[tokio::test]
+async fn e1_14_peer_that_refuses_the_probe_is_not_excused_while_its_beacon_is_live() {
+    let fixture = AbsenceFixture::ready().await;
+    fixture.publish_destination_beacon().await;
+    // The destination no longer approves the source's certificate.
+    fixture.h3.install_unapproved_server_route().await;
+    let mut refusals = 0;
+    for pass in 0..4 {
+        let result = fixture.pass().await;
+        if matches!(
+            result,
+            Err(PeerRuntimeError::Transport(PeerTransportError::H3(_)))
+        ) {
+            refusals += 1;
+        }
+        assert!(
+            result.is_err(),
+            "pass {pass}: an unapproved probe succeeded"
+        );
+        assert_eq!(
+            fixture.state(),
+            PeerProbeState::Unreachable,
+            "pass {pass}: a refusing peer with a live beacon was excused"
+        );
+        assert!(!fixture.is_ready());
+    }
+    assert!(
+        refusals >= 2,
+        "control: fewer than two passes consulted the beacon ({refusals})"
+    );
+    assert_eq!(fixture.read_failures(), 0, "control: the reads succeeded");
+    fixture.shutdown().await;
+}
+
+/// Exactly the unanswered transport failures are candidates.  Every typed
+/// outcome in which the peer answered, a local condition, or an identity
+/// failure is not.
+#[test]
+fn e1_14_only_unanswered_transport_failures_may_be_absence() {
+    use super::super::probe_failure_may_be_absence as may_be_absence;
+    for error in [
+        PeerRuntimeError::Transport(PeerTransportError::Timeout),
+        PeerRuntimeError::Transport(PeerTransportError::Quic("synthetic".to_owned())),
+        PeerRuntimeError::Transport(PeerTransportError::H3("synthetic".to_owned())),
+    ] {
+        assert!(may_be_absence(&error), "{error:?} is not a candidate");
+    }
+    for error in [
+        PeerRuntimeError::Transport(PeerTransportError::Capacity),
+        PeerRuntimeError::Transport(PeerTransportError::Authentication("synthetic".to_owned())),
+        PeerRuntimeError::Transport(PeerTransportError::PinsUnavailable),
+        PeerRuntimeError::Transport(PeerTransportError::PolicyRejected),
+        PeerRuntimeError::Transport(PeerTransportError::GoAway),
+        PeerRuntimeError::Transport(PeerTransportError::InvalidLimits),
+        PeerRuntimeError::Transport(PeerTransportError::LocalIdentityRetired),
+        PeerRuntimeError::Transport(PeerTransportError::Cancelled),
+        PeerRuntimeError::PeerIdentityMismatch,
+        PeerRuntimeError::RemoteStatus(StatusCode::SERVICE_UNAVAILABLE),
+        PeerRuntimeError::Membership("synthetic".to_owned()),
+        PeerRuntimeError::InvalidEndpoint("synthetic".to_owned()),
+        PeerRuntimeError::MembershipExpired,
+        PeerRuntimeError::Closed,
+        PeerRuntimeError::Capacity { retry_after_ms: 1 },
+        PeerRuntimeError::OwnerNotReady { retry_after_ms: 1 },
+    ] {
+        assert!(!may_be_absence(&error), "{error:?} may be excused");
+    }
+}

@@ -27,7 +27,7 @@ use crate::{
     MembershipReadiness, MembershipRuntime, MembershipRuntimeConfig, MembershipRuntimeError,
     MembershipUnreadyReason, MembershipVersionStateIdentity, MembershipVersionStateStore,
     PeerListenerConfig, PeerListenerState, PeerReadiness, PeerRouteTarget, PeerRuntime,
-    RelayOptions, RunningRelay, ServeConfig,
+    RelayBeaconTiming, RelayLiveness, RelayOptions, RunningRelay, ServeConfig,
     peer_rekey::{PeerRekey, PeerRekeyConfig},
     redis_connection::{self, RedisConnectionError, RedisConnectionStage, RedisTlsMaterialPaths},
     routing::{OwnerRouter, RelayIdentity},
@@ -64,6 +64,13 @@ pub struct ClusterRelay {
     pub rekey: Arc<PeerRekey>,
     membership_handle: crate::MembershipRuntimeHandle,
     shutdown: CancellationToken,
+    /// This process's liveness beacon (E1-14): refreshed by `beacon_task`
+    /// until the relay has drained, then deleted by [`Self::shutdown`].
+    liveness: Arc<RelayLiveness>,
+    beacon_task: tokio::task::JoinHandle<()>,
+    /// Stops `beacon_task` if the relay is dropped without `shutdown`; the
+    /// beacon then lapses by its lifetime, as after a crash.
+    beacon_guard: tokio_util::sync::DropGuard,
 }
 
 impl ClusterRelay {
@@ -90,6 +97,9 @@ impl ClusterRelay {
             rekey: _,
             membership_handle,
             shutdown,
+            liveness,
+            beacon_task,
+            beacon_guard,
         } = self;
         peer_runtime.set_peer_listener_state(PeerListenerState::Draining);
         shutdown.cancel();
@@ -101,6 +111,13 @@ impl ClusterRelay {
         let _ = rekey_task.await;
         let _ = surrender_task.await;
         let membership_result = membership_handle.shutdown().await;
+        // The relay has drained and its ownership release has run.  Only now
+        // stop the liveness beacon and delete it (best effort, this exact
+        // boot only), so peers excuse a planned stop without waiting out the
+        // beacon lifetime, and never while this relay was still serving.
+        drop(beacon_guard);
+        let _ = beacon_task.await;
+        let _ = liveness.clear().await;
         running_result?;
         peer_result?;
         membership_result?;
@@ -283,14 +300,28 @@ pub async fn start_cluster(
         .max_connections
         .min(peer_limits.max_streams_per_connection);
     let peer_readiness = Arc::new(PeerReadiness::new(1)?);
-    let peer_runtime = Arc::new(PeerRuntime::new_with_readiness(
-        peer_client,
-        owner_router,
-        bindings,
+    // Relay liveness (E1-14): this process's own beacon, and the bounded
+    // reads of its peers' beacons that let the route refresh excuse a peer
+    // shared evidence says is gone.  Availability only: it is never an input
+    // to membership, pins, routing or admission.
+    let liveness = RelayLiveness::new(
+        catalog.clone(),
+        options.deployment_incarnation.clone(),
         options.node_id.clone(),
         options.boot_id.clone(),
-        Arc::clone(&peer_readiness),
-    ));
+        RelayBeaconTiming::default(),
+    )?;
+    let peer_runtime = Arc::new(
+        PeerRuntime::new_with_readiness(
+            peer_client,
+            owner_router,
+            bindings,
+            options.node_id.clone(),
+            options.boot_id.clone(),
+            Arc::clone(&peer_readiness),
+        )
+        .with_relay_liveness(Arc::clone(&liveness)),
+    );
 
     // `start` performs the nonce-bound bootstrap before spawning its joined
     // reconciliation task.  Refuse to bind any listener unless that first
@@ -384,6 +415,19 @@ pub async fn start_cluster(
         }
     };
 
+    // The private peer listener is bound and answers authenticated probes
+    // whatever this relay's own readiness is, so from here on the process
+    // counts as alive to its peers: start the liveness beacon (E1-14).  It
+    // is not started earlier because a process that has not bound its peer
+    // listener owns nothing and cannot be reached by anyone; announcing it
+    // would make every survivor fail closed on a start that may still be
+    // refused (the equal-version restart fence, for one).  The beacon has its
+    // own cancellation so it keeps refreshing through a graceful drain, and
+    // a drop guard so a relay dropped without `shutdown` stops writing.
+    let beacon_cancel = CancellationToken::new();
+    let beacon_task = liveness.spawn_refresh(beacon_cancel.clone());
+    let beacon_guard = beacon_cancel.drop_guard();
+
     // Private health requests can be served before outbound probes succeed.
     // Public admission remains unready until the first authenticated pass,
     // avoiding a startup dependency cycle between otherwise trusted relays.
@@ -414,6 +458,9 @@ pub async fn start_cluster(
         rekey,
         membership_handle,
         shutdown,
+        liveness,
+        beacon_task,
+        beacon_guard,
     })
 }
 

@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "peer_runtime_absence_tests.rs"]
+mod absence_tests;
 #[path = "peer_runtime_clean_eof_tests.rs"]
 mod clean_eof_tests;
 

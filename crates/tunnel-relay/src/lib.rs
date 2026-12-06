@@ -33,6 +33,7 @@ mod peer_transport_diagnostics;
 pub mod provisioning;
 pub mod recovery;
 pub mod redis_connection;
+pub mod relay_beacon;
 pub mod routing;
 mod runtime;
 pub mod startup;
@@ -83,8 +84,8 @@ pub use peer_fault_diagnostics::{
     TaskClosureCause, TaskClosureEventSnapshot, TaskClosureScope, TaskClosureStage,
 };
 pub use peer_runtime::peer_readiness::{
-    PeerListenerState, PeerProbeState, PeerReadiness, PeerReadinessError, PeerReadinessSnapshot,
-    PeerRouteReadiness, PeerRouteTarget,
+    ABSENT_PEER_CONFIRMATIONS, PeerListenerState, PeerProbeState, PeerReadiness,
+    PeerReadinessError, PeerReadinessSnapshot, PeerRouteReadiness, PeerRouteTarget,
 };
 pub use peer_runtime::{
     InboundPeerRequest, PeerBindingProvider, PeerIngressHandler, PeerOpenDiagnosticStage,
@@ -97,6 +98,10 @@ pub use peer_transport_diagnostics::{
 pub use recovery::{
     QuiescenceAcknowledgement, QuiescenceStatus, RecoverRequest, RecoveryObservation,
     RecoveryOutcome, RecoveryWorkflowConfig, RecoveryWorkflowError,
+};
+pub use relay_beacon::{
+    DEFAULT_RELAY_BEACON_REFRESH, DEFAULT_RELAY_BEACON_TTL, RelayBeaconError, RelayBeaconTiming,
+    RelayLiveness, RelayLivenessDiagnostics,
 };
 pub use runtime::{
     OwnerUnregisterEvent, OwnerUnregisterKind, RelayCarrierSnapshot, RelayRotationSnapshot,

@@ -214,6 +214,21 @@ pub(crate) struct MetricsInput<'a> {
     pub(crate) actor_load: crate::actor::ActorLoadSnapshot,
     /// The public listeners' pressure and turnover (M6-C193).
     pub(crate) listeners: Vec<tunnel_transport::ListenerFairnessSnapshot>,
+    /// A cluster relay's required peer routes and liveness beacon counters
+    /// (task row E1-14); `None` on a relay without peer readiness.
+    pub(crate) peer_routes: Option<PeerRouteMetrics>,
+}
+
+/// Required peer route counts and relay liveness beacon counters (E1-14).
+/// Counts only: no node identifier, endpoint, key or boot identifier.
+pub(crate) struct PeerRouteMetrics {
+    pub(crate) required: usize,
+    pub(crate) reachable: usize,
+    /// Routes excused as absent: probe unanswered and liveness beacon
+    /// confirmed absent, observation fresh.
+    pub(crate) excused: usize,
+    /// `None` on a cluster relay without relay liveness installed.
+    pub(crate) liveness: Option<crate::RelayLivenessDiagnostics>,
 }
 
 /// The fixed `listener` label for a named public listener, or `None` for a
@@ -524,6 +539,47 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         );
     }
 
+    if let Some(routes) = &input.peer_routes {
+        gauge(
+            &mut out,
+            "tunnel_relay_peer_routes_required",
+            "Peer routes the current signed membership requires for readiness.",
+            routes.required as u64,
+        );
+        gauge(
+            &mut out,
+            "tunnel_relay_peer_routes_reachable",
+            "Required peer routes whose last authenticated probe succeeded.",
+            routes.reachable as u64,
+        );
+        gauge(
+            &mut out,
+            "tunnel_relay_peer_routes_excused",
+            "Required peer routes excused from readiness as absent: probe unanswered and the peer's liveness beacon confirmed absent. Excused routes are never routable.",
+            routes.excused as u64,
+        );
+        if let Some(liveness) = &routes.liveness {
+            counter(
+                &mut out,
+                "tunnel_relay_beacon_writes_total",
+                "Relay liveness beacon writes acknowledged by Redis.",
+                liveness.beacon_writes,
+            );
+            counter(
+                &mut out,
+                "tunnel_relay_beacon_write_failures_total",
+                "Relay liveness beacon writes that failed or exceeded their deadline; retried on the next period.",
+                liveness.beacon_write_failures,
+            );
+            counter(
+                &mut out,
+                "tunnel_relay_beacon_read_failures_total",
+                "Reads of a peer's liveness beacon that failed or exceeded their deadline; a failed read never excuses a peer.",
+                liveness.beacon_read_failures,
+            );
+        }
+    }
+
     let load = input.actor_load;
     counter(
         &mut out,
@@ -745,6 +801,15 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         .peer
         .as_ref()
         .and_then(|peer| peer.membership_readiness());
+    let peer_routes = state.peer.as_ref().and_then(|peer| {
+        let readiness = peer.peer_readiness()?.snapshot();
+        Some(PeerRouteMetrics {
+            required: readiness.required_routes,
+            reachable: readiness.reachable_routes,
+            excused: readiness.excused_routes,
+            liveness: peer.relay_liveness().map(|liveness| liveness.diagnostics()),
+        })
+    });
     let body = render(&MetricsInput {
         ready,
         authority,
@@ -754,6 +819,7 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         consumer_refusals: consumer_refusals(),
         actor_load: state.handle.actor_load(),
         listeners: tunnel_transport::listener_fairness(),
+        peer_routes,
     });
     ([(header::CONTENT_TYPE, CONTENT_TYPE)], body).into_response()
 }

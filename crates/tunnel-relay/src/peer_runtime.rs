@@ -61,6 +61,7 @@ use self::peer_readiness::{
     PeerReadiness, PeerReadinessError, PeerRouteTarget,
 };
 use crate::owner_task::OwnerTask;
+use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
 use crate::{
     http::{PeerAdmissionBarrier, PeerAdmissionScope},
     membership_runtime::PeerAdmissionCancellation,
@@ -802,6 +803,10 @@ pub struct PeerRuntime {
     bindings: Arc<dyn PeerBindingProvider>,
     source: PeerIdentity,
     readiness: Option<Arc<PeerReadiness>>,
+    /// This relay's liveness beacon and its bounded reads of its peers'
+    /// beacons (task row E1-14).  `None` keeps the gate exactly as it was:
+    /// an unreachable required route is never excused.
+    liveness: Option<Arc<RelayLiveness>>,
     /// Cluster-level record budgets are shared by all request streams on one
     /// direct destination.  The transport applies an independent connection
     /// budget to the encoded HTTP/3 body.
@@ -1061,6 +1066,40 @@ fn stream_limit_retry_after(response: &Response<()>) -> Option<u64> {
         .then_some(retry_after_ms)
 }
 
+/// Whether a failed route probe leaves open that the peer process is gone
+/// (task row E1-14).
+///
+/// Only a probe that ended without a typed answer from the peer qualifies:
+/// its deadline elapsed, or the QUIC or HTTP/3 layer failed.  Everything in
+/// which the peer, or this relay, positively answered is excluded and can
+/// never lead to an excuse, whatever the beacon says:
+///
+/// - `Capacity` is a transport bound, recorded as capacity exhaustion.
+/// - `Authentication` and [`PeerRuntimeError::PeerIdentityMismatch`]: a
+///   peer completed the handshake with a role, node or key the signed route
+///   does not approve.  It is present, not absent.
+/// - `GoAway`, a non-success status and an unexpected body: the peer
+///   answered.
+/// - `PinsUnavailable`, `Cancelled`, `LocalIdentityRetired` and an invalid
+///   endpoint are conditions of this relay, not of the peer.
+///
+/// The untyped QUIC and HTTP/3 failures are included because that is how a
+/// closed, refused or idle-timed-out connection to a stopped peer surfaces.
+/// They are also how two failures of a *running* peer surface, which this
+/// function therefore cannot tell apart: a handshake that failed below the
+/// pin check (for example a certificate outside the peer CA), and a peer
+/// that refuses the probe by finishing the stream without response headers.
+/// Neither can produce an excuse by itself.  The running peer keeps its
+/// beacon, and the beacon must be absent on consecutive passes.
+fn probe_failure_may_be_absence(error: &PeerRuntimeError) -> bool {
+    matches!(
+        error,
+        PeerRuntimeError::Transport(
+            PeerTransportError::Timeout | PeerTransportError::Quic(_) | PeerTransportError::H3(_)
+        )
+    )
+}
+
 impl PeerRuntime {
     /// Construct a peer runtime around an already configured HTTP/3 client.
     ///
@@ -1118,8 +1157,31 @@ impl PeerRuntime {
             bindings,
             source: PeerIdentity::new(source_node_id, source_boot_id),
             readiness,
+            liveness: None,
             budgets: Arc::new(DestinationBudgets::new()),
         }
+    }
+
+    /// Install relay liveness evidence (task row E1-14), before the runtime
+    /// is shared.
+    ///
+    /// With it, a required route whose authenticated probe got no answer is
+    /// excused from the readiness gate once the shared authority has
+    /// reported that peer's liveness beacon absent on consecutive refresh
+    /// passes.  It changes nothing else: the beacon is never an input to
+    /// routing, binding, admission or trust, and an excused peer is never
+    /// routable.
+    #[must_use]
+    pub fn with_relay_liveness(mut self, liveness: Arc<RelayLiveness>) -> Self {
+        self.liveness = Some(liveness);
+        self
+    }
+
+    /// The relay liveness state behind the absent-peer excuse, when
+    /// installed.  Diagnostics only.
+    #[must_use]
+    pub fn relay_liveness(&self) -> Option<&Arc<RelayLiveness>> {
+        self.liveness.as_ref()
     }
 
     /// Build the transport adapter for the owner-side private listener.
@@ -1308,11 +1370,21 @@ impl PeerRuntime {
             let result = self
                 .probe_route_with_deadline(&target, PEER_PROBE_TIMEOUT)
                 .await;
-            (target, result)
+            // Only a probe that got no answer from the peer asks the shared
+            // authority whether the peer process is still alive (E1-14).
+            // The read rides the probe's bounded concurrency and has its own
+            // deadline; it is evidence for this pass alone.
+            let beacon = match (&result, &self.liveness) {
+                (Err(error), Some(liveness)) if probe_failure_may_be_absence(error) => {
+                    Some(liveness.observe_peer(target.node_id()).await)
+                }
+                _ => None,
+            };
+            (target, result, beacon)
         }))
         .buffer_unordered(MAX_CONCURRENT_PEER_PROBES);
         let mut first_error = None;
-        while let Some((target, result)) = probes.next().await {
+        while let Some((target, result, beacon)) = probes.next().await {
             match result {
                 Ok(observed_spki) => {
                     // Record which approved key proved the route, so a later
@@ -1334,16 +1406,47 @@ impl PeerRuntime {
                     } else {
                         PeerProbeState::Unreachable
                     };
+                    let was_absent = readiness
+                        .route_readiness(target.node_id())
+                        .is_some_and(|route| route.state == PeerProbeState::Absent);
                     // Keep the publication fence: an older refresh must not
                     // overwrite a newer route revision.  Its transport
                     // outcome still belongs to this caller, though.  Dropping
                     // a stale Capacity error here turns an overlapping
                     // refresh into a false Ok(()) and hides the real probe
                     // failure from readiness reconciliation.
-                    let _published = readiness
-                        .record_probe_at(revision, &target, probe_state)
-                        .await
-                        .map_err(peer_readiness_error)?;
+                    let _published = if beacon == Some(PeerBeaconObservation::Absent) {
+                        // The probe got no answer and the authority, read
+                        // successfully just now, holds no beacon for the
+                        // peer.  The table counts the confirmations; the
+                        // route is excused only after consecutive passes.
+                        readiness
+                            .record_absence_at(revision, &target)
+                            .await
+                            .map_err(peer_readiness_error)?
+                    } else {
+                        // Capacity, an answer from the peer, a live beacon
+                        // (the peer is running, so the fault is here or on
+                        // the path) and a failed beacon read all fail closed.
+                        readiness
+                            .record_probe_at(revision, &target, probe_state)
+                            .await
+                            .map_err(peer_readiness_error)?
+                    };
+                    let is_absent = readiness
+                        .route_readiness(target.node_id())
+                        .is_some_and(|route| route.state == PeerProbeState::Absent);
+                    if is_absent && !was_absent {
+                        tracing::warn!(
+                            node_id = %target.node_id(),
+                            "required peer is unreachable and has no liveness beacon; its route is excused from readiness and is not routable"
+                        );
+                    } else if was_absent && !is_absent {
+                        tracing::warn!(
+                            node_id = %target.node_id(),
+                            "required peer is unreachable but no longer confirmed absent; its route is required again"
+                        );
+                    }
                     first_error.get_or_insert(error);
                 }
             }
