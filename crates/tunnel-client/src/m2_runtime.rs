@@ -11802,6 +11802,103 @@ mod tests {
         }
     }
 
+    /// Task row E1-27, the connector's half.  Records and the relay's FIN are
+    /// held behind a refresh challenge.  The relay now answers that challenge
+    /// on its merits even though its own stream is terminal, so a still-valid
+    /// authorization is confirmed: the held records are dispatched in the
+    /// order they arrived, under that real confirmation, and the stream then
+    /// ends with a FIN.  (The refusal the relay used to give for the same
+    /// frames resets the stream with nothing dispatched: see
+    /// `e1_13_a_refused_refresh_with_withheld_input_or_a_real_refusal_still_resets`,
+    /// which is unchanged.  A reason string never unlocks dispatch.)
+    #[tokio::test]
+    async fn e1_27_records_and_a_fin_held_behind_a_refresh_are_dispatched_in_order_when_confirmed()
+    {
+        let (mut actor, key, mut receiver, _control_receiver) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut stream = test_stream();
+        stream.sequence = StreamState::new(7, 1_024).expect("test stream sequence");
+        stream.auth.transition(AuthEvent::Confirm).expect("confirm");
+        stream.auth.transition(AuthEvent::Refresh).expect("refresh");
+        let long = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+            .expect("test deadline");
+        stream.auth.deadline = long;
+        stream.auth.operation_deadline = long;
+        actor.streams.insert(7, stream);
+        for frame in [
+            Frame::data(1, 1, 7, 1, 0, vec![0, 0, 0, 1, 0x2a]),
+            Frame::data(1, 1, 7, 2, 0, vec![0, 0, 0, 1, 0x2b]),
+            Frame::fin(1, 1, 7, 3, 0),
+        ] {
+            actor
+                .handle_frame(key.clone(), frame)
+                .await
+                .expect("the relay frame is buffered behind the refresh");
+        }
+        let held = |receiver: &mut mpsc::Receiver<CarrierCommand>| {
+            let mut frames = Vec::new();
+            while let Ok(command) = receiver.try_recv() {
+                if let CarrierCommand::Frame(frame) = command {
+                    let frame = Frame::decode(&frame.bytes).expect("frame decodes");
+                    if matches!(
+                        frame.kind,
+                        FrameKind::Data | FrameKind::Fin | FrameKind::Reset
+                    ) {
+                        frames.push((frame.kind, frame.sequence, frame.payload));
+                    }
+                }
+            }
+            frames
+        };
+        assert!(
+            held(&mut receiver).is_empty(),
+            "nothing is dispatched or answered before the challenge is"
+        );
+        assert_eq!(actor.streams[&7].pending.len(), 3, "all three are held");
+
+        let session_id = actor.session.session_id.clone();
+        let epoch = actor.session.epoch;
+        actor
+            .handle_authorization_confirmed(AuthorizationConfirmed::new(
+                "confirmation",
+                "challenge-message",
+                session_id,
+                epoch,
+                7,
+                "challenge",
+                "nonce",
+                "permission",
+                1,
+                2_000,
+            ))
+            .await
+            .expect("the confirmation is handled");
+
+        let frames = held(&mut receiver);
+        let kinds: Vec<(FrameKind, u64)> = frames
+            .iter()
+            .map(|(kind, sequence, _)| (*kind, *sequence))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (FrameKind::Data, 1),
+                (FrameKind::Data, 2),
+                (FrameKind::Fin, 3)
+            ],
+            "both records are answered in order, then the FIN"
+        );
+        assert_eq!(frames[0].2.last(), Some(&0x2a), "the first record first");
+        assert_eq!(frames[1].2.last(), Some(&0x2b), "the second record second");
+        let stream = &actor.streams[&7];
+        assert!(stream.input.fin(), "the relay's FIN was taken");
+        assert!(stream.pending.is_empty() && stream.pending_bytes == 0);
+        assert_eq!(actor.auth_expired_streams, 0, "nothing lapsed");
+
+        drop(actor);
+        while receiver.recv().await.is_some() {}
+    }
+
     /// Task row E1-28: the relay itself RESETs a stream while a refresh is
     /// outstanding, and answers the challenge `stream closed`.  The RESET
     /// travels on the data socket and the answer on the control socket.  With
