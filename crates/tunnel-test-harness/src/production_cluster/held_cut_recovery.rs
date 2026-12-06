@@ -1964,7 +1964,8 @@ pub struct GracefulDepartureEvidence {
     /// stopped by then; see the NOT ASSERTED note below):
     pub marker_present_at_barrier: bool,
     pub beacon_absent_at_barrier: bool,
-    /// the authority held no owner for the device,
+    /// the authority held no owner record naming the departed relay (the
+    /// device may already be registered on a survivor),
     pub owner_absent_at_barrier: bool,
     /// the relay still supervised its peers' connections,
     pub peer_connections_at_barrier: usize,
@@ -1989,6 +1990,27 @@ pub struct GracefulDepartureEvidence {
     pub reattach_ms: u64,
     /// and a record completed on that session through a survivor.
     pub record_after_reattach: bool,
+    /// Survivor readiness, sampled every 5 ms on every survivor from before
+    /// the stop until after the release window.  Sampling instants before
+    /// the stop was requested and after the window (the controls),
+    pub readiness_samples_before_stop: u64,
+    pub readiness_samples_after_release_window: u64,
+    /// runs of unready samples that began before the stop (must be 0),
+    pub unready_before_stop: u64,
+    /// runs explained by the in-flight owner release: begun between the
+    /// stop request and one presence-read deadline (2 s) after the marker
+    /// was readable, and over within the window.  A survivor whose probe is
+    /// refused after the stopping relay closed its peer listener and before
+    /// it wrote its marker reads a live beacon and is unready until its
+    /// next pass (the known ordering gap, docs/cluster.md).  Reported.
+    pub unready_in_release_window: u64,
+    /// every other run of unready samples (must be 0),
+    pub unready_unexplained: u64,
+    /// the longest run on one survivor, and the window it is bounded by
+    /// (stop request to marker, plus the fixture's refresh period, the
+    /// probe deadline, the presence-read deadline and one second).
+    pub longest_unready_ms: u64,
+    pub release_window_ms: u64,
     /// Then one survivor is killed (no ordered shutdown, no departure).
     /// While its beacon was present the last relay: was observed unready,
     pub killed_unready_while_beacon_present: bool,
@@ -2016,7 +2038,7 @@ impl GracefulDepartureEvidence {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "relays={} owned_before_stop={} marker_present_at_barrier={} beacon_absent_at_barrier={} owner_absent_at_barrier={} peer_connections_at_barrier={} survivor_probe_answered_at_barrier={} excused_at_barrier={} survivors={} excused_by_departure={} departures_observed={} departures_published={} excused_after_ms={} excuse_bound_ms={} departed_route_absent={} survivors_ready_after_departure={} reattached_to_survivor={} reattach_ms={} record_after_reattach={} killed_unready_while_beacon_present={} killed_cluster_unready_refusal={} killed_ready_again_while_beacon_present={} killed_excused_while_beacon_present={} killed_marker_observations={} killed_excused_by_confirmations={} killed_unready_after_ms={} killed_beacon_lapsed_after_ms={} killed_excused_after_lapse_ms={} killed_excuse_bound_ms={} record_after_kill_excuse={} elapsed_ms={}",
+            "relays={} owned_before_stop={} marker_present_at_barrier={} beacon_absent_at_barrier={} owner_absent_at_barrier={} peer_connections_at_barrier={} survivor_probe_answered_at_barrier={} excused_at_barrier={} survivors={} excused_by_departure={} departures_observed={} departures_published={} excused_after_ms={} excuse_bound_ms={} departed_route_absent={} survivors_ready_after_departure={} reattached_to_survivor={} reattach_ms={} record_after_reattach={} readiness_samples_before_stop={} readiness_samples_after_release_window={} unready_before_stop={} unready_in_release_window={} unready_unexplained={} longest_unready_ms={} release_window_ms={} killed_unready_while_beacon_present={} killed_cluster_unready_refusal={} killed_ready_again_while_beacon_present={} killed_excused_while_beacon_present={} killed_marker_observations={} killed_excused_by_confirmations={} killed_unready_after_ms={} killed_beacon_lapsed_after_ms={} killed_excused_after_lapse_ms={} killed_excuse_bound_ms={} record_after_kill_excuse={} elapsed_ms={}",
             self.relays,
             self.owned_before_stop,
             self.marker_present_at_barrier,
@@ -2036,6 +2058,13 @@ impl GracefulDepartureEvidence {
             self.reattached_to_survivor,
             self.reattach_ms,
             self.record_after_reattach,
+            self.readiness_samples_before_stop,
+            self.readiness_samples_after_release_window,
+            self.unready_before_stop,
+            self.unready_in_release_window,
+            self.unready_unexplained,
+            self.longest_unready_ms,
+            self.release_window_ms,
             self.killed_unready_while_beacon_present,
             self.killed_cluster_unready_refusal,
             self.killed_ready_again_while_beacon_present,
@@ -2115,6 +2144,19 @@ pub fn validate_graceful_departure_evidence(evidence: &GracefulDepartureEvidence
             evidence.record_after_reattach,
         ),
         (
+            "control: the survivors' readiness was sampled before the stop and after the window",
+            evidence.readiness_samples_before_stop >= 10
+                && evidence.readiness_samples_after_release_window >= 10,
+        ),
+        (
+            "every survivor was ready on every sample before the stop",
+            evidence.unready_before_stop == 0,
+        ),
+        (
+            "no survivor was unready across a graceful stop outside its owner-release window",
+            evidence.unready_unexplained == 0,
+        ),
+        (
             "a killed relay left the last relay unready while its beacon was present",
             evidence.killed_unready_while_beacon_present,
         ),
@@ -2152,6 +2194,119 @@ pub fn validate_graceful_departure_evidence(evidence: &GracefulDepartureEvidence
     Ok(())
 }
 
+/// How often a gate samples every survivor's readiness across a stop.
+const READINESS_SAMPLE_PERIOD: Duration = Duration::from_millis(5);
+
+/// How long after the departure marker is readable a survivor may still be
+/// unready: it was refused in the ordering gap, and needs one more refresh
+/// pass (the fixture's refresh period, then a probe that runs into its
+/// deadline, then the presence read) to read the marker.  Derived from the
+/// relay's own constants, plus one second.
+pub(super) const RELEASE_WINDOW_TAIL: Duration = Duration::from_secs(
+    super::FIXTURE_PEER_REFRESH_INTERVAL.as_secs()
+        + tunnel_relay::PEER_PROBE_TIMEOUT.as_secs()
+        + tunnel_relay::relay_beacon::RELAY_BEACON_OPERATION_DEADLINE.as_secs()
+        + 1,
+);
+
+/// What a readiness sampler saw: every sampling instant, and every run of
+/// consecutive unready samples on one survivor (first and last instant).
+/// Bounded by the sampled interval (a few thousand instants).
+pub(super) struct ReadinessSamples {
+    instants: Vec<Instant>,
+    unready_runs: Vec<(Instant, Instant)>,
+}
+
+/// Survivor readiness across one graceful stop, classified.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReadinessAcrossStop {
+    /// Sampling instants before the stop was requested, and after the
+    /// release window: the controls that both ends were sampled.
+    pub(super) samples_before_stop: u64,
+    pub(super) samples_after_window: u64,
+    /// Unready runs that began before the stop was requested.
+    pub(super) unready_before_stop: u64,
+    /// Unready runs explained by the in-flight owner release (the known
+    /// ordering gap, docs/cluster.md): begun between the stop request and
+    /// one presence-read deadline after the marker was readable, and over
+    /// within [`RELEASE_WINDOW_TAIL`] of the marker.
+    pub(super) unready_in_release_window: u64,
+    /// Every other unready run.
+    pub(super) unready_unexplained: u64,
+    pub(super) longest_unready_ms: u64,
+}
+
+impl ReadinessSamples {
+    /// Classify against a stop requested at `stop_requested_at` whose marker
+    /// was readable no later than `marker_by`.
+    pub(super) fn across_stop(
+        &self,
+        stop_requested_at: Instant,
+        marker_by: Instant,
+    ) -> ReadinessAcrossStop {
+        let window_end = marker_by + RELEASE_WINDOW_TAIL;
+        let may_begin_until =
+            marker_by + tunnel_relay::relay_beacon::RELAY_BEACON_OPERATION_DEADLINE;
+        let mut across = ReadinessAcrossStop {
+            samples_before_stop: self
+                .instants
+                .iter()
+                .filter(|at| **at < stop_requested_at)
+                .count() as u64,
+            samples_after_window: self.instants.iter().filter(|at| **at > window_end).count()
+                as u64,
+            unready_before_stop: 0,
+            unready_in_release_window: 0,
+            unready_unexplained: 0,
+            longest_unready_ms: 0,
+        };
+        for (first, last) in &self.unready_runs {
+            let length = u64::try_from((*last - *first).as_millis()).unwrap_or(u64::MAX);
+            across.longest_unready_ms = across.longest_unready_ms.max(length);
+            if *first < stop_requested_at {
+                across.unready_before_stop += 1;
+            } else if *first <= may_begin_until && *last <= window_end {
+                across.unready_in_release_window += 1;
+            } else {
+                across.unready_unexplained += 1;
+            }
+        }
+        across
+    }
+}
+
+/// Sample every survivor's readiness (the peer runtime's own decision, which
+/// is what `/readyz` and public admission read) until `stop` is cancelled.
+pub(super) async fn sample_survivor_readiness(
+    runtimes: Vec<std::sync::Arc<tunnel_relay::PeerRuntime>>,
+    stop: tokio_util::sync::CancellationToken,
+) -> ReadinessSamples {
+    let mut instants = Vec::new();
+    let mut unready_runs = Vec::new();
+    let mut open: Vec<Option<(Instant, Instant)>> = vec![None; runtimes.len()];
+    loop {
+        let now = Instant::now();
+        for (runtime, run) in runtimes.iter().zip(open.iter_mut()) {
+            if runtime.is_ready() {
+                unready_runs.extend(run.take());
+            } else {
+                let first = run.map_or(now, |(first, _)| first);
+                *run = Some((first, now));
+            }
+        }
+        instants.push(now);
+        tokio::select! {
+            () = stop.cancelled() => break,
+            () = sleep(READINESS_SAMPLE_PERIOD) => {}
+        }
+    }
+    unready_runs.extend(open.into_iter().flatten());
+    ReadinessSamples {
+        instants,
+        unready_runs,
+    }
+}
+
 /// What the departure gate's device appends to every echoed record.
 const DEPARTURE_CANARY: &str = "e1-33-graceful-departure";
 
@@ -2164,6 +2319,13 @@ async fn run_graceful_departure(
         SupervisorOptions,
     };
     let scope = "graceful_departure";
+    if !cfg!(debug_assertions) {
+        // The relay compiles its departure hold only into a debug build.
+        return Err(refused(
+            scope,
+            "this gate needs a debug build: a release relay has no departure hold",
+        ));
+    }
     let started = Instant::now();
     // The fixture signs 60 second membership records once.  This gate now
     // outlives them (a beacon lifetime after the kill), so sign fresh ones
@@ -2255,11 +2417,24 @@ async fn run_graceful_departure(
             })
             .collect();
         let (tenant_id, device_id) = (device.tenant_id, device.id);
+        // Sample every survivor's readiness from here until every survivor
+        // has excused the departed relay (stopped below).
+        let sampler_stop = tokio_util::sync::CancellationToken::new();
+        let sampler = tokio::spawn(sample_survivor_readiness(
+            survivors
+                .iter()
+                .map(|(runtime, _, _)| std::sync::Arc::clone(runtime))
+                .collect(),
+            sampler_stop.clone(),
+        ));
+        sleep(READINESS_SAMPLE_PERIOD * 40).await;
         barrier.arm();
+        let stop_requested_at = Instant::now();
         let witness = async {
             timeout(STARTUP_TIMEOUT, barrier.reached())
                 .await
                 .map_err(|_| refused(scope, "the stop published no departure"))?;
+            let marker_at = Instant::now();
             // The relay is held between its marker and its listener close.
             let presence = catalog
                 .read_relay_presence(&incarnation, OWNER_NODE)
@@ -2283,12 +2458,18 @@ async fn run_graceful_departure(
                 })
                 .count();
             barrier.release();
+            // "The departed relay owns nothing", not "nobody owns it": the
+            // supervisor reconnects, so the device may already be registered
+            // on a survivor when this read runs.  A record naming a survivor
+            // is the property holding, not a failure of it.
+            let owned_by_departed = owner.is_some_and(|owner| owner.token.node_id == OWNER_NODE);
             Ok::<_, HarnessError>((
                 presence,
-                owner.is_none(),
+                !owned_by_departed,
                 connections,
                 probe.is_ok(),
                 excused,
+                marker_at,
             ))
         };
         let (stopped, witnessed) = tokio::join!(cluster.shutdown_node(OWNER_NODE), async {
@@ -2297,8 +2478,12 @@ async fn run_graceful_departure(
             result
         });
         let stopped_at = Instant::now();
+        if stopped.is_err() || witnessed.is_err() {
+            sampler_stop.cancel();
+        }
         stopped?;
-        let (presence, owner_absent, connections, probe_answered, excused_at_barrier) = witnessed?;
+        let (presence, owner_absent, connections, probe_answered, excused_at_barrier, marker_at) =
+            witnessed?;
         cluster.relays.retain(|relay| relay.node_id != OWNER_NODE);
 
         // Every survivor excuses it, and by its departure.
@@ -2326,6 +2511,16 @@ async fn run_graceful_departure(
             }
             sleep(POLL).await;
         };
+        // Sample past the end of the release window, then read the samples.
+        tokio::time::sleep_until(
+            (marker_at + RELEASE_WINDOW_TAIL + READINESS_SAMPLE_PERIOD * 40).into(),
+        )
+        .await;
+        sampler_stop.cancel();
+        let readiness = sampler
+            .await
+            .map_err(|error| HarnessError::Process(format!("readiness sampler: {error}")))?
+            .across_stop(stop_requested_at, marker_at);
         let departures_observed = survivors
             .iter()
             .filter_map(|(runtime, _, _)| runtime.relay_liveness())
@@ -2567,6 +2762,16 @@ async fn run_graceful_departure(
             marker_present_at_barrier: presence.departed.is_some(),
             beacon_absent_at_barrier: presence.beacon.is_none(),
             owner_absent_at_barrier: owner_absent,
+            readiness_samples_before_stop: readiness.samples_before_stop,
+            readiness_samples_after_release_window: readiness.samples_after_window,
+            unready_before_stop: readiness.unready_before_stop,
+            unready_in_release_window: readiness.unready_in_release_window,
+            unready_unexplained: readiness.unready_unexplained,
+            longest_unready_ms: readiness.longest_unready_ms,
+            release_window_ms: u64::try_from(
+                (marker_at - stop_requested_at + RELEASE_WINDOW_TAIL).as_millis(),
+            )
+            .unwrap_or(u64::MAX),
             peer_connections_at_barrier: connections,
             survivor_probe_answered_at_barrier: probe_answered,
             excused_at_barrier,
@@ -3082,5 +3287,72 @@ mod tests {
         let mut attached = released();
         attached.failed_candidates_never_attached = false;
         assert!(refusal(&attached).contains("never attached"));
+    }
+}
+
+#[cfg(test)]
+mod readiness_across_stop_tests {
+    use super::*;
+
+    /// The classifier the two gates assert on can refuse: a run before the
+    /// stop, a run that begins too long after the marker and a run that
+    /// outlasts the window are not explained; a run inside the window is.
+    #[test]
+    fn e1_33_unready_runs_are_explained_only_inside_the_release_window() {
+        let origin = Instant::now();
+        let at = |millis: u64| origin + Duration::from_millis(millis);
+        let (stop, marker) = (at(1_000), at(1_200));
+        let begin_limit = 1_200
+            + u64::try_from(
+                tunnel_relay::relay_beacon::RELAY_BEACON_OPERATION_DEADLINE.as_millis(),
+            )
+            .expect("deadline");
+        let window_end = 1_200 + u64::try_from(RELEASE_WINDOW_TAIL.as_millis()).expect("tail");
+        let classify = |first: u64, last: u64| {
+            ReadinessSamples {
+                instants: vec![at(0), at(window_end + 1)],
+                unready_runs: vec![(at(first), at(last))],
+            }
+            .across_stop(stop, marker)
+        };
+        let before = classify(900, 950);
+        assert_eq!(
+            (
+                before.unready_before_stop,
+                before.unready_in_release_window,
+                before.unready_unexplained
+            ),
+            (1, 0, 0)
+        );
+        let inside = classify(1_100, window_end);
+        assert_eq!(
+            (
+                inside.unready_before_stop,
+                inside.unready_in_release_window,
+                inside.unready_unexplained
+            ),
+            (0, 1, 0)
+        );
+        assert_eq!(inside.longest_unready_ms, window_end - 1_100);
+        let begun_late = classify(begin_limit + 1, begin_limit + 2);
+        assert_eq!(
+            (
+                begun_late.unready_in_release_window,
+                begun_late.unready_unexplained
+            ),
+            (0, 1)
+        );
+        let outlasts = classify(1_100, window_end + 1);
+        assert_eq!(
+            (
+                outlasts.unready_in_release_window,
+                outlasts.unready_unexplained
+            ),
+            (0, 1)
+        );
+        assert_eq!(
+            (inside.samples_before_stop, inside.samples_after_window),
+            (1, 1)
+        );
     }
 }

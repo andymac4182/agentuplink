@@ -1912,11 +1912,10 @@ impl ProductionRelay {
     /// survivors then excuse this relay after two refresh passes instead of
     /// waiting out the beacon lifetime.
     ///
-    /// The fixture has no hard-stop: every way it stops a relay
+    /// Every orderly way the fixture stops a relay
     /// ([`ProductionCluster::shutdown_node`], cluster cleanup, startup
-    /// cleanup) is this orderly drain, so every one deletes the beacon.  A
-    /// relay dropped without a shutdown stops writing through the drop guard
-    /// and leaves its beacon to lapse, as a killed process does.
+    /// cleanup) is this drain, so every one deletes the beacon.  The one
+    /// exception is [`Self::kill`], which leaves the beacon to lapse.
     async fn stop_beacon(&mut self) {
         drop(self.beacon_guard.take());
         if let Some(task) = self.beacon_task.take() {
@@ -1925,11 +1924,22 @@ impl ProductionRelay {
         }
     }
 
-    /// Stop this relay the way a crash does, as far as its peers and the
-    /// shared authority can tell (E1-33): the ordered `RunningRelay::shutdown`
-    /// is never called, so no departure is published; the beacon writer
-    /// stops and the beacon is left to lapse by its lifetime.  Dropping the
-    /// running relay cancels its listeners and tasks.
+    /// Stop this relay without its ordered shutdown (E1-33):
+    /// `RunningRelay::shutdown` is never called, so no departure is
+    /// published; the beacon writer stops and the beacon is left to lapse by
+    /// its lifetime.  That is what a killed relay looks like *to its peers'
+    /// liveness reads*, which is all the departure gate uses it for.
+    ///
+    /// **It is not a process kill, and must not be used as one.**  Dropping
+    /// the running relay cancels its token, and the relay actor, which lives
+    /// on in this process, then runs its own `close_all`: it closes its
+    /// sessions with terminal frames and releases every owner record in the
+    /// authority.  A killed process does neither (its sockets reset and its
+    /// owner records wait out their leases).  The departure gate kills a
+    /// relay that owns no session, so nothing it measures depends on that
+    /// difference.  A real `SIGKILL` of a relay process, with what its
+    /// owners and peers then see, is covered by `e1_embedded_node` (case 5)
+    /// and by the owner-loss gates, not by this function.
     async fn kill(mut self) {
         self.peer_refresh_cancel.cancel();
         if let Some(task) = self.peer_refresh.take() {
@@ -3465,6 +3475,19 @@ impl ProductionCluster {
         self.wait_for_peer_readiness(PEER_ROUTE_READINESS_TIMEOUT)
             .await?;
         let unready_before_stop = health.readyz_unready;
+        // E1-33 review: the survivors' readiness is sampled across the stop
+        // and asserted, not only printed (below).
+        let readiness_stop = tokio_util::sync::CancellationToken::new();
+        let readiness_sampler = tokio::spawn(held_cut_recovery::sample_survivor_readiness(
+            self.relays
+                .iter()
+                .filter(|relay| relay.node_id != cli_owner.token.node_id)
+                .map(|relay| Arc::clone(&relay.peer_runtime))
+                .collect(),
+            readiness_stop.clone(),
+        ));
+        sleep(Duration::from_millis(200)).await;
+        let owner_stop_requested_at = Instant::now();
         self.shutdown_node(&cli_owner.token.node_id).await?;
         let owner_relay_stopped_at = Instant::now();
         let owner_death_interrupted = match open_consumer_stream(
@@ -3549,6 +3572,35 @@ impl ProductionCluster {
                 "production /readyz stayed unready after every survivor excused the stopped owner relay"
                     .into(),
             ));
+        }
+        // The marker was readable no later than the return of the stop.  A
+        // survivor may be unready only inside the owner-release window: a
+        // run that began between the stop request and one presence-read
+        // deadline after that return, and was over within the window.
+        tokio::time::sleep_until(
+            (owner_relay_stopped_at
+                + held_cut_recovery::RELEASE_WINDOW_TAIL
+                + Duration::from_millis(200))
+            .into(),
+        )
+        .await;
+        readiness_stop.cancel();
+        let readiness = readiness_sampler
+            .await
+            .map_err(|error| HarnessError::Process(format!("readiness sampler: {error}")))?
+            .across_stop(owner_stop_requested_at, owner_relay_stopped_at);
+        eprintln!(
+            "production cluster: survivor readiness across the owner relay stop: {readiness:?}"
+        );
+        if readiness.samples_before_stop < 10 || readiness.samples_after_window < 10 {
+            return Err(HarnessError::Process(format!(
+                "control: survivor readiness was not sampled on both sides of the stop: {readiness:?}"
+            )));
+        }
+        if readiness.unready_before_stop != 0 || readiness.unready_unexplained != 0 {
+            return Err(HarnessError::Process(format!(
+                "a survivor was unready across the owner relay's graceful stop outside its owner-release window: {readiness:?}"
+            )));
         }
 
         let heartbeat = heartbeat.join().await?;
@@ -6343,6 +6395,7 @@ async fn start_relay(
                     listener: None,
                     capacity: Default::default(),
                     turnover: None,
+                    stop_accepting: None,
                 },
                 device: AcceptedSocketOptions {
                     send_buffer_bytes: harness.device_send_buffer_bytes,
@@ -6350,6 +6403,7 @@ async fn start_relay(
                     listener: None,
                     capacity: Default::default(),
                     turnover: None,
+                    stop_accepting: None,
                 },
                 consumer_upgrade_barrier,
                 consumer_peer_admission_barrier,

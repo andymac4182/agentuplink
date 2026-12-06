@@ -104,13 +104,77 @@ pub enum RelayBeaconError {
     TtlShorterThanRefreshPeriods,
     /// The deployment incarnation, node or boot identifier is empty.
     InvalidIdentity,
-    /// A starting relay could not delete its node's departure marker within
-    /// its bounded attempts; it must not bind a listener.
-    DepartureMarkerNotCleared,
+    /// A starting relay could not delete its node's departure marker; it
+    /// must not serve.  Carries why, and how many attempts were made.
+    DepartureMarkerNotCleared {
+        cause: DepartureClearFailure,
+        attempts: u8,
+    },
+}
+
+/// Why a starting relay's delete of its node's departure marker failed.
+/// The kind only: no key, address, credential or authority message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DepartureClearFailure {
+    /// The authority did not answer within
+    /// [`RELAY_BEACON_OPERATION_DEADLINE`].  Retried.
+    Deadline,
+    /// The authority connection or command failed.  Retried.
+    Database,
+    /// The delete was dispatched and its reply was lost.  Retried: the
+    /// delete is idempotent.
+    OutcomeUnknown,
+    /// The authority, or the catalog in front of it, refused the delete.
+    /// Never retried: the same call gets the same answer.
+    Refused(&'static str),
+}
+
+impl DepartureClearFailure {
+    fn classify(error: &tunnel_catalog::CatalogError) -> Self {
+        use tunnel_catalog::CatalogError;
+        match error {
+            CatalogError::Database(_) => Self::Database,
+            CatalogError::WriteOutcomeUnknown(_) => Self::OutcomeUnknown,
+            CatalogError::InvalidInput(_) => Self::Refused("invalid_input"),
+            CatalogError::NotFound => Self::Refused("not_found"),
+            CatalogError::Unauthorized => Self::Refused("unauthorized"),
+            CatalogError::Conflict(_) => Self::Refused("conflict"),
+            CatalogError::OwnerBusy
+            | CatalogError::StaleOwner
+            | CatalogError::InvalidOwner
+            | CatalogError::RevisionOverflow => Self::Refused("unexpected"),
+            CatalogError::Serialization(_) => Self::Refused("serialization"),
+        }
+    }
+
+    /// Whether another attempt can get a different answer.
+    #[must_use]
+    pub const fn transient(self) -> bool {
+        !matches!(self, Self::Refused(_))
+    }
+
+    /// A fixed, payload-free label for logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deadline => "deadline",
+            Self::Database => "database",
+            Self::OutcomeUnknown => "outcome_unknown",
+            Self::Refused(kind) => kind,
+        }
+    }
 }
 
 impl fmt::Display for RelayBeaconError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::DepartureMarkerNotCleared { cause, attempts } = self {
+            return write!(
+                formatter,
+                "relay departure marker could not be cleared before startup \
+                 (cause={}, attempts={attempts})",
+                cause.as_str()
+            );
+        }
         formatter.write_str(match self {
             Self::InvalidTtl => "relay beacon lifetime is out of bounds",
             Self::InvalidRefresh => "relay beacon refresh period is too short",
@@ -118,7 +182,7 @@ impl fmt::Display for RelayBeaconError {
                 "relay beacon lifetime is shorter than two refresh periods"
             }
             Self::InvalidIdentity => "relay beacon identity is invalid",
-            Self::DepartureMarkerNotCleared => {
+            Self::DepartureMarkerNotCleared { .. } => {
                 "relay departure marker could not be cleared before startup"
             }
         })
@@ -200,31 +264,48 @@ pub(crate) struct PeerPresenceObservation {
 /// before it refuses to start.
 pub const DEPARTURE_CLEAR_ATTEMPTS: u8 = 3;
 
+/// The wait before the second attempt; it doubles before each later one.
+pub const DEPARTURE_CLEAR_BACKOFF: Duration = Duration::from_millis(250);
+
 /// Delete `node_id`'s departure marker before a starting relay binds its
 /// private peer endpoint or serves any listener (task row E1-33), so a marker
-/// its previous boot left can never be read beside this process.  Bounded:
-/// [`DEPARTURE_CLEAR_ATTEMPTS`] attempts of
-/// [`RELAY_BEACON_OPERATION_DEADLINE`] each.
+/// its previous boot left can never be read beside this process.
+///
+/// Bounded: at most [`DEPARTURE_CLEAR_ATTEMPTS`] attempts of
+/// [`RELAY_BEACON_OPERATION_DEADLINE`] each, with a doubling wait from
+/// [`DEPARTURE_CLEAR_BACKOFF`] between them.  Only a failure that another
+/// attempt can change is retried (no answer, a connection or command
+/// failure, a lost reply); a refusal ends the attempts at once.
 ///
 /// # Errors
-/// [`RelayBeaconError::DepartureMarkerNotCleared`] when no attempt was
-/// acknowledged; the relay then fails closed and does not start.
+/// [`RelayBeaconError::DepartureMarkerNotCleared`] with the last failure's
+/// kind when no attempt was acknowledged; the relay then fails closed and
+/// does not start.
 pub async fn clear_departure_marker_before_start(
     catalog: &SharedCatalog,
     deployment_incarnation: &str,
     node_id: &str,
 ) -> Result<bool, RelayBeaconError> {
-    for _ in 0..DEPARTURE_CLEAR_ATTEMPTS {
-        if let Ok(Ok(cleared)) = tokio::time::timeout(
+    let mut backoff = DEPARTURE_CLEAR_BACKOFF;
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        let cause = match tokio::time::timeout(
             RELAY_BEACON_OPERATION_DEADLINE,
             catalog.clear_relay_departure(deployment_incarnation, node_id),
         )
         .await
         {
-            return Ok(cleared);
+            Ok(Ok(cleared)) => return Ok(cleared),
+            Ok(Err(error)) => DepartureClearFailure::classify(&error),
+            Err(_) => DepartureClearFailure::Deadline,
+        };
+        if !cause.transient() || attempts >= DEPARTURE_CLEAR_ATTEMPTS {
+            return Err(RelayBeaconError::DepartureMarkerNotCleared { cause, attempts });
         }
+        tokio::time::sleep(backoff).await;
+        backoff = backoff.saturating_mul(2);
     }
-    Err(RelayBeaconError::DepartureMarkerNotCleared)
 }
 
 impl PeerBeaconObservation {
@@ -274,7 +355,9 @@ pub const DEPARTURE_BARRIER_BOUND: Duration = Duration::from_secs(5);
 ///
 /// It exists only in a build with the `test-hooks` feature, which no shipped
 /// build enables, so a production relay can neither construct nor install
-/// one.  Each [`Self::arm`] holds exactly one publication and starts a new
+/// one.  The hold is further compiled only with `debug_assertions`: a release
+/// build that does get the feature (a `--workspace --release` build unifies
+/// it from the harness) has the type and an installer that does nothing.  Each [`Self::arm`] holds exactly one publication and starts a new
 /// round: it clears what an earlier round left in [`Self::reached`] and
 /// [`Self::release`].  A process publishes its departure at most once, so a
 /// second round is only ever observed on a barrier shared between relays.
@@ -528,7 +611,13 @@ impl RelayLiveness {
                 node_id = %self.beacon.node_id,
                 "relay published its graceful departure; peers excuse it without confirmations"
             );
-            #[cfg(feature = "test-hooks")]
+            // The hold itself is compiled only into a debug build.  The
+            // harness turns `test-hooks` on as a dependency feature, so a
+            // `--workspace --release` build unifies it into the relay
+            // binary; a `compile_error!` here would break those builds
+            // (`scripts/m7-local-source-parity-build.sh --profile release`),
+            // so instead no release build can contain the hold at all.
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
             if let Some(barrier) = self.departure_barrier.get() {
                 barrier.hold().await;
             }

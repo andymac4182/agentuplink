@@ -162,9 +162,17 @@ so these gates exercise cluster readiness with the absent-peer excuse of
   marker when it owns nothing, and a survivor that had read its beacon
   excuses it on its first unanswered pass. **A gate must not expect the
   survivors to fail closed after this stop**: they may be unready for the
-  pass that ran before the marker was readable, or not at all (0 unready
-  `/readyz` observations in four runs of `verify-m7-production`). What is
-  required instead is that the stopped relay owns nothing, that every
+  pass that ran before the marker was readable, or not at all. That is
+  asserted, not only printed: `verify-m7-production` and
+  `verify-e1-33-graceful-departure` sample every survivor's readiness every
+  5 ms from before the stop until after the release window, and fail on any
+  run of unready samples that began before the stop, began more than one
+  presence-read deadline (2 s) after the marker was readable, or outlasted
+  the window (marker + 1 s refresh period + 5 s probe deadline + 2 s read
+  deadline + 1 s). A run inside the window is the known ordering gap
+  (docs/cluster.md) and is reported with its length. Both gates also require
+  samples on both sides of the window, so the check cannot pass unsampled.
+  What is required besides is that the stopped relay owns nothing, that every
   survivor holds its route `absent` (required, excused, not routable),
   excused by departure, and is ready, within the same 24 second bound from
   the return of the stop, 3 x (1 s interval + 5 s probe deadline + 2 s
@@ -209,8 +217,10 @@ so these gates exercise cluster readiness with the absent-peer excuse of
   retryable `Disconnected` and the supervisor reconnects a fresh session.
   `verify-e1-33-graceful-departure` stops the relay that owns a live session
   and holds it between its departure marker and the rest of its shutdown: it
-  asserts the marker present, the beacon deleted and no owner for the device
-  at that point, and that every survivor excuses the relay by its departure.
+  asserts the marker present, the beacon deleted and no owner record naming
+  the stopped relay at that point (the device reconnects by itself, so it may
+  already be owned by a survivor), and that every survivor excuses the relay
+  by its departure.
   It measures but does not assert that the peer listener is still open then;
   on this tree it is not (docs/cluster.md, known gap).  It then requires the
   departed route `absent` and every survivor ready, the device attached to a
@@ -218,7 +228,14 @@ so these gates exercise cluster readiness with the absent-peer excuse of
   survivor to assert the fail-closed rule that an announced stop no longer
   shows (see "Killing a relay" below).  The hold is
   `tunnel_relay::DepartureBarrier`, compiled only with the relay crate's
-  `test-hooks` feature, which this harness alone enables.  The fixture stops
+  `test-hooks` feature, which this harness alone enables, and the hold itself
+  only into a debug build: the harness is a workspace member, so a
+  `--workspace --release` build (`scripts/m7-local-source-parity-build.sh
+  --profile release`, the flood and listener-capacity demos) unifies the
+  feature into the relay it builds, and that relay has no hold.  The gate
+  refuses to run from a release build.  Builds that ship (`release.yml`,
+  `scripts/package_release.py`, both Dockerfiles, the soak workflow) build
+  their packages by name without the harness and never get the feature.  The fixture stops
   its relays through `RunningRelay::shutdown`; it does not build a
   `ClusterRelay`.  The production stop (`ClusterRelay::shutdown`) is covered
   by `tests/e1_embedded_node.rs`: each host of its rolling restart must
@@ -226,7 +243,14 @@ so these gates exercise cluster readiness with the absent-peer excuse of
   `relay.shutdown()`, its next boot must have deleted the marker, and a host
   killed with SIGKILL must leave none.  Which stop publishes is decided by
   `departure_may_be_published`, covered by unit tests of both ways the actor
-  can be stopped and of the refusing cases.
+  can be stopped and of the refusing cases, including an actor that ended
+  without running `close_all`.  The production start path's delete of a
+  stale marker is covered by `tests/m7_deployment_port_binding.rs` (the
+  real binary, refused at its peer bind after the delete; red when the call
+  is removed from `startup.rs`).  A graceful stop closes the public
+  listening sockets before it waits for the actor: covered by
+  `stop_accepting_refuses_new_connections_and_keeps_serving_accepted_ones`
+  (transport) and the two `e1_33_*stop_accepting*` relay lifecycle tests.
 
 What the fixture does **not** model:
 

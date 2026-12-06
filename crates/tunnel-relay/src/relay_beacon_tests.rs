@@ -30,6 +30,8 @@ pub(crate) enum BeaconFault {
     Fail = 1,
     /// Operations never answer.
     Hang = 2,
+    /// Operations are refused by the authority (a definite answer).
+    Refuse = 3,
 }
 
 /// A memory catalog whose beacon reads and writes can be made to fail (a
@@ -95,7 +97,8 @@ impl SwitchableBeacons {
             1 => Err(CatalogError::Database(
                 std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
             )),
-            _ => std::future::pending().await,
+            2 => std::future::pending().await,
+            _ => Err(CatalogError::Unauthorized),
         }
     }
 }
@@ -675,15 +678,59 @@ async fn e1_33_a_starting_relay_clears_its_nodes_marker_or_does_not_start() {
         observer.observe_peer("relay-b").await,
         PeerBeaconObservation::Departed
     );
+    // A lost connection may heal: every attempt is made, with the doubling
+    // wait between them, and the diagnostic keeps the failure's kind.
     catalog.set_writes(BeaconFault::Fail);
+    let started = Instant::now();
+    let refused = crate::relay_beacon::clear_departure_marker_before_start(
+        &shared,
+        TEST_INCARNATION,
+        "relay-b",
+    )
+    .await
+    .expect_err("a failing authority cleared the marker");
+    let waited = started.elapsed();
     assert_eq!(
-        crate::relay_beacon::clear_departure_marker_before_start(
-            &shared,
-            TEST_INCARNATION,
-            "relay-b"
-        )
-        .await,
-        Err(RelayBeaconError::DepartureMarkerNotCleared)
+        refused,
+        RelayBeaconError::DepartureMarkerNotCleared {
+            cause: crate::relay_beacon::DepartureClearFailure::Database,
+            attempts: crate::relay_beacon::DEPARTURE_CLEAR_ATTEMPTS,
+        }
+    );
+    assert!(
+        waited >= crate::relay_beacon::DEPARTURE_CLEAR_BACKOFF * 3
+            && waited < crate::relay_beacon::DEPARTURE_CLEAR_BACKOFF * 3 + Duration::from_secs(2),
+        "three attempts at a failing authority took {waited:?}, not the two backoffs"
+    );
+    assert_eq!(
+        refused.to_string(),
+        "relay departure marker could not be cleared before startup (cause=database, attempts=3)"
+    );
+    // A refusal is a definite answer: one attempt, no wait.
+    catalog.set_writes(BeaconFault::Refuse);
+    let started = Instant::now();
+    let refused = crate::relay_beacon::clear_departure_marker_before_start(
+        &shared,
+        TEST_INCARNATION,
+        "relay-b",
+    )
+    .await
+    .expect_err("a refusing authority cleared the marker");
+    assert_eq!(
+        refused,
+        RelayBeaconError::DepartureMarkerNotCleared {
+            cause: crate::relay_beacon::DepartureClearFailure::Refused("unauthorized"),
+            attempts: 1,
+        }
+    );
+    assert!(
+        started.elapsed() < crate::relay_beacon::DEPARTURE_CLEAR_BACKOFF,
+        "a refused delete was retried or waited: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        refused.to_string(),
+        "relay departure marker could not be cleared before startup (cause=unauthorized, attempts=1)"
     );
     assert_eq!(
         observer.observe_peer("relay-b").await,

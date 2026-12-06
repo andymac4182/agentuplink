@@ -365,6 +365,20 @@ pub struct AcceptedSocketOptions {
     /// the default, never recycles a connection; the relay sets it on the
     /// public consumer listener only.
     pub turnover: Option<crate::ListenerTurnover>,
+    /// Stop accepting without stopping serving (E1-33).  When this token is
+    /// cancelled the listening socket is closed at once, so a new connection
+    /// is refused by the operating system, and every connection already
+    /// accepted is served until the listener's own cancellation.  `None`,
+    /// the default, accepts until that cancellation.
+    pub stop_accepting: Option<CancellationToken>,
+}
+
+/// Resolves when `token` is cancelled; never, without one.
+async fn stop_accepting_requested(token: Option<&CancellationToken>) {
+    match token {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Errors returned by the listener supervisor itself.  A malformed or
@@ -523,6 +537,8 @@ pub async fn serve_with_listener_options(
     let pressure =
         crate::fairness::ListenerPressure::new(listener_name, socket_options.diagnostics.clone());
 
+    let stop_accepting = socket_options.stop_accepting.clone();
+    let mut accepting_stopped = false;
     loop {
         // M6-C153: take a slot before accepting.  While neither a connection
         // permit nor a refusal slot is free the listener does not accept, so
@@ -531,6 +547,10 @@ pub async fn serve_with_listener_options(
         let slot = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            () = stop_accepting_requested(stop_accepting.as_ref()) => {
+                accepting_stopped = true;
+                break;
+            }
             Some(result) = tasks.join_next() => {
                 if let Err(error) = joined_result(result) {
                     first_error = Some(error);
@@ -544,6 +564,10 @@ pub async fn serve_with_listener_options(
         let (stream, remote_addr) = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            () = stop_accepting_requested(stop_accepting.as_ref()) => {
+                accepting_stopped = true;
+                break;
+            }
             Some(result) = tasks.join_next() => {
                 // The slot is released and taken again on the next pass.
                 if let Err(error) = joined_result(result) {
@@ -694,6 +718,24 @@ pub async fn serve_with_listener_options(
         }
     }
 
+    // Close the listening socket now.  After a stop-accepting request the
+    // connections already accepted are served until the listener itself is
+    // cancelled; a connection waiting in the listen backlog is reset.
+    drop(listener);
+    if accepting_stopped {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                Some(result) = tasks.join_next() => {
+                    if let Err(error) = joined_result(result) {
+                        first_error = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     if first_error.is_some() {
         cancel.cancel();
     }
@@ -1856,6 +1898,7 @@ mod tests {
                 listener: None,
                 capacity: ListenerCapacity::default(),
                 turnover: None,
+                stop_accepting: None,
             },
         ));
 
@@ -1908,6 +1951,7 @@ mod tests {
                 listener: None,
                 capacity: ListenerCapacity::default(),
                 turnover: None,
+                stop_accepting: None,
             },
         ));
 
@@ -1972,6 +2016,7 @@ mod tests {
                     ..ListenerCapacity::default()
                 },
                 turnover: None,
+                stop_accepting: None,
             },
         ));
 
@@ -2037,6 +2082,7 @@ mod tests {
                 listener: None,
                 capacity: ListenerCapacity::default(),
                 turnover: None,
+                stop_accepting: None,
             },
         ));
 

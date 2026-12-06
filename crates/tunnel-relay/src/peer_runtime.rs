@@ -1416,14 +1416,11 @@ impl PeerRuntime {
             // The read rides the probe's bounded concurrency and has its own
             // deadline; it is evidence for this pass alone.
             //
-            // A probe that was answered reads the same key for the boot
-            // identifier of the peer's beacon (E1-33): a later departure
-            // marker excuses the route at once only if it names that boot.
+            // An answered probe reads nothing here: its result must not wait
+            // for the authority.  The boot identifier of an answering peer's
+            // beacon is read once per pass, after every result is recorded.
             let presence = match (&result, &self.liveness) {
                 (Err(error), Some(liveness)) if probe_failure_may_be_absence(error) => {
-                    Some(liveness.observe_peer_presence(target.node_id()).await)
-                }
-                (Ok(_), Some(liveness)) => {
                     Some(liveness.observe_peer_presence(target.node_id()).await)
                 }
                 _ => None,
@@ -1432,6 +1429,7 @@ impl PeerRuntime {
         }))
         .buffer_unordered(MAX_CONCURRENT_PEER_PROBES);
         let mut first_error = None;
+        let mut answered = Vec::new();
         while let Some((target, result, presence)) = probes.next().await {
             let beacon = presence.as_ref().map(|presence| presence.state);
             match result {
@@ -1446,21 +1444,14 @@ impl PeerRuntime {
                         .record_probe_proven_at(revision, &target, &observed_spki)
                         .await
                         .map_err(peer_readiness_error)?;
-                    if published
-                        && let Some(boot_id) = presence
-                            .as_ref()
-                            .and_then(|presence| presence.beacon_boot.as_deref())
-                    {
-                        readiness
-                            .record_beacon_boot_at(revision, &target, boot_id)
-                            .await
-                            .map_err(peer_readiness_error)?;
-                    }
                     if was_absent && published {
                         tracing::info!(
                             node_id = %target.node_id(),
                             "excused peer answered its probe again; its route is proven and routable"
                         );
+                    }
+                    if published {
+                        answered.push(target);
                     }
                     // A successful health stream proves one slot for this
                     // route only; stale results are deliberately ignored.
@@ -1541,6 +1532,29 @@ impl PeerRuntime {
                         );
                     }
                     first_error.get_or_insert(error);
+                }
+            }
+        }
+        drop(probes);
+        // E1-33: a later departure marker excuses a route at once only if it
+        // names the boot whose beacon was read beside an answered probe.
+        // Those reads run here, together and after every probe result of the
+        // pass is published, so a slow authority costs the pass one read
+        // deadline and delays no reachable result.  A failed read records
+        // nothing: the route keeps the boot an earlier pass saw, or none,
+        // and a marker then excuses only through the confirmations.
+        if let Some(liveness) = &self.liveness {
+            let mut boots = stream::iter(answered.into_iter().map(|target| async move {
+                let presence = liveness.observe_peer_presence(target.node_id()).await;
+                (target, presence.beacon_boot)
+            }))
+            .buffer_unordered(MAX_CONCURRENT_PEER_PROBES);
+            while let Some((target, boot_id)) = boots.next().await {
+                if let Some(boot_id) = boot_id {
+                    readiness
+                        .record_beacon_boot_at(revision, &target, &boot_id)
+                        .await
+                        .map_err(peer_readiness_error)?;
                 }
             }
         }
