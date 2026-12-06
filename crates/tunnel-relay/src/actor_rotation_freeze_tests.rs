@@ -1340,6 +1340,95 @@ async fn recovering_session_defers_consumer_fin_without_failure_deadline() {
     assert_eq!(fixture.relay_last_emitted(), 1);
 }
 
+/// E1-33: a consumer close that arrives after the data carrier died but
+/// before the actor has processed that loss finds no writable carrier and no
+/// freeze yet.  The FIN is a publication failure at that instant and arms the
+/// fail-closed window, but the recovery episode that begins a moment later
+/// freezes the writer, so nothing could publish it for the rest of the
+/// episode: measured against three real relays, the window ended a session
+/// 5 seconds into a 30 second episode (`TERMINAL_FIN_TIMEOUT`).  The terminal
+/// is now retained for the successor carrier and the window does not close a
+/// session inside its episode.  It is not cleared or extended: once the
+/// episode is over it applies exactly as before.
+#[tokio::test]
+async fn e1_33_a_fin_refused_by_a_lost_carrier_waits_for_the_recovery_episode() {
+    let mut fixture = FreezeFixture::new("lost-carrier-fin", false);
+    {
+        let now_ms = super::monotonic_millis();
+        let mut rotation = test_rotation_runtime(now_ms, fixture.attempt.clone(), now_ms + 60_000);
+        rotation.attempt = None;
+        fixture
+            .actor
+            .sessions
+            .get_mut(&fixture.key.scope())
+            .expect("fixture session")
+            .rotation = Some(rotation);
+    }
+    let _active = fixture.write(b"active-record");
+    assert_eq!(sequenced(&drain_data(&mut fixture.old_rx)).len(), 1);
+
+    // The carrier's socket task is gone; the actor has not been told yet.
+    let (_unused_tx, unused_rx) = mpsc::channel(1);
+    drop(std::mem::replace(&mut fixture.old_rx, unused_rx));
+    assert_ne!(fixture.phase(), RotationPhase::Recovering);
+    assert!(
+        fixture
+            .actor
+            .close_echo_stream(&fixture.key, STREAM_ID, OPERATION_ID)
+    );
+    assert!(fixture.stream().terminal);
+    assert!(fixture.stream().terminal_fin_failure);
+    assert_eq!(
+        fixture.stream().pending_terminal,
+        Some(Terminal::Fin),
+        "the refused FIN is retained for the successor carrier"
+    );
+    assert!(fixture.session().terminal_fin_failure_deadline.is_armed());
+    assert_eq!(fixture.relay_last_emitted(), 1, "no phantom FIN sequence");
+
+    // Now the loss is processed and the recovery episode begins.
+    fixture
+        .actor
+        .disconnect_data(fixture.old_carrier.clone())
+        .await;
+    assert_eq!(fixture.phase(), RotationPhase::Recovering);
+
+    // The window runs out while the episode is still running.
+    let key = fixture.key.clone();
+    if let Some(session) = fixture.actor.sessions.get_mut(&key.scope()) {
+        session
+            .terminal_fin_failure_deadline
+            .set(Some(Instant::now()));
+    }
+    fixture.actor.tick().await;
+    assert!(
+        fixture.session_alive(),
+        "an unpublishable FIN must not end a session inside its recovery episode"
+    );
+    assert_eq!(fixture.phase(), RotationPhase::Recovering);
+    assert_eq!(fixture.stream().pending_terminal, Some(Terminal::Fin));
+    assert!(
+        fixture.session().terminal_fin_failure_deadline.is_armed(),
+        "the window is neither cleared nor extended by the episode"
+    );
+
+    // Once the episode is over and the FIN is still unpublished, the same
+    // window fails the session closed on the next tick.
+    if let Some(session) = fixture.actor.sessions.get_mut(&key.scope()) {
+        session.rotation = None;
+    }
+    fixture.actor.tick().await;
+    assert!(!fixture.session_alive());
+    assert_eq!(
+        fixture
+            .actor
+            .session_terminal_events
+            .back()
+            .map(|event| event.reason),
+        Some("TERMINAL_FIN_TIMEOUT")
+    );
+}
+
 /// protocol.md, "Abort, deadline and loss during handover": "Old transport
 /// fails before drain completes: do not declare a successful drain or discard
 /// an unacknowledged prefix. Close failed/candidate transports as needed to
