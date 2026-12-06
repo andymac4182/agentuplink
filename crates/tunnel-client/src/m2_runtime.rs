@@ -924,6 +924,12 @@ struct RecoveryRuntime {
     /// The current recovery candidate's bounded attachment/phase deadline.
     /// This is separate from the immutable episode deadline and survives the
     /// pending-candidate bookkeeping until the recovery handshake activates.
+    ///
+    /// It bounds a candidate, so it ends with the candidate: once the
+    /// candidate is lost and its closure recorded there is nothing left for
+    /// it to bound, and `finish_recovery_candidate_loss` clears it.  From
+    /// then on only the immutable episode deadline (`deadline_ms`) bounds
+    /// the wait for the coordinator's next `RECOVERY_BEGIN` (E1-33).
     attempt_deadline_ms: Option<u64>,
     /// Connection IDs whose closure was already authenticated by the prior
     /// RECOVERY_CLOSED pair in this episode. They remain in the local fence
@@ -9866,6 +9872,16 @@ impl M2Actor {
             })?;
         self.closed_for_recovery
             .insert(evidence.connection_id.clone(), evidence);
+        // The phase deadline belonged to the candidate that is now closed.
+        // Left armed, it ended the whole episode at the next maintenance
+        // tick although the candidate it bounded was already released and
+        // the episode still had budget (E1-33): a candidate the coordinator
+        // never saw attach is retried by the coordinator, and the connector
+        // has to be there for that RECOVERY_BEGIN.  The wait is bounded by
+        // the episode deadline, which `handle_rotation_deadline` enforces.
+        if let Some(recovery) = self.recovery.as_mut() {
+            recovery.attempt_deadline_ms = None;
+        }
         // `candidate_closed` records only this connector's side of the
         // bilateral closure.  RotationState still owns the physical
         // allocation until the next RECOVERY_BEGIN consumes this evidence via
@@ -15977,6 +15993,217 @@ mod tests {
                 .closed_connection_ids,
             vec![second_candidate]
         );
+    }
+
+    /// E1-33: a recovery candidate that is lost before its phase deadline
+    /// leaves the episode waiting for the coordinator's next attempt.  The
+    /// candidate's phase deadline used to stay armed after the candidate was
+    /// released, so the next maintenance tick past it ended the whole episode
+    /// (`recovery candidate phase deadline expired`) with the episode budget
+    /// unused.  The episode must outlive the lost candidate's deadline,
+    /// accept the next `RECOVERY_BEGIN`, and still end at the immutable
+    /// episode deadline.
+    #[tokio::test]
+    async fn a_lost_recovery_candidates_phase_deadline_does_not_end_the_episode() {
+        let (mut actor, active_key, active_receiver, mut control_receiver) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        drop(active_receiver);
+        let (active_tx, mut active_commands) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
+        let reader_cancel = actor.active.reader_cancel.clone();
+        actor.active.tx = active_tx;
+        actor.active.reader = Some(tokio::spawn(async move {
+            reader_cancel.cancelled().await;
+        }));
+        actor.active.writer = Some(tokio::spawn(async move {
+            while let Some(command) = active_commands.recv().await {
+                if let CarrierCommand::Close(reply) = command {
+                    let _ = reply.send(());
+                    break;
+                }
+            }
+        }));
+        actor.remember_recovery_trigger(RecoveryTriggerClass::ReaderClosed, &active_key);
+
+        let roster =
+            tunnel_protocol::rotation_control::StreamRoster::new("lost-candidate-snapshot", vec![]);
+        let episode_id = "lost-candidate-episode".to_owned();
+        let first_attempt = RotationAttemptIdentity::new(
+            "session",
+            1,
+            "owner",
+            "lost-candidate-one",
+            active_key.generation,
+            active_key.generation + 1,
+            active_key.connection_id.clone(),
+            "lost-candidate-first",
+        );
+        let recovery_timeout_ms = actor.rotation.config().recovery_timeout_ms;
+        actor
+            .handle_recovery_begin(RecoveryBegin {
+                message_id: "lost-candidate-begin-one".to_owned(),
+                reply_to: String::new(),
+                attempt: first_attempt.clone(),
+                episode_id: episode_id.clone(),
+                attempt_no: 1,
+                roster: roster.clone(),
+                remaining_ms: recovery_timeout_ms,
+            })
+            .await
+            .expect("first recovery begin closes the active carrier");
+        let _ = drain_control_messages(&mut control_receiver);
+        let mut peer_closed = {
+            let recovery = actor.recovery.as_ref().expect("recovery context");
+            RecoveryClosed {
+                message_id: "lost-candidate-closed-one".to_owned(),
+                reply_to: recovery.begin.message_id.clone(),
+                attempt: recovery.begin.attempt.clone(),
+                episode_id: recovery.begin.episode_id.clone(),
+                attempt_no: recovery.begin.attempt_no,
+                closed_connection_ids: recovery.local_closed.closed_connection_ids.clone(),
+                closure_digest: String::new(),
+            }
+        };
+        peer_closed.closure_digest = peer_closed
+            .closure_digest_for(RecoverySide::Relay)
+            .expect("relay closure digest");
+        actor
+            .handle_recovery_closed(peer_closed)
+            .expect("owner closure proof authenticates the first pair");
+
+        // The owner's ROTATE_PREPARE reserves the socket, arms the
+        // candidate's phase deadline and starts the dial.  Nothing is driven
+        // by hand: the deadline below is the one the handler armed.
+        let (reply_to, closure_digest) = {
+            let recovery = actor.recovery.as_ref().expect("recovery context");
+            (
+                recovery.local_closed.message_id.clone(),
+                recovery
+                    .progress
+                    .combined_digest()
+                    .expect("both closure proofs are combined")
+                    .to_owned(),
+            )
+        };
+        const CANDIDATE_PHASE_MS: u64 = 50;
+        actor
+            .handle_rotate_prepare(RotatePrepare {
+                message_id: "lost-candidate-prepare-one".to_owned(),
+                reply_to,
+                attempt: first_attempt.clone(),
+                attachment_purpose: DataAttachmentPurpose::Recovery {
+                    episode_id: episode_id.clone(),
+                    attempt_no: 1,
+                    closure_digest,
+                },
+                attachment_ticket: "lost-candidate-ticket".to_owned(),
+                reconnect_credential: None,
+                remaining_ms: CANDIDATE_PHASE_MS,
+            })
+            .await
+            .expect("the first recovery candidate is prepared");
+        let (episode_deadline_ms, candidate_deadline_ms) = {
+            let recovery = actor.recovery.as_ref().expect("recovery context");
+            (
+                recovery.deadline_ms,
+                recovery
+                    .attempt_deadline_ms
+                    .expect("ROTATE_PREPARE arms the candidate's phase deadline"),
+            )
+        };
+        assert!(
+            candidate_deadline_ms < episode_deadline_ms,
+            "the candidate's phase deadline is inside the episode"
+        );
+
+        // The dial failed: the carrier event closes the candidate and
+        // records it as lost.
+        let first_candidate = first_attempt.new_connection_id.clone();
+        actor
+            .handle_carrier_event(CarrierEvent::CandidateFailed {
+                attempt: first_attempt.clone(),
+            })
+            .await
+            .expect("first candidate loss records local closure");
+        assert!(
+            actor.pending_candidate.is_none(),
+            "the candidate is released"
+        );
+
+        // The condition: the lost candidate's phase deadline has passed and
+        // the episode still has budget.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while actor.now_ms() <= candidate_deadline_ms {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the candidate's phase deadline passes");
+        assert!(
+            actor.now_ms() < episode_deadline_ms,
+            "the episode still has budget"
+        );
+
+        actor
+            .handle_rotation_deadline()
+            .await
+            .expect("a released candidate's phase deadline must not end an episode with budget");
+        assert!(
+            actor.recovery.is_some() && actor.rotation.phase() == RotationPhase::Recovering,
+            "the episode waits for the coordinator's next attempt"
+        );
+
+        // The coordinator's next attempt is accepted and attests exactly the
+        // lost candidate.
+        actor
+            .handle_recovery_begin(RecoveryBegin {
+                message_id: "lost-candidate-begin-two".to_owned(),
+                reply_to: String::new(),
+                attempt: RotationAttemptIdentity::new(
+                    "session",
+                    1,
+                    "owner",
+                    "lost-candidate-two",
+                    active_key.generation,
+                    active_key.generation + 2,
+                    active_key.connection_id.clone(),
+                    "lost-candidate-second",
+                ),
+                episode_id,
+                attempt_no: 2,
+                roster,
+                remaining_ms: episode_deadline_ms.saturating_sub(actor.now_ms()).max(1),
+            })
+            .await
+            .expect("attempt two starts after the lost candidate's deadline");
+        let expired_at = actor.now_ms();
+        let recovery = actor.recovery.as_mut().expect("second attempt context");
+        assert_eq!(recovery.begin.attempt_no, 2);
+        assert_eq!(
+            recovery.local_closed.closed_connection_ids,
+            vec![first_candidate]
+        );
+        assert_eq!(
+            recovery.deadline_ms, episode_deadline_ms,
+            "a retry never moves the episode deadline"
+        );
+
+        // The bound that remains is the episode deadline, and it still ends
+        // the episode with its own published detail.
+        recovery.deadline_ms = expired_at;
+        let error = actor
+            .handle_rotation_deadline()
+            .await
+            .expect_err("the episode deadline still ends the episode");
+        match error {
+            ClientError::Transport { scope, detail } => {
+                assert_eq!(scope, "retained recovery");
+                assert!(
+                    detail.starts_with("recovery episode deadline expired"),
+                    "unexpected detail: {detail}"
+                );
+            }
+            other => panic!("episode deadline returned the wrong error category: {other:?}"),
+        }
     }
 
     /// M7-C123: recovery activation moves the attempt into

@@ -75,6 +75,27 @@ pub const fn recovery_retry_delay_ms(completed_attempt_no: u64) -> Option<Rotati
     }
 }
 
+/// How long the coordinator waits for one recovery candidate that has not
+/// attached before it abandons that candidate and starts the next attempt.
+///
+/// A candidate the coordinator never saw attach produces no loss event on the
+/// coordinator: the connector's dial was refused or is still held somewhere
+/// short of the owner.  Only a clock can end such an attempt, and it must end
+/// early enough to leave room for the attempts that remain, so the episode
+/// budget is divided evenly between the [`MAX_RECOVERY_ATTEMPTS`] candidates:
+/// with the 30 second default that is 10 seconds each, attempts starting at
+/// 0, 10 and 20 seconds.  This wait is the pacing between unattached
+/// attempts; [`RECOVERY_RETRY_DELAYS_MS`] still paces the retry after a
+/// candidate that attached and was then lost.  The final attempt has no
+/// window: it runs until its own attempt deadline or the episode deadline.
+/// The window never extends the episode deadline and is at least one
+/// millisecond.
+#[must_use]
+pub const fn unattached_recovery_window_ms(recovery_timeout_ms: RotationTime) -> RotationTime {
+    let window = recovery_timeout_ms / MAX_RECOVERY_ATTEMPTS as RotationTime;
+    if window == 0 { 1 } else { window }
+}
+
 /// Configurable timing and roster policy for a rotation machine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RotationConfig {

@@ -111,10 +111,13 @@ impl ClusterRelay {
         let _ = rekey_task.await;
         let _ = surrender_task.await;
         let membership_result = membership_handle.shutdown().await;
-        // The relay has drained and its ownership release has run.  Only now
-        // stop the liveness beacon and delete it (best effort, this exact
-        // boot only), so peers excuse a planned stop without waiting out the
-        // beacon lifetime, and never while this relay was still serving.
+        // The relay has drained and its ownership release has run.
+        // `RunningRelay::shutdown` announced the departure (marker written,
+        // beacon deleted) before it closed the peer listener when that
+        // release was complete (E1-33).  Stop the beacon writer and delete
+        // the beacon here for the cases where it was not announced (best
+        // effort, this exact boot only): peers then excuse the stop after
+        // the absence confirmations, without waiting out the beacon lifetime.
         drop(beacon_guard);
         let _ = beacon_task.await;
         let _ = liveness.clear().await;

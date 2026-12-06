@@ -73,6 +73,15 @@ impl SwitchableBeacons {
             .expect("withdraw beacon");
     }
 
+    /// Write `node_id`'s departure marker directly, as that relay's own
+    /// graceful stop would (its beacon for the same boot is deleted too).
+    pub(crate) async fn depart(&self, node_id: &str, boot_id: &str, ttl: Duration) {
+        self.inner
+            .publish_relay_departure(&beacon(node_id, boot_id), ttl)
+            .await
+            .expect("publish departure");
+    }
+
     pub(crate) async fn stored(&self, node_id: &str) -> Option<String> {
         self.inner
             .read_relay_beacon(TEST_INCARNATION, node_id)
@@ -124,6 +133,26 @@ impl Catalog for SwitchableBeacons {
     async fn clear_relay_beacon(&self, beacon: &RelayBeacon) -> Result<bool, CatalogError> {
         Self::fault(&self.writes).await?;
         self.inner.clear_relay_beacon(beacon).await
+    }
+
+    async fn publish_relay_departure(
+        &self,
+        beacon: &RelayBeacon,
+        ttl: Duration,
+    ) -> Result<(), CatalogError> {
+        Self::fault(&self.writes).await?;
+        self.inner.publish_relay_departure(beacon, ttl).await
+    }
+
+    async fn read_relay_presence(
+        &self,
+        deployment_incarnation: &str,
+        node_id: &str,
+    ) -> Result<tunnel_catalog::RelayPresence, CatalogError> {
+        Self::fault(&self.reads).await?;
+        self.inner
+            .read_relay_presence(deployment_incarnation, node_id)
+            .await
     }
 
     async fn resolve_device(
@@ -440,4 +469,148 @@ async fn until(mut done: impl FnMut() -> bool) {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+// ---- E1-33: a graceful stop is announced before the relay is gone ----
+
+/// The excuse decision table over one successful read.  A live beacon wins
+/// over everything; a marker counts only with the beacon absent.
+#[test]
+fn e1_33_departure_decision_table() {
+    let presence = |beacon: Option<&str>, departed: Option<&str>| tunnel_catalog::RelayPresence {
+        beacon: beacon.map(str::to_owned),
+        departed: departed.map(str::to_owned),
+    };
+    for (beacon, departed, expected) in [
+        (None, None, PeerBeaconObservation::Absent),
+        (None, Some("boot-1"), PeerBeaconObservation::Departed),
+        (Some("boot-1"), None, PeerBeaconObservation::Present),
+        // A stale marker beside a live beacon, same boot or a successor.
+        (
+            Some("boot-1"),
+            Some("boot-1"),
+            PeerBeaconObservation::Present,
+        ),
+        (
+            Some("boot-2"),
+            Some("boot-1"),
+            PeerBeaconObservation::Present,
+        ),
+    ] {
+        assert_eq!(
+            PeerBeaconObservation::from_presence(&presence(beacon, departed)),
+            expected,
+            "beacon={beacon:?} departed={departed:?}"
+        );
+    }
+}
+
+/// What a peer reads at each step of a relay's life: running, departed,
+/// marker lapsed, restarted.  A failed read is never a departure.
+#[tokio::test]
+async fn e1_33_a_peer_reads_departure_only_from_a_marker_without_a_beacon() {
+    let catalog = SwitchableBeacons::new();
+    let observer = liveness_for(&catalog, "relay-a");
+    let ttl = Duration::from_secs(1);
+    catalog
+        .publish("relay-b", "boot-b", Duration::from_secs(60))
+        .await;
+    assert_eq!(
+        observer.observe_peer("relay-b").await,
+        PeerBeaconObservation::Present
+    );
+    // A superseded boot's marker beside the running boot's beacon.
+    catalog.depart("relay-b", "boot-old", ttl).await;
+    assert_eq!(
+        observer.observe_peer("relay-b").await,
+        PeerBeaconObservation::Present,
+        "a stale marker excused a running relay"
+    );
+    assert_eq!(observer.diagnostics().peer_departures_observed, 0);
+    // The running boot departs: marker written, its beacon deleted.
+    catalog.depart("relay-b", "boot-b", ttl).await;
+    assert_eq!(catalog.stored("relay-b").await, None);
+    catalog.set_reads(BeaconFault::Fail);
+    assert_eq!(
+        observer.observe_peer("relay-b").await,
+        PeerBeaconObservation::ReadFailed
+    );
+    catalog.set_reads(BeaconFault::None);
+    assert_eq!(
+        observer.observe_peer("relay-b").await,
+        PeerBeaconObservation::Departed
+    );
+    assert_eq!(observer.diagnostics().peer_departures_observed, 1);
+    // The marker is never permanent: once it lapses the read is plain
+    // absence, which needs the confirmations.
+    tokio::time::sleep(ttl + Duration::from_millis(150)).await;
+    assert_eq!(
+        observer.observe_peer("relay-b").await,
+        PeerBeaconObservation::Absent
+    );
+    // A restart clears the marker with its first beacon write.
+    catalog
+        .depart("relay-b", "boot-b", Duration::from_secs(60))
+        .await;
+    catalog
+        .publish("relay-b", "boot-c", Duration::from_secs(60))
+        .await;
+    assert_eq!(
+        observer.observe_peer("relay-b").await,
+        PeerBeaconObservation::Present
+    );
+    catalog.withdraw("relay-b", "boot-c").await;
+    assert_eq!(
+        observer.observe_peer("relay-b").await,
+        PeerBeaconObservation::Absent,
+        "the restarted relay's first write left its predecessor's marker"
+    );
+}
+
+/// The departing process: one step writes the marker and deletes its own
+/// beacon, and from then on it writes no beacon, in process or at the
+/// authority.  A failed publication is counted and writes nothing.
+#[tokio::test]
+async fn e1_33_a_departed_process_never_writes_its_beacon_again() {
+    let catalog = SwitchableBeacons::new();
+    let liveness = liveness_for(&catalog, "relay-a");
+    let observer = liveness_for(&catalog, "relay-b");
+    assert!(liveness.refresh_once().await);
+    assert_eq!(
+        observer.observe_peer("relay-a").await,
+        PeerBeaconObservation::Present
+    );
+    catalog.set_writes(BeaconFault::Fail);
+    assert!(!liveness.publish_departure().await);
+    assert!(liveness.departing());
+    assert_eq!(liveness.diagnostics().departure_failures, 1);
+    assert_eq!(
+        observer.observe_peer("relay-a").await,
+        PeerBeaconObservation::Present,
+        "a failed publication changed what peers read"
+    );
+    catalog.set_writes(BeaconFault::None);
+    assert!(liveness.publish_departure().await);
+    assert_eq!(liveness.diagnostics().departures_published, 1);
+    assert_eq!(
+        observer.observe_peer("relay-a").await,
+        PeerBeaconObservation::Departed
+    );
+    let writes = liveness.diagnostics().beacon_writes;
+    assert!(
+        !liveness.refresh_once().await,
+        "a departed process refreshed"
+    );
+    assert_eq!(liveness.diagnostics().beacon_writes, writes);
+    // A write that was already in flight is refused by the authority.
+    assert!(matches!(
+        catalog
+            .refresh_relay_beacon(&beacon("relay-a", "relay-a-boot"), Duration::from_secs(60))
+            .await,
+        Err(CatalogError::Conflict(tunnel_catalog::RELAY_DEPARTED))
+    ));
+    assert_eq!(
+        observer.observe_peer("relay-a").await,
+        PeerBeaconObservation::Departed
+    );
 }

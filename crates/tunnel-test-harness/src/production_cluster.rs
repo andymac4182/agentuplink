@@ -279,6 +279,14 @@ mod lifecycle;
 pub use lifecycle::{LifecycleEvidence, validate_lifecycle_evidence, verify as verify_lifecycle};
 mod key_rotation;
 pub use key_rotation::{KeyRotationEvidence, validate_key_rotation_evidence};
+mod held_cut_recovery;
+pub use held_cut_recovery::{
+    GracefulDepartureEvidence, HeldCutCursors, HeldCutEmbeddedEvidence, HeldCutEpisodeEvidence,
+    HeldCutRecoveryEvidence, validate_graceful_departure_evidence,
+    validate_held_cut_embedded_evidence, validate_held_cut_episode_evidence,
+    validate_held_cut_recovery_evidence, verify as verify_held_cut_recovery,
+    verify_embedded as verify_held_cut_embedded, verify_graceful_departure,
+};
 mod readiness;
 pub use readiness::{PeerReadinessEvidence, validate_peer_readiness_evidence};
 mod owner_local_capacity;
@@ -1646,6 +1654,9 @@ struct ProductionRelay {
     /// `beacon_task` from the moment the peer listener is bound, and deleted
     /// by [`ProductionRelay::stop_beacon`] only after the relay has drained.
     liveness: Arc<RelayLiveness>,
+    /// Fixture-only hold on this relay's published departure (E1-33);
+    /// unarmed unless a gate arms it.
+    departure_barrier: Arc<tunnel_relay::DepartureBarrier>,
     beacon_task: Option<JoinHandle<()>>,
     /// Stops `beacon_task` if the relay is dropped without a shutdown; the
     /// beacon then lapses by its lifetime, as after a crash.
@@ -6120,6 +6131,8 @@ async fn start_relay(
         RelayBeaconTiming::default(),
     )
     .map_err(|error| HarnessError::InvalidInput(format!("relay liveness: {error}")))?;
+    let departure_barrier = tunnel_relay::DepartureBarrier::new();
+    liveness.install_departure_barrier(Arc::clone(&departure_barrier));
     let peer_runtime = Arc::new(
         PeerRuntime::new_with_readiness(
             peer_client,
@@ -6309,6 +6322,7 @@ async fn start_relay(
         peer_refresh: None,
         rekey,
         liveness,
+        departure_barrier,
         beacon_task: Some(beacon_task),
         beacon_guard: Some(beacon_guard),
     })
