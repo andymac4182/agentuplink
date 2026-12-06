@@ -251,3 +251,12 @@ async fn a_blocked_javascript_thread_holds_a_bounded_number_of_events() {
     .await;
     assert!(passed.contains("\"capacity\":"), "{passed}");
 }
+
+/// Once the client has ended the addon holds nothing: plain Node exits by
+/// itself, with no `process.exit()`.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn node_exits_by_itself_once_the_client_has_ended() {
+    let printed = run_scenario("exits_by_itself", Relay::Refusing, 60_000, &[], &[]).await;
+    assert!(printed.contains("\"exitedAt\":"), "{printed}");
+}

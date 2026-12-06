@@ -17,17 +17,22 @@ let client = null
 const start = (options) => {
   const { startClient } = require('@agentuplink/client-napi')
   tell({ type: 'loaded' })
+  // The callback must not throw; if it did, the addon would report a process
+  // warning and keep the client running.
   client = startClient(options, (event) => tell({ type: 'event', event }))
   tell({ type: 'started' })
-  // The explicit exit is needed: without it this process was still running
-  // 30 s after the supervisor ended.
+  // stop(), then wait(), then exit.  The explicit exit is needed: an
+  // Electron utility process does not exit when it has nothing left to do
+  // (measured: neither the addon nor the `message` listener below is what
+  // keeps it; see docs/embedding.md).
   client.wait().then(
     () => {
       tell({ type: 'ended', ok: true })
       process.exit(0)
     },
     (error) => {
-      tell({ type: 'ended', ok: false, message: String(error.message) })
+      // `error.code` is the cause code; never parse the message.
+      tell({ type: 'ended', ok: false, code: error.code, message: String(error.message) })
       process.exit(3)
     },
   )
@@ -35,9 +40,22 @@ const start = (options) => {
 
 port.on('message', ({ data }) => {
   try {
-    if (data.type === 'start') start(data.options)
-    else if (data.type === 'status') tell({ type: 'status', status: JSON.parse(client.status()) })
-    else if (data.type === 'stop') client.stop()
+    if (data.type === 'start') {
+      if (client) throw new Error('the client is already started')
+      start(data.options)
+    } else if (data.type === 'status') {
+      // Before `start`, and until the first snapshot exists, there is none.
+      const status = client ? client.status() : null
+      tell({ type: 'status', status: status === null ? null : JSON.parse(status) })
+    } else if (data.type === 'stop') {
+      if (client) {
+        client.stop()
+      } else {
+        // Nothing was started: there is nothing to stop in order.
+        tell({ type: 'ended', ok: true })
+        process.exit(0)
+      }
+    }
   } catch (error) {
     tell({ type: 'failed', on: data.type, message: String(error.message) })
     process.exit(2)

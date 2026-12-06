@@ -75,12 +75,17 @@ The relay is not changed. Your server authenticates the user however it already 
 ## Client: Electron
 
 ```js
+// In the utility process.
 const { startClient } = require('@agentuplink/client-napi')
 const client = startClient(
   { profileToml, certificatePem, privateKeyPem, serverCaPem },
   (event) => { /* ready, status, disconnected, backoff, reconnected, stopped */ },
 )
-// later: client.stop(); await client.wait()
+client.wait().then(
+  () => process.exit(0),                       // stop() was called
+  (error) => { report(error.code); process.exit(1) },   // a terminal cause
+)
+// on the main process's request: client.stop()
 ```
 
 The profile is the TOML `tunnel-client` reads, with:
@@ -91,12 +96,42 @@ device_auth = "key-proof"            # required behind a TLS terminator; default
 # proxy = "http://proxy.corp:3128"   # optional HTTP CONNECT proxy; no proxy authentication, no environment lookup
 ```
 
+The key-proof profile is TLS 1.3 only. A TLS terminator without TLS 1.3 ends the client with a terminal `PROTOCOL_ERROR`, and a proxy that answers `407` with a terminal `INVALID_CONFIG`; neither is retried, because no retry can succeed.
+
 - **Credentials stay in memory.** Pass the PEM text (from the OS credential store, for example); the profile's credential paths are required by the format and are not read. No profile lock or supervisor socket is used, so run one client per device.
 - **Run it in a `utilityProcess`**, not the main process: `utilityProcess.fork(path.join(__dirname, 'tunnel-worker.js'))`, and exchange events over its message port. The client then cannot stall the UI, and a fault in it cannot take the application down.
 - **Unpack the native files.** In electron-builder set `asarUnpack` for `**/*.node` and for the `tunnel-deadman` executable; an executable cannot be spawned from inside an asar archive. Set `TUNNEL_DEADMAN_BIN` to the unpacked path (`process.resourcesPath/app.asar.unpacked/...`) before starting the client, so supervised child processes are still ended if the application dies.
 - The client supervisor is the library's (`tunnel_client::supervisor::run`), the same loop the CLI runs. A key proof the relay refused on its merits (`DEVICE_PROOF_REJECTED`) or a revoked device ends it with a terminal `CREDENTIAL_ERROR`; network loss, a relay restart, an owner failure and every other close during the key proof (a proof that did not arrive in time, for example) are retried with bounded backoff.
 - Computer-control (CUA) exports are never enabled through the addon.
-- In the utility process, call `process.exit()` once `client.wait()` settles. The process does not exit by itself when the supervisor ends: in the smoke test below it was still running 30 s after `wait()` resolved when that call was removed.
+- **The addon loads only its own binary:** `client-napi.node` beside the package's `index.js`. No environment variable or option names another library.
+
+### Lifecycle
+
+- **Stopping is `stop()`, then `await wait()`, then `process.exit()`.** `stop()` asks for an ordered stop; a second `stop()` abandons the drain. `wait()` settles when the client has ended.
+- **`wait()` resolves** when the client stopped because `stop()` was called, in any phase: with a live session, during a connect attempt, or while waiting to reconnect. A final `stopped` event is delivered before it resolves.
+- **`wait()` rejects** when a terminal cause ended the client. The error's `code` is the cause code, the same vocabulary as the `tunnel-client` exit causes; its message is `CODE: message`. Read `code`; do not parse the message. `startClient` throws with a `code` too.
+
+  | `code` | Meaning for the host |
+  |---|---|
+  | `CREDENTIAL_ERROR` | The key proof or a certificate was refused, or the device is revoked. Re-enrol; do not restart with the same credentials. |
+  | `OWNER_BUSY` | Another client already holds this device. See the single-instance lock below. |
+  | `INVALID_CONFIG`, `CONFIG_ERROR` | The profile is refused, an export cannot be set up, or the proxy demands authentication. |
+  | `PROTOCOL_ERROR` | The relay and this client do not agree on the protocol, or the terminator has no TLS 1.3. |
+  | `TRANSPORT_ERROR`, `SESSION_CLOSED`, `DEADLINE_EXCEEDED`, `AUTHORIZATION_STALE`, `RESOURCE_EXHAUSTED` | Retried while reconnect is on. Terminal only with `reconnect: false` or after the profile's `max_attempts`. |
+  | `CANCELLED` | A second `stop()` abandoned the drain, or the drain did not finish within its bound (the rotation handshake timeout plus overlap, 40 s by default). |
+  | `SUPERVISOR_FAILED` | An internal failure. |
+
+- **Keeping the returned `Client` is not required to keep the device connected.** Garbage-collecting it does not stop the client. Keep it anyway: without it nothing can call `stop()`, and only the process ending stops the device.
+- **`process.exit()` is required in a utility process.** Measured with Electron 45.6.1 on macOS: a utility process is still running 30 s after `wait()` resolved when the call is omitted. Neither the addon nor the `parentPort` listener is what keeps it: removing the `message` listener after `wait()` settled changed nothing, and a utility script with no addon and no listener at all did not exit either. Under plain Node the same client lets the process exit by itself 2 ms after `wait()` resolves (`e1_client_addon`), so the addon holds nothing once the client has ended.
+- **Handle `before-quit` in the main process.** Quitting the application ends the utility process with it: measured, the utility process exits with no `stopped` event, so the relay sees the device vanish instead of leave. Call `event.preventDefault()`, ask the utility process to `stop()`, and quit when it has exited; bound the wait and kill the utility process after it (`tests/electron-host/main.js` waits 5 s).
+- **Take `app.requestSingleInstanceLock()`** before starting the client, and quit if it is refused. A second instance would start a second client for the same device identity, which the relay refuses `OWNER_BUSY`; that is terminal for the newcomer. The lock is per user-data directory.
+
+### Events
+
+- `onEvent` receives one object per supervisor event: identifiers, phases, counters and codes only.
+- **The callback must not throw.** If it does, or returns a promise that rejects, the client keeps running and later events still arrive; the error is emitted as a process warning (`process.on('warning', ...)`) with `name` `ClientEventHandlerWarning`, `code` `CLIENT_EVENT_HANDLER_THREW` and the thrown value as `cause`.
+- **The event queue is bounded.** At most `EVENT_QUEUE_CAPACITY` (128) events are held in native memory while the JavaScript thread is busy, and the client never waits for JavaScript. Past the bound events are dropped: `status` events first, then the oldest, so the newest events (the client's last state) are the ones delivered when the thread is free again. `JSON.parse(client.status()).events_dropped` counts the drops; `client.status()` is always the current state.
+- **The private key** is held in one native buffer that is wiped when the client no longer needs it. The JavaScript string you passed is not wiped (V8 owns it); drop your references to it.
 
 ### Electron utilityProcess smoke
 
@@ -108,9 +143,9 @@ CARGO_PROFILE_DEV_STRIP=none cargo build --locked -p client-napi
 CARGO_PROFILE_DEV_STRIP=none cargo test --locked -p tunnel-test-harness --test e1_electron_utility -- --ignored --nocapture
 ```
 
-The test starts an embedded relay in its own process (memory catalog, a TLS terminator with no client authentication), then starts Electron on `tests/electron-host`: `main.js` creates no window, forks `utility.js` with `utilityProcess.fork`, and passes the profile and the generated device credentials over the message port.
+The test starts an embedded relay in its own process (memory catalog, a TLS terminator with no client authentication), then starts Electron on `tests/electron-host`: `main.js` creates no window, forks `utility.js` with `utilityProcess.fork`, and passes the profile and the generated device credentials over the message port. The test runs a copy of that directory with the client package assembled under its `node_modules`, so the fixture requires `@agentuplink/client-napi` as an application does.
 
-- **It proves**, on macOS arm64 with Electron 45.6.1: the addon from a plain `cargo build` loads in the utility process without a rebuild for Electron (N-API); the supervisor reaches `ready` by key proof; supervisor events and the status snapshot reach the main process over the message port; a consumer echo through the relay is answered by the device in the utility process; `stop()` ends the supervisor in order, the utility process exits 0, Electron quits by itself with 0, and no process of the run is left.
+- **It proves**, on macOS arm64 with Electron 45.6.1: the addon from a plain `cargo build` loads by its package name in the utility process without a rebuild for Electron (N-API); the supervisor reaches `ready` by key proof; supervisor events and the status snapshot reach the main process over the message port; a consumer echo through the relay is answered by the device in the utility process; `stop()` ends the supervisor in order, the utility process exits 0, Electron quits by itself with 0, and no process of the run is left; `app.quit()` is held until the client has stopped in order; a second instance on the same user-data directory refuses to run and does not disturb the first; `status` and `stop` before `start` do not fail.
 - **It does not prove:** Linux or Windows; a packaged application (`asarUnpack`, `process.resourcesPath`, `TUNNEL_DEADMAN_BIN`); code signing, notarisation or the hardened runtime loading the library; reconnect, rotation or a terminal credential error under Electron (E1-10 covers those under plain Node); any other Electron version; a renderer or a window. `tests/electron-host` is a test fixture with Electron as its only dependency, not an example application.
 
 ## Building
@@ -125,5 +160,7 @@ cargo build --release -p relay-napi -p client-napi
 Do not strip the macOS libraries with Xcode's `strip` (Cargo does this when a profile sets `strip`, or `debug = 0` on the dev profile): on the toolchain used for local verification the stripped library was refused by the loader ("mis-aligned LINKEDIT string pool"). Build with `strip = "none"`.
 
 ## Verification
+
+`crates/tunnel-test-harness/tests/e1_client_addon.rs` checks the client package's contract from plain Node with no relay (an explicit gate: `cargo build --locked -p client-napi`, then `cargo test --locked -p tunnel-test-harness --test e1_client_addon -- --ignored`): the package loads only the library beside it; a throwing callback does not stop the client; `stop()` while offline resolves `wait()` after a `stopped` event; a terminal cause rejects with its `code`; collecting an unreferenced `Client` does not stop it; a blocked JavaScript thread holds a bounded number of events; Node exits by itself once the client has ended.
 
 `crates/tunnel-test-harness/tests/e1_embedded_node.rs` runs the whole deployment locally: Envoy terminating TLS with a 15 s idle timeout in front of three Node hosts embedding `relay-napi` in cluster mode, the real `tunnel-authority serve`, Redis behind a TLS forwarder, and a headless device through `client-napi`. See task row E1-10 for the command and its recorded result.

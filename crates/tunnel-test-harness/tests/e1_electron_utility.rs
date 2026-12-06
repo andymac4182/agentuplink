@@ -327,18 +327,62 @@ impl Drop for Electron {
     }
 }
 
+/// How the main process is started, beyond the fixed environment.
+#[derive(Clone, Copy, Default)]
+struct Launch {
+    /// `START_ON_COMMAND=1`: the client starts on a `start` command, so
+    /// other commands can be sent first.
+    start_on_command: bool,
+    /// A second instance on a directory `Electron::spawn` already prepared.
+    second_instance: bool,
+}
+
 impl Electron {
-    fn spawn(deployment: &Deployment, work: &Path) -> Self {
+    fn spawn(deployment: &Deployment, work: &Path, launch: Launch) -> Self {
+        let application = work.join("app");
+        let user_data = work.join("user-data");
+        if !launch.second_instance {
+            Self::prepare(deployment, work);
+        }
+
+        let mut command = Command::new(electron_executable());
+        // Extra Chromium switches, for a host with no display; see the top.
+        if let Ok(extra) = env::var("E1_ELECTRON_ARGS") {
+            command.args(extra.split_whitespace());
+        }
+        if launch.start_on_command {
+            command.env("START_ON_COMMAND", "1");
+        }
+        command
+            .arg(&application)
+            .env_remove("ELECTRON_RUN_AS_NODE")
+            .env("USER_DATA_DIR", &user_data)
+            .env("PROFILE_PATH", work.join("profile.toml"))
+            .env("DEVICE_CERT_PATH", work.join("device-cert.pem"))
+            .env("DEVICE_KEY_PATH", work.join("device-key.pem"))
+            .env("SERVER_CA_PATH", work.join("server-ca.pem"))
+            .env(
+                "HARD_TIMEOUT_MS",
+                ELECTRON_HARD_TIMEOUT.as_millis().to_string(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        Self::start(command)
+    }
+
+    /// Write the profile, the credentials and the application under `work`.
+    fn prepare(deployment: &Deployment, work: &Path) {
         let write = |name: &str, contents: &str| {
-            let path = work.join(name);
-            fs::write(&path, contents).expect("fixture file");
-            path
+            fs::write(work.join(name), contents).expect("fixture file");
         };
         let device = deployment.device();
-        let profile = write("profile.toml", &deployment.profile());
-        let certificate = write("device-cert.pem", &device.certificate.certificate_pem);
-        let key = write("device-key.pem", &device.certificate.private_key_pem);
-        let server_ca = write("server-ca.pem", &deployment.pki.server_ca.certificate_pem);
+        write("profile.toml", &deployment.profile());
+        write("device-cert.pem", &device.certificate.certificate_pem);
+        write("device-key.pem", &device.certificate.private_key_pem);
+        write("server-ca.pem", &deployment.pki.server_ca.certificate_pem);
         // The application Electron runs: a copy of `tests/electron-host`
         // with the addon's package assembled under its `node_modules`, the
         // way an installed application has it.  Nothing in the environment
@@ -351,31 +395,10 @@ impl Electron {
         }
         install_client_addon_package(&application, &client_addon())
             .expect("assemble the addon package");
-        let user_data = work.join("user-data");
-        fs::create_dir(&user_data).expect("user data directory");
+        fs::create_dir(work.join("user-data")).expect("user data directory");
+    }
 
-        let mut command = Command::new(electron_executable());
-        // Extra Chromium switches, for a host with no display; see the top.
-        if let Ok(extra) = env::var("E1_ELECTRON_ARGS") {
-            command.args(extra.split_whitespace());
-        }
-        command
-            .arg(&application)
-            .env_remove("ELECTRON_RUN_AS_NODE")
-            .env("USER_DATA_DIR", &user_data)
-            .env("PROFILE_PATH", profile)
-            .env("DEVICE_CERT_PATH", certificate)
-            .env("DEVICE_KEY_PATH", key)
-            .env("SERVER_CA_PATH", server_ca)
-            .env(
-                "HARD_TIMEOUT_MS",
-                ELECTRON_HARD_TIMEOUT.as_millis().to_string(),
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
+    fn start(mut command: Command) -> Self {
         let mut child = command.spawn().expect("start Electron");
         let group = child
             .id()
@@ -464,7 +487,23 @@ impl Electron {
     }
 }
 
-async fn scenario(deployment: &Deployment, electron: &mut Electron, marker: &str) {
+/// What ends the run.
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    /// The main process asks the utility process to stop.
+    StopCommand,
+    /// `app.quit()`: the menu, Cmd-Q, a log-out.  The main process must
+    /// hold the quit until the client has stopped in order.
+    Quit,
+}
+
+async fn scenario(
+    deployment: &Deployment,
+    electron: &mut Electron,
+    work: &Path,
+    marker: &str,
+    ending: Ending,
+) {
     let pinned = pinned_electron_version();
 
     // A real Electron main process, of the pinned version.
@@ -530,9 +569,57 @@ async fn scenario(deployment: &Deployment, electron: &mut Electron, marker: &str
     );
     eprintln!("processes of this run while it is up: {}", running.len());
 
+    // A second instance of the application, on the same user-data
+    // directory, refuses to run: it would start a second client for the
+    // same device.  The first is not disturbed.
+    let mut second = Electron::spawn(
+        deployment,
+        work,
+        Launch {
+            second_instance: true,
+            ..Launch::default()
+        },
+    );
+    second
+        .wait("the second instance refuses", |line| {
+            line["type"] == "second_instance_refused"
+        })
+        .await;
+    let refused = timeout(STEP, second.child.wait())
+        .await
+        .expect("the second instance exits in time")
+        .expect("the second instance's exit status");
+    assert_eq!(refused.code(), Some(7), "the second instance: {refused:?}");
+    assert!(
+        !second
+            .seen
+            .iter()
+            .any(|line| line["type"] == "utility_spawned"),
+        "the second instance started no utility process: {:#?}",
+        second.seen
+    );
+    drop(second);
+    let (status, answered) = deployment.echo(b"after a second instance").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&answered)
+    );
+
     // An ordered stop: the supervisor says so, the utility process exits 0,
     // and Electron quits by itself with 0.
-    electron.command("stop").await;
+    match ending {
+        Ending::StopCommand => electron.command("stop").await,
+        Ending::Quit => {
+            electron.command("quit").await;
+            electron
+                .wait("the quit is held for the stop", |line| {
+                    line["type"] == "quit_held_for_stop"
+                })
+                .await;
+        }
+    }
     let stopped = electron.event("stopped").await;
     assert_eq!(stopped["request"], "stop request", "{stopped}");
     let ended = electron.utility("ended").await;
@@ -573,7 +660,7 @@ async fn scenario(deployment: &Deployment, electron: &mut Electron, marker: &str
         !electron.seen.iter().any(|line| {
             matches!(
                 line["type"].as_str(),
-                Some("utility_error" | "hard_timeout" | "driver_gone")
+                Some("utility_error" | "hard_timeout" | "driver_gone" | "stop_bound_exceeded")
             ) || line["message"]["type"] == "failed"
         }),
         "an unexpected line: {:#?}",
@@ -581,9 +668,7 @@ async fn scenario(deployment: &Deployment, electron: &mut Electron, marker: &str
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Electron installed in tests/electron-host and a built client-napi; see the top of this file"]
-async fn the_client_addon_runs_in_an_electron_utility_process() {
+async fn run_to(ending: Ending) {
     // Fail before anything starts if a prerequisite is missing.
     let _ = (electron_executable(), client_addon());
     let started = Instant::now();
@@ -592,11 +677,11 @@ async fn the_client_addon_runs_in_an_electron_utility_process() {
     // Resolved, because Electron reports its paths resolved (`/private/var`).
     let work_path = fs::canonicalize(work.path()).expect("work directory path");
     let marker = work_path.join("user-data").display().to_string();
-    let mut electron = Electron::spawn(&deployment, &work_path);
+    let mut electron = Electron::spawn(&deployment, &work_path, Launch::default());
 
     let outcome = timeout(
         SCENARIO_BOUND,
-        scenario(&deployment, &mut electron, &marker),
+        scenario(&deployment, &mut electron, &work_path, &marker, ending),
     )
     .await;
     // Dropping ends whatever is left of Electron's process group.
@@ -604,7 +689,71 @@ async fn the_client_addon_runs_in_an_electron_utility_process() {
     outcome.unwrap_or_else(|_| panic!("the scenario did not finish within {SCENARIO_BOUND:?}"));
     deployment.running.shutdown().await.expect("relay shutdown");
     eprintln!(
-        "E1-15 Electron utilityProcess smoke: passed in {:.1} s",
+        "E1-15 Electron utilityProcess smoke ({ending:?}): passed in {:.1} s",
         started.elapsed().as_secs_f64()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Electron installed in tests/electron-host and a built client-napi; see the top of this file"]
+async fn the_client_addon_runs_in_an_electron_utility_process() {
+    run_to(Ending::StopCommand).await;
+}
+
+/// Quitting the application stops the client in order first: without the
+/// fixture's `before-quit` handling the utility process dies with the
+/// application and the `stopped` event never comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Electron installed in tests/electron-host and a built client-napi; see the top of this file"]
+async fn quitting_the_application_stops_the_client_in_order() {
+    run_to(Ending::Quit).await;
+}
+
+/// `status` and `stop` that reach the utility process before `start` find
+/// no client: `status` answers null and `stop` ends the process in order,
+/// instead of a null dereference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Electron installed in tests/electron-host and a built client-napi; see the top of this file"]
+async fn commands_before_start_find_no_client_and_do_not_fail() {
+    let _ = (electron_executable(), client_addon());
+    let deployment = deploy().await;
+    let work = tempfile::tempdir().expect("work directory");
+    let work_path = fs::canonicalize(work.path()).expect("work directory path");
+    let mut electron = Electron::spawn(
+        &deployment,
+        &work_path,
+        Launch {
+            start_on_command: true,
+            ..Launch::default()
+        },
+    );
+    let outcome = timeout(SCENARIO_BOUND, async {
+        electron.utility("hello").await;
+        electron.command("status").await;
+        let status = electron.utility("status").await;
+        assert!(status["status"].is_null(), "{status}");
+        electron.command("stop").await;
+        let ended = electron.utility("ended").await;
+        assert_eq!(ended["ok"], true, "{ended}");
+        let exit = electron
+            .wait("utility exit", |line| line["type"] == "utility_exit")
+            .await;
+        assert_eq!(exit["code"], 0, "{exit}");
+        let status = timeout(STEP, electron.child.wait())
+            .await
+            .expect("Electron exits in time")
+            .expect("Electron's exit status");
+        assert_eq!(status.code(), Some(0), "Electron's exit status: {status:?}");
+        assert!(
+            !electron.seen.iter().any(|line| {
+                line["message"]["type"] == "failed" || line["message"]["type"] == "loaded"
+            }),
+            "nothing failed and the addon was never started: {:#?}",
+            electron.seen
+        );
+    })
+    .await;
+    drop(electron);
+    outcome.unwrap_or_else(|_| panic!("the scenario did not finish within {SCENARIO_BOUND:?}"));
+    deployment.running.shutdown().await.expect("relay shutdown");
 }
