@@ -15728,31 +15728,78 @@ mod tests {
             .handle_recovery_closed(peer_closed)
             .expect("owner closure proof authenticates the first pair");
 
-        // What ROTATE_PREPARE does for a recovery candidate: reserve the
-        // socket and arm the candidate's phase deadline.  The deadline is
-        // already in the past, which is where the maintenance tick finds it
-        // once a held dial or a refused attachment has run it out.
-        let now = actor.now_ms();
-        actor
-            .rotation
-            .reserve_recovery_socket(now)
-            .expect("first candidate reserves the recovery socket");
-        let episode_deadline_ms = {
-            let recovery = actor.recovery.as_mut().expect("recovery context");
-            recovery.attempt_deadline_ms = Some(now.saturating_sub(1));
-            recovery.deadline_ms
+        // The owner's ROTATE_PREPARE reserves the socket, arms the
+        // candidate's phase deadline and starts the dial.  Nothing is driven
+        // by hand: the deadline below is the one the handler armed.
+        let (reply_to, closure_digest) = {
+            let recovery = actor.recovery.as_ref().expect("recovery context");
+            (
+                recovery.local_closed.message_id.clone(),
+                recovery
+                    .progress
+                    .combined_digest()
+                    .expect("both closure proofs are combined")
+                    .to_owned(),
+            )
         };
-        assert!(episode_deadline_ms > now, "the episode still has budget");
+        const CANDIDATE_PHASE_MS: u64 = 50;
+        actor
+            .handle_rotate_prepare(RotatePrepare {
+                message_id: "lost-candidate-prepare-one".to_owned(),
+                reply_to,
+                attempt: first_attempt.clone(),
+                attachment_purpose: DataAttachmentPurpose::Recovery {
+                    episode_id: episode_id.clone(),
+                    attempt_no: 1,
+                    closure_digest,
+                },
+                attachment_ticket: "lost-candidate-ticket".to_owned(),
+                reconnect_credential: None,
+                remaining_ms: CANDIDATE_PHASE_MS,
+            })
+            .await
+            .expect("the first recovery candidate is prepared");
+        let (episode_deadline_ms, candidate_deadline_ms) = {
+            let recovery = actor.recovery.as_ref().expect("recovery context");
+            (
+                recovery.deadline_ms,
+                recovery
+                    .attempt_deadline_ms
+                    .expect("ROTATE_PREPARE arms the candidate's phase deadline"),
+            )
+        };
+        assert!(
+            candidate_deadline_ms < episode_deadline_ms,
+            "the candidate's phase deadline is inside the episode"
+        );
 
-        // The dial failed: the candidate is closed and recorded as lost.
+        // The dial failed: the carrier event closes the candidate and
+        // records it as lost.
         let first_candidate = first_attempt.new_connection_id.clone();
         actor
-            .finish_recovery_candidate_loss(
-                first_attempt.clone(),
-                ClosureEvidence::closed(first_candidate.clone()),
-            )
+            .handle_carrier_event(CarrierEvent::CandidateFailed {
+                attempt: first_attempt.clone(),
+            })
             .await
             .expect("first candidate loss records local closure");
+        assert!(
+            actor.pending_candidate.is_none(),
+            "the candidate is released"
+        );
+
+        // The condition: the lost candidate's phase deadline has passed and
+        // the episode still has budget.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while actor.now_ms() <= candidate_deadline_ms {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the candidate's phase deadline passes");
+        assert!(
+            actor.now_ms() < episode_deadline_ms,
+            "the episode still has budget"
+        );
 
         actor
             .handle_rotation_deadline()
