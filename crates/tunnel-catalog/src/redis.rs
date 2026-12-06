@@ -1781,6 +1781,18 @@ impl RedisCatalog {
         )
     }
 
+    /// A relay process's liveness beacon (task row E1-14): ephemeral,
+    /// incarnation-scoped, always written with a Redis TTL, and never an
+    /// input to authorization, ownership, routing or trust.
+    fn relay_beacon_key(&self, incarnation: &str, node_id: &str) -> String {
+        format!(
+            "{}coord:beacon:{}:{}",
+            self.prefix,
+            key_component(incarnation),
+            key_component(node_id)
+        )
+    }
+
     /// Epoch counters are durable coordination fences.  They have no TTL and
     /// are intentionally independent of deployment incarnation.
     fn owner_epoch_key(&self, tenant: Uuid, device: Uuid) -> String {
@@ -2722,6 +2734,117 @@ impl Catalog for RedisCatalog {
             .query::<String>(&redis::cmd("PING"))
             .await
             .map(drop)
+    }
+
+    /// One `SET ... PX` on a maintenance lane, refused unless the configured
+    /// incarnation is active on the bound Redis run (task row E1-14).  The
+    /// write is never replayed: the caller refreshes again on its own period.
+    async fn refresh_relay_beacon(
+        &self,
+        beacon: &crate::RelayBeacon,
+        ttl: Duration,
+    ) -> Result<(), CatalogError> {
+        cluster::validate_relay_beacon(beacon, ttl)?;
+        let incarnation = self.configured_incarnation()?;
+        if incarnation != beacon.deployment_incarnation {
+            return Err(CatalogError::Conflict("active deployment incarnation"));
+        }
+        let reply: Vec<String> = self
+            .eval_maintenance(
+                SCRIPT_REFRESH_RELAY_BEACON,
+                &[
+                    self.relay_beacon_key(incarnation, &beacon.node_id),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                ],
+                &[
+                    incarnation.to_owned(),
+                    bound_run_id().to_owned(),
+                    beacon.boot_id.clone(),
+                    ttl.as_millis().to_string(),
+                ],
+            )
+            .await?;
+        match reply.first().map(String::as_str) {
+            Some("ok") => Ok(()),
+            Some("incarnation") => Err(CatalogError::Conflict("active deployment incarnation")),
+            Some("authority") => Err(CatalogError::Conflict("Redis authority run")),
+            _ => Err(CatalogError::Serialization(
+                "invalid Redis relay beacon refresh reply".into(),
+            )),
+        }
+    }
+
+    /// One bounded read on the catalog lane.  Only an authority that answers
+    /// for the active incarnation on the bound run can report a beacon
+    /// absent; every refusal is an error, never absence.
+    async fn read_relay_beacon(
+        &self,
+        deployment_incarnation: &str,
+        node_id: &str,
+    ) -> Result<Option<String>, CatalogError> {
+        cluster::validate_identifier(deployment_incarnation, MAX_IDENTIFIER_BYTES)?;
+        cluster::validate_identifier(node_id, MAX_IDENTIFIER_BYTES)?;
+        let incarnation = self.configured_incarnation()?;
+        if incarnation != deployment_incarnation {
+            return Err(CatalogError::Conflict("active deployment incarnation"));
+        }
+        let reply: Vec<String> = self
+            .eval(
+                SCRIPT_READ_RELAY_BEACON,
+                &[
+                    self.relay_beacon_key(incarnation, node_id),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                ],
+                &[incarnation.to_owned(), bound_run_id().to_owned()],
+            )
+            .await?;
+        match reply.as_slice() {
+            [status] if status == "absent" => Ok(None),
+            [status, boot_id] if status == "present" && !boot_id.is_empty() => {
+                Ok(Some(boot_id.clone()))
+            }
+            [status] if status == "incarnation" => {
+                Err(CatalogError::Conflict("active deployment incarnation"))
+            }
+            [status] if status == "authority" => Err(CatalogError::Conflict("Redis authority run")),
+            _ => Err(CatalogError::Serialization(
+                "invalid Redis relay beacon read reply".into(),
+            )),
+        }
+    }
+
+    /// Compare-and-delete on a maintenance lane: only this exact boot's
+    /// beacon is removed.
+    async fn clear_relay_beacon(&self, beacon: &crate::RelayBeacon) -> Result<bool, CatalogError> {
+        cluster::validate_relay_beacon_identity(beacon)?;
+        let incarnation = self.configured_incarnation()?;
+        if incarnation != beacon.deployment_incarnation {
+            return Ok(false);
+        }
+        let reply: Vec<String> = self
+            .eval_maintenance(
+                SCRIPT_CLEAR_RELAY_BEACON,
+                &[
+                    self.relay_beacon_key(incarnation, &beacon.node_id),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                ],
+                &[
+                    incarnation.to_owned(),
+                    bound_run_id().to_owned(),
+                    beacon.boot_id.clone(),
+                ],
+            )
+            .await?;
+        match reply.first().map(String::as_str) {
+            Some("ok") => Ok(true),
+            Some("stale") | Some("incarnation") | Some("authority") => Ok(false),
+            _ => Err(CatalogError::Serialization(
+                "invalid Redis relay beacon clear reply".into(),
+            )),
+        }
     }
 
     /// Redis `TIME` on the catalog lane (M7-C175): the server clock every
@@ -3822,6 +3945,31 @@ if h(KEYS[1], 'owner_epoch') ~= ARGV[3]
    or h(KEYS[1], 'node_id') ~= ARGV[4]
    or h(KEYS[1], 'boot_id') ~= ARGV[5]
    or h(KEYS[1], 'session_id') ~= ARGV[6] then return {'stale'} end
+redis.call('DEL', KEYS[1])
+return {'ok'}
+"#;
+
+/// Relay liveness beacon write (task row E1-14).  The value is the writer's
+/// boot identifier; the key always carries a TTL.
+const SCRIPT_REFRESH_RELAY_BEACON: &str = r#"
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
+if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
+redis.call('SET', KEYS[1], ARGV[3], 'PX', ARGV[4])
+return {'ok'}
+"#;
+
+const SCRIPT_READ_RELAY_BEACON: &str = r#"
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
+if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
+local boot = redis.call('GET', KEYS[1])
+if not boot then return {'absent'} end
+return {'present', boot}
+"#;
+
+const SCRIPT_CLEAR_RELAY_BEACON: &str = r#"
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
+if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
+if redis.call('GET', KEYS[1]) ~= ARGV[3] then return {'stale'} end
 redis.call('DEL', KEYS[1])
 return {'ok'}
 "#;

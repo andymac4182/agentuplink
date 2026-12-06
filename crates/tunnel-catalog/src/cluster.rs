@@ -90,6 +90,30 @@ pub(crate) fn validate_binding(
     Ok(())
 }
 
+/// Validate one relay liveness beacon write against the configured
+/// incarnation and the accepted lifetime bounds.
+pub(crate) fn validate_relay_beacon(
+    beacon: &crate::RelayBeacon,
+    ttl: std::time::Duration,
+) -> Result<(), CatalogError> {
+    validate_relay_beacon_identity(beacon)?;
+    if !(crate::MIN_RELAY_BEACON_TTL..=crate::MAX_RELAY_BEACON_TTL).contains(&ttl) {
+        return Err(CatalogError::InvalidInput("relay beacon lifetime"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_relay_beacon_identity(
+    beacon: &crate::RelayBeacon,
+) -> Result<(), CatalogError> {
+    validate_identifier(&beacon.deployment_incarnation, MAX_BEACON_IDENTIFIER_BYTES)?;
+    validate_identifier(&beacon.node_id, MAX_BEACON_IDENTIFIER_BYTES)?;
+    validate_identifier(&beacon.boot_id, MAX_BEACON_IDENTIFIER_BYTES)
+}
+
+/// The identifier bound the owner token's node and boot fields already use.
+pub(crate) const MAX_BEACON_IDENTIFIER_BYTES: usize = 128;
+
 pub(crate) fn validate_membership_bytes(bytes: &[u8]) -> Result<(), CatalogError> {
     if bytes.is_empty() || bytes.len() > MAX_SIGNED_MEMBERSHIP_BYTES {
         return Err(CatalogError::InvalidInput("signed membership size"));

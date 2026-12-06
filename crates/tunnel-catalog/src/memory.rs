@@ -63,6 +63,10 @@ struct State {
     owner_epochs: HashMap<(Uuid, Uuid), u64>,
     attachment_tickets: HashMap<String, MemoryAttachmentTicket>,
     signed_memberships: Vec<SignedMembershipRecord>,
+    /// Relay liveness beacons by `(incarnation, node)`: the boot identifier
+    /// and the monotonic instant it lapses.  Bounded by the nodes that wrote
+    /// one; a lapsed entry is dropped by the next write or read of its key.
+    relay_beacons: HashMap<(String, String), (String, std::time::Instant)>,
 }
 
 #[derive(Clone)]
@@ -964,6 +968,62 @@ impl Catalog for MemoryCatalog {
     async fn read_signed_memberships(&self) -> Result<Vec<SignedMembershipRecord>, CatalogError> {
         self.with_state(|state| Ok(state.signed_memberships.clone()))
             .await
+    }
+
+    async fn refresh_relay_beacon(
+        &self,
+        beacon: &crate::RelayBeacon,
+        ttl: std::time::Duration,
+    ) -> Result<(), CatalogError> {
+        cluster::validate_relay_beacon(beacon, ttl)?;
+        let beacon = beacon.clone();
+        self.with_state(move |state| {
+            let now = std::time::Instant::now();
+            state.relay_beacons.retain(|_, (_, lapses)| *lapses > now);
+            state.relay_beacons.insert(
+                (beacon.deployment_incarnation, beacon.node_id),
+                (beacon.boot_id, now + ttl),
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    async fn read_relay_beacon(
+        &self,
+        deployment_incarnation: &str,
+        node_id: &str,
+    ) -> Result<Option<String>, CatalogError> {
+        cluster::validate_identifier(deployment_incarnation, cluster::MAX_BEACON_IDENTIFIER_BYTES)?;
+        cluster::validate_identifier(node_id, cluster::MAX_BEACON_IDENTIFIER_BYTES)?;
+        let key = (deployment_incarnation.to_owned(), node_id.to_owned());
+        self.with_state(move |state| {
+            let now = std::time::Instant::now();
+            Ok(state
+                .relay_beacons
+                .get(&key)
+                .filter(|(_, lapses)| *lapses > now)
+                .map(|(boot_id, _)| boot_id.clone()))
+        })
+        .await
+    }
+
+    async fn clear_relay_beacon(&self, beacon: &crate::RelayBeacon) -> Result<bool, CatalogError> {
+        cluster::validate_relay_beacon_identity(beacon)?;
+        let beacon = beacon.clone();
+        self.with_state(move |state| {
+            let key = (beacon.deployment_incarnation, beacon.node_id);
+            let now = std::time::Instant::now();
+            let held = state
+                .relay_beacons
+                .get(&key)
+                .is_some_and(|(boot_id, lapses)| *boot_id == beacon.boot_id && *lapses > now);
+            if held {
+                state.relay_beacons.remove(&key);
+            }
+            Ok(held)
+        })
+        .await
     }
 }
 

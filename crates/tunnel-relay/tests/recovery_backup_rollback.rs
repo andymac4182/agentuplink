@@ -395,6 +395,7 @@ fn is_durable_key(prefix: &str, key: &str) -> bool {
     // the epoch and catalog-generation strings remain part of the durable
     // catalog state used by this fixture's rollback snapshots.
     !suffix.starts_with("coord:owner:")
+        && !suffix.starts_with("coord:beacon:")
         && !suffix.starts_with("coord:ticket:")
         && !suffix.starts_with("coord:tickets:")
         && !suffix.starts_with("membership:operator:")
