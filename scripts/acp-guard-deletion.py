@@ -673,6 +673,22 @@ C2_CARGO_TEST = [
     "--no-fail-fast",
 ]
 
+#: Built before every case (task rows M3-19 and E1-32).  This suite's
+#: `a_runtime_torn_down_without_draining_still_kills_the_group` requires the
+#: parent-death sentinel, and `cargo test -p tunnel-acp-fixture` builds no
+#: binary of `crates/tunnel-deadman`.  Without this the test ran against
+#: whatever was in the target directory: with the reap guard's group kill
+#: deleted it was green 22 of 22 with a sentinel there and red 8 of 8 without.
+#: Suites m8c3 and m8c4 run the same test file and take the same step.
+C2_BUILD = [
+    "cargo",
+    "build",
+    "--locked",
+    "-p",
+    "tunnel-deadman",
+    "--bins",
+]
+
 C2_CASES: list[tuple[str, list[Edit], bool]] = [
     # ------------------------------------------------ the permission deadline
     (
@@ -971,10 +987,12 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
         #
         # Under the guard-only edit `a_runtime_torn_down_without_draining_
         # still_kills_the_group` was green 22 of 22 with a `tunnel-deadman`
-        # executable beside the test binary and red 8 of 8 without one: this
-        # suite builds no sentinel (it has no `build`, see M3-19), so that
-        # test's colour under a mutation depends on what is lying in the
-        # target directory.  It is no case's witness in this suite.
+        # executable beside the test binary and red 8 of 8 without one.  The
+        # suite built no sentinel then, so that test's colour under a mutation
+        # depended on what was lying in the target directory.  It now builds
+        # one (`C2_BUILD`) and the test fails by name when none is usable, so
+        # it is green under this edit by construction.  It is no case's
+        # witness in this suite.
         "the child handle kills the group synchronously, not only from a task",
         [
             (
@@ -2800,10 +2818,10 @@ C7_CASES: list[tuple[str, list[Edit], bool]] = [
 
 SUITES: list[Suite] = [
     Suite("m8c1", [CRATE], CARGO_TEST, CASES),
-    Suite("m8c2", [CRATE, EXPORT, FIXTURE], C2_CARGO_TEST, C2_CASES),
-    Suite("m8c3", [EXPORT, FIXTURE], C3_CARGO_TEST, C3_CASES),
+    Suite("m8c2", [CRATE, EXPORT, FIXTURE], C2_CARGO_TEST, C2_CASES, build=C2_BUILD),
+    Suite("m8c3", [EXPORT, FIXTURE], C3_CARGO_TEST, C3_CASES, build=C2_BUILD),
     Suite("m8c3-relay", [RELAY_CRATE], C3_RELAY_TEST, C3_RELAY_CASES),
-    Suite("m8c4", [CRATE, EXPORT, FIXTURE], C4_CARGO_TEST, C4_CASES),
+    Suite("m8c4", [CRATE, EXPORT, FIXTURE], C4_CARGO_TEST, C4_CASES, build=C2_BUILD),
     Suite("m8c5", [HARNESS_CRATE], C5_CARGO_TEST, C5_CASES),
     Suite("m8c7", [DEADMAN, EXPORT, FIXTURE], C7_CARGO_TEST, C7_CASES, build=C7_BUILD),
 ]
