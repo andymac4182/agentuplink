@@ -95,6 +95,7 @@ const STEP: Duration = Duration::from_secs(60);
 const PROCESS_BOUND: Duration = Duration::from_secs(15);
 const SCENARIO_BOUND: Duration = Duration::from_secs(900);
 const NODE_IDS: [&str; 3] = ["relay-a", "relay-b", "relay-c"];
+const INCARNATION: &str = "e1-incarnation-a";
 /// Case 5: how soon after a member is killed its peers must be unready.  One
 /// refresh pass: a 5 s tick plus a 5 s probe deadline, with margin.
 const FAIL_CLOSED_BOUND: Duration = Duration::from_secs(14);
@@ -610,7 +611,7 @@ async fn deploy(
     let pki = FixturePki::new().map_err(text)?;
     let suffix = Uuid::new_v4().simple().to_string();
     let deployment = format!("e1-deployment-{suffix}");
-    let incarnation = "e1-incarnation-a".to_owned();
+    let incarnation = INCARNATION.to_owned();
     let mut cluster =
         ClusterFixture::with_deployment(&pki, &deployment, &incarnation).map_err(text)?;
     let peer_ports: Vec<u16> = cluster
@@ -1151,6 +1152,18 @@ async fn direct_echo(port: u16, path: String) -> Gate<(u16, String, Duration)> {
     Ok((status, body, started.elapsed()))
 }
 
+/// The liveness beacon and graceful-departure marker of host `index`'s relay
+/// node, read from the authority (task row E1-33).
+async fn relay_presence(
+    catalog: &RedisCatalog,
+    index: usize,
+) -> Gate<tunnel_catalog::RelayPresence> {
+    catalog
+        .read_relay_presence(INCARNATION, NODE_IDS[index])
+        .await
+        .map_err(|error| format!("read relay presence of {}: {error}", NODE_IDS[index]))
+}
+
 async fn owner_node(
     catalog: &RedisCatalog,
     device: &DeviceFixture,
@@ -1518,9 +1531,37 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
     // socket, and nobody touches it.
     let sessions_before = deployment.device_events().len();
     for index in 0..3 {
+        let before_stop = relay_presence(catalog, index).await?;
+        require(
+            before_stop.beacon.is_some() && before_stop.departed.is_none(),
+            format!(
+                "control: host {index} is not live and unmarked before its stop: {before_stop:?}"
+            ),
+        )?;
         deployment.stop_host(index).await?;
+        // E1-33, through the production path: the host's `relay.shutdown()`
+        // is the addon's ordered stop, which runs `ClusterRelay::shutdown`.
+        // It leaves the departure marker of the boot that was live, and no
+        // beacon.
+        let stopped = relay_presence(catalog, index).await?;
+        require(
+            stopped.departed.is_some()
+                && stopped.departed == before_stop.beacon
+                && stopped.beacon.is_none(),
+            format!(
+                "host {index}'s ordered stop did not announce its departure: before {before_stop:?}, after {stopped:?}"
+            ),
+        )?;
         deployment.start_host(index).await?;
         deployment.wait_host(index).await?;
+        // The new boot cleared its node's marker before it bound a listener.
+        let restarted = relay_presence(catalog, index).await?;
+        require(
+            restarted.departed.is_none()
+                && restarted.beacon.is_some()
+                && restarted.beacon != before_stop.beacon,
+            format!("host {index}'s new boot kept its predecessor's marker: {restarted:?}"),
+        )?;
         // Served again through every host before the next one goes down.
         for instance in 0..3 {
             deployment
@@ -1577,6 +1618,12 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
     let kill_from = deployment.device_events().len();
     deployment.kill_host(settled.0).await?;
     let killed_at = Instant::now();
+    // E1-33: a killed relay announces nothing.  Its beacon is still there.
+    let killed = relay_presence(catalog, settled.0).await?;
+    require(
+        killed.departed.is_none() && killed.beacon.is_some(),
+        format!("a killed host left a departure marker or no beacon: {killed:?}"),
+    )?;
     // Measurement: a consumer request issued at once, before the survivors'
     // next refresh pass has noticed anything.  It rides the pooled peer
     // connection to the dead owner and is bounded by the peer connection
@@ -1695,6 +1742,11 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
     )?;
     // The dead member returns: a new process, a new relay boot.  Its route
     // is proven again in the ordinary way and all three serve the device.
+    let still_down = relay_presence(catalog, settled.0).await?;
+    require(
+        still_down.departed.is_none() && still_down.beacon.is_none(),
+        format!("a killed host's marker or beacon exists after its beacon lapsed: {still_down:?}"),
+    )?;
     deployment.start_host(settled.0).await?;
     deployment.wait_host(settled.0).await?;
     deployment
@@ -1789,10 +1841,9 @@ async fn embedded_relay_behind_envoy_serves_a_key_proof_device_across_three_host
         .await
         .expect("create the publisher ACL user");
     let outcome: Gate = async {
-        let catalog =
-            RedisCatalog::connect_for_recovery(&upstream_url, &namespace, "e1-incarnation-a")
-                .await
-                .map_err(|error| format!("fixture catalog: {error}"))?;
+        let catalog = RedisCatalog::connect_for_recovery(&upstream_url, &namespace, INCARNATION)
+            .await
+            .map_err(|error| format!("fixture catalog: {error}"))?;
         catalog
             .activate_deployment_incarnation()
             .await

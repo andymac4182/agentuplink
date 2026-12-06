@@ -187,7 +187,17 @@ so these gates exercise cluster readiness with the absent-peer excuse of
   asserts the marker present, the beacon deleted and no owner for the device
   at that point, and that every survivor excuses the relay by its departure.
   It measures but does not assert that the peer listener is still open then;
-  on this tree it is not (docs/cluster.md, known gap).
+  on this tree it is not (docs/cluster.md, known gap).  The hold is
+  `tunnel_relay::DepartureBarrier`, compiled only with the relay crate's
+  `test-hooks` feature, which this harness alone enables.  The fixture stops
+  its relays through `RunningRelay::shutdown`; it does not build a
+  `ClusterRelay`.  The production stop (`ClusterRelay::shutdown`) is covered
+  by `tests/e1_embedded_node.rs`: each host of its rolling restart must
+  leave the marker of the boot that was live and no beacon after
+  `relay.shutdown()`, its next boot must have deleted the marker, and a host
+  killed with SIGKILL must leave none.  Which stop publishes is decided by
+  `departure_may_be_published`, covered by unit tests of both ways the actor
+  can be stopped and of the refusing cases.
 
 What the fixture does **not** model:
 
