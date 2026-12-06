@@ -623,9 +623,9 @@ impl Cause {
             ClientError::Credential(_) => Self::CredentialError,
             ClientError::Invalid(_) => Self::InvalidInvocation,
             ClientError::Protocol(_) => Self::ProtocolError,
-            ClientError::Transport { .. } | ClientError::ConnectionLimit { .. } => {
-                Self::TransportError
-            }
+            ClientError::Transport { .. }
+            | ClientError::ConnectionLimit { .. }
+            | ClientError::RetryAfter { .. } => Self::TransportError,
             ClientError::OwnerBusy => Self::OwnerBusy,
             ClientError::TlsRefused(_) => Self::CredentialError,
             ClientError::RelayUntrusted(_) => Self::RelayUntrusted,
@@ -1055,6 +1055,41 @@ const _: () = assert!(
 /// for other reasons does not extend it.
 pub const OWNER_BUSY_STARTUP_GRACE: std::time::Duration = OWNER_BUSY_RECONNECT_WINDOW;
 
+/// The least width of the window an unattended host's **first** retry is
+/// drawn from (second E1 review).
+///
+/// When a relay restarts, every device it held loses its session in the
+/// same instant and makes its first retry. With equal jitter over the
+/// default `initial_delay_ms` (1 s) those retries all land in the same
+/// 0.5 s.
+///
+/// An embedded relay -- the deployment an unattended host connects to --
+/// admits a bounded number of connections that are still in their HTTP
+/// phase (TLS is ended before it; the phase is the upgrade): `[embedded]
+/// max_connections`, and an upgraded socket no longer counts
+/// (docs/embedding.md, "Limits"). One more is refused `503
+/// CONNECTION_LIMIT` with `Retry-After: 1` and comes back a second later,
+/// together with the others that were refused. A device opens two sockets
+/// one after the other, so with `h` the time one socket spends in that
+/// phase, `N` devices spread uniformly over a window `w` hold about
+/// `N * 2h / w` of those permits at a time, which stays under a limit `M`
+/// while `N < M * w / 2h`. For `M` = 64 and `h` = 100 ms (an assumption
+/// about the path, **not a measurement**): about 160 devices for the 0.5 s
+/// window, about 1,600 for 5 s. Ten times the fleet per instance before the
+/// first wave is refused is what 5 s buys; the cost is that a lone device
+/// reconnects after 2.5 s on average instead of 0.75 s.
+///
+/// The standalone relay's listener is different and this number does not
+/// rest on it: docs/runtime.md says its 64 permits are each held for the
+/// whole HTTP connection, which bounds connections, not only handshakes.
+/// There the wider window spreads TLS handshakes, nothing more.
+///
+/// Only the first retry is widened: from the second on the ceiling has
+/// doubled and its half-ceiling spread is already a second or more.
+/// `tunnel-client connect` keeps the delays it has published
+/// ([`Resilience::Published`]).
+pub const FIRST_RETRY_SPREAD: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What the host chose to tolerate: [`SupervisorOptions`]' policy fields,
 /// as the reconnect policy reads them.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1099,7 +1134,19 @@ impl ReconnectPolicy {
     /// refuses at once from turning the loop into a busy loop; the spread of
     /// half the ceiling is what separates devices that lost the same relay at
     /// the same instant.
+    ///
+    /// **The first retry of an unattended host is spread wider**
+    /// ([`Resilience::Unattended`]): uniform over `[0, w]` ("full jitter")
+    /// with `w = max(initial, FIRST_RETRY_SPREAD)`, capped at the policy's
+    /// maximum. See [`FIRST_RETRY_SPREAD`] for why.
     fn delay(&self, attempt: u32, random: u64) -> std::time::Duration {
+        if attempt == 1 && self.tolerance.resilience == Resilience::Unattended {
+            let window = millis(self.initial.max(FIRST_RETRY_SPREAD).min(self.max));
+            return std::time::Duration::from_millis(match window.checked_add(1) {
+                Some(values) => random % values,
+                None => random,
+            });
+        }
         Self::equal_jitter(self.ceiling(attempt), random)
     }
 
@@ -3631,6 +3678,67 @@ mod tests {
         assert_eq!(
             started().decide(&off, Cause::OwnerBusy, None, start, 0),
             ReconnectDecision::Exit
+        );
+    }
+
+    /// Review round 2, item 9: an unattended host's first retry is drawn
+    /// from `[0, max(initial, 5 s)]`, capped at the policy's maximum, so the
+    /// devices of a restarted relay do not come back within the same half
+    /// second. Later retries, and `connect`'s first, are unchanged.
+    #[test]
+    fn the_first_retry_of_an_unattended_host_is_spread_over_five_seconds() {
+        let unattended = |initial_ms, max_ms| ReconnectPolicy {
+            tolerance: Tolerance {
+                resilience: Resilience::Unattended,
+                ..Tolerance::default()
+            },
+            ..policy(initial_ms, max_ms, 0)
+        };
+        let default = unattended(1_000, 60_000);
+        assert_eq!(default.delay(1, 0).as_millis(), 0);
+        assert_eq!(default.delay(1, 5_000).as_millis(), 5_000);
+        assert_eq!(default.delay(1, 5_001).as_millis(), 0);
+        assert_eq!(default.delay(1, 2_499).as_millis(), 2_499);
+        for random in [0, 1, 4_999, 5_000, 123_456_789, u64::MAX] {
+            assert!(default.delay(1, random).as_millis() <= 5_000);
+            // From the second retry on: equal jitter, as published.
+            for attempt in 2..=8 {
+                assert_eq!(
+                    default.delay(attempt, random),
+                    policy(1_000, 60_000, 0).delay(attempt, random),
+                    "attempt {attempt}"
+                );
+            }
+        }
+        // A slower profile keeps its own, wider, window; a maximum below
+        // five seconds caps it.
+        assert_eq!(
+            unattended(20_000, 60_000).delay(1, 20_000).as_millis(),
+            20_000
+        );
+        assert_eq!(unattended(20_000, 60_000).delay(1, 20_001).as_millis(), 0);
+        assert_eq!(unattended(100, 800).delay(1, 800).as_millis(), 800);
+        assert_eq!(unattended(100, 800).delay(1, 801).as_millis(), 0);
+        // `connect` is unchanged: [500, 1000] for the default policy.
+        let published = policy(1_000, 60_000, 0);
+        assert_eq!(published.delay(1, 0).as_millis(), 500);
+        assert_eq!(published.delay(1, 500).as_millis(), 1_000);
+        // A relay's retry hint is still a floor on it.
+        let mut state = ReconnectState::default();
+        assert_eq!(
+            state
+                .decide(
+                    &default,
+                    Cause::TransportError,
+                    None,
+                    tokio::time::Instant::now(),
+                    0
+                )
+                .honouring(Some(std::time::Duration::from_secs(1))),
+            ReconnectDecision::Retry {
+                attempt: 1,
+                delay: std::time::Duration::from_secs(1)
+            }
         );
     }
 

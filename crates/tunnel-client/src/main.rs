@@ -1785,7 +1785,7 @@ mod tests {
     /// string the test chose itself.
     #[test]
     fn every_client_error_variant_maps_to_an_actionable_exit_code() {
-        let cases: [(ClientError, &str, u8); 15] = [
+        let cases: [(ClientError, &str, u8); 16] = [
             (
                 ClientError::Config(tunnel_client::RuntimeConfigError::Invalid("synthetic")),
                 "INVALID_CONFIG",
@@ -1831,6 +1831,14 @@ mod tests {
                 "TLS_VERSION_UNSUPPORTED",
                 4,
             ),
+            (
+                ClientError::RetryAfter {
+                    status: 429,
+                    retry_after_ms: 1_000,
+                },
+                "TRANSPORT_ERROR",
+                4,
+            ),
             (ClientError::HandshakeTimeout, "DEADLINE_EXCEEDED", 5),
             (ClientError::AuthorizationExpired, "AUTHORIZATION_STALE", 4),
             (ClientError::QueueLimit, "RESOURCE_EXHAUSTED", 7),
@@ -1865,7 +1873,7 @@ mod tests {
         assert_eq!(
             seen.len(),
             12,
-            "twelve distinct codes across fifteen variants"
+            "twelve distinct codes across sixteen variants"
         );
     }
 
@@ -2157,6 +2165,10 @@ mod tests {
             },
             ClientError::RelayUntrusted("s"),
             ClientError::TlsVersionUnsupported,
+            ClientError::RetryAfter {
+                status: 429,
+                retry_after_ms: 1_000,
+            },
         ]
     }
 
@@ -2178,7 +2190,7 @@ mod tests {
     #[test]
     fn the_cli_and_the_library_publish_the_same_diagnostic_code() {
         let errors = every_client_error();
-        assert_eq!(errors.len(), 15, "one entry per ClientError variant");
+        assert_eq!(errors.len(), 16, "one entry per ClientError variant");
         for error in errors {
             let described = format!("{error:?}");
             assert_eq!(

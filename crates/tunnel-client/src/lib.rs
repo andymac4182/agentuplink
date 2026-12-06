@@ -930,6 +930,16 @@ async fn open_socket(
                             .unwrap_or(DEFAULT_CONNECTION_LIMIT_RETRY_AFTER_MS),
                     }
                 }
+                // Any other `429` or `503` that names a delay: the same
+                // floor on the retry, without the connection-limit wording.
+                None if upgrade_retry_after_ms(&error).is_some() => {
+                    let (status, retry_after_ms) =
+                        upgrade_retry_after_ms(&error).unwrap_or_default();
+                    ClientError::RetryAfter {
+                        status,
+                        retry_after_ms,
+                    }
+                }
                 // Classified before `sanitize_error` erases it: the relay
                 // refusing this device's certificate is terminal, an endpoint
                 // whose own certificate this client cannot validate is
@@ -2737,6 +2747,40 @@ fn connection_limit_retry_after_ms(error: &tokio_tungstenite::tungstenite::Error
     Some(hinted.min(MAX_HONOURED_RETRY_AFTER_MS))
 }
 
+/// If a WebSocket upgrade was answered `429` or `503` with a `Retry-After`
+/// in whole seconds (RFC 9110 `delay-seconds`, digits only; an HTTP-date is
+/// not read), the status and the hint in milliseconds, capped at
+/// [`MAX_HONOURED_RETRY_AFTER_MS`].  Whatever the body says: a load
+/// balancer, a rate limiter or a relay refusal other than `CONNECTION_LIMIT`
+/// that names a delay is asking for it, and the hint is only ever a floor on
+/// a wait this client was going to make anyway.  Reads a status and one
+/// header; nothing from the response is logged.
+fn upgrade_retry_after_ms(error: &tokio_tungstenite::tungstenite::Error) -> Option<(u16, u64)> {
+    let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+        return None;
+    };
+    let status = response.status();
+    if status != http::StatusCode::TOO_MANY_REQUESTS
+        && status != http::StatusCode::SERVICE_UNAVAILABLE
+    {
+        return None;
+    }
+    let seconds = response
+        .headers()
+        .get(http::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        // More digits than a `u64` holds is still a request to wait: the cap.
+        .map(|value| value.parse::<u64>().unwrap_or(u64::MAX))?;
+    Some((
+        status.as_u16(),
+        seconds
+            .saturating_mul(1_000)
+            .min(MAX_HONOURED_RETRY_AFTER_MS),
+    ))
+}
+
 /// The certificate-verification failures of a handshake, classified **by
 /// rustls variant and never by message text** (task row M6-C23, reconnect).
 ///
@@ -3036,6 +3080,17 @@ pub enum ClientError {
         /// The relay's retry hint, capped at [`MAX_HONOURED_RETRY_AFTER_MS`].
         retry_after_ms: u64,
     },
+    /// The upgrade was answered `429` or `503` with a `Retry-After` and it
+    /// was not a `CONNECTION_LIMIT` refusal: a rate limiter, a load balancer
+    /// or another relay refusal asking for a delay.  Retryable, as
+    /// `TRANSPORT_ERROR`; a caller that retries must wait at least
+    /// `retry_after_ms` first ([`ClientError::retry_after`]).
+    RetryAfter {
+        /// `429` or `503`.
+        status: u16,
+        /// The hint, capped at [`MAX_HONOURED_RETRY_AFTER_MS`].
+        retry_after_ms: u64,
+    },
     HandshakeTimeout,
     AuthorizationExpired,
     QueueLimit,
@@ -3055,7 +3110,9 @@ impl ClientError {
             Self::Credential(_) => "CREDENTIAL_ERROR",
             Self::Invalid(_) => "INVALID_INVOCATION",
             Self::Protocol(_) => "PROTOCOL_ERROR",
-            Self::Transport { .. } | Self::ConnectionLimit { .. } => "TRANSPORT_ERROR",
+            Self::Transport { .. } | Self::ConnectionLimit { .. } | Self::RetryAfter { .. } => {
+                "TRANSPORT_ERROR"
+            }
             Self::OwnerBusy => "OWNER_BUSY",
             Self::TlsRefused(_) => "CREDENTIAL_ERROR",
             Self::RelayUntrusted(_) => "RELAY_UNTRUSTED",
@@ -3076,6 +3133,7 @@ impl ClientError {
             self,
             Self::Transport { .. }
                 | Self::ConnectionLimit { .. }
+                | Self::RetryAfter { .. }
                 | Self::RelayUntrusted(_)
                 | Self::TlsVersionUnsupported
                 | Self::HandshakeTimeout
@@ -3084,11 +3142,12 @@ impl ClientError {
     }
 
     /// The least time to wait before retrying, when the relay said so: a
-    /// `CONNECTION_LIMIT` refusal's `retry_after_ms` (task row M6-C194).
+    /// `CONNECTION_LIMIT` refusal's `retry_after_ms` (task row M6-C194), or
+    /// the `Retry-After` of any other `429` or `503` upgrade answer.
     #[must_use]
     pub fn retry_after(&self) -> Option<std::time::Duration> {
         match self {
-            Self::ConnectionLimit { retry_after_ms } => {
+            Self::ConnectionLimit { retry_after_ms } | Self::RetryAfter { retry_after_ms, .. } => {
                 Some(std::time::Duration::from_millis(*retry_after_ms))
             }
             _ => None,
@@ -3138,6 +3197,12 @@ impl ClientError {
             Self::ConnectionLimit { retry_after_ms } => {
                 format!("relay listener connection limit reached; retry after {retry_after_ms} ms")
             }
+            Self::RetryAfter {
+                status,
+                retry_after_ms,
+            } => format!(
+                "the relay answered the upgrade {status} and asked to retry after {retry_after_ms} ms"
+            ),
             Self::HandshakeTimeout => "TLS/WebSocket handshake deadline exceeded".to_owned(),
             Self::AuthorizationExpired => AUTHORIZATION_EXPIRED_MESSAGE.to_owned(),
             Self::QueueLimit => "bounded connector queue limit reached".to_owned(),
@@ -3604,6 +3669,104 @@ mod tests {
             })
             .collect();
         assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// Review round 2, item 9: `Retry-After` is honoured on any `429` or
+    /// `503` upgrade answer, not only on a `503` whose body is the relay's
+    /// `CONNECTION_LIMIT`: digits only, capped at 300 s.
+    #[test]
+    fn retry_after_is_read_from_any_429_or_503_upgrade_answer() {
+        fn refused(
+            status: u16,
+            body: Option<&str>,
+            retry_after: Option<&str>,
+        ) -> tokio_tungstenite::tungstenite::Error {
+            let mut response = http::Response::builder().status(status);
+            if let Some(value) = retry_after {
+                response = response.header(http::header::RETRY_AFTER, value);
+            }
+            tokio_tungstenite::tungstenite::Error::Http(Box::new(
+                response
+                    .body(body.map(|body| body.as_bytes().to_vec()))
+                    .expect("response"),
+            ))
+        }
+        let freeze = r#"{"error":{"code":"ROTATION_FREEZE","message":"m","requestId":"r"}}"#;
+        /// Status, body, `Retry-After`, expected status and hint.
+        type Case<'a> = (u16, Option<&'a str>, Option<&'a str>, Option<(u16, u64)>);
+        let cases: &[Case<'_>] = &[
+            (429, None, Some("3"), Some((429, 3_000))),
+            (
+                429,
+                Some(r#"{"code":"SOCKET_LIMIT"}"#),
+                Some("2"),
+                Some((429, 2_000)),
+            ),
+            (
+                429,
+                Some("<html>slow down</html>"),
+                Some(" 7 "),
+                Some((429, 7_000)),
+            ),
+            (503, Some(freeze), Some("1"), Some((503, 1_000))),
+            (
+                503,
+                Some(r#"{"code":"RELAY_STOPPED"}"#),
+                Some("1"),
+                Some((503, 1_000)),
+            ),
+            (503, None, Some("0"), Some((503, 0))),
+            // Capped, however large.
+            (429, None, Some("301"), Some((429, 300_000))),
+            (503, None, Some("86400"), Some((503, 300_000))),
+            (
+                429,
+                None,
+                Some("99999999999999999999999999"),
+                Some((429, 300_000)),
+            ),
+            // Not delay-seconds: no hint.  An HTTP-date is not read.
+            (429, None, Some("+5"), None),
+            (429, None, Some("-5"), None),
+            (429, None, Some("1.5"), None),
+            (429, None, Some(""), None),
+            (429, None, Some("Wed, 21 Oct 2026 07:28:00 GMT"), None),
+            (429, None, None, None),
+            (503, Some(freeze), None, None),
+            // Other statuses do not carry a hint this client reads.
+            (500, None, Some("3"), None),
+            (502, None, Some("3"), None),
+            (403, None, Some("3"), None),
+            (301, None, Some("3"), None),
+        ];
+        for (status, body, retry_after, expected) in cases {
+            assert_eq!(
+                upgrade_retry_after_ms(&refused(*status, *body, *retry_after)),
+                *expected,
+                "status={status} body={body:?} retry_after={retry_after:?}"
+            );
+        }
+        // The relay's own connection limit keeps its classification and
+        // its body's hint.
+        assert_eq!(
+            connection_limit_retry_after_ms(&refused(
+                503,
+                Some(r#"{"code":"CONNECTION_LIMIT","retry_after_ms":2500}"#),
+                Some("7")
+            )),
+            Some(2_500)
+        );
+        let error = ClientError::RetryAfter {
+            status: 429,
+            retry_after_ms: 3_000,
+        };
+        assert_eq!(error.code(), "TRANSPORT_ERROR");
+        assert!(error.retryable());
+        assert_eq!(error.retry_after(), Some(Duration::from_millis(3_000)));
+        assert_eq!(
+            error.to_string(),
+            "the relay answered the upgrade 429 and asked to retry after 3000 ms"
+        );
     }
 
     #[test]
