@@ -1113,6 +1113,17 @@ RETIRING_ADMISSION_CASES: list[Case] = [
                 # the unconditional freeze is one event; the `Active`-only
                 # freeze inside the branch below is left in place, which is
                 # exactly "closed in `Active`, not in every phase".
+                #
+                # **Wider than the mutation it replaces, and it cannot be made
+                # exact.**  The old one deleted `accepting = false` and kept
+                # `writes_frozen = true`; "admitting with the writer frozen"
+                # has no `Admission` variant, so dropping the event also drops
+                # M7-C98's writer freeze on a carrier lost outside `Active`.
+                # Measured: only the witness below goes red, so that second
+                # half has no test of its own in this suite's surface.  The
+                # alternative -- leaving the event and loosening the one read
+                # in `try_admit_open` -- would admit through a GOAWAY as well,
+                # which is wider in a different direction, so it was not taken.
                 "            self.admission.apply(AdmissionEvent::Freeze);\n"
                 "            if !self.recovery_requested",
                 "            if !self.recovery_requested",
@@ -1825,17 +1836,18 @@ M7_CONNECTOR_RELAY_CASES.append(
             (
                 ACTOR,
                 # "A recorded outcome is final" is now the completion's own
-                # transition table (56c5e6a6), so `mark_done(false)` is refused
-                # there too and no longer defeats this.  The abort path is made
-                # to overwrite the phase directly, which is what the old
-                # mutation did: record "completed, not failed" over a failure.
-                "            task.abort_and_join().await;\n"
-                "            self.maintenance_completion.mark_stopped();\n",
-                "            task.abort_and_join().await;\n"
-                "            self.maintenance_completion\n"
-                "                .phase\n"
-                "                .store(CompletionPhase::Completed as u8, Ordering::Release);\n"
-                "            self.maintenance_completion.notify.notify_waiters();\n",
+                # transition table (56c5e6a6): `mark_stopped` and
+                # `mark_done(false)` are both refused there, so swapping one
+                # for the other on the abort path no longer defeats anything.
+                # The rule is defeated where it now lives -- the table is given
+                # the one cell the old mutation produced, a stop recorded over
+                # a failure -- rather than by storing the phase behind the
+                # table's back, which no regression would be written as.
+                # Measured: the witness below goes red, with the table's own
+                # two `completion_phase_tests`.
+                "            (recorded, _) => Err(CompletionAlreadyRecorded(recorded)),\n",
+                "            (Self::Failed, CompletionEvent::Stopped) => Ok(Self::Stopped),\n"
+                "            (recorded, _) => Err(CompletionAlreadyRecorded(recorded)),\n",
             )
         ],
         frozenset({STRANDED + "aborting_the_maintenance_task_keeps_a_recorded_failure"}),
@@ -2091,19 +2103,38 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         # M7-C98: the writer resumes at COMMITTED on the activated carrier.
         "the connector writer resumes after ROTATE_COMMITTED",
         [
+            # The writer and admission are one `Admission` state since
+            # 56c5e6a6, and "admitting while the writer is frozen" -- what the
+            # old one-line mutation (`writes_frozen = true`) produced -- is not
+            # a state it has.  Applying `Freeze` at COMMITTED instead closes
+            # admission with the writer, and was measured to be wider than the
+            # guard: it reddened both M7-C97 admission tests beside this
+            # case's witness.  So the state is left alone and the writer's own
+            # two gates are held through `Retiring`, which is the defect the
+            # row names ("holding the writer until ROTATE_COMPLETE") and
+            # nothing else: measured, only the witness below goes red.  The
+            # HTTP freeze signal in `m2_http.rs` reads the same state and is
+            # not touched; it is not the sequenced writer.
             (
                 CLIENT / "src" / "m2_runtime.rs",
-                # The writer and admission are one `Admission` state since
-                # 56c5e6a6, and "admitting while the writer is frozen" is not a
-                # state it has: holding the writer frozen at COMMITTED is
-                # `Frozen`, which closes admission with it.
-                "        self.admission.apply(if resumed {\n"
-                "            AdmissionEvent::Resume\n"
-                "        } else {\n"
-                "            AdmissionEvent::Freeze\n"
-                "        });\n",
-                "        self.admission.apply(AdmissionEvent::Freeze);\n",
-            )
+                "        if self.admission.writes_frozen() {\n"
+                "            return self.defer_pending_output(output);\n"
+                "        }\n",
+                "        if self.admission.writes_frozen()\n"
+                "            || self.rotation.phase() == RotationPhase::Retiring\n"
+                "        {\n"
+                "            return self.defer_pending_output(output);\n"
+                "        }\n",
+            ),
+            (
+                CLIENT / "src" / "m2_runtime.rs",
+                "        while !self.admission.writes_frozen() {\n"
+                "            let Some(output) = self.pending_outputs.pop_front() else {\n",
+                "        while !self.admission.writes_frozen()\n"
+                "            && self.rotation.phase() != RotationPhase::Retiring\n"
+                "        {\n"
+                "            let Some(output) = self.pending_outputs.pop_front() else {\n",
+            ),
         ],
         frozenset(
             {

@@ -295,8 +295,13 @@ EXPECTED_MODULE_FILTERS = 9
 #: after M4-21 added the gate-4 request-deadline case; **491** after M4-21's
 #: review replaced it with four stall-bound cases, measured by
 #: `--check-anchors`.
+#:
+#: **493** on `embed-node-electron` after E1-16 retargeted the anchors the
+#: lock-removal refactor (56c5e6a6) had left stale: two gate-3 fid-generation
+#: cases (the late in-place walk and the late `Rlopen`) gained a second edit.
+#: Measured by `--check-anchors`; set to 494 first, which fails naming fs.
 EXPECTED_GUARD_ANCHORS = {
-    "fs-guard-deletion.py": 491,
+    "fs-guard-deletion.py": 493,
     # Was 148. **149** after M5-C16 added the `m8c7` case that defeats
     # `availability()`. Re-measured, not incremented: 150 first, which fails
     # naming acp ("found 149"), then 149.  **151** after feat-acp-demo added
@@ -308,8 +313,11 @@ EXPECTED_GUARD_ANCHORS = {
     # naming acp ("found 164"), then 164.  **166** after M8-C12 split the
     # shared subscription bound and added one `m8c3` case per direction;
     # measured on branch `fix-c12-c170`: 167 fails naming acp ("found 166"),
-    # then 166.
-    "acp-guard-deletion.py": 166,
+    # then 166.  **168** on `embed-node-electron` after E1-16: the retarget
+    # gave the `m8c3` connection-cleanup case a second edit (167), and the
+    # `m8c2` synchronous group kill is defeated in both `Drop`s it now lives
+    # in (168).  Measured: 169 fails naming acp ("found 168"), then 168.
+    "acp-guard-deletion.py": 168,
     # Measured at the m5c8 tip: 100 anchors across 7 suites. The floor stood
     # at 82 and had gone stale across three chunks, so it no longer noticed a
     # suite dropping out.
@@ -413,7 +421,10 @@ EXPECTED_GUARD_ANCHORS = {
     # busy-session case and adds the restart-not-disarm, full-journal and
     # (review of PR #219) full-stream-table cases to `m7-connector-client`:
     # `--check-anchors` reports 93 across 22 suites; 94 fails naming m3.
-    "m3-guard-deletion.py": 93,
+    # Then **94** on `embed-node-electron` after E1-16 narrowed the
+    # writer-resumes-at-COMMITTED case to the writer's own two gates:
+    # `--check-anchors` reports 94 across 22 suites; 95 fails naming m3.
+    "m3-guard-deletion.py": 94,
     # **Two harnesses that were never in this registry at all**, added by the
     # m6c3 worker (M6-C06/M6-C07).  Absence here is quieter than a stale
     # floor: every rule this file holds over a guard harness -- the

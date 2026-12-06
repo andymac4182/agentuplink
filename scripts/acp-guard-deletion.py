@@ -937,6 +937,21 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
         False,
     ),
     (
+        # **Two edits since the lock-removal refactor (56c5e6a6), and each one
+        # alone is measured green.**  The synchronous group kill used to live
+        # in `ChildHandle::drop` only.  The refactor gave the supervising task
+        # a `ReapGuard` whose own `Drop` signals the group when the task is
+        # dropped instead of run -- it has to, because it then publishes
+        # `Reaped` and the handle skips its signal once the phase says exited.
+        # So "the group is killed from a `Drop`, with no task polled" is now
+        # held in two places, one per drop order, and the teardown the witness
+        # performs reaches both: with only the handle's kill deleted the
+        # witness stayed green, with only the guard's it stayed green, and
+        # with both it went red (measured on `embed-wk-g`).  Deleting one and
+        # reporting its green would be a stale case; this defeats the rule the
+        # case names wherever it now lives.  What that leaves unmeasured is
+        # each half on its own -- no test drops the two in the order that
+        # makes exactly one of them the only signal.
         "the child handle kills the group synchronously, not only from a task",
         [
             (
@@ -946,7 +961,15 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
             let _ = kill_group(self.pid);
         }""",
                 "        self.phase.request_kill();",
-            )
+            ),
+            (
+                CHILD,
+                """        if !self.reaped {
+            let _ = kill_group(self.group);
+        }
+        let _ = self.phase.apply(ChildTransition::Reaped);""",
+                "        let _ = self.phase.apply(ChildTransition::Reaped);",
+            ),
         ],
         False,
     ),

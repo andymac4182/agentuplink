@@ -6190,7 +6190,13 @@ SUITES: list[Suite] = [
     Suite(
         "gate3",
         [NINEP],
-        ["cargo", "test", "-p", "tunnel-fs-ninep", "--locked"],
+        # `--no-fail-fast` since the lock-removal refactor (56c5e6a6) gave
+        # `session.rs` unit tests of its own transition tables.  The library's
+        # unit-test binary runs first, so without the flag a case that those
+        # tests also catch stops there and the integration test the case
+        # declares as its witness is never run -- which is reported, correctly,
+        # as `RED (wrong witness)` for a witness nobody asked.
+        ["cargo", "test", "-p", "tunnel-fs-ninep", "--locked", "--no-fail-fast"],
         GATE3_CASES,
     ),
     Suite("gate4", [CRATE, PROVIDER, RELAY, CLIENT], GATE4_TEST, GATE4_CASES),
