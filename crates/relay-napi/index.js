@@ -49,19 +49,35 @@ class EmbeddedRelay {
     const abort = () => {
       if (!finished) request.abort().catch(() => {})
     }
-    // The consumer went away: cancel the relay's side rather than let it run.
+    // The consumer went away before the answer was complete: cancel the
+    // relay's side rather than let it run.  Nothing else aborts: the relay
+    // not reading the body is not a failure of the request.
     res.once('close', abort)
-    const upload = (async () => {
+    // Request body to the relay.  The calls that do not wait are tried first;
+    // a full queue pauses the consumer's upload until the relay has room.
+    // Once the relay stops reading (it may answer without reading the body
+    // at all: 401, 413) the rest is read and discarded, so the answer is
+    // never held up or cut by a body still arriving.
+    let discard = false
+    const drain = () => {
+      discard = true
+      req.resume()
+    }
+    req.on('error', () => {})
+    req.on('data', (chunk) => {
+      if (discard) return
       try {
-        // The calls that do not wait are tried first; the relay's queue being
-        // full is what makes this loop, and so the consumer's upload, wait.
-        for await (const chunk of req) if (!request.tryWriteBody(chunk)) await request.writeBody(chunk)
-        if (!request.tryEndBody()) await request.endBody()
+        if (request.tryWriteBody(chunk)) return
       } catch {
-        // The relay answered without reading the body, or the upload broke.
-        if (!req.complete) abort()
+        discard = true
+        return
       }
-    })()
+      req.pause()
+      request.writeBody(chunk).then(() => req.resume(), drain)
+    })
+    req.once('end', () => {
+      if (!discard && !request.tryEndBody()) request.endBody().catch(() => {})
+    })
     try {
       const head = await request.response()
       res.writeHead(head.status, head.headers.flat())
@@ -69,6 +85,7 @@ class EmbeddedRelay {
         // The whole answer is here: head and body leave in one write.
         finished = true
         res.end(head.body)
+        drain()
       } else {
         // Send the head now: a streamed response may wait long for a first chunk.
         if (head.body) res.write(head.body)
@@ -80,17 +97,18 @@ class EmbeddedRelay {
         }
         finished = true
         res.end()
+        drain()
       }
     } catch (error) {
       finished = true
       request.abort().catch(() => {})
+      drain()
       if (res.headersSent) res.destroy(error)
       else {
         res.writeHead(502, { 'content-type': 'text/plain' })
         res.end('relay unavailable\n')
       }
     }
-    await upload
   }
 
   /**
