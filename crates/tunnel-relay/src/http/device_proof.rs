@@ -154,15 +154,22 @@ pub(crate) struct IssuedChallenge {
 }
 
 impl IssuedChallenge {
-    pub(crate) fn generate() -> Self {
+    /// A fresh challenge, or `None` when the system random source failed.
+    ///
+    /// Every nonce byte comes from the operating system's generator through
+    /// the relay's TLS crypto provider: [`DEVICE_PROOF_NONCE_BYTES`] bytes
+    /// are that many bytes of entropy.  (Version-4 UUIDs, which the relay
+    /// uses for identifiers, fix six bits in every sixteen bytes.)
+    pub(crate) fn generate() -> Option<Self> {
         let mut nonce = [0_u8; DEVICE_PROOF_NONCE_BYTES];
-        for chunk in nonce.chunks_exact_mut(16) {
-            chunk.copy_from_slice(Uuid::new_v4().as_bytes());
-        }
-        Self {
+        rustls::crypto::ring::default_provider()
+            .secure_random
+            .fill(&mut nonce)
+            .ok()?;
+        Some(Self {
             message_id: Uuid::new_v4().to_string(),
             nonce,
-        }
+        })
     }
 
     pub(crate) fn message(&self) -> DeviceProofMessage {
@@ -245,7 +252,7 @@ pub(crate) async fn prove_device(
         DeviceProofRole::Control => "control_proof",
         DeviceProofRole::Data => "data_proof",
     };
-    let challenge = IssuedChallenge::generate();
+    let challenge = IssuedChallenge::generate()?;
     let encoded = encode_device_proof_message(&challenge.message())
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())?;

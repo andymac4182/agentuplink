@@ -176,6 +176,10 @@ fn truthful<'a>(challenge: &IssuedChallenge, role: DeviceProofRole) -> Signed<'a
     }
 }
 
+fn issued() -> IssuedChallenge {
+    IssuedChallenge::generate().expect("the system random source")
+}
+
 fn device_id() -> Uuid {
     Uuid::new_v4()
 }
@@ -184,7 +188,7 @@ fn device_id() -> Uuid {
 fn a_truthful_control_proof_yields_the_device_identity() {
     let authority = Authority::new();
     let device = authority.issue(device_id());
-    let challenge = IssuedChallenge::generate();
+    let challenge = issued();
     let proof = device.prove(&truthful(&challenge, DeviceProofRole::Control));
 
     let identity = challenge
@@ -212,7 +216,7 @@ fn a_truthful_data_proof_is_bound_to_its_ticket() {
     let device = authority.issue(device_id());
     let config = authority.config();
 
-    let challenge = IssuedChallenge::generate();
+    let challenge = issued();
     let mut signed = truthful(&challenge, DeviceProofRole::Data);
     signed.ticket = Some("ticket-a");
     let proof = device.prove(&signed);
@@ -227,7 +231,7 @@ fn a_truthful_data_proof_is_bound_to_its_ticket() {
         .expect("ticket-bound proof");
 
     // The same signature shape offered with another ticket on the upgrade.
-    let challenge = IssuedChallenge::generate();
+    let challenge = issued();
     let mut signed = truthful(&challenge, DeviceProofRole::Data);
     signed.ticket = Some("ticket-a");
     let proof = device.prove(&signed);
@@ -243,7 +247,7 @@ fn a_truthful_data_proof_is_bound_to_its_ticket() {
     );
 
     // A proof that signed no ticket at all.
-    let challenge = IssuedChallenge::generate();
+    let challenge = issued();
     let proof = device.prove(&truthful(&challenge, DeviceProofRole::Data));
     assert_eq!(
         challenge.verify(
@@ -262,12 +266,12 @@ fn a_proof_made_for_another_challenge_is_refused() {
     let authority = Authority::new();
     let device = authority.issue(device_id());
     let config = authority.config();
-    let first = IssuedChallenge::generate();
+    let first = issued();
     let recorded = device.prove(&truthful(&first, DeviceProofRole::Control));
 
     // Replayed verbatim on a later socket: it answers a challenge this
     // socket never issued.
-    let second = IssuedChallenge::generate();
+    let second = issued();
     assert_eq!(
         second.verify(
             &config,
@@ -281,7 +285,7 @@ fn a_proof_made_for_another_challenge_is_refused() {
 
     // Replayed with `reply_to` rewritten to the new challenge: the signature
     // still covers the old nonce.
-    let third = IssuedChallenge::generate();
+    let third = issued();
     let mut rewritten = recorded;
     rewritten.reply_to = third.message_id.clone();
     assert_eq!(
@@ -296,6 +300,28 @@ fn a_proof_made_for_another_challenge_is_refused() {
     );
 }
 
+/// Every nonce byte is random.  A nonce assembled from version-4 UUIDs has
+/// six fixed bits in each 16-byte half (the version nibble and the variant
+/// bits), which is 244 random bits where the protocol says 256.
+#[test]
+fn every_nonce_bit_is_random() {
+    let nonces = (0..64)
+        .map(|_| issued().nonce)
+        .collect::<Vec<_>>();
+    for half in [0, 16] {
+        assert!(
+            nonces.iter().any(|nonce| nonce[half + 6] >> 4 != 4),
+            "byte {} always carries the UUID version nibble",
+            half + 6
+        );
+        assert!(
+            nonces.iter().any(|nonce| nonce[half + 8] >> 6 != 2),
+            "byte {} always carries the UUID variant bits",
+            half + 8
+        );
+    }
+}
+
 #[test]
 fn a_proof_for_another_hostname_is_refused() {
     let authority = Authority::new();
@@ -303,7 +329,7 @@ fn a_proof_for_another_hostname_is_refused() {
     let config = authority.config();
 
     // Honestly made for a relay this one is not.
-    let challenge = IssuedChallenge::generate();
+    let challenge = issued();
     let mut signed = truthful(&challenge, DeviceProofRole::Control);
     signed.hostname = OTHER_HOSTNAME;
     let proof = device.prove(&signed);
@@ -319,7 +345,7 @@ fn a_proof_for_another_hostname_is_refused() {
     );
 
     // Signed for the other relay, relabelled with this relay's hostname.
-    let challenge = IssuedChallenge::generate();
+    let challenge = issued();
     let mut signed = truthful(&challenge, DeviceProofRole::Control);
     signed.hostname = OTHER_HOSTNAME;
     let mut proof = device.prove(&signed);
@@ -342,7 +368,7 @@ fn a_proof_for_the_other_role_or_protocol_is_refused() {
     let device = authority.issue(device_id());
     let config = authority.config();
 
-    let challenge = IssuedChallenge::generate();
+    let challenge = issued();
     let proof = device.prove(&truthful(&challenge, DeviceProofRole::Data));
     assert_eq!(
         challenge.verify(
@@ -356,7 +382,7 @@ fn a_proof_for_the_other_role_or_protocol_is_refused() {
     );
 
     // Signed as a data proof, relabelled control.
-    let challenge = IssuedChallenge::generate();
+    let challenge = issued();
     let mut proof = device.prove(&truthful(&challenge, DeviceProofRole::Data));
     proof.role = DeviceProofRole::Control;
     assert_eq!(
@@ -370,7 +396,7 @@ fn a_proof_for_the_other_role_or_protocol_is_refused() {
         Err(ProofRefusal::Unverified)
     );
 
-    let challenge = IssuedChallenge::generate();
+    let challenge = issued();
     let mut signed = truthful(&challenge, DeviceProofRole::Control);
     signed.protocol_major = MAJOR + 1;
     let proof = device.prove(&signed);
@@ -393,7 +419,7 @@ fn a_proof_naming_another_device_or_authority_is_refused() {
     let config = authority.config();
 
     // The certificate's device signs a transcript naming another device.
-    let challenge = IssuedChallenge::generate();
+    let challenge = issued();
     let other = device_id().to_string();
     let transcript = DeviceProofTranscript {
         nonce: &challenge.nonce,
@@ -430,7 +456,7 @@ fn a_proof_naming_another_device_or_authority_is_refused() {
 
     // A device certificate from an authority this relay does not trust.
     let stranger = Authority::new().issue(device_id());
-    let challenge = IssuedChallenge::generate();
+    let challenge = issued();
     let proof = stranger.prove(&truthful(&challenge, DeviceProofRole::Control));
     assert_eq!(
         challenge.verify(
