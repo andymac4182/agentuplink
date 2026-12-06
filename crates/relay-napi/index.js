@@ -28,6 +28,21 @@ function headerPairs(rawHeaders, keep) {
   return pairs
 }
 
+/**
+ * Report an exception thrown while the relay's bytes were being written to
+ * the host's response or socket: a process warning with code
+ * `RELAY_DELIVERY_THREW`, the thrown value as its `cause`.  That one
+ * exchange is ended; the relay keeps running.
+ */
+function reportDeliveryError(thrown) {
+  const detail = thrown instanceof Error ? thrown.message : String(thrown)
+  const warning = new Error(`writing the relay's bytes to the host threw; that exchange was ended: ${detail}`)
+  warning.name = 'RelayDeliveryWarning'
+  warning.code = 'RELAY_DELIVERY_THREW'
+  warning.cause = thrown
+  process.emitWarning(warning)
+}
+
 class EmbeddedRelay {
   /** @param {string} configPath a relay ServeConfig file with an [embedded] table */
   static async start(configPath) {
@@ -136,13 +151,20 @@ class EmbeddedRelay {
         await new Promise((resolve, reject) => {
           res.once('close', resolve)
           request.pumpBody((error, chunk) => {
-            // The last call is always an error or the end, so this settles
-            // even if the consumer's `close` was missed.
-            if (error) reject(error)
-            else if (chunk === null) resolve()
-            else if (res.destroyed) return
-            else if (res.write(chunk)) request.ackBody()
-            else res.once('drain', () => request.ackBody())
+            try {
+              // The last call is always an error or the end, so this settles
+              // even if the consumer's `close` was missed.
+              if (error) reject(error)
+              else if (chunk === null) resolve()
+              else if (res.destroyed) return
+              else if (res.write(chunk)) request.ackBody()
+              else res.once('drain', () => request.ackBody())
+            } catch (thrown) {
+              // Thrown here it would be an uncaught exception of the whole
+              // process, with the chunk never acknowledged.
+              reportDeliveryError(thrown)
+              reject(thrown)
+            }
           })
         })
         finished = true
@@ -195,6 +217,16 @@ class EmbeddedRelay {
         // stops the relay's writes.
         stream = this.relay.connect((error, chunk) => {
           if (done) return
+          try {
+            deliver(error, chunk)
+          } catch (thrown) {
+            // As for a response: not an uncaught exception, not a stream
+            // left waiting for an acknowledgement.
+            reportDeliveryError(thrown)
+            finish()
+          }
+        })
+        const deliver = (error, chunk) => {
           if (error) finish()
           else if (chunk === null) {
             // The relay is finished with the stream: it reads nothing more
@@ -211,7 +243,7 @@ class EmbeddedRelay {
             ended()
           } else if (socket.write(chunk)) stream.ack()
           else socket.once('drain', () => stream.ack())
-        })
+        }
       } catch {
         socket.destroy()
         resolve()
