@@ -219,6 +219,10 @@ pub fn verify_certificate_key(
     chain: &[CertificateDer<'static>],
     key: PrivateKeyDer<'static>,
 ) -> Result<(), CredentialError> {
+    // Wrapped before anything can return: the DER this function was given
+    // is wiped when it returns, on every path -- the refusals of the
+    // certificate below included, which return before the key is used.
+    let key = zeroize::Zeroizing::new(key);
     let leaf = chain.first().ok_or_else(|| {
         CredentialError::CertificateUnparseable("the chain has no end-entity certificate".into())
     })?;
@@ -230,9 +234,7 @@ pub fn verify_certificate_key(
             version.0.saturating_add(1),
         ));
     }
-    // The ring provider's `load_private_key`, on a borrow: the DER this
-    // function was given is wiped when it returns, on every path.
-    let key = zeroize::Zeroizing::new(key);
+    // The ring provider's `load_private_key`, on a borrow.
     let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
         .map_err(|error| CredentialError::UnsupportedPrivateKey(error.to_string()))?;
     // The same comparison `CertifiedKey::from_der` makes, taken apart so a
@@ -493,14 +495,20 @@ impl fmt::Debug for PinnedCredentials {
 pub(crate) fn certificates_from_pem(
     pem: &[u8],
 ) -> Result<Vec<CertificateDer<'static>>, CredentialError> {
-    certs(&mut BufReader::new(pem))
+    let mut unread = pem;
+    certs(&mut unread)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| CredentialError::InvalidPem(error.to_string()))
 }
 
 /// Parse the first private key in a PEM buffer.
+///
+/// Read straight from the slice, which is its own `BufRead`: a `BufReader`
+/// around it would copy the PEM into a buffer of its own that nothing wipes.
+/// (The PEM parser's own line and base64 buffers are outside this crate.)
 pub(crate) fn private_key_from_pem(pem: &[u8]) -> Result<PrivateKeyDer<'static>, CredentialError> {
-    private_key(&mut BufReader::new(pem))
+    let mut unread = pem;
+    private_key(&mut unread)
         .map_err(|error| CredentialError::InvalidPem(error.to_string()))?
         .ok_or_else(|| CredentialError::InvalidPem("no private key in the PEM input".into()))
 }
