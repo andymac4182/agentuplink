@@ -2834,6 +2834,43 @@ fn sanitize_error(error: &str) -> String {
     "transport failure".to_owned()
 }
 
+/// The longest protocol-error message a host is shown.
+pub const MAX_PROTOCOL_MESSAGE_CHARS: usize = 256;
+
+/// `text` as a host may show it: at most [`MAX_PROTOCOL_MESSAGE_CHARS`]
+/// characters, every one printable ASCII.
+///
+/// A protocol error's message is this crate's own text, except where it
+/// carries a decode error: `serde` quotes an unknown variant, field or
+/// string verbatim, so up to a whole control message (32 KiB) of text the
+/// **peer** chose would otherwise reach a host's log, terminal or event
+/// stream, control characters and escape sequences included.  Everything
+/// outside `' '..='~'` becomes `?`; a cut message ends in `...`.
+fn bounded_peer_text(text: &str) -> String {
+    let mut bounded = String::with_capacity(text.len().min(MAX_PROTOCOL_MESSAGE_CHARS));
+    let mut characters = text.chars();
+    for character in characters.by_ref().take(MAX_PROTOCOL_MESSAGE_CHARS - 3) {
+        bounded.push(if matches!(character, ' '..='~') {
+            character
+        } else {
+            '?'
+        });
+    }
+    let rest: Vec<char> = characters.take(4).collect();
+    if rest.len() > 3 {
+        bounded.push_str("...");
+    } else {
+        bounded.extend(rest.into_iter().map(|character| {
+            if matches!(character, ' '..='~') {
+                character
+            } else {
+                '?'
+            }
+        }));
+    }
+    bounded
+}
+
 /// Map a forget-barrier failure detail onto a bounded label.
 ///
 /// Every detail this crate attaches to that scope is a fixed string written
@@ -3013,7 +3050,10 @@ impl ClientError {
             Self::Config(error) => error.to_string(),
             Self::Credential(error) => error.to_string(),
             Self::Invalid(message) => (*message).to_owned(),
-            Self::Protocol(message) => message.clone(),
+            // A decode error's text can quote what the peer sent (serde names
+            // an unknown variant or field verbatim), so it is bounded and
+            // reduced to printable ASCII before a host sees it.
+            Self::Protocol(message) => bounded_peer_text(message),
             Self::Transport { scope, detail }
                 if *scope == "data rotation" || *scope == "retained recovery" =>
             {
@@ -3138,6 +3178,41 @@ fn socket_nodelay(socket: &ClientWebSocket) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review round 2, item 11: a control message the relay sent in the
+    /// WELCOME position that does not decode must not put the relay's own
+    /// text -- unbounded, with control characters -- into the error a host
+    /// logs or shows.
+    #[test]
+    fn a_decode_error_reaches_the_host_bounded_and_printable() {
+        let hostile = format!(
+            r#"{{"type":"\u001b[2J\u001b[31mre-enrol at evil.example\r\n{}\u202e"}}"#,
+            "A".repeat(8_000)
+        );
+        let decode = decode_control(hostile.as_bytes()).expect_err("an unknown message type");
+        assert!(
+            decode.to_string().len() > 8_000 && decode.to_string().contains('\u{1b}'),
+            "the decode error quotes the peer's text: this is what must not pass"
+        );
+        let shown = ClientError::Protocol(decode.to_string()).to_string();
+        assert!(
+            shown.chars().count() <= MAX_PROTOCOL_MESSAGE_CHARS,
+            "{}",
+            shown.len()
+        );
+        assert!(shown.chars().all(|c| matches!(c, ' '..='~')), "{shown:?}");
+        assert!(shown.ends_with("..."), "{shown:?}");
+        // This crate's own messages are unchanged.
+        for own in [
+            "WELCOME reply_to does not match HELLO",
+            "expected WELCOME, received PING",
+            KEY_PROOF_REQUIRES_TLS_1_3,
+        ] {
+            assert_eq!(ClientError::Protocol(own.to_owned()).to_string(), own);
+        }
+        let exact = "x".repeat(MAX_PROTOCOL_MESSAGE_CHARS);
+        assert_eq!(ClientError::Protocol(exact.clone()).to_string(), exact);
+    }
 
     /// A handshake that failed for want of a common TLS version is told
     /// apart from every other alert and incompatibility, which stay opaque
