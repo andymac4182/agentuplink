@@ -93,6 +93,15 @@ the production 60-second peer timeout. All three negative controls and the
 restored CLI/raw/barrier checks passed locally; M6-C68 remains open for the
 complete combined candidate workspace and M1/M2/M7 gates.
 
+`verify-m7-production` takes its liveness/readiness split (`/livez` live
+while `/readyz` is unready) from a held cut of the surviving ingress's path
+to the owner relay while that relay runs, restored before the owner relay is
+stopped. Until E1-33 it took the split from the unready window after the
+owner relay's orderly stop; that stop is now announced and need not produce
+one. After the stop the gate requires the explicit no-owner answer, every
+survivor excusing the stopped relay by its departure within the bound, and
+`/readyz` ready; it prints how many unready observations followed the stop.
+
 `verify-m7-production` also records and asserts the IN-10/OG-05 heartbeat,
 liveness and shutdown evidence, printed as a
 `M7 production heartbeat/liveness/shutdown:` line and enforced by
@@ -148,13 +157,29 @@ so these gates exercise cluster readiness with the absent-peer excuse of
   refresh pass whose probe got no answer.
 - **Stopping a relay** (`shutdown_node`, and cluster teardown) is the orderly
   drain, and ends as `ClusterRelay::shutdown` ends: the beacon is deleted, for
-  that boot only, after the relay has drained and released its ownership. The
-  survivors fail closed first and are ready again after two consecutive passes
-  that read no beacon. The fixture refreshes routes every second, so the bound
-  is 3 x (1 s interval + 5 s probe deadline + 2 s beacon read deadline) =
-  24 seconds from the return of the stop: two confirming passes, plus the pass
-  that was in flight and may have read the beacon before it was deleted.
-  Measured: 10.7 to 10.9 seconds.
+  that boot only, after the relay has drained and released its ownership.
+  Since E1-33 the stop is also announced: the relay writes its departure
+  marker when it owns nothing, and a survivor that had read its beacon
+  excuses it on its first unanswered pass. **A gate must not expect the
+  survivors to fail closed after this stop**: they may be unready for the
+  pass that ran before the marker was readable, or not at all (0 unready
+  `/readyz` observations in four runs of `verify-m7-production`). What is
+  required instead is that the stopped relay owns nothing, that every
+  survivor holds its route `absent` (required, excused, not routable),
+  excused by departure, and is ready, within the same 24 second bound from
+  the return of the stop, 3 x (1 s interval + 5 s probe deadline + 2 s
+  beacon read deadline). Measured: 5.6 to 5.9 seconds, which is the probe
+  running into its deadline before the pass reads the marker.
+- **Killing a relay** (`ProductionRelay::kill`, used by
+  `verify-e1-33-graceful-departure` only) drops it without the ordered
+  shutdown: no departure is published and the beacon is left to lapse. This
+  is where the fail-closed rule is asserted for a relay that is gone: the
+  last relay must be unready and refuse consumers
+  `503 CLUSTER_UNREADY not_dispatched` for as long as the killed relay's
+  beacon is present, never excuse it in that time, read no marker, and
+  excuse it by confirmations within 24 seconds of the beacon lapsing.
+  Measured: unready 10.0 s after the kill, beacon lapsed after 13.9 s,
+  excused 6.1 s after the lapse (three runs).
 - **Cutting a peer path** (`set_peer_path_drop`, `set_peer_path_drop_from`)
   leaves the target running, so its beacon stays present and it is never
   excused: this is the alive-but-unreachable case, and it fails closed for as
@@ -187,7 +212,11 @@ so these gates exercise cluster readiness with the absent-peer excuse of
   asserts the marker present, the beacon deleted and no owner for the device
   at that point, and that every survivor excuses the relay by its departure.
   It measures but does not assert that the peer listener is still open then;
-  on this tree it is not (docs/cluster.md, known gap).  The hold is
+  on this tree it is not (docs/cluster.md, known gap).  It then requires the
+  departed route `absent` and every survivor ready, the device attached to a
+  survivor by itself and serving a record there, and finally kills the other
+  survivor to assert the fail-closed rule that an announced stop no longer
+  shows (see "Killing a relay" below).  The hold is
   `tunnel_relay::DepartureBarrier`, compiled only with the relay crate's
   `test-hooks` feature, which this harness alone enables.  The fixture stops
   its relays through `RunningRelay::shutdown`; it does not build a
@@ -201,11 +230,15 @@ so these gates exercise cluster readiness with the absent-peer excuse of
 
 What the fixture does **not** model:
 
-- **A killed relay.** The fixture has no hard stop: it cannot leave a beacon
-  to lapse, so the 15 to 35 second path after a kill is not exercised by any
-  in-process gate. The `unreachable-peer` case of the
+- **A killed relay, outside one gate.** Only
+  `verify-e1-33-graceful-departure` kills a fixture relay (above); it drops
+  the relay's tasks, which is not a process kill: the dropped actor still
+  runs its own close, so ownership is released, unlike after `SIGKILL`.
+  The `unreachable-peer` case of the
   [process matrix](#process-bootstrap-and-capacity-fault-matrix) covers a
-  beacon that is present and then removed against the real executable.
+  beacon that is present and then removed against the real executable, and
+  `tests/e1_embedded_node.rs` kills a real host with `SIGKILL` and requires
+  the survivors unready, then ready again by themselves, with no marker.
 - **A request toward an excused relay.** The orderly stop releases the
   stopped relay's ownership, so no fixture device is ever left owned by an
   absent relay and the `PEER_UNAVAILABLE` / `peer_absent` fast refusal is not

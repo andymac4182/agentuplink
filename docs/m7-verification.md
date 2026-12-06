@@ -8,6 +8,8 @@ Every `verify-m7-*`, `verify-m3-*`, `verify-m4-*` and `verify-m8-*` gate that ru
 
 The fixture offers one way to stop a relay, the orderly drain, so every stop deletes the beacon. It has no hard stop; the kill path, where the beacon lapses, is not exercised in process.
 
+**Superseded in part by E1-33 (graceful departure).** The first row below records `verify-m7-production` requiring an unready `/readyz` after the owner relay's orderly stop. An orderly stop is now announced by a departure marker and excused on the survivors' first unanswered pass, so that requirement was removed: the gate takes the liveness/readiness split from a held path cut to the running owner relay instead, and after the stop requires the excuse to be by departure and `/readyz` ready (measured 5.6 to 5.7 s after the stop, 0 unready observations, four runs). The statement above that the fixture has no hard stop also changed: `verify-e1-33-graceful-departure` kills one fixture relay and asserts there that survivors fail closed until the two-confirmation excuse. Details are in [testing.md](testing.md#relay-liveness-in-the-in-process-production-fixture).
+
 Gates that stop or isolate a relay, before (pristine `embed-node-electron` binary) and after, run sequentially on one machine:
 
 | Gate | What it does to a relay | Effect of liveness | Before | After |
