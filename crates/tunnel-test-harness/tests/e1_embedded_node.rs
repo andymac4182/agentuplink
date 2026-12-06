@@ -20,6 +20,18 @@
 //! in [`scenario`] number them, because they share the deployment and several
 //! depend on where earlier sockets landed.
 //!
+//! **A failing run keeps its evidence (task row E1-29).**  The failure names
+//! a directory holding what every process wrote: each Node host's stdout and
+//! stderr (the relay's own log, `info` unless `E1_HOST_LOG` says otherwise),
+//! the device's events and stderr, the authority's streams, Envoy's access
+//! log (one line a stream: request path, response flags, duration
+//! and byte counts) and this gate's own record of scheduling stalls and load
+//! average.  Hosts stopped or killed earlier in the scenario are kept too.
+//! `E1_EVIDENCE_DIR` names the parent directory; the default is the system
+//! temporary directory.  Lines carrying a per-run secret, a key, a bearer
+//! token or the echo canary are withheld, so the directory holds identifiers,
+//! phases and counters only.  A passing run writes nothing.
+//!
 //! Requirements: `TEST_REDIS_URL` (a disposable loopback Redis with ACL
 //! administration), Docker, `node`, and built `tunnel-relay`,
 //! `tunnel-authority`, `relay-napi` and `client-napi`.  Every certificate,
@@ -208,8 +220,133 @@ struct Deployment {
     device_spec: ProcessSpec,
     device: Option<ManagedProcess>,
     second_device_spec: ProcessSpec,
+    /// The case-7 device, held here so a failure keeps what it wrote.
+    second_device: Option<ManagedProcess>,
     topology: FixtureTopology,
     tls: TlsConnector,
+    /// Streams of processes that already ended, for the evidence directory.
+    kept: Vec<Kept>,
+    /// This gate's own stall and load record, read at a failure.
+    pressure: Option<PressureRecord>,
+}
+
+/// What one ended process wrote (task row E1-29).
+struct Kept {
+    name: String,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// The most ended processes whose streams are kept.  The scenario ends
+/// about ten; each stream is already bounded at 1 MiB by `ManagedProcess`.
+const KEPT_PROCESSES: usize = 32;
+
+/// A line of evidence is withheld if it contains one of these.
+const WITHHELD_MARKERS: [&str; 4] = ["PRIVATE KEY", "Bearer ", "bearer ", CANARY];
+
+/// A scheduling stall of this gate's own runtime worth recording: a
+/// one-second sleep that returned this late.
+const STALL_THRESHOLD: Duration = Duration::from_millis(250);
+/// The most lines the pressure record keeps.
+const PRESSURE_LINES: usize = 2_000;
+
+/// This gate's own measurement of CPU pressure (task row E1-29): how late
+/// its one-second timer fired, and the host's load average every ten
+/// seconds.  One task owns the record and hands it back when stopped.
+struct PressureRecord {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Vec<String>>,
+}
+
+impl PressureRecord {
+    fn start() -> Self {
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let started = Instant::now();
+            let mut lines = Vec::new();
+            let mut tick = 0_u64;
+            loop {
+                let before = Instant::now();
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    () = sleep(Duration::from_secs(1)) => {}
+                }
+                let late = before.elapsed().saturating_sub(Duration::from_secs(1));
+                if lines.len() >= PRESSURE_LINES {
+                    continue;
+                }
+                if late >= STALL_THRESHOLD {
+                    lines.push(format!(
+                        "t_ms={} gate_timer_late_ms={}",
+                        started.elapsed().as_millis(),
+                        late.as_millis()
+                    ));
+                }
+                if tick.is_multiple_of(10) {
+                    lines.push(format!(
+                        "t_ms={} load_average={}",
+                        started.elapsed().as_millis(),
+                        load_average().await
+                    ));
+                }
+                tick += 1;
+            }
+            lines.push(format!(
+                "t_ms={} load_average={} (at the failure)",
+                started.elapsed().as_millis(),
+                load_average().await
+            ));
+            lines
+        });
+        Self { stop, task }
+    }
+
+    async fn finish(self) -> Vec<String> {
+        let _ = self.stop.send(());
+        timeout(Duration::from_secs(5), self.task)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| vec!["the pressure record could not be read".to_owned()])
+    }
+}
+
+/// The host's load averages as text, or `unavailable`.
+async fn load_average() -> String {
+    if let Ok(text) = fs::read_to_string("/proc/loadavg") {
+        return text.trim().to_owned();
+    }
+    match timeout(
+        Duration::from_secs(2),
+        Command::new("sysctl").args(["-n", "vm.loadavg"]).output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+        _ => "unavailable".to_owned(),
+    }
+}
+
+/// `bytes` as text with every line that could carry a secret or a payload
+/// replaced by a marker, and how many lines were withheld.
+fn scrub(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
+    let mut withheld = 0;
+    let mut text = String::with_capacity(bytes.len());
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let secret = secrets
+            .iter()
+            .any(|secret| !secret.is_empty() && line.contains(secret));
+        if secret || WITHHELD_MARKERS.iter().any(|marker| line.contains(marker)) {
+            withheld += 1;
+            text.push_str("[line withheld]");
+        } else {
+            text.push_str(line);
+        }
+        text.push('\n');
+    }
+    (text, withheld)
 }
 
 /// What one host reports about the tunnel traffic it carried.
@@ -395,6 +532,90 @@ impl Deployment {
         Ok(all)
     }
 
+    /// Keep what `process` has written so far, before it is ended.
+    fn keep(&mut self, name: String, process: &ManagedProcess) {
+        if self.kept.len() < KEPT_PROCESSES {
+            self.kept.push(Kept {
+                name,
+                stdout: process.stdout(),
+                stderr: process.stderr(),
+            });
+        }
+    }
+
+    /// Write the evidence of a failed run and return its directory (task row
+    /// E1-29).  Called before cleanup, so every process still running is read
+    /// while it is alive.  Best effort: `None` if the directory cannot be
+    /// made; a file that cannot be written is named in `summary.txt`.
+    async fn write_evidence(&mut self, error: &str, secrets: &[&str]) -> Option<PathBuf> {
+        let parent = env::var_os("E1_EVIDENCE_DIR").map_or_else(env::temp_dir, PathBuf::from);
+        let directory = parent.join(format!("e1-10-evidence-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&directory).ok()?;
+        let mut streams: Vec<(String, Vec<u8>)> = Vec::new();
+        for (index, kept) in self.kept.iter().enumerate() {
+            let stem = format!("ended-{index:02}-{}", kept.name);
+            streams.push((format!("{stem}.stdout.log"), kept.stdout.clone()));
+            streams.push((format!("{stem}.stderr.log"), kept.stderr.clone()));
+        }
+        let mut live: Vec<(String, &ManagedProcess)> = Vec::new();
+        for host in &self.hosts {
+            if let Some(process) = &host.process {
+                live.push((format!("live-host-{}", host.index), process));
+            }
+        }
+        if let Some(device) = &self.device {
+            live.push(("live-device".to_owned(), device));
+        }
+        if let Some(device) = &self.second_device {
+            live.push(("live-device-revoked".to_owned(), device));
+        }
+        if let Some(authority) = &self.authority {
+            live.push(("live-authority".to_owned(), authority));
+        }
+        for (stem, process) in live {
+            streams.push((format!("{stem}.stdout.log"), process.stdout()));
+            streams.push((format!("{stem}.stderr.log"), process.stderr()));
+        }
+        // Envoy's access log and its own warnings.  The container is removed
+        // by cleanup, which runs after this.
+        match timeout(
+            STEP,
+            Command::new("docker").args(["logs", &self.envoy]).output(),
+        )
+        .await
+        {
+            Ok(Ok(output)) => {
+                streams.push(("envoy.stdout.log".to_owned(), output.stdout));
+                streams.push(("envoy.stderr.log".to_owned(), output.stderr));
+            }
+            _ => streams.push((
+                "envoy.stdout.log".to_owned(),
+                b"docker logs did not answer".to_vec(),
+            )),
+        }
+        if let Some(pressure) = self.pressure.take() {
+            streams.push((
+                "gate-pressure.log".to_owned(),
+                pressure.finish().await.join("\n").into_bytes(),
+            ));
+        }
+        let mut summary = format!(
+            "E1-10 gate failure evidence\nfailure: {}\nwritten_unix_ms: {}\n",
+            scrub(error.as_bytes(), secrets).0.trim_end(),
+            Utc::now().timestamp_millis()
+        );
+        for (name, bytes) in streams {
+            let (text, withheld) = scrub(&bytes, secrets);
+            let written = fs::write(directory.join(&name), text).is_ok();
+            summary.push_str(&format!(
+                "{name}: bytes={} lines_withheld={withheld} written={written}\n",
+                bytes.len()
+            ));
+        }
+        let _ = fs::write(directory.join("summary.txt"), summary);
+        Some(directory)
+    }
+
     async fn start_host(&mut self, index: usize) -> Gate {
         let host = &mut self.hosts[index];
         require(host.process.is_none(), "host already running")?;
@@ -450,15 +671,20 @@ impl Deployment {
     /// shutdown in order, exit 0.
     async fn stop_host(&mut self, index: usize) -> Gate {
         let mut process = self.hosts[index].process.take().ok_or("host not running")?;
-        process
-            .request_stop()
-            .await
-            .map_err(|error| error.to_string())?;
-        let status = wait_for_exit(&mut process, Duration::from_secs(30))
-            .await
-            .map_err(|error| format!("host {index} did not exit: {error}"))?;
+        if let Err(error) = process.request_stop().await {
+            self.keep(format!("host-{index}-stop-failed"), &process);
+            return fail(error.to_string());
+        }
+        let status = match wait_for_exit(&mut process, Duration::from_secs(30)).await {
+            Ok(status) => status,
+            Err(error) => {
+                self.keep(format!("host-{index}-did-not-exit"), &process);
+                return fail(format!("host {index} did not exit: {error}"));
+            }
+        };
         let stdout = String::from_utf8_lossy(&process.stdout()).into_owned();
         let stderr = String::from_utf8_lossy(&process.stderr()).into_owned();
+        self.keep(format!("host-{index}-stopped"), &process);
         let _ = process.shutdown(Duration::from_millis(100)).await;
         require(
             status.success() && stdout.contains("\"event\":\"stopped\""),
@@ -469,6 +695,7 @@ impl Deployment {
     /// Kill host `index` with no chance to release anything.
     async fn kill_host(&mut self, index: usize) -> Gate {
         let process = self.hosts[index].process.take().ok_or("host not running")?;
+        self.keep(format!("host-{index}-killed"), &process);
         let pid = process.id().ok_or("host pid")?;
         let status = Command::new("kill")
             .arg("-KILL")
@@ -501,6 +728,12 @@ impl Deployment {
         if let Some(mut device) = self.device.take() {
             let _ = device.request_stop().await;
             let _ = device.shutdown(Duration::from_secs(10)).await;
+        }
+        if let Some(device) = self.second_device.take() {
+            let _ = device.shutdown(Duration::from_millis(100)).await;
+        }
+        if let Some(pressure) = self.pressure.take() {
+            let _ = pressure.finish().await;
         }
         for index in 0..self.hosts.len() {
             if self.hosts[index].process.is_some()
@@ -875,7 +1108,9 @@ async fn deploy(
             .env("RELAY_LOGS", "1")
             .env(
                 "RUST_LOG",
-                env::var("E1_HOST_LOG").unwrap_or_else(|_| "warn".to_owned()),
+                // `info` by default: the relay's session and rotation lines
+                // are what a failure's evidence directory is read for.
+                env::var("E1_HOST_LOG").unwrap_or_else(|_| "info".to_owned()),
             );
         hosts.push(Host {
             index,
@@ -971,8 +1206,11 @@ async fn deploy(
         device_spec: first,
         device: None,
         second_device_spec: second,
+        second_device: None,
         topology,
         tls,
+        kept: Vec::new(),
+        pressure: Some(PressureRecord::start()),
     };
     deployment.authority = Some(
         ManagedProcess::spawn(
@@ -1461,12 +1699,13 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
     // Case 7: a revoked device is refused on its next proof and its streams
     // close.  A second device, so the first session carries on.
     let second = deployment.device_fixture(1).clone();
-    let mut second_process =
+    deployment.second_device = Some(
         ManagedProcess::spawn("e1-device-revoked", deployment.second_device_spec.clone())
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())?,
+    );
     wait_event(
-        Some(&second_process),
+        deployment.second_device.as_ref(),
         0,
         "second device ready",
         STEP,
@@ -1483,7 +1722,7 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
     // Its session ends, the reconnect proves the key again, and the relay
     // refuses the revoked device: a terminal credential error, no retry loop.
     let (_, exit) = wait_event(
-        Some(&second_process),
+        deployment.second_device.as_ref(),
         0,
         "revoked device exit",
         Duration::from_secs(120),
@@ -1497,11 +1736,20 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
                 .is_some_and(|message| message.starts_with("CREDENTIAL_ERROR")),
         format!("the revoked device did not end with a credential error: {exit}"),
     )?;
-    let status = wait_for_exit(&mut second_process, PROCESS_BOUND)
-        .await
-        .map_err(|error| error.to_string())?;
+    let status = wait_for_exit(
+        deployment
+            .second_device
+            .as_mut()
+            .ok_or("the second device is gone")?,
+        PROCESS_BOUND,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     require(status.code() == Some(3), "revoked device exit status")?;
-    let _ = second_process.shutdown(Duration::from_millis(100)).await;
+    if let Some(second_process) = deployment.second_device.take() {
+        deployment.keep("device-revoked-exited".to_owned(), &second_process);
+        let _ = second_process.shutdown(Duration::from_millis(100)).await;
+    }
     let (status, _) = deployment.echo(1, 0, b"after revocation").await?;
     require(status != 200, "a revoked device still served a request")?;
     require(
@@ -1812,6 +2060,21 @@ async fn embedded_relay_behind_envoy_serves_a_key_proof_device_across_three_host
                     .await
                     .map_err(|_| "the scenario exceeded its deadline".to_owned())
                     .and_then(|result| result);
+                let result = match result {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        // Before cleanup, while every process can be read.
+                        let evidence = deployment
+                            .write_evidence(&error, &[password.as_str()])
+                            .await
+                            .map_or_else(
+                                || "evidence could not be written".to_owned(),
+                                |directory| format!("evidence kept in {}", directory.display()),
+                            );
+                        eprintln!("e1: {evidence}");
+                        Err(format!("{error}; {evidence}"))
+                    }
+                };
                 if let Err(error) = &result {
                     eprintln!("e1: FAILED: {error}");
                     for host in &deployment.hosts {
@@ -1854,6 +2117,33 @@ async fn embedded_relay_behind_envoy_serves_a_key_proof_device_across_three_host
         .query_async(&mut admin)
         .await;
     outcome.expect("E1-10 embedded deployment acceptance");
+}
+
+/// Task row E1-29: the evidence directory holds no line that carries a
+/// per-run secret, a key, a bearer token or the echo canary, and says how
+/// many lines it withheld.
+#[test]
+fn evidence_withholds_secret_and_payload_lines() {
+    let secret = "per-run-acl-password";
+    let input = format!(
+        "{{\"phase\":\"session_closed\",\"reason\":\"CONTROL_CLOSED\"}}\n\
+         redis://user:{secret}@127.0.0.1\n\
+         -----BEGIN PRIVATE KEY-----\n\
+         authorization: Bearer abc.def\n\
+         body {CANARY}payload\n\
+         e1-access code=101 flags=SI duration_ms=15003\n"
+    );
+    let (text, withheld) = scrub(input.as_bytes(), &[secret, ""]);
+    assert_eq!(withheld, 4);
+    assert_eq!(
+        text,
+        "{\"phase\":\"session_closed\",\"reason\":\"CONTROL_CLOSED\"}\n\
+         [line withheld]\n[line withheld]\n[line withheld]\n[line withheld]\n\
+         e1-access code=101 flags=SI duration_ms=15003\n"
+    );
+    for forbidden in [secret, "PRIVATE KEY", "Bearer", CANARY] {
+        assert!(!text.contains(forbidden), "{forbidden} survived the scrub");
+    }
 }
 
 fn tail(bytes: &[u8]) -> String {
