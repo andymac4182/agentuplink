@@ -888,3 +888,138 @@ async fn a_control_limit_below_the_key_proof_bound_is_refused_at_startup() {
         .unwrap_or_else(|error| panic!("the bound itself must start: {error}"));
     running.shutdown().await.expect("shutdown");
 }
+
+/// Benchmark, not a check: what one key proof costs through a handed-in
+/// stream, and whether a storm of them delays other work on the same
+/// runtime.  Run with
+/// `cargo test --release --locked -p tunnel-relay --test e1_embedded_ingress -- --ignored --nocapture key_proof_cost`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "benchmark: prints timings, asserts nothing about them"]
+async fn key_proof_cost() {
+    use std::time::Instant;
+
+    fn summary(mut micros: Vec<u128>) -> String {
+        micros.sort_unstable();
+        let at = |fraction: f64| {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )]
+            let index = ((micros.len() - 1) as f64 * fraction) as usize;
+            micros[index]
+        };
+        format!(
+            "p50 {} us, p90 {} us, p99 {} us, max {} us (n={})",
+            at(0.5),
+            at(0.9),
+            at(0.99),
+            at(1.0),
+            micros.len()
+        )
+    }
+
+    async fn one_proof(ingress: &EmbeddedIngress, device: &Device) -> (u128, u128) {
+        let (io, _served) = hand_in(ingress);
+        let started = Instant::now();
+        let mut control = upgrade(io, "/tunnel/v1/tunnel/control")
+            .await
+            .expect("upgrade");
+        let upgraded = started.elapsed().as_micros();
+        let started = Instant::now();
+        prove(&mut control, device, DeviceProofRole::Control, None).await;
+        (upgraded, started.elapsed().as_micros())
+    }
+
+    async fn livez_latencies(ingress: &EmbeddedIngress, count: usize) -> Vec<u128> {
+        let router = ingress.router();
+        let mut micros = Vec::with_capacity(count);
+        for _ in 0..count {
+            let started = Instant::now();
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/tunnel/livez")
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("the router is infallible");
+            assert_eq!(response.status(), StatusCode::OK);
+            micros.push(started.elapsed().as_micros());
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+        micros
+    }
+
+    let fixture = Arc::new(start(Some(PREFIX), 256).await);
+    let ingress = ingress(&fixture);
+
+    // The device's own half, for scale: one signature.
+    let transcript = [0x5a_u8; 128];
+    let started = Instant::now();
+    for _ in 0..200 {
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            fixture.device.key.serialize_der(),
+        ));
+        let _ = sign_key_proof(key, &transcript).expect("sign");
+    }
+    println!(
+        "device-side sign: {} us each",
+        started.elapsed().as_micros() / 200
+    );
+
+    for _ in 0..20 {
+        one_proof(&ingress, &fixture.device).await;
+    }
+    let mut upgrades = Vec::new();
+    let mut proofs = Vec::new();
+    for _ in 0..300 {
+        let (upgraded, proved) = one_proof(&ingress, &fixture.device).await;
+        upgrades.push(upgraded);
+        proofs.push(proved);
+    }
+    println!("sequential upgrade:           {}", summary(upgrades));
+    println!(
+        "sequential proof (challenge, sign, verify, accepted): {}",
+        summary(proofs)
+    );
+
+    println!(
+        "livez, runtime otherwise idle:    {}",
+        summary(livez_latencies(&ingress, 2000).await)
+    );
+    let storm = (0..32)
+        .map(|_| {
+            let fixture = Arc::clone(&fixture);
+            let ingress = ingress.clone();
+            tokio::spawn(async move {
+                let mut proofs = Vec::new();
+                loop {
+                    proofs.push(one_proof(&ingress, &fixture.device).await.1);
+                    if proofs.len() == 150 {
+                        return proofs;
+                    }
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    let started = Instant::now();
+    let during = livez_latencies(&ingress, 2000).await;
+    let still_storming = storm.iter().filter(|task| !task.is_finished()).count();
+    println!(
+        "livez, during 32 concurrent proof loops ({still_storming} still running at the end): {}",
+        summary(during)
+    );
+    let mut all = Vec::new();
+    for task in storm {
+        all.extend(task.await.expect("proof loop"));
+    }
+    println!(
+        "32 concurrent loops: {} proofs in {:?}; each {}",
+        all.len(),
+        started.elapsed(),
+        summary(all)
+    );
+}

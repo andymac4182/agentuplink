@@ -19,6 +19,9 @@
 //! methods send that task a command and await the reply.  Dropping the handle
 //! closes the command channel, which ends the task and releases what it held.
 
+#[cfg(feature = "bench")]
+mod bench;
+
 use std::{io, path::PathBuf};
 
 use axum::body::Body;
@@ -133,107 +136,7 @@ impl Relay {
     /// response head and body are pulled from the returned handle.
     #[napi]
     pub async fn request(&self, head: RequestHead) -> Result<RelayRequest> {
-        let mut builder = http::Request::builder()
-            .method(head.method.as_str())
-            .uri(head.target.as_str());
-        for pair in &head.headers {
-            let [name, value] = pair.as_slice() else {
-                return Err(failed("each header is a [name, value] pair"));
-            };
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-        let (body, chunks) = mpsc::channel::<BodyItem>(BODY_QUEUE_CHUNKS);
-        let request = builder
-            .body(Body::from_stream(stream::unfold(
-                Some(chunks),
-                |chunks| async move {
-                    let mut chunks = chunks?;
-                    match chunks.recv().await {
-                        Some(BodyItem::Chunk(chunk)) => Some((Ok(chunk), Some(chunks))),
-                        Some(BodyItem::End) => None,
-                        // Aborted, or the host dropped the handle before
-                        // ending the body: the relay must not read a
-                        // truncated body as a complete one.
-                        Some(BodyItem::Abort) | None => Some((
-                            Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "the host aborted the request body",
-                            )),
-                            None,
-                        )),
-                    }
-                },
-            )))
-            .map_err(failed)?;
-        let (head, response_head) = watch::channel(None);
-        let (commands, mut reads) = mpsc::channel::<ReadBody>(1);
-        let (abort, mut aborted) = watch::channel(false);
-        let router = self.ingress.router();
-        tokio::spawn(async move {
-            // Resolves when the host aborted, or dropped every handle.
-            let abandoned = async move {
-                let _ = aborted.wait_for(|aborted| *aborted).await;
-            };
-            tokio::pin!(abandoned);
-            let response = tokio::select! {
-                response = router.oneshot(request) => match response {
-                    Ok(response) => response,
-                    Err(never) => match never {},
-                },
-                () = &mut abandoned => return,
-            };
-            let (parts, mut body) = response.into_parts();
-            let _ = head.send(Some(ResponseHead {
-                status: parts.status.as_u16(),
-                headers: parts
-                    .headers
-                    .iter()
-                    .map(|(name, value)| {
-                        vec![
-                            name.as_str().to_owned(),
-                            String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                        ]
-                    })
-                    .collect(),
-            }));
-            // One frame per pull: the host's pace is the relay's.
-            loop {
-                let reply = tokio::select! {
-                    reply = reads.recv() => match reply {
-                        Some(reply) => reply,
-                        None => return,
-                    },
-                    () = &mut abandoned => return,
-                };
-                let next = loop {
-                    let frame = tokio::select! {
-                        frame = body.frame() => frame,
-                        // Dropping the body cancels the relay's side.
-                        () = &mut abandoned => return,
-                    };
-                    match frame {
-                        Some(Ok(frame)) => match frame.into_data() {
-                            Ok(data) => break Ok(Some(data)),
-                            // Trailers are not forwarded.
-                            Err(_) => continue,
-                        },
-                        Some(Err(error)) => break Err(error.to_string()),
-                        None => break Ok(None),
-                    }
-                };
-                let done = !matches!(next, Ok(Some(_)));
-                let _ = reply.send(next);
-                if done {
-                    break;
-                }
-            }
-        });
-        Ok(RelayRequest {
-            body,
-            response_head,
-            commands,
-            abort,
-        })
+        open_request(self.ingress.router(), head)
     }
 
     /// Open a byte stream the relay serves as one HTTP connection, for an
@@ -241,20 +144,10 @@ impl Relay {
     /// socket both ways.
     #[napi]
     pub async fn connect(&self) -> Result<RelayStream> {
-        let (host, relay) = tokio::io::duplex(STREAM_BUFFER_BYTES);
         let ingress = self.ingress.clone();
-        // The future ends at the upgrade hand-off, not when the stream does:
-        // the upgraded socket lives on with its handler, so nothing here may
-        // close the host's half when it completes.
-        tokio::spawn(async move {
+        Ok(open_stream(move |relay| async move {
             let _ = ingress.serve_io(relay).await;
-        });
-        let (read_half, write_half) = tokio::io::split(host);
-        let (reads, read_commands) = mpsc::channel(1);
-        let (writes, write_commands) = mpsc::channel(1);
-        tokio::spawn(read_stream(read_half, read_commands));
-        tokio::spawn(write_stream(write_half, write_commands));
-        Ok(RelayStream { reads, writes })
+        }))
     }
 
     /// Shut the relay down in order: stop admitting, close sessions, release
@@ -271,6 +164,129 @@ impl Relay {
             Ok(Err(error)) => Err(failed(error)),
         }
     }
+}
+
+/// Call `router` as a service with one request whose body the host writes.
+fn open_request(router: axum::Router, head: RequestHead) -> Result<RelayRequest> {
+    let mut builder = http::Request::builder()
+        .method(head.method.as_str())
+        .uri(head.target.as_str());
+    for pair in &head.headers {
+        let [name, value] = pair.as_slice() else {
+            return Err(failed("each header is a [name, value] pair"));
+        };
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    let (body, chunks) = mpsc::channel::<BodyItem>(BODY_QUEUE_CHUNKS);
+    let request = builder
+        .body(Body::from_stream(stream::unfold(
+            Some(chunks),
+            |chunks| async move {
+                let mut chunks = chunks?;
+                match chunks.recv().await {
+                    Some(BodyItem::Chunk(chunk)) => Some((Ok(chunk), Some(chunks))),
+                    Some(BodyItem::End) => None,
+                    // Aborted, or the host dropped the handle before
+                    // ending the body: the relay must not read a
+                    // truncated body as a complete one.
+                    Some(BodyItem::Abort) | None => Some((
+                        Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "the host aborted the request body",
+                        )),
+                        None,
+                    )),
+                }
+            },
+        )))
+        .map_err(failed)?;
+    let (head, response_head) = watch::channel(None);
+    let (commands, mut reads) = mpsc::channel::<ReadBody>(1);
+    let (abort, mut aborted) = watch::channel(false);
+    tokio::spawn(async move {
+        // Resolves when the host aborted, or dropped every handle.
+        let abandoned = async move {
+            let _ = aborted.wait_for(|aborted| *aborted).await;
+        };
+        tokio::pin!(abandoned);
+        let response = tokio::select! {
+            response = router.oneshot(request) => match response {
+                Ok(response) => response,
+                Err(never) => match never {},
+            },
+            () = &mut abandoned => return,
+        };
+        let (parts, mut body) = response.into_parts();
+        let _ = head.send(Some(ResponseHead {
+            status: parts.status.as_u16(),
+            headers: parts
+                .headers
+                .iter()
+                .map(|(name, value)| {
+                    vec![
+                        name.as_str().to_owned(),
+                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                    ]
+                })
+                .collect(),
+        }));
+        // One frame per pull: the host's pace is the relay's.
+        loop {
+            let reply = tokio::select! {
+                reply = reads.recv() => match reply {
+                    Some(reply) => reply,
+                    None => return,
+                },
+                () = &mut abandoned => return,
+            };
+            let next = loop {
+                let frame = tokio::select! {
+                    frame = body.frame() => frame,
+                    // Dropping the body cancels the relay's side.
+                    () = &mut abandoned => return,
+                };
+                match frame {
+                    Some(Ok(frame)) => match frame.into_data() {
+                        Ok(data) => break Ok(Some(data)),
+                        // Trailers are not forwarded.
+                        Err(_) => continue,
+                    },
+                    Some(Err(error)) => break Err(error.to_string()),
+                    None => break Ok(None),
+                }
+            };
+            let done = !matches!(next, Ok(Some(_)));
+            let _ = reply.send(next);
+            if done {
+                break;
+            }
+        }
+    });
+    Ok(RelayRequest {
+        body,
+        response_head,
+        commands,
+        abort,
+    })
+}
+
+/// Open a byte stream and hand the relay's end to `serve`.
+fn open_stream<F, S>(serve: F) -> RelayStream
+where
+    F: FnOnce(tokio::io::DuplexStream) -> S,
+    S: Future<Output = ()> + Send + 'static,
+{
+    let (host, relay) = tokio::io::duplex(STREAM_BUFFER_BYTES);
+    // The future ends at the upgrade hand-off, not when the stream does:
+    // the upgraded socket lives on with its handler, so nothing here may
+    // close the host's half when it completes.
+    tokio::spawn(serve(relay));
+    let (read_half, write_half) = tokio::io::split(host);
+    let (reads, read_commands) = mpsc::channel(1);
+    let (writes, write_commands) = mpsc::channel(1);
+    tokio::spawn(read_stream(read_half, read_commands));
+    tokio::spawn(write_stream(write_half, write_commands));
+    RelayStream { reads, writes }
 }
 
 enum BodyItem {

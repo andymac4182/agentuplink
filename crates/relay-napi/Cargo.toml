@@ -26,6 +26,14 @@ tower = { version = "0.5", features = ["util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 axum = { version = "0.8.9" }
 tunnel-relay = { path = "../tunnel-relay" }
+serde = { workspace = true, optional = true }
+tokio-util = { version = "0.7", optional = true }
+tunnel-transport = { path = "../tunnel-transport", optional = true }
+
+[features]
+# Benchmark entry point only (`bench/README.md`); never enabled in a shipped
+# addon.
+bench = ["axum/ws", "dep:serde", "dep:tokio-util", "dep:tunnel-transport"]
 
 [build-dependencies]
 napi-build = "2"

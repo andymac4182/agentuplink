@@ -2261,10 +2261,13 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "serde",
  "tokio",
+ "tokio-util",
  "tower",
  "tracing-subscriber",
  "tunnel-relay",
+ "tunnel-transport",
 ]
 
 [[package]]
