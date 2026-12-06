@@ -31,8 +31,16 @@ const boundedProbe = `
   const mode = process.argv[2];
   if (mode === 'split') {
     const pattern = Array(8).fill('**/../a/b').join('/');
-    const mm = new Minimatch(pattern, { optimizationLevel: 2, braceExpandMax: 64 });
-    process.stdout.write(JSON.stringify({ patterns: mm.set.length }));
+    // From 11.0.8 the matcher refuses an over-bound split with a RangeError
+    // instead of truncating it to the bound (11.0.1 returned 64 patterns).
+    let outcome;
+    try {
+      const mm = new Minimatch(pattern, { optimizationLevel: 2, braceExpandMax: 64 });
+      outcome = { patterns: mm.set.length };
+    } catch (error) {
+      outcome = { refused: error instanceof RangeError, message: error.message };
+    }
+    process.stdout.write(JSON.stringify(outcome));
   } else if (mode === 'dedupe') {
     const mm = new Minimatch('{x,*}/{0..599}', { optimizationLevel: 2 });
     process.stdout.write(JSON.stringify({
@@ -40,6 +48,8 @@ const boundedProbe = `
       literal: mm.match('x/5'),
       wildcard: mm.match('y/599'),
       hidden: mm.match('.y/5'),
+      beyond: mm.match('x/600'),
+      deeper: mm.match('x/5/z'),
     }));
   } else { throw new Error('unknown synthetic probe'); }
 `;
@@ -57,21 +67,25 @@ function probe(mode: 'split' | 'dedupe'): unknown {
 describe('just-bash minimatch override', () => {
   it('resolves the fixed matcher from just-bash and declares the consuming-root override', () => {
     const manifest = JSON.parse(readFileSync(bashRequire.resolve('minimatch/package.json'), 'utf8'));
-    assert.equal(manifest.version, '11.0.1');
+    assert.equal(manifest.version, '11.0.10');
     const root = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
-    assert.deepEqual(root.overrides['just-bash'], { minimatch: '11.0.1' });
+    assert.deepEqual(root.overrides['just-bash'], { minimatch: '11.0.10' });
     assert.equal(root.peerDependencies['just-bash'], '3.4.2');
     assert.equal(root.devDependencies['just-bash'], '3.4.2');
     assert.equal(typeof matcher.minimatch, 'function');
   });
 
-  it('caps advisory split amplification at the explicit pattern bound', () => {
-    assert.deepEqual(probe('split'), { patterns: 64 });
+  it('refuses advisory split amplification beyond the explicit pattern bound', () => {
+    assert.deepEqual(probe('split'), {
+      refused: true, message: "optimizationLevel 2: too many patterns from '**/..'",
+    });
   });
 
   it('avoids quadratic large-set deduplication while preserving matches', () => {
+    // 11.0.8 and later merge the 1200 expanded rows into one pattern; the
+    // matches, including the two negative controls, are the oracle.
     assert.deepEqual(probe('dedupe'), {
-      patterns: 1200, literal: true, wildcard: true, hidden: false,
+      patterns: 1, literal: true, wildcard: true, hidden: false, beyond: false, deeper: false,
     });
   });
 

@@ -15,6 +15,9 @@
 //!
 //! Every certificate and key is generated at test time.
 
+// The fixtures this drives are Unix-only, like the rest of this crate.
+#![cfg(unix)]
+
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
