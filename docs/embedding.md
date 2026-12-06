@@ -93,14 +93,17 @@ The relay is not changed. Your server authenticates the user however it already 
 const { startClient } = require('@agentuplink/client-napi')
 const client = startClient(
   { profileToml, certificatePem, privateKeyPem, serverCaPem },
-  (event) => { /* ready, status, disconnected, backoff, reconnected, stopped */ },
+  (event) => { /* ready, status, disconnected, backoff, reconnecting, reconnected, stopped */ },
 )
 client.wait().then(
   () => process.exit(0),                       // stop() was called
   (error) => { report(error.code); process.exit(1) },   // a terminal cause
 )
 // on the main process's request: client.stop()
+// when the system resumes from sleep or the network returns: client.reconnectNow()
 ```
+
+`startClient` validates its arguments before anything runs and throws an error whose `code` is `INVALID_CONFIG` and whose message names the key, never its value: `options` must be an object; `profileToml`, `certificatePem`, `privateKeyPem` and `serverCaPem` must be non-empty strings of at most 1 048 576 characters; `reconnect` must be a boolean or absent; `onEvent` must be a function or absent; and a key that is not one of those five is refused, so a typo (`reconect`) is not silently ignored. PEM text that is not a usable credential is `CREDENTIAL_ERROR`, and a profile the client refuses is `INVALID_CONFIG`.
 
 The profile is the TOML `tunnel-client` reads, with:
 
@@ -110,7 +113,18 @@ device_auth = "key-proof"            # required behind a TLS terminator; default
 # proxy = "http://proxy.corp:3128"   # optional HTTP CONNECT proxy; no proxy authentication, no environment lookup
 ```
 
-The key-proof profile is TLS 1.3 only. A TLS terminator without TLS 1.3 ends the client with a terminal `PROTOCOL_ERROR`, and a proxy that answers `407` with a terminal `INVALID_CONFIG`; neither is retried, because no retry can succeed.
+**What ends an embedded client, and what never does.** Terminal is reserved for what an authenticated relay stated about this device (revoked, unknown, key proof rejected, certificate refused) and for host configuration the client can prove wrong by itself. Everything else is retried, at the profile's maximum delay when it is unlikely to clear soon, with a stable `code` in every `disconnected` and `backoff` event so the application can show it:
+
+| Condition | Embedded client (`client-napi`) | `tunnel-client connect` |
+|---|---|---|
+| The endpoint's certificate does not validate against `serverCaPem`: unknown issuer, wrong name, bad signature (a captive portal, an intercepting proxy, a mis-routed address) | retried at the maximum delay, `RELAY_UNTRUSTED` | terminal `CREDENTIAL_ERROR`, exit 3 |
+| The key-proof profile is TLS 1.3 only and the terminator negotiated less | retried at the maximum delay, `TLS_VERSION_UNSUPPORTED` | terminal `PROTOCOL_ERROR`, exit 1 |
+| A frame that is not the key proof's arrives where the challenge or the acceptance belongs (something other than this relay answered) | retried, `TRANSPORT_ERROR` | retried, `TRANSPORT_ERROR` |
+| The relay refused the key proof on its merits (`DEVICE_PROOF_REJECTED`), the device is revoked or unknown, or the relay refused the device certificate | terminal `CREDENTIAL_ERROR` | terminal `CREDENTIAL_ERROR`, exit 3 |
+| The profile's proxy answers `407` (it demands authentication the profile cannot carry) | terminal `INVALID_CONFIG` | terminal `INVALID_CONFIG`, exit 2 |
+| The relay and this client do not agree on the protocol: no common major version, the subprotocol not selected, a `WELCOME` that does not decode | terminal `PROTOCOL_ERROR` | terminal `PROTOCOL_ERROR`, exit 1 |
+
+The first two rows differ because nobody attends an embedded device: an untrusted certificate or an old TLS terminator says nothing about the device, and both can be caused by the network it happens to be on. The CLI keeps its published exit statuses, which an operator or a service manager reads. A `429` or `503` answer to the upgrade that carries `Retry-After: <seconds>` is waited for at least that long, capped at 300 s.
 
 - **Credentials stay in memory.** Pass the PEM text (from the OS credential store, for example); the profile's credential paths are required by the format and are not read. No profile lock or supervisor socket is used, so run one client per device.
 - **Run it in a `utilityProcess`**, not the main process: `utilityProcess.fork(path.join(__dirname, 'tunnel-worker.js'))`, and exchange events over its message port. The client then cannot stall the UI, and a fault in it cannot take the application down.
@@ -121,8 +135,12 @@ The key-proof profile is TLS 1.3 only. A TLS terminator without TLS 1.3 ends the
 
 ### Lifecycle
 
-- **Stopping is `stop()`, then `await wait()`, then `process.exit()`.** `stop()` asks for an ordered stop; a second `stop()` abandons the drain. `wait()` settles when the client has ended.
-- **`wait()` resolves** when the client stopped because `stop()` was called, in any phase: with a live session, during a connect attempt, or while waiting to reconnect. A final `stopped` event is delivered before it resolves.
+- **Stopping is `stop()`, then `await wait()`, then `process.exit()`.** `stop()` asks for an ordered stop. It is idempotent: every call is the same request and returns the same promise, which resolves when the client has ended and never rejects, so two handlers reacting to the same quit are one ordered stop. `wait()` says how the client ended.
+- **`abort()` abandons.** It stops without waiting for what an ordered stop waits for: a connect attempt in flight or a live session's drain is given up, `wait()` rejects `CANCELLED`, and no `stopped` event is delivered. If the client was only waiting to reconnect there is nothing to abandon and it is `stop()`. Idempotent, valid after `stop()` (to give up on a stop that takes too long), and it returns the promise `stop()` returns.
+- **A `Client` is single-use.** Once it has ended it stays ended: `stop()`, `abort()` and `reconnectNow()` do nothing, `status()` is the last snapshot it published, and `wait()` keeps its outcome. Call `startClient` again for another; nothing of the first reaches the second.
+- **`wait()` resolves** when the client stopped because `stop()` was called, in any phase: with a live session, during a connect attempt, or while waiting to reconnect.
+- **Ordering.** Every event has been passed to `onEvent` before `wait()` (or the promise of `stop()`) settles, and none is passed afterwards. For an ordered stop the last one is `stopped`, and it is never dropped, however full the event queue is. An `async` callback has been called by then, not awaited.
+- **`reconnectNow()` after a resume or a network change.** While the client waits to reconnect (`state` is `backoff`) the call ends that wait and the next attempt starts at once. In any other state it does nothing and is not remembered, and it changes no retry counter. Call it from `powerMonitor`'s `resume` event and when a renderer reports `online`: the wait is timed by a monotonic clock that, on macOS, does not advance while the machine sleeps, so after a wake most of a long wait would still be ahead. A session that was live when the machine slept needs no call: the client ends a socket on which the relay's keepalive has stopped arriving after 25 s (`socket_receive_timeouts` in `status()` counts those) and reconnects.
 - **`wait()` rejects** when a terminal cause ended the client. The error's `code` is the cause code, the same vocabulary as the `tunnel-client` exit causes; its message is `CODE: message`. Read `code`; do not parse the message. `startClient` throws with a `code` too.
 
   | `code` | Meaning for the host |
@@ -130,21 +148,22 @@ The key-proof profile is TLS 1.3 only. A TLS terminator without TLS 1.3 ends the
   | `CREDENTIAL_ERROR` | The key proof or a certificate was refused, or the device is revoked. Re-enrol; do not restart with the same credentials. |
   | `OWNER_BUSY` | Another client still held this device 60 s after this one started. Retried until then, because a relaunch right after a crash or a forced quit meets its own previous session: the relay keeps a dead session's owner lease for up to about 30 s. See the single-instance lock below. |
   | `INVALID_CONFIG`, `CONFIG_ERROR` | The profile is refused, an export cannot be set up, or the proxy demands authentication. |
-  | `PROTOCOL_ERROR` | The relay and this client do not agree on the protocol, or the terminator has no TLS 1.3. |
+  | `PROTOCOL_ERROR` | The relay and this client do not agree on the protocol. |
   | `TRANSPORT_ERROR`, `SESSION_CLOSED`, `DEADLINE_EXCEEDED`, `AUTHORIZATION_STALE`, `RESOURCE_EXHAUSTED` | Retried while reconnect is on. Terminal only with `reconnect: false` or after the profile's `max_attempts`. |
-  | `CANCELLED` | A second `stop()` abandoned the drain, or the drain did not finish within its bound (the rotation handshake timeout plus overlap, 40 s by default). |
+  | `RELAY_UNTRUSTED`, `TLS_VERSION_UNSUPPORTED` | Retried at the profile's maximum delay while reconnect is on (see the table above); the same terminal conditions. Seen in `backoff` events: show them, they usually mean the network, not the device. |
+  | `CANCELLED` | `abort()` abandoned a connect attempt or a drain, or the drain did not finish within its bound (the rotation handshake timeout plus overlap, 40 s by default). |
   | `SUPERVISOR_FAILED` | An internal failure. |
 
 - **Keeping the returned `Client` is not required to keep the device connected.** Garbage-collecting it does not stop the client. Keep it anyway: without it nothing can call `stop()`, and only the process ending stops the device.
 - **`process.exit()` is required in a utility process.** Measured with Electron 45.6.1 on macOS: a utility process is still running 30 s after `wait()` resolved when the call is omitted. Neither the addon nor the `parentPort` listener is what keeps it: removing the `message` listener after `wait()` settled changed nothing, and a utility script with no addon and no listener at all did not exit either. Under plain Node the same client lets the process exit by itself 2 ms after `wait()` resolves (`e1_client_addon`), so the addon holds nothing once the client has ended.
-- **Handle `before-quit` in the main process.** Quitting the application ends the utility process with it: measured, the utility process exits with no `stopped` event, so the relay sees the device vanish instead of leave. Call `event.preventDefault()`, ask the utility process to `stop()`, and quit when it has exited; bound the wait and kill the utility process after it (`tests/electron-host/main.js` waits 5 s).
+- **Handle `before-quit` in the main process.** Quitting the application ends the utility process with it: measured, the utility process exits with no `stopped` event, so the relay sees the device vanish instead of leave. Call `event.preventDefault()`, ask the utility process to `stop()`, and quit when it has exited; bound the wait and kill the utility process after it (`tests/electron-host/main.js` waits 5 s). Send every stop through one guard in the main process (the fixture's `stopInOrder`), whatever asked for it, and refuse a second `start` in the utility process without ending it: a `Client` is single-use and that process runs one.
 - **Take `app.requestSingleInstanceLock()`** before starting the client, and quit if it is refused. A second instance would start a second client for the same device identity, which the relay refuses `OWNER_BUSY` for as long as the first holds the device. The newcomer retries that refusal for its first 60 s (`backoff` events with `code` `OWNER_BUSY`), because it cannot tell a live competitor from its own previous process, whose owner lease the relay keeps for up to about 30 s after a crash or a kill; after 60 s it ends with a terminal `OWNER_BUSY`. Once a client has had a ready session, an `OWNER_BUSY` within 60 s of that session ending is retried the same way. The lock is per user-data directory.
 
 ### Events
 
 - `onEvent` receives one object per supervisor event: identifiers, phases, counters and codes only.
 - **The callback must not throw.** If it does, or returns a promise that rejects, the client keeps running and later events still arrive; the error is emitted as a process warning (`process.on('warning', ...)`) with `name` `ClientEventHandlerWarning`, `code` `CLIENT_EVENT_HANDLER_THREW` and the thrown value as `cause`.
-- **The event queue is bounded.** At most `EVENT_QUEUE_CAPACITY` (128) events are held in native memory while the JavaScript thread is busy, and the client never waits for JavaScript. Past the bound events are dropped: `status` events first, then the oldest, so the newest events (the client's last state) are the ones delivered when the thread is free again. `JSON.parse(client.status()).events_dropped` counts the drops; `client.status()` is always the current state.
+- **The event queue is bounded.** At most `EVENT_QUEUE_CAPACITY` (128) events are held in native memory while the JavaScript thread is busy, and the client never waits for JavaScript. Past the bound events are dropped: `status` events first, then the oldest, so the newest events (the client's last state) are the ones delivered when the thread is free again. The final `stopped` event is not subject to this: it has a slot of its own. `JSON.parse(client.status()).events_dropped` counts the drops; `client.status()` is always the current state.
 - **The private key** is held in one native buffer that is wiped when the client no longer needs it. The JavaScript string you passed is not wiped (V8 owns it); drop your references to it.
 
 ### Electron utilityProcess smoke
@@ -159,8 +178,8 @@ CARGO_PROFILE_DEV_STRIP=none cargo test --locked -p tunnel-test-harness --test e
 
 The test starts an embedded relay in its own process (memory catalog, a TLS terminator with no client authentication), then starts Electron on `tests/electron-host`: `main.js` creates no window, forks `utility.js` with `utilityProcess.fork`, and passes the profile and the generated device credentials over the message port. The test runs a copy of that directory with the client package assembled under its `node_modules`, so the fixture requires `@agentuplink/client-napi` as an application does.
 
-- **It proves**, on macOS arm64 with Electron 45.6.1: the addon from a plain `cargo build` loads by its package name in the utility process without a rebuild for Electron (N-API); the supervisor reaches `ready` by key proof; supervisor events and the status snapshot reach the main process over the message port; a consumer echo through the relay is answered by the device in the utility process; `stop()` ends the supervisor in order, the utility process exits 0, Electron quits by itself with 0, and no process of the run is left; `app.quit()` is held until the client has stopped in order; a second instance on the same user-data directory refuses to run and does not disturb the first; `status` and `stop` before `start` do not fail.
-- **It does not prove:** Linux or Windows; a packaged application (`asarUnpack`, `process.resourcesPath`, `TUNNEL_DEADMAN_BIN`); code signing, notarisation or the hardened runtime loading the library; reconnect, rotation or a terminal credential error under Electron (E1-10 covers those under plain Node); any other Electron version; a renderer or a window. `tests/electron-host` is a test fixture with Electron as its only dependency, not an example application.
+- **It proves**, on macOS arm64 with Electron 45.6.1: the addon from a plain `cargo build` loads by its package name in the utility process without a rebuild for Electron (N-API); the supervisor reaches `ready` by key proof; supervisor events and the status snapshot reach the main process over the message port; a consumer echo through the relay is answered by the device in the utility process; `stop()` ends the supervisor in order, the utility process exits 0, Electron quits by itself with 0, and no process of the run is left; `app.quit()` is held until the client has stopped in order; a second instance on the same user-data directory refuses to run and does not disturb the first; `status` and `stop` before `start` do not fail; a second `start` is refused and the client keeps serving; `reconnect-now` reaches the addon and does nothing to a live session; `stop` twice followed by a quit is one stop request and one ordered stop.
+- **It does not prove:** Linux or Windows; a packaged application (`asarUnpack`, `process.resourcesPath`, `TUNNEL_DEADMAN_BIN`); code signing, notarisation or the hardened runtime loading the library; reconnect, rotation or a terminal credential error under Electron (E1-10 covers those under plain Node); `powerMonitor`'s `resume` actually firing, or a real sleep (the fixture's `reconnect-now` command stands in for it); any other Electron version; a renderer or a window. `tests/electron-host` is a test fixture with Electron as its only dependency, not an example application.
 
 ## Building
 
@@ -176,6 +195,8 @@ Do not strip the macOS libraries with Xcode's `strip` (Cargo does this when a pr
 
 ## Verification
 
-`crates/tunnel-test-harness/tests/e1_client_addon.rs` checks the client package's contract from plain Node with no relay (an explicit gate: `cargo build --locked -p client-napi`, then `cargo test --locked -p tunnel-test-harness --test e1_client_addon -- --ignored`): the package loads only the library beside it; a throwing callback does not stop the client; `stop()` while offline resolves `wait()` after a `stopped` event; a terminal cause rejects with its `code`; collecting an unreferenced `Client` does not stop it; a blocked JavaScript thread holds a bounded number of events; Node exits by itself once the client has ended.
+`crates/tunnel-test-harness/tests/e1_client_addon.rs` checks the client package's contract from plain Node with no relay (an explicit gate: `cargo build --locked -p client-napi`, then `cargo test --locked -p tunnel-test-harness --test e1_client_addon -- --ignored`): the package loads only the library beside it; a throwing callback does not stop the client; `stop()` while offline resolves `wait()` after a `stopped` event; a terminal cause rejects with its `code`; collecting an unreferenced `Client` does not stop it; a blocked JavaScript thread holds a bounded number of events; Node exits by itself once the client has ended; an untrusted relay certificate and a TLS 1.2 terminator are retried at the maximum delay under their codes; a frame that is not the key proof's is retried; `Retry-After` on a `429` or `503` is honoured; `stop()` three times is one ordered stop and `abort()` rejects `CANCELLED`; a second client starts after the first has ended; `reconnectNow()` cuts a wait short once per call and is not remembered from a connect attempt; invalid options are `INVALID_CONFIG` naming the key; the final `stopped` event is delivered before `wait()` settles while a slow callback has events being dropped; `process.exit()` during a connect attempt to a silent, blackholed or unresolvable relay ends the process promptly.
+
+The receive deadline is checked in `e1_key_proof_client.rs` (`a_path_that_goes_silent_ends_the_session_by_the_receive_deadline`): a TCP path is frozen under a live key-proof session and the session ends within 25 s as a retryable `TRANSPORT_ERROR`, counted in `socket_receive_timeouts`.
 
 `crates/tunnel-test-harness/tests/e1_embedded_node.rs` runs the whole deployment locally: Envoy terminating TLS with a 15 s idle timeout in front of three Node hosts embedding `relay-napi` in cluster mode, the real `tunnel-authority serve`, Redis behind a TLS forwarder, and a headless device through `client-napi`. See task row E1-10 for the command and its recorded result.
