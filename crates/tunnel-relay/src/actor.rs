@@ -19100,6 +19100,12 @@ impl EmbeddedIngress {
     /// with its peer, its session or the relay.  The caller must therefore
     /// not treat completion as "the stream is finished".
     ///
+    /// A stream carries one request.  The host hands a stream over because
+    /// of one request it inspected, so a request that is not upgraded is
+    /// answered once, with `Connection: close`, and the stream is closed:
+    /// HTTP/1.1 keep-alive is off and HTTP/2 is not spoken here.  Anything
+    /// further the peer wrote is never read.
+    ///
     /// At most the configured number of streams are in their HTTP phase at
     /// once; one more is refused, not queued.  As on the relay's own
     /// listeners, an upgraded socket no longer counts toward that number:
@@ -19119,12 +19125,19 @@ impl EmbeddedIngress {
         let Ok(_permit) = self.connections.clone().try_acquire_owned() else {
             return Err(EmbeddedServeError::ConnectionLimit);
         };
-        tunnel_transport::serve_io(
+        // The host handed this stream over for the one request it inspected.
+        // If that request is not upgraded, the stream is answered once and
+        // closed: a keep-alive connection would carry further requests that
+        // never passed the host's own routing, authentication or limits.
+        tunnel_transport::serve_io_with_options(
             io,
             self.router.clone(),
             None,
             self.cancel.child_token(),
             self.timeouts,
+            tunnel_transport::ServeIoOptions {
+                single_request: true,
+            },
         )
         .await
         .map_err(EmbeddedServeError::Transport)

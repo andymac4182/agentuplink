@@ -637,6 +637,55 @@ async fn one_stream_over_the_limit_is_refused_not_queued() {
     }
 }
 
+/// A handed-in stream is the one upgrade request the host chose to pass on.
+/// When the relay refuses that upgrade, the stream must not become an
+/// HTTP/1.1 keep-alive connection: a second request written on the same
+/// bytes never passed the host's own routing, authentication or limits.
+#[tokio::test]
+async fn a_refused_upgrade_ends_the_handed_in_stream_after_one_answer() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let fixture = start(None, 1).await;
+    let ingress = ingress(&fixture);
+    let (mut io, served) = hand_in(&ingress);
+    // An upgrade for a route the relay does not have, then a second request
+    // the host never saw.
+    io.write_all(
+        b"GET /v1/missing HTTP/1.1\r\nHost: relay.example.test\r\nConnection: Upgrade\r\n\
+          Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n\
+          GET /livez HTTP/1.1\r\nHost: relay.example.test\r\n\r\n",
+    )
+    .await
+    .expect("write both requests");
+
+    // The relay answers once and closes the stream.
+    let mut answered = Vec::new();
+    let read = timeout(BUDGET, io.read_to_end(&mut answered)).await;
+    let answered = String::from_utf8_lossy(&answered).into_owned();
+    assert!(
+        read.is_ok(),
+        "the stream stayed open after the refusal; answered so far: {answered}"
+    );
+    assert!(answered.starts_with("HTTP/1.1 404"), "{answered}");
+    assert_eq!(
+        answered.matches("HTTP/1.1 ").count(),
+        1,
+        "the second request was answered: {answered}"
+    );
+    timeout(BUDGET, served)
+        .await
+        .expect("serving ends with the one answer")
+        .expect("serve task")
+        .expect("a clean end");
+
+    // The one connection permit is back: the next stream is served, and a
+    // real upgrade on it still works.
+    let (io, _served) = hand_in(&ingress);
+    let mut control = upgrade(io, "/v1/tunnel/control").await.expect("upgrade");
+    prove_and_register(&mut control, &fixture.device).await;
+}
+
 #[tokio::test]
 async fn shutdown_ends_served_streams_and_refuses_new_ones() {
     let fixture = start(None, 8).await;

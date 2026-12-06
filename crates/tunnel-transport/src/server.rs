@@ -1043,7 +1043,16 @@ async fn serve_connection(
     };
 
     let identity = verified_identity(&tls_stream)?;
-    serve_authenticated_io(tls_stream, router, identity, cancel, timeouts, turnover).await
+    serve_authenticated_io(
+        tls_stream,
+        router,
+        identity,
+        cancel,
+        timeouts,
+        turnover,
+        ServeIoOptions::default(),
+    )
+    .await
 }
 
 /// Serve an Axum router over one already-established byte stream.
@@ -1073,8 +1082,49 @@ pub async fn serve_io<IO>(
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    serve_io_with_options(
+        io,
+        router,
+        identity,
+        cancel,
+        timeouts,
+        ServeIoOptions::default(),
+    )
+    .await
+}
+
+/// How [`serve_io_with_options`] serves one byte stream.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ServeIoOptions {
+    /// Answer at most one request on a stream that is not upgraded, then
+    /// close it.
+    ///
+    /// A host that hands over a stream because of one request it inspected
+    /// (an `Upgrade:` request, for example) has vetted that request only.
+    /// With HTTP/1.1 keep-alive a refused upgrade would be followed by any
+    /// further request on the same bytes, none of which passed the host's own
+    /// routing, authentication or limits.  When set, HTTP/1.1 keep-alive is
+    /// off (the one answer carries `Connection: close`) and HTTP/2, which
+    /// multiplexes requests, is not spoken.  A successful upgrade is
+    /// unaffected.  The default, `false`, is the relay's own listeners'
+    /// behaviour.
+    pub single_request: bool,
+}
+
+/// [`serve_io`] with explicit [`ServeIoOptions`].
+pub async fn serve_io_with_options<IO>(
+    io: IO,
+    router: Router,
+    identity: Option<TlsIdentity>,
+    cancel: CancellationToken,
+    timeouts: ListenerTimeouts,
+    options: ServeIoOptions,
+) -> Result<(), TransportError>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     timeouts.validate()?;
-    serve_authenticated_io(io, router, identity, cancel, timeouts, None).await
+    serve_authenticated_io(io, router, identity, cancel, timeouts, None, options).await
 }
 
 async fn serve_authenticated_io<IO>(
@@ -1084,6 +1134,7 @@ async fn serve_authenticated_io<IO>(
     cancel: CancellationToken,
     timeouts: ListenerTimeouts,
     turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
+    options: ServeIoOptions,
 ) -> Result<(), TransportError>
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -1092,6 +1143,11 @@ where
     let router = match identity {
         Some(identity) => router.layer(Extension(identity)),
         None => router,
+    };
+    let router = if options.single_request {
+        router.layer(axum::middleware::map_response(close_unless_upgraded))
+    } else {
+        router
     };
     let first_request = CancellationToken::new();
     // M6-C193: an HTTP/2 connection chosen for turnover sends GOAWAY; one
@@ -1119,8 +1175,69 @@ where
         .timer(TokioTimer::new())
         .max_concurrent_streams(DEFAULT_MAX_HTTP2_STREAMS)
         .max_header_list_size(DEFAULT_MAX_HTTP2_HEADER_LIST_BYTES);
-    let mut connection = Box::pin(builder.serve_connection_with_upgrades(io, service));
+    if options.single_request {
+        // One answer, then close.  Hyper's HTTP/1 server is used directly
+        // because one HTTP/2 connection carries any number of requests, and
+        // the version-detecting builder serves HTTP/2 on an upgradeable
+        // connection even when told `http1_only`.  Keep-alive is ended by
+        // `close_unless_upgraded` on the response, not by the builder's
+        // `keep_alive(false)`, which would also put `Connection: close` on a
+        // `101` and break the upgrade.
+        let mut http1 = hyper::server::conn::http1::Builder::new();
+        http1
+            .timer(TokioTimer::new())
+            .max_headers(DEFAULT_MAX_HTTP1_HEADERS)
+            .header_read_timeout(Some(timeouts.http1_header_read_timeout));
+        let connection = Box::pin(http1.serve_connection(io, service).with_upgrades());
+        return drive_connection(
+            connection,
+            |connection| connection.graceful_shutdown(),
+            cancel,
+            goaway,
+            first_request,
+            timeouts,
+        )
+        .await;
+    }
+    let connection = Box::pin(builder.serve_connection_with_upgrades(io, service));
+    drive_connection(
+        connection,
+        |connection| connection.graceful_shutdown(),
+        cancel,
+        goaway,
+        first_request,
+        timeouts,
+    )
+    .await
+}
 
+/// Mark every answer that is not a protocol switch `Connection: close`, so
+/// hyper ends the HTTP/1.1 connection after writing it and never reads a
+/// further request ([`ServeIoOptions::single_request`]).
+async fn close_unless_upgraded(mut response: axum::response::Response) -> axum::response::Response {
+    if response.status() != axum::http::StatusCode::SWITCHING_PROTOCOLS {
+        response.headers_mut().insert(
+            axum::http::header::CONNECTION,
+            axum::http::HeaderValue::from_static("close"),
+        );
+    }
+    response
+}
+
+/// Drive one served connection to its end under the connection deadlines.
+/// `graceful` asks the connection to finish what it has accepted and close.
+async fn drive_connection<C, E>(
+    mut connection: std::pin::Pin<Box<C>>,
+    graceful: impl Fn(std::pin::Pin<&mut C>),
+    cancel: CancellationToken,
+    goaway: CancellationToken,
+    first_request: CancellationToken,
+    timeouts: ListenerTimeouts,
+) -> Result<(), TransportError>
+where
+    C: Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
     // The pre-request deadline is armed from the completed handshake and
     // disarmed for good by the first dispatched request.  Returning on the
     // deadline drops the connection future and its TLS stream, which closes the
@@ -1133,7 +1250,7 @@ where
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                connection.as_mut().graceful_shutdown();
+                graceful(connection.as_mut());
                 return connection.await.map_err(|error| TransportError::Http(error.to_string()));
             }
             result = &mut connection => {
@@ -1145,7 +1262,7 @@ where
                 // future completes and releases the permit.
                 if let Ok(next) = phase.on_event(ServedConnectionEvent::Turnover) {
                     phase = next;
-                    connection.as_mut().graceful_shutdown();
+                    graceful(connection.as_mut());
                 }
             }
             _ = first_request.cancelled(), if phase == ServedConnectionPhase::PreRequest => {
