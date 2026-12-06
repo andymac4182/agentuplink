@@ -268,8 +268,14 @@ pub struct PeerReadinessSnapshot {
     pub available_capacity: Option<usize>,
     /// Minimum capacity required for readiness.
     pub required_capacity: usize,
-    /// Monotonic revision of the installed route and pin set.
+    /// Monotonic revision of the installed route and pin set.  It moves on
+    /// every route-set install and also on a trust withdrawal and on a probe
+    /// reset, so it does not count refresh passes.
     pub revision: PeerReadinessRevision,
+    /// Non-empty route sets installed so far: one for each refresh pass that
+    /// had peers to require (task row E1-34).  A pass installs its set
+    /// before it probes.  Diagnostic only; nothing is fenced by it.
+    pub route_installs: u64,
     /// Number of required routes currently excused as absent: state
     /// [`PeerProbeState::Absent`] with a fresh absence observation.  These
     /// are counted in `required_routes` and never in `reachable_routes` or
@@ -437,6 +443,8 @@ struct RouteTable {
     required_capacity: usize,
     probe_ttl: Duration,
     revision: PeerReadinessRevision,
+    /// See [`PeerReadinessSnapshot::route_installs`].
+    route_installs: u64,
     /// The table-wide withdrawals this table reflects.
     folded: Withdrawals,
 }
@@ -803,6 +811,9 @@ impl RouteTable {
                 beacon_boot,
             });
         }
+        if !next.is_empty() {
+            self.route_installs = self.route_installs.saturating_add(1);
+        }
         self.routes = next;
         self.routes_known = true;
         self.revision = self.revision.saturating_add(1);
@@ -957,6 +968,7 @@ impl PeerReadiness {
             required_capacity,
             probe_ttl,
             revision: 0,
+            route_installs: 0,
             folded: Withdrawals::default(),
         }));
         Ok(Self {
@@ -1480,6 +1492,7 @@ impl PeerReadiness {
             available_capacity: table.available_capacity,
             required_capacity: table.required_capacity,
             revision: table.revision,
+            route_installs: table.route_installs,
             excused_routes: table
                 .routes
                 .values()

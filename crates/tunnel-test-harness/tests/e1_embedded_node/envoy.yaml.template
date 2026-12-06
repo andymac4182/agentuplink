@@ -31,6 +31,25 @@ static_resources:
                 stat_prefix: public
                 codec_type: HTTP1
                 stream_idle_timeout: @IDLE_SECONDS@s
+                # One line a stream, written when it ends (task row E1-29):
+                # why and when Envoy ended it.  It names the request path (the
+                # gate's requests carry no query string; credentials travel in
+                # headers), the Upgrade header and no other header value, and
+                # no body.  `docker logs` reads it at a failure.
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        text_format_source:
+                          inline_string: "e1-access start=%START_TIME% method=%REQ(:METHOD)% path=%REQ_WITHOUT_QUERY(:PATH):120% upgrade=%REQ(UPGRADE)% code=%RESPONSE_CODE% flags=%RESPONSE_FLAGS% details=%RESPONSE_CODE_DETAILS% termination=%CONNECTION_TERMINATION_DETAILS% upstream=%UPSTREAM_HOST% upstream_failure=%UPSTREAM_TRANSPORT_FAILURE_REASON% duration_ms=%DURATION% rx_bytes=%BYTES_RECEIVED% tx_bytes=%BYTES_SENT%\n"
+                        # REQ_WITHOUT_QUERY is an extension formatter, not a
+                        # built-in operator: without this entry Envoy v1.33
+                        # rejects the whole configuration at start.
+                        formatters:
+                          - name: envoy.formatter.req_without_query
+                            typed_config:
+                              "@type": type.googleapis.com/envoy.extensions.formatter.req_without_query.v3.ReqWithoutQuery
                 upgrade_configs:
                   - upgrade_type: websocket
                 http_filters:

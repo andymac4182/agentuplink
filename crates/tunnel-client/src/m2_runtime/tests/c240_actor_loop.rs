@@ -16,6 +16,9 @@ macro_rules! require {
     };
 }
 
+// Declared after `require!` so the macro is in scope there.
+mod e1_34_candidate_redial;
+
 // Task-local scope avoids global state, cross-test traffic and setters. Every
 // hook below observes the actor; none changes a queue, deadline or decision.
 tokio::task_local! { static PROBE: Arc<Probe>; }
@@ -325,6 +328,34 @@ impl Peer {
     }
 }
 
+/// What the candidate listener answers to one authorised upgrade request,
+/// in order (task row E1-34).  Requests past the end are upgraded.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// Refuse before the upgrade, optionally naming `Retry-After` seconds.
+    Refuse {
+        status: u16,
+        retry_after_seconds: Option<u64>,
+    },
+    /// Hold the request unanswered until released, then answer `503`.
+    Hold,
+    /// Upgrade, then close the socket without a frame.
+    CloseAfterUpgrade,
+}
+
+#[derive(Default)]
+struct Script {
+    steps: Vec<Step>,
+    /// Authorised upgrade requests seen, refused or not.
+    dials: std::sync::atomic::AtomicUsize,
+    /// Requests that did not carry the synthetic ticket and subprotocol.
+    foreign: std::sync::atomic::AtomicUsize,
+    /// A `Hold` step has its request in hand.
+    held: Notify,
+    /// Lets every `Hold` step answer.
+    release: CancellationToken,
+}
+
 // Only a real candidate dial may enable the frozen cases. The initial two
 // sockets use the existing loopback helper; the third uses mandatory mTLS.
 // This server verifies only its synthetic attachment ticket, not a catalog.
@@ -334,12 +365,14 @@ struct Candidate {
     socket: Option<mpsc::Receiver<axum::extract::ws::WebSocket>>,
     handed_off: Option<mpsc::Receiver<()>>,
     upgrades: Arc<std::sync::atomic::AtomicUsize>,
+    script: Arc<Script>,
     peer: Option<Peer>,
 }
 
 impl Candidate {
     async fn prepare(
         config: &mut RuntimeConfig,
+        script: Arc<Script>,
     ) -> Proof<(TcpListener, axum::Router, Arc<rustls::ServerConfig>, Self)> {
         use rcgen::{
             BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
@@ -413,6 +446,7 @@ impl Candidate {
         );
         // One candidate only: the first authorised upgrade claims the
         // transfer, and each channel carries exactly that one value.
+        let kept = script.clone();
         let (socket_tx, socket) = mpsc::channel(1);
         let (done_tx, handed_off) = mpsc::channel(1);
         let claimed = Arc::new(AtomicBool::new(false));
@@ -426,6 +460,7 @@ impl Candidate {
                     let socket_tx = socket_tx.clone();
                     let done_tx = done_tx.clone();
                     let count = count.clone();
+                    let script = script.clone();
                     async move {
                         use axum::response::IntoResponse;
                         if headers
@@ -437,7 +472,37 @@ impl Candidate {
                                 .and_then(|v| v.to_str().ok())
                                 != Some(crate::DATA_SUBPROTOCOL)
                         {
+                            script.foreign.fetch_add(1, Ordering::SeqCst);
                             return http::StatusCode::FORBIDDEN.into_response();
+                        }
+                        let dial = script.dials.fetch_add(1, Ordering::SeqCst);
+                        match script.steps.get(dial).copied() {
+                            Some(Step::Refuse {
+                                status,
+                                retry_after_seconds,
+                            }) => {
+                                let status = http::StatusCode::from_u16(status)
+                                    .unwrap_or(http::StatusCode::SERVICE_UNAVAILABLE);
+                                return match retry_after_seconds {
+                                    Some(seconds) => {
+                                        (status, [(http::header::RETRY_AFTER, seconds.to_string())])
+                                            .into_response()
+                                    }
+                                    None => status.into_response(),
+                                };
+                            }
+                            Some(Step::Hold) => {
+                                script.held.notify_one();
+                                script.release.cancelled().await;
+                                return http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                            }
+                            Some(Step::CloseAfterUpgrade) => {
+                                return ws
+                                    .protocols([crate::DATA_SUBPROTOCOL])
+                                    .on_upgrade(|socket| async move { drop(socket) })
+                                    .into_response();
+                            }
+                            None => {}
                         }
                         if claimed.swap(true, Ordering::SeqCst) {
                             return http::StatusCode::CONFLICT.into_response();
@@ -464,9 +529,58 @@ impl Candidate {
                 socket: Some(socket),
                 handed_off: Some(handed_off),
                 upgrades,
+                script: kept,
                 peer: None,
             },
         ))
+    }
+
+    /// Serve the prepared listener.  A scripted listener refuses and is
+    /// redialled, so it admits more than the one connection the original
+    /// fixture allows.
+    fn serve(
+        mut self,
+        listener: TcpListener,
+        router: axum::Router,
+        tls: Arc<rustls::ServerConfig>,
+    ) -> Self {
+        let max_connections = if self.script.steps.is_empty() { 1 } else { 16 };
+        self.task = Some(tokio::spawn(tunnel_transport::serve_with_listener_options(
+            listener,
+            router,
+            tls,
+            self.cancel.clone(),
+            tunnel_transport::AcceptedSocketOptions {
+                capacity: tunnel_transport::ListenerCapacity {
+                    max_connections,
+                    refusal_margin: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            tunnel_transport::ListenerTimeouts::default(),
+        )));
+        self
+    }
+
+    /// Accept TCP connections and drop each before any TLS byte: every dial
+    /// fails below HTTP.  `Script::dials` counts the connections.
+    fn serve_dropping(mut self, listener: TcpListener) -> Self {
+        let cancel = self.cancel.clone();
+        let script = self.script.clone();
+        self.task = Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => return Ok(()),
+                    accepted = listener.accept() => {
+                        if accepted.is_ok() {
+                            script.dials.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+        }));
+        self
     }
 
     async fn receive(&mut self) -> Proof {
@@ -511,6 +625,7 @@ impl Candidate {
     }
 
     async fn finish(&mut self) -> Proof {
+        self.script.release.cancel();
         // A scenario may fail while the upgrade is in flight, before receive()
         // transfers its socket to Peer. Dropping the receiver closes any
         // queued socket, and a later send failure drops it in the callback.
@@ -555,14 +670,24 @@ struct Fixture {
 
 impl Fixture {
     async fn new(frozen: bool) -> Proof<Self> {
+        Self::scripted(frozen.then(Script::default)).await
+    }
+
+    /// As [`Fixture::new`], with the candidate listener answering `script`.
+    async fn scripted(script: Option<Script>) -> Proof<Self> {
+        Self::build(script, false).await
+    }
+
+    /// `dropping` replaces the candidate listener with one that drops every
+    /// connection.
+    async fn build(script: Option<Script>, dropping: bool) -> Proof<Self> {
         let mut config = RuntimeConfig::default();
         config.limits.max_streams = 2;
         config.limits.max_queue_bytes = LIMIT;
         config.limits.grant_timeout_ms = 5_000;
-        let prepared = if frozen {
-            Some(Candidate::prepare(&mut config).await?)
-        } else {
-            None
+        let prepared = match script {
+            Some(script) => Some(Candidate::prepare(&mut config, Arc::new(script)).await?),
+            None => None,
         };
         config.validate().map_err(|e| e.to_string())?;
         require!(
@@ -571,23 +696,12 @@ impl Fixture {
         );
         let (control, control_peer) = test_websocket_pair().await?;
         let (data, data_peer) = test_websocket_pair().await?;
-        let candidate = prepared.map(|(listener, router, tls, mut candidate)| {
-            candidate.task = Some(tokio::spawn(tunnel_transport::serve_with_listener_options(
-                listener,
-                router,
-                tls,
-                candidate.cancel.clone(),
-                tunnel_transport::AcceptedSocketOptions {
-                    capacity: tunnel_transport::ListenerCapacity {
-                        max_connections: 1,
-                        refusal_margin: 1,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                tunnel_transport::ListenerTimeouts::default(),
-            )));
-            candidate
+        let candidate = prepared.map(|(listener, router, tls, candidate)| {
+            if dropping {
+                candidate.serve_dropping(listener)
+            } else {
+                candidate.serve(listener, router, tls)
+            }
         });
         let (control_sink, control_stream) = control.split();
         let (data_sink, data_stream) = data.split();

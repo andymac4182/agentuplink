@@ -1934,3 +1934,51 @@ async fn m6c183_actor_load_counts_every_handled_command() {
     );
     handle.shutdown().await.expect("shutdown");
 }
+
+/// Task row E1-34 (second review, L4).  Installing the device data route's
+/// readiness reader cannot be refused by a busy actor.  It used to be a
+/// `try_send` on the bounded command queue with a warning on failure, so a
+/// router built while the queue was full silently lost the deferral.  Here
+/// the actor is held inside one command and the queue is filled to its
+/// bound; the reader is installed regardless, and the actor reads it once it
+/// runs again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e134_the_readiness_reader_is_installed_while_the_command_queue_is_full() {
+    let handle = test_handle();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    handle
+        .tx
+        .send(Command::TestMutate(Box::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        })))
+        .await
+        .expect("the actor accepts the holding command");
+    entered_rx.await.expect("the actor is inside the command");
+    let mut queued = 0_usize;
+    while handle.tx.try_send(Command::Tick).is_ok() {
+        queued += 1;
+        assert!(queued <= 1 << 20, "the command queue is bounded");
+    }
+    assert!(queued > 0);
+    assert!(
+        handle.tx.try_send(Command::Tick).is_err(),
+        "the command queue is full"
+    );
+
+    handle.install_candidate_attach_readiness(Arc::new(|| false));
+
+    release_tx.send(()).expect("the actor is still held");
+    assert_eq!(
+        timeout(
+            Duration::from_secs(10),
+            handle.candidate_attach_reading_for_test()
+        )
+        .await
+        .expect("the actor drains its queue"),
+        Some(false),
+        "the actor reads the reader that was installed while its queue was full"
+    );
+    let _ = handle.shutdown().await;
+}

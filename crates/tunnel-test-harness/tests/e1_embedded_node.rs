@@ -20,6 +20,18 @@
 //! in [`scenario`] number them, because they share the deployment and several
 //! depend on where earlier sockets landed.
 //!
+//! **A failing run keeps its evidence (task row E1-29).**  The failure names
+//! a directory holding what every process wrote: each Node host's stdout and
+//! stderr (the relay's own log, `info` unless `E1_HOST_LOG` says otherwise),
+//! the device's events and stderr, the authority's streams, Envoy's access
+//! log (one line a stream: request path, response flags, duration
+//! and byte counts) and this gate's own record of scheduling stalls and load
+//! average.  Hosts stopped or killed earlier in the scenario are kept too.
+//! `E1_EVIDENCE_DIR` names the parent directory; the default is the system
+//! temporary directory.  Lines carrying a per-run secret, a key, a bearer
+//! token or the echo canary are withheld, so the directory holds identifiers,
+//! phases and counters only.  A passing run writes nothing.
+//!
 //! Requirements: `TEST_REDIS_URL` (a disposable loopback Redis with ACL
 //! administration), Docker, `node`, and built `tunnel-relay`,
 //! `tunnel-authority`, `relay-napi` and `client-napi`.  Every certificate,
@@ -209,8 +221,251 @@ struct Deployment {
     device_spec: ProcessSpec,
     device: Option<ManagedProcess>,
     second_device_spec: ProcessSpec,
+    /// The case-7 device, held here so a failure keeps what it wrote.
+    second_device: Option<ManagedProcess>,
     topology: FixtureTopology,
     tls: TlsConnector,
+    /// Streams of processes that already ended, for the evidence directory.
+    kept: Vec<Kept>,
+    /// This gate's own stall and load record, read at a failure.
+    pressure: Option<PressureRecord>,
+}
+
+/// What one ended process wrote (task row E1-29).
+struct Kept {
+    name: String,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    /// Newest output past the capture bound, when there was any.
+    stdout_newest: Vec<u8>,
+    stderr_newest: Vec<u8>,
+}
+
+/// The most ended processes whose streams are kept.  The scenario ends
+/// about ten; each stream is already bounded at 1 MiB by `ManagedProcess`.
+const KEPT_PROCESSES: usize = 32;
+
+/// A line of evidence is withheld if it contains one of these.
+const WITHHELD_MARKERS: [&str; 6] = [
+    "private key",
+    "bearer",
+    "token=",
+    "password",
+    "authorization:",
+    "secret",
+];
+
+/// A scheduling stall of this gate's own runtime worth recording: a
+/// one-second sleep that returned this late.
+const STALL_THRESHOLD: Duration = Duration::from_millis(250);
+/// The most lines the pressure record keeps.
+const PRESSURE_LINES: usize = 2_000;
+
+/// This gate's own measurement of CPU pressure (task row E1-29): how late
+/// its one-second timer fired, and the host's load average every ten
+/// seconds.  One task owns the record and hands it back when stopped.
+struct PressureRecord {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Vec<String>>,
+}
+
+impl PressureRecord {
+    fn start() -> Self {
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let started = Instant::now();
+            let mut lines = Vec::new();
+            let mut tick = 0_u64;
+            loop {
+                let before = Instant::now();
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    () = sleep(Duration::from_secs(1)) => {}
+                }
+                let late = before.elapsed().saturating_sub(Duration::from_secs(1));
+                if lines.len() >= PRESSURE_LINES {
+                    continue;
+                }
+                if late >= STALL_THRESHOLD {
+                    lines.push(format!(
+                        "t_ms={} gate_timer_late_ms={}",
+                        started.elapsed().as_millis(),
+                        late.as_millis()
+                    ));
+                }
+                if tick.is_multiple_of(10) {
+                    lines.push(format!(
+                        "t_ms={} load_average={}",
+                        started.elapsed().as_millis(),
+                        load_average().await
+                    ));
+                }
+                tick += 1;
+            }
+            lines.push(format!(
+                "t_ms={} load_average={} (at the failure)",
+                started.elapsed().as_millis(),
+                load_average().await
+            ));
+            lines
+        });
+        Self { stop, task }
+    }
+
+    async fn finish(self) -> Vec<String> {
+        let _ = self.stop.send(());
+        timeout(Duration::from_secs(5), self.task)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| vec!["the pressure record could not be read".to_owned()])
+    }
+}
+
+/// The host's load averages as text, or `unavailable`.
+async fn load_average() -> String {
+    if let Ok(text) = fs::read_to_string("/proc/loadavg") {
+        return text.trim().to_owned();
+    }
+    match timeout(
+        Duration::from_secs(2),
+        Command::new("sysctl").args(["-n", "vm.loadavg"]).output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+        _ => "unavailable".to_owned(),
+    }
+}
+
+/// `bytes` as text with every line that could carry a secret or a payload
+/// replaced by a marker, and how many lines were withheld.
+///
+/// Withheld: a line naming a per-run secret; a line with a credential word
+/// in any case ([`WITHHELD_MARKERS`]); a line carrying the echo canary; a
+/// line holding something shaped like a JWT; and **every** line of a PEM
+/// block, from its `-----BEGIN` to its `-----END`, not only the first.  A
+/// block that never ends withholds the rest of the stream.
+fn scrub(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
+    let mut withheld = 0;
+    let mut in_pem = false;
+    let mut text = String::with_capacity(bytes.len());
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let begins = line.contains("-----BEGIN ");
+        let ends = line.contains("-----END ");
+        let lowered = line.to_ascii_lowercase();
+        let secret = secrets
+            .iter()
+            .any(|secret| !secret.is_empty() && line.contains(secret));
+        if in_pem
+            || begins
+            || ends
+            || secret
+            || line.contains(CANARY)
+            || looks_like_a_jwt(line)
+            || WITHHELD_MARKERS
+                .iter()
+                .any(|marker| lowered.contains(marker))
+        {
+            withheld += 1;
+            text.push_str("[line withheld]");
+        } else {
+            text.push_str(line);
+        }
+        text.push('\n');
+        if begins && !ends {
+            in_pem = true;
+        } else if ends {
+            in_pem = false;
+        }
+    }
+    (text, withheld)
+}
+
+/// [`scrub`] for the newest-bytes tail of a stream that outgrew its capture.
+///
+/// The tail starts at an arbitrary byte, so a line-by-line scrub that
+/// begins there is wrong twice.  Its first line is a fragment: the word that
+/// would have withheld it (`Bearer`, the first part of a JWT) may be the
+/// part that was cut off, so it is always withheld.  And the cut may fall
+/// inside a PEM block, whose `-----BEGIN` line is then missing: if an
+/// `-----END ` appears before any `-----BEGIN `, everything up to and
+/// including that line is withheld.  A stream with no newline at all is one
+/// fragment.
+fn scrub_tail(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
+    const WITHHELD: &str = "[line withheld]\n";
+    let Some(first_newline) = bytes.iter().position(|byte| *byte == b'\n') else {
+        return (WITHHELD.to_owned(), 1);
+    };
+    let rest = String::from_utf8_lossy(&bytes[first_newline + 1..]);
+    let begin = rest.find("-----BEGIN ");
+    let orphan_end = rest
+        .find("-----END ")
+        .filter(|end| begin.is_none_or(|begin| *end < begin));
+    let body_from = orphan_end.map_or(0, |end| {
+        rest[end..]
+            .find('\n')
+            .map_or(rest.len(), |newline| end + newline + 1)
+    });
+    let block_lines = rest[..body_from].lines().count();
+    let (body, body_withheld) = scrub(rest[body_from..].as_bytes(), secrets);
+    let mut text = String::with_capacity(body.len() + (block_lines + 1) * WITHHELD.len());
+    for _ in 0..=block_lines {
+        text.push_str(WITHHELD);
+    }
+    text.push_str(&body);
+    (text, 1 + block_lines + body_withheld)
+}
+
+/// [`scrub`] for the capture of a stream that outgrew it: the capture ends
+/// at an arbitrary byte, so an unfinished last line is withheld.
+fn scrub_head(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
+    let complete = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |newline| newline + 1);
+    let (mut text, mut withheld) = scrub(&bytes[..complete], secrets);
+    if complete < bytes.len() {
+        text.push_str("[line withheld]\n");
+        withheld += 1;
+    }
+    (text, withheld)
+}
+
+/// Which end of a kept stream was cut by the capture bound.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Cut {
+    /// The whole stream.
+    Neither,
+    /// The first mebibyte of a longer stream.
+    End,
+    /// The newest bytes of a longer stream.
+    Start,
+}
+
+/// Whether `line` holds a compact JWT with no label: `eyJ`, then three
+/// base64url parts separated by dots.
+fn looks_like_a_jwt(line: &str) -> bool {
+    let part = |text: &str| {
+        text.len() >= 4
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    };
+    line.match_indices("eyJ").any(|(start, _)| {
+        let token: &str = line[start..]
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            .next()
+            .unwrap_or_default();
+        let mut parts = token.split('.');
+        matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(header), Some(claims), Some(signature))
+                if part(header) && part(claims) && part(signature)
+        )
+    })
 }
 
 /// What one host reports about the tunnel traffic it carried.
@@ -396,6 +651,138 @@ impl Deployment {
         Ok(all)
     }
 
+    /// Keep what `process` has written so far, before it is ended.
+    fn keep(&mut self, name: String, process: &ManagedProcess) {
+        if self.kept.len() < KEPT_PROCESSES {
+            self.kept.push(Kept {
+                name,
+                stdout: process.stdout(),
+                stderr: process.stderr(),
+                stdout_newest: process.stdout_overflow_tail(),
+                stderr_newest: process.stderr_overflow_tail(),
+            });
+        }
+    }
+
+    /// Write the evidence of a failed run and return its directory (task row
+    /// E1-29).  Called before cleanup, so every process still running is read
+    /// while it is alive.  Best effort: `None` if the directory cannot be
+    /// made; a file that cannot be written is named in `summary.txt`.
+    async fn write_evidence(&mut self, error: &str, secrets: &[&str]) -> Option<PathBuf> {
+        let parent = env::var_os("E1_EVIDENCE_DIR").map_or_else(env::temp_dir, PathBuf::from);
+        let directory = parent.join(format!("e1-10-evidence-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&directory).ok()?;
+        // Owner only: the lines kept are identifiers and phases, but this is
+        // a temp directory other local users could otherwise list and read.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).ok()?;
+        }
+        let mut streams: Vec<(String, Vec<u8>, Cut)> = Vec::new();
+        // A stream with a newest-bytes tail outgrew its capture: the capture
+        // is cut at its end and the tail at its start.
+        let mut push = |stem: &str, suffix: &str, head: Vec<u8>, newest: Vec<u8>| {
+            if newest.is_empty() {
+                streams.push((format!("{stem}.{suffix}.log"), head, Cut::Neither));
+            } else {
+                streams.push((format!("{stem}.{suffix}.log"), head, Cut::End));
+                streams.push((format!("{stem}.{suffix}.newest.log"), newest, Cut::Start));
+            }
+        };
+        for (index, kept) in self.kept.iter().enumerate() {
+            let stem = format!("ended-{index:02}-{}", kept.name);
+            push(
+                &stem,
+                "stdout",
+                kept.stdout.clone(),
+                kept.stdout_newest.clone(),
+            );
+            push(
+                &stem,
+                "stderr",
+                kept.stderr.clone(),
+                kept.stderr_newest.clone(),
+            );
+        }
+        let mut live: Vec<(String, &ManagedProcess)> = Vec::new();
+        for host in &self.hosts {
+            if let Some(process) = &host.process {
+                live.push((format!("live-host-{}", host.index), process));
+            }
+        }
+        if let Some(device) = &self.device {
+            live.push(("live-device".to_owned(), device));
+        }
+        if let Some(device) = &self.second_device {
+            live.push(("live-device-revoked".to_owned(), device));
+        }
+        if let Some(authority) = &self.authority {
+            live.push(("live-authority".to_owned(), authority));
+        }
+        for (stem, process) in live {
+            // The capture keeps the first mebibyte.  A process that wrote
+            // more has its newest output beside it: those are the lines
+            // from the time of the failure.
+            push(
+                &stem,
+                "stdout",
+                process.stdout(),
+                process.stdout_overflow_tail(),
+            );
+            push(
+                &stem,
+                "stderr",
+                process.stderr(),
+                process.stderr_overflow_tail(),
+            );
+        }
+        // Envoy's access log and its own warnings.  The container is removed
+        // by cleanup, which runs after this.
+        match timeout(
+            STEP,
+            Command::new("docker").args(["logs", &self.envoy]).output(),
+        )
+        .await
+        {
+            Ok(Ok(output)) => {
+                streams.push(("envoy.stdout.log".to_owned(), output.stdout, Cut::Neither));
+                streams.push(("envoy.stderr.log".to_owned(), output.stderr, Cut::Neither));
+            }
+            _ => streams.push((
+                "envoy.stdout.log".to_owned(),
+                b"docker logs did not answer".to_vec(),
+                Cut::Neither,
+            )),
+        }
+        if let Some(pressure) = self.pressure.take() {
+            streams.push((
+                "gate-pressure.log".to_owned(),
+                pressure.finish().await.join("\n").into_bytes(),
+                Cut::Neither,
+            ));
+        }
+        let mut summary = format!(
+            "E1-10 gate failure evidence\nfailure: {}\nwritten_unix_ms: {}\n",
+            scrub(error.as_bytes(), secrets).0.trim_end(),
+            Utc::now().timestamp_millis()
+        );
+        for (name, bytes, cut) in streams {
+            let (text, withheld) = match cut {
+                Cut::Neither => scrub(&bytes, secrets),
+                Cut::End => scrub_head(&bytes, secrets),
+                Cut::Start => scrub_tail(&bytes, secrets),
+            };
+            let written = fs::write(directory.join(&name), text).is_ok();
+            summary.push_str(&format!(
+                "{name}: bytes={} lines_withheld={withheld} written={written}\n",
+                bytes.len()
+            ));
+        }
+        let _ = fs::write(directory.join("summary.txt"), summary);
+        Some(directory)
+    }
+
     async fn start_host(&mut self, index: usize) -> Gate {
         let host = &mut self.hosts[index];
         require(host.process.is_none(), "host already running")?;
@@ -451,15 +838,20 @@ impl Deployment {
     /// shutdown in order, exit 0.
     async fn stop_host(&mut self, index: usize) -> Gate {
         let mut process = self.hosts[index].process.take().ok_or("host not running")?;
-        process
-            .request_stop()
-            .await
-            .map_err(|error| error.to_string())?;
-        let status = wait_for_exit(&mut process, Duration::from_secs(30))
-            .await
-            .map_err(|error| format!("host {index} did not exit: {error}"))?;
+        if let Err(error) = process.request_stop().await {
+            self.keep(format!("host-{index}-stop-failed"), &process);
+            return fail(error.to_string());
+        }
+        let status = match wait_for_exit(&mut process, Duration::from_secs(30)).await {
+            Ok(status) => status,
+            Err(error) => {
+                self.keep(format!("host-{index}-did-not-exit"), &process);
+                return fail(format!("host {index} did not exit: {error}"));
+            }
+        };
         let stdout = String::from_utf8_lossy(&process.stdout()).into_owned();
         let stderr = String::from_utf8_lossy(&process.stderr()).into_owned();
+        self.keep(format!("host-{index}-stopped"), &process);
         let _ = process.shutdown(Duration::from_millis(100)).await;
         require(
             status.success() && stdout.contains("\"event\":\"stopped\""),
@@ -470,6 +862,7 @@ impl Deployment {
     /// Kill host `index` with no chance to release anything.
     async fn kill_host(&mut self, index: usize) -> Gate {
         let process = self.hosts[index].process.take().ok_or("host not running")?;
+        self.keep(format!("host-{index}-killed"), &process);
         let pid = process.id().ok_or("host pid")?;
         let status = Command::new("kill")
             .arg("-KILL")
@@ -502,6 +895,12 @@ impl Deployment {
         if let Some(mut device) = self.device.take() {
             let _ = device.request_stop().await;
             let _ = device.shutdown(Duration::from_secs(10)).await;
+        }
+        if let Some(device) = self.second_device.take() {
+            let _ = device.shutdown(Duration::from_millis(100)).await;
+        }
+        if let Some(pressure) = self.pressure.take() {
+            let _ = pressure.finish().await;
         }
         for index in 0..self.hosts.len() {
             if self.hosts[index].process.is_some()
@@ -876,7 +1275,9 @@ async fn deploy(
             .env("RELAY_LOGS", "1")
             .env(
                 "RUST_LOG",
-                env::var("E1_HOST_LOG").unwrap_or_else(|_| "warn".to_owned()),
+                // `info` by default: the relay's session and rotation lines
+                // are what a failure's evidence directory is read for.
+                env::var("E1_HOST_LOG").unwrap_or_else(|_| "info".to_owned()),
             );
         hosts.push(Host {
             index,
@@ -972,8 +1373,11 @@ async fn deploy(
         device_spec: first,
         device: None,
         second_device_spec: second,
+        second_device: None,
         topology,
         tls,
+        kept: Vec::new(),
+        pressure: Some(PressureRecord::start()),
     };
     deployment.authority = Some(
         ManagedProcess::spawn(
@@ -1474,12 +1878,13 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
     // Case 7: a revoked device is refused on its next proof and its streams
     // close.  A second device, so the first session carries on.
     let second = deployment.device_fixture(1).clone();
-    let mut second_process =
+    deployment.second_device = Some(
         ManagedProcess::spawn("e1-device-revoked", deployment.second_device_spec.clone())
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())?,
+    );
     wait_event(
-        Some(&second_process),
+        deployment.second_device.as_ref(),
         0,
         "second device ready",
         STEP,
@@ -1496,7 +1901,7 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
     // Its session ends, the reconnect proves the key again, and the relay
     // refuses the revoked device: a terminal credential error, no retry loop.
     let (_, exit) = wait_event(
-        Some(&second_process),
+        deployment.second_device.as_ref(),
         0,
         "revoked device exit",
         Duration::from_secs(120),
@@ -1510,11 +1915,20 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
                 .is_some_and(|message| message.starts_with("CREDENTIAL_ERROR")),
         format!("the revoked device did not end with a credential error: {exit}"),
     )?;
-    let status = wait_for_exit(&mut second_process, PROCESS_BOUND)
-        .await
-        .map_err(|error| error.to_string())?;
+    let status = wait_for_exit(
+        deployment
+            .second_device
+            .as_mut()
+            .ok_or("the second device is gone")?,
+        PROCESS_BOUND,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     require(status.code() == Some(3), "revoked device exit status")?;
-    let _ = second_process.shutdown(Duration::from_millis(100)).await;
+    if let Some(second_process) = deployment.second_device.take() {
+        deployment.keep("device-revoked-exited".to_owned(), &second_process);
+        let _ = second_process.shutdown(Duration::from_millis(100)).await;
+    }
     let (status, _) = deployment.echo(1, 0, b"after revocation").await?;
     require(status != 200, "a revoked device still served a request")?;
     require(
@@ -1863,6 +2277,21 @@ async fn embedded_relay_behind_envoy_serves_a_key_proof_device_across_three_host
                     .await
                     .map_err(|_| "the scenario exceeded its deadline".to_owned())
                     .and_then(|result| result);
+                let result = match result {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        // Before cleanup, while every process can be read.
+                        let evidence = deployment
+                            .write_evidence(&error, &[password.as_str()])
+                            .await
+                            .map_or_else(
+                                || "evidence could not be written".to_owned(),
+                                |directory| format!("evidence kept in {}", directory.display()),
+                            );
+                        eprintln!("e1: {evidence}");
+                        Err(format!("{error}; {evidence}"))
+                    }
+                };
                 if let Err(error) = &result {
                     eprintln!("e1: FAILED: {error}");
                     for host in &deployment.hosts {
@@ -1905,6 +2334,157 @@ async fn embedded_relay_behind_envoy_serves_a_key_proof_device_across_three_host
         .query_async(&mut admin)
         .await;
     outcome.expect("E1-10 embedded deployment acceptance");
+}
+
+/// Task row E1-29: the evidence directory holds no line that carries a
+/// per-run secret, a key, a bearer token or the echo canary, and says how
+/// many lines it withheld.
+#[test]
+fn evidence_withholds_secret_and_payload_lines() {
+    let secret = "per-run-acl-password-value";
+    // Assembled at run time.  This repository is public and its release gate
+    // scans every blob for secret-shaped text (M6-04), so no literal here may
+    // itself be a PEM key header, a URL with an inline password or a JWT.
+    let jwt = [
+        "eyJhbGciOiJFZERTQSJ9",
+        "eyJzdWIiOiJkZXZpY2UifQ",
+        "c2lnbmF0dXJl",
+    ]
+    .join(".");
+    let jwt = jwt.as_str();
+    let url = format!("{}://user:{secret}@127.0.0.1", "redis");
+    let begin_key = format!("-----BEGIN {} KEY-----", "PRIVATE");
+    let input = format!(
+        "{{\"phase\":\"session_closed\",\"reason\":\"CONTROL_CLOSED\"}}\n\
+         {url}\n\
+         {begin_key}\n\
+         MC4CAQAwBQYDK2VwBCIEIFirstLineOfKeyMaterial\n\
+         SecondLineOfKeyMaterial==\n\
+         -----END PRIVATE KEY-----\n\
+         -----BEGIN CERTIFICATE-----\n\
+         MIIBcertificatebody\n\
+         -----END CERTIFICATE-----\n\
+         authorization: Bearer abc.def\n\
+         AUTHORIZATION: BEARER abc.def\n\
+         proxy says bEaReR abc\n\
+         GET /v1/thing?token=abc123\n\
+         unlabelled {jwt} in a line\n\
+         body {CANARY}payload\n\
+         e1-access code=101 flags=SI duration_ms=15003\n\
+         eyJ is only a prefix here, and a.b.c is only dots\n"
+    );
+    let (text, withheld) = scrub(input.as_bytes(), &[secret, ""]);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 17);
+    assert_eq!(
+        lines[0],
+        "{\"phase\":\"session_closed\",\"reason\":\"CONTROL_CLOSED\"}"
+    );
+    for (index, line) in lines.iter().enumerate().take(15).skip(1) {
+        assert_eq!(*line, "[line withheld]", "line {index} was kept");
+    }
+    assert_eq!(lines[15], "e1-access code=101 flags=SI duration_ms=15003");
+    assert_eq!(
+        lines[16], "eyJ is only a prefix here, and a.b.c is only dots",
+        "a line that only resembles a token is evidence and is kept"
+    );
+    assert_eq!(withheld, 14);
+    for forbidden in [
+        secret,
+        "PRIVATE KEY",
+        "KeyMaterial",
+        "certificatebody",
+        "abc.def",
+        "abc123",
+        jwt,
+        CANARY,
+    ] {
+        assert!(!text.contains(forbidden), "{forbidden} survived the scrub");
+    }
+
+    // A block that never ends withholds everything after it.
+    let (open, withheld) = scrub(format!("kept\n{begin_key}\nAAAA\nBBBB\n").as_bytes(), &[]);
+    assert_eq!(
+        open,
+        "kept\n[line withheld]\n[line withheld]\n[line withheld]\n"
+    );
+    assert_eq!(withheld, 3);
+}
+
+/// E1-29: the newest-bytes tail of a stream that outgrew its capture starts
+/// at an arbitrary byte.  Scrubbed as a fresh stream, a PEM block whose
+/// BEGIN line precedes the cut kept its body, and a cut `Bearer` or JWT line
+/// kept its remainder.
+#[test]
+fn a_tail_cut_mid_line_or_mid_pem_block_withholds_what_the_cut_hid() {
+    const KEY_BODY: &str = "MC4CAQAwBQYDK2VwBCIEIKeyMaterialAfterTheCut";
+    // The cut fell inside the first body line of a private key.
+    let mid_pem = format!(
+        "IEIFragmentOfTheLineThatWasCut\n\
+         {KEY_BODY}\n\
+         MoreKeyMaterial==\n\
+         -----END PRIVATE KEY-----\n\
+         {{\"phase\":\"session_closed\"}}\n\
+         -----BEGIN CERTIFICATE-----\n\
+         MIIBlaterblock\n\
+         -----END CERTIFICATE-----\n\
+         e1-access code=101\n"
+    );
+    let (text, withheld) = scrub_tail(mid_pem.as_bytes(), &[]);
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            "[line withheld]",
+            "[line withheld]",
+            "[line withheld]",
+            "[line withheld]",
+            "{\"phase\":\"session_closed\"}",
+            "[line withheld]",
+            "[line withheld]",
+            "[line withheld]",
+            "e1-access code=101",
+        ]
+    );
+    assert_eq!(withheld, 7);
+    for forbidden in ["KeyMaterial", "Fragment", "PRIVATE KEY", "laterblock"] {
+        assert!(!text.contains(forbidden), "{forbidden} survived the scrub");
+    }
+    // The defect: the plain scrub keeps the key body.
+    assert!(scrub(mid_pem.as_bytes(), &[]).0.contains(KEY_BODY));
+
+    // The cut fell inside a credential line: what is left names no marker.
+    let jwt_rest = "zdWIiOiJkZXZpY2UifQ.c2lnbmF0dXJl";
+    let mid_line = format!("{jwt_rest}\nkept line\n");
+    let (text, withheld) = scrub_tail(mid_line.as_bytes(), &[]);
+    assert_eq!(text, "[line withheld]\nkept line\n");
+    assert_eq!(withheld, 1);
+    assert!(scrub(mid_line.as_bytes(), &[]).0.contains(jwt_rest));
+
+    // A BEGIN before the first END is an ordinary block, not an orphan.
+    let (text, withheld) = scrub_tail(
+        b"cut\nkept\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\nalso kept\n",
+        &[],
+    );
+    assert_eq!(
+        text,
+        "[line withheld]\nkept\n[line withheld]\n[line withheld]\n[line withheld]\nalso kept\n"
+    );
+    assert_eq!(withheld, 4);
+
+    // No newline at all: the whole tail is one fragment.
+    assert_eq!(
+        scrub_tail(b"abc.def", &[]),
+        ("[line withheld]\n".to_owned(), 1)
+    );
+
+    // The capture of the same stream is cut at its end.
+    let (text, withheld) = scrub_head(b"kept\nauthorization: Bea", &[]);
+    assert_eq!(text, "kept\n[line withheld]\n");
+    assert_eq!(withheld, 1);
+    let (text, withheld) = scrub_head(b"kept\neyJhbGciOiJFZERTQSJ9.eyJzdWIi", &[]);
+    assert_eq!(text, "kept\n[line withheld]\n");
+    assert_eq!(withheld, 1);
+    assert_eq!(scrub_head(b"kept\n", &[]), ("kept\n".to_owned(), 0));
 }
 
 fn tail(bytes: &[u8]) -> String {

@@ -1003,6 +1003,17 @@ fn device_routes(
     control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
     device_key_proof: Option<DeviceKeyProofConfig>,
 ) -> Router {
+    // E1-34: these routes refuse device sockets while `peer` is not ready
+    // (`cluster_readiness_gate`), so the actor's policy timer reads the same
+    // thing before it asks a connector for a candidate.  Installed here, where
+    // the gate is attached, so no caller of any router constructor can have
+    // the gate without the reader.
+    if let Some(peer) = &peer {
+        let peer = Arc::clone(peer);
+        handle.install_candidate_attach_readiness(Arc::new(move || {
+            peer_admits_public_work(Some(&peer))
+        }));
+    }
     let state = HttpState {
         handle,
         catalog,
@@ -3232,6 +3243,24 @@ async fn remote_device_route(
 
 fn cluster_unready_response(state: &HttpState) -> Option<Response> {
     (!cluster_is_ready(state)).then(|| {
+        // E1-34: which prerequisite was missing when public work was refused.
+        // Booleans and route counters only.
+        if let Some(peer) = state.peer.as_ref() {
+            let unready = peer.unready_diagnostics();
+            tracing::debug!(
+                phase = "cluster_unready_refusal",
+                pins_empty = unready.pins_empty,
+                bindings_ready = unready.bindings_ready,
+                routes_known = unready.routes.map(|routes| routes.routes_known),
+                required_routes = unready.routes.map(|routes| routes.required_routes),
+                reachable_routes = unready.routes.map(|routes| routes.reachable_routes),
+                capacity_ready_routes = unready.routes.map(|routes| routes.capacity_ready_routes),
+                capacity_known = unready
+                    .routes
+                    .map(|routes| routes.available_capacity.is_some()),
+                excused_routes = unready.routes.map(|routes| routes.excused_routes),
+            );
+        }
         error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "CLUSTER_UNREADY",
@@ -5510,6 +5539,17 @@ fn failure_outcome(code: &'static str, execution: &'static str) -> Response {
 }
 
 fn peer_failure_response(error: PeerRuntimeError) -> Response {
+    // E1-34: `PEER_UNTRUSTED` covers three different failures, and the
+    // response cannot say which.  The variant name only: the errors carry text.
+    let untrusted_cause = match &error {
+        PeerRuntimeError::PeerIdentityMismatch => Some("peer_identity_mismatch"),
+        PeerRuntimeError::Membership(_) => Some("membership"),
+        PeerRuntimeError::Routing(_) => Some("routing"),
+        _ => None,
+    };
+    if let Some(cause) = untrusted_cause {
+        tracing::debug!(phase = "peer_untrusted_refusal", cause);
+    }
     let (status, code, execution) = match error {
         PeerRuntimeError::RemoteStatus(status) if status == StatusCode::UNAUTHORIZED => {
             (StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "not_dispatched")

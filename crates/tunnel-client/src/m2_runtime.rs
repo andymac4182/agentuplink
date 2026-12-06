@@ -53,11 +53,13 @@ use tunnel_protocol::{
 };
 use url::Url;
 
+mod candidate_redial;
 mod forget_barriers;
 #[path = "m2_http.rs"]
 mod m2_http;
 mod stream_state;
 use crate::http_forward::{HttpActorRequest, HttpHandlers};
+pub(crate) use candidate_redial::UpgradeRefusal;
 use forget_barriers::{BarrierEvent, ForgetBarriers};
 use m2_http::{DeviceHttpState, FS_STREAM_OPERATION, HTTP_FORWARD_OPERATION};
 use stream_state::{InputEvent, InputState, OutputEvent, OutputState};
@@ -8113,41 +8115,43 @@ impl M2Actor {
                 }
             };
             let data_url = data_url_for(&control_url);
-            match tokio::time::timeout(
+            // E1-34: a `429` or `503` answer to the upgrade itself is not
+            // the loss of a candidate.  It is redialled with the same ticket
+            // inside the sooner of this attempt's deadline and the ticket's
+            // lifetime; see `candidate_redial`.  Every path that supersedes
+            // the attempt aborts and joins this task first.
+            let socket = candidate_redial::dial(
+                || async {
+                    let mut refusal = None;
+                    super::open_socket_noting_refusal(
+                        &data_url,
+                        tls.clone(),
+                        Some(&ticket),
+                        super::DATA_SUBPROTOCOL,
+                        MAX_FRAME_LEN,
+                        &cancellation,
+                        &mut refusal,
+                    )
+                    .await
+                    .map_err(|_| refusal)
+                },
                 dial_timeout,
-                open_socket(
-                    &data_url,
-                    tls,
-                    Some(&ticket),
-                    super::DATA_SUBPROTOCOL,
-                    MAX_FRAME_LEN,
-                    &cancellation,
-                ),
+                &cancellation,
+                crate::supervisor::jitter_random,
             )
-            .await
-            {
-                Ok(Ok(socket)) => {
+            .await;
+            let event = match socket {
+                Some(socket) => {
                     let local_addr = super::socket_local_addr(&socket);
-                    let _ = send_carrier_event(
-                        &event_tx,
-                        ActorEvent::Data(CarrierEvent::CandidateOpened {
-                            attempt,
-                            socket: Box::new(socket),
-                            local_addr,
-                        }),
-                        &cancellation,
-                    )
-                    .await;
+                    CarrierEvent::CandidateOpened {
+                        attempt,
+                        socket: Box::new(socket),
+                        local_addr,
+                    }
                 }
-                Ok(Err(_)) | Err(_) => {
-                    let _ = send_carrier_event(
-                        &event_tx,
-                        ActorEvent::Data(CarrierEvent::CandidateFailed { attempt }),
-                        &cancellation,
-                    )
-                    .await;
-                }
-            }
+                None => CarrierEvent::CandidateFailed { attempt },
+            };
+            let _ = send_carrier_event(&event_tx, ActorEvent::Data(event), &cancellation).await;
         });
         // Nothing above awaits, so the dial task cannot have delivered its
         // event before the candidate that owns it exists.

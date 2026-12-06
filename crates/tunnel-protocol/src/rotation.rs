@@ -53,6 +53,14 @@ pub const MAX_TOTAL_SOCKETS: u8 = CONTROL_SOCKETS + MAX_DATA_SOCKETS;
 pub const MAX_CONNECTION_ID_HISTORY: usize = 256;
 /// Maximum number of replacement candidates in one retained-state episode.
 pub const MAX_RECOVERY_ATTEMPTS: u8 = 3;
+
+/// The longest an attachment ticket is redeemable after it is issued, in
+/// milliseconds.  The relay issues every candidate ticket with this lifetime
+/// and the connector stops redialling a refused candidate when it has run
+/// out, measured from the `ROTATE_PREPARE` that carried the ticket: that is
+/// later than the issue, so the connector's bound can only be the looser one
+/// and a presentation past the real expiry is refused by the relay.
+pub const ATTACHMENT_TICKET_TTL_MS: RotationTime = 10_000;
 /// Fixed gaps between successive physical candidates after an unexpected
 /// candidate loss.  The first recovery attempt starts immediately; only the
 /// second and third attempts are delayed.  These are protocol policy values,

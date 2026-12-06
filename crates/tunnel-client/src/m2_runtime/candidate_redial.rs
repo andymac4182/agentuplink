@@ -1,0 +1,471 @@
+//! Redialling a candidate that a relay refused before the upgrade (task row
+//! E1-34).
+//!
+//! A candidate dial can be answered `503` or `429` by whichever relay the
+//! load balancer chose, before any ticket is read: a cluster relay that is
+//! not ready (`CLUSTER_UNREADY`), a listener or device socket limit.  Nothing
+//! attached and the single-use ticket was not spent.  Treating that answer
+//! as the loss of the candidate froze admission and old writes until the
+//! owner aborted, and the owner, which never saw a candidate, decides at the
+//! candidate handshake deadline.  Every OPEN in between was refused.
+//!
+//! So a refusal of that kind is retried inside the same attempt, with the
+//! same ticket.  Admission stays open because nothing was lost: the old
+//! carrier is still the only one.  No wire message changes; a relay sees the
+//! same upgrade request again.
+//!
+//! This applies to a scheduled-rotation candidate and to a recovery
+//! candidate alike.  A recovery candidate is the one most likely to be
+//! refused this way: when a relay stops, the survivors answer
+//! `503 CLUSTER_UNREADY` until the absent peer is excused, which is exactly
+//! when the recovery candidate lands on one of them.
+//!
+//! # What bounds a redial
+//!
+//! A redial is only worth making while the attempt it belongs to can still
+//! succeed, and the connector knows two limits on that:
+//!
+//! * the attempt's own deadline, from the `ROTATE_PREPARE` (`remaining_ms`,
+//!   and for a recovery candidate the episode deadline as well); and
+//! * the ticket's lifetime,
+//!   [`tunnel_protocol::rotation::ATTACHMENT_TICKET_TTL_MS`], measured from
+//!   that `ROTATE_PREPARE`.
+//!
+//! The redial budget is the sooner of the two.  The first dial keeps the
+//! whole attempt deadline, as it always had; every later dial, and every
+//! wait, must end inside the redial budget.  One attempt makes at most
+//! `1 + MAX_REDIALS` dials, so a recovery episode of
+//! [`tunnel_protocol::rotation::MAX_RECOVERY_ATTEMPTS`] attempts makes at
+//! most `3 * 13 = 39`.
+//!
+//! The owner may give up first: it replaces a recovery candidate that never
+//! attached after its own window and it may abort a rotation.  Its
+//! `RECOVERY_BEGIN`, `ROTATE_ABORT` or the session's stop reaches the actor,
+//! which aborts **and joins** this task before it does anything else, so a
+//! superseded attempt is not dialling, sleeping or holding a socket when the
+//! next one starts.  The owner withdraws the abandoned ticket, so a dial
+//! already on the wire at that instant is refused where the ticket is
+//! presented -- after the upgrade -- and that close is not redialled.
+//!
+//! Anything else -- a connect failure, a TLS failure, any other status, a
+//! close after the upgrade -- is a candidate failure exactly as before.
+
+use std::future::Future;
+use std::time::Duration;
+
+/// The first wait after a refusal that names no delay.
+pub(super) const INITIAL: Duration = Duration::from_millis(100);
+/// The longest wait this module chooses for itself.
+pub(super) const CEILING: Duration = Duration::from_secs(1);
+/// Redials in one attempt, whatever the budget.  With the waits above this
+/// is about nine seconds, inside the default ten-second handshake window.
+pub(super) const MAX_REDIALS: u32 = 12;
+
+/// A `429` or `503` answer to the upgrade request itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct UpgradeRefusal {
+    /// The HTTP status, `429` or `503`.
+    pub(crate) status: u16,
+    /// The delay the answer named, already capped by the caller.
+    pub(crate) retry_after_ms: Option<u64>,
+}
+
+/// What to do after one refused dial.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Decision {
+    /// Wait this long and dial again with the same ticket.
+    Redial(Duration),
+    /// Report the candidate as failed now.
+    GiveUp,
+}
+
+/// Decide the step after the `redials`-th redial was refused.
+///
+/// The wait is uniform over the upper half of a ceiling that doubles from
+/// [`INITIAL`] to [`CEILING`], so connectors refused together do not redial
+/// together, and is never shorter than a delay the relay named.  A wait that
+/// would not leave time to dial before the budget ends gives up at once, so
+/// a refusal late in the window is reported promptly and not slept on.
+pub(super) fn decide(
+    redials: u32,
+    refusal: UpgradeRefusal,
+    elapsed: Duration,
+    budget: Duration,
+    random: u64,
+) -> Decision {
+    if redials >= MAX_REDIALS {
+        return Decision::GiveUp;
+    }
+    let ceiling = INITIAL
+        .saturating_mul(1_u32.checked_shl(redials).unwrap_or(u32::MAX))
+        .min(CEILING);
+    let ceiling_ms = u64::try_from(ceiling.as_millis()).unwrap_or(u64::MAX);
+    let floor_ms = ceiling_ms / 2;
+    let jittered = floor_ms + random % (ceiling_ms - floor_ms + 1);
+    let wait = Duration::from_millis(jittered.max(refusal.retry_after_ms.unwrap_or(0)));
+    match elapsed.checked_add(wait) {
+        Some(resume) if resume < budget => Decision::Redial(wait),
+        _ => Decision::GiveUp,
+    }
+}
+
+/// The longest any redial of one attempt may run, given the attempt's
+/// deadline budget: the sooner of that and the ticket's lifetime.
+pub(super) fn redial_budget(attempt_budget: Duration) -> Duration {
+    attempt_budget.min(Duration::from_millis(
+        tunnel_protocol::rotation::ATTACHMENT_TICKET_TTL_MS,
+    ))
+}
+
+/// Dial a candidate, redialling a `429` or `503` upgrade answer.
+///
+/// `dial_once` makes one dial and answers `Err(Some(_))` only for such a
+/// refusal.  The first dial may take the whole `attempt_budget`; a redial
+/// and the wait before it must end inside [`redial_budget`].  Returns the
+/// socket, or `None` when the candidate failed: a failure that is not a
+/// refusal, a refusal with no room left, a dial that outran its bound, or
+/// cancellation.  The caller aborting this future is the other way it ends.
+pub(super) async fn dial<S, D, F>(
+    mut dial_once: D,
+    attempt_budget: Duration,
+    cancellation: &tokio_util::sync::CancellationToken,
+    random: fn() -> u64,
+) -> Option<S>
+where
+    D: FnMut() -> F,
+    F: Future<Output = Result<S, Option<UpgradeRefusal>>>,
+{
+    let started = tokio::time::Instant::now();
+    let redial_budget = redial_budget(attempt_budget);
+    let mut redials = 0_u32;
+    loop {
+        let bound = if redials == 0 {
+            attempt_budget
+        } else {
+            redial_budget
+        };
+        let remaining = bound.saturating_sub(started.elapsed());
+        let refusal = match tokio::time::timeout(remaining, dial_once()).await {
+            Ok(Ok(socket)) => return Some(socket),
+            Ok(Err(Some(refusal))) => refusal,
+            Ok(Err(None)) | Err(_) => return None,
+        };
+        match decide(redials, refusal, started.elapsed(), redial_budget, random()) {
+            Decision::Redial(wait) => {
+                redials += 1;
+                tokio::select! {
+                    () = cancellation.cancelled() => return None,
+                    () = tokio::time::sleep(wait) => {}
+                }
+            }
+            Decision::GiveUp => return None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REFUSED: UpgradeRefusal = UpgradeRefusal {
+        status: 503,
+        retry_after_ms: None,
+    };
+
+    #[test]
+    fn the_wait_doubles_to_the_ceiling_and_stays_in_its_upper_half() {
+        let budget = Duration::from_secs(60);
+        for (redials, ceiling_ms) in [
+            (0, 100),
+            (1, 200),
+            (2, 400),
+            (3, 800),
+            (4, 1_000),
+            (9, 1_000),
+        ] {
+            for random in [0, 1, 7, u64::MAX] {
+                let Decision::Redial(wait) =
+                    decide(redials, REFUSED, Duration::ZERO, budget, random)
+                else {
+                    panic!("redial {redials} gave up inside the budget");
+                };
+                let wait = u64::try_from(wait.as_millis()).expect("small");
+                assert!(
+                    (ceiling_ms / 2..=ceiling_ms).contains(&wait),
+                    "redial {redials} waited {wait} ms, outside [{}, {ceiling_ms}]",
+                    ceiling_ms / 2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_named_delay_is_a_floor_on_the_wait() {
+        let hinted = UpgradeRefusal {
+            status: 429,
+            retry_after_ms: Some(2_000),
+        };
+        assert_eq!(
+            decide(0, hinted, Duration::ZERO, Duration::from_secs(10), 0),
+            Decision::Redial(Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn a_wait_that_would_not_fit_the_budget_gives_up_at_once() {
+        // 950 ms gone of a one-second window: the shortest wait is 50 ms and
+        // would end exactly at the budget, leaving no time to dial.
+        assert_eq!(
+            decide(
+                0,
+                REFUSED,
+                Duration::from_millis(950),
+                Duration::from_secs(1),
+                0
+            ),
+            Decision::GiveUp
+        );
+        let hinted = UpgradeRefusal {
+            status: 503,
+            retry_after_ms: Some(30_000),
+        };
+        assert_eq!(
+            decide(0, hinted, Duration::ZERO, Duration::from_secs(10), 0),
+            Decision::GiveUp
+        );
+    }
+
+    #[test]
+    fn the_redials_of_one_attempt_are_capped() {
+        assert_eq!(
+            decide(
+                MAX_REDIALS,
+                REFUSED,
+                Duration::ZERO,
+                Duration::from_secs(3_600),
+                0
+            ),
+            Decision::GiveUp
+        );
+    }
+
+    mod dialling {
+        use super::super::*;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use tokio::time::Instant;
+        use tokio_util::sync::CancellationToken;
+
+        const REFUSED: UpgradeRefusal = UpgradeRefusal {
+            status: 503,
+            retry_after_ms: None,
+        };
+
+        fn no_jitter() -> u64 {
+            0
+        }
+
+        /// 503, then 429 naming one second, then the upgrade: one socket,
+        /// three dials, and the named delay was waited out.
+        #[tokio::test(start_paused = true)]
+        async fn a_refused_candidate_is_redialled_until_it_opens() {
+            let dials = AtomicU32::new(0);
+            let started = Instant::now();
+            let socket = dial(
+                || async {
+                    match dials.fetch_add(1, Ordering::SeqCst) {
+                        0 => Err(Some(REFUSED)),
+                        1 => Err(Some(UpgradeRefusal {
+                            status: 429,
+                            retry_after_ms: Some(1_000),
+                        })),
+                        _ => Ok("socket"),
+                    }
+                },
+                Duration::from_secs(10),
+                &CancellationToken::new(),
+                no_jitter,
+            )
+            .await;
+            assert_eq!(socket, Some("socket"));
+            assert_eq!(dials.load(Ordering::SeqCst), 3);
+            assert!(started.elapsed() >= Duration::from_millis(1_050));
+        }
+
+        /// A connect failure, a TLS failure, another status or a close after
+        /// the upgrade is one prompt failure and no second dial.
+        #[tokio::test(start_paused = true)]
+        async fn a_failure_that_is_not_a_refusal_is_never_redialled() {
+            let dials = AtomicU32::new(0);
+            let started = Instant::now();
+            let socket: Option<()> = dial(
+                || async {
+                    dials.fetch_add(1, Ordering::SeqCst);
+                    Err(None)
+                },
+                Duration::from_secs(10),
+                &CancellationToken::new(),
+                no_jitter,
+            )
+            .await;
+            assert_eq!(socket, None);
+            assert_eq!(dials.load(Ordering::SeqCst), 1);
+            assert_eq!(started.elapsed(), Duration::ZERO);
+        }
+
+        /// A relay that names a delay longer than what is left is not slept
+        /// on: the candidate fails at once.
+        #[tokio::test(start_paused = true)]
+        async fn a_hint_longer_than_the_remaining_budget_fails_promptly() {
+            let dials = AtomicU32::new(0);
+            let started = Instant::now();
+            let socket: Option<()> = dial(
+                || async {
+                    dials.fetch_add(1, Ordering::SeqCst);
+                    Err(Some(UpgradeRefusal {
+                        status: 503,
+                        retry_after_ms: Some(6_000),
+                    }))
+                },
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+                no_jitter,
+            )
+            .await;
+            assert_eq!(socket, None);
+            assert_eq!(dials.load(Ordering::SeqCst), 1);
+            assert_eq!(started.elapsed(), Duration::ZERO);
+        }
+
+        /// No dial outlives the attempt: a first dial that hangs is cut at
+        /// the deadline, and so is a redial that hangs.
+        #[tokio::test(start_paused = true)]
+        async fn no_dial_runs_past_the_attempt_deadline() {
+            let budget = Duration::from_secs(3);
+            let started = Instant::now();
+            let socket: Option<()> = dial(
+                std::future::pending,
+                budget,
+                &CancellationToken::new(),
+                no_jitter,
+            )
+            .await;
+            assert_eq!(socket, None);
+            assert_eq!(started.elapsed(), budget);
+
+            let dials = AtomicU32::new(0);
+            let started = Instant::now();
+            let socket: Option<()> = dial(
+                || async {
+                    if dials.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(Some(REFUSED))
+                    } else {
+                        std::future::pending().await
+                    }
+                },
+                budget,
+                &CancellationToken::new(),
+                no_jitter,
+            )
+            .await;
+            assert_eq!(socket, None);
+            assert_eq!(dials.load(Ordering::SeqCst), 2);
+            assert_eq!(started.elapsed(), budget);
+        }
+
+        /// A recovery candidate's deadline can be the 30 second episode.  Its
+        /// ticket lives ten, so redialling stops there: every dial of a relay
+        /// that always refuses starts inside the ticket's lifetime and there
+        /// are at most `1 + MAX_REDIALS` of them.  The relay names a two
+        /// second delay, so the redial cap alone would let the dials run for
+        /// twenty-four seconds.
+        #[tokio::test(start_paused = true)]
+        async fn redialling_stops_at_the_tickets_lifetime_and_its_dials_are_bounded() {
+            let ticket = Duration::from_millis(tunnel_protocol::rotation::ATTACHMENT_TICKET_TTL_MS);
+            for (hint, random) in [
+                (Some(2_000), no_jitter as fn() -> u64),
+                (None, || 0_u64),
+                (None, || u64::MAX),
+                (None, || 7_u64),
+            ] {
+                let dials = AtomicU32::new(0);
+                let started = Instant::now();
+                let socket: Option<()> = dial(
+                    || async {
+                        dials.fetch_add(1, Ordering::SeqCst);
+                        assert!(
+                            started.elapsed() < ticket,
+                            "a dial started after the ticket expired"
+                        );
+                        Err(Some(UpgradeRefusal {
+                            status: 503,
+                            retry_after_ms: hint,
+                        }))
+                    },
+                    Duration::from_secs(30),
+                    &CancellationToken::new(),
+                    random,
+                )
+                .await;
+                assert_eq!(socket, None);
+                assert!(started.elapsed() < ticket);
+                let dials = dials.load(Ordering::SeqCst);
+                assert!(
+                    (2..=MAX_REDIALS + 1).contains(&dials),
+                    "{dials} dials in one attempt"
+                );
+            }
+        }
+
+        /// A redial that hangs is cut at the ticket's lifetime, not at the
+        /// longer attempt deadline.
+        #[tokio::test(start_paused = true)]
+        async fn a_hung_redial_is_cut_at_the_tickets_lifetime() {
+            let dials = AtomicU32::new(0);
+            let started = Instant::now();
+            let socket: Option<()> = dial(
+                || async {
+                    if dials.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(Some(REFUSED))
+                    } else {
+                        std::future::pending().await
+                    }
+                },
+                Duration::from_secs(30),
+                &CancellationToken::new(),
+                no_jitter,
+            )
+            .await;
+            assert_eq!(socket, None);
+            assert_eq!(
+                started.elapsed(),
+                Duration::from_millis(tunnel_protocol::rotation::ATTACHMENT_TICKET_TTL_MS)
+            );
+        }
+
+        /// The session stopping during the wait ends the attempt at once and
+        /// makes no further dial.
+        #[tokio::test(start_paused = true)]
+        async fn cancellation_during_the_wait_makes_no_further_dial() {
+            let dials = AtomicU32::new(0);
+            let cancellation = CancellationToken::new();
+            let started = Instant::now();
+            let socket: Option<()> = dial(
+                || async {
+                    dials.fetch_add(1, Ordering::SeqCst);
+                    cancellation.cancel();
+                    Err(Some(UpgradeRefusal {
+                        status: 503,
+                        retry_after_ms: Some(2_000),
+                    }))
+                },
+                Duration::from_secs(10),
+                &cancellation,
+                no_jitter,
+            )
+            .await;
+            assert_eq!(socket, None);
+            assert_eq!(dials.load(Ordering::SeqCst), 1);
+            assert_eq!(started.elapsed(), Duration::ZERO);
+        }
+    }
+}
