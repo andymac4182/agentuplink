@@ -349,12 +349,21 @@ async fn load_average() -> String {
 /// block, from its `-----BEGIN` to its `-----END`, not only the first.  A
 /// block that never ends withholds the rest of the stream.
 fn scrub(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
+    scrub_lines(bytes, secrets, false)
+}
+
+/// The body of [`scrub`].  With `maybe_inside_block` the stream may begin
+/// inside a PEM block whose `-----BEGIN` line is not in it: until the first
+/// PEM marker, a line shaped like a block's body is withheld as well.
+fn scrub_lines(bytes: &[u8], secrets: &[&str], maybe_inside_block: bool) -> (String, usize) {
     let mut withheld = 0;
     let mut in_pem = false;
+    let mut before_marker = maybe_inside_block;
     let mut text = String::with_capacity(bytes.len());
     for line in String::from_utf8_lossy(bytes).lines() {
         let begins = line.contains("-----BEGIN ");
         let ends = line.contains("-----END ");
+        before_marker &= !begins && !ends;
         let lowered = line.to_ascii_lowercase();
         let secret = secrets
             .iter()
@@ -362,6 +371,7 @@ fn scrub(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
         if in_pem
             || begins
             || ends
+            || (before_marker && looks_like_a_pem_body_line(line))
             || secret
             || line.contains(CANARY)
             || looks_like_a_jwt(line)
@@ -384,6 +394,16 @@ fn scrub(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
     (text, withheld)
 }
 
+/// Whether `line` is shaped like a line of a PEM block's body: nothing but
+/// base64, and long enough not to be a word.
+fn looks_like_a_pem_body_line(line: &str) -> bool {
+    let line = line.trim();
+    line.len() >= 16
+        && line
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+}
+
 /// [`scrub`] for the newest-bytes tail of a stream that outgrew its capture.
 ///
 /// The tail starts at an arbitrary byte, so a line-by-line scrub that
@@ -392,8 +412,13 @@ fn scrub(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
 /// part that was cut off, so it is always withheld.  And the cut may fall
 /// inside a PEM block, whose `-----BEGIN` line is then missing: if an
 /// `-----END ` appears before any `-----BEGIN `, everything up to and
-/// including that line is withheld.  A stream with no newline at all is one
-/// fragment.
+/// including that line is withheld.  If the block has not ended inside the
+/// tail either, there is no marker at all to say so: until the first marker,
+/// every line shaped like a block's body is withheld
+/// ([`looks_like_a_pem_body_line`]).  A block that begins in the tail and
+/// has not ended withholds the rest, as in [`scrub`].  The tail also ends
+/// where the process had got to, so an unfinished last line is withheld as
+/// in [`scrub_head`].  A stream with no newline at all is one fragment.
 fn scrub_tail(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
     const WITHHELD: &str = "[line withheld]\n";
     let Some(first_newline) = bytes.iter().position(|byte| *byte == b'\n') else {
@@ -410,7 +435,8 @@ fn scrub_tail(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
             .map_or(rest.len(), |newline| end + newline + 1)
     });
     let block_lines = rest[..body_from].lines().count();
-    let (body, body_withheld) = scrub(rest[body_from..].as_bytes(), secrets);
+    let (body, body_withheld) =
+        scrub_head_lines(rest[body_from..].as_bytes(), secrets, orphan_end.is_none());
     let mut text = String::with_capacity(body.len() + (block_lines + 1) * WITHHELD.len());
     for _ in 0..=block_lines {
         text.push_str(WITHHELD);
@@ -419,14 +445,21 @@ fn scrub_tail(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
     (text, 1 + block_lines + body_withheld)
 }
 
-/// [`scrub`] for the capture of a stream that outgrew it: the capture ends
-/// at an arbitrary byte, so an unfinished last line is withheld.
+/// [`scrub`] for a stream whose end is not known to be the end of a line:
+/// the capture of a stream that outgrew it ends at an arbitrary byte, and a
+/// process that is still running may be half-way through writing a line.
+/// An unfinished last line -- one with no newline after it -- is withheld:
+/// the word that would have withheld it may not have been written yet.
 fn scrub_head(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
+    scrub_head_lines(bytes, secrets, false)
+}
+
+fn scrub_head_lines(bytes: &[u8], secrets: &[&str], maybe_inside_block: bool) -> (String, usize) {
     let complete = bytes
         .iter()
         .rposition(|byte| *byte == b'\n')
         .map_or(0, |newline| newline + 1);
-    let (mut text, mut withheld) = scrub(&bytes[..complete], secrets);
+    let (mut text, mut withheld) = scrub_lines(&bytes[..complete], secrets, maybe_inside_block);
     if complete < bytes.len() {
         text.push_str("[line withheld]\n");
         withheld += 1;
@@ -437,12 +470,24 @@ fn scrub_head(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
 /// Which end of a kept stream was cut by the capture bound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Cut {
-    /// The whole stream.
+    /// The whole stream so far.  Its process may still be writing, so its
+    /// last line may be unfinished.
     Neither,
     /// The first mebibyte of a longer stream.
     End,
     /// The newest bytes of a longer stream.
     Start,
+}
+
+/// [`scrub`] one kept stream according to where it was cut.  No kept stream
+/// is known to end on a whole line: one that outgrew its capture ends at an
+/// arbitrary byte, and one within the bound belongs to a process that was
+/// read while it was alive.
+fn scrub_stream(bytes: &[u8], secrets: &[&str], cut: Cut) -> (String, usize) {
+    match cut {
+        Cut::Neither | Cut::End => scrub_head(bytes, secrets),
+        Cut::Start => scrub_tail(bytes, secrets),
+    }
 }
 
 /// Whether `line` holds a compact JWT with no label: `eyJ`, then three
@@ -751,14 +796,15 @@ impl Deployment {
             }
             _ => streams.push((
                 "envoy.stdout.log".to_owned(),
-                b"docker logs did not answer".to_vec(),
+                b"docker logs did not answer\n".to_vec(),
                 Cut::Neither,
             )),
         }
         if let Some(pressure) = self.pressure.take() {
             streams.push((
                 "gate-pressure.log".to_owned(),
-                pressure.finish().await.join("\n").into_bytes(),
+                // The harness's own lines, every one complete.
+                (pressure.finish().await.join("\n") + "\n").into_bytes(),
                 Cut::Neither,
             ));
         }
@@ -768,11 +814,7 @@ impl Deployment {
             Utc::now().timestamp_millis()
         );
         for (name, bytes, cut) in streams {
-            let (text, withheld) = match cut {
-                Cut::Neither => scrub(&bytes, secrets),
-                Cut::End => scrub_head(&bytes, secrets),
-                Cut::Start => scrub_tail(&bytes, secrets),
-            };
+            let (text, withheld) = scrub_stream(&bytes, secrets, cut);
             let written = fs::write(directory.join(&name), text).is_ok();
             summary.push_str(&format!(
                 "{name}: bytes={} lines_withheld={withheld} written={written}\n",
@@ -2485,6 +2527,77 @@ fn a_tail_cut_mid_line_or_mid_pem_block_withholds_what_the_cut_hid() {
     assert_eq!(text, "kept\n[line withheld]\n");
     assert_eq!(withheld, 1);
     assert_eq!(scrub_head(b"kept\n", &[]), ("kept\n".to_owned(), 0));
+}
+
+/// E1-29 (third review, 3).  Two cuts the scrub could not see.  A tail that
+/// begins inside a PEM block which has not ended inside it has no marker at
+/// all, and a block that begins in the tail may not have ended: the body is
+/// withheld in both.  And a process still running, whose stream is whole and
+/// within the capture bound, may be half-way through a line: its unfinished
+/// last line is withheld.  Every secret-shaped fixture is assembled here.
+#[test]
+fn a_block_with_no_end_and_an_unfinished_last_line_are_withheld() {
+    let body = ["MC4CAQAwBQYDK2Vw", "BCIEIKeyMaterial"].concat();
+    let more = ["Second", "Line", "Of", "Key", "Material", "=="].concat();
+    let begin_key = format!("-----BEGIN {} KEY-----", "PRIVATE");
+
+    // The tail begins inside a block and the block has not ended.
+    let no_end = format!("FragmentOfTheCutLine\n{body}\n{more}\n");
+    let (text, withheld) = scrub_tail(no_end.as_bytes(), &[]);
+    assert_eq!(text, "[line withheld]\n".repeat(3));
+    assert_eq!(withheld, 3);
+
+    // The same, with ordinary lines after the block's last written line:
+    // only the body-shaped lines go.
+    let then_logs = format!("cut\n{body}\n{{\"phase\":\"active\"}}\ne1-access code=101\n");
+    let (text, withheld) = scrub_tail(then_logs.as_bytes(), &[]);
+    assert_eq!(
+        text,
+        "[line withheld]\n[line withheld]\n{\"phase\":\"active\"}\ne1-access code=101\n"
+    );
+    assert_eq!(withheld, 2);
+
+    // A block that begins in the tail and has not ended: the rest is withheld.
+    let open_block = format!("cut\nkept\n{begin_key}\n{body}\n{more}\n");
+    let (text, withheld) = scrub_tail(open_block.as_bytes(), &[]);
+    assert_eq!(
+        text,
+        format!("[line withheld]\nkept\n{}", "[line withheld]\n".repeat(3))
+    );
+    assert_eq!(withheld, 4);
+    assert!(!text.contains("KeyMaterial") && !text.contains("PRIVATE"));
+
+    // After the first marker a base64-shaped line is an ordinary line again.
+    let after_block = format!("cut\n{more}\n-----END {} KEY-----\n{body}\n", "PRIVATE");
+    let (text, withheld) = scrub_tail(after_block.as_bytes(), &[]);
+    assert_eq!(text, format!("{}{body}\n", "[line withheld]\n".repeat(3)));
+    assert_eq!(withheld, 3);
+
+    // The tail ends where the process had got to: an unfinished line goes.
+    // A token cut before its third part names nothing the scrub looks for.
+    let bearer = ["authorization: ", "Bea"].concat();
+    let jwt_start = ["eyJhbGciOiJFZERTQSJ9", "eyJzdWIi"].join(".");
+    let (text, withheld) = scrub_tail(format!("cut\nkept\n{jwt_start}").as_bytes(), &[]);
+    assert_eq!(text, "[line withheld]\nkept\n[line withheld]\n");
+    assert_eq!(withheld, 2);
+
+    // A whole stream within the bound, from a process still running.
+    for unfinished in [bearer.as_str(), jwt_start.as_str(), begin_key.as_str()] {
+        let live = format!("kept\n{unfinished}");
+        for cut in [Cut::Neither, Cut::End] {
+            let (text, withheld) = scrub_stream(live.as_bytes(), &[], cut);
+            assert_eq!(text, "kept\n[line withheld]\n", "{cut:?}");
+            assert_eq!(withheld, 1);
+        }
+        // The defect: the plain scrub keeps a token cut before its third part.
+        if unfinished == jwt_start {
+            assert!(scrub(live.as_bytes(), &[]).0.contains(unfinished));
+        }
+    }
+    assert_eq!(
+        scrub_head(b"kept\nwhole\n", &[]),
+        ("kept\nwhole\n".to_owned(), 0)
+    );
 }
 
 fn tail(bytes: &[u8]) -> String {

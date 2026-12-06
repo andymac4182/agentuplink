@@ -1371,7 +1371,25 @@ impl Gate<'_> {
     /// a relay that passes trivially.  This reads the relays' own state and
     /// can time out; it is not a request retried until it stops being
     /// refused.
+    ///
+    /// **Preconditions.**  At least two relays are running: a relay with no
+    /// running peer installs an empty route set, which `route_installs` does
+    /// not count, so the wait could only run out its bound.  And the set of
+    /// running relays does not change during the wait: the pass counts are
+    /// per relay and are taken against the set that was running when the
+    /// directories agreed.  Both are checked ([`peer_wait_preconditions`])
+    /// and fail at once with what was found, not after 45 s.
     async fn wait_peers_ready(&self) -> Result<()> {
+        let running_nodes = || -> Vec<String> {
+            self.cluster
+                .relays
+                .iter()
+                .filter(|relay| relay.running.is_some())
+                .map(|relay| relay.node_id.clone())
+                .collect()
+        };
+        let entered_with = running_nodes();
+        peer_wait_preconditions(&entered_with, &entered_with)?;
         let running = || {
             self.cluster
                 .relays
@@ -1422,6 +1440,7 @@ impl Gate<'_> {
         let deadline = Instant::now() + Duration::from_secs(45);
         let mut agreed_at: Option<Vec<(String, u64)>> = None;
         loop {
+            peer_wait_preconditions(&entered_with, &running_nodes())?;
             if directories_agree() {
                 let now = installs()?;
                 let baseline = agreed_at.get_or_insert_with(|| now.clone());
@@ -1488,6 +1507,23 @@ impl Gate<'_> {
             sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+/// The preconditions of [`Gate::wait_peers_ready`]: at least two relays
+/// were running when the wait began, and the same relays are running now.
+fn peer_wait_preconditions(entered_with: &[String], running_now: &[String]) -> Result<()> {
+    if entered_with.len() < 2 {
+        return Err(HarnessError::InvalidInput(format!(
+            "peer re-convergence needs at least two running relays to observe; running: {entered_with:?}"
+        )));
+    }
+    if entered_with != running_now {
+        return Err(HarnessError::Process(format!(
+            "the set of running relays changed while waiting for the peer mesh to re-converge: \
+             {entered_with:?} -> {running_now:?}"
+        )));
+    }
+    Ok(())
 }
 
 /// One ACP connection over the real route.
@@ -5121,6 +5157,36 @@ mod tests {
 
     /// Task row M7-C161: a not_dispatched refusal names its typed code, and
     /// nothing else from the body.
+    /// The peer re-convergence wait refuses at once what it could only
+    /// time out on: one running relay (no route install to count), and a
+    /// running set that changed under it.
+    #[test]
+    fn the_peer_wait_names_a_broken_precondition_at_once() {
+        let nodes = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let three = nodes(&["relay-a", "relay-b", "relay-c"]);
+        let two = nodes(&["relay-b", "relay-c"]);
+        assert!(peer_wait_preconditions(&three, &three).is_ok());
+        assert!(peer_wait_preconditions(&two, &two).is_ok());
+        for too_few in [nodes(&[]), nodes(&["relay-a"])] {
+            let refused = peer_wait_preconditions(&too_few, &too_few)
+                .expect_err("fewer than two relays cannot be observed");
+            assert!(
+                refused.to_string().contains("at least two running relays"),
+                "{refused}"
+            );
+        }
+        for changed in [two.clone(), nodes(&["relay-a", "relay-b", "relay-d"])] {
+            let refused = peer_wait_preconditions(&three, &changed)
+                .expect_err("a changed running set is refused");
+            assert!(refused.to_string().contains("changed"), "{refused}");
+        }
+    }
+
     #[test]
     fn a_refusal_message_names_only_the_typed_code() {
         assert_eq!(
