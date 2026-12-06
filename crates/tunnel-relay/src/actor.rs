@@ -128,6 +128,8 @@ const CHALLENGE_MISMATCH_REASON: &str = "challenge mismatch";
 /// code like every other reason outside `authorization_failure_code`.
 /// The connector reads this exact reason: with it, a refused refresh waits
 /// for the relay's terminal frame instead of resetting the stream.
+/// A record stream the relay ended with its own clean FIN is not answered
+/// with it while its refresh is still evaluated; see [`CleanCloseRefresh`].
 const TERMINAL_STREAM_CHALLENGE_REASON: &str =
     tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED;
 /// How long before its Redis lease expiry an owner stops relying on it.
@@ -15131,7 +15133,9 @@ impl RelayActor {
     /// public consumer registration is dropped, the unclaimed admission lease
     /// expires, or the stream closes normally, all of which can land between
     /// the connector's `AUTHORIZATION_CHALLENGE` and the relay's catalog
-    /// answer.  The relay releases its own admission slot at that terminal
+    /// answer.  (A record stream that closed normally with the relay's own
+    /// FIN is first answered on its merits, E1-27; it reaches this function
+    /// only for a refusal, with the reason an open stream would be given.)  The relay releases its own admission slot at that terminal
     /// transition, but the connector keeps the stream — and the slot it
     /// charges against its own `max_streams` — until it learns the outcome of
     /// its challenge; a silently dropped challenge therefore leaves the two

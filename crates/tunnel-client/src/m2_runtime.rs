@@ -5629,9 +5629,13 @@ impl M2Actor {
     /// A long-lived stream re-challenges its authorization every refresh
     /// interval, and input that arrives while a challenge is outstanding is
     /// buffered for the confirmation.  When the consumer closes in that
-    /// window the relay's FIN is buffered here, and the relay -- whose stream
-    /// is already terminal -- answers the challenge with an invalidation
-    /// (`answer_terminal_stream_challenge` in the relay actor).
+    /// window the relay's FIN is buffered here.  A relay that still finds
+    /// the authorization valid confirms the challenge (task row E1-27) and
+    /// the FIN is dispatched as usual; this is the other answer, an
+    /// invalidation, which a relay gives when the authorization did not
+    /// survive its read or, before E1-27, only because its stream was
+    /// already terminal (`answer_terminal_stream_challenge` in the relay
+    /// actor).
     fn peer_fin_waits_only_on_refresh(&self, stream_id: u64) -> bool {
         self.streams.get(&stream_id).is_some_and(|stream| {
             !stream.is_http()
