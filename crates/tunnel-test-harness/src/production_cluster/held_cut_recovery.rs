@@ -39,6 +39,14 @@
 //!   fault, a record in flight gets an explicit failure, and no carrier
 //!   beyond the three candidates is ever dialled.
 //!
+//! The same two outcomes are then driven through the embedded entry point,
+//! `tunnel_client::supervisor::run` with `Resilience::Unattended`, in this
+//! process and with no CLI: `embedded_released_mid_episode` must recover the
+//! same session with no `Disconnected` event, and `embedded_held_past_budget`
+//! must use all three attempts, report one retryable `Disconnected` for the
+//! session, keep the supervisor running, and reconnect by itself to a fresh
+//! session once the cut is released.
+//!
 //! Every wait below is bounded by a named constant and ends on an observed
 //! condition; the only clock that decides anything is the product's own.
 
@@ -1150,6 +1158,639 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<HeldCutEpisodeEviden
     Ok(evidence)
 }
 
+/// What the embedded host saw, owned.  Identifiers, phases and counters
+/// only.
+#[derive(Clone, Debug)]
+enum EmbeddedEvent {
+    Ready {
+        session_id: String,
+        generation: u64,
+    },
+    Status {
+        phase: String,
+        generation: Option<u64>,
+        recovery_attempt: Option<u64>,
+        reset_reason: Option<&'static str>,
+    },
+    Disconnected {
+        session_id: Option<String>,
+        code: &'static str,
+    },
+    Reconnected {
+        session_id: Option<String>,
+    },
+    Stopped,
+    Other,
+}
+
+/// Bound on the events an episode may leave unread; the observer never
+/// blocks the supervisor's task and counts what it had to drop.
+const EMBEDDED_EVENT_CAPACITY: usize = 4_096;
+
+struct EmbeddedObserver {
+    events: tokio::sync::mpsc::Sender<EmbeddedEvent>,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl tunnel_client::supervisor::Observer for EmbeddedObserver {
+    fn event(&mut self, event: tunnel_client::supervisor::Event<'_>) {
+        use tunnel_client::supervisor::Event;
+        let seen = match event {
+            Event::Ready {
+                session_id,
+                generation,
+                ..
+            } => EmbeddedEvent::Ready {
+                session_id: session_id.to_owned(),
+                generation,
+            },
+            Event::Status(status) => EmbeddedEvent::Status {
+                phase: status.phase.clone(),
+                generation: status.active_generation,
+                recovery_attempt: status.recovery_attempt,
+                reset_reason: status.recovery_reset_reason,
+            },
+            Event::Disconnected {
+                session_id, code, ..
+            } => EmbeddedEvent::Disconnected {
+                session_id: session_id.map(str::to_owned),
+                code,
+            },
+            Event::Reconnected { session_id, .. } => EmbeddedEvent::Reconnected {
+                session_id: session_id.map(str::to_owned),
+            },
+            Event::Stopped { .. } => EmbeddedEvent::Stopped,
+            _ => EmbeddedEvent::Other,
+        };
+        if self.events.try_send(seen).is_err() {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Payload-free evidence for one embedded (`Unattended`) held-cut episode.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HeldCutEmbeddedEvidence {
+    pub scope: &'static str,
+    pub data_route_through_non_owner: bool,
+    pub first_session_id: String,
+    pub initial_generation: u64,
+    pub attempts: Vec<u64>,
+    pub cut_released_after_attempt: u64,
+    pub outcome: &'static str,
+    pub recovered_generation: Option<u64>,
+    pub reset_reason: Option<&'static str>,
+    /// `Disconnected` events seen for any session during the episode.
+    pub disconnected_events: u64,
+    pub disconnected_code: Option<&'static str>,
+    pub disconnected_first_session: Option<bool>,
+    /// From the first reported attempt to the session's `Disconnected`.
+    pub end_after_first_attempt_ms: Option<u64>,
+    /// The supervisor's task had not returned when the session ended.
+    pub supervisor_running_after_end: Option<bool>,
+    pub reconnected_session_id: Option<String>,
+    pub records_acknowledged: u64,
+    /// Application dispatches summed over every relay.
+    pub dispatches_before: u64,
+    pub dispatches_after: u64,
+    pub stopped_in_order: bool,
+    pub events_dropped: u64,
+    pub elapsed_ms: u64,
+}
+
+impl HeldCutEmbeddedEvidence {
+    /// One-line payload-free summary for the gate log.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "scope={} resilience=unattended data_via_non_owner={} first_session={} initial_generation={} attempts={:?} cut_released_after_attempt={} outcome={} recovered_generation={:?} reset_reason={:?} disconnected_events={} disconnected_code={:?} disconnected_first_session={:?} end_after_first_attempt_ms={:?} supervisor_running_after_end={:?} reconnected_session={:?} records_acknowledged={} dispatches_before={} dispatches_after={} stopped_in_order={} events_dropped={} elapsed_ms={}",
+            self.scope,
+            self.data_route_through_non_owner,
+            self.first_session_id,
+            self.initial_generation,
+            self.attempts,
+            self.cut_released_after_attempt,
+            self.outcome,
+            self.recovered_generation,
+            self.reset_reason,
+            self.disconnected_events,
+            self.disconnected_code,
+            self.disconnected_first_session,
+            self.end_after_first_attempt_ms,
+            self.supervisor_running_after_end,
+            self.reconnected_session_id,
+            self.records_acknowledged,
+            self.dispatches_before,
+            self.dispatches_after,
+            self.stopped_in_order,
+            self.events_dropped,
+            self.elapsed_ms,
+        )
+    }
+}
+
+/// Strict validation of one embedded episode.
+pub fn validate_held_cut_embedded_evidence(evidence: &HeldCutEmbeddedEvidence) -> Result<()> {
+    let scope = evidence.scope;
+    let held = match scope {
+        "embedded_released_mid_episode" => false,
+        "embedded_held_past_budget" => true,
+        other => return Err(refused(other, "unexpected scope")),
+    };
+    let count = evidence.attempts.len();
+    let common = [
+        (
+            "device data route through a non-owner ingress",
+            evidence.data_route_through_non_owner,
+        ),
+        (
+            "a first session",
+            !evidence.first_session_id.is_empty() && evidence.initial_generation != 0,
+        ),
+        (
+            "a further attempt inside the episode",
+            count >= 2
+                && count <= usize::from(MAX_RECOVERY_ATTEMPTS)
+                && evidence.attempts == (1..=count as u64).collect::<Vec<_>>(),
+        ),
+        ("no observer event dropped", evidence.events_dropped == 0),
+        ("one pre-fault dispatch", evidence.dispatches_before == 1),
+        (
+            "exactly one dispatch after the episode",
+            evidence.dispatches_after == 2 && evidence.records_acknowledged == 2,
+        ),
+        (
+            "the host's stop ended the supervisor in order",
+            evidence.stopped_in_order,
+        ),
+    ];
+    if let Some((name, false)) = common.into_iter().find(|(_, value)| !value) {
+        return Err(refused(scope, format!("missing {name}")));
+    }
+    let window = unattached_recovery_window_ms(DEFAULT_RECOVERY_TIMEOUT_MS);
+    let specific = if held {
+        vec![
+            ("outcome", evidence.outcome == "reconnected_new_session"),
+            (
+                "all three attempts",
+                count == usize::from(MAX_RECOVERY_ATTEMPTS),
+            ),
+            (
+                "cut held past the final attempt",
+                evidence.cut_released_after_attempt == u64::from(MAX_RECOVERY_ATTEMPTS),
+            ),
+            (
+                "one retryable end for the first session",
+                evidence.disconnected_first_session == Some(true)
+                    && matches!(
+                        evidence.disconnected_code,
+                        Some("TRANSPORT_ERROR" | "SESSION_CLOSED")
+                    ),
+            ),
+            (
+                "budget used through the final attempt and not exceeded",
+                evidence.end_after_first_attempt_ms.is_some_and(|elapsed| {
+                    elapsed >= window.saturating_mul(u64::from(MAX_RECOVERY_ATTEMPTS) - 1)
+                        && elapsed <= DEFAULT_RECOVERY_TIMEOUT_MS + WINDOW_SLACK_MS
+                }),
+            ),
+            (
+                "supervisor kept running after the session ended",
+                evidence.supervisor_running_after_end == Some(true),
+            ),
+            (
+                "reconnected to a fresh session",
+                evidence
+                    .reconnected_session_id
+                    .as_deref()
+                    .is_some_and(|session| {
+                        !session.is_empty() && session != evidence.first_session_id
+                    }),
+            ),
+            (
+                "no recovered identity",
+                evidence.recovered_generation.is_none(),
+            ),
+        ]
+    } else {
+        vec![
+            ("outcome", evidence.outcome == "recovered_same_session"),
+            (
+                "cut released on attempt two",
+                evidence.cut_released_after_attempt == 2,
+            ),
+            (
+                "fenced successor generation",
+                evidence
+                    .recovered_generation
+                    .is_some_and(|generation| generation > evidence.initial_generation)
+                    && evidence.reset_reason == Some("fenced_successor_activated"),
+            ),
+            (
+                "no disconnect and no reconnect",
+                evidence.disconnected_events == 0
+                    && evidence.disconnected_code.is_none()
+                    && evidence.reconnected_session_id.is_none(),
+            ),
+        ]
+    };
+    if let Some((name, false)) = specific.into_iter().find(|(_, value)| !value) {
+        return Err(refused(scope, format!("not the embedded outcome: {name}")));
+    }
+    Ok(())
+}
+
+async fn next_embedded(
+    events: &mut tokio::sync::mpsc::Receiver<EmbeddedEvent>,
+    deadline: Instant,
+    waiting_for: &str,
+) -> Result<EmbeddedEvent> {
+    match timeout_at(tokio::time::Instant::from_std(deadline), events.recv()).await {
+        Ok(Some(event)) => Ok(event),
+        Ok(None) => Err(HarnessError::Process(format!(
+            "the embedded supervisor ended while waiting for {waiting_for}"
+        ))),
+        Err(_) => Err(HarnessError::Timeout(format!(
+            "the embedded supervisor reported no {waiting_for} within its bound"
+        ))),
+    }
+}
+
+async fn dispatches_over_all_relays(cluster: &ProductionCluster, deadline: Instant) -> Result<u64> {
+    let mut total = 0_u64;
+    let nodes = cluster
+        .relays
+        .iter()
+        .map(|relay| relay.node_id.clone())
+        .collect::<Vec<_>>();
+    for node in nodes {
+        total = total.saturating_add(
+            relay_snapshot_until(cluster, &node, deadline)
+                .await?
+                .lifetime_application_dispatches,
+        );
+    }
+    Ok(total)
+}
+
+async fn open_stream_until(
+    reopen: &Reopen<'_>,
+    device_id: uuid::Uuid,
+    deadline: Instant,
+    what: &str,
+) -> Result<ConsumerStream> {
+    loop {
+        match super::open_consumer_stream(
+            reopen.consumer_addr,
+            reopen.server_ca_der,
+            reopen.token,
+            device_id,
+            reopen.service_id,
+        )
+        .await
+        {
+            Ok(stream) => return Ok(stream),
+            Err(_) if Instant::now() < deadline => sleep(POLL).await,
+            Err(_) => {
+                return Err(HarnessError::Timeout(format!(
+                    "E1-33 embedded held-cut: no consumer stream {what}"
+                )));
+            }
+        }
+    }
+}
+
+async fn run_embedded_episode(
+    cluster: &mut ProductionCluster,
+    harness: &RunningHarness,
+    held: bool,
+) -> Result<HeldCutEmbeddedEvidence> {
+    use tunnel_client::supervisor::{
+        self, OfflineStop, ReconnectNow, Resilience, StopChannel, SupervisorIpcMode,
+        SupervisorOptions,
+    };
+    let scope = if held {
+        "embedded_held_past_budget"
+    } else {
+        "embedded_released_mid_episode"
+    };
+    let started = Instant::now();
+    let deadline = started + EPISODE_TIMEOUT + STARTUP_TIMEOUT * 3;
+    cluster.wait_for_peer_readiness(STARTUP_TIMEOUT).await?;
+    let device = harness
+        .topology
+        .devices_a
+        .first()
+        .ok_or_else(|| HarnessError::InvalidInput("E1-33 embedded device is missing".into()))?;
+    let service_id = *harness
+        .topology
+        .service_ids
+        .get(&device.id)
+        .ok_or_else(|| HarnessError::InvalidInput("E1-33 embedded service is missing".into()))?;
+    let canary = format!("e1-33-held-cut:{scope}:{}", device.id);
+    let profile_root = tempdir().map_err(HarnessError::Io)?;
+    let mut profile = super::write_device_profile(
+        profile_root.path(),
+        device.id,
+        service_id,
+        &canary,
+        cluster.device_fanout.local_addr(),
+        &device.certificate.certificate_pem,
+        &device.certificate.private_key_pem,
+        &harness.pki.server_ca.certificate_pem,
+    )?;
+    profile.config.rotation = EPISODE_ROTATION;
+    profile
+        .config
+        .validate()
+        .map_err(|error| HarnessError::InvalidInput(format!("E1-33 embedded profile: {error}")))?;
+    let token = harness.oidc.issue_with(
+        &harness.topology.consumers_a[0].name,
+        OidcTokenOptions {
+            expires_in: Duration::from_secs(300),
+            ..OidcTokenOptions::default()
+        },
+    )?;
+    let reopen = Reopen {
+        consumer_addr: cluster.relay(OWNER_NODE)?.consumer_addr()?,
+        server_ca_der: &harness.pki.server_ca.certificate_der,
+        token: &token,
+        service_id,
+    };
+
+    // The embedded entry point, as a host drives it: no CLI, no profile
+    // lock or socket, events through an observer, and the host's own stop.
+    let (events_tx, mut events) = tokio::sync::mpsc::channel(EMBEDDED_EVENT_CAPACITY);
+    let dropped = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut observer = EmbeddedObserver {
+        events: events_tx,
+        dropped: dropped.clone(),
+    };
+    let (stop, mut stop_source) = StopChannel::new();
+    let options = SupervisorOptions {
+        config: profile.config.clone(),
+        reconnect: true,
+        cua_opt_in: false,
+        ipc: SupervisorIpcMode::Disabled,
+        offline_stop: OfflineStop::Ordered,
+        owner_busy_startup_grace: true,
+        reconnect_now: ReconnectNow::default(),
+        resilience: Resilience::Unattended,
+    };
+    let mut task =
+        tokio::spawn(
+            async move { supervisor::run(options, &mut stop_source, &mut observer).await },
+        );
+
+    let scenario = async {
+        let (first_session_id, initial_generation) = loop {
+            match next_embedded(&mut events, started + STARTUP_TIMEOUT, "ready session").await? {
+                EmbeddedEvent::Ready {
+                    session_id,
+                    generation,
+                } => break (session_id, generation),
+                EmbeddedEvent::Status { .. } | EmbeddedEvent::Other => {}
+                other => {
+                    return Err(refused(scope, format!("unexpected {other:?} before ready")));
+                }
+            }
+        };
+        let owner = cluster
+            .catalog
+            .current_owner(device.tenant_id, device.id, Utc::now())
+            .await
+            .map_err(|error| HarnessError::Redis(format!("E1-33 embedded owner read: {error}")))?
+            .ok_or_else(|| refused(scope, "the owner claim is missing"))?;
+        if owner.token.node_id != OWNER_NODE || owner.token.session_id != first_session_id {
+            return Err(refused(
+                scope,
+                format!("the session is owned by {}", owner.token.node_id),
+            ));
+        }
+        let owner_device_addr = cluster
+            .relay(OWNER_NODE)?
+            .running
+            .as_ref()
+            .map(|running| running.device_addr)
+            .ok_or_else(|| refused(scope, "the owner has no device listener"))?;
+        let routes = cluster.device_fanout.diagnostics();
+        let data_route_through_non_owner = routes.accepted == 2
+            && routes
+                .open
+                .iter()
+                .any(|route| route.index == 0 && route.target == owner_device_addr)
+            && routes
+                .open
+                .iter()
+                .any(|route| route.index == 1 && route.target != owner_device_addr);
+        if !data_route_through_non_owner {
+            return Err(refused(
+                scope,
+                "the device is not attached as control-on-owner, data-through-ingress",
+            ));
+        }
+        let mut stream = open_stream_until(
+            &reopen,
+            device.id,
+            started + STARTUP_TIMEOUT,
+            "before the fault",
+        )
+        .await?;
+        send_record(&mut stream, 0, canary.as_bytes(), deadline).await?;
+        let mut records_acknowledged = 1_u64;
+        let dispatches_before = dispatches_over_all_relays(cluster, deadline).await?;
+
+        cluster.resign_membership_now().await?;
+        cluster.wait_for_peer_readiness(STARTUP_TIMEOUT).await?;
+        cluster.set_peer_path_drop(OWNER_NODE, true)?;
+        let cut_at = Instant::now();
+        let release_after = if held {
+            u64::from(MAX_RECOVERY_ATTEMPTS)
+        } else {
+            2
+        };
+
+        let mut evidence = HeldCutEmbeddedEvidence {
+            scope,
+            data_route_through_non_owner,
+            first_session_id: first_session_id.clone(),
+            initial_generation,
+            attempts: Vec::new(),
+            cut_released_after_attempt: release_after,
+            outcome: "undetermined",
+            recovered_generation: None,
+            reset_reason: None,
+            disconnected_events: 0,
+            disconnected_code: None,
+            disconnected_first_session: None,
+            end_after_first_attempt_ms: None,
+            supervisor_running_after_end: None,
+            reconnected_session_id: None,
+            records_acknowledged,
+            dispatches_before,
+            dispatches_after: dispatches_before,
+            stopped_in_order: false,
+            events_dropped: 0,
+            elapsed_ms: 0,
+        };
+        let mut first_attempt_at = None;
+        let mut released = false;
+        let episode_bound = cut_at + DETECTION_BOUND + OUTCOME_BOUND;
+        // The episode itself, read off the host's events.
+        loop {
+            match next_embedded(&mut events, episode_bound, "recovery outcome").await? {
+                EmbeddedEvent::Status {
+                    phase,
+                    generation,
+                    recovery_attempt,
+                    reset_reason,
+                } => {
+                    if let Some(attempt) = recovery_attempt
+                        && phase == "recovering"
+                        && evidence.attempts.last() != Some(&attempt)
+                    {
+                        evidence.attempts.push(attempt);
+                        first_attempt_at.get_or_insert_with(Instant::now);
+                        if !held && attempt == release_after && !released {
+                            cluster.set_peer_path_drop(OWNER_NODE, false)?;
+                            released = true;
+                        }
+                    }
+                    if !held
+                        && released
+                        && phase == "active"
+                        && generation.is_some_and(|generation| generation > initial_generation)
+                    {
+                        evidence.outcome = "recovered_same_session";
+                        evidence.recovered_generation = generation;
+                        evidence.reset_reason = reset_reason;
+                        break;
+                    }
+                }
+                EmbeddedEvent::Disconnected { session_id, code } => {
+                    evidence.disconnected_events += 1;
+                    evidence.disconnected_code = Some(code);
+                    evidence.disconnected_first_session =
+                        Some(session_id.as_deref() == Some(first_session_id.as_str()));
+                    evidence.end_after_first_attempt_ms = first_attempt_at
+                        .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
+                    evidence.supervisor_running_after_end = Some(!task.is_finished());
+                    if !held {
+                        return Err(refused(
+                            scope,
+                            format!("the session ended ({code}) instead of recovering"),
+                        ));
+                    }
+                    break;
+                }
+                EmbeddedEvent::Other => {}
+                other => {
+                    return Err(refused(
+                        scope,
+                        format!("unexpected {other:?} inside the recovery episode"),
+                    ));
+                }
+            }
+        }
+        if held {
+            // The budget is spent and the session has ended retryable.  An
+            // unattended host is not told to give up: release the path and
+            // the same supervisor must come back with a fresh session.
+            cluster.set_peer_path_drop(OWNER_NODE, false)?;
+            let reconnect_bound = Instant::now() + STARTUP_TIMEOUT * 3;
+            let reconnected = loop {
+                match next_embedded(&mut events, reconnect_bound, "reconnected session").await? {
+                    EmbeddedEvent::Reconnected { session_id } => break session_id,
+                    EmbeddedEvent::Disconnected { .. } => evidence.disconnected_events += 1,
+                    EmbeddedEvent::Stopped => {
+                        return Err(refused(scope, "the supervisor stopped by itself"));
+                    }
+                    _ => {}
+                }
+            };
+            evidence.reconnected_session_id = reconnected;
+            evidence.outcome = "reconnected_new_session";
+            cluster.wait_for_peer_readiness(STARTUP_TIMEOUT).await?;
+            let mut fresh = open_stream_until(
+                &reopen,
+                device.id,
+                Instant::now() + STARTUP_TIMEOUT,
+                "after the reconnect",
+            )
+            .await?;
+            let sent = send_record(&mut fresh, 1, canary.as_bytes(), deadline).await;
+            let _ = timeout(CLEANUP_TIMEOUT, fresh.close()).await;
+            sent?;
+        } else {
+            send_record(&mut stream, 1, canary.as_bytes(), deadline).await?;
+        }
+        records_acknowledged += 1;
+        evidence.records_acknowledged = records_acknowledged;
+        evidence.dispatches_after = dispatches_over_all_relays(cluster, deadline).await?;
+        let _ = timeout(CLEANUP_TIMEOUT, stream.close()).await;
+        if task.is_finished() {
+            return Err(refused(
+                scope,
+                "the supervisor returned before the host's stop",
+            ));
+        }
+        Ok(evidence)
+    }
+    .await;
+    let _ = cluster.set_peer_path_drop(OWNER_NODE, false);
+    // The host's stop, whatever happened; an abandoned task is aborted.
+    stop.request();
+    let joined = timeout(CLEANUP_TIMEOUT, &mut task).await;
+    if joined.is_err() {
+        task.abort();
+    }
+    let mut evidence = scenario?;
+    evidence.stopped_in_order = matches!(joined, Ok(Ok(Ok(()))));
+    if !evidence.stopped_in_order {
+        return Err(refused(
+            scope,
+            format!("the supervisor did not stop in order: {joined:?}"),
+        ));
+    }
+    evidence.events_dropped = dropped.load(std::sync::atomic::Ordering::Relaxed);
+    evidence.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(evidence)
+}
+
+async fn run_embedded_episode_on_fresh_cluster(held: bool) -> Result<HeldCutEmbeddedEvidence> {
+    let options = HarnessOptions::from_env()?
+        .rotation(EPISODE_ROTATION)
+        .shared_device_uuid(true);
+    let mut harness = timeout(STARTUP_TIMEOUT, Harness::start(options))
+        .await
+        .map_err(|_| HarnessError::Timeout("E1-33 embedded held-cut harness startup".into()))??;
+    let mut cluster = match ProductionCluster::start(&mut harness).await {
+        Ok(cluster) => cluster,
+        Err(error) => {
+            let _ = harness.shutdown().await;
+            return Err(error);
+        }
+    };
+    let episode = run_embedded_episode(&mut cluster, &harness, held).await;
+    let cleanup_deadline = Instant::now() + CLEANUP_TIMEOUT;
+    let cluster_cleanup = shutdown_cluster(cluster, cleanup_deadline).await;
+    let harness_cleanup = harness.shutdown().await;
+    let evidence = episode?;
+    cluster_cleanup?;
+    harness_cleanup?;
+    validate_held_cut_embedded_evidence(&evidence)?;
+    Ok(evidence)
+}
+
+/// Run both held-cut outcomes through the embedded (`Unattended`) entry
+/// point, each on a fresh cluster.
+pub async fn verify_embedded() -> Result<[HeldCutEmbeddedEvidence; 2]> {
+    let released = run_embedded_episode_on_fresh_cluster(false).await?;
+    let held = run_embedded_episode_on_fresh_cluster(true).await?;
+    Ok([released, held])
+}
+
 async fn run_episode_on_fresh_cluster(mode: Mode) -> Result<HeldCutEpisodeEvidence> {
     let options = HarnessOptions::from_env()?
         .rotation(EPISODE_ROTATION)
@@ -1463,6 +2104,108 @@ mod tests {
         two.fanout_accepted = 4;
         two.fanout_accepted_after_quiet_window = 4;
         assert!(refusal(&two).contains("all three attempts"));
+    }
+
+    fn embedded_released() -> HeldCutEmbeddedEvidence {
+        HeldCutEmbeddedEvidence {
+            scope: "embedded_released_mid_episode",
+            data_route_through_non_owner: true,
+            first_session_id: "first".to_owned(),
+            initial_generation: 1,
+            attempts: vec![1, 2, 3],
+            cut_released_after_attempt: 2,
+            outcome: "recovered_same_session",
+            recovered_generation: Some(4),
+            reset_reason: Some("fenced_successor_activated"),
+            disconnected_events: 0,
+            disconnected_code: None,
+            disconnected_first_session: None,
+            end_after_first_attempt_ms: None,
+            supervisor_running_after_end: None,
+            reconnected_session_id: None,
+            records_acknowledged: 2,
+            dispatches_before: 1,
+            dispatches_after: 2,
+            stopped_in_order: true,
+            events_dropped: 0,
+            elapsed_ms: 40_000,
+        }
+    }
+
+    fn embedded_held() -> HeldCutEmbeddedEvidence {
+        HeldCutEmbeddedEvidence {
+            scope: "embedded_held_past_budget",
+            cut_released_after_attempt: 3,
+            outcome: "reconnected_new_session",
+            recovered_generation: None,
+            reset_reason: None,
+            disconnected_events: 1,
+            disconnected_code: Some("TRANSPORT_ERROR"),
+            disconnected_first_session: Some(true),
+            end_after_first_attempt_ms: Some(22_400),
+            supervisor_running_after_end: Some(true),
+            reconnected_session_id: Some("second".to_owned()),
+            ..embedded_released()
+        }
+    }
+
+    #[test]
+    fn embedded_evidence_is_strict() {
+        validate_held_cut_embedded_evidence(&embedded_released()).expect("released");
+        validate_held_cut_embedded_evidence(&embedded_held()).expect("held");
+        type Mutation = fn(&mut HeldCutEmbeddedEvidence);
+        let released_cases: [(Mutation, &str); 5] = [
+            (|evidence| evidence.attempts = vec![1], "further attempt"),
+            (|evidence| evidence.disconnected_events = 1, "no disconnect"),
+            (
+                |evidence| evidence.recovered_generation = Some(1),
+                "fenced successor",
+            ),
+            (
+                |evidence| evidence.dispatches_after = 3,
+                "exactly one dispatch",
+            ),
+            (|evidence| evidence.stopped_in_order = false, "stop ended"),
+        ];
+        for (mutate, expected) in released_cases {
+            let mut evidence = embedded_released();
+            mutate(&mut evidence);
+            let message = validate_held_cut_embedded_evidence(&evidence)
+                .expect_err("refused")
+                .to_string();
+            assert!(message.contains(expected), "{message} lacks {expected}");
+        }
+        let held_cases: [(Mutation, &str); 6] = [
+            (
+                |evidence| evidence.attempts = vec![1, 2],
+                "all three attempts",
+            ),
+            (
+                |evidence| evidence.disconnected_code = Some("CREDENTIAL_ERROR"),
+                "retryable end",
+            ),
+            (
+                |evidence| evidence.end_after_first_attempt_ms = Some(2_000),
+                "budget used",
+            ),
+            (
+                |evidence| evidence.supervisor_running_after_end = Some(false),
+                "kept running",
+            ),
+            (
+                |evidence| evidence.reconnected_session_id = Some("first".to_owned()),
+                "fresh session",
+            ),
+            (|evidence| evidence.events_dropped = 1, "event dropped"),
+        ];
+        for (mutate, expected) in held_cases {
+            let mut evidence = embedded_held();
+            mutate(&mut evidence);
+            let message = validate_held_cut_embedded_evidence(&evidence)
+                .expect_err("refused")
+                .to_string();
+            assert!(message.contains(expected), "{message} lacks {expected}");
+        }
     }
 
     #[test]

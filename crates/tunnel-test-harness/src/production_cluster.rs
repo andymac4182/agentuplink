@@ -279,9 +279,10 @@ mod key_rotation;
 pub use key_rotation::{KeyRotationEvidence, validate_key_rotation_evidence};
 mod held_cut_recovery;
 pub use held_cut_recovery::{
-    HeldCutCursors, HeldCutEpisodeEvidence, HeldCutRecoveryEvidence,
-    validate_held_cut_episode_evidence, validate_held_cut_recovery_evidence,
-    verify as verify_held_cut_recovery,
+    HeldCutCursors, HeldCutEmbeddedEvidence, HeldCutEpisodeEvidence, HeldCutRecoveryEvidence,
+    validate_held_cut_embedded_evidence, validate_held_cut_episode_evidence,
+    validate_held_cut_recovery_evidence, verify as verify_held_cut_recovery,
+    verify_embedded as verify_held_cut_embedded,
 };
 mod readiness;
 pub use readiness::{PeerReadinessEvidence, validate_peer_readiness_evidence};
