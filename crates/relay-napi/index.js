@@ -42,6 +42,12 @@ class EmbeddedRelay {
   async handleRequest(req, res) {
     // Nobody to answer: the consumer is gone already.
     if (res.destroyed) return
+    // A request destroyed before its body ended can never be completed.
+    // (After `end`, Node itself marks a request destroyed: that one is fine.)
+    if (req.destroyed && !req.readableEnded) {
+      res.destroy()
+      return
+    }
     const request = this.relay.request({
       method: req.method,
       target: req.originalUrl || req.url,
@@ -87,13 +93,18 @@ class EmbeddedRelay {
         req.resume()
       }, drain)
     })
-    req.once('end', () => {
+    const ended = () => {
       const end = () => {
         if (!discard && !request.tryEndBody()) request.endBody().catch(() => {})
       }
       if (waiting === null) end()
       else waiting.then(end, () => {})
-    })
+    }
+    // A body already read to its end (a body parser ran before this handler)
+    // emits nothing more: the relay is given an empty body rather than left
+    // waiting for one.  Mount the relay before anything that reads bodies.
+    if (req.readableEnded) ended()
+    else req.once('end', ended)
     try {
       const head = await request.response()
       // The consumer left while the relay was answering.  Its `close` has
