@@ -243,6 +243,12 @@ enum RecoveryTriggerClass {
     WriterFailed,
     ReaderClosed,
     WriterClosed,
+    /// The owner's `RECOVERY_BEGIN` arrived before this connector had seen
+    /// its data carrier fail.  The owner can know first: it loses a carrier
+    /// that crosses a relay-to-relay path when that path's idle timeout
+    /// expires, and its announcement on the control socket races the
+    /// ingress closing the device's data socket.
+    OwnerBegan,
 }
 
 impl RecoveryTriggerClass {
@@ -251,6 +257,7 @@ impl RecoveryTriggerClass {
             Self::WriterFailed => "data_writer_failed",
             Self::ReaderClosed => "data_reader_closed",
             Self::WriterClosed => "data_writer_closed",
+            Self::OwnerBegan => "owner_recovery_begin",
         }
     }
 }
@@ -2562,6 +2569,22 @@ impl M2Actor {
         });
     }
 
+    /// A recovery episode is beginning on the owner's word.  If this
+    /// connector saw no terminal event on its active carrier first, the
+    /// owner's announcement is what the episode's diagnostics name: an
+    /// episode with no recorded cause loses the context of every later
+    /// failure in it (measured on a hosted Linux run of the E1-33 held-cut
+    /// gate, where the exit read only "bounded rotation state failure").
+    fn remember_owner_began_recovery(&mut self, generation: u64) {
+        if self.first_recovery_trigger.is_none() {
+            self.first_recovery_trigger = Some(RecoveryTrigger {
+                class: RecoveryTriggerClass::OwnerBegan,
+                role: CarrierRole::Active,
+                generation,
+            });
+        }
+    }
+
     fn retained_recovery_detail(&self, detail: &str) -> String {
         self.first_recovery_trigger
             .map_or_else(|| detail.to_owned(), |trigger| trigger.append_to(detail))
@@ -4232,6 +4255,9 @@ impl M2Actor {
             attempt_deadline_ms: None,
         };
         self.closed_for_recovery = closed;
+        if self.recovery.is_none() {
+            self.remember_owner_began_recovery(begin.attempt.old_generation);
+        }
         self.recovery = Some(recovery);
         self.recovery_requested = false;
         self.admission.apply(AdmissionEvent::Freeze);
@@ -15204,6 +15230,57 @@ mod tests {
                 "retained recovery failed: control socket closed during retained recovery; recovery_trigger=data_reader_closed; recovery_role=active; recovery_generation={}; recovery_attempt=3",
                 active_key.generation,
             )
+        );
+        // E1-33, hosted Linux: the owner's RECOVERY_BEGIN can arrive before
+        // this connector has seen its data carrier fail, so no carrier event
+        // was recorded.  The episode names the owner's announcement, and its
+        // end keeps both the cause and the attempt.  Before this the detail
+        // carried an attempt with no trigger, which the closed diagnostic set
+        // did not know, and the whole exit read "retained recovery failed:
+        // bounded rotation state failure".
+        let (mut owner_first, owner_first_key, _receiver, _control_receiver) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        owner_first.remember_owner_began_recovery(owner_first_key.generation);
+        installed_recovery_context(&mut owner_first, &owner_first_key, 3, "candidate-2");
+        assert_eq!(
+            owner_first
+                .control_lost_error("control socket closed".to_owned())
+                .to_string(),
+            format!(
+                "retained recovery failed: control socket closed during retained recovery; recovery_trigger=owner_recovery_begin; recovery_role=active; recovery_generation={}; recovery_attempt=3",
+                owner_first_key.generation,
+            )
+        );
+        // A carrier event this connector saw first is still the one named.
+        let (mut carrier_first, carrier_first_key, _receiver, _control_receiver) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        carrier_first
+            .remember_recovery_trigger(RecoveryTriggerClass::WriterFailed, &carrier_first_key);
+        carrier_first.remember_owner_began_recovery(carrier_first_key.generation);
+        assert_eq!(
+            carrier_first
+                .first_recovery_trigger
+                .map(|trigger| trigger.class),
+            Some(RecoveryTriggerClass::WriterFailed)
+        );
+        // And an attempt with no trigger at all keeps its cause and attempt.
+        assert_eq!(
+            ClientError::Transport {
+                scope: "retained recovery",
+                detail: "control socket closed during retained recovery; recovery_attempt=3"
+                    .to_owned(),
+            }
+            .to_string(),
+            "retained recovery failed: control socket closed during retained recovery; recovery_attempt=3"
+        );
+        assert_eq!(
+            ClientError::Transport {
+                scope: "retained recovery",
+                detail: "control socket closed during retained recovery; recovery_attempt=4"
+                    .to_owned(),
+            }
+            .to_string(),
+            "retained recovery failed: control socket closed during retained recovery"
         );
         // An out-of-range attempt in a detail string cannot leak through the
         // closed diagnostic set.

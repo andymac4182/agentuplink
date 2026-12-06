@@ -635,3 +635,43 @@ async fn a_recovery_candidate_refused_for_its_whole_attempt_fails_once_and_is_re
     .await
     .expect("a recovery candidate refused for its whole attempt");
 }
+
+/// E1-33, measured on a hosted Linux run of the held-cut gate: the owner's
+/// RECOVERY_BEGIN reached the connector before the connector had seen its
+/// data carrier fail, so the episode had no recorded cause, and its end
+/// read only "retained recovery failed: bounded rotation state failure".
+/// The episode now names
+/// the owner's announcement, and its end keeps the cause and the attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_episode_the_owner_began_first_names_that_when_it_ends() {
+    recovering(&[REFUSE_AND_WAIT], async |recovery| {
+        // The owner-first order: no carrier event was seen before the
+        // announcement (the fixture otherwise records its carrier's loss).
+        recovery.actor.first_recovery_trigger = None;
+        recovery.begin(1).await?;
+        let generation = recovery.attempt(1).old_generation;
+        let ended = recovery
+            .actor
+            .control_lost_error("control socket closed".to_owned())
+            .to_string();
+        let expected = format!(
+            "retained recovery failed: control socket closed during retained recovery; recovery_trigger=owner_recovery_begin; recovery_role=active; recovery_generation={generation}; recovery_attempt=1"
+        );
+        require!(ended == expected, "the episode ended as {ended:?}");
+        // A later attempt of the same episode keeps the first cause.
+        recovery.prepare(1, 20_000).await?;
+        until("the refused dial", || recovery.dials() == 1).await?;
+        recovery.begin(2).await?;
+        let ended = recovery
+            .actor
+            .control_lost_error("control socket closed".to_owned())
+            .to_string();
+        require!(
+            ended == expected.replace("recovery_attempt=1", "recovery_attempt=2"),
+            "attempt two ended as {ended:?}"
+        );
+        recovery.nothing_follows(1).await
+    })
+    .await
+    .expect("an episode the owner began first");
+}
