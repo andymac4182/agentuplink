@@ -221,3 +221,17 @@ async fn stop_during_backoff_resolves_wait_after_a_stopped_event() {
 async fn a_terminal_cause_rejects_wait_with_its_cause_code() {
     run_scenario("terminal_code", Relay::Refusing, 100, &[], &[]).await;
 }
+
+/// Collecting the JavaScript `Client` nobody kept does not stop the device.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn collecting_an_unreferenced_client_does_not_stop_it() {
+    run_scenario(
+        "dropped_reference",
+        Relay::Refusing,
+        100,
+        &["--expose-gc"],
+        &[],
+    )
+    .await;
+}

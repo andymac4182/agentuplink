@@ -214,7 +214,14 @@ pub fn start_client(
         // arrives: a `stopped` event, and `wait()` resolves.
         offline_stop: OfflineStop::Ordered,
     };
+    // The task holds a stop handle of its own.  When every handle is gone
+    // the library takes that as a stop request, and the JavaScript object
+    // would otherwise hold the only one: garbage-collecting a `Client` the
+    // host did not keep would stop the device as if `stop()` had been
+    // called.  Only `stop()` -- or the process ending -- stops it.
+    let held = stop.clone();
     spawn(async move {
+        let _held = held;
         let result = supervisor::run(options, &mut stops, &mut forward).await;
         ended.send_replace(Some(result.map_err(|error| (error.code(), error.message))));
     });

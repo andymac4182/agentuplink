@@ -66,7 +66,10 @@ export class Client {
 }
 
 /**
- * Start the supervised client.
+ * Start the supervised client. It runs until `stop()` or a terminal cause,
+ * whether or not the returned `Client` is kept: garbage-collecting it does
+ * not stop the device (and, with no reference, nothing can stop it but the
+ * process ending).
  *
  * `onEvent` should not throw. If it does -- or returns a promise that
  * rejects -- the client keeps running and the error is emitted as a process
