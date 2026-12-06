@@ -17,6 +17,16 @@ Options: `--runs 5` (measured rounds after one discarded warm-up), `--mb 256` (b
 
 The shipped `index.js` loads only the library beside it, so `test/support/addon.js` (test-only, not in the package's `files`) assembles a temporary copy of the package around the library `RELAY_NAPI_TEST_BINARY` names. Node built-ins only. The load generator is a child process on the same machine, over loopback, with a hand-written WebSocket client (zero mask), so its own cost is small but not zero.
 
+## Tests
+
+`crates/relay-napi/test/` holds the addon's behaviour tests against the same stand-in relay (early answers, client input that cannot be represented, refusals, a relay that stops, release of the native side, echoed bodies):
+
+```sh
+cd crates/relay-napi
+RELAY_NAPI_TEST_BINARY=${CARGO_TARGET_DIR:-../../target}/release/librelay_napi.dylib \
+  node --test --test-timeout 60000 test/
+```
+
 ## Reading the output
 
 One row per scenario: the median of the rounds, the lowest and highest round, and `serverCpu`, the server process's CPU time (all threads) per unit of work. Rounds are interleaved across scenarios. On a busy machine compare `serverCpu` first: it moves much less than wall-clock rates do. Compare two builds in the same session, alternating them, and treat a difference smaller than the min–max spread as noise.
@@ -40,6 +50,17 @@ The `floor:` rows never reach the addon: the same server answers a small request
 | ws round trip of a 64 B frame, median | 69 us [58..72] | 55 us [52..55] | 35 us |
 
 "Before" is the addon at commit `2fd0062c` (a promise per chunk in each direction, a 64 KiB stream buffer); "after" is the commit that added this table. http echo did not move outside its spread (1700 ms against 1617 ms per GiB).
+
+Later the same day the plain response body changed from one promise per chunk pulled by the host to chunks pushed a bounded two ahead of their acknowledgement (as the upgraded stream already was), coalescing what the relay already holds up to 256 KiB a delivery. Five alternated sessions of `--only http --runs 5`, load average 9 rising past 100 during the run:
+
+| Scenario | Pulled | Pushed |
+|---|---|---|
+| http download, per GiB | 975 ms [844..1488] | 516 ms [433..738] |
+| http echo, per GiB each way | 1571 ms [1353..2031] | 966 ms [885..1244] |
+| http upload, per GiB | 547 ms [460..687] | 572 ms [550..676] |
+| http small GET, per 1000 requests | 78 ms [71..160] | 82 ms [72..178] |
+
+Download throughput rose 1.75 times (977 to 1711 MiB/s; 2.3 times in a quieter four-session run, with CPU 958 to 431 ms per GiB). Upload and small requests do not use the changed path; their differences are inside the spread, and the Node-only floor moved as much between the same sessions.
 
 ## Checks
 

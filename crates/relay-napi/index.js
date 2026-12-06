@@ -24,23 +24,6 @@ function headerPairs(rawHeaders, keep) {
   return pairs
 }
 
-// Resolves `true` when `stream` can take more, `false` if it closed first.  A
-// destroyed stream never emits `drain`, so waiting for that alone is waiting
-// forever.
-function drained(stream) {
-  return new Promise((resolve) => {
-    const settle = (writable) => () => {
-      stream.off('drain', onDrain)
-      stream.off('close', onClose)
-      resolve(writable)
-    }
-    const onDrain = settle(true)
-    const onClose = settle(false)
-    stream.once('drain', onDrain)
-    stream.once('close', onClose)
-  })
-}
-
 class EmbeddedRelay {
   /** @param {string} configPath a relay ServeConfig file with an [embedded] table */
   static async start(configPath) {
@@ -121,13 +104,21 @@ class EmbeddedRelay {
         // Send the head now: a streamed response may wait long for a first chunk.
         if (head.body) res.write(head.body)
         else res.flushHeaders()
-        for (;;) {
-          const chunk = await request.readBody()
-          if (chunk === null) break
-          // The consumer went away: its `close` has already aborted the
-          // relay's side, and there is nobody to write to.
-          if (res.destroyed || (!res.write(chunk) && !(await drained(res)))) break
-        }
+        // The rest is pushed by the relay, a bounded number of chunks ahead
+        // of their acknowledgement, so a consumer that is not reading stops
+        // the relay's body being read.  Ends with the body, or with the
+        // consumer going away (its `close` has already aborted the relay's
+        // side; a destroyed response never emits `drain`).
+        await new Promise((resolve, reject) => {
+          res.once('close', resolve)
+          request.pumpBody((error, chunk) => {
+            if (res.destroyed) return
+            if (error) reject(error)
+            else if (chunk === null) resolve()
+            else if (res.write(chunk)) request.ackBody()
+            else res.once('drain', () => request.ackBody())
+          })
+        })
         finished = true
         res.end()
         drain()

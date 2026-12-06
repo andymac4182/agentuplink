@@ -70,6 +70,9 @@ const READ_WINDOW_CHUNKS: usize = 2;
 const WRITE_QUEUE_CHUNKS: usize = 4;
 /// Request body chunks queued before `tryWriteBody` refuses.
 const BODY_QUEUE_CHUNKS: usize = 8;
+/// Response body chunks delivered to the host and not yet acknowledged
+/// before the relay's body stops being read.
+const BODY_WINDOW_CHUNKS: usize = 2;
 
 /// Halves of upgrade streams still held: the relay's end of each stream and
 /// the task delivering to the host.  Zero when every stream is released.
@@ -390,12 +393,13 @@ fn answered(status: u16, headers: &[(&str, &str)], body: &'static str) -> RelayR
         body: Some(Bytes::from_static(body.as_bytes())),
         ended: true,
     }));
-    let (commands, _) = mpsc::channel(1);
+    let (pump, _) = mpsc::channel(1);
     let (abort, _) = watch::channel(false);
     RelayRequest {
         body: body_queue,
         response,
-        commands,
+        pump,
+        credits: Arc::new(Semaphore::new(0)),
         abort,
     }
 }
@@ -439,7 +443,9 @@ fn open_request(router: axum::Router, head: &RequestHead) -> RelayRequest {
         return answered(400, &[("connection", "close")], BAD_REQUEST_BODY);
     };
     let (answer, response) = watch::channel(None);
-    let (commands, mut reads) = mpsc::channel::<ReadBody>(1);
+    let (pump, mut pumps) = mpsc::channel::<ThreadsafeFunction<Option<Buffer>>>(1);
+    let credits = Arc::new(Semaphore::new(BODY_WINDOW_CHUNKS));
+    let request_credits = Arc::clone(&credits);
     let (abort, mut aborted) = watch::channel(false);
     spawn(async move {
         let _live = Live::new(&LIVE_REQUESTS);
@@ -489,45 +495,78 @@ fn open_request(router: axum::Router, head: &RequestHead) -> RelayRequest {
         if ended {
             return;
         }
-        // One frame per pull: the host's pace is the relay's.
+        // The rest of the body is pushed to the host's callback, at most
+        // `BODY_WINDOW_CHUNKS` unacknowledged chunks ahead of it.
+        let on_body = tokio::select! {
+            on_body = pumps.recv() => match on_body {
+                Some(on_body) => on_body,
+                None => return,
+            },
+            () = &mut abandoned => return,
+        };
         loop {
-            let reply = tokio::select! {
-                reply = reads.recv() => match reply {
-                    Some(reply) => reply,
-                    None => return,
+            tokio::select! {
+                credit = credits.acquire() => match credit {
+                    Ok(credit) => credit.forget(),
+                    Err(_) => return,
                 },
                 () = &mut abandoned => return,
-            };
-            let next = loop {
-                if let Some(error) = failure.take() {
-                    break Err(error);
-                }
-                let frame = tokio::select! {
-                    frame = body.frame() => frame,
-                    // Dropping the body cancels the relay's side.
-                    () = &mut abandoned => return,
+            }
+            let mut chunk = Vec::new();
+            let mut end = failure.take().map(Err);
+            // One frame, then whatever more the relay already has, up to one
+            // delivery's worth: fewer calls into the host when it is behind.
+            while end.is_none() && chunk.len() < READ_CHUNK_BYTES {
+                let frame = if chunk.is_empty() {
+                    tokio::select! {
+                        frame = body.frame() => frame,
+                        // Dropping the body cancels the relay's side.
+                        () = &mut abandoned => return,
+                    }
+                } else {
+                    match body.frame().now_or_never() {
+                        Some(frame) => frame,
+                        None => break,
+                    }
                 };
                 match frame {
-                    Some(Ok(frame)) => match frame.into_data() {
-                        Ok(data) => break Ok(Some(data)),
+                    Some(Ok(frame)) => {
                         // Trailers are not forwarded.
-                        Err(_) => continue,
-                    },
-                    Some(Err(error)) => break Err(error.to_string()),
-                    None => break Ok(None),
+                        if let Ok(data) = frame.into_data() {
+                            chunk.extend_from_slice(&data);
+                        }
+                    }
+                    Some(Err(error)) => end = Some(Err(error.to_string())),
+                    None => end = Some(Ok(())),
                 }
-            };
-            let done = !matches!(next, Ok(Some(_)));
-            let _ = reply.send(next);
-            if done {
-                break;
+            }
+            // Non-blocking: this task never waits inside JavaScript's queue;
+            // the credits above are what bound it.
+            if !chunk.is_empty() {
+                let _ = on_body.call(
+                    Ok(Some(Buffer::from(chunk))),
+                    ThreadsafeFunctionCallMode::NonBlocking,
+                );
+            }
+            match end {
+                None => {}
+                Some(Ok(())) => {
+                    let _ = on_body.call(Ok(None), ThreadsafeFunctionCallMode::NonBlocking);
+                    return;
+                }
+                Some(Err(error)) => {
+                    let _ =
+                        on_body.call(Err(failed(error)), ThreadsafeFunctionCallMode::NonBlocking);
+                    return;
+                }
             }
         }
     });
     RelayRequest {
         body,
         response,
-        commands,
+        pump,
+        credits: request_credits,
         abort,
     }
 }
@@ -538,14 +577,13 @@ enum BodyItem {
     Abort,
 }
 
-type ReadBody = oneshot::Sender<std::result::Result<Option<Bytes>, String>>;
-
 /// One plain request in flight.
 #[napi]
 pub struct RelayRequest {
     body: mpsc::Sender<BodyItem>,
     response: watch::Receiver<Option<Answer>>,
-    commands: mpsc::Sender<ReadBody>,
+    pump: mpsc::Sender<ThreadsafeFunction<Option<Buffer>>>,
+    credits: Arc<Semaphore>,
     abort: watch::Sender<bool>,
 }
 
@@ -623,17 +661,24 @@ impl RelayRequest {
         })
     }
 
-    /// The next chunk of the response body, or `null` at its end.
+    /// Receive the rest of the response body: `onBody(error, chunk)` is
+    /// called with each chunk and with `null` at its end.  Acknowledge each
+    /// chunk with `ackBody` once the consumer's socket took it; the relay is
+    /// read at most `BODY_WINDOW_CHUNKS` chunks ahead of that.  Call it once,
+    /// and only when the response head said the body had not ended.
     #[napi]
-    pub async fn read_body(&self) -> Result<Option<Buffer>> {
-        let (reply, chunk) = oneshot::channel();
-        if self.commands.send(reply).await.is_err() {
-            return Ok(None);
-        }
-        match chunk.await {
-            Ok(Ok(chunk)) => Ok(chunk.map(|chunk| Buffer::from(Vec::from(chunk)))),
-            Ok(Err(error)) => Err(failed(error)),
-            Err(_) => Ok(None),
+    pub fn pump_body(&self, on_body: ThreadsafeFunction<Option<Buffer>>) {
+        // Refused when called twice or when the request is over: dropping
+        // the callback is all there is to do.
+        let _ = self.pump.try_send(on_body);
+    }
+
+    /// The consumer took one delivered chunk: the relay may deliver another.
+    #[napi]
+    pub fn ack_body(&self) {
+        // Never more than the window, whatever the host calls.
+        if self.credits.available_permits() < BODY_WINDOW_CHUNKS {
+            self.credits.add_permits(1);
         }
     }
 }
