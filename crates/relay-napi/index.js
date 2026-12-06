@@ -81,19 +81,33 @@ class EmbeddedRelay {
       req.resume()
     }
     req.on('error', () => {})
+    // A write waiting for room in the relay's queue.  Node can still emit
+    // `end` (and, across a resume, `data`) while it waits, so whatever
+    // follows goes behind it: the relay sees the body in order.
+    let waiting = null
     req.on('data', (chunk) => {
       if (discard) return
       try {
-        if (request.tryWriteBody(chunk)) return
+        if (waiting === null && request.tryWriteBody(chunk)) return
       } catch {
         discard = true
         return
       }
       req.pause()
-      request.writeBody(chunk).then(() => req.resume(), drain)
+      const write = (waiting || Promise.resolve()).then(() => request.writeBody(chunk))
+      waiting = write
+      write.then(() => {
+        if (waiting !== write) return
+        waiting = null
+        req.resume()
+      }, drain)
     })
     req.once('end', () => {
-      if (!discard && !request.tryEndBody()) request.endBody().catch(() => {})
+      const end = () => {
+        if (!discard && !request.tryEndBody()) request.endBody().catch(() => {})
+      }
+      if (waiting === null) end()
+      else waiting.then(end, () => {})
     })
     try {
       const head = await request.response()
