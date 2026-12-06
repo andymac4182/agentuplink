@@ -12,10 +12,13 @@
 // `@agentuplink/client-napi`.  START_ON_COMMAND=1 holds the client back
 // until a `start` command, for the test of commands that arrive first.
 //
-// Commands, one per line on stdin: `start`, `status`, `stop`, and `quit`,
-// which is `app.quit()`: what the application menu, Cmd-Q or a log-out do.
-// End of input is `stop` first and a kill two seconds later, so a vanished
-// driver leaves nothing.
+// Commands, one per line on stdin: `start`, `status`, `stop`,
+// `reconnect-now` (what `powerMonitor`'s `resume` does), and `quit`, which
+// is `app.quit()`: what the application menu, Cmd-Q or a log-out do.  End
+// of input is `stop` first and a kill two seconds later, so a vanished
+// driver leaves nothing.  `stop`, `quit` and end of input all ask through
+// one guard: the utility process is asked to stop once, whichever came
+// first and however many follow.
 //
 // Exit codes: 0 the utility process exited 0 after an ordered stop; 4 it
 // exited otherwise; 5 the hard timeout; 6 the driver vanished; 7 another
@@ -24,7 +27,7 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const readline = require('node:readline')
-const { app, utilityProcess, BrowserWindow } = require('electron')
+const { app, utilityProcess, powerMonitor, BrowserWindow } = require('electron')
 
 const env = (name) => {
   const value = process.env[name]
@@ -75,13 +78,23 @@ function main() {
     finish(5)
   }, Number(env('HARD_TIMEOUT_MS')))
 
-  // Ask the client to stop in order, once, and bound the wait.  The utility
-  // process answers by exiting after `wait()` settles; `finish` runs then.
-  const stopInOrder = (boundMs) => {
-    if (stopRequested) return
+  // Ask the client to stop in order, once: every path that stops it -- the
+  // `stop` command, a quit, a vanished driver -- comes through here, so the
+  // utility process is asked once however many of them happen.  (The
+  // addon's `stop()` is idempotent as well; an application should not need
+  // that to be true.)  The utility process answers by exiting after
+  // `wait()` settles; `finish` runs then.
+  const stopInOrder = () => {
+    if (stopRequested || !child || childExited) return
     stopRequested = true
+    say({ type: 'stop_requested' })
     child.postMessage({ type: 'stop' })
-    setTimeout(() => {
+  }
+  // Bound the stop, once: the first bound asked for is the one that holds.
+  let stopBound = null
+  const boundStop = (boundMs) => {
+    if (stopBound !== null) return
+    stopBound = setTimeout(() => {
       if (childExited) return
       say({ type: 'stop_bound_exceeded', boundMs })
       child.kill()
@@ -96,7 +109,8 @@ function main() {
     if (!child || childExited) return
     event.preventDefault()
     say({ type: 'quit_held_for_stop' })
-    stopInOrder(QUIT_STOP_BOUND_MS)
+    stopInOrder()
+    boundStop(QUIT_STOP_BOUND_MS)
   })
 
   app.whenReady().then(() => {
@@ -136,9 +150,20 @@ function main() {
     // port, and nowhere else.
     child.on('message', (message) => say({ type: 'utility_message', message }))
     child.on('error', (type, location) => say({ type: 'utility_error', error: type, location }))
+    // The client's wait to reconnect is timed by a clock that, on macOS,
+    // does not advance while the machine sleeps: after a wake most of a
+    // long wait would still be ahead.  Tell it the network may be back.  It
+    // does nothing unless the client is in that wait.  (A renderer's
+    // `online` event, forwarded over IPC, is the other moment to do this.)
+    const reconnectNow = (reason) => {
+      if (!child || childExited || stopRequested) return
+      child.postMessage({ type: 'reconnect-now', reason })
+    }
+    powerMonitor.on('resume', () => reconnectNow('resume'))
     child.on('exit', (code) => {
       childExited = true
       clearTimeout(hardTimeout)
+      if (stopBound !== null) clearTimeout(stopBound)
       say({ type: 'utility_exit', code })
       finish(code === 0 ? 0 : 4)
     })
@@ -148,14 +173,16 @@ function main() {
       .on('line', (line) => {
         const command = line.trim()
         if (command === 'start') start()
-        else if (command === 'status' || command === 'stop') child.postMessage({ type: command })
+        else if (command === 'status') child.postMessage({ type: command })
+        else if (command === 'stop') stopInOrder()
+        else if (command === 'reconnect-now') reconnectNow('command')
         else if (command === 'quit') app.quit()
       })
       .on('close', () => {
         say({ type: 'driver_gone' })
-        child.postMessage({ type: 'stop' })
+        stopInOrder()
         setTimeout(() => {
-          child.kill()
+          if (!childExited) child.kill()
           finish(6)
         }, 2000)
       })

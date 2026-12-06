@@ -6,8 +6,9 @@
 // under `node_modules`.
 //
 // From the main process: {type: 'start', options}, {type: 'status'},
-// {type: 'stop'}.  To it: 'hello', 'loaded', 'started', 'event', 'status',
-// 'ended', 'failed'.
+// {type: 'stop'}, {type: 'reconnect-now'}.  To it: 'hello', 'loaded',
+// 'started', 'start_refused', 'event', 'status', 'reconnect_now', 'ended',
+// 'failed'.
 
 const port = process.parentPort
 const tell = (message) => port.postMessage(message)
@@ -41,14 +42,25 @@ const start = (options) => {
 port.on('message', ({ data }) => {
   try {
     if (data.type === 'start') {
-      if (client) throw new Error('the client is already started')
+      if (client) {
+        // A `Client` is single-use and this process runs one.  A second
+        // `start` -- a duplicated message, a retried handler -- is refused
+        // and said so; it must not take the running client down with it.
+        tell({ type: 'start_refused', reason: 'already_started' })
+        return
+      }
       start(data.options)
     } else if (data.type === 'status') {
       // Before `start`, and until the first snapshot exists, there is none.
       const status = client ? client.status() : null
       tell({ type: 'status', status: status === null ? null : JSON.parse(status) })
+    } else if (data.type === 'reconnect-now') {
+      // Cuts the wait to reconnect short; does nothing in any other state.
+      if (client) client.reconnectNow()
+      tell({ type: 'reconnect_now', reason: data.reason, started: client !== null })
     } else if (data.type === 'stop') {
       if (client) {
+        // Idempotent: a second `stop` is the same ordered stop.
         client.stop()
       } else {
         // Nothing was started: there is nothing to stop in order.

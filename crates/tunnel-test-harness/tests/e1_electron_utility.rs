@@ -607,10 +607,40 @@ async fn scenario(
         String::from_utf8_lossy(&answered)
     );
 
+    // A second `start` is refused and said so; it does not take the running
+    // client down (second E1 review, item 4).  `reconnect-now` -- what the
+    // fixture does on `powerMonitor`'s `resume` -- reaches the addon and,
+    // with a live session, does nothing.
+    electron.command("start").await;
+    let refused = electron.utility("start_refused").await;
+    assert_eq!(refused["reason"], "already_started", "{refused}");
+    electron.command("reconnect-now").await;
+    let woken = electron.utility("reconnect_now").await;
+    assert_eq!(woken["started"], true, "{woken}");
+    assert_eq!(woken["reason"], "command", "{woken}");
+    electron.command("status").await;
+    let status = electron.utility("status").await;
+    assert_eq!(status["status"]["state"], "ready", "{status}");
+    assert_eq!(status["status"]["sessions"], 1, "{status}");
+    assert_eq!(status["status"]["session"]["session_id"], session.as_str());
+    let (status, answered) = deployment.echo(b"after a second start").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&answered)
+    );
+
     // An ordered stop: the supervisor says so, the utility process exits 0,
-    // and Electron quits by itself with 0.
+    // and Electron quits by itself with 0.  Every way of asking goes through
+    // one guard in the fixture, so asking again -- `stop` twice, then a
+    // quit on top -- is still one ordered stop.
     match ending {
-        Ending::StopCommand => electron.command("stop").await,
+        Ending::StopCommand => {
+            electron.command("stop").await;
+            electron.command("stop").await;
+            electron.command("quit").await;
+        }
         Ending::Quit => {
             electron.command("quit").await;
             electron
@@ -633,6 +663,16 @@ async fn scenario(
         .await;
     assert_eq!(last["code"], 0, "{last}");
     assert_eq!(last["windows"], 0, "no window was ever created");
+    assert_eq!(
+        electron
+            .seen
+            .iter()
+            .filter(|line| line["type"] == "stop_requested")
+            .count(),
+        1,
+        "the utility process was asked to stop exactly once: {:#?}",
+        electron.seen
+    );
     let status = timeout(STEP, electron.child.wait())
         .await
         .expect("Electron exits in time")

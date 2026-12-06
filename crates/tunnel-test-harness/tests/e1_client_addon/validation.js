@@ -39,8 +39,7 @@ run(async () => {
       assert.ok(!message.includes(SECRET), `the value is not quoted: ${message}`)
     }
   }
-  // A string that is not a credential reaches the native check, which
-  // answers with its own code and never quotes it either.
+  // `reconnect` is a boolean or absent; nothing is coerced.
   for (const wrong of ['yes', 1, 0, null, {}]) {
     assert.ok(refused(`reconnect ${JSON.stringify(wrong)}`, options({ reconnect: wrong })).includes('reconnect'))
   }

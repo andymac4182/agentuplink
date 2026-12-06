@@ -22,7 +22,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -99,6 +99,10 @@ type Outcome = Option<std::result::Result<(), (&'static str, String)>>;
 #[napi]
 pub struct Client {
     stop: StopHandle,
+    /// Stop requests sent so far: `0`, `1` after `stop()`, `2` after
+    /// `abort()`.  The library reads a second request as "abandon the
+    /// stop", so `stop()` sends the first and only the first.
+    stop_requests: AtomicU8,
     reconnect_now: ReconnectNow,
     outcome: watch::Receiver<Outcome>,
     status: watch::Receiver<Option<watch::Receiver<SupervisorStatus>>>,
@@ -119,9 +123,19 @@ const JS_QUEUE_EVENTS: usize = 32;
 /// that is not taking them.  Past it, events are dropped and counted
 /// (`events_dropped` in the status snapshot): `status` events first, then
 /// the oldest, so the newest events -- the client's last state -- are the
-/// ones delivered when the thread is free again.
+/// ones delivered when the thread is free again.  The final `stopped` event
+/// is not among them: it has a slot of its own and is never dropped.
 #[napi]
 pub const EVENT_QUEUE_CAPACITY: u32 = (INBOX_EVENTS + BACKLOG_EVENTS + JS_QUEUE_EVENTS) as u32;
+
+/// The last things JavaScript is handed, which no queue may drop: the final
+/// `stopped` event and the end marker.
+const TAIL_EVENTS: usize = 2;
+
+/// The end marker's text: after it, no call of the host's callback follows.
+/// Not JSON, so no event can be mistaken for it; `index.js` consumes it and
+/// lets `wait()` settle.
+const END_OF_EVENTS: &str = "";
 
 /// How often a full JavaScript queue is tried again while events wait.
 const JS_QUEUE_RETRY: Duration = Duration::from_millis(10);
@@ -163,14 +177,22 @@ fn hold(backlog: &mut VecDeque<Queued>, event: Queued, dropped: &AtomicU64) {
 /// This task, not the supervisor, is what meets a full queue: it keeps
 /// taking the supervisor's events into its bounded backlog and tries the
 /// queue again on a timer.  It never blocks a thread.
+///
+/// **The tail is never dropped.**  The final `stopped` event and the end
+/// marker do not pass through the inbox, whose overflow drops the newest
+/// event; they arrive on `tail` once the supervisor has ended and are
+/// queued behind everything else, so they are the last two things
+/// JavaScript receives, in that order.
 async fn deliver(
     mut inbox: mpsc::Receiver<Queued>,
+    mut tail: mpsc::Receiver<Queued>,
     callback: EventCallback,
     dropped: Arc<AtomicU64>,
 ) {
-    let mut backlog: VecDeque<Queued> = VecDeque::with_capacity(BACKLOG_EVENTS);
+    let mut backlog: VecDeque<Queued> = VecDeque::with_capacity(BACKLOG_EVENTS + TAIL_EVENTS);
     let mut open = true;
-    while open || !backlog.is_empty() {
+    let mut tail_open = true;
+    while open || tail_open || !backlog.is_empty() {
         while let Some(next) = backlog.front() {
             match callback.call(
                 Ok(next.json.clone()),
@@ -189,6 +211,12 @@ async fn deliver(
                 Some(event) => hold(&mut backlog, event, &dropped),
                 None => open = false,
             },
+            // After the inbox, so behind every other event; and past the
+            // backlog's bound by at most these two, so neither is dropped.
+            received = tail.recv(), if !open && tail_open => match received {
+                Some(last) => backlog.push_back(last),
+                None => tail_open = false,
+            },
             // Only while events wait for room in JavaScript's queue.
             () = tokio::time::sleep(JS_QUEUE_RETRY), if !backlog.is_empty() => {}
         }
@@ -197,6 +225,8 @@ async fn deliver(
 
 struct Forward {
     events: mpsc::Sender<Queued>,
+    /// Where the final `stopped` event goes instead of `events`.
+    tail: mpsc::Sender<Queued>,
     dropped: Arc<AtomicU64>,
     status: watch::Sender<Option<watch::Receiver<SupervisorStatus>>>,
 }
@@ -212,6 +242,20 @@ impl Forward {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    /// The supervisor's last event: held apart from the queue that can
+    /// overflow, and delivered after everything in it.
+    fn send_last(&self, event: &Value) {
+        let queued = Queued {
+            json: event.to_string(),
+            rate: false,
+        };
+        // One `stopped` per supervisor and one slot kept for it: a second,
+        // which the library does not send, would be counted, not waited for.
+        if self.tail.try_send(queued).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Observer for Forward {
@@ -219,6 +263,7 @@ impl Observer for Forward {
         // Identifiers, phases, counters and codes only, as the library
         // provides them.
         let rate = matches!(event, Event::Status(_));
+        let last = matches!(event, Event::Stopped { .. });
         let event = match event {
             Event::RenewalRecovered { recovery } => {
                 json!({"type": "renewal_recovered", "recovery": recovery})
@@ -284,7 +329,11 @@ impl Observer for Forward {
                 "type": "stopped", "failurePolicy": failure_policy, "request": request.name(),
             }),
         };
-        self.send(&event, rate);
+        if last {
+            self.send_last(&event);
+        } else {
+            self.send(&event, rate);
+        }
     }
 
     fn status_channel(&mut self, status: watch::Receiver<SupervisorStatus>) {
@@ -315,9 +364,13 @@ pub fn start_client(options: ClientOptions, on_event: EventCallback) -> Result<C
     let (status_slot, status) = watch::channel(None);
     let events_dropped = Arc::new(AtomicU64::new(0));
     let (events, inbox) = mpsc::channel(INBOX_EVENTS);
-    let delivery = spawn(deliver(inbox, on_event, Arc::clone(&events_dropped)));
+    // One slot for `stopped` and one for the end marker.
+    let (tail, last) = mpsc::channel(TAIL_EVENTS);
+    let end = tail.clone();
+    let delivery = spawn(deliver(inbox, last, on_event, Arc::clone(&events_dropped)));
     let mut forward = Forward {
         events,
+        tail,
         dropped: Arc::clone(&events_dropped),
         status: status_slot,
     };
@@ -351,14 +404,22 @@ pub fn start_client(options: ClientOptions, on_event: EventCallback) -> Result<C
     spawn(async move {
         let _held = held;
         let result = supervisor::run(options, &mut stops, &mut forward).await;
-        // Hand the last events -- the final `stopped` among them -- to
-        // JavaScript before `wait()` settles.
+        // Hand the last events to JavaScript before `wait()` settles: what
+        // is queued, then the final `stopped` if the stop was in order,
+        // then the end marker `index.js` waits for.  `forward` may have
+        // used one of the tail's two slots, so this cannot find it full.
+        let _ = end.try_send(Queued {
+            json: END_OF_EVENTS.to_owned(),
+            rate: false,
+        });
+        drop(end);
         drop(forward);
         let _ = delivery.await;
         ended.send_replace(Some(result.map_err(|error| (error.code(), error.message))));
     });
     Ok(Client {
         stop,
+        stop_requests: AtomicU8::new(0),
         reconnect_now,
         outcome,
         status,
@@ -368,10 +429,29 @@ pub fn start_client(options: ClientOptions, on_event: EventCallback) -> Result<C
 
 #[napi]
 impl Client {
-    /// Ask the client to stop in order.  A second call abandons the drain.
+    /// Ask the client to stop in order.  Idempotent: only the first call
+    /// asks, so two callers reacting to the same quit are one ordered stop.
     #[napi]
     pub fn stop(&self) {
-        self.stop.request();
+        if self
+            .stop_requests
+            .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.stop.request();
+        }
+    }
+
+    /// Stop without waiting for what an ordered stop waits for: a connect
+    /// attempt in flight or a live session's drain is abandoned, and the
+    /// client ends `CANCELLED`.  Idempotent, and valid after `stop()`.
+    #[napi]
+    pub fn abort(&self) {
+        // The library's rule: the first request stops in order, the second
+        // abandons the bounded wait that stop is in.
+        for _ in self.stop_requests.swap(2, Ordering::Relaxed)..2 {
+            self.stop.request();
+        }
     }
 
     /// End the wait before the next connect attempt, if the client is in
