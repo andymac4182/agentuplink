@@ -935,7 +935,7 @@ pub fn device_router_with_peer_and_barrier(
     peer: Option<Arc<PeerRuntime>>,
     control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
 ) -> Router {
-    device_router_with_key_proof(handle, catalog, limits, peer, control_attach_barrier, None)
+    device_routes(handle, catalog, limits, peer, control_attach_barrier, None)
 }
 
 /// Build device routes that also accept key proof in protocol (task row
@@ -945,12 +945,57 @@ pub fn device_router_with_peer_and_barrier(
 /// subprotocol and only after its proof verifies.  `None` reproduces
 /// `device_router_with_peer_and_barrier` exactly.
 ///
-/// With a key proof configured, `limits.max_control_bytes` must be at least
-/// `tunnel_protocol::device_proof::MAX_DEVICE_PROOF_MESSAGE_BYTES`: the
-/// control socket's message limit is fixed at the upgrade and also bounds
-/// the proof, so a smaller limit drops proofs that large.  An embedded start
-/// refuses such limits; this function cannot, as it returns no error.
+/// # Errors
+/// [`RelayError::Config`] when a key proof is configured and
+/// `limits.max_control_bytes` is below
+/// `tunnel_protocol::device_proof::MAX_DEVICE_PROOF_MESSAGE_BYTES` (task row
+/// E1-24).  The control socket's message limit is fixed at the upgrade and
+/// also bounds the proof, so such a router would drop every proof that
+/// large.  An embedded start applies the same rule before it spawns
+/// anything.
 pub fn device_router_with_key_proof(
+    handle: RelayHandle,
+    catalog: Option<SharedCatalog>,
+    limits: RelayLimits,
+    peer: Option<Arc<PeerRuntime>>,
+    control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
+    device_key_proof: Option<DeviceKeyProofConfig>,
+) -> Result<Router, RelayError> {
+    if device_key_proof.is_some() {
+        require_key_proof_control_limit(&limits)?;
+    }
+    Ok(device_routes(
+        handle,
+        catalog,
+        limits,
+        peer,
+        control_attach_barrier,
+        device_key_proof,
+    ))
+}
+
+/// Refuse a control message limit too small to read a device key proof.
+///
+/// The one rule both the embedded start and
+/// [`device_router_with_key_proof`] apply.  The limit is refused rather than
+/// widened for the proof: a wider limit would stay in force for every
+/// control message after it.
+///
+/// # Errors
+/// [`RelayError::Config`] naming the bound and the configured value.
+pub(crate) fn require_key_proof_control_limit(limits: &RelayLimits) -> Result<(), RelayError> {
+    let needed = tunnel_protocol::device_proof::MAX_DEVICE_PROOF_MESSAGE_BYTES;
+    if limits.max_control_bytes < needed {
+        return Err(RelayError::Config(format!(
+            "a relay that accepts device key proofs needs max_control_bytes of at least \
+             {needed} (it is {}): a device key proof may be that large",
+            limits.max_control_bytes
+        )));
+    }
+    Ok(())
+}
+
+fn device_routes(
     handle: RelayHandle,
     catalog: Option<SharedCatalog>,
     limits: RelayLimits,

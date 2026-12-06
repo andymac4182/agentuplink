@@ -225,7 +225,8 @@ impl SplitIngress {
             Some(Arc::clone(&fixture.runtime)),
             None,
             Some(device.config.clone()),
-        );
+        )
+        .expect("the default limits can read a key proof");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
         tokio::spawn(async move {

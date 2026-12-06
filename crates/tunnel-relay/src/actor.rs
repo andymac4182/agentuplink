@@ -19645,16 +19645,9 @@ impl Relay {
             // relay must read.  Refuse it here rather than widen the limit
             // for the proof: a wider limit would stay in force for every
             // control message after the proof.
-            if options.limits.max_control_bytes
-                < tunnel_protocol::device_proof::MAX_DEVICE_PROOF_MESSAGE_BYTES
-            {
-                return Err(RelayError::Config(format!(
-                    "an embedded relay needs max_control_bytes of at least {} (it is {}): \
-                     a device key proof may be that large",
-                    tunnel_protocol::device_proof::MAX_DEVICE_PROOF_MESSAGE_BYTES,
-                    options.limits.max_control_bytes
-                )));
-            }
+            // The router constructor applies the same rule; it is applied
+            // here first so nothing has been spawned when it refuses.
+            http::require_key_proof_control_limit(&options.limits)?;
             // E1-12: the router sees paths with the prefix stripped, so the
             // resource identifiers it publishes need it put back.
             if let Some(prefix) = &embedded.path_prefix {
@@ -19794,7 +19787,7 @@ impl Relay {
             peer_runtime.clone(),
             listener_options.device_control_attach_barrier.clone(),
             device_key_proof,
-        );
+        )?;
         let (consumer_task, device_task, embedded) = match listeners {
             PublicListeners::Sockets {
                 consumer_listener,

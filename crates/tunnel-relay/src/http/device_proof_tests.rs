@@ -518,6 +518,54 @@ fn oidc() -> Arc<OidcVerifier> {
     Arc::new(OidcVerifier::new(config).expect("verifier"))
 }
 
+/// Task row E1-24.  The control socket's message limit is fixed at the
+/// upgrade and also bounds the proof, so a router that accepts key proofs
+/// under a limit below the proof bound would drop every proof that large.
+/// The constructor refuses it, as the embedded start does; without a key
+/// proof the same limit is nobody's business but the operator's.
+#[tokio::test]
+async fn a_key_proof_router_refuses_a_control_limit_too_small_for_a_proof() {
+    use tunnel_protocol::device_proof::MAX_DEVICE_PROOF_MESSAGE_BYTES;
+
+    let build = |max_control_bytes: usize, key_proof: bool| {
+        let limits = RelayLimits {
+            max_control_bytes,
+            ..RelayLimits::default()
+        };
+        let handle = RelayHandle::spawn(RelayOptions::new(oidc()), Arc::new(MemoryCatalog::new()));
+        crate::http::device_router_with_key_proof(
+            handle,
+            None,
+            limits,
+            None,
+            None,
+            key_proof.then(|| Authority::new().config()),
+        )
+    };
+
+    let Err(error) = build(MAX_DEVICE_PROOF_MESSAGE_BYTES - 1, true) else {
+        panic!("a router that cannot read a full key proof was built");
+    };
+    assert!(
+        matches!(error, crate::RelayError::Config(_)),
+        "a configuration error: {error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("max_control_bytes"), "{message}");
+    assert!(
+        message.contains(&MAX_DEVICE_PROOF_MESSAGE_BYTES.to_string()),
+        "{message}"
+    );
+    assert!(
+        message.contains(&(MAX_DEVICE_PROOF_MESSAGE_BYTES - 1).to_string()),
+        "{message}"
+    );
+
+    // The bound itself is enough, and the rule is about key proofs only.
+    assert!(build(MAX_DEVICE_PROOF_MESSAGE_BYTES, true).is_ok());
+    assert!(build(MAX_DEVICE_PROOF_MESSAGE_BYTES - 1, false).is_ok());
+}
+
 /// Start a relay whose device router has no TLS identity to offer.
 /// `key_proof` decides whether the profile is configured; `tls_identity`
 /// stands in for the mTLS listener's extension on the unchanged path.
@@ -578,7 +626,8 @@ async fn start_with(key_proof: bool, tls_identity: bool, limits: RelayLimits) ->
         None,
         None,
         key_proof.then(|| authority.config()),
-    );
+    )
+    .expect("the test limits can read a key proof");
     if tls_identity {
         router = router.layer(Extension(
             tunnel_transport::leaf_identity_from_der(device.der.as_ref()).expect("leaf identity"),
