@@ -54,6 +54,7 @@ use tunnel_protocol::{
 use url::Url;
 
 mod candidate_redial;
+pub(crate) use candidate_redial::max_dials as max_candidate_dials;
 mod forget_barriers;
 #[path = "m2_http.rs"]
 mod m2_http;

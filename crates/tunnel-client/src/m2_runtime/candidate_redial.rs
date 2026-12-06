@@ -118,6 +118,30 @@ pub(super) fn decide(
     }
 }
 
+/// The most dials one attempt can make with this deadline budget: the first
+/// dial and every redial [`decide`] could grant if each dial were refused
+/// at once and each wait were the shortest its jitter allows.  No run makes
+/// more; most make fewer.  `1 + MAX_REDIALS` once the budget is long enough.
+pub(crate) fn max_dials(attempt_budget: Duration) -> u32 {
+    let budget = redial_budget(attempt_budget);
+    let mut elapsed = Duration::ZERO;
+    let mut redials = 0_u32;
+    while let Decision::Redial(wait) = decide(
+        redials,
+        UpgradeRefusal {
+            status: 503,
+            retry_after_ms: None,
+        },
+        elapsed,
+        budget,
+        0,
+    ) {
+        elapsed += wait;
+        redials += 1;
+    }
+    1 + redials
+}
+
 /// The longest any redial of one attempt may run, given the attempt's
 /// deadline budget: the sooner of that and the ticket's lifetime.
 pub(super) fn redial_budget(attempt_budget: Duration) -> Duration {
@@ -180,6 +204,22 @@ mod tests {
         status: 503,
         retry_after_ms: None,
     };
+
+    /// The dial bound a deployment can rely on: thirteen once the budget
+    /// covers twelve shortest waits, fewer under a short attempt deadline,
+    /// and never fewer than the one dial every attempt makes.  With the
+    /// production fixture's 2 s attempt deadline it is seven.
+    #[test]
+    fn the_dial_bound_follows_the_attempt_budget() {
+        assert_eq!(max_dials(Duration::ZERO), 1);
+        assert_eq!(max_dials(MIN_DIAL), 1);
+        assert_eq!(max_dials(Duration::from_millis(300)), 2);
+        assert_eq!(max_dials(Duration::from_secs(2)), 7);
+        assert_eq!(max_dials(Duration::from_millis(1_999)), 6);
+        assert_eq!(max_dials(Duration::from_secs(10)), 1 + MAX_REDIALS);
+        // The ticket's lifetime caps the budget, so a longer deadline adds none.
+        assert_eq!(max_dials(Duration::from_secs(600)), 1 + MAX_REDIALS);
+    }
 
     /// Task row E1-34 (third review, 6).  A redial is granted only if the
     /// wait leaves [`MIN_DIAL`] before the budget ends.  It was granted

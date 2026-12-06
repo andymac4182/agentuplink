@@ -81,6 +81,20 @@ pub use config::{
 };
 pub use credentials::{CsrOutput, ImportedCredential};
 pub use device_liveness::DEVICE_SOCKET_RECEIVE_TIMEOUT;
+
+/// The most data sockets the connector dials for one rotation or recovery
+/// attempt whose `ROTATE_PREPARE` leaves `attempt_budget` (task row E1-34).
+///
+/// A candidate refused `429` or `503` before the upgrade is dialled again
+/// with the same ticket, so one attempt can open more than one socket.  The
+/// count is bounded by the attempt's deadline and the ticket's lifetime:
+/// thirteen at most, and seven under a two-second attempt deadline.  A load
+/// balancer, a socket limit or an acceptance gate that reasons about
+/// "sockets per attempt" should use this bound and not one.
+#[must_use]
+pub fn max_candidate_dials(attempt_budget: std::time::Duration) -> u32 {
+    m2_runtime::max_candidate_dials(attempt_budget)
+}
 pub use tokio_util::sync::CancellationToken as ConnectCancellation;
 
 /// Every process exit status `tunnel-client` can produce to report a
