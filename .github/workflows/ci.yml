@@ -808,6 +808,6 @@ jobs:
           cargo +1.95.0 build --locked -p relay-napi --features bench
           cd crates/relay-napi
           RELAY_NAPI_TEST_BINARY="$GITHUB_WORKSPACE/target/debug/librelay_napi.so" \
-            node --test --test-timeout 60000 test/ | tee "$RUNNER_TEMP/relay-addon-node.log"
+            node --test --test-timeout 60000 "test/*.test.js" | tee "$RUNNER_TEMP/relay-addon-node.log"
           grep -E "^(ℹ|#) pass [1-9][0-9]*$" "$RUNNER_TEMP/relay-addon-node.log"
           grep -E "^(ℹ|#) fail 0$" "$RUNNER_TEMP/relay-addon-node.log"

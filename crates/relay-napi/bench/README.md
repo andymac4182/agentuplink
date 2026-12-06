@@ -24,7 +24,7 @@ The shipped `index.js` loads only the library beside it, so `test/support/addon.
 ```sh
 cd crates/relay-napi
 RELAY_NAPI_TEST_BINARY=${CARGO_TARGET_DIR:-../../target}/release/librelay_napi.dylib \
-  node --test --test-timeout 60000 test/
+  node --test --test-timeout 60000 "test/*.test.js"
 ```
 
 ## Reading the output
