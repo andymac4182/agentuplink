@@ -47,6 +47,21 @@
 //! session, keep the supervisor running, and reconnect by itself to a fresh
 //! session once the cut is released.
 //!
+//! **Sockets per attempt (E1-34).**  The ingress that cannot reach the owner
+//! is unready and answers the candidate's upgrade `503 CLUSTER_UNREADY`,
+//! and since E1-34 the connector dials such a candidate again inside the
+//! same attempt.  One attempt is therefore one *or more* sockets, bounded by
+//! [`tunnel_client::max_candidate_dials`] of its deadline (seven under this
+//! fixture's two-second attempt deadline).  The owner's own device listener
+//! stays ready during the cut -- only traffic *to* its peer endpoint is
+//! dropped -- so a candidate routed there attaches at once and the cut is
+//! not held at all.  The cluster's default fanout schedule returns to the
+//! owner on its eighth socket, which no episode reached at one socket per
+//! attempt; the redials reach it.  So these gates bind their own schedule
+//! ([`held_cut_fanout_schedule`]): the owner first, for the control socket,
+//! then only the two ingresses for more sockets than an episode can dial,
+//! and they check that no candidate socket was routed to the owner.
+//!
 //! Every wait below is bounded by a named constant and ends on an observed
 //! condition; the only clock that decides anything is the product's own.
 
@@ -121,6 +136,57 @@ const RECONNECT_QUIET_WINDOW: Duration = Duration::from_millis(1_500);
 /// `tunnel-client`'s published exit status for a retryable transport or
 /// session failure.
 const RETRYABLE_EXIT_CODE: i32 = 4;
+
+/// The most sockets one recovery attempt can dial whatever its deadline: the
+/// ticket's lifetime bounds the redials.
+fn attempt_dial_ceiling() -> u64 {
+    u64::from(tunnel_client::max_candidate_dials(Duration::from_millis(
+        tunnel_protocol::rotation::ATTACHMENT_TICKET_TTL_MS,
+    )))
+}
+
+/// The most sockets an attempt with this start and deadline can dial.
+fn attempt_dial_bound(start_ms: u64, deadline_ms: u64) -> u64 {
+    u64::from(tunnel_client::max_candidate_dials(Duration::from_millis(
+        deadline_ms.saturating_sub(start_ms),
+    )))
+}
+
+/// The device fanout schedule of a held-cut episode: the owner for the
+/// control socket, then the two non-owner ingresses in turn for the data
+/// socket and every candidate an episode can dial at the protocol's bound
+/// (three attempts of [`attempt_dial_ceiling`] sockets).  The schedule
+/// repeats after that, which [`candidate_sockets_routed_to_owner`] would
+/// report.
+fn held_cut_fanout_schedule() -> Vec<&'static str> {
+    let after_control = 1 + u64::from(MAX_RECOVERY_ATTEMPTS) * attempt_dial_ceiling();
+    let mut schedule = vec![OWNER_NODE];
+    schedule.extend((0..after_control).map(|index| {
+        if index % 2 == 0 {
+            "relay-b"
+        } else {
+            CONSUMER_INGRESS_NODE
+        }
+    }));
+    schedule
+}
+
+/// Of the sockets accepted after control and data, how many the fanout sent
+/// to the owner's own device listener.  Such a candidate needs no peer path
+/// and attaches although the cut is held: the episode would be measuring
+/// the fixture's schedule, not a held cut.
+fn candidate_sockets_routed_to_owner(cluster: &ProductionCluster) -> Result<u64> {
+    let owner = cluster
+        .relay(OWNER_NODE)?
+        .running
+        .as_ref()
+        .map(|running| running.device_addr)
+        .ok_or_else(|| HarnessError::InvalidInput("the owner has no device listener".into()))?;
+    let accepted = cluster.device_fanout.diagnostics().accepted;
+    Ok((2..accepted)
+        .filter(|index| cluster.device_fanout.target_for_accept_index(*index) == owner)
+        .count() as u64)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Mode {
@@ -223,6 +289,9 @@ pub struct HeldCutEpisodeEvidence {
     pub records_acknowledged: u64,
     pub fanout_accepted: u64,
     pub fanout_accepted_after_quiet_window: u64,
+    /// Sockets after control and data that the fanout sent to the owner's
+    /// own listener: none in a held cut.
+    pub candidate_sockets_routed_to_owner: u64,
     pub cli_pid_stable: bool,
     pub cleanup_joined: bool,
     pub elapsed_ms: u64,
@@ -233,7 +302,7 @@ impl HeldCutEpisodeEvidence {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "scope={} relays={} data_via_non_owner={} consumer_via_non_owner={} cut_stream_ended_explicitly={:?} cursors_before={:?} cursors_after={:?} across_cut_unacked_at_loss={:?} across_cut_completed={:?} across_cut_cursors_after={:?} session={} epoch={} stream={} fault_generation={} detection_ms={} cut_held_ms={} cut_released={} attempts={:?} attempt_starts_ms={:?} attempt_deadlines_ms={:?} episode_deadline_ms={:?} unattached_window_ms={} never_attached={} outcome={} recovered_attempt={:?} recovered_generation={:?} reset_reason={:?} same_control={} stream_survived={} exit_code={:?} failure_code={:?} failure_retryable={:?} failure_detail={:?} exit_after_first_attempt_ms={:?} owner_terminal_reason={:?} owner_released={} in_flight_failed_explicitly={:?} pre_dispatch={} post_dispatch={} records_acknowledged={} fanout_accepted={} fanout_accepted_after_quiet={} pid_stable={} cleanup_joined={} elapsed_ms={}",
+            "scope={} relays={} data_via_non_owner={} consumer_via_non_owner={} cut_stream_ended_explicitly={:?} cursors_before={:?} cursors_after={:?} across_cut_unacked_at_loss={:?} across_cut_completed={:?} across_cut_cursors_after={:?} session={} epoch={} stream={} fault_generation={} detection_ms={} cut_held_ms={} cut_released={} attempts={:?} attempt_starts_ms={:?} attempt_deadlines_ms={:?} episode_deadline_ms={:?} unattached_window_ms={} never_attached={} outcome={} recovered_attempt={:?} recovered_generation={:?} reset_reason={:?} same_control={} stream_survived={} exit_code={:?} failure_code={:?} failure_retryable={:?} failure_detail={:?} exit_after_first_attempt_ms={:?} owner_terminal_reason={:?} owner_released={} in_flight_failed_explicitly={:?} pre_dispatch={} post_dispatch={} records_acknowledged={} fanout_accepted={} fanout_accepted_after_quiet={} candidates_routed_to_owner={} pid_stable={} cleanup_joined={} elapsed_ms={}",
             self.scope,
             self.relay_count,
             self.data_route_through_non_owner,
@@ -276,6 +345,7 @@ impl HeldCutEpisodeEvidence {
             self.records_acknowledged,
             self.fanout_accepted,
             self.fanout_accepted_after_quiet_window,
+            self.candidate_sockets_routed_to_owner,
             self.cli_pid_stable,
             self.cleanup_joined,
             self.elapsed_ms,
@@ -388,13 +458,37 @@ pub fn validate_held_cut_episode_evidence(evidence: &HeldCutEpisodeEvidence) -> 
             }
         }
     }
-    if evidence.fanout_accepted != 2 + count as u64
+    if evidence.candidate_sockets_routed_to_owner != 0 {
+        return Err(refused(
+            scope,
+            format!(
+                "the fanout routed {} candidate sockets to the owner's own listener, which needs no peer path: not a held cut",
+                evidence.candidate_sockets_routed_to_owner
+            ),
+        ));
+    }
+    // No reconnect storm and no unbounded redial: control, data, and for
+    // each attempt at least its one dial and at most the redials its own
+    // deadline allows (a candidate refused `503` before the upgrade is
+    // dialled again inside the attempt, E1-34).  Nothing after the outcome.
+    let fewest = 2 + count as u64;
+    let most = 2
+        + (0..count)
+            .map(|index| {
+                attempt_dial_bound(
+                    evidence.attempt_starts_ms[index],
+                    evidence.attempt_deadlines_ms[index],
+                )
+            })
+            .sum::<u64>();
+    if evidence.fanout_accepted < fewest
+        || evidence.fanout_accepted > most
         || evidence.fanout_accepted_after_quiet_window != evidence.fanout_accepted
     {
         return Err(refused(
             scope,
             format!(
-                "the fanout accepted {} sockets ({} after the quiet window) for {count} attempts; expected control, data and one per attempt",
+                "the fanout accepted {} sockets ({} after the quiet window) for {count} attempts; expected control, data and between {fewest} and {most} in all: one dial per attempt and no more redials than each attempt's deadline allows",
                 evidence.fanout_accepted, evidence.fanout_accepted_after_quiet_window
             ),
         ));
@@ -1036,6 +1130,7 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<HeldCutEpisodeEviden
         records_acknowledged,
         fanout_accepted: 0,
         fanout_accepted_after_quiet_window: 0,
+        candidate_sockets_routed_to_owner: 0,
         cli_pid_stable: false,
         cleanup_joined: false,
         elapsed_ms: 0,
@@ -1310,10 +1405,11 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<HeldCutEpisodeEviden
     evidence.attempt_deadlines_ms = recovery.attempt_deadlines_ms;
     evidence.episode_deadline_ms = recovery.episode_deadline_ms;
     evidence.failed_candidates_never_attached = never_attached;
-    // No reconnect storm: control, data and one socket per attempt.
+    // No reconnect storm: control, data and each attempt's bounded dials.
     evidence.fanout_accepted = cluster.device_fanout.diagnostics().accepted;
     sleep(RECONNECT_QUIET_WINDOW).await;
     evidence.fanout_accepted_after_quiet_window = cluster.device_fanout.diagnostics().accepted;
+    evidence.candidate_sockets_routed_to_owner = candidate_sockets_routed_to_owner(cluster)?;
     evidence.cli_pid_stable = process.id().is_none_or(|pid| Some(pid) == process_pid);
     evidence.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(evidence)
@@ -1411,6 +1507,11 @@ pub struct HeldCutEmbeddedEvidence {
     /// The supervisor's task had not returned when the session ended.
     pub supervisor_running_after_end: Option<bool>,
     pub reconnected_session_id: Option<String>,
+    /// Sockets the fanout accepted after control and data, up to the
+    /// episode's outcome and before any reconnect: the candidates' dials.
+    pub candidate_sockets: u64,
+    /// How many of those it sent to the owner's own listener.
+    pub candidate_sockets_routed_to_owner: u64,
     pub records_acknowledged: u64,
     /// Application dispatches summed over every relay.
     pub dispatches_before: u64,
@@ -1425,7 +1526,7 @@ impl HeldCutEmbeddedEvidence {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "scope={} resilience=unattended data_via_non_owner={} first_session={} initial_generation={} attempts={:?} cut_released_after_attempt={} outcome={} recovered_generation={:?} reset_reason={:?} disconnected_events={} disconnected_code={:?} disconnected_first_session={:?} end_after_first_attempt_ms={:?} supervisor_running_after_end={:?} reconnected_session={:?} records_acknowledged={} dispatches_before={} dispatches_after={} stopped_in_order={} events_dropped={} elapsed_ms={}",
+            "scope={} resilience=unattended data_via_non_owner={} first_session={} initial_generation={} attempts={:?} cut_released_after_attempt={} outcome={} recovered_generation={:?} reset_reason={:?} disconnected_events={} disconnected_code={:?} disconnected_first_session={:?} end_after_first_attempt_ms={:?} supervisor_running_after_end={:?} reconnected_session={:?} candidate_sockets={} candidates_routed_to_owner={} records_acknowledged={} dispatches_before={} dispatches_after={} stopped_in_order={} events_dropped={} elapsed_ms={}",
             self.scope,
             self.data_route_through_non_owner,
             self.first_session_id,
@@ -1441,6 +1542,8 @@ impl HeldCutEmbeddedEvidence {
             self.end_after_first_attempt_ms,
             self.supervisor_running_after_end,
             self.reconnected_session_id,
+            self.candidate_sockets,
+            self.candidate_sockets_routed_to_owner,
             self.records_acknowledged,
             self.dispatches_before,
             self.dispatches_after,
@@ -1476,6 +1579,15 @@ pub fn validate_held_cut_embedded_evidence(evidence: &HeldCutEmbeddedEvidence) -
                 && evidence.attempts == (1..=count as u64).collect::<Vec<_>>(),
         ),
         ("no observer event dropped", evidence.events_dropped == 0),
+        (
+            "no candidate socket routed to the owner's own listener",
+            evidence.candidate_sockets_routed_to_owner == 0,
+        ),
+        (
+            "at least one candidate socket per attempt and no more than the redial bound",
+            evidence.candidate_sockets >= count as u64
+                && evidence.candidate_sockets <= count as u64 * attempt_dial_ceiling(),
+        ),
         ("one pre-fault dispatch", evidence.dispatches_before == 1),
         (
             "exactly one dispatch after the episode",
@@ -1788,6 +1900,8 @@ async fn run_embedded_episode(
             end_after_first_attempt_ms: None,
             supervisor_running_after_end: None,
             reconnected_session_id: None,
+            candidate_sockets: 0,
+            candidate_sockets_routed_to_owner: 0,
             records_acknowledged,
             dispatches_before,
             dispatches_after: dispatches_before,
@@ -1817,6 +1931,20 @@ async fn run_embedded_episode(
                             cluster.set_peer_path_drop(OWNER_NODE, false)?;
                             released = true;
                         }
+                    }
+                    if held
+                        && phase == "active"
+                        && generation.is_some_and(|generation| generation > initial_generation)
+                    {
+                        // Named, so that it is not a timeout: nothing can
+                        // reach the owner across a held cut.
+                        return Err(refused(
+                            scope,
+                            format!(
+                                "the session recovered while the cut was held; the fanout routed {} candidate sockets to the owner's own listener",
+                                candidate_sockets_routed_to_owner(cluster)?
+                            ),
+                        ));
                     }
                     if !held
                         && released
@@ -1854,6 +1982,13 @@ async fn run_embedded_episode(
                 }
             }
         }
+        // The candidates' sockets, before a reconnect adds its own.
+        evidence.candidate_sockets = cluster
+            .device_fanout
+            .diagnostics()
+            .accepted
+            .saturating_sub(2);
+        evidence.candidate_sockets_routed_to_owner = candidate_sockets_routed_to_owner(cluster)?;
         if held {
             // The budget is spent and the session has ended retryable.  An
             // unattended host is not told to give up: release the path and
@@ -1933,7 +2068,13 @@ async fn run_embedded_episode_on_fresh_cluster(held: bool) -> Result<HeldCutEmbe
             return Err(error);
         }
     };
-    let episode = run_embedded_episode(&mut cluster, &harness, held).await;
+    let episode = match cluster
+        .rebind_device_fanout(&held_cut_fanout_schedule())
+        .await
+    {
+        Ok(()) => run_embedded_episode(&mut cluster, &harness, held).await,
+        Err(error) => Err(error),
+    };
     let cleanup_deadline = Instant::now() + CLEANUP_TIMEOUT;
     let cluster_cleanup = shutdown_cluster(cluster, cleanup_deadline).await;
     let harness_cleanup = harness.shutdown().await;
@@ -2843,7 +2984,13 @@ async fn run_episode_on_fresh_cluster(mode: Mode) -> Result<HeldCutEpisodeEviden
             return Err(error);
         }
     };
-    let episode = run_episode(&mut cluster, &harness, mode).await;
+    let episode = match cluster
+        .rebind_device_fanout(&held_cut_fanout_schedule())
+        .await
+    {
+        Ok(()) => run_episode(&mut cluster, &harness, mode).await,
+        Err(error) => Err(error),
+    };
     let cleanup_deadline = Instant::now() + CLEANUP_TIMEOUT;
     let cluster_cleanup = shutdown_cluster(cluster, cleanup_deadline).await;
     let harness_cleanup = harness.shutdown().await;
@@ -2931,6 +3078,7 @@ mod tests {
             records_acknowledged: 4,
             fanout_accepted: 5,
             fanout_accepted_after_quiet_window: 5,
+            candidate_sockets_routed_to_owner: 0,
             cli_pid_stable: true,
             cleanup_joined: true,
             elapsed_ms: 40_000,
@@ -3194,6 +3342,8 @@ mod tests {
             end_after_first_attempt_ms: None,
             supervisor_running_after_end: None,
             reconnected_session_id: None,
+            candidate_sockets: 4,
+            candidate_sockets_routed_to_owner: 0,
             records_acknowledged: 2,
             dispatches_before: 1,
             dispatches_after: 2,
@@ -3287,6 +3437,89 @@ mod tests {
         let mut attached = released();
         attached.failed_candidates_never_attached = false;
         assert!(refusal(&attached).contains("never attached"));
+    }
+
+    /// E1-34 made one attempt one or more sockets: a candidate refused
+    /// `503` before the upgrade is dialled again inside its attempt.  The
+    /// socket count is still bounded on both sides -- by one dial for each
+    /// attempt, and by the redials each attempt's own deadline allows --
+    /// nothing may follow the outcome, and no candidate may have been routed
+    /// to the owner's own listener.
+    #[test]
+    fn the_socket_count_is_bounded_by_each_attempts_redials() {
+        // The fixtures' attempt deadlines are 2 s (start to deadline).
+        let per_attempt = attempt_dial_bound(100_000, 102_000);
+        assert_eq!(per_attempt, 7, "the bound under a two-second deadline");
+        assert_eq!(attempt_dial_ceiling(), 13);
+        for base in [released(), held()] {
+            let attempts = base.attempts.len() as u64;
+            for accepted in [2 + attempts, 2 + attempts + 4, 2 + attempts * per_attempt] {
+                let mut evidence = base.clone();
+                evidence.fanout_accepted = accepted;
+                evidence.fanout_accepted_after_quiet_window = accepted;
+                validate_held_cut_episode_evidence(&evidence).expect("inside the bound");
+            }
+            for accepted in [2, 2 + attempts - 1, 2 + attempts * per_attempt + 1, 100] {
+                let mut evidence = base.clone();
+                evidence.fanout_accepted = accepted;
+                evidence.fanout_accepted_after_quiet_window = accepted;
+                assert!(
+                    refusal(&evidence).contains("the fanout accepted"),
+                    "{accepted} sockets for {attempts} attempts"
+                );
+            }
+            // A socket after the outcome is a reconnect, inside the bound or not.
+            let mut late = base.clone();
+            late.fanout_accepted = 2 + attempts + 1;
+            late.fanout_accepted_after_quiet_window = 2 + attempts + 2;
+            assert!(refusal(&late).contains("the fanout accepted"));
+            // A shorter attempt deadline allows fewer.
+            let mut short = base.clone();
+            for (start, deadline) in short
+                .attempt_starts_ms
+                .iter()
+                .zip(short.attempt_deadlines_ms.iter_mut())
+            {
+                *deadline = start + 300;
+            }
+            short.fanout_accepted = 2 + attempts * 2 + 1;
+            short.fanout_accepted_after_quiet_window = short.fanout_accepted;
+            assert!(refusal(&short).contains("the fanout accepted"));
+            let mut to_owner = base.clone();
+            to_owner.candidate_sockets_routed_to_owner = 1;
+            assert!(refusal(&to_owner).contains("owner's own listener"));
+        }
+        for base in [embedded_released(), embedded_held()] {
+            let attempts = base.attempts.len() as u64;
+            for (sockets, to_owner, expected) in [
+                (attempts - 1, 0, "candidate socket per attempt"),
+                (attempts * 13 + 1, 0, "candidate socket per attempt"),
+                (attempts, 1, "owner's own listener"),
+            ] {
+                let mut evidence = base.clone();
+                evidence.candidate_sockets = sockets;
+                evidence.candidate_sockets_routed_to_owner = to_owner;
+                let refused = validate_held_cut_embedded_evidence(&evidence)
+                    .expect_err("outside the bound")
+                    .to_string();
+                assert!(refused.contains(expected), "{refused}");
+            }
+            let mut most = base.clone();
+            most.candidate_sockets = attempts * 13;
+            validate_held_cut_embedded_evidence(&most).expect("at the bound");
+        }
+    }
+
+    /// The schedule the held-cut gates bind: the owner takes the control
+    /// socket and nothing else for more sockets than an episode can dial.
+    #[test]
+    fn the_held_cut_schedule_keeps_every_candidate_off_the_owner() {
+        let schedule = held_cut_fanout_schedule();
+        assert_eq!(schedule[0], OWNER_NODE);
+        assert!(schedule[1..].iter().all(|node| *node != OWNER_NODE));
+        // Control, data, and three attempts at the protocol's dial bound.
+        assert_eq!(schedule.len(), 2 + 3 * 13);
+        assert!(schedule[1..].contains(&"relay-b") && schedule[1..].contains(&"relay-c"));
     }
 }
 
