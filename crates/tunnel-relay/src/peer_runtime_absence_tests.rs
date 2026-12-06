@@ -667,3 +667,77 @@ async fn e1_33_a_predecessors_marker_does_not_excuse_the_boot_last_seen() {
         fixture.shutdown_stopped().await;
     }
 }
+
+/// E1-33 review: a slow authority must not delay a reachable result.  The
+/// boot identifier of an answering peer's beacon is read after every probe
+/// result of the pass has been recorded, so a hung read costs the pass one
+/// read deadline and costs readiness nothing.  The boot-match rule is kept:
+/// once the read works again the boot is recorded and a marker naming it
+/// excuses on one pass (the test above covers the mismatch).
+#[tokio::test]
+async fn e1_33_a_hung_boot_read_does_not_delay_a_reachable_result() {
+    let fixture = AbsenceFixture::ready().await;
+    fixture.publish_destination_beacon().await;
+    // Withdraw the proof (and the capacity observation with it), then put
+    // the capacity back: only the route's probe result is missing.
+    fixture.runtime.withdraw_peer_readiness().await;
+    fixture.runtime.set_peer_capacity(2).await;
+    assert!(!fixture.is_ready(), "control: the proof was withdrawn");
+    fixture.beacons.set_reads(BeaconFault::Hang);
+    let failures = fixture.read_failures();
+
+    let started = Instant::now();
+    let runtime = Arc::clone(&fixture.runtime);
+    let target = fixture.h3.target.clone();
+    let pass = tokio::spawn(async move { runtime.refresh_required_routes(vec![target]).await });
+    while !fixture.is_ready() {
+        assert!(
+            started.elapsed() < RELAY_BEACON_OPERATION_DEADLINE / 2,
+            "the reachable result waited for the hung beacon read"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fixture.state(), PeerProbeState::Reachable);
+    assert!(
+        !pass.is_finished(),
+        "control: the boot read had not hung when the route became ready"
+    );
+    pass.await
+        .expect("pass join")
+        .expect("an answered probe is a successful pass whatever the boot read does");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= RELAY_BEACON_OPERATION_DEADLINE
+            && elapsed < RELAY_BEACON_OPERATION_DEADLINE + Duration::from_secs(2),
+        "the hung boot read held the pass for {elapsed:?}"
+    );
+    assert_eq!(fixture.read_failures(), failures + 1);
+    assert!(fixture.is_ready());
+
+    // The rule itself is unchanged: with the read working, the boot is
+    // recorded and its own marker excuses on the first unanswered pass.
+    fixture.beacons.set_reads(BeaconFault::None);
+    fixture.pass().await.expect("control: the peer answers");
+    let mut fixture = fixture;
+    fixture.withdraw_destination_beacon().await;
+    fixture
+        .beacons
+        .depart(
+            DESTINATION_NODE,
+            DESTINATION_BEACON_BOOT,
+            Duration::from_secs(60),
+        )
+        .await;
+    fixture.stop_peer_listener().await;
+    fixture.unanswered_pass().await;
+    assert_eq!(fixture.state(), PeerProbeState::Absent);
+    assert_eq!(
+        fixture
+            .h3
+            .client_readiness
+            .snapshot()
+            .excused_by_departure_routes,
+        1
+    );
+    fixture.shutdown_stopped().await;
+}
