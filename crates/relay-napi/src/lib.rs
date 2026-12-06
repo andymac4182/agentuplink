@@ -25,7 +25,7 @@
 //! `bench/README.md` has the measurements behind this shape.
 
 #[cfg(feature = "bench")]
-mod bench;
+pub mod bench;
 
 use std::{
     future::Future,
