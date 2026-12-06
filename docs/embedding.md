@@ -31,6 +31,10 @@ path_prefix = "/tunnel"                  # optional: where your server mounts th
 
 `[embedded]` requires `[cluster]`, refuses `device_tls_cert_chain`, `device_tls_private_key` and the `consumer_tls_*` paths, and `tunnel-relay serve` refuses a file that has it. `tunnel-relay check-serve-config` and `tunnel-relay initialize` accept it. `relay_hostnames` comes from configuration and never from a request's `Host` header.
 
+### Limits
+
+- **Control message limit.** A device key proof may be up to 28 KiB, and it arrives on a socket whose message limit is the relay's control limit (`RelayLimits::max_control_bytes`, 32 KiB by default; not a `ServeConfig` key). An embedded relay started through the library with a control limit below 28 KiB is refused at startup with a message naming both numbers.
+
 ## Server: handing traffic to the relay
 
 ```js

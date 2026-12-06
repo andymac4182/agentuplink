@@ -941,6 +941,12 @@ pub fn device_router_with_peer_and_barrier(
 /// handles it; one without is accepted only under the `+keyproof`
 /// subprotocol and only after its proof verifies.  `None` reproduces
 /// `device_router_with_peer_and_barrier` exactly.
+///
+/// With a key proof configured, `limits.max_control_bytes` must be at least
+/// `tunnel_protocol::device_proof::MAX_DEVICE_PROOF_MESSAGE_BYTES`: the
+/// control socket's message limit is fixed at the upgrade and also bounds
+/// the proof, so a smaller limit drops proofs that large.  An embedded start
+/// refuses such limits; this function cannot, as it returns no error.
 pub fn device_router_with_key_proof(
     handle: RelayHandle,
     catalog: Option<SharedCatalog>,

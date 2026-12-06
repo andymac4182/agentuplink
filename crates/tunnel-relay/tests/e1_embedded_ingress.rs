@@ -37,6 +37,7 @@ use tunnel_catalog::{
 };
 use tunnel_protocol::{
     ControlMessage, Hello, decode_control,
+    device_proof::MAX_DEVICE_PROOF_MESSAGE_BYTES,
     device_proof::{
         CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL, DeviceProof, DeviceProofMessage,
         DeviceProofRole, DeviceProofTranscript, decode_device_proof_message,
@@ -753,4 +754,45 @@ async fn invalid_embedded_options_are_refused_before_anything_starts() {
             "prefix {prefix:?} with {max_connections} connections must be refused"
         );
     }
+}
+
+/// A `DEVICE_PROOF` may be as large as `MAX_DEVICE_PROOF_MESSAGE_BYTES`, and
+/// the control socket's message limit is fixed at the upgrade, before the
+/// proof.  A control limit below that bound would make the relay drop proofs
+/// it should read, so an embedded relay (which always runs the key proof)
+/// refuses to start with one, rather than widening the control limit behind
+/// the operator's back.
+#[tokio::test]
+async fn a_control_limit_below_the_key_proof_bound_is_refused_at_startup() {
+    let start = |max_control_bytes: usize| async move {
+        let (_device, device_key_proof) = device_and_proof_config();
+        let mut options = RelayOptions::new(oidc());
+        options.limits.max_control_bytes = max_control_bytes;
+        Relay::start_embedded(
+            options,
+            Arc::new(MemoryCatalog::new()),
+            None,
+            ListenerSocketOptions::default(),
+            EmbeddedOptions {
+                device_key_proof,
+                path_prefix: None,
+                max_connections: 8,
+            },
+        )
+        .await
+    };
+    let Err(error) = start(MAX_DEVICE_PROOF_MESSAGE_BYTES - 1).await else {
+        panic!("a relay that cannot read a full key proof started");
+    };
+    let message = error.to_string();
+    assert!(message.contains("max_control_bytes"), "{message}");
+    assert!(
+        message.contains(&MAX_DEVICE_PROOF_MESSAGE_BYTES.to_string()),
+        "{message}"
+    );
+    // The bound itself is enough.
+    let running = start(MAX_DEVICE_PROOF_MESSAGE_BYTES)
+        .await
+        .unwrap_or_else(|error| panic!("the bound itself must start: {error}"));
+    running.shutdown().await.expect("shutdown");
 }

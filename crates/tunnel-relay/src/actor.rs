@@ -19584,6 +19584,22 @@ impl Relay {
         let mut listener_options = listener_options;
         if let PublicListeners::Embedded(embedded) = &listeners {
             validate_embedded_options(embedded)?;
+            // An embedded relay always runs the key proof, and a control
+            // socket's message limit is fixed at its upgrade, before the
+            // proof.  A limit below the proof bound would drop proofs the
+            // relay must read.  Refuse it here rather than widen the limit
+            // for the proof: a wider limit would stay in force for every
+            // control message after the proof.
+            if options.limits.max_control_bytes
+                < tunnel_protocol::device_proof::MAX_DEVICE_PROOF_MESSAGE_BYTES
+            {
+                return Err(RelayError::Config(format!(
+                    "an embedded relay needs max_control_bytes of at least {} (it is {}): \
+                     a device key proof may be that large",
+                    tunnel_protocol::device_proof::MAX_DEVICE_PROOF_MESSAGE_BYTES,
+                    options.limits.max_control_bytes
+                )));
+            }
             // E1-12: the router sees paths with the prefix stripped, so the
             // resource identifiers it publishes need it put back.
             if let Some(prefix) = &embedded.path_prefix {
