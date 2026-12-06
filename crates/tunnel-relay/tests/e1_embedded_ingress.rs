@@ -509,6 +509,98 @@ async fn an_unprefixed_embedded_relay_names_resources_at_the_root() {
     );
 }
 
+/// The root metadata location of a prefixed relay answers every method as
+/// the unprefixed route does: `GET` and `HEAD` are served (`HEAD` with the
+/// same headers and no body), and any other method, `OPTIONS` included, is
+/// the route's own `405` naming the methods it allows.
+#[tokio::test]
+async fn the_prefixed_root_metadata_route_answers_methods_as_the_unprefixed_one_does() {
+    let prefixed = start_with(Some(PREFIX), 8, http_forward_options()).await;
+    let unprefixed = start_with(None, 8, http_forward_options()).await;
+    let route = format!(
+        "/v1/devices/{}/services/{}/http/mcp",
+        Uuid::new_v4(),
+        Uuid::new_v4()
+    );
+    let ask = |fixture: &Fixture, method: &'static str, path: String| {
+        let router = ingress(fixture).router();
+        async move {
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("host", HOSTNAME)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("the router is infallible");
+            let status = response.status();
+            let header = |name: &str| {
+                response
+                    .headers()
+                    .get(name)
+                    .map(|value| value.to_str().expect("ASCII").to_owned())
+            };
+            let allow = header("allow");
+            let content_type = header("content-type");
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("body");
+            (status, allow, content_type, body.len())
+        }
+    };
+    for method in ["GET", "HEAD", "OPTIONS", "POST", "DELETE"] {
+        let at_root = ask(
+            &unprefixed,
+            method,
+            format!("/.well-known/oauth-protected-resource{route}"),
+        )
+        .await;
+        let under_prefix = ask(
+            &prefixed,
+            method,
+            format!("/.well-known/oauth-protected-resource{PREFIX}{route}"),
+        )
+        .await;
+        // The resource identifier in the metadata carries the prefix, so
+        // the two `GET` bodies differ in length by exactly the prefix; every
+        // other answer is the same size.
+        let (status, allow, content_type, length) = under_prefix.clone();
+        let expected_length = if method == "GET" {
+            at_root.3 + PREFIX.len()
+        } else {
+            at_root.3
+        };
+        assert_eq!(
+            (status, allow, content_type, length),
+            (
+                at_root.0,
+                at_root.1.clone(),
+                at_root.2.clone(),
+                expected_length
+            ),
+            "{method}: unprefixed {at_root:?}, prefixed {under_prefix:?}"
+        );
+        match method {
+            "GET" => {
+                assert_eq!(status, StatusCode::OK);
+                assert!(length > 0);
+            }
+            "HEAD" => {
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(length, 0, "HEAD carries no body");
+            }
+            _ => {
+                assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+                assert_eq!(under_prefix.1.as_deref(), Some("GET,HEAD"), "{method}");
+                assert!(length > 0, "{method}: the relay's typed error body");
+            }
+        }
+    }
+}
+
 /// E1-13, owner path: an idle data socket is sent a Ping every
 /// `DEVICE_CONTROL_PING_INTERVAL` by the relay that holds it, and answering
 /// one changes nothing: the socket stays open, carries no other frame, and

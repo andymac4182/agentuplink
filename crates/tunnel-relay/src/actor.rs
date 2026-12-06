@@ -19184,7 +19184,10 @@ fn embedded_prefixed_router(prefix: &str, merged: Router) -> Router {
     };
     Router::new().nest(prefix, merged).route(
         &format!("{PROTECTED_RESOURCE_WELL_KNOWN}{prefix}/{{*rest}}"),
-        axum::routing::get(root_metadata),
+        // Every method goes to the inner route, so a method it does not
+        // serve (`OPTIONS`, `POST`) gets that route's own typed `405`, the
+        // answer the unprefixed relay gives, not this outer route's bare one.
+        axum::routing::any(root_metadata),
     )
 }
 
