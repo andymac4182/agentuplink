@@ -1010,14 +1010,9 @@ fn device_routes(
     // the gate without the reader.
     if let Some(peer) = &peer {
         let peer = Arc::clone(peer);
-        if !handle.install_candidate_attach_readiness(Arc::new(move || {
+        handle.install_candidate_attach_readiness(Arc::new(move || {
             peer_admits_public_work(Some(&peer))
-        })) {
-            tracing::warn!(
-                phase = "candidate_attach_readiness_not_installed",
-                "the relay actor did not accept the device-route readiness reader; scheduled rotations will not wait for cluster readiness"
-            );
-        }
+        }));
     }
     let state = HttpState {
         handle,
