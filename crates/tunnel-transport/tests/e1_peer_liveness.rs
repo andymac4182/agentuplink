@@ -1,0 +1,708 @@
+//! E1-23: private peer connection liveness is separate from how long a quiet
+//! stream may stay open.
+//!
+//! Every case runs real QUIC over loopback UDP through a test-owned datagram
+//! forwarder.  Cutting the forwarder drops every datagram in both directions,
+//! so the peer vanishes the way a killed process or a lost host does: no
+//! `CONNECTION_CLOSE`, no reset, nothing.
+//!
+//! The limits scale the production values down (liveness 15 s -> 1.5 s,
+//! keep-alive 5 s -> 0.5 s) and keep the same ordering as production: the
+//! per-operation stream allowance is several times the liveness timeout.
+
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair, KeyUsagePurpose, SanType,
+};
+use tokio::{
+    net::UdpSocket,
+    sync::{Notify, watch},
+    task::JoinHandle,
+    time::{Instant, sleep, timeout},
+};
+use tokio_util::sync::CancellationToken;
+use tunnel_transport::{
+    ApprovedPeerPins, PEER_KEEP_ALIVE_INTERVAL, PEER_LIVENESS_TIMEOUT, PeerClient, PeerDestination,
+    PeerServer, PeerServerStream, PeerTransportError, PeerTransportLimits, SharedPeerPins,
+    TlsIdentity, load_peer_client_config_from_pem, load_peer_server_config_from_pem,
+    spki_sha256_from_der,
+};
+
+const SERVER_NAME: &str = "localhost";
+const QUIET_PATH: &str = "/e1/quiet";
+const ECHO_PATH: &str = "/e1/echo";
+const RESPONSE: &[u8] = b"synthetic-liveness-response";
+
+/// The quiet-stream allowance: the per-operation idle timeout.
+const STREAM_ALLOWANCE: Duration = Duration::from_secs(8);
+/// The scaled connection liveness timeout.
+const LIVENESS: Duration = Duration::from_millis(1_500);
+/// The scaled keep-alive interval.
+const KEEP_ALIVE: Duration = Duration::from_millis(500);
+/// A vanished peer must fail an in-flight request inside this, which is well
+/// under [`STREAM_ALLOWANCE`]: the liveness timeout, plus the one idle-timer
+/// restart QUIC allows when this side sends after its last receive, plus
+/// scheduling margin on a loaded machine.
+const VANISHED_PEER_BOUND: Duration = Duration::from_secs(4);
+/// How long the quiet healthy stream stays silent: more than two liveness
+/// timeouts, less than the stream allowance.
+const QUIET_PERIOD: Duration = Duration::from_secs(4);
+const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+struct Leaf {
+    certificate_pem: String,
+    private_key_pem: String,
+    der: Vec<u8>,
+}
+
+struct FixturePki {
+    ca: Certificate,
+    ca_key: KeyPair,
+    ca_pem: String,
+}
+
+impl FixturePki {
+    fn new() -> Self {
+        let ca_key = KeyPair::generate().expect("liveness CA key");
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "E1 liveness CA");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca = params
+            .self_signed(&ca_key)
+            .expect("liveness CA certificate");
+        Self {
+            ca_pem: ca.pem(),
+            ca,
+            ca_key,
+        }
+    }
+
+    fn issue_peer(&self, node_id: &str) -> Leaf {
+        let key = KeyPair::generate().expect("liveness peer key");
+        let mut params =
+            CertificateParams::new(vec![SERVER_NAME.to_owned()]).expect("liveness peer params");
+        params
+            .distinguished_name
+            .push(DnType::CommonName, format!("peer/{node_id}"));
+        params.subject_alt_names.push(SanType::URI(
+            format!("urn:agent-tunnel:peer:{node_id}")
+                .try_into()
+                .expect("liveness peer role URI"),
+        ));
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let certificate = params
+            .signed_by(&key, &self.ca, &self.ca_key)
+            .expect("liveness peer certificate");
+        Leaf {
+            certificate_pem: certificate.pem(),
+            private_key_pem: key.serialize_pem(),
+            der: certificate.der().to_vec(),
+        }
+    }
+
+    fn chain(&self, leaf: &Leaf) -> String {
+        format!("{}{}", leaf.certificate_pem, self.ca_pem)
+    }
+}
+
+/// A loopback UDP forwarder between one client endpoint and the server.
+///
+/// While `cut` is set it reads and discards every datagram in both
+/// directions, which is a path that silently stopped carrying traffic.
+struct Path {
+    address: SocketAddr,
+    cut: Arc<AtomicBool>,
+    task: JoinHandle<()>,
+}
+
+impl Path {
+    async fn start(server: SocketAddr) -> TestResult<Self> {
+        let front = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let back = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        back.connect(server).await?;
+        let address = front.local_addr()?;
+        let cut = Arc::new(AtomicBool::new(false));
+        let task_cut = cut.clone();
+        let task = tokio::spawn(async move {
+            let mut client = None;
+            let mut inbound = vec![0_u8; 65_536];
+            let mut outbound = vec![0_u8; 65_536];
+            loop {
+                tokio::select! {
+                    received = front.recv_from(&mut inbound) => {
+                        let Ok((length, from)) = received else { break };
+                        client = Some(from);
+                        if !task_cut.load(Ordering::Acquire) {
+                            let _ = back.send(&inbound[..length]).await;
+                        }
+                    }
+                    received = back.recv(&mut outbound) => {
+                        let Ok(length) = received else { break };
+                        if let Some(client) = client
+                            && !task_cut.load(Ordering::Acquire)
+                        {
+                            let _ = front.send_to(&outbound[..length], client).await;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self { address, cut, task })
+    }
+
+    fn cut(&self) {
+        self.cut.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Path {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct Server {
+    address: SocketAddr,
+    admitted: Arc<Notify>,
+    release: watch::Sender<bool>,
+    /// Handlers that ended without completing: their stream or connection
+    /// failed under them.
+    handlers_dropped: Arc<AtomicUsize>,
+    handlers_completed: Arc<AtomicUsize>,
+    diagnostics: Arc<tunnel_transport::PeerServerDiagnostics>,
+    cancel: CancellationToken,
+    task: JoinHandle<Result<(), PeerTransportError>>,
+}
+
+struct HandlerGuard {
+    completed: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+    completed_normally: bool,
+}
+
+impl Drop for HandlerGuard {
+    fn drop(&mut self) {
+        if self.completed_normally {
+            self.completed.fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.dropped.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Server {
+    fn start(
+        pki: &FixturePki,
+        server_leaf: &Leaf,
+        client_leaf: &Leaf,
+        limits: &PeerTransportLimits,
+    ) -> Self {
+        let mut server_config = load_peer_server_config_from_pem(
+            pki.chain(server_leaf).as_bytes(),
+            server_leaf.private_key_pem.as_bytes(),
+            pki.ca_pem.as_bytes(),
+        )
+        .expect("liveness server TLS config");
+        limits
+            .apply_to_server_config(&mut server_config)
+            .expect("liveness server transport config");
+        let endpoint =
+            quinn::Endpoint::server(server_config, SocketAddr::from(([127, 0, 0, 1], 0)))
+                .expect("liveness server endpoint");
+        let address = endpoint.local_addr().expect("liveness server address");
+        let admitted = Arc::new(Notify::new());
+        let (release, release_receiver) = watch::channel(false);
+        let handlers_dropped = Arc::new(AtomicUsize::new(0));
+        let handlers_completed = Arc::new(AtomicUsize::new(0));
+        let handler_admitted = admitted.clone();
+        let handler_dropped = handlers_dropped.clone();
+        let handler_completed = handlers_completed.clone();
+        let handler = move |_identity: TlsIdentity,
+                            request: Request<()>,
+                            mut stream: PeerServerStream| {
+            let admitted = handler_admitted.clone();
+            let mut release = release_receiver.clone();
+            let completed = handler_completed.clone();
+            let dropped = handler_dropped.clone();
+            async move {
+                // Owned by the handler future itself, so it is dropped when
+                // the handler ends or is dropped, not when it is built.
+                let mut guard = HandlerGuard {
+                    completed,
+                    dropped,
+                    completed_normally: false,
+                };
+                if request.uri().path() == QUIET_PATH {
+                    admitted.notify_one();
+                    // Silent: no response head, no body, until released.
+                    while !*release.borrow() {
+                        release
+                            .changed()
+                            .await
+                            .map_err(|_| PeerTransportError::Cancelled)?;
+                    }
+                }
+                let response = Response::builder()
+                    .status(StatusCode::OK)
+                    .body(())
+                    .map_err(|_| PeerTransportError::H3("test response build failed".to_owned()))?;
+                stream.send_response(response).await?;
+                stream.send_chunk(Bytes::from_static(RESPONSE)).await?;
+                stream.finish().await?;
+                guard.completed_normally = true;
+                Ok(())
+            }
+        };
+        let client_pin = spki_sha256_from_der(&client_leaf.der).expect("liveness client pin");
+        let pins = SharedPeerPins::new(
+            ApprovedPeerPins::new([client_pin]).expect("liveness client pin set"),
+        )
+        .expect("liveness client pins");
+        let server = PeerServer::new_with_pin_provider(
+            endpoint,
+            pins,
+            limits.clone(),
+            |_identity: &TlsIdentity, _request: &Request<()>| true,
+            handler,
+        )
+        .expect("liveness peer server");
+        let diagnostics = server.diagnostics();
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move { server.serve(task_cancel).await });
+        Self {
+            address,
+            admitted,
+            release,
+            handlers_dropped,
+            handlers_completed,
+            diagnostics,
+            cancel,
+            task,
+        }
+    }
+
+    fn connections(&self) -> usize {
+        self.diagnostics.snapshot().connections.len()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.task.abort();
+    }
+}
+
+fn client(
+    pki: &FixturePki,
+    client_leaf: &Leaf,
+    server_leaf: &Leaf,
+    limits: &PeerTransportLimits,
+) -> PeerClient {
+    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("liveness client endpoint");
+    let mut client_config = load_peer_client_config_from_pem(
+        pki.chain(client_leaf).as_bytes(),
+        client_leaf.private_key_pem.as_bytes(),
+        pki.ca_pem.as_bytes(),
+    )
+    .expect("liveness client TLS config");
+    limits
+        .apply_to_client_config(&mut client_config)
+        .expect("liveness client transport config");
+    endpoint.set_default_client_config(client_config);
+    let pins = ApprovedPeerPins::new([
+        spki_sha256_from_der(&server_leaf.der).expect("liveness server pin")
+    ])
+    .expect("liveness server pin set");
+    PeerClient::new(endpoint, pins, limits.clone()).expect("liveness peer client")
+}
+
+fn request(path: &str) -> Request<()> {
+    Request::builder()
+        .method("POST")
+        .uri(format!("https://{SERVER_NAME}{path}"))
+        .body(())
+        .expect("liveness request")
+}
+
+fn liveness_limits() -> PeerTransportLimits {
+    PeerTransportLimits {
+        handshake_timeout: SETUP_TIMEOUT,
+        stream_timeout: SETUP_TIMEOUT,
+        idle_timeout: STREAM_ALLOWANCE,
+        drain_timeout: Duration::from_secs(1),
+        liveness_timeout: LIVENESS,
+        keep_alive_interval: KEEP_ALIVE,
+        ..PeerTransportLimits::default()
+    }
+}
+
+async fn wait_until(what: &str, bound: Duration, mut done: impl FnMut() -> bool) -> TestResult {
+    let deadline = Instant::now() + bound;
+    while !done() {
+        if Instant::now() >= deadline {
+            return Err(format!("{what} did not happen within {bound:?}").into());
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+/// The production values and how the configured idle timeout bounds them.
+#[test]
+fn liveness_defaults_are_fifteen_and_five_seconds_and_never_exceed_the_idle_timeout() {
+    assert_eq!(PEER_LIVENESS_TIMEOUT, Duration::from_secs(15));
+    assert_eq!(PEER_KEEP_ALIVE_INTERVAL, Duration::from_secs(5));
+
+    // The relay's default and maximum `cluster.peer_idle_timeout_seconds`.
+    let default = PeerTransportLimits::default();
+    assert_eq!(default.idle_timeout, Duration::from_secs(60));
+    assert_eq!(
+        default.effective_liveness_timeout(),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        default.effective_keep_alive_interval(),
+        Duration::from_secs(5)
+    );
+
+    // A deployment that configured a shorter idle timeout keeps that shorter
+    // detection, with three keep-alive intervals inside it.
+    let short = PeerTransportLimits::default()
+        .with_timeouts(Duration::from_secs(6), Duration::from_secs(30))
+        .expect("short idle limits");
+    assert_eq!(short.effective_liveness_timeout(), Duration::from_secs(6));
+    assert_eq!(
+        short.effective_keep_alive_interval(),
+        Duration::from_secs(2)
+    );
+
+    let shortest = PeerTransportLimits::default()
+        .with_timeouts(Duration::from_secs(1), Duration::from_secs(30))
+        .expect("shortest idle limits");
+    assert_eq!(
+        shortest.effective_liveness_timeout(),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        shortest.effective_keep_alive_interval(),
+        Duration::from_secs(1) / 3
+    );
+
+    // A keep-alive interval that rounds to nothing is refused rather than
+    // silently disabling keep-alive.
+    let invalid = PeerTransportLimits {
+        keep_alive_interval: Duration::ZERO,
+        ..PeerTransportLimits::default()
+    };
+    assert!(matches!(
+        invalid.validate(),
+        Err(PeerTransportError::InvalidLimits)
+    ));
+}
+
+/// A request is in flight, waiting for its response head, when the peer
+/// vanishes without a `CONNECTION_CLOSE`.  The waiting side gets a transport
+/// error inside the liveness bound -- not the per-operation timeout at the
+/// stream allowance -- and the accepting side drops its handler inside the
+/// same bound, so either end notices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_request_toward_a_vanished_peer_fails_inside_the_liveness_bound() -> TestResult {
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("liveness-client");
+    let server_leaf = pki.issue_peer("liveness-server");
+    let limits = liveness_limits();
+    let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
+    let path = Path::start(server.address).await?;
+    let client = client(&pki, &client_leaf, &server_leaf, &limits);
+
+    let connection = client
+        .connect(PeerDestination::new(path.address, SERVER_NAME))
+        .await?;
+    let mut stream = connection.open(request(QUIET_PATH)).await?;
+    stream.finish().await?;
+    timeout(SETUP_TIMEOUT, server.admitted.notified())
+        .await
+        .map_err(|_| "the quiet handler did not admit the request")?;
+
+    path.cut();
+    let cut_at = Instant::now();
+    let result = timeout(STREAM_ALLOWANCE * 2, stream.recv_response())
+        .await
+        .map_err(|_| "the in-flight request was never answered")?;
+    let elapsed = cut_at.elapsed();
+    let error = match result {
+        Ok(response) => {
+            return Err(
+                format!("a vanished peer answered with status {}", response.status()).into(),
+            );
+        }
+        Err(error) => error,
+    };
+    // The per-operation timeout is the *stream* allowance.  Liveness must
+    // have ended the wait first, as a connection failure.
+    if matches!(error, PeerTransportError::Timeout) {
+        return Err(format!(
+            "the wait ended at the per-operation timeout after {elapsed:?}, not by liveness"
+        )
+        .into());
+    }
+    if elapsed >= VANISHED_PEER_BOUND {
+        return Err(format!(
+            "a vanished peer was noticed after {elapsed:?}; the bound is {VANISHED_PEER_BOUND:?} ({error})"
+        )
+        .into());
+    }
+    if elapsed < KEEP_ALIVE {
+        return Err(format!(
+            "the request failed after {elapsed:?}, before liveness could have expired ({error})"
+        )
+        .into());
+    }
+    eprintln!("vanished peer noticed by the dialling side after {elapsed:?}: {error}");
+
+    // The accepting side: its handler is dropped, uncompleted, in the bound.
+    wait_until(
+        "the accepting side dropping the vanished dialler's handler",
+        VANISHED_PEER_BOUND.saturating_sub(cut_at.elapsed()) + Duration::from_secs(1),
+        || server.handlers_dropped.load(Ordering::Acquire) == 1,
+    )
+    .await?;
+    eprintln!(
+        "vanished peer noticed by the accepting side within {:?}",
+        cut_at.elapsed()
+    );
+    if server.handlers_completed.load(Ordering::Acquire) != 0 {
+        return Err("the quiet handler completed although it was never released".into());
+    }
+    wait_until(
+        "the accepting side releasing the vanished dialler's connection",
+        Duration::from_secs(2),
+        || server.connections() == 0,
+    )
+    .await?;
+
+    drop(stream);
+    let _ = client.shutdown().await;
+    Ok(())
+}
+
+/// A healthy owner that is simply slow: the stream is silent for more than
+/// two liveness timeouts and nothing else uses the connection.  Keep-alive
+/// keeps the connection, and the response still arrives on the same stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quiet_healthy_stream_outlives_the_liveness_timeout() -> TestResult {
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("quiet-client");
+    let server_leaf = pki.issue_peer("quiet-server");
+    let limits = liveness_limits();
+    let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
+    let path = Path::start(server.address).await?;
+    let client = client(&pki, &client_leaf, &server_leaf, &limits);
+    let destination = PeerDestination::new(path.address, SERVER_NAME);
+
+    let connection = client.connect(destination.clone()).await?;
+    let mut stream = connection.open(request(QUIET_PATH)).await?;
+    stream.finish().await?;
+    timeout(SETUP_TIMEOUT, server.admitted.notified())
+        .await
+        .map_err(|_| "the quiet handler did not admit the request")?;
+
+    assert!(QUIET_PERIOD > LIVENESS * 2 && QUIET_PERIOD < STREAM_ALLOWANCE);
+    let waiting = tokio::spawn(async move {
+        let response = stream.recv_response().await;
+        (stream, response)
+    });
+    sleep(QUIET_PERIOD).await;
+    if waiting.is_finished() {
+        let (_stream, response) = waiting.await?;
+        return Err(format!(
+            "the quiet stream ended during its quiet period: {:?}",
+            response.map(|response| response.status())
+        )
+        .into());
+    }
+    let stats = client
+        .pool_stats_for(&destination)
+        .await
+        .ok_or("the quiet connection left the pool")?;
+    if stats.closed {
+        return Err("the quiet connection was closed under its open stream".into());
+    }
+
+    server
+        .release
+        .send(true)
+        .map_err(|_| "the quiet handler was gone at release")?;
+    let (mut stream, response) = timeout(SETUP_TIMEOUT, waiting)
+        .await
+        .map_err(|_| "the released response did not arrive")??;
+    let response = response?;
+    if response.status() != StatusCode::OK {
+        return Err(format!("the quiet stream answered {}", response.status()).into());
+    }
+    let body = stream
+        .recv_chunk()
+        .await?
+        .ok_or("the quiet stream had no body")?;
+    if body.as_bytes() != RESPONSE {
+        return Err("the quiet stream's body changed".into());
+    }
+    wait_until(
+        "the quiet handler completing",
+        Duration::from_secs(2),
+        || server.handlers_completed.load(Ordering::Acquire) == 1,
+    )
+    .await?;
+    if server.handlers_dropped.load(Ordering::Acquire) != 0 {
+        return Err("the quiet handler was dropped before it completed".into());
+    }
+    if server.connections() != 1 {
+        return Err("the quiet stream was not served on one connection".into());
+    }
+
+    drop(stream);
+    let _ = client.shutdown().await;
+    Ok(())
+}
+
+/// Keep-alive would hold an unused pooled connection open for ever, so the
+/// pool closes it itself once it has gone unused for the configured idle
+/// timeout: not before, and not while it is in use.  The next request dials
+/// a fresh connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unused_pooled_connection_is_closed_at_the_configured_idle_timeout() -> TestResult {
+    const POOL_IDLE: Duration = Duration::from_secs(2);
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("pool-client");
+    let server_leaf = pki.issue_peer("pool-server");
+    let limits = PeerTransportLimits {
+        idle_timeout: POOL_IDLE,
+        // Liveness could not close a healthy connection anyway; keep it at
+        // its effective maximum so only pool eviction can explain a close.
+        liveness_timeout: POOL_IDLE,
+        keep_alive_interval: Duration::from_millis(300),
+        ..liveness_limits()
+    };
+    let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
+    let path = Path::start(server.address).await?;
+    let client = client(&pki, &client_leaf, &server_leaf, &limits);
+    let destination = PeerDestination::new(path.address, SERVER_NAME);
+
+    let echo = |connection: tunnel_transport::PeerConnectionHandle| async move {
+        let mut stream = connection.open(request(ECHO_PATH)).await?;
+        stream.finish().await?;
+        let response = stream.recv_response().await?;
+        if response.status() != StatusCode::OK {
+            return Err::<(), Box<dyn std::error::Error + Send + Sync>>(
+                format!("echo answered {}", response.status()).into(),
+            );
+        }
+        while stream.recv_chunk().await?.is_some() {}
+        Ok(())
+    };
+
+    // In use: a request every 500 ms for two idle timeouts keeps the one
+    // connection.
+    let in_use_until = Instant::now() + POOL_IDLE * 2;
+    while Instant::now() < in_use_until {
+        echo(client.connect(destination.clone()).await?).await?;
+        sleep(Duration::from_millis(500)).await;
+    }
+    let stats = client
+        .pool_stats_for(&destination)
+        .await
+        .ok_or("the in-use connection left the pool")?;
+    if stats.closed {
+        return Err("a pooled connection in regular use was closed".into());
+    }
+    if server.connections() != 1 {
+        return Err(format!(
+            "regular use needed {} connections, not one",
+            server.connections()
+        )
+        .into());
+    }
+
+    // Unused: still open short of the idle timeout, closed by this side
+    // within a quarter more than it (the sampling interval) plus margin.
+    echo(client.connect(destination.clone()).await?).await?;
+    let last_use = Instant::now();
+    sleep(POOL_IDLE - Duration::from_millis(400)).await;
+    let stats = client
+        .pool_stats_for(&destination)
+        .await
+        .ok_or("the unused connection left the pool early")?;
+    if stats.closed {
+        return Err(format!(
+            "an unused pooled connection was closed after {:?}, before the idle timeout {POOL_IDLE:?}",
+            last_use.elapsed()
+        )
+        .into());
+    }
+    let mut closed_after = None;
+    while last_use.elapsed() < POOL_IDLE * 3 {
+        let closed = client
+            .pool_stats_for(&destination)
+            .await
+            .is_none_or(|stats| stats.closed);
+        if closed {
+            closed_after = Some(last_use.elapsed());
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    let closed_after = closed_after
+        .ok_or("an unused pooled connection was still open after three idle timeouts")?;
+    eprintln!(
+        "unused pooled connection closed after {closed_after:?} (idle timeout {POOL_IDLE:?})"
+    );
+    if closed_after > POOL_IDLE + POOL_IDLE / 4 + Duration::from_millis(500) {
+        return Err(format!("idle eviction took {closed_after:?}").into());
+    }
+    // The accepting side was told: it releases the connection too.
+    wait_until(
+        "the accepting side releasing the evicted connection",
+        Duration::from_secs(2),
+        || server.connections() == 0,
+    )
+    .await?;
+
+    // The next request dials again and succeeds.
+    echo(client.connect(destination.clone()).await?).await?;
+    let stats = client
+        .pool_stats_for(&destination)
+        .await
+        .ok_or("the replacement connection is not pooled")?;
+    if stats.closed {
+        return Err("the replacement connection is closed".into());
+    }
+    if server.connections() != 1 {
+        return Err("the replacement was not one fresh connection".into());
+    }
+
+    let _ = client.shutdown().await;
+    Ok(())
+}
