@@ -222,7 +222,7 @@ pub fn bench_counters() -> Vec<f64> {
 #[napi]
 impl BenchRelay {
     #[napi]
-    pub fn request(&self, head: RequestHead) -> Result<RelayRequest> {
+    pub fn request(&self, head: RequestHead) -> RelayRequest {
         open_request(self.router.clone(), &head)
     }
 

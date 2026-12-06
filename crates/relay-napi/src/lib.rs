@@ -194,7 +194,7 @@ impl Relay {
     /// Hand the relay one plain request.  Write the body, then end it; the
     /// response head and body are pulled from the returned handle.
     #[napi]
-    pub fn request(&self, head: RequestHead) -> Result<RelayRequest> {
+    pub fn request(&self, head: RequestHead) -> RelayRequest {
         open_request(self.ingress.router(), &head)
     }
 
@@ -226,40 +226,80 @@ impl Relay {
     }
 }
 
+/// The answer to a request the relay cannot represent.  Its shape is the
+/// relay's flat error body.
+const BAD_REQUEST_BODY: &str = concat!(
+    r#"{"code":"BAD_REQUEST","execution":"not_dispatched","#,
+    r#""message":"the request target, method or a header is not valid"}"#
+);
+
+/// A request the relay never sees, already answered.  Its body is refused,
+/// so the host discards what the consumer still sends.
+fn answered(status: u16, headers: &[(&str, &str)], body: &'static str) -> RelayRequest {
+    let mut pairs = vec![
+        vec!["content-type".to_owned(), "application/json".to_owned()],
+        vec!["content-length".to_owned(), body.len().to_string()],
+    ];
+    pairs.extend(
+        headers
+            .iter()
+            .map(|(name, value)| vec![(*name).to_owned(), (*value).to_owned()]),
+    );
+    let (body_queue, _) = mpsc::channel(1);
+    let (_, response) = watch::channel(Some(Answer {
+        status,
+        headers: pairs,
+        body: Some(Bytes::from_static(body.as_bytes())),
+        ended: true,
+    }));
+    let (commands, _) = mpsc::channel(1);
+    let (abort, _) = watch::channel(false);
+    RelayRequest {
+        body: body_queue,
+        response,
+        commands,
+        abort,
+    }
+}
+
 /// Call `router` as a service with one request whose body the host writes.
-fn open_request(router: axum::Router, head: &RequestHead) -> Result<RelayRequest> {
+///
+/// A target, method or header that is not valid HTTP for the relay (the
+/// host's parser may be more lenient) is answered `400` here: nothing a
+/// client sends makes this fail.
+fn open_request(router: axum::Router, head: &RequestHead) -> RelayRequest {
     let mut builder = http::Request::builder()
         .method(head.method.as_str())
         .uri(head.target.as_str());
     for pair in &head.headers {
-        let [name, value] = pair.as_slice() else {
-            return Err(failed("each header is a [name, value] pair"));
-        };
-        builder = builder.header(name.as_str(), value.as_str());
+        if let [name, value] = pair.as_slice() {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
     }
     let (body, chunks) = mpsc::channel::<BodyItem>(BODY_QUEUE_CHUNKS);
-    let request = builder
-        .body(Body::from_stream(stream::unfold(
-            Some(chunks),
-            |chunks| async move {
-                let mut chunks = chunks?;
-                match chunks.recv().await {
-                    Some(BodyItem::Chunk(chunk)) => Some((Ok(chunk), Some(chunks))),
-                    Some(BodyItem::End) => None,
-                    // Aborted, or the host dropped the handle before
-                    // ending the body: the relay must not read a
-                    // truncated body as a complete one.
-                    Some(BodyItem::Abort) | None => Some((
-                        Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "the host aborted the request body",
-                        )),
-                        None,
+    let request = builder.body(Body::from_stream(stream::unfold(
+        Some(chunks),
+        |chunks| async move {
+            let mut chunks = chunks?;
+            match chunks.recv().await {
+                Some(BodyItem::Chunk(chunk)) => Some((Ok(chunk), Some(chunks))),
+                Some(BodyItem::End) => None,
+                // Aborted, or the host dropped the handle before
+                // ending the body: the relay must not read a
+                // truncated body as a complete one.
+                Some(BodyItem::Abort) | None => Some((
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the host aborted the request body",
                     )),
-                }
-            },
-        )))
-        .map_err(failed)?;
+                    None,
+                )),
+            }
+        },
+    )));
+    let Ok(request) = request else {
+        return answered(400, &[("connection", "close")], BAD_REQUEST_BODY);
+    };
     let (answer, response) = watch::channel(None);
     let (commands, mut reads) = mpsc::channel::<ReadBody>(1);
     let (abort, mut aborted) = watch::channel(false);
@@ -346,12 +386,12 @@ fn open_request(router: axum::Router, head: &RequestHead) -> Result<RelayRequest
             }
         }
     });
-    Ok(RelayRequest {
+    RelayRequest {
         body,
         response,
         commands,
         abort,
-    })
+    }
 }
 
 enum BodyItem {
