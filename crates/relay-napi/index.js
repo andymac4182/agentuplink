@@ -13,6 +13,10 @@ const path = require('node:path')
 
 const native = require(path.join(__dirname, 'relay-napi.node'))
 
+// How long an upgraded socket whose stream the relay has ended is given to
+// end its own side before it is destroyed.
+const CLOSE_GRACE_MS = 2000
+
 // Headers that describe the host's own connection, not the request.
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te'])
 
@@ -169,17 +173,21 @@ class EmbeddedRelay {
       // Releases the relay's side and the socket.  `flush` keeps what was
       // already written to the socket (the relay's last bytes, a refusal):
       // it is destroyed once that is out.
+      let grace = null
       const finish = (flush) => {
         if (done) return
         done = true
+        clearTimeout(grace)
         stream.close()
         if (flush === true) socket.destroySoon()
         else socket.destroy()
         resolve()
       }
-      let open = 2 // directions not yet ended
+      // The stream is finished when both sides have ended theirs.
+      let relayEnded = false
+      let peerEnded = false
       const ended = () => {
-        if (--open === 0) finish(true)
+        if (relayEnded && peerEnded) finish(true)
       }
       try {
         // Relay to socket.  The relay delivers a bounded number of chunks
@@ -189,7 +197,17 @@ class EmbeddedRelay {
           if (done) return
           if (error) finish()
           else if (chunk === null) {
+            // The relay is finished with the stream: it reads nothing more
+            // and has nothing more to send.  The socket's write side is
+            // ended; what the peer still sends is discarded, so the relay's
+            // last bytes (a refusal, a close frame) are not lost to a reset.
+            // A peer that then neither ends nor closes is not waited for
+            // beyond the grace.
+            relayEnded = true
             socket.end()
+            stopSending()
+            grace = setTimeout(finish, CLOSE_GRACE_MS)
+            grace.unref()
             ended()
           } else if (socket.write(chunk)) stream.ack()
           else socket.once('drain', () => stream.ack())
@@ -207,10 +225,8 @@ class EmbeddedRelay {
       let sending = true
       let waiting = null
       const stopSending = () => {
-        if (!sending) return
         sending = false
         socket.resume()
-        ended()
       }
       const forward = (chunk) => {
         if (!sending) return
@@ -236,7 +252,10 @@ class EmbeddedRelay {
       socket.on('error', () => {})
       socket.on('data', forward)
       socket.once('end', () => {
-        if (sending) (waiting || Promise.resolve()).then(() => stream.end()).then(stopSending, stopSending)
+        peerEnded = true
+        // The relay may still send: it is told the peer is done sending.
+        if (sending) (waiting || Promise.resolve()).then(() => stream.end()).catch(stopSending)
+        ended()
       })
       // The socket closing, for any reason, ends both directions.
       socket.once('close', () => finish())
