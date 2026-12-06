@@ -892,6 +892,11 @@ async fn run_connect(path: PathBuf, json: bool, no_reconnect: bool) -> Result<()
         // A signal before a session is ready, or between sessions, is
         // `CANCELLED` and exit 130, as published.
         offline_stop: OfflineStop::Cancelled,
+        // A `connect` restarted right after its predecessor was killed (a
+        // service manager's restart, a reboot) meets that predecessor's
+        // owner lease for up to about 30 s. Retried for the first 60 s;
+        // after that `OWNER_BUSY` is exit 7, as published.
+        owner_busy_startup_grace: true,
     };
     supervisor::run(options, &mut stop, &mut ConnectOutput { json }).await
 }

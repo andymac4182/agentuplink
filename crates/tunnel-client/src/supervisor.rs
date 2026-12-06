@@ -66,6 +66,18 @@ pub struct SupervisorOptions {
     pub ipc: SupervisorIpcMode,
     /// How a stop request that finds no live session ends the supervisor.
     pub offline_stop: OfflineStop,
+    /// Retry `OWNER_BUSY` for the first [`OWNER_BUSY_STARTUP_GRACE`] of this
+    /// supervisor's life, instead of ending at the first one.
+    ///
+    /// A process that is started again right after its predecessor was
+    /// killed (a crash, a forced quit, a reboot) finds the device's owner
+    /// slot still held: the relay keeps a dead session's owner lease for up
+    /// to about 30 s. Without the grace that first `OWNER_BUSY` is terminal,
+    /// and a host with nobody to restart it stays disconnected. With it the
+    /// refusals are retried with the ordinary backoff until the grace ends;
+    /// a second connector that really is competing for the device still
+    /// ends `OWNER_BUSY`, after the grace instead of at once.
+    pub owner_busy_startup_grace: bool,
 }
 
 /// How [`run`] ends when a stop request arrives while no session is live:
@@ -343,6 +355,7 @@ where
         cua_opt_in,
         ipc,
         offline_stop,
+        owner_busy_startup_grace,
     } = options;
     let mut publisher = SupervisorPublisher::start(&config, ipc, observer)?;
     let mut stop = Stops {
@@ -358,6 +371,9 @@ where
                 &mut publisher,
                 observer,
                 (!reconnect, offline_stop),
+                Tolerance {
+                    owner_busy_startup_grace,
+                },
                 cua_opt_in,
             )
             .await
@@ -931,10 +947,10 @@ impl Cause {
 /// relay never noticed and every reconnect was refused until this window
 /// ended and the process exited 7 (measured by the M6-C23 review: 78
 /// refusals, exit 7 at 60.7 s). Outside the window -- including a
-/// fresh process's first attempt, which has no previous session --
+/// fresh process's first attempt, which has no previous session, unless
+/// [`SupervisorOptions::owner_busy_startup_grace`] is on --
 /// `OWNER_BUSY` is terminal, so a second connector for the same device still
-/// exits 7 at once; the only witness of that first-attempt rule with
-/// reconnect on is the unit test
+/// exits 7; the only witness of that rule with reconnect on is the unit test
 /// `owner_busy_is_retried_only_within_the_window_after_our_own_session`.
 const OWNER_BUSY_RECONNECT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 // M6-C68: a relay that lost the device's path evicts it after at most
@@ -945,23 +961,42 @@ const _: () = assert!(
         >= tunnel_protocol::DEVICE_CONTROL_IDLE_TIMEOUT.as_secs() + 5 + 15
 );
 
+/// How long after this supervisor started an `OWNER_BUSY` refusal is still
+/// read as the lease of a **previous process** for the same device, when
+/// [`SupervisorOptions::owner_busy_startup_grace`] is on. The same length as
+/// [`OWNER_BUSY_RECONNECT_WINDOW`], for the same reason: the relay holds a
+/// dead session's owner lease for at most 30 s, and twice that covers it
+/// with room for a backoff step. Measured from the supervisor's start, not
+/// from the first refusal, so a host that keeps the device from connecting
+/// for other reasons does not extend it.
+pub const OWNER_BUSY_STARTUP_GRACE: std::time::Duration = OWNER_BUSY_RECONNECT_WINDOW;
+
+/// What the host chose to tolerate: [`SupervisorOptions`]' policy fields,
+/// as the reconnect policy reads them.
+#[derive(Clone, Copy, Debug, Default)]
+struct Tolerance {
+    owner_busy_startup_grace: bool,
+}
+
 /// The reconnect policy for this run: the profile's `[reconnect]` table,
-/// with `--no-reconnect` able to switch it off.
+/// with `--no-reconnect` able to switch it off, and the host's tolerance.
 #[derive(Clone, Copy, Debug)]
 struct ReconnectPolicy {
     enabled: bool,
     initial: std::time::Duration,
     max: std::time::Duration,
     max_attempts: u32,
+    tolerance: Tolerance,
 }
 
 impl ReconnectPolicy {
-    fn new(config: &crate::ReconnectConfig, no_reconnect: bool) -> Self {
+    fn new(config: &crate::ReconnectConfig, no_reconnect: bool, tolerance: Tolerance) -> Self {
         Self {
             enabled: config.enabled && !no_reconnect,
             initial: std::time::Duration::from_millis(config.initial_delay_ms),
             max: std::time::Duration::from_millis(config.max_delay_ms),
             max_attempts: config.max_attempts,
+            tolerance,
         }
     }
 
@@ -1133,6 +1168,8 @@ struct ReconnectState {
     sessions: u64,
     /// When this process's most recent ready session ended.
     last_ready_end: Option<tokio::time::Instant>,
+    /// When the supervisor started; `None` only in tests that do not say.
+    started: Option<tokio::time::Instant>,
 }
 
 impl ReconnectState {
@@ -1154,9 +1191,18 @@ impl ReconnectState {
         let retryable = match cause.reconnect_class() {
             ReconnectClass::Retryable => true,
             ReconnectClass::Terminal => false,
-            ReconnectClass::OwnerBusy => self
-                .last_ready_end
-                .is_some_and(|ended| now.duration_since(ended) < OWNER_BUSY_RECONNECT_WINDOW),
+            ReconnectClass::OwnerBusy => {
+                // This process's own previous session, or -- when the host
+                // asked for the grace -- a previous process's.
+                let own_session = self
+                    .last_ready_end
+                    .is_some_and(|ended| now.duration_since(ended) < OWNER_BUSY_RECONNECT_WINDOW);
+                let previous_process = policy.tolerance.owner_busy_startup_grace
+                    && self.started.is_some_and(|started| {
+                        now.duration_since(started) < OWNER_BUSY_STARTUP_GRACE
+                    });
+                own_session || previous_process
+            }
         };
         if !policy.enabled || !retryable {
             return ReconnectDecision::Exit;
@@ -1595,12 +1641,16 @@ async fn run_supervised<S: StopSource, O: Observer>(
     publisher: &mut SupervisorPublisher,
     observer: &mut O,
     (no_reconnect, offline_stop): (bool, OfflineStop),
+    tolerance: Tolerance,
     cua_opt_in: bool,
 ) -> Result<(), SupervisorError> {
     let config = config.clone();
     let stop_bound = stop_join_bound(&config);
-    let policy = ReconnectPolicy::new(&config.reconnect, no_reconnect);
-    let mut state = ReconnectState::default();
+    let policy = ReconnectPolicy::new(&config.reconnect, no_reconnect, tolerance);
+    let mut state = ReconnectState {
+        started: Some(tokio::time::Instant::now()),
+        ..ReconnectState::default()
+    };
     // The retry in progress, if this attempt follows a failure.
     let mut retry: Option<u32> = None;
     loop {
@@ -3237,6 +3287,7 @@ mod tests {
                 max_attempts,
             },
             false,
+            Tolerance::default(),
         )
     }
 
@@ -3318,6 +3369,75 @@ mod tests {
         );
     }
 
+    /// Review round 2, item 1: a process started again right after its
+    /// predecessor was killed meets the predecessor's owner lease, which the
+    /// relay holds for up to about 30 s. With the startup grace that
+    /// `OWNER_BUSY` is retried, with the ordinary backoff, until 60 s after
+    /// the supervisor started; after that it is terminal as before. Without
+    /// the grace the first one is terminal.
+    #[test]
+    fn owner_busy_is_retried_during_the_startup_grace_when_the_host_asks() {
+        let tolerant = ReconnectPolicy {
+            tolerance: Tolerance {
+                owner_busy_startup_grace: true,
+            },
+            ..policy(1_000, 60_000, 0)
+        };
+        let start = tokio::time::Instant::now();
+        let started = || ReconnectState {
+            started: Some(start),
+            ..ReconnectState::default()
+        };
+
+        let mut state = started();
+        // The ordinary backoff: 1 s, 2 s, 4 s ceilings, not the maximum.
+        for (attempt, after_s, ceiling_ms) in [(1, 0, 1_000), (2, 20, 2_000), (3, 59, 4_000)] {
+            let decision = state.decide(
+                &tolerant,
+                Cause::OwnerBusy,
+                None,
+                start + std::time::Duration::from_secs(after_s),
+                u64::MAX,
+            );
+            assert_eq!(
+                decision,
+                ReconnectDecision::Retry {
+                    attempt,
+                    delay: tolerant.delay(attempt, u64::MAX)
+                },
+                "{after_s} s after the start"
+            );
+            assert!(tolerant.ceiling(attempt).as_millis() == ceiling_ms);
+        }
+        // The grace is measured from the start, not from the first refusal.
+        assert_eq!(
+            state.decide(
+                &tolerant,
+                Cause::OwnerBusy,
+                None,
+                start + OWNER_BUSY_STARTUP_GRACE,
+                0
+            ),
+            ReconnectDecision::Exit,
+            "another connector holds the device: terminal once the grace is over"
+        );
+
+        // Off, the first refusal ends the supervisor.
+        assert_eq!(
+            started().decide(&policy(1_000, 60_000, 0), Cause::OwnerBusy, None, start, 0),
+            ReconnectDecision::Exit
+        );
+        // Reconnect off wins over the grace.
+        let off = ReconnectPolicy {
+            enabled: false,
+            ..tolerant
+        };
+        assert_eq!(
+            started().decide(&off, Cause::OwnerBusy, None, start, 0),
+            ReconnectDecision::Exit
+        );
+    }
+
     /// Consecutive failures double the ceiling; a session that stayed ready
     /// for `max_delay` resets it, a shorter one does not (a relay that
     /// accepts and drops at once still backs off).
@@ -3326,7 +3446,11 @@ mod tests {
         // M6-C194 (a): the default policy's first delay is 500..=1000 ms; a
         // relay at its connection limit asks for 1000 ms, so the retry never
         // comes sooner, and a longer hint wins over a shorter backoff.
-        let policy = ReconnectPolicy::new(&crate::ReconnectConfig::default(), false);
+        let policy = ReconnectPolicy::new(
+            &crate::ReconnectConfig::default(),
+            false,
+            Tolerance::default(),
+        );
         let now = tokio::time::Instant::now();
         let error = SupervisorError::from_client(ClientError::ConnectionLimit {
             retry_after_ms: 1_000,
@@ -3441,7 +3565,11 @@ mod tests {
             ReconnectDecision::Exit
         );
 
-        let off = ReconnectPolicy::new(&crate::ReconnectConfig::default(), true);
+        let off = ReconnectPolicy::new(
+            &crate::ReconnectConfig::default(),
+            true,
+            Tolerance::default(),
+        );
         assert!(!off.enabled);
         assert_eq!(
             ReconnectState::default().decide(&off, Cause::TransportError, None, now, 0),

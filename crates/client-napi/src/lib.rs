@@ -328,6 +328,10 @@ pub fn start_client(options: ClientOptions, on_event: EventCallback) -> Result<C
         // The host's own `stop()` is an ordered stop in whatever phase it
         // arrives: a `stopped` event, and `wait()` resolves.
         offline_stop: OfflineStop::Ordered,
+        // An application relaunched right after a crash or a forced quit
+        // meets its own previous owner lease, which the relay holds for up
+        // to about 30 s: retried, not terminal, for the first 60 s.
+        owner_busy_startup_grace: true,
     };
     // The task holds a stop handle of its own.  When every handle is gone
     // the library takes that as a stop request, and the JavaScript object

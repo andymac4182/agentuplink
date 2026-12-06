@@ -250,6 +250,7 @@ impl Deployment {
             ipc: SupervisorIpcMode::Disabled,
             // The host's stop is an ordered stop in any phase.
             offline_stop: OfflineStop::Ordered,
+            owner_busy_startup_grace: true,
         }
     }
 

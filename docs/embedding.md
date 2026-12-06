@@ -128,7 +128,7 @@ The key-proof profile is TLS 1.3 only. A TLS terminator without TLS 1.3 ends the
   | `code` | Meaning for the host |
   |---|---|
   | `CREDENTIAL_ERROR` | The key proof or a certificate was refused, or the device is revoked. Re-enrol; do not restart with the same credentials. |
-  | `OWNER_BUSY` | Another client already holds this device. See the single-instance lock below. |
+  | `OWNER_BUSY` | Another client still held this device 60 s after this one started. Retried until then, because a relaunch right after a crash or a forced quit meets its own previous session: the relay keeps a dead session's owner lease for up to about 30 s. See the single-instance lock below. |
   | `INVALID_CONFIG`, `CONFIG_ERROR` | The profile is refused, an export cannot be set up, or the proxy demands authentication. |
   | `PROTOCOL_ERROR` | The relay and this client do not agree on the protocol, or the terminator has no TLS 1.3. |
   | `TRANSPORT_ERROR`, `SESSION_CLOSED`, `DEADLINE_EXCEEDED`, `AUTHORIZATION_STALE`, `RESOURCE_EXHAUSTED` | Retried while reconnect is on. Terminal only with `reconnect: false` or after the profile's `max_attempts`. |
@@ -138,7 +138,7 @@ The key-proof profile is TLS 1.3 only. A TLS terminator without TLS 1.3 ends the
 - **Keeping the returned `Client` is not required to keep the device connected.** Garbage-collecting it does not stop the client. Keep it anyway: without it nothing can call `stop()`, and only the process ending stops the device.
 - **`process.exit()` is required in a utility process.** Measured with Electron 45.6.1 on macOS: a utility process is still running 30 s after `wait()` resolved when the call is omitted. Neither the addon nor the `parentPort` listener is what keeps it: removing the `message` listener after `wait()` settled changed nothing, and a utility script with no addon and no listener at all did not exit either. Under plain Node the same client lets the process exit by itself 2 ms after `wait()` resolves (`e1_client_addon`), so the addon holds nothing once the client has ended.
 - **Handle `before-quit` in the main process.** Quitting the application ends the utility process with it: measured, the utility process exits with no `stopped` event, so the relay sees the device vanish instead of leave. Call `event.preventDefault()`, ask the utility process to `stop()`, and quit when it has exited; bound the wait and kill the utility process after it (`tests/electron-host/main.js` waits 5 s).
-- **Take `app.requestSingleInstanceLock()`** before starting the client, and quit if it is refused. A second instance would start a second client for the same device identity, which the relay refuses `OWNER_BUSY`; that is terminal for the newcomer. The lock is per user-data directory.
+- **Take `app.requestSingleInstanceLock()`** before starting the client, and quit if it is refused. A second instance would start a second client for the same device identity, which the relay refuses `OWNER_BUSY` for as long as the first holds the device. The newcomer retries that refusal for its first 60 s (`backoff` events with `code` `OWNER_BUSY`), because it cannot tell a live competitor from its own previous process, whose owner lease the relay keeps for up to about 30 s after a crash or a kill; after 60 s it ends with a terminal `OWNER_BUSY`. Once a client has had a ready session, an `OWNER_BUSY` within 60 s of that session ending is retried the same way. The lock is per user-data directory.
 
 ### Events
 
