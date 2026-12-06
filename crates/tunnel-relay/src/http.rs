@@ -5501,6 +5501,9 @@ fn peer_failure_response(error: PeerRuntimeError) -> Response {
         PeerRuntimeError::OwnerNotReady { retry_after_ms } => {
             return retryable_peer_failure_response(retry_after_ms);
         }
+        PeerRuntimeError::PeerAbsent { retry_after_ms } => {
+            return peer_absent_response(retry_after_ms);
+        }
         PeerRuntimeError::RotationFreeze { retry_after_ms } => {
             return rotation_freeze_response(retry_after_ms);
         }
@@ -5609,6 +5612,31 @@ fn peer_trust_unavailable_response() -> Response {
     )
         .into_response();
     let retry_after_seconds = PEER_TRUST_UNAVAILABLE_RETRY_AFTER_MS.div_ceil(1_000);
+    if let Ok(value) = HeaderValue::from_str(&retry_after_seconds.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+/// The answer for a request whose owner relay is excused as absent (task row
+/// E1-14).  Nothing was dialled: `PEER_UNAVAILABLE` / `not_dispatched` /
+/// retryable.  The hint is one route refresh interval; by then either the
+/// relay has returned and been probed, or its lease is closer to letting the
+/// device establish a fresh owner.
+fn peer_absent_response(retry_after_ms: u64) -> Response {
+    let retry_after_ms = retry_after_ms.clamp(1, crate::peer_runtime::ABSENT_PEER_RETRY_AFTER_MS);
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ErrorBody {
+            code: "PEER_UNAVAILABLE",
+            execution: "not_dispatched",
+            message: "the device's owner relay is not running; retry after the bounded hint",
+            retryable: Some(true),
+            retry_after_ms: Some(retry_after_ms),
+        }),
+    )
+        .into_response();
+    let retry_after_seconds = retry_after_ms.div_ceil(1_000);
     if let Ok(value) = HeaderValue::from_str(&retry_after_seconds.to_string()) {
         response.headers_mut().insert(header::RETRY_AFTER, value);
     }
@@ -6919,6 +6947,38 @@ mod tests {
             RelayError::OwnerNotReady,
         ));
         assert_eq!(count("devices"), other);
+    }
+
+    /// E1-14: a request whose owner relay is excused as absent is answered
+    /// as a not-dispatched, retryable peer-unavailable -- never `unknown`.
+    #[tokio::test]
+    async fn e1_14_absent_owner_relay_response_is_retryable_before_dispatch() {
+        let response = peer_failure_response(PeerRuntimeError::PeerAbsent {
+            retry_after_ms: crate::peer_runtime::ABSENT_PEER_RETRY_AFTER_MS,
+        });
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("5")
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("bounded retry body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("retry response JSON");
+        assert_eq!(body["code"], "PEER_UNAVAILABLE");
+        assert_eq!(body["execution"], "not_dispatched");
+        assert_eq!(body["retryable"], true);
+        assert_eq!(body["retry_after_ms"], 5_000);
+        // The fault record names the cause; it is not a transport fault and
+        // not the owner's decision.
+        let cause = crate::peer_fault_diagnostics::PeerFaultCause::from_error(
+            &PeerRuntimeError::PeerAbsent { retry_after_ms: 1 },
+        );
+        assert_eq!(cause.as_str(), "peer_absent");
+        assert!(!cause.is_owner_decision());
     }
 
     #[tokio::test]

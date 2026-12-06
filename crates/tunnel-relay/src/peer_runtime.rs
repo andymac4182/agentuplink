@@ -160,6 +160,10 @@ const PEER_ERROR_CODE_HEADER: &str = "x-agent-tunnel-error-code";
 const PEER_RETRYABLE_HEADER: &str = "x-agent-tunnel-retryable";
 const PEER_RETRY_AFTER_MS_HEADER: &str = "x-agent-tunnel-retry-after-ms";
 pub(crate) const OWNER_NOT_READY_RETRY_AFTER_MS: u64 = 250;
+/// Retry hint for a request whose owner relay is excused as absent
+/// (E1-14).  One route refresh interval: the soonest a returned peer can be
+/// probed, and about when a dead owner's lease lets a successor claim.
+pub(crate) const ABSENT_PEER_RETRY_AFTER_MS: u64 = 5_000;
 pub(crate) const STREAM_LIMIT_RETRY_AFTER_MS: u64 = 250;
 const MAX_OWNER_NOT_READY_RETRY_AFTER_MS: u64 = 5_000;
 const MAX_STREAM_LIMIT_RETRY_AFTER_MS: u64 = 5_000;
@@ -397,6 +401,13 @@ pub enum PeerRuntimeError {
     /// named (task row M7-C110).  Pre-admission; the ingress has dropped its
     /// cached route, so a consumer retry performs a fresh owner lookup.
     OwnerChanged { retry_after_ms: u64 },
+    /// The owner's relay is currently excused as absent (task row E1-14):
+    /// its probe gets no answer and the shared authority holds no liveness
+    /// beacon for it.  Nothing was dialled, so nothing was dispatched.  This
+    /// is a statement about this relay's fresh route evidence, not a
+    /// transport fault against the peer; the route refresh pass alone
+    /// notices the peer's return.
+    PeerAbsent { retry_after_ms: u64 },
     /// The authenticated peer membership admission expired.
     MembershipExpired,
     /// The peer stream was already completed or cancelled.
@@ -423,6 +434,9 @@ impl fmt::Display for PeerRuntimeError {
                 formatter.write_str("peer stream has an invalid first record")
             }
             Self::OwnerNotReady { .. } => formatter.write_str("peer owner is not ready"),
+            Self::PeerAbsent { .. } => {
+                formatter.write_str("owner relay is absent; its route is not routable")
+            }
             Self::RotationFreeze { .. } => {
                 formatter.write_str("peer owner is in a data-rotation freeze")
             }
@@ -543,6 +557,7 @@ fn peer_transport_error(error: PeerRuntimeError) -> PeerTransportError {
         | PeerRuntimeError::RemoteStatus(_)
         | PeerRuntimeError::UnexpectedRecord(_)
         | PeerRuntimeError::OwnerNotReady { .. }
+        | PeerRuntimeError::PeerAbsent { .. }
         | PeerRuntimeError::RotationFreeze { .. }
         | PeerRuntimeError::Capacity { .. }
         | PeerRuntimeError::OwnerChanged { .. } => {
@@ -1756,6 +1771,22 @@ impl PeerRuntime {
             .body(())
             .map_err(|_| PeerRuntimeError::Closed)?;
         let readiness_target = PeerRouteTarget::from_verified_binding(binding);
+        // A route the refresh pass currently excuses as absent is not
+        // routable (E1-14).  Answer at once instead of spending the peer
+        // handshake deadline dialling a relay that shared evidence says is
+        // gone.  Only a fresh `Absent` route is refused here -- the same
+        // check cluster readiness uses -- so a reachable, pending or merely
+        // unreachable route is dialled exactly as before, and a returned
+        // peer is routable again as soon as one refresh pass has probed it.
+        if self
+            .readiness
+            .as_ref()
+            .is_some_and(|readiness| readiness.route_excused(&readiness_target))
+        {
+            return Err(PeerRuntimeError::PeerAbsent {
+                retry_after_ms: ABSENT_PEER_RETRY_AFTER_MS,
+            });
+        }
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::PoolConnect);
         }

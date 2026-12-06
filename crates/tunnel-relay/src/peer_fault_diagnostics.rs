@@ -239,6 +239,8 @@ pub enum PeerFaultCause {
     UnexpectedRecord,
     /// The owner is committed but not ready.
     OwnerNotReady,
+    /// The owner's relay is excused as absent; nothing was dialled (E1-14).
+    PeerAbsent,
     /// The owner held the request across a scheduled data-rotation freeze
     /// and the freeze outlasted the bound, or the hold was full (M3-15).
     RotationFreeze,
@@ -263,7 +265,7 @@ impl PeerFaultCause {
     /// `tunnel-test-harness` compares them, and the exhaustive match in
     /// `every_cause_is_enumerated` below fails to compile if a variant is
     /// added without being listed here.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::NoLiveOwner,
         Self::Catalog,
         Self::Membership,
@@ -286,6 +288,7 @@ impl PeerFaultCause {
         Self::InvalidRoute,
         Self::UnexpectedRecord,
         Self::OwnerNotReady,
+        Self::PeerAbsent,
         Self::RotationFreeze,
         Self::Capacity,
         Self::OwnerChanged,
@@ -319,6 +322,7 @@ impl PeerFaultCause {
             Self::InvalidRoute => "invalid_route",
             Self::UnexpectedRecord => "unexpected_record",
             Self::OwnerNotReady => "owner_not_ready",
+            Self::PeerAbsent => "peer_absent",
             Self::RotationFreeze => "rotation_freeze",
             Self::Capacity => "capacity",
             Self::OwnerChanged => "owner_changed",
@@ -367,6 +371,7 @@ impl PeerFaultCause {
             PeerRuntimeError::InvalidRoute(_) => Self::InvalidRoute,
             PeerRuntimeError::UnexpectedRecord(_) => Self::UnexpectedRecord,
             PeerRuntimeError::OwnerNotReady { .. } => Self::OwnerNotReady,
+            PeerRuntimeError::PeerAbsent { .. } => Self::PeerAbsent,
             PeerRuntimeError::RotationFreeze { .. } => Self::RotationFreeze,
             PeerRuntimeError::Capacity { .. } => Self::Capacity,
             PeerRuntimeError::OwnerChanged { .. } => Self::OwnerChanged,
@@ -1021,6 +1026,7 @@ mod tests {
                 | PeerFaultCause::InvalidRoute
                 | PeerFaultCause::UnexpectedRecord
                 | PeerFaultCause::OwnerNotReady
+                | PeerFaultCause::PeerAbsent
                 | PeerFaultCause::RotationFreeze
                 | PeerFaultCause::Capacity
                 | PeerFaultCause::OwnerChanged
@@ -1125,6 +1131,10 @@ mod tests {
             (
                 PeerRuntimeError::OwnerNotReady { retry_after_ms: 1 },
                 PeerFaultCause::OwnerNotReady,
+            ),
+            (
+                PeerRuntimeError::PeerAbsent { retry_after_ms: 1 },
+                PeerFaultCause::PeerAbsent,
             ),
             (
                 PeerRuntimeError::Capacity { retry_after_ms: 1 },

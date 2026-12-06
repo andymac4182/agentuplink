@@ -1295,6 +1295,21 @@ impl PeerReadiness {
         }
     }
 
+    /// Whether the route this verified binding names is excused as absent
+    /// right now (E1-14): the state cluster readiness accepts in place of a
+    /// reachable route, with the same freshness bound measured at this read.
+    /// An unknown route, a route whose signed pins do not cover the binding,
+    /// and every state other than a fresh `Absent` answer `false`.
+    #[must_use]
+    pub fn route_excused(&self, target: &PeerRouteTarget) -> bool {
+        let table = self.current_table();
+        table
+            .routes
+            .get(&target.key())
+            .filter(|required| required.target.matches_route_observation(target))
+            .is_some_and(|required| required.excused(table.probe_ttl))
+    }
+
     /// Check whether an authenticated peer certificate belongs to one of the
     /// currently verified route targets.  Probe admission intentionally does
     /// not require the route to have completed its outbound probe: requiring
@@ -2503,5 +2518,40 @@ mod tests {
         let snapshot = readiness.snapshot();
         assert_eq!(snapshot.reachable_routes, 0);
         assert_eq!(snapshot.excused_routes, 2);
+    }
+
+    /// The open path's check is the readiness check: only a fresh `Absent`
+    /// route that the binding's key belongs to is refused without a dial.
+    #[tokio::test]
+    async fn e1_14_only_a_fresh_absent_route_is_refused_without_a_dial() {
+        let (readiness, alive, dead) = ready_with_two_routes(Duration::from_millis(250)).await;
+        assert!(!readiness.route_excused(&dead), "a reachable route");
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert!(!readiness.route_excused(&dead), "one confirmation");
+        pass_with_absent_beacon(&readiness, &alive, &dead).await;
+        assert!(readiness.route_excused(&dead), "a fresh absent route");
+        assert!(
+            !readiness.route_excused(&alive),
+            "the other, reachable route"
+        );
+        // A binding for the same node under a key the signed route does not
+        // approve, and an unknown node, are not this route.
+        assert!(!readiness.route_excused(&target("peer-bb", "unapproved")));
+        assert!(!readiness.route_excused(&target("peer-zz", "b")));
+        // The same freshness bound as readiness, measured at this read.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Absent);
+        assert!(!readiness.route_excused(&dead), "a stale absence");
+        assert!(!readiness.is_ready(), "and readiness agrees");
+        // Pending, unreachable and capacity-exhausted routes are dialled.
+        for probe in [
+            PeerProbeState::Unreachable,
+            PeerProbeState::CapacityExhausted,
+        ] {
+            pass_with_probe(&readiness, &alive, &dead, probe).await;
+            assert!(!readiness.route_excused(&dead), "{probe:?}");
+        }
+        readiness.reset_route_probes().await;
+        assert!(!readiness.route_excused(&dead), "pending");
     }
 }

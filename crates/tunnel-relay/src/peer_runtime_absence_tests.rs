@@ -13,10 +13,23 @@
 //! timeouts it sends GOAWAY, which is an answer and is never excused.
 
 use super::*;
+use std::collections::BTreeMap;
+use tunnel_catalog::{OwnerClaim, OwnerToken};
+use tunnel_cluster::{
+    envelope::{Destination, HealthRequest, InternalRequest, InternalRoute, RequestEnvelope},
+    membership::{
+        MEMBERSHIP_SCHEMA_VERSION, MembershipCheckpoint, MembershipIssuer, MembershipPolicy,
+        MembershipRecord, MembershipVerifier, PrivateEndpointPolicy, RELAY_PEER_ROLE, RelayKey,
+        TrustedPublisherKey, VerifiedPeerBinding,
+    },
+};
+use uuid::Uuid;
+
 use crate::relay_beacon::{
     RELAY_BEACON_OPERATION_DEADLINE,
     tests::{BeaconFault, SwitchableBeacons, liveness_for},
 };
+use crate::routing::OwnerRoute;
 
 const DESTINATION_BEACON_BOOT: &str = "probe-destination-beacon-boot";
 
@@ -361,4 +374,196 @@ fn e1_14_only_unanswered_transport_failures_may_be_absence() {
     ] {
         assert!(!may_be_absence(&error), "{error:?} may be excused");
     }
+}
+
+const OPEN_DEPLOYMENT: &str = "e1-14-open-deployment";
+const OPEN_PUBLISHER: &str = "e1-14-open-publisher";
+
+/// A verified binding for the fixture's destination relay, from a signed
+/// membership record generated for this test.
+fn destination_binding(target: &PeerRouteTarget) -> VerifiedPeerBinding {
+    let address: SocketAddr = target.peer_endpoint().parse().expect("endpoint");
+    let endpoint_policy =
+        PrivateEndpointPolicy::allowlisted(["127.0.0.1"], [target.server_name()], [address.port()])
+            .expect("endpoint policy");
+    let policy = MembershipPolicy::new(OPEN_DEPLOYMENT, TEST_OPEN_INCARNATION, endpoint_policy)
+        .expect("membership policy");
+    let (issuer, _) = MembershipIssuer::generate(OPEN_PUBLISHER).expect("issuer");
+    let trusted = TrustedPublisherKey::new(OPEN_PUBLISHER, issuer.public_key().expect("key"))
+        .expect("trusted key");
+    let mut verifier = MembershipVerifier::new(policy, [trusted]).expect("verifier");
+    let now = Utc::now();
+    let window = chrono::Duration::seconds(50);
+    let checkpoint = MembershipCheckpoint {
+        schema_version: MEMBERSHIP_SCHEMA_VERSION,
+        deployment_id: OPEN_DEPLOYMENT.to_owned(),
+        deployment_incarnation: TEST_OPEN_INCARNATION.to_owned(),
+        checkpoint_version: 1,
+        nonce: "e1-14-open-nonce".to_owned(),
+        minimum_versions: BTreeMap::from([(DESTINATION_NODE.to_owned(), 1)]),
+        issued_at: now - chrono::Duration::seconds(1),
+        not_before: now - chrono::Duration::seconds(1),
+        expires_at: now + window,
+    };
+    let checkpoint = issuer
+        .sign_checkpoint_bytes(checkpoint)
+        .expect("checkpoint");
+    verifier
+        .verify_checkpoint(&checkpoint, "e1-14-open-nonce", now)
+        .expect("checkpoint verification");
+    let spki = target.approved_spki_sha256()[0].clone();
+    let record = MembershipRecord {
+        schema_version: MEMBERSHIP_SCHEMA_VERSION,
+        deployment_id: OPEN_DEPLOYMENT.to_owned(),
+        deployment_incarnation: TEST_OPEN_INCARNATION.to_owned(),
+        node_id: DESTINATION_NODE.to_owned(),
+        record_version: 1,
+        roles: vec![RELAY_PEER_ROLE.to_owned()],
+        peer_endpoint: target.peer_endpoint().to_owned(),
+        server_name: target.server_name().to_owned(),
+        keys: vec![RelayKey {
+            key_id: "e1-14-open-key".to_owned(),
+            spki_sha256: spki.clone(),
+            not_before: now - chrono::Duration::seconds(1),
+            expires_at: now + window,
+            revoked: false,
+        }],
+        issued_at: now - chrono::Duration::seconds(1),
+        not_before: now - chrono::Duration::seconds(1),
+        expires_at: now + window,
+    };
+    let signed = issuer.sign_membership_bytes(record).expect("record");
+    verifier
+        .verify_membership(&signed, now)
+        .expect("record verification")
+        .bind_peer(DESTINATION_NODE, DESTINATION_BOOT, &spki, now)
+        .expect("peer binding")
+}
+
+const TEST_OPEN_INCARNATION: &str = "e1-14-open-incarnation";
+
+fn open_owner_token() -> OwnerToken {
+    OwnerToken {
+        deployment_incarnation: TEST_OPEN_INCARNATION.to_owned(),
+        tenant_id: Uuid::from_u128(0xe114_0000_0000_0000_0000_0000_0000_0001),
+        device_id: Uuid::from_u128(0xe114_0000_0000_0000_0000_0000_0000_0002),
+        node_id: DESTINATION_NODE.to_owned(),
+        boot_id: DESTINATION_BOOT.to_owned(),
+        session_id: "e1-14-open-session".to_owned(),
+        epoch: 1,
+    }
+}
+
+/// One owner-routed request from the source relay to the destination, as
+/// the consumer paths issue it.  Returns the outcome and how long it took.
+async fn open_to_destination(
+    fixture: &AbsenceFixture,
+    binding: &VerifiedPeerBinding,
+    label: &str,
+) -> (Result<(), PeerRuntimeError>, Duration) {
+    let route = OwnerRoute::Remote {
+        owner: OwnerClaim {
+            token: open_owner_token(),
+            lease_expires_at: Utc::now() + chrono::Duration::seconds(60),
+        },
+        peer: Some(binding.clone()),
+    };
+    let envelope = RequestEnvelope::new(
+        InternalRoute::Health,
+        label,
+        tunnel_cluster::envelope::PeerIdentity::new(SOURCE_NODE, SOURCE_BOOT),
+        Destination::new(
+            open_owner_token(),
+            Uuid::from_u128(0xe114_0000_0000_0000_0000_0000_0000_0003),
+        ),
+        2_000,
+        Some(2_000),
+        InternalRequest::Health(HealthRequest {
+            check_id: label.to_owned(),
+        }),
+    );
+    let started = Instant::now();
+    let result = fixture.runtime.open(&route, envelope).await.map(drop);
+    (result, started.elapsed())
+}
+
+/// An owner-routed request toward an excused peer is answered at once with
+/// the typed not-dispatched outcome and without a dial; a route in any other
+/// state is dialled; and once the peer has returned and one pass has probed
+/// it, requests are dialled again.
+#[tokio::test]
+async fn e1_14_open_toward_an_excused_peer_fails_at_once_and_resumes_after_its_return() {
+    let fixture = AbsenceFixture::ready().await;
+    let binding = destination_binding(&fixture.h3.target);
+
+    // Control: a reachable route is dialled.  The fixture's binding provider
+    // holds no owner bindings, so the open ends, after the connection is
+    // made, at the post-handshake binding lookup.  What matters is that it
+    // got past the point where an excused route is refused.
+    let (reachable, _) = open_to_destination(&fixture, &binding, "e1-14-reachable").await;
+    assert!(
+        !matches!(reachable, Err(PeerRuntimeError::PeerAbsent { .. })),
+        "a reachable route was refused as absent"
+    );
+    let dialled = format!("{reachable:?}");
+
+    fixture.h3.set_mode(ProbeMode::Blackhole);
+    assert!(fixture.pass().await.is_err());
+    // One confirmation: unreachable, and this relay is unready, so the open
+    // is refused by the readiness gate exactly as before E1-14.
+    let (unready, _) = open_to_destination(&fixture, &binding, "e1-14-unready").await;
+    assert!(
+        matches!(unready, Err(PeerRuntimeError::Membership(_))),
+        "an unready relay did not refuse the open as before: {unready:?}"
+    );
+    assert!(fixture.pass().await.is_err());
+    assert_eq!(fixture.state(), PeerProbeState::Absent);
+    assert!(
+        fixture.is_ready(),
+        "control: excused, so this relay is ready"
+    );
+
+    // Excused and ready: answered at once, typed, nothing dialled.
+    for attempt in 0..3 {
+        let (absent, elapsed) = open_to_destination(&fixture, &binding, "e1-14-absent").await;
+        assert!(
+            matches!(
+                absent,
+                Err(PeerRuntimeError::PeerAbsent {
+                    retry_after_ms: ABSENT_PEER_RETRY_AFTER_MS
+                })
+            ),
+            "attempt {attempt}: an excused route answered {absent:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "attempt {attempt}: an excused route took {elapsed:?} to refuse"
+        );
+    }
+    // The refusal is not evidence about the peer: the excuse and this
+    // relay's readiness are untouched.
+    assert_eq!(fixture.state(), PeerProbeState::Absent);
+    assert!(fixture.is_ready());
+
+    // The peer returns.  Until a pass has probed it the route is still
+    // refused; after the first successful pass requests are dialled again.
+    fixture.h3.set_mode(ProbeMode::Runtime);
+    let (still_absent, _) = open_to_destination(&fixture, &binding, "e1-14-returned").await;
+    assert!(
+        matches!(still_absent, Err(PeerRuntimeError::PeerAbsent { .. })),
+        "the open path, not the refresh pass, noticed the peer's return: {still_absent:?}"
+    );
+    let started = Instant::now();
+    while fixture.pass().await.is_err() {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(fixture.state(), PeerProbeState::Reachable);
+    let (resumed, _) = open_to_destination(&fixture, &binding, "e1-14-resumed").await;
+    assert_eq!(
+        format!("{resumed:?}"),
+        dialled,
+        "after the peer's return and one pass the request was not dialled as before"
+    );
+    fixture.shutdown().await;
 }
