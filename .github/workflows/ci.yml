@@ -790,3 +790,24 @@ jobs:
           # `--ignored` with a renamed or removed test would pass with nothing
           # run; require the one gate to have run and passed.
           grep -F "test result: ok. 1 passed" "$RUNNER_TEMP/e1-embedded.log"
+      # E1-09/E1-20: the client addon's host contract, from plain Node with the
+      # package assembled as an application installs it.
+      - name: Run the client addon contract gate
+        shell: bash
+        run: |
+          cargo +1.95.0 test --locked -p tunnel-test-harness --test e1_client_addon \
+            -- --ignored --nocapture | tee "$RUNNER_TEMP/e1-client-addon.log"
+          # Require the cases to have run, not merely nothing to have failed.
+          grep -E "test result: ok\. [1-9][0-9]* passed; 0 failed" "$RUNNER_TEMP/e1-client-addon.log"
+      # E1-21: the relay addon's own Node tests.  They need the stand-in relay
+      # that only a `bench` build exports, so this builds last: it replaces
+      # the library the gate above used.
+      - name: Run the relay addon Node tests
+        shell: bash
+        run: |
+          cargo +1.95.0 build --locked -p relay-napi --features bench
+          cd crates/relay-napi
+          RELAY_NAPI_TEST_BINARY="$GITHUB_WORKSPACE/target/debug/librelay_napi.so" \
+            node --test --test-timeout 60000 test/ | tee "$RUNNER_TEMP/relay-addon-node.log"
+          grep -E "^(ℹ|#) pass [1-9][0-9]*$" "$RUNNER_TEMP/relay-addon-node.log"
+          grep -E "^(ℹ|#) fail 0$" "$RUNNER_TEMP/relay-addon-node.log"
