@@ -529,14 +529,11 @@ async fn a_keepalive_on_a_forwarded_control_stream_ends_it_unanswered() {
         .await
         .expect("send Keepalive on the control stream");
     let mut rest = Vec::new();
-    loop {
-        match timeout(Duration::from_secs(2), stream.recv_chunk())
-            .await
-            .expect("the control stream ends within the budget")
-        {
-            Ok(Some(chunk)) => rest.extend_from_slice(chunk.as_bytes()),
-            Ok(None) | Err(_) => break,
-        }
+    while let Ok(Some(chunk)) = timeout(Duration::from_secs(2), stream.recv_chunk())
+        .await
+        .expect("the control stream ends within the budget")
+    {
+        rest.extend_from_slice(chunk.as_bytes());
     }
     // Whatever the owner flushed before ending the stream, none of it is a
     // Keepalive: walk the records and check every kind.
