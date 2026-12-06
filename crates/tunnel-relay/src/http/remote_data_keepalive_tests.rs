@@ -14,10 +14,12 @@
 //! The owner-local half of the row is
 //! `tests/e1_embedded_ingress.rs::an_idle_data_socket_is_pinged_and_a_pong_leaves_it_open`.
 //!
-//! The fixture's peer transport runs the production limits, not the other
-//! cleanup tests' three-second ones: a keepalive Ping and its Pong stop at the
-//! ingress and never cross the peer stream, so an idle forwarded data stream
-//! is silent on the mesh for as long as the test measures.
+//! The fixture's peer transport runs the production limits (60 s idle), not
+//! the other cleanup tests' three-second ones: a keepalive Ping and its Pong
+//! stop at the ingress and never cross the peer stream, so an idle forwarded
+//! data stream is silent on the mesh for the 20 s the first test measures.
+//! What that silence costs past the peer idle timeout is the ignored test at
+//! the end of this file.
 //!
 //! Every certificate and key is generated at test time.
 
@@ -171,7 +173,11 @@ struct SplitIngress {
 
 impl SplitIngress {
     async fn start(label: &str) -> Self {
-        let fixture = H3PeerFixture::new_production(PeerTransportLimits::default()).await;
+        Self::start_with(label, PeerTransportLimits::default()).await
+    }
+
+    async fn start_with(label: &str, limits: PeerTransportLimits) -> Self {
+        let fixture = H3PeerFixture::new_production(limits).await;
         let device = ProvingDevice::new();
         let now = Utc::now();
         // Only the credential: the device and its tenant are already seeded.
@@ -330,6 +336,69 @@ async fn an_idle_forwarded_data_socket_is_pinged_and_a_pong_leaves_it_open() {
             .sockets,
         2,
         "the forwarded carrier must still be attached after two keepalives"
+    );
+    split.shutdown().await;
+}
+
+/// A defect found while closing E1-13, kept failing and not fixed here.
+///
+/// The keepalive stops at the ingress: `handle_remote_device_data` sends the
+/// Ping to the device and drops the Pong, so an idle forwarded data stream
+/// carries nothing over the peer mesh.  The owner's `handle_peer_device_data`
+/// reads that stream under the peer transport's idle timeout, so it times the
+/// carrier out and the ingress resets the device's socket, keepalive or not.
+/// Measured with a 14 s peer idle timeout: Ping at 10.0 s answered, socket
+/// reset at 14.0 s, owner diagnostics `IngressReceive` / `TimedOut`.
+///
+/// The idle timeout here is shortened only to keep the test short and inside
+/// the fixture's 30 s membership validity; production's is up to 60 s.
+#[tokio::test]
+#[ignore = "known defect (E1-13 follow-up): an idle forwarded data socket is reset at the peer idle timeout"]
+async fn an_idle_forwarded_data_socket_outlives_the_peer_idle_timeout() {
+    const INTERVAL: Duration = DEVICE_CONTROL_PING_INTERVAL;
+    const PEER_IDLE: Duration = Duration::from_secs(14);
+    let mut split = SplitIngress::start_with(
+        "e1-13-peer-idle",
+        PeerTransportLimits::default()
+            .with_timeouts(PEER_IDLE, Duration::from_secs(30))
+            .expect("peer limits"),
+    )
+    .await;
+
+    // Idle, every Ping answered, until well past the peer idle timeout.
+    let observe = PEER_IDLE + INTERVAL;
+    let mut pings = Vec::new();
+    loop {
+        let remaining = observe.saturating_sub(split.attached.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        match timeout(remaining, split.data.next()).await {
+            Err(_) => break,
+            Ok(Some(Ok(WsMessage::Ping(_)))) => {
+                pings.push(split.attached.elapsed());
+                split.data.flush().await.expect("answer the Ping");
+            }
+            Ok(ended) => panic!(
+                "the idle forwarded data socket ended {:?} after attach (peer idle timeout \
+                 {PEER_IDLE:?}, Pings answered at {pings:?}): {ended:?}",
+                split.attached.elapsed()
+            ),
+        }
+    }
+    assert_eq!(pings.len(), 2, "one Ping per interval: {pings:?}");
+    let owner = split
+        .fixture
+        .handle
+        .snapshot()
+        .await
+        .expect("owner snapshot");
+    assert_eq!(
+        find_session(&owner, device_id())
+            .expect("the owner still holds the session")
+            .sockets,
+        2,
+        "the forwarded carrier must outlive the peer idle timeout"
     );
     split.shutdown().await;
 }
