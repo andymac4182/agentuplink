@@ -548,6 +548,33 @@ async fn e1_27_a_stream_whose_token_expired_by_its_close_is_not_offered() {
     assert!(!fixture.stream().authorization_in_flight);
 }
 
+/// A stream closed before its first confirmation never had a record
+/// dispatched on it, so the device holds nothing to lose: its initial
+/// challenge is refused as before, without a catalog read.  (The in-flight
+/// order is `terminal_stream_challenge_resolution_is_answered_to_the_connector`.)
+#[tokio::test]
+async fn e1_27_a_stream_closed_before_its_first_confirmation_is_not_offered() {
+    let mut fixture = Fixture::new("unconfirmed").await;
+    // As a freshly admitted stream: never confirmed.
+    fixture.stream_mut().authorized_until = None;
+    let operation_id = fixture.operation_id.clone();
+    fixture
+        .actor
+        .close_echo_stream(&fixture.key.clone(), fixture.stream_id, &operation_id);
+    assert_eq!(fixture.frames(), [FrameKind::Fin]);
+    assert_eq!(fixture.stream().clean_close, CleanCloseRefresh::Withdrawn);
+
+    fixture.challenge("initial");
+    assert_eq!(
+        fixture.refused(),
+        [(
+            "initial".to_owned(),
+            AUTHORIZATION_INVALIDATED_STREAM_CLOSED.to_owned()
+        )]
+    );
+    assert!(!fixture.stream().authorization_in_flight);
+}
+
 /// A FIN the relay could not publish is not a clean close.
 #[tokio::test]
 async fn e1_27_a_close_whose_fin_was_not_published_is_not_offered() {

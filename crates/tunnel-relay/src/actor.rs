@@ -9659,15 +9659,19 @@ impl RelayActor {
                     stream.terminal_fin_failure = true;
                 }
                 // E1-27: only a record stream ended by the relay's own FIN --
-                // on the wire, or held behind a rotation freeze -- with no
-                // authorization failure recorded keeps answering a refresh on
-                // its merits.  A RESET, an unpublished FIN, an expired token
-                // (recorded just above as `AUTHORIZATION_EXPIRED`) and every
-                // HTTP stream end the offer here.
+                // on the wire, or held behind a rotation freeze -- whose
+                // authorization was confirmed at least once and has no
+                // failure recorded keeps answering a refresh on its merits.
+                // A RESET, an unpublished FIN, an expired token (recorded
+                // just above as `AUTHORIZATION_EXPIRED`), a stream that was
+                // never confirmed (the relay dispatched nothing on it, so the
+                // connector holds no record) and every HTTP stream end the
+                // offer here.
                 stream.clean_close.apply(
                     if fin_queued
                         && matches!(close_terminal, Terminal::Fin)
                         && stream.http.is_none()
+                        && stream.authorized_until.is_some()
                         && stream.authorization_failure_code.is_none()
                     {
                         CleanCloseEvent::RelayFinClean

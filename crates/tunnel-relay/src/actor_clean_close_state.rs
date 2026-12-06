@@ -9,8 +9,8 @@
 //! records undispatched, although its authorization was still valid.
 //!
 //! So a stream the relay ended **cleanly** -- with its own FIN, queued or
-//! held behind a rotation freeze, and with no authorization failure recorded
-//! -- keeps answering a refresh on its merits: the same catalog read and the
+//! held behind a rotation freeze, after at least one confirmation and with no
+//! authorization failure recorded -- keeps answering a refresh on its merits: the same catalog read and the
 //! same checks as an open stream, confirmed only if all of them pass.  This
 //! state records only *whether the question is still asked*; it never
 //! decides the answer, so a revoked, expired or changed authorization is
@@ -34,16 +34,17 @@ pub(super) enum CleanCloseRefresh {
     /// has not yet ended its direction: a refresh is evaluated on its merits.
     Offered,
     /// No refresh is evaluated: the stream ended some other way (a RESET, an
-    /// authorization failure, an unpublished FIN, the connector ending
-    /// first), the connector has answered the clean FIN, or a refresh was
-    /// refused.  Final.
+    /// authorization failure, an unpublished FIN, a close before any
+    /// confirmation, the connector ending first), the connector has answered
+    /// the clean FIN, or a refresh was refused.  Final.
     Withdrawn,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CleanCloseEvent {
-    /// The relay ended the stream with its own FIN -- queued, or held behind
-    /// a rotation freeze -- with no authorization failure recorded.
+    /// The relay ended a previously confirmed stream with its own FIN --
+    /// queued, or held behind a rotation freeze -- with no authorization
+    /// failure recorded.
     RelayFinClean,
     /// The stream became terminal any other way, or its clean FIN could not
     /// be published.
