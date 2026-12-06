@@ -45,6 +45,15 @@ use crate::{
     sanitize_error,
 };
 
+/// A key-proof exchange in which the other end sent something that is not
+/// the exchange's.  Retryable: see [`crate::DEVICE_KEY_PROOF_UNEXPECTED_SCOPE`].
+fn unexpected(detail: &'static str) -> ClientError {
+    ClientError::Transport {
+        scope: crate::DEVICE_KEY_PROOF_UNEXPECTED_SCOPE,
+        detail: detail.to_owned(),
+    }
+}
+
 /// The fixed message of a proxy that answered `CONNECT` with `407`.
 const PROXY_AUTHENTICATION_REQUIRED: &str =
     "connection.proxy requires proxy authentication (HTTP 407), which this client does not support";
@@ -224,7 +233,9 @@ impl DeviceTransport {
     ///
     /// Returns once the relay has answered `DEVICE_PROOF_ACCEPTED`.  A proof
     /// the relay refuses is a credential error: no retry with the same
-    /// credentials and relay URL can succeed.
+    /// credentials and relay URL can succeed.  Anything else the other end
+    /// sends in place of the exchange's messages is a retryable transport
+    /// error: it is not this relay's answer about this device.
     pub(crate) async fn prove(
         &self,
         socket: &mut ClientWebSocket,
@@ -240,14 +251,14 @@ impl DeviceTransport {
             let challenge = match next_proof_message(socket).await? {
                 DeviceProofMessage::DeviceProofChallenge(challenge) => challenge,
                 _ => {
-                    return Err(ClientError::Protocol(
-                        "the relay did not open the key proof with a challenge".to_owned(),
+                    return Err(unexpected(
+                        "the key proof was not opened with a challenge: the connection may not have reached the relay",
                     ));
                 }
             };
-            let nonce = challenge.nonce_bytes().map_err(|_| {
-                ClientError::Protocol("the relay's key proof challenge is malformed".to_owned())
-            })?;
+            let nonce = challenge
+                .nonce_bytes()
+                .map_err(|_| unexpected("the key proof challenge is malformed"))?;
             let transcript = DeviceProofTranscript {
                 nonce: &nonce,
                 connector_id: &identity.connector_id,
@@ -291,8 +302,8 @@ impl DeviceTransport {
                 {
                     Ok(())
                 }
-                _ => Err(ClientError::Protocol(
-                    "the relay did not answer this socket's key proof".to_owned(),
+                _ => Err(unexpected(
+                    "the answer was not the acceptance of this socket's key proof",
                 )),
             }
         };
@@ -308,16 +319,15 @@ impl DeviceTransport {
 
 /// The next key-proof message, skipping WebSocket pings.  The relay's
 /// `DEVICE_PROOF_REJECTED` close, and only that close, becomes the terminal
-/// credential error.
+/// credential error; a frame that is not a key-proof message is retryable.
 async fn next_proof_message(
     socket: &mut ClientWebSocket,
 ) -> Result<DeviceProofMessage, ClientError> {
     loop {
         match socket.next().await {
             Some(Ok(Message::Text(text))) => {
-                return decode_device_proof_message(text.as_bytes()).map_err(|_| {
-                    ClientError::Protocol("the relay sent a malformed key proof message".to_owned())
-                });
+                return decode_device_proof_message(text.as_bytes())
+                    .map_err(|_| unexpected("a message during the key proof was malformed"));
             }
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
             Some(Ok(Message::Close(Some(frame))))
@@ -352,8 +362,8 @@ async fn next_proof_message(
                 });
             }
             Some(Ok(_)) => {
-                return Err(ClientError::Protocol(
-                    "the relay sent an unexpected frame during the key proof".to_owned(),
+                return Err(unexpected(
+                    "a frame during the key proof was not a key proof message",
                 ));
             }
             Some(Err(error)) => {

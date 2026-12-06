@@ -2612,6 +2612,16 @@ fn checked_echo_output_len(canary_len: usize, payload_len: usize) -> Option<usiz
 /// (task row M6-C23).
 pub const DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE: &str = "device certificate validity";
 
+/// `Transport` scope of a key-proof exchange in which the other end sent
+/// something that is not the exchange's: no challenge first, a malformed
+/// message, a frame of another kind, an acceptance of another proof.
+/// Retryable (second E1 review): that is a connection that reached
+/// something other than this relay -- another backend during a rolling
+/// deploy, a proxy that upgrades anything -- and it says nothing about this
+/// device. Only the relay's `DEVICE_PROOF_REJECTED` close is terminal. The
+/// details under this scope are fixed strings written by this crate.
+pub const DEVICE_KEY_PROOF_UNEXPECTED_SCOPE: &str = "device key proof exchange";
+
 /// `Transport` scope of a `STREAM_FORGET` whose terminal proof was still
 /// waiting for the relay's final data-channel ACK when its bounded
 /// revalidation window ended (task row M6-C105). Everything but that ACK
@@ -3113,6 +3123,7 @@ impl ClientError {
             Self::Transport { scope, detail }
                 if *scope == DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE
                     || *scope == RELAY_CERTIFICATE_NOT_CURRENT_SCOPE
+                    || *scope == DEVICE_KEY_PROOF_UNEXPECTED_SCOPE
                     || *scope == STREAM_FORGET_PROOF_SCOPE =>
             {
                 detail.clone()
