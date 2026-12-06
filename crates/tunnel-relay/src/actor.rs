@@ -21373,7 +21373,11 @@ mod stream_identity_tests {
         ));
     }
 
-    /// Task row E1-31, the owner's half.  A device challenge whose catalog
+    /// Task row E1-31, the owner's half, for a stream that was never
+    /// confirmed (since task row E1-27 its close withdraws the refresh offer
+    /// at once; the case with the offer live is
+    /// `e1_31_the_owner_forgets_a_cleanly_closed_stream_whose_refresh_read_is_in_flight`
+    /// in `actor_clean_close_refresh_tests.rs`).  A device challenge whose catalog
     /// read is still in flight is no part of the owner's STREAM_FORGET
     /// proof: once the stream has closed in both directions the FORGET is
     /// the next control message, with the challenge unanswered.  A challenge
