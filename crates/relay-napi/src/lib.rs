@@ -128,6 +128,9 @@ struct Stop {
     error: Option<String>,
 }
 
+/// Resolves when a relay has stopped ([`Life::stopped_signal`]).
+pub(crate) type StoppedSignal = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// How the relay stopped: what `stopped()` resolves with.
 #[napi(object)]
 pub struct Stopped {
@@ -198,6 +201,17 @@ impl Life {
         self.asked.load(Ordering::Relaxed)
             || self.cancel.is_cancelled()
             || self.stop.borrow().is_some()
+    }
+
+    /// Resolves when the relay has stopped, for any reason: its ordered
+    /// shutdown is complete, or it stopped itself and what was left of it has
+    /// been shut down.  What is still in flight then is cut by the addon.
+    pub(crate) fn stopped_signal(&self) -> StoppedSignal {
+        let mut stop = self.stop.clone();
+        Box::pin(async move {
+            // A closed channel means the owning task, and the relay, is gone.
+            let _ = stop.wait_for(Option::is_some).await;
+        })
     }
 
     async fn stop(&self) -> Option<Stop> {
@@ -328,7 +342,12 @@ impl Relay {
         // One of the relay's connection permits, shared with the streams
         // `connect` hands in, held until the response is over.
         match self.ingress.admit_request() {
-            Ok(admitted) => open_request(admitted.router(), admitted, &head),
+            Ok(admitted) => open_request(
+                admitted.router(),
+                admitted,
+                self.life.stopped_signal(),
+                &head,
+            ),
             Err(EmbeddedServeError::ConnectionLimit) => refused_request(Refusal::ConnectionLimit),
             Err(EmbeddedServeError::Shutdown | EmbeddedServeError::Transport(_)) => {
                 refused_request(Refusal::Stopped)
@@ -342,14 +361,21 @@ impl Relay {
     /// it closed the stream; acknowledge each chunk once the socket took it.
     #[napi]
     pub fn connect(&self, on_data: ThreadsafeFunction<Option<Buffer>>) -> RelayStream {
+        if self.life.stopping() {
+            return refused_stream(&on_data, Refusal::Stopped);
+        }
         let ingress = self.ingress.clone();
-        open_stream(on_data, move |relay| async move {
-            match ingress.serve_io(relay).await {
-                Err(EmbeddedServeError::ConnectionLimit) => Some(Refusal::ConnectionLimit),
-                Err(EmbeddedServeError::Shutdown) => Some(Refusal::Stopped),
-                Ok(()) | Err(EmbeddedServeError::Transport(_)) => None,
-            }
-        })
+        open_stream(
+            on_data,
+            self.life.stopped_signal(),
+            move |relay| async move {
+                match ingress.serve_io(relay).await {
+                    Err(EmbeddedServeError::ConnectionLimit) => Some(Refusal::ConnectionLimit),
+                    Err(EmbeddedServeError::Shutdown) => Some(Refusal::Stopped),
+                    Ok(()) | Err(EmbeddedServeError::Transport(_)) => None,
+                }
+            },
+        )
     }
 
     /// Shut the relay down in order: stop admitting, close sessions, release
@@ -389,13 +415,16 @@ pub(crate) fn refused_request(refusal: Refusal) -> RelayRequest {
     if matches!(refusal, Refusal::ConnectionLimit) {
         refusal.log();
     }
-    let retry_after = REFUSAL_RETRY_AFTER_SECONDS.to_string();
-    answered(503, &[("retry-after", &retry_after)], refusal.body())
+    answered(refusal_answer(refusal))
 }
 
-/// A request the relay never sees, already answered.  Its body is refused,
-/// so the host discards what the consumer still sends.
-fn answered(status: u16, headers: &[(&str, &str)], body: &'static str) -> RelayRequest {
+fn refusal_answer(refusal: Refusal) -> Answer {
+    let retry_after = REFUSAL_RETRY_AFTER_SECONDS.to_string();
+    canned(503, &[("retry-after", &retry_after)], refusal.body())
+}
+
+/// An answer the addon gives itself, in the relay's flat error shape.
+fn canned(status: u16, headers: &[(&str, &str)], body: &'static str) -> Answer {
     let mut pairs = vec![
         vec!["content-type".to_owned(), "application/json".to_owned()],
         vec!["content-length".to_owned(), body.len().to_string()],
@@ -405,13 +434,19 @@ fn answered(status: u16, headers: &[(&str, &str)], body: &'static str) -> RelayR
             .iter()
             .map(|(name, value)| vec![(*name).to_owned(), (*value).to_owned()]),
     );
-    let (body_queue, _) = mpsc::channel(1);
-    let (_, response) = watch::channel(Some(Answer {
+    Answer {
         status,
         headers: pairs,
         body: Some(Bytes::from_static(body.as_bytes())),
         ended: true,
-    }));
+    }
+}
+
+/// A request the relay never sees, already answered.  Its body is refused,
+/// so the host discards what the consumer still sends.
+fn answered(answer: Answer) -> RelayRequest {
+    let (body_queue, _) = mpsc::channel(1);
+    let (_, response) = watch::channel(Some(answer));
     let (pump, _) = mpsc::channel(1);
     let (abort, _) = watch::channel(false);
     RelayRequest {
@@ -430,14 +465,25 @@ fn answered(status: u16, headers: &[(&str, &str)], body: &'static str) -> RelayR
 /// client sends makes this fail.
 ///
 /// `admitted` is whatever bounds the request (the relay's connection
-/// permit): it is held until the response is over or given up.
-fn open_request<A>(router: axum::Router, admitted: A, head: &RequestHead) -> RelayRequest
+/// permit): it is held until the response is over or given up.  A request
+/// still in flight when `stopped` resolves is cut: answered `503` if the
+/// relay had not answered, its body failed if it had.
+fn open_request<A>(
+    router: axum::Router,
+    admitted: A,
+    stopped: StoppedSignal,
+    head: &RequestHead,
+) -> RelayRequest
 where
     A: Send + 'static,
 {
     // The bound the relay's own listener puts on a request head it parses.
     if head.headers.len() > tunnel_transport::DEFAULT_MAX_HTTP1_HEADERS {
-        return answered(431, &[("connection", "close")], TOO_MANY_HEADERS_BODY);
+        return answered(canned(
+            431,
+            &[("connection", "close")],
+            TOO_MANY_HEADERS_BODY,
+        ));
     }
     let mut builder = http::Request::builder()
         .method(head.method.as_str())
@@ -469,7 +515,7 @@ where
         },
     )));
     let Ok(request) = request else {
-        return answered(400, &[("connection", "close")], BAD_REQUEST_BODY);
+        return answered(canned(400, &[("connection", "close")], BAD_REQUEST_BODY));
     };
     let (answer, response) = watch::channel(None);
     let (pump, mut pumps) = mpsc::channel::<ThreadsafeFunction<Option<Buffer>>>(1);
@@ -479,9 +525,13 @@ where
     spawn(async move {
         let _live = Live::new(&LIVE_REQUESTS);
         let _admitted = admitted;
-        // Resolves when the host aborted, or dropped every handle.
+        // Resolves when the host aborted or dropped every handle (`false`),
+        // or when the relay stopped with this still in flight (`true`).
         let abandoned = async move {
-            let _ = aborted.wait_for(|aborted| *aborted).await;
+            tokio::select! {
+                _ = aborted.wait_for(|aborted| *aborted) => false,
+                () = stopped => true,
+            }
         };
         tokio::pin!(abandoned);
         let response = tokio::select! {
@@ -489,7 +539,12 @@ where
                 Ok(response) => response,
                 Err(never) => match never {},
             },
-            () = &mut abandoned => return,
+            relay_stopped = &mut abandoned => {
+                if relay_stopped {
+                    let _ = answer.send(Some(refusal_answer(Refusal::Stopped)));
+                }
+                return;
+            }
         };
         let (parts, mut body) = response.into_parts();
         // A body the relay already holds (every fixed-size answer) goes with
@@ -539,7 +594,7 @@ where
                 Some(on_body) => BodySink::new(on_body),
                 None => return,
             },
-            () = &mut abandoned => {
+            _ = &mut abandoned => {
                 // A callback handed over while this was being abandoned is
                 // still owed its last call; one handed over later is told
                 // by `pumpBody` itself, which finds the queue closed.
@@ -556,7 +611,7 @@ where
                     Ok(credit) => credit.forget(),
                     Err(_) => return,
                 },
-                () = &mut abandoned => return,
+                _ = &mut abandoned => return,
             }
             let mut chunk = Vec::new();
             let mut end = failure.take().map(Err);
@@ -567,7 +622,7 @@ where
                     tokio::select! {
                         frame = body.frame() => frame,
                         // Dropping the body cancels the relay's side.
-                        () = &mut abandoned => return,
+                        _ = &mut abandoned => return,
                     }
                 } else {
                     match body.frame().now_or_never() {
@@ -930,7 +985,14 @@ type RelayIo = tokio::io::Join<FromHost, DuplexStream>;
 /// with the reason if the relay refused the stream without serving it.  A
 /// refused stream is answered `503` here: the host's socket was accepted, so
 /// it is not closed unanswered.
-fn open_stream<F, S>(on_data: ThreadsafeFunction<Option<Buffer>>, serve: F) -> RelayStream
+///
+/// A stream still open when `stopped` resolves is ended for the host: the
+/// relay is gone, whatever its handler for the stream did or did not do.
+fn open_stream<F, S>(
+    on_data: ThreadsafeFunction<Option<Buffer>>,
+    stopped: StoppedSignal,
+    serve: F,
+) -> RelayStream
 where
     F: FnOnce(RelayIo) -> S,
     S: Future<Output = Option<Refusal>> + Send + 'static,
@@ -943,13 +1005,19 @@ where
     let (to_host, from_relay) = tokio::io::duplex(STREAM_BUFFER_BYTES);
     let (close, closed) = watch::channel(false);
     let mut host_closed = closed.clone();
+    // One signal, two listeners: each direction ends on it.
+    let stopped = stopped.shared();
+    let relay_stopped = stopped.clone();
     let relay = tokio::io::join(
         FromHost {
             chunks,
             current: Bytes::new(),
             ended: false,
             closed: Box::pin(async move {
-                let _ = host_closed.wait_for(|closed| *closed).await;
+                tokio::select! {
+                    _ = host_closed.wait_for(|closed| *closed) => {}
+                    () = relay_stopped => {}
+                }
             }),
             _live: Live::new(&LIVE_STREAM_PARTS),
         },
@@ -969,11 +1037,31 @@ where
         on_data,
         Arc::clone(&credits),
         closed,
+        stopped,
         served,
     ));
     RelayStream {
         writes,
         credits,
+        close,
+    }
+}
+
+/// A stream the relay does not take, answered `503` and ended at once.
+pub(crate) fn refused_stream(
+    on_data: &ThreadsafeFunction<Option<Buffer>>,
+    refusal: Refusal,
+) -> RelayStream {
+    refusal.log();
+    let answer = Ok(Some(Buffer::from(refusal.response())));
+    let _ = on_data.call(answer, ThreadsafeFunctionCallMode::NonBlocking);
+    let _ = on_data.call(Ok(None), ThreadsafeFunctionCallMode::NonBlocking);
+    // Nothing reads what the host writes: its writes are refused.
+    let (writes, _) = mpsc::channel(1);
+    let (close, _) = watch::channel(false);
+    RelayStream {
+        writes,
+        credits: Arc::new(Semaphore::new(0)),
         close,
     }
 }
@@ -985,6 +1073,7 @@ async fn deliver(
     on_data: ThreadsafeFunction<Option<Buffer>>,
     credits: Arc<Semaphore>,
     mut closed: watch::Receiver<bool>,
+    stopped: futures_util::future::Shared<StoppedSignal>,
     served: oneshot::Receiver<Option<Refusal>>,
 ) {
     let _live = Live::new(&LIVE_STREAM_PARTS);
@@ -996,6 +1085,7 @@ async fn deliver(
         let _ = closed.wait_for(|closed| *closed).await;
     };
     tokio::pin!(closed);
+    tokio::pin!(stopped);
     let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
     loop {
         // Waiting for the host here, not after the read, lets the relay's
@@ -1006,10 +1096,43 @@ async fn deliver(
                 Err(_) => return,
             },
             () = &mut closed => return,
+            () = &mut stopped => {
+                // The host is behind and the relay is gone: the end, without
+                // what the host had no room for.
+                let _ = on_data.call(Ok(None), ThreadsafeFunctionCallMode::NonBlocking);
+                return;
+            }
         }
         let read = tokio::select! {
             read = stream.read(&mut buffer) => read,
             () = &mut closed => return,
+            () = &mut stopped => {
+                // The relay is gone with this stream still open.  What it
+                // had already written (a close frame, say) is delivered,
+                // one chunk at most, and then the end.  A stream it refused
+                // in the same moment still gets its answer.
+                let last = match stream.read(&mut buffer).now_or_never() {
+                    Some(Ok(count)) if count > 0 => {
+                        Some(buffer.get(..count).unwrap_or_default().to_vec())
+                    }
+                    _ => served
+                        .take()
+                        .and_then(FutureExt::now_or_never)
+                        .and_then(|served| served.ok().flatten())
+                        .map(|refusal| {
+                            refusal.log();
+                            refusal.response()
+                        }),
+                };
+                if let Some(last) = last {
+                    let _ = on_data.call(
+                        Ok(Some(Buffer::from(last))),
+                        ThreadsafeFunctionCallMode::NonBlocking,
+                    );
+                }
+                let _ = on_data.call(Ok(None), ThreadsafeFunctionCallMode::NonBlocking);
+                return;
+            }
         };
         let (chunk, done) = match read {
             Ok(0) => {

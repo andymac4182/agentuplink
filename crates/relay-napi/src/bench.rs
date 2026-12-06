@@ -32,7 +32,7 @@ use tunnel_transport::ListenerTimeouts;
 
 use crate::{
     Life, Refusal, RelayRequest, RelayStream, RequestHead, Stopped, open_request, open_stream,
-    refused_request,
+    refused_request, refused_stream,
 };
 
 /// The largest tunnel frame: what a device data socket carries per message.
@@ -342,7 +342,12 @@ impl BenchRelay {
             return refused_request(Refusal::Stopped);
         }
         match std::sync::Arc::clone(&self.requests).try_acquire_owned() {
-            Ok(permit) => open_request(self.router.clone(), permit, &head),
+            Ok(permit) => open_request(
+                self.router.clone(),
+                permit,
+                self.life.stopped_signal(),
+                &head,
+            ),
             Err(_) => refused_request(Refusal::ConnectionLimit),
         }
     }
@@ -351,31 +356,34 @@ impl BenchRelay {
     pub fn connect(&self, on_data: ThreadsafeFunction<Option<Buffer>>) -> RelayStream {
         let router = self.router.clone();
         let cancel = self.cancel.child_token();
-        let refuse = if self.life.stopping() {
-            2
-        } else {
-            self.refuse.load(Ordering::Relaxed)
-        };
-        open_stream(on_data, move |relay| async move {
-            match refuse {
-                0 => {}
-                1 => return Some(Refusal::ConnectionLimit),
-                _ => return Some(Refusal::Stopped),
-            }
-            // One request per stream, as `EmbeddedIngress::serve_io`.
-            let _ = tunnel_transport::serve_io_with_options(
-                relay,
-                router,
-                None,
-                cancel,
-                ListenerTimeouts::default(),
-                tunnel_transport::ServeIoOptions {
-                    single_request: true,
-                },
-            )
-            .await;
-            None
-        })
+        if self.life.stopping() {
+            return refused_stream(&on_data, Refusal::Stopped);
+        }
+        let refuse = self.refuse.load(Ordering::Relaxed);
+        open_stream(
+            on_data,
+            self.life.stopped_signal(),
+            move |relay| async move {
+                match refuse {
+                    0 => {}
+                    1 => return Some(Refusal::ConnectionLimit),
+                    _ => return Some(Refusal::Stopped),
+                }
+                // One request per stream, as `EmbeddedIngress::serve_io`.
+                let _ = tunnel_transport::serve_io_with_options(
+                    relay,
+                    router,
+                    None,
+                    cancel,
+                    ListenerTimeouts::default(),
+                    tunnel_transport::ServeIoOptions {
+                        single_request: true,
+                    },
+                )
+                .await;
+                None
+            },
+        )
     }
 
     /// Refuse the streams opened from now on: `"limit"` as at the connection
