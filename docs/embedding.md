@@ -89,6 +89,22 @@ device_auth = "key-proof"            # required behind a TLS terminator; default
 - **Unpack the native files.** In electron-builder set `asarUnpack` for `**/*.node` and for the `tunnel-deadman` executable; an executable cannot be spawned from inside an asar archive. Set `TUNNEL_DEADMAN_BIN` to the unpacked path (`process.resourcesPath/app.asar.unpacked/...`) before starting the client, so supervised child processes are still ended if the application dies.
 - The client supervisor is the library's (`tunnel_client::supervisor::run`), the same loop the CLI runs. A refused key proof or a revoked device ends it with a terminal `CREDENTIAL_ERROR`; network loss, a relay restart and an owner failure are retried with bounded backoff.
 - Computer-control (CUA) exports are never enabled through the addon.
+- In the utility process, call `process.exit()` once `client.wait()` settles. The process does not exit by itself when the supervisor ends: in the smoke test below it was still running 30 s after `wait()` resolved when that call was removed.
+
+### Electron utilityProcess smoke
+
+`crates/tunnel-test-harness/tests/e1_electron_utility.rs` runs the addon in a real Electron `utilityProcess` (task row E1-15). It is an explicit gate, not part of `cargo test --workspace`:
+
+```sh
+(cd tests/electron-host && npm ci && node node_modules/electron/install.js)   # Electron 45.6.1; the binary is ~130 MB to download, ~260 MB unpacked
+CARGO_PROFILE_DEV_STRIP=none cargo build --locked -p client-napi
+CARGO_PROFILE_DEV_STRIP=none cargo test --locked -p tunnel-test-harness --test e1_electron_utility -- --ignored --nocapture
+```
+
+The test starts an embedded relay in its own process (memory catalog, a TLS terminator with no client authentication), then starts Electron on `tests/electron-host`: `main.js` creates no window, forks `utility.js` with `utilityProcess.fork`, and passes the profile and the generated device credentials over the message port.
+
+- **It proves**, on macOS arm64 with Electron 45.6.1: the addon from a plain `cargo build` loads in the utility process without a rebuild for Electron (N-API); the supervisor reaches `ready` by key proof; supervisor events and the status snapshot reach the main process over the message port; a consumer echo through the relay is answered by the device in the utility process; `stop()` ends the supervisor in order, the utility process exits 0, Electron quits by itself with 0, and no process of the run is left.
+- **It does not prove:** Linux or Windows; a packaged application (`asarUnpack`, `process.resourcesPath`, `TUNNEL_DEADMAN_BIN`); code signing, notarisation or the hardened runtime loading the library; reconnect, rotation or a terminal credential error under Electron (E1-10 covers those under plain Node); any other Electron version; a renderer or a window. `tests/electron-host` is a test fixture with Electron as its only dependency, not an example application.
 
 ## Building
 
