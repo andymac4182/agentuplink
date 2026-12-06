@@ -40,6 +40,8 @@ class EmbeddedRelay {
    * path prefix it is configured under.
    */
   async handleRequest(req, res) {
+    // Nobody to answer: the consumer is gone already.
+    if (res.destroyed) return
     const request = this.relay.request({
       method: req.method,
       target: req.originalUrl || req.url,
@@ -94,6 +96,13 @@ class EmbeddedRelay {
     })
     try {
       const head = await request.response()
+      // The consumer left while the relay was answering.  Its `close` has
+      // been and gone, so nothing later would say so.
+      if (res.destroyed) {
+        finished = true
+        request.abort().catch(() => {})
+        return
+      }
       res.writeHead(head.status, head.headers.flat())
       if (head.ended) {
         // The whole answer is here: head and body leave in one write.
@@ -112,9 +121,11 @@ class EmbeddedRelay {
         await new Promise((resolve, reject) => {
           res.once('close', resolve)
           request.pumpBody((error, chunk) => {
-            if (res.destroyed) return
+            // The last call is always an error or the end, so this settles
+            // even if the consumer's `close` was missed.
             if (error) reject(error)
             else if (chunk === null) resolve()
+            else if (res.destroyed) return
             else if (res.write(chunk)) request.ackBody()
             else res.once('drain', () => request.ackBody())
           })

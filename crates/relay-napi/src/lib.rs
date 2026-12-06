@@ -497,12 +497,21 @@ fn open_request(router: axum::Router, head: &RequestHead) -> RelayRequest {
         }
         // The rest of the body is pushed to the host's callback, at most
         // `BODY_WINDOW_CHUNKS` unacknowledged chunks ahead of it.
-        let on_body = tokio::select! {
+        let mut on_body = tokio::select! {
             on_body = pumps.recv() => match on_body {
-                Some(on_body) => on_body,
+                Some(on_body) => BodySink::new(on_body),
                 None => return,
             },
-            () = &mut abandoned => return,
+            () = &mut abandoned => {
+                // A callback handed over while this was being abandoned is
+                // still owed its last call; one handed over later is told
+                // by `pumpBody` itself, which finds the queue closed.
+                pumps.close();
+                while let Ok(on_body) = pumps.try_recv() {
+                    drop(BodySink::new(on_body));
+                }
+                return;
+            }
         };
         loop {
             tokio::select! {
@@ -540,23 +549,13 @@ fn open_request(router: axum::Router, head: &RequestHead) -> RelayRequest {
                     None => end = Some(Ok(())),
                 }
             }
-            // Non-blocking: this task never waits inside JavaScript's queue;
-            // the credits above are what bound it.
             if !chunk.is_empty() {
-                let _ = on_body.call(
-                    Ok(Some(Buffer::from(chunk))),
-                    ThreadsafeFunctionCallMode::NonBlocking,
-                );
+                on_body.chunk(Buffer::from(chunk));
             }
             match end {
                 None => {}
-                Some(Ok(())) => {
-                    let _ = on_body.call(Ok(None), ThreadsafeFunctionCallMode::NonBlocking);
-                    return;
-                }
-                Some(Err(error)) => {
-                    let _ =
-                        on_body.call(Err(failed(error)), ThreadsafeFunctionCallMode::NonBlocking);
+                Some(end) => {
+                    on_body.end(end);
                     return;
                 }
             }
@@ -568,6 +567,49 @@ fn open_request(router: axum::Router, head: &RequestHead) -> RelayRequest {
         pump,
         credits: request_credits,
         abort,
+    }
+}
+
+/// The host's callback for a response body.  Whatever happens to the
+/// request, the callback's last call is an end or an error: the host waits
+/// for one of the two and for nothing else.
+struct BodySink {
+    on_body: ThreadsafeFunction<Option<Buffer>>,
+    ended: bool,
+}
+
+impl BodySink {
+    const fn new(on_body: ThreadsafeFunction<Option<Buffer>>) -> Self {
+        Self {
+            on_body,
+            ended: false,
+        }
+    }
+
+    fn chunk(&self, chunk: Buffer) {
+        // Non-blocking: the task never waits inside JavaScript's queue; the
+        // credits are what bound it.
+        let _ = self
+            .on_body
+            .call(Ok(Some(chunk)), ThreadsafeFunctionCallMode::NonBlocking);
+    }
+
+    fn end(&mut self, end: std::result::Result<(), String>) {
+        self.ended = true;
+        let _ = self.on_body.call(
+            end.map(|()| None).map_err(failed),
+            ThreadsafeFunctionCallMode::NonBlocking,
+        );
+    }
+}
+
+impl Drop for BodySink {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.end(Err(
+                "the request ended before its response body did".to_owned()
+            ));
+        }
     }
 }
 
@@ -665,12 +707,19 @@ impl RelayRequest {
     /// called with each chunk and with `null` at its end.  Acknowledge each
     /// chunk with `ackBody` once the consumer's socket took it; the relay is
     /// read at most `BODY_WINDOW_CHUNKS` chunks ahead of that.  Call it once,
-    /// and only when the response head said the body had not ended.
+    /// and only when the response head said the body had not ended.  The
+    /// callback's last call is always the end or an error, also when the
+    /// request was aborted or is already over.
     #[napi]
     pub fn pump_body(&self, on_body: ThreadsafeFunction<Option<Buffer>>) {
-        // Refused when called twice or when the request is over: dropping
-        // the callback is all there is to do.
-        let _ = self.pump.try_send(on_body);
+        // Refused when called twice or when the request is over: the
+        // callback is told so, since the host waits for its last call.
+        if let Err(
+            mpsc::error::TrySendError::Full(on_body) | mpsc::error::TrySendError::Closed(on_body),
+        ) = self.pump.try_send(on_body)
+        {
+            drop(BodySink::new(on_body));
+        }
     }
 
     /// The consumer took one delivered chunk: the relay may deliver another.
