@@ -506,9 +506,16 @@ where
             Some(None) => ended = true,
             None => {}
         }
+        // The relay answered a service call, not a connection: headers
+        // about a connection are not the host's to pass to its consumer.
+        let nominated = connection_nominated(&parts.headers);
         let headers = parts
             .headers
             .iter()
+            .filter(|(name, _)| {
+                !is_hop_by_hop(name.as_str())
+                    && !nominated.iter().any(|nominated| nominated == name.as_str())
+            })
             .map(|(name, value)| {
                 vec![
                     name.as_str().to_owned(),
@@ -598,6 +605,29 @@ where
         credits: request_credits,
         abort,
     }
+}
+
+/// Headers that describe one connection (RFC 9110 section 7.6.1, and the
+/// `Proxy-*` family): never forwarded between the relay and the host's
+/// consumer.  `name` is lower case, as `http` keeps header names.
+fn is_hop_by_hop(name: &str) -> bool {
+    matches!(
+        name,
+        "connection" | "keep-alive" | "transfer-encoding" | "upgrade" | "te" | "trailer"
+    ) || name.starts_with("proxy-")
+}
+
+/// The header names a response's `Connection` nominates as hop-by-hop, in
+/// lower case.
+fn connection_nominated(headers: &http::HeaderMap) -> Vec<String> {
+    headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 /// The host's callback for a response body.  Whatever happens to the

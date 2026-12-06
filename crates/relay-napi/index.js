@@ -17,8 +17,21 @@ const native = require(path.join(__dirname, 'relay-napi.node'))
 // end its own side before it is destroyed.
 const CLOSE_GRACE_MS = 2000
 
-// Headers that describe the host's own connection, not the request.
-const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te'])
+// Headers that describe the consumer's connection with the host, not the
+// request (RFC 9110 section 7.6.1, and the Proxy-* family): never forwarded
+// on a plain request.  The relay's answer is filtered the same way natively.
+const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'te', 'trailer'])
+
+/** The end-to-end headers of a plain request, as `[name, value]` pairs. */
+function endToEndHeaders(rawHeaders) {
+  // `Connection` nominates further hop-by-hop headers by name.
+  const nominated = new Set()
+  for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
+    if (rawHeaders[index].toLowerCase() !== 'connection') continue
+    for (const name of rawHeaders[index + 1].split(',')) nominated.add(name.trim().toLowerCase())
+  }
+  return headerPairs(rawHeaders, (name) => !HOP_BY_HOP.has(name) && !name.startsWith('proxy-') && !nominated.has(name))
+}
 
 function headerPairs(rawHeaders, keep) {
   const pairs = []
@@ -70,7 +83,7 @@ class EmbeddedRelay {
     const request = this.relay.request({
       method: req.method,
       target: req.originalUrl || req.url,
-      headers: headerPairs(req.rawHeaders, (name) => !HOP_BY_HOP.has(name)),
+      headers: endToEndHeaders(req.rawHeaders),
     })
     let finished = false
     const abort = () => {
