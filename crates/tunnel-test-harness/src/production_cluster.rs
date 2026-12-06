@@ -1925,6 +1925,31 @@ impl ProductionRelay {
         }
     }
 
+    /// Stop this relay the way a crash does, as far as its peers and the
+    /// shared authority can tell (E1-33): the ordered `RunningRelay::shutdown`
+    /// is never called, so no departure is published; the beacon writer
+    /// stops and the beacon is left to lapse by its lifetime.  Dropping the
+    /// running relay cancels its listeners and tasks.
+    async fn kill(mut self) {
+        self.peer_refresh_cancel.cancel();
+        if let Some(task) = self.peer_refresh.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        drop(self.running.take());
+        if let Some(handle) = self.membership_handle.take() {
+            let _ = shutdown_membership_task_until(
+                handle,
+                tokio::time::Instant::now() + CLEANUP_TIMEOUT,
+            )
+            .await;
+        }
+        drop(self.beacon_guard.take());
+        if let Some(task) = self.beacon_task.take() {
+            let _ = task.await;
+        }
+    }
+
     async fn shutdown_until(&mut self, deadline: tokio::time::Instant) -> Result<()> {
         let mut errors = Vec::new();
         self.peer_refresh_cancel.cancel();
@@ -3489,6 +3514,24 @@ impl ProductionCluster {
         let excuse = self
             .wait_for_absent_peer_excuse(&cli_owner.token.node_id, owner_relay_stopped_at)
             .await?;
+        // The stop was announced, and every survivor had read the owner
+        // relay's beacon while it ran, so each excuse is by departure.
+        let by_departure = self
+            .relays
+            .iter()
+            .filter(|relay| {
+                relay
+                    .peer_runtime
+                    .peer_readiness()
+                    .is_some_and(|readiness| readiness.snapshot().excused_by_departure_routes == 1)
+            })
+            .count();
+        if by_departure != self.relays.len() {
+            return Err(HarnessError::Process(format!(
+                "{by_departure}/{} survivors excused the orderly stopped owner relay by its departure",
+                self.relays.len()
+            )));
+        }
         let (live_after_excuse, unready_after_excuse) = probe_health_pair(
             owner_death_relay_addr,
             &harness.pki.server_ca.certificate_der,
