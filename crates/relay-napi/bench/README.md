@@ -62,6 +62,17 @@ Later the same day the plain response body changed from one promise per chunk pu
 
 Download throughput rose 1.75 times (977 to 1711 MiB/s; 2.3 times in a quieter four-session run, with CPU 958 to 431 ms per GiB). Upload and small requests do not use the changed path; their differences are inside the spread, and the Node-only floor moved as much between the same sessions.
 
+Handing a lone response frame to the host without joining it into a fresh buffer (the commit before this note calls it unmeasured; the machine went quiet afterwards, load average 6 to 8). Four alternated sessions of `--only http --runs 5`:
+
+| Scenario | Joined | Lone frame passed |
+|---|---|---|
+| http download, per GiB | 398 ms [391..432] | 380 ms [361..382] |
+| http echo, per GiB each way | 835 ms [820..858] | 808 ms [773..810] |
+| http upload, per GiB | 431 ms [425..434] | 421 ms [419..433] |
+| http small GET, per 1000 requests | 65 ms [64..66] | 66 ms [64..68] |
+
+About 5 % less server CPU on a download and 3 % on an echo, with the ranges just apart; throughput moved 1 to 2 %, inside its spread. On this quiet run a download costs 380 ms per GiB against the 516 ms recorded above under load: compare rows only within one table.
+
 ## Checks
 
 Before the timings, an HTTP echo and WebSocket echoes at every frame-length encoding must return the bytes sent.
