@@ -564,84 +564,6 @@ async fn e1_31_a_forget_after_an_owner_reset_behind_an_unanswered_refresh_keeps_
     fixture.session_survives().await;
 }
 
-/// The same shape on a record stream.  The connector resets a stream for
-/// its own reason (an oversized record) while its grant is confirmed, the
-/// next refresh pass re-challenges it, and the owner's close -- sent before
-/// it read that RESET -- is buffered behind the challenge.  Both terminals
-/// are then in place and the owner forgets the stream.
-#[tokio::test]
-async fn e1_31_a_forget_with_a_record_stream_close_behind_an_unanswered_refresh_keeps_the_session()
-{
-    for with_record in [false, true] {
-        let case = format!("with_record={with_record}");
-        let mut fixture = Fixture::new(false);
-        let oversized = (M2_MAX_RECORD_BYTES as u32 + 1).to_be_bytes().to_vec();
-        fixture.owner_data(oversized).await;
-        assert!(
-            fixture.stream().output.reset(),
-            "{case}: the control: the connector reset the stream itself"
-        );
-        let challenge = fixture.outstanding_challenge().await;
-        // The owner's frames were sent before it read the RESET, so they do
-        // not acknowledge it; its final ACK follows.
-        let (sequence, _) = fixture.owner_cursor();
-        let mut sequence = sequence;
-        if with_record {
-            fixture
-                .owner_sends(Frame::data(1, 1, STREAM, sequence, 0, record(b"late")))
-                .await
-                .expect("the owner's record is taken");
-            sequence += 1;
-        }
-        fixture
-            .owner_sends(Frame::fin(1, 1, STREAM, sequence, 0))
-            .await
-            .expect("the owner's FIN is taken");
-        assert!(
-            matches!(fixture.stream().pending.back(), Some(BufferedInput::Fin)),
-            "{case}: the control: the owner's FIN is buffered behind the refresh"
-        );
-        fixture.owner_acks().await;
-        if let Err(error) = fixture.forget().await {
-            panic!(
-                "{case}: the owner's FORGET ended the session: {error:?} (adapter debt: {})",
-                is_adapter_debt(&error)
-            );
-        }
-        assert!(fixture.stream().pending.is_empty(), "{case}");
-        // Either late answer changes nothing: no second RESET, no lapse.
-        for message in [
-            fixture.answer_confirmed(&challenge),
-            fixture.answer_stream_closed(&challenge),
-        ] {
-            fixture
-                .actor
-                .handle_control(message)
-                .await
-                .unwrap_or_else(|error| panic!("{case}: late answer: {error:?}"));
-        }
-        // Nor does the unanswered challenge's deadline: the stream waits
-        // for its barrier invalidated, so the expiry pass counts no lapse
-        // and the refresh pass sends no challenge for a forgotten stream.
-        fixture.expire_challenge();
-        assert!(
-            fixture.refresh().await.is_none(),
-            "{case}: a forgotten stream is not re-challenged"
-        );
-        fixture.reclaim();
-        assert_eq!(
-            fixture.connector_terminals,
-            [FrameKind::Reset],
-            "{case}: the connector's own RESET stays the stream's explicit outcome"
-        );
-        assert_eq!(
-            fixture.actor.auth_expired_streams, 0,
-            "{case}: the stream was already reset; nothing lapsed"
-        );
-        fixture.session_survives().await;
-    }
-}
-
 /// The invariant the release leans on, pinned.  Input buffered behind a
 /// challenge is released only by a FORGET whose own evidence already
 /// proves both terminals.  A FORGET for a stream whose connector has not
@@ -693,8 +615,8 @@ async fn e1_31_a_forget_before_the_connector_terminal_is_still_a_protocol_error(
 /// the owner closing mid-record is the same state reached directly.  The
 /// connector's terminal is a RESET in every case, so the truncated request
 /// is never reported as complete, and the partial record -- which nothing
-/// can complete or answer -- must not survive as adapter input debt for the
-/// owner's FORGET to refuse.
+/// can complete or answer -- is freed when that RESET is queued.  Kept, it
+/// was adapter input debt the owner's FORGET refused, ending the session.
 #[tokio::test]
 async fn e1_31_a_forget_after_a_stream_ended_inside_a_record_keeps_the_session() {
     #[derive(Clone, Copy, Debug)]
@@ -761,9 +683,16 @@ async fn e1_31_a_forget_after_a_stream_ended_inside_a_record_keeps_the_session()
         }
         fixture.owner_acks().await;
         assert!(
-            fixture.stream().record_expected.is_some()
-                || !fixture.stream().record_buffer.is_empty(),
-            "{case}: the control: the partial record is still held at the FORGET"
+            fixture.stream().output.reset(),
+            "{case}: the control: the connector reset the stream"
+        );
+        assert!(
+            fixture.stream().record_expected.is_none() && fixture.stream().record_buffer.is_empty(),
+            "{case}: the partial record is freed at the RESET, not held for the FORGET"
+        );
+        assert!(
+            fixture.stream().auth.invalidated(),
+            "{case}: the reset stream has nothing left to authorize"
         );
         if let Err(error) = fixture.forget().await {
             // Every case is reported, not only the first.
@@ -782,4 +711,163 @@ async fn e1_31_a_forget_after_a_stream_ended_inside_a_record_keeps_the_session()
         ended.is_empty(),
         "the owner's FORGET ended the session: {ended:#?}"
     );
+}
+
+/// A stream the connector reset for its own reason -- an oversized record,
+/// a failed HTTP handler -- has nothing left to authorize.  Left current,
+/// it was re-challenged by the next refresh pass and the owner's close was
+/// buffered behind that challenge; the relay's `stream closed` answer then
+/// counted an authorization lapse when it arrived before the owner's
+/// FORGET and none when it arrived after (found by review of the E1-31
+/// change).  The authorization now ends, uncounted, at the connector's own
+/// RESET: no challenge follows it, the owner's later frames are dropped
+/// rather than buffered, and an answer to a challenge already in flight
+/// counts nothing in either order.  The stream's outcome is the RESET the
+/// connector already sent.
+#[tokio::test]
+async fn e1_31_a_stream_the_connector_reset_counts_no_lapse_in_either_order() {
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        Record,
+        RecordThenLateRecord,
+        Http,
+        /// The handler fails with a refresh challenge already outstanding
+        /// and request bytes buffered behind it.
+        HttpDuringRefresh,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Order {
+        AnswerThenForget,
+        ForgetThenAnswer,
+    }
+    let mut wrong = Vec::new();
+    for kind in [
+        Kind::Record,
+        Kind::RecordThenLateRecord,
+        Kind::Http,
+        Kind::HttpDuringRefresh,
+    ] {
+        for order in [Order::AnswerThenForget, Order::ForgetThenAnswer] {
+            let case = format!("{kind:?} {order:?}");
+            let mut fixture = Fixture::new(matches!(kind, Kind::Http | Kind::HttpDuringRefresh));
+            let mut in_flight = None;
+            if matches!(kind, Kind::HttpDuringRefresh) {
+                in_flight = Some(fixture.outstanding_challenge().await);
+                fixture.owner_data(b"request bytes".to_vec()).await;
+                assert_eq!(fixture.stream().pending.len(), 1, "{case}: buffered");
+            }
+            match kind {
+                Kind::Record | Kind::RecordThenLateRecord => {
+                    let oversized = (M2_MAX_RECORD_BYTES as u32 + 1).to_be_bytes().to_vec();
+                    fixture.owner_data(oversized).await;
+                }
+                Kind::Http | Kind::HttpDuringRefresh => {
+                    let (reply, _done) = oneshot::channel();
+                    fixture
+                        .actor
+                        .handle_http_request(crate::http_forward::HttpActorRequest::Reset {
+                            stream_id: STREAM,
+                            reason: tunnel_protocol::reset_reason::ADAPTER_FAILURE,
+                            outcome: "failed",
+                            code: "HANDLER_FAILED",
+                            execution: "unknown",
+                            reply,
+                        })
+                        .await
+                        .expect("the handler's reset is taken");
+                }
+            }
+            assert!(
+                fixture.stream().output.reset(),
+                "{case}: the control: the connector reset the stream itself"
+            );
+            assert!(
+                fixture.stream().auth.invalidated()
+                    && fixture.stream().pending.is_empty()
+                    && fixture.stream().pending_bytes == 0,
+                "{case}: a stream the connector reset has nothing left to authorize"
+            );
+            // The refresh pass that follows the RESET sends no challenge.
+            let challenge = fixture.refresh().await.or(in_flight);
+            if !matches!(kind, Kind::HttpDuringRefresh) && challenge.is_some() {
+                wrong.push(format!("{case}: a reset stream was re-challenged"));
+            }
+            // The owner's frames were sent before it read the RESET.
+            let (mut sequence, _) = fixture.owner_cursor();
+            if matches!(kind, Kind::RecordThenLateRecord) {
+                fixture
+                    .owner_sends(Frame::data(1, 1, STREAM, sequence, 0, record(b"late")))
+                    .await
+                    .expect("the owner's record is taken");
+                sequence += 1;
+            }
+            fixture
+                .owner_sends(Frame::fin(1, 1, STREAM, sequence, 0))
+                .await
+                .expect("the owner's FIN is taken");
+            fixture.owner_acks().await;
+            let answer = ControlMessage::AuthorizationInvalidated(AuthorizationInvalidated::new(
+                "answer",
+                "session",
+                1,
+                STREAM,
+                challenge.as_ref().map_or_else(
+                    || fixture.stream().auth.challenge_id.clone(),
+                    |challenge| challenge.challenge_id.clone(),
+                ),
+                fixture.stream().auth.grant_revision,
+                tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED,
+            ));
+            let outcome = match order {
+                Order::AnswerThenForget => match fixture.actor.handle_control(answer).await {
+                    Ok(()) => fixture.forget().await,
+                    Err(error) => Err(error),
+                },
+                Order::ForgetThenAnswer => match fixture.forget().await {
+                    Ok(()) => fixture.actor.handle_control(answer).await,
+                    Err(error) => Err(error),
+                },
+            };
+            if let Err(error) = outcome {
+                wrong.push(format!("{case}: the session ended: {error:?}"));
+                continue;
+            }
+            assert!(fixture.stream().pending.is_empty(), "{case}");
+            // A late confirmation and the challenge's deadline change
+            // nothing either: no lapse, no challenge for a forgotten stream.
+            let late = ControlMessage::AuthorizationConfirmed(AuthorizationConfirmed::new(
+                "late",
+                "challenge-message",
+                "session",
+                1,
+                STREAM,
+                fixture.stream().auth.challenge_id.clone(),
+                fixture.stream().auth.nonce.clone(),
+                fixture.stream().auth.permission_digest.clone(),
+                fixture.stream().auth.grant_revision,
+                2_000,
+            ));
+            if let Err(error) = fixture.actor.handle_control(late).await {
+                wrong.push(format!("{case}: late confirmation: {error:?}"));
+                continue;
+            }
+            fixture.expire_challenge();
+            if fixture.refresh().await.is_some() {
+                wrong.push(format!("{case}: a forgotten stream was re-challenged"));
+            }
+            fixture.reclaim();
+            if fixture.actor.auth_expired_streams != 0
+                || fixture.connector_terminals != [FrameKind::Reset]
+            {
+                wrong.push(format!(
+                    "{case}: lapses={} terminals={:?} challenged={}",
+                    fixture.actor.auth_expired_streams,
+                    fixture.connector_terminals,
+                    challenge.is_some()
+                ));
+            }
+            fixture.session_survives().await;
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

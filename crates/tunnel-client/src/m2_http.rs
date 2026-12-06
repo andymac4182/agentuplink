@@ -976,6 +976,8 @@ impl M2Actor {
         if stream.output.reset() || stream.output.reset_queued() {
             return Ok(());
         }
+        // The exchange ends with this RESET: nothing is left to authorize.
+        self.end_authorization_at_own_reset(stream_id);
         // RESULT_STATUS first, on the control socket, so the owner can
         // correlate the detail with the RESET that follows on data.
         let status = ControlMessage::ResultStatus(ResultStatus::new(

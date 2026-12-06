@@ -290,24 +290,29 @@ reaches the owner after it reclaimed the stream is dropped unanswered. The
 connector buffers relay input that arrives while a challenge is outstanding,
 so the FORGET can find input still buffered: an HTTP exchange whose response
 completed while its request FIN (or unread request bytes and the FIN) waited
-behind a refresh, or a record stream the connector reset for its own reason
-whose relay close then waited behind the next refresh. That input is not
-adapter debt once the FORGET's own sequence evidence holds -- the owner's
-terminal received and delivered in order, the connector's own terminal already
-sequenced -- because the stream's outcome is already on the wire and the owner
-has declared the stream finished. The connector then drops the buffered input
-undispatched, invalidates the stream's authorization without counting a lapse,
-and validates the FORGET as usual; it sends no further frame for the stream,
-and a late answer to the challenge changes nothing. The same holds for a
-partly reassembled record on a record stream the connector ended with a RESET
-(the relay closed inside a record, or a revocation or expiry reset the stream
-between the two DATA frames of a maximum-size record): nothing can complete or
-answer it, and the RESET already reports the request as not completed, so the
-proven FORGET drops it. A FORGET whose evidence does not prove both terminals
-releases nothing and remains a protocol error, as does any other undrained
-adapter input, including a partial record on a stream that ended with its own
-FIN (task row E1-31; before this, the held input failed the proof and one
-stream's race ended the device session).
+behind a refresh. That input is not adapter debt once the FORGET's own
+sequence evidence holds -- the owner's terminal received and delivered in
+order, the connector's own terminal already sequenced, with only the owner's
+final ACK allowed to be outstanding -- because the stream's outcome is already
+on the wire and the owner has declared the stream finished. The connector then
+drops the buffered input undispatched, invalidates the stream's authorization
+without counting a lapse, and validates the FORGET as usual; it sends no
+further frame for the stream, and a late answer to the challenge changes
+nothing. A FORGET whose evidence does not prove both terminals releases
+nothing and remains a protocol error, as does any other undrained adapter
+input (task row E1-31; before this, the buffered input failed the proof and
+one stream's race ended the device session).
+
+A stream the connector resets for a reason of its own -- a record over the
+limit, a request truncated inside a record, a failed HTTP handler -- has
+nothing left to authorize. Its authorization ends at that RESET without
+counting a lapse: the connector sends no further challenge for it,
+acknowledges and drops the relay's later frames instead of buffering them, and
+ignores the answer to a challenge already in flight, so what the stream counts
+does not depend on whether that answer or the owner's `STREAM_FORGET` arrives
+first. Every RESET the connector queues also frees a partly reassembled record
+(a record of the maximum size spans two DATA frames, and a revocation or an
+expiry can land between them), so none is held until the FORGET.
 
 The connector also keeps a bounded monotonic record of reclaimed stream IDs,
 which covers the IDs it refused before journaling them: those can be above the
