@@ -14,16 +14,26 @@ const addon = load()
  * unhandled rejection of the test process.  `settled` counts handler promises
  * that have settled, `started` those begun.
  */
-async function startHost(serverOptions = {}) {
-  const bench = addon.native.startBenchRelay()
+async function startHost(serverOptions = {}, hooks = {}) {
+  const bench = addon.native.startBenchRelay(...(hooks.benchArguments || []))
   const relay = new addon.EmbeddedRelay(bench)
   const calls = { started: 0, settled: 0 }
   const track = (promise) => {
     calls.started += 1
     promise.finally(() => (calls.settled += 1))
   }
-  const server = http.createServer(serverOptions, (req, res) => track(relay.handleRequest(req, res)))
-  server.on('upgrade', (req, socket, head) => track(relay.handleUpgrade(req, socket, head)))
+  // `hooks.request` / `hooks.upgrade` stand for a host that does something
+  // of its own before (or instead of) handing over; `forward()` hands over.
+  const server = http.createServer(serverOptions, (req, res) => {
+    const forward = () => track(relay.handleRequest(req, res))
+    if (hooks.request) hooks.request(req, res, forward)
+    else forward()
+  })
+  server.on('upgrade', (req, socket, head) => {
+    const forward = (leftover = head) => track(relay.handleUpgrade(req, socket, leftover))
+    if (hooks.upgrade) hooks.upgrade(req, socket, head, forward)
+    else forward()
+  })
   server.maxHeadersCount = 0
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const port = server.address().port
@@ -32,6 +42,7 @@ async function startHost(serverOptions = {}) {
     bench,
     calls,
     port,
+    server,
     counters() {
       const [produced, consumed, liveStreamParts, liveRequests] = addon.native.benchCounters()
       return { produced, consumed, liveStreamParts, liveRequests }

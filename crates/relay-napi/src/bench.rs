@@ -115,6 +115,71 @@ struct Early {
     stream: Option<bool>,
 }
 
+/// A streamed body that is never complete: one small chunk every 50 ms.
+async fn drip() -> Response {
+    Response::new(Body::from_stream(stream::unfold((), |()| async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        Some((
+            Ok::<_, std::convert::Infallible>(Bytes::from_static(b"drip\n")),
+            (),
+        ))
+    })))
+}
+
+/// A body that fails after its first chunk, once the head is long gone.
+async fn broken() -> Response {
+    Response::new(Body::from_stream(stream::unfold(0_u8, |sent| async move {
+        match sent {
+            0 => Some((Ok(Bytes::from_static(b"first")), 1)),
+            1 => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                Some((Err(std::io::Error::other("the stand-in's body failed")), 2))
+            }
+            _ => None,
+        }
+    })))
+}
+
+#[derive(serde::Deserialize)]
+struct Status {
+    code: u16,
+}
+
+/// An answer with the given status and no body.
+async fn status(Query(query): Query<Status>) -> Response {
+    Response::builder()
+        .status(query.code)
+        .header("etag", "\"bench\"")
+        .body(Body::empty())
+        .unwrap_or_default()
+}
+
+/// The request header names the relay's side received, as a JSON array.
+async fn headers(headers: axum::http::HeaderMap) -> String {
+    let names: Vec<String> = headers
+        .keys()
+        .map(|name| format!("\"{}\"", name.as_str()))
+        .collect();
+    format!("[{}]", names.join(","))
+}
+
+/// An answer carrying hop-by-hop headers a relay should never send through
+/// the host, and one end-to-end header.
+async fn hop() -> Response {
+    Response::builder()
+        .header("connection", "x-nominated, keep-alive")
+        .header("x-nominated", "1")
+        .header("keep-alive", "timeout=5")
+        .header("proxy-authenticate", "Basic")
+        .header("proxy-connection", "keep-alive")
+        .header("te", "trailers")
+        .header("trailer", "x-later")
+        .header("upgrade", "bench/1")
+        .header("x-kept", "yes")
+        .body(Body::from("hop"))
+        .unwrap_or_default()
+}
+
 /// How long the slow routes read nothing.
 const SLOW: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -207,6 +272,11 @@ fn router() -> Router {
         .route("/ws-sink", get(ws_sink))
         .route("/ws-source", get(ws_source))
         .route("/ws-stall", get(ws_stall))
+        .route("/drip", get(drip))
+        .route("/broken", get(broken))
+        .route("/status", get(status))
+        .route("/headers", get(headers))
+        .route("/hop", get(hop))
 }
 
 /// The benchmark's stand-in for a relay.
