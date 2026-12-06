@@ -764,11 +764,13 @@ ROUTE_PROOF_CASES: list[Case] = [
         [
             (
                 PEER_READINESS,
-                "                route.state = PeerProbeState::Unreachable;\n"
+                "                }\n"
                 "                route.available_capacity = None;\n"
-                "                route.proven_spki = None;\n",
-                "                route.state = PeerProbeState::Unreachable;\n"
-                "                route.available_capacity = None;\n",
+                "                route.proven_spki = None;\n"
+                "            }\n",
+                "                }\n"
+                "                route.available_capacity = None;\n"
+                "            }\n",
             )
         ],
         frozenset(
