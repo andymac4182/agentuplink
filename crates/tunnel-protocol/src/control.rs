@@ -983,6 +983,13 @@ impl AuthorizationConfirmed {
     }
 }
 
+/// The [`AuthorizationInvalidated::reason`] the relay gives a challenge whose
+/// stream it has already ended: the challenge can never be confirmed, and the
+/// relay's own terminal frame for the stream is on the data socket (or is
+/// held behind a rotation freeze).  Nothing was revoked.  The two travel on
+/// different sockets, so the connector may take either first.
+pub const AUTHORIZATION_INVALIDATED_STREAM_CLOSED: &str = "stream closed";
+
 /// AUTHORIZATION_INVALIDATED expires a previously confirmed grant snapshot.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

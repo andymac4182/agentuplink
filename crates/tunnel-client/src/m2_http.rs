@@ -1358,6 +1358,7 @@ mod tests {
             output: OutputState::Open,
             http: state,
             fs_authority: None,
+            peer_close_awaited: false,
         }
     }
 

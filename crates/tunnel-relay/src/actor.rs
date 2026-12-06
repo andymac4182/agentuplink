@@ -122,7 +122,10 @@ const CHALLENGE_MISMATCH_REASON: &str = "challenge mismatch";
 /// of holding the stream — and its admission slot — until its independent
 /// grant deadline expires.  It carries the existing `AUTHORIZATION_INVALIDATED`
 /// code like every other reason outside `authorization_failure_code`.
-const TERMINAL_STREAM_CHALLENGE_REASON: &str = "stream closed";
+/// The connector reads this exact reason: with it, a refused refresh waits
+/// for the relay's terminal frame instead of resetting the stream.
+const TERMINAL_STREAM_CHALLENGE_REASON: &str =
+    tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED;
 /// How long before its Redis lease expiry an owner stops relying on it.
 ///
 /// Owner leases are stamped with this relay's wall clock and expired by the

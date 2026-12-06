@@ -1685,6 +1685,13 @@ struct M2Stream {
     /// what the actor sees, without the provider ever holding the actor's lock
     /// or caching a decision.
     fs_authority: Option<std::sync::Arc<crate::fs_export::StreamAuthority>>,
+    /// The relay refused this stream's refresh challenge because it had
+    /// already ended the stream, and its terminal frame has not been taken
+    /// from the data carrier yet.  The authorization is invalidated; the
+    /// connector answers the relay's FIN with its own, and resets instead if
+    /// a record arrives first or the refused challenge's deadline passes.
+    /// See `finish_stream_closed_during_refresh`.
+    peer_close_awaited: bool,
 }
 
 /// Consume as many complete length-prefixed echo records as are available.
@@ -4962,6 +4969,7 @@ impl M2Actor {
             output: OutputState::Open,
             http: None,
             fs_authority: None,
+            peer_close_awaited: false,
         };
         let mut stream = stream;
         if let Some(http_export) = http_export {
@@ -5305,6 +5313,21 @@ impl M2Actor {
         for stream_id in expired_ids {
             self.expire_stream(stream_id).await?;
         }
+        // A stream waiting for the relay's terminal frame after a refused
+        // refresh waits no longer than that challenge's deadline.
+        let overdue_closes: Vec<u64> = self
+            .streams
+            .iter()
+            .filter_map(|(&stream_id, stream)| {
+                (stream.peer_close_awaited
+                    && (stream.auth.deadline.expired_at(now, wall_now)
+                        || stream.auth.operation_deadline.expired_at(now, wall_now)))
+                .then_some(stream_id)
+            })
+            .collect();
+        for stream_id in overdue_closes {
+            self.reset_stream_awaiting_peer_close(stream_id).await?;
+        }
         let refresh_ids: Vec<(u64, String, String, u64)> = self
             .streams
             .iter()
@@ -5485,6 +5508,34 @@ impl M2Actor {
                     .finish_stream_closed_during_refresh(invalidated.stream_id)
                     .await;
             }
+            if self
+                .streams
+                .get(&invalidated.stream_id)
+                .is_some_and(|stream| stream.peer_close_awaited)
+            {
+                // A repeat of the answer already taken.
+                return Ok(());
+            }
+            // The same close with the two sockets read in the other order:
+            // the relay says it ended the stream, and its terminal frame is
+            // still on the data carrier.  Wait for it rather than reset.
+            if invalidated.reason
+                == tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED
+                && let Some(stream) = self.streams.get_mut(&invalidated.stream_id)
+                && !stream.is_http()
+                && stream.auth.refreshing()
+                && !stream.input.fin()
+                && !stream.input.reset()
+                && !stream.terminal()
+                && stream.pending.is_empty()
+            {
+                // Refreshing accepts an invalidation; see `AuthLifecycle`.
+                // The refused challenge's own deadline stays in
+                // `auth.deadline` and bounds the wait.
+                let _ = stream.auth.transition(AuthEvent::Invalidate);
+                stream.peer_close_awaited = true;
+                return Ok(());
+            }
             self.invalidate_stream(invalidated.stream_id, M2_RESET_AUTH_EXPIRED)
                 .await?;
         }
@@ -5534,8 +5585,10 @@ impl M2Actor {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return Ok(());
         };
-        // Refreshing accepts an invalidation; see `AuthLifecycle`.
+        // Refreshing accepts an invalidation; a stream that was waiting for
+        // this FIN is invalidated already.  See `AuthLifecycle`.
         let _ = stream.auth.transition(AuthEvent::Invalidate);
+        stream.peer_close_awaited = false;
         stream.pending.clear();
         let incomplete_record = stream.is_streaming()
             && (stream.record_expected.is_some() || !stream.record_buffer.is_empty());
@@ -5553,6 +5606,27 @@ impl M2Actor {
             reset_reason,
         })
         .await
+    }
+
+    /// Stop waiting for the terminal frame of a stream the relay said it had
+    /// closed, and reset it as a refused refresh otherwise does: a record
+    /// arrived that can never be dispatched, or the refused challenge's
+    /// deadline passed with no terminal frame.
+    async fn reset_stream_awaiting_peer_close(
+        &mut self,
+        stream_id: u64,
+    ) -> Result<(), ClientError> {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return Ok(());
+        };
+        if !std::mem::take(&mut stream.peer_close_awaited) {
+            return Ok(());
+        }
+        // `invalidate_stream` counts a lapse only at the invalidating
+        // transition, which this stream already made uncounted.
+        self.auth_expired_streams = self.auth_expired_streams.saturating_add(1);
+        self.invalidate_stream(stream_id, M2_RESET_AUTH_EXPIRED)
+            .await
     }
 
     /// Remove deferred OPENs for the operation being forgotten before its
@@ -6663,6 +6737,10 @@ impl M2Actor {
         // rather than logical records: the sequence layer charges encoded
         // DATA payloads, including a length prefix or a fragmented record.
         let mut released_receive_bytes = 0usize;
+        // What the relay's frames mean for a stream waiting on its terminal
+        // frame after a refused refresh (`peer_close_awaited`).
+        let mut awaited_close_fin = false;
+        let mut awaited_close_record = false;
         if !confirmed {
             for ready_frame in &ready {
                 let sequence = ready_frame.sequence;
@@ -6682,7 +6760,9 @@ impl M2Actor {
                         })?;
                 }
                 match ready_frame.kind {
-                    FrameKind::Data if invalidated => {}
+                    FrameKind::Data if invalidated => {
+                        awaited_close_record |= stream.peer_close_awaited;
+                    }
                     FrameKind::Data => {
                         if stream.pending_bytes.saturating_add(payload.len())
                             > self.config.limits.max_queue_bytes
@@ -6695,7 +6775,9 @@ impl M2Actor {
                         stream.pending_bytes += payload.len();
                         stream.pending.push_back(BufferedInput::Data(payload));
                     }
-                    FrameKind::Fin if invalidated => {}
+                    FrameKind::Fin if invalidated => {
+                        awaited_close_fin |= stream.peer_close_awaited;
+                    }
                     FrameKind::Fin => stream.pending.push_back(BufferedInput::Fin),
                     FrameKind::Reset => {
                         stream.input.transition(InputEvent::Reset);
@@ -6744,10 +6826,18 @@ impl M2Actor {
                 }
             }
         }
+        if awaited_close_record {
+            // A record the refused refresh withholds for good: a FIN would
+            // report it as part of a completed exchange.
+            self.reset_stream_awaiting_peer_close(stream_id).await?;
+        } else if awaited_close_fin {
+            self.finish_stream_closed_during_refresh(stream_id).await?;
+        }
         if reset_ready
             && !reset_delivered
             && let Some(stream) = self.streams.get_mut(&stream_id)
         {
+            stream.peer_close_awaited = false;
             // The relay reset the request direction before this stream's
             // authorization was confirmed.  Input buffered for that
             // confirmation is discarded with the reset: the relay may already
@@ -11473,42 +11563,89 @@ mod tests {
         while receiver.recv().await.is_some() {}
     }
 
-    /// A stream under test whose refresh challenge is outstanding, and the
-    /// frames the connector then puts on the carrier for the invalidation
-    /// that answers it, after the relay frames in `relay_frames`.
-    async fn frames_after_refused_refresh(relay_frames: Vec<Frame>) -> (Vec<Frame>, u64, bool) {
+    /// What the connector did with one stream whose refresh challenge the
+    /// relay refused.
+    struct RefusedRefresh {
+        /// The FIN and RESET frames the connector put on the carrier.
+        terminals: Vec<FrameKind>,
+        /// `auth_expired_streams`.
+        lapses: u64,
+        input_fin: bool,
+        awaiting_close: bool,
+    }
+
+    /// Drive stream 7, confirmed and then refreshing, through `before` (relay
+    /// frames taken while the challenge is outstanding), the invalidation
+    /// with `reason`, `after` (relay frames taken once it is refused), and
+    /// optionally the refused challenge's deadline.
+    async fn refused_refresh(
+        before: Vec<Frame>,
+        reason: &str,
+        after: Vec<Frame>,
+        deadline_passes: bool,
+    ) -> RefusedRefresh {
         let (mut actor, key, mut receiver, _control_receiver) =
             test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
         let mut stream = test_stream();
         stream.sequence = StreamState::new(7, 1_024).expect("test stream sequence");
         stream.auth.transition(AuthEvent::Confirm).expect("confirm");
         stream.auth.transition(AuthEvent::Refresh).expect("refresh");
+        let long = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+            .expect("test deadline");
+        stream.auth.deadline = long;
+        stream.auth.operation_deadline = long;
         actor.streams.insert(7, stream);
-        for frame in relay_frames {
+        for frame in before {
             actor
                 .handle_frame(key.clone(), frame)
                 .await
                 .expect("the relay frame is buffered behind the refresh");
         }
-        while receiver.try_recv().is_ok() {}
         let session_id = actor.session.session_id.clone();
         let epoch = actor.session.epoch;
-        actor
-            .handle_authorization_invalidated(AuthorizationInvalidated::new(
-                "invalidation",
-                session_id,
-                epoch,
-                7,
-                "challenge",
-                1,
-                "stream closed",
-            ))
-            .await
-            .expect("the invalidation is handled");
-        let mut frames = Vec::new();
+        // Twice: a repeated answer must change nothing.
+        for message_id in ["invalidation", "invalidation-again"] {
+            actor
+                .handle_authorization_invalidated(AuthorizationInvalidated::new(
+                    message_id,
+                    session_id.clone(),
+                    epoch,
+                    7,
+                    "challenge",
+                    1,
+                    reason,
+                ))
+                .await
+                .expect("the invalidation is handled");
+        }
+        for frame in after {
+            actor
+                .handle_frame(key.clone(), frame)
+                .await
+                .expect("the relay frame is taken after the refusal");
+        }
+        if deadline_passes {
+            let past = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("a past instant");
+            actor.streams.get_mut(&7).expect("stream").auth.deadline = DualDeadline::new(
+                past,
+                SystemTime::now() - Duration::from_secs(1),
+                Duration::from_millis(1),
+            )
+            .expect("an expired deadline");
+            actor
+                .refresh_authorizations()
+                .await
+                .expect("the deadline pass");
+        }
+        let mut terminals = Vec::new();
         while let Ok(command) = receiver.try_recv() {
             if let CarrierCommand::Frame(frame) = command {
-                frames.push(Frame::decode(&frame.bytes).expect("frame decodes"));
+                let frame = Frame::decode(&frame.bytes).expect("frame decodes");
+                if matches!(frame.kind, FrameKind::Fin | FrameKind::Reset) {
+                    terminals.push(frame.kind);
+                }
             }
         }
         let stream = &actor.streams[&7];
@@ -11520,11 +11657,21 @@ mod tests {
             stream.pending.is_empty() && stream.pending_bytes == 0,
             "nothing undrainable is retained"
         );
-        let lapses = actor.auth_expired_streams;
-        let input_fin = stream.input.fin();
+        let outcome = RefusedRefresh {
+            terminals,
+            lapses: actor.auth_expired_streams,
+            input_fin: stream.input.fin(),
+            awaiting_close: stream.peer_close_awaited,
+        };
         drop(actor);
         while receiver.recv().await.is_some() {}
-        (frames, lapses, input_fin)
+        outcome
+    }
+
+    const STREAM_CLOSED: &str = tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED;
+
+    fn one_record() -> Frame {
+        Frame::data(1, 1, 7, 1, 0, vec![0, 0, 0, 1, 0x2a])
     }
 
     /// Task row E1-13 (the intermittent missing device FIN): the consumer
@@ -11533,47 +11680,81 @@ mod tests {
     /// challenge and the relay, whose stream is already terminal, answers
     /// the challenge with an invalidation.  The connector must finish the
     /// stream with its own FIN, as it does outside the refresh window, and
-    /// must not report a clean close as an authorization lapse.
+    /// must not report a clean close as an authorization lapse.  The FIN
+    /// travels on the data socket and the invalidation on the control
+    /// socket, so both orders are driven.
     #[tokio::test]
     async fn e1_13_a_clean_close_during_a_refresh_is_answered_with_fin() {
-        let (frames, lapses, input_fin) =
-            frames_after_refused_refresh(vec![Frame::fin(1, 1, 7, 1, 0)]).await;
-        let terminals: Vec<FrameKind> = frames
-            .iter()
-            .filter(|frame| matches!(frame.kind, FrameKind::Fin | FrameKind::Reset))
-            .map(|frame| frame.kind)
-            .collect();
-        assert_eq!(
-            terminals,
-            [FrameKind::Fin],
-            "the connector ends its direction with one FIN, got {frames:?}"
-        );
-        assert!(input_fin, "the relay's FIN was taken");
-        assert_eq!(lapses, 0, "a clean close is not an authorization lapse");
+        let fin = || Frame::fin(1, 1, 7, 1, 0);
+        for (order, before, after) in [
+            ("the FIN first", vec![fin()], Vec::new()),
+            ("the invalidation first", Vec::new(), vec![fin()]),
+        ] {
+            let outcome = refused_refresh(before, STREAM_CLOSED, after, false).await;
+            assert_eq!(outcome.terminals, [FrameKind::Fin], "{order}");
+            assert!(outcome.input_fin, "{order}: the relay's FIN was taken");
+            assert!(!outcome.awaiting_close, "{order}");
+            assert_eq!(
+                outcome.lapses, 0,
+                "{order}: a clean close is not an authorization lapse"
+            );
+        }
+        // The FIN in hand is local evidence of the close: the answer's reason
+        // does not matter then.
+        let outcome =
+            refused_refresh(vec![fin()], "authorization changed", Vec::new(), false).await;
+        assert_eq!(outcome.terminals, [FrameKind::Fin]);
     }
 
-    /// The control for the test above: a record the refused refresh withheld
-    /// was never dispatched, so the stream is still reset -- a FIN there
-    /// would report a dropped record as a completed exchange -- and a refused
-    /// refresh with no relay FIN in hand is still an authorization lapse.
+    /// While the relay's terminal frame is still on its way the connector
+    /// sends no terminal of its own, and it waits no longer than the refused
+    /// challenge's deadline before resetting as it did before.
     #[tokio::test]
-    async fn e1_13_a_refused_refresh_with_withheld_input_or_no_fin_still_resets() {
-        for relay_frames in [
-            vec![
-                Frame::data(1, 1, 7, 1, 0, vec![0, 0, 0, 1, 0x2a]),
-                Frame::fin(1, 1, 7, 2, 0),
-            ],
-            Vec::new(),
+    async fn e1_13_the_wait_for_the_relay_terminal_is_bounded_by_the_challenge_deadline() {
+        let waiting = refused_refresh(Vec::new(), STREAM_CLOSED, Vec::new(), false).await;
+        assert!(waiting.terminals.is_empty(), "{:?}", waiting.terminals);
+        assert!(waiting.awaiting_close);
+        assert_eq!(waiting.lapses, 0);
+
+        let overdue = refused_refresh(Vec::new(), STREAM_CLOSED, Vec::new(), true).await;
+        assert_eq!(overdue.terminals, [FrameKind::Reset]);
+        assert!(!overdue.awaiting_close);
+        assert_eq!(overdue.lapses, 1);
+    }
+
+    /// The controls: a record the refused refresh withheld was never
+    /// dispatched, so the stream is still reset -- a FIN there would report a
+    /// dropped record as a completed exchange -- in either order; and any
+    /// other refusal with no relay FIN in hand is still an immediate reset
+    /// and an authorization lapse.
+    #[tokio::test]
+    async fn e1_13_a_refused_refresh_with_withheld_input_or_a_real_refusal_still_resets() {
+        let fin_after_record = || Frame::fin(1, 1, 7, 2, 0);
+        for (case, before, reason, after) in [
+            (
+                "a record and the FIN buffered",
+                vec![one_record(), fin_after_record()],
+                STREAM_CLOSED,
+                Vec::new(),
+            ),
+            (
+                "a record and the FIN after the refusal",
+                Vec::new(),
+                STREAM_CLOSED,
+                vec![one_record(), fin_after_record()],
+            ),
+            (
+                "a real refusal",
+                Vec::new(),
+                "authorization changed",
+                vec![Frame::fin(1, 1, 7, 1, 0)],
+            ),
         ] {
-            let (frames, lapses, input_fin) = frames_after_refused_refresh(relay_frames).await;
-            let terminals: Vec<FrameKind> = frames
-                .iter()
-                .filter(|frame| matches!(frame.kind, FrameKind::Fin | FrameKind::Reset))
-                .map(|frame| frame.kind)
-                .collect();
-            assert_eq!(terminals, [FrameKind::Reset], "got {frames:?}");
-            assert!(!input_fin);
-            assert_eq!(lapses, 1);
+            let outcome = refused_refresh(before, reason, after, false).await;
+            assert_eq!(outcome.terminals, [FrameKind::Reset], "{case}");
+            assert!(!outcome.input_fin, "{case}");
+            assert!(!outcome.awaiting_close, "{case}");
+            assert_eq!(outcome.lapses, 1, "{case}");
         }
     }
 
@@ -12028,6 +12209,7 @@ mod tests {
             output: OutputState::Open,
             http: None,
             fs_authority: None,
+            peer_close_awaited: false,
         }
     }
 
