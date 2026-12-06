@@ -5706,6 +5706,41 @@ impl ProductionCluster {
         lines.join(" | ")
     }
 
+    /// Replace the device fanout's route schedule, before any device has
+    /// connected through it.  The default schedule repeats after seven
+    /// sockets and its first target is `relay-a`; a gate that needs a
+    /// property of *every* socket of an episode (for example that no
+    /// candidate is routed to the owner's own listener) states its own
+    /// schedule and its length instead of relying on the episode staying
+    /// under seven sockets.
+    pub(super) async fn rebind_device_fanout(&mut self, schedule: &[&str]) -> Result<()> {
+        let accepted = self.device_fanout.diagnostics().accepted;
+        if accepted != 0 {
+            return Err(HarnessError::InvalidInput(format!(
+                "the device fanout already accepted {accepted} sockets; its schedule can only be replaced before any"
+            )));
+        }
+        let targets = schedule
+            .iter()
+            .map(|node_id| {
+                self.relay(node_id)?
+                    .running
+                    .as_ref()
+                    .map(|running| running.device_addr)
+                    .ok_or_else(|| {
+                        HarnessError::InvalidInput(format!(
+                            "production relay {node_id} has no device listener"
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let fresh = FanoutProxy::bind(targets, FanoutProxyConfig::default()).await?;
+        let mut previous = std::mem::replace(&mut self.device_fanout, fresh);
+        previous
+            .shutdown_until(tokio::time::Instant::now() + CLEANUP_TIMEOUT)
+            .await
+    }
+
     fn set_peer_path_drop(&self, node_id: &str, drop_packets: bool) -> Result<()> {
         let proxy = self.peer_proxies.get(node_id).ok_or_else(|| {
             HarnessError::InvalidInput(format!("production relay {node_id} has no UDP proxy"))
