@@ -112,6 +112,16 @@ struct Early {
     stream: Option<bool>,
 }
 
+/// How long the slow routes read nothing.
+const SLOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Reads nothing for a while, then the whole body: a relay that is slow to
+/// take an upload, not one that never does.
+async fn slow(body: Body) -> String {
+    tokio::time::sleep(SLOW).await;
+    sink(body).await
+}
+
 /// Holds the request body unread until the host gives up.
 async fn stall(body: Body) -> &'static str {
     std::future::pending::<()>().await;
@@ -164,6 +174,14 @@ async fn ws_source(upgrade: WebSocketUpgrade, Query(query): Query<Source>) -> Re
     })
 }
 
+/// Accepts the upgrade, reads nothing for a while, then reads to the end.
+async fn ws_slow(upgrade: WebSocketUpgrade) -> Response {
+    data_socket(upgrade).on_upgrade(|mut socket: WebSocket| async move {
+        tokio::time::sleep(SLOW).await;
+        while let Some(Ok(_)) = socket.next().await {}
+    })
+}
+
 /// Accepts the upgrade and never reads.
 async fn ws_stall(upgrade: WebSocketUpgrade) -> Response {
     data_socket(upgrade).on_upgrade(|socket: WebSocket| async move {
@@ -179,6 +197,8 @@ fn router() -> Router {
         .route("/sink", post(sink))
         .route("/echo", post(echo))
         .route("/stall", post(stall))
+        .route("/slow", post(slow))
+        .route("/ws-slow", get(ws_slow))
         .route("/early", post(early))
         .route("/ws-echo", get(ws_echo))
         .route("/ws-sink", get(ws_sink))
