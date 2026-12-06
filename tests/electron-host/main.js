@@ -120,6 +120,10 @@ function main() {
       electron: process.versions.electron,
       node: process.versions.node,
       processType: process.type,
+      // What tells a packaged application from one run from a directory.
+      packaged: app.isPackaged,
+      defaultApp: process.defaultApp === true,
+      appPath: app.getAppPath(),
     })
     child = utilityProcess.fork(path.join(__dirname, 'utility.js'), [], {
       serviceName: 'agentuplink client smoke',
