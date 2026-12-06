@@ -19,6 +19,7 @@ use super::*;
 const STREAM: u64 = 7;
 const WINDOW: u64 = 64 * 1024;
 const OPERATION: &str = "operation";
+const LATE_REQUEST_BYTES: &[u8] = b"late request bytes";
 
 struct Fixture {
     actor: M2Actor,
@@ -29,6 +30,8 @@ struct Fixture {
     owner: StreamState,
     /// FIN and RESET frames the connector put on the carrier, in order.
     connector_terminals: Vec<FrameKind>,
+    /// Every DATA, FIN and RESET the connector put on the carrier, in order.
+    connector_frames: Vec<(FrameKind, Vec<u8>)>,
     barriers: usize,
 }
 
@@ -68,6 +71,7 @@ impl Fixture {
             control,
             owner: StreamState::new(STREAM, WINDOW).expect("owner sequence"),
             connector_terminals: Vec::new(),
+            connector_frames: Vec::new(),
             barriers: 0,
         }
     }
@@ -132,6 +136,13 @@ impl Fixture {
                     let frame = Frame::decode(&queued.bytes).expect("connector frame decodes");
                     if matches!(frame.kind, FrameKind::Fin | FrameKind::Reset) {
                         self.connector_terminals.push(frame.kind);
+                    }
+                    if matches!(
+                        frame.kind,
+                        FrameKind::Data | FrameKind::Fin | FrameKind::Reset
+                    ) {
+                        self.connector_frames
+                            .push((frame.kind, frame.payload.clone()));
                     }
                     self.owner
                         .receive_frame(Direction::ConnectorToRelay, &frame)
@@ -374,7 +385,7 @@ async fn http_close_behind_refresh(upload: Upload) -> (Fixture, AuthorizationCha
     fixture.response_completes(b"response").await;
     let challenge = fixture.outstanding_challenge().await;
     if matches!(upload, Upload::BodyThenFin) {
-        fixture.owner_data(b"late request bytes".to_vec()).await;
+        fixture.owner_data(LATE_REQUEST_BYTES.to_vec()).await;
     }
     fixture.owner_fin().await;
     let stream = fixture.stream();
@@ -471,14 +482,33 @@ async fn e1_31_the_refresh_answer_and_the_forget_commute() {
         ForgetThenAnswer,
         ForgetReclaimThenAnswer,
     }
-    for answer in [Answer::StreamClosed, Answer::Confirmed] {
+    let cases = [Upload::Fin, Upload::BodyThenFin]
+        .into_iter()
+        .flat_map(|upload| {
+            [Answer::StreamClosed, Answer::Confirmed]
+                .into_iter()
+                .map(move |answer| (upload, answer))
+        });
+    for (upload, answer) in cases {
+        // Request bytes the handler holds, delivered by a confirmation.
+        let delivered = |fixture: &Fixture| {
+            fixture
+                .stream()
+                .http
+                .as_ref()
+                .map_or(0, m2_http::DeviceHttpState::retained_bytes)
+        };
+        let body = match upload {
+            Upload::Fin => 0,
+            Upload::BodyThenFin => LATE_REQUEST_BYTES.len(),
+        };
         for order in [
             Order::AnswerThenForget,
             Order::ForgetThenAnswer,
             Order::ForgetReclaimThenAnswer,
         ] {
-            let case = format!("{answer:?} {order:?}");
-            let (mut fixture, challenge) = http_close_behind_refresh(Upload::Fin).await;
+            let case = format!("{upload:?} {answer:?} {order:?}");
+            let (mut fixture, challenge) = http_close_behind_refresh(upload).await;
             let message = match answer {
                 Answer::StreamClosed => fixture.answer_stream_closed(&challenge),
                 Answer::Confirmed => fixture.answer_confirmed(&challenge),
@@ -490,11 +520,26 @@ async fn e1_31_the_refresh_answer_and_the_forget_commute() {
                         .handle_control(message)
                         .await
                         .unwrap_or_else(|error| panic!("{case}: answer: {error:?}"));
-                    if matches!(answer, Answer::Confirmed) {
-                        assert!(
-                            fixture.stream().input.fin(),
-                            "{case}: a confirmed refresh dispatches the request FIN"
-                        );
+                    // A relay that confirms a refresh for a cleanly closed
+                    // stream (task row E1-27) makes this a legal order: the
+                    // withheld request is dispatched in order, bytes then FIN.
+                    match answer {
+                        Answer::Confirmed => {
+                            assert_eq!(
+                                delivered(&fixture),
+                                body,
+                                "{case}: the withheld request bytes reach the handler"
+                            );
+                            assert!(
+                                fixture.stream().input.fin(),
+                                "{case}: a confirmed refresh dispatches the request FIN"
+                            );
+                            assert!(fixture.stream().auth.is_current(), "{case}");
+                        }
+                        Answer::StreamClosed => {
+                            assert_eq!(delivered(&fixture), 0, "{case}");
+                            assert!(!fixture.stream().input.fin(), "{case}");
+                        }
                     }
                     fixture
                         .forget()
@@ -512,8 +557,12 @@ async fn e1_31_the_refresh_answer_and_the_forget_commute() {
                         .await
                         .unwrap_or_else(|error| panic!("{case}: late answer: {error:?}"));
                     assert!(
-                        !fixture.stream().input.fin(),
+                        !fixture.stream().input.fin() && delivered(&fixture) == 0,
                         "{case}: nothing is dispatched to a stream the owner has forgotten"
+                    );
+                    assert!(
+                        fixture.stream().auth.invalidated(),
+                        "{case}: a late confirmation does not revive the authorization"
                     );
                 }
                 Order::ForgetReclaimThenAnswer => {
@@ -870,4 +919,148 @@ async fn e1_31_a_stream_the_connector_reset_counts_no_lapse_in_either_order() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The order task row E1-27 makes legal on a record stream: the consumer
+/// writes records and closes inside a refresh round trip, the relay --
+/// whose stream is then terminal -- confirms the refresh because the
+/// authorization is still valid, and only then forgets the stream.  The
+/// records withheld behind the challenge are dispatched in order under
+/// that confirmation and the close is answered with FIN: no RESET, no
+/// lapse, nothing dropped.
+#[tokio::test]
+async fn e1_31_a_confirmation_after_the_relay_close_dispatches_the_withheld_records_in_order() {
+    let mut fixture = Fixture::new(false);
+    let challenge = fixture.outstanding_challenge().await;
+    fixture.owner_data(record(b"one")).await;
+    fixture.owner_data(record(b"two")).await;
+    fixture.owner_fin().await;
+    assert_eq!(
+        fixture.stream().pending.len(),
+        3,
+        "the control: two records and the FIN wait behind the refresh"
+    );
+    fixture.owner_reads();
+    assert!(
+        fixture.connector_frames.is_empty(),
+        "the control: nothing is dispatched before the confirmation"
+    );
+    let confirmed = fixture.answer_confirmed(&challenge);
+    fixture
+        .actor
+        .handle_control(confirmed)
+        .await
+        .expect("the confirmation is handled");
+    fixture.owner_acks().await;
+    let kinds = fixture
+        .connector_frames
+        .iter()
+        .map(|(kind, _)| *kind)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        [FrameKind::Data, FrameKind::Data, FrameKind::Fin],
+        "both records are answered, then the close"
+    );
+    let contains = |payload: &[u8], body: &[u8]| payload.windows(body.len()).any(|w| w == body);
+    assert!(
+        contains(&fixture.connector_frames[0].1, b"one")
+            && contains(&fixture.connector_frames[1].1, b"two"),
+        "the records are dispatched in the order they were withheld"
+    );
+    assert_eq!(fixture.actor.auth_expired_streams, 0);
+    fixture
+        .forget()
+        .await
+        .expect("the owner's FORGET is accepted");
+    fixture.reclaim();
+    fixture.session_survives().await;
+}
+
+/// The cross-channel race: the owner's FORGET overtakes its own final
+/// data-channel ACK of the response FIN, with the request FIN still
+/// buffered behind the unanswered challenge.  The buffered input is
+/// released on the FORGET's evidence with only that ACK outstanding, the
+/// proof is retained for its bounded window, and it completes when the ACK
+/// arrives.
+#[tokio::test]
+async fn e1_31_a_forget_that_overtakes_the_owners_final_ack_releases_then_converges() {
+    let mut fixture = forget_before_the_owners_final_ack().await;
+    fixture.owner_acks().await;
+    assert!(
+        fixture
+            .actor
+            .pending_forgets
+            .get(&STREAM)
+            .is_some_and(|pending| !pending.proof.pending()),
+        "the owner's ACK completes the retained proof"
+    );
+    assert_reclaimed_without_a_reset(fixture, "ACK after FORGET").await;
+}
+
+/// The same race when the ACK never arrives: the retained proof expires as
+/// it does for any FORGET awaiting the owner's ACK -- the retryable
+/// transport failure, with nothing reclaimed -- not as a protocol error.
+#[tokio::test]
+async fn e1_31_a_forget_whose_final_ack_never_arrives_expires_retryable() {
+    let mut fixture = forget_before_the_owners_final_ack().await;
+    fixture
+        .actor
+        .pending_forgets
+        .get_mut(&STREAM)
+        .expect("the proof is retained")
+        .proof
+        .set_awaited_deadline(Instant::now() - Duration::from_secs(35));
+    let error = fixture
+        .actor
+        .retry_pending_forget_barriers()
+        .expect_err("an expired proof ends the session");
+    assert!(is_expired_forget_proof(&error), "{error:?}");
+    assert!(error.retryable(), "{error:?}");
+    assert!(fixture.actor.streams.contains_key(&STREAM));
+    assert!(fixture.actor.pending_forgets.contains_key(&STREAM));
+    assert_eq!(fixture.actor.forgotten_stream_through, 0);
+}
+
+/// An HTTP exchange whose owner FORGET has arrived before the owner's data
+/// ACK of the response FIN, with the request FIN behind an unanswered
+/// challenge.  Returns once the FORGET is retained awaiting that ACK.
+async fn forget_before_the_owners_final_ack() -> Fixture {
+    let mut fixture = Fixture::new(true);
+    let _challenge = fixture.outstanding_challenge().await;
+    // The owner closes the request before it has read any response frame,
+    // so its FIN acknowledges nothing.
+    fixture.owner_fin().await;
+    assert_eq!(fixture.stream().pending.len(), 1, "the control: buffered");
+    fixture.response_completes(b"").await;
+    // The owner now holds both FINs and the connector's ACK of its own, and
+    // publishes the FORGET; its ACK of the response FIN is still on the
+    // data socket.
+    let forget = fixture.owner_forget();
+    let sender = fixture
+        .stream()
+        .sequence
+        .direction(Direction::ConnectorToRelay);
+    assert!(
+        sender.peer_acked() < sender.last_emitted(),
+        "the control: the owner's final ACK has not arrived"
+    );
+    fixture
+        .actor
+        .handle_control(ControlMessage::StreamForget(forget))
+        .await
+        .expect("a FORGET that overtakes the owner's ACK is retained, not refused");
+    assert!(
+        fixture.stream().pending.is_empty() && fixture.stream().auth.invalidated(),
+        "the buffered input is released on the FORGET's evidence"
+    );
+    assert!(
+        fixture
+            .actor
+            .pending_forgets
+            .get(&STREAM)
+            .is_some_and(|pending| pending.proof.pending()),
+        "the control: the proof is retained awaiting the owner's ACK"
+    );
+    fixture
 }
