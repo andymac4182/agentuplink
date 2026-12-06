@@ -284,6 +284,16 @@ pub async fn start_cluster(
     peer_limits.apply_to_server_config(&mut peer_server_config)?;
     let mut peer_client_config = peer_identity.quinn_client_config(&peer_ca)?;
     peer_limits.apply_to_client_config(&mut peer_client_config)?;
+    // E1-33: a departure marker this node's previous boot left is deleted
+    // before the private peer endpoint is bound and before anything is
+    // served, so no peer can read it beside this process.  Bounded; a relay
+    // that cannot delete it does not start.
+    crate::relay_beacon::clear_departure_marker_before_start(
+        &catalog,
+        &options.deployment_incarnation,
+        &options.node_id,
+    )
+    .await?;
     let peer_server_endpoint = quinn::Endpoint::server(peer_server_config, cluster.peer_bind)?;
     let client_bind = std::net::SocketAddr::new(cluster.peer_bind.ip(), 0);
     let mut peer_client_endpoint = quinn::Endpoint::client(client_bind)?;

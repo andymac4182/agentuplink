@@ -1062,6 +1062,24 @@ impl Catalog for MemoryCatalog {
         .await
     }
 
+    async fn clear_relay_departure(
+        &self,
+        deployment_incarnation: &str,
+        node_id: &str,
+    ) -> Result<bool, CatalogError> {
+        cluster::validate_identifier(deployment_incarnation, cluster::MAX_BEACON_IDENTIFIER_BYTES)?;
+        cluster::validate_identifier(node_id, cluster::MAX_BEACON_IDENTIFIER_BYTES)?;
+        let key = (deployment_incarnation.to_owned(), node_id.to_owned());
+        self.with_state(move |state| {
+            let now = std::time::Instant::now();
+            Ok(state
+                .relay_departures
+                .remove(&key)
+                .is_some_and(|(_, lapses)| lapses > now))
+        })
+        .await
+    }
+
     async fn read_relay_presence(
         &self,
         deployment_incarnation: &str,

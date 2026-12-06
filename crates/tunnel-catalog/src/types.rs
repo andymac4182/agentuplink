@@ -248,8 +248,8 @@ pub struct RelayBeacon {
 /// step (task row E1-33).
 ///
 /// `departed` is the boot identifier a relay wrote when it stopped
-/// gracefully, after releasing what it owned and before closing its peer
-/// listener.  Like the beacon it is availability evidence only and grants
+/// gracefully, after it had released what it owned.  Its private peer
+/// listener has usually stopped by then (docs/cluster.md, known gap).  Like the beacon it is availability evidence only and grants
 /// nothing.  A live `beacon` always wins: a marker read together with a
 /// beacon says nothing about the running process.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

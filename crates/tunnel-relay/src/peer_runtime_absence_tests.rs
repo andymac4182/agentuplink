@@ -569,12 +569,15 @@ async fn e1_14_open_toward_an_excused_peer_fails_at_once_and_resumes_after_its_r
 }
 
 /// E1-33: a stopped listener whose relay announced its departure is excused
-/// on the first pass, through the real probe and the real refresh pass.  A
-/// marker beside a live beacon excuses nothing.
+/// on the first pass, through the real probe and the real refresh pass, when
+/// the marker names the boot whose beacon this relay read while the peer
+/// answered.  A marker beside a live beacon excuses nothing.
 #[tokio::test]
 async fn e1_33_a_departed_peer_is_excused_on_the_first_pass() {
     let mut fixture = AbsenceFixture::ready().await;
     fixture.publish_destination_beacon().await;
+    // An answered pass reads the running boot's beacon.
+    fixture.pass().await.expect("control: the peer answers");
     // A stale marker from an earlier boot, while the relay runs.
     fixture
         .beacons
@@ -614,4 +617,53 @@ async fn e1_33_a_departed_peer_is_excused_on_the_first_pass() {
     assert_eq!(diagnostics.peer_departures_observed, 1);
     assert_eq!(diagnostics.beacon_read_failures, 0);
     fixture.shutdown_stopped().await;
+}
+
+/// E1-33: a marker left by a boot this relay did not see running excuses
+/// nothing by itself.  Here the survivor read boot B's beacon; the marker is
+/// boot A's (B's predecessor), and B, which is up but has no beacon at this
+/// instant and whose listener does not answer, is held to the two
+/// confirmations.  The same holds when no boot was ever read.
+#[tokio::test]
+async fn e1_33_a_predecessors_marker_does_not_excuse_the_boot_last_seen() {
+    for observed in [true, false] {
+        let mut fixture = AbsenceFixture::ready().await;
+        if observed {
+            fixture.publish_destination_beacon().await;
+            fixture.pass().await.expect("control: the peer answers");
+            fixture.withdraw_destination_beacon().await;
+        }
+        fixture
+            .beacons
+            .depart(
+                DESTINATION_NODE,
+                "predecessor-boot",
+                Duration::from_secs(60),
+            )
+            .await;
+        fixture.stop_peer_listener().await;
+        fixture.unanswered_pass().await;
+        assert_eq!(fixture.state(), PeerProbeState::Unreachable);
+        assert!(
+            !fixture.is_ready(),
+            "a predecessor's marker excused the peer on one pass (observed={observed})"
+        );
+        assert_eq!(
+            fixture
+                .runtime
+                .relay_liveness()
+                .expect("liveness")
+                .diagnostics()
+                .peer_departures_observed,
+            0
+        );
+        // The documented bound still applies: the second pass excuses, and
+        // not as a departure.
+        fixture.unanswered_pass().await;
+        assert_eq!(fixture.state(), PeerProbeState::Absent);
+        let snapshot = fixture.h3.client_readiness.snapshot();
+        assert_eq!(snapshot.excused_routes, 1);
+        assert_eq!(snapshot.excused_by_departure_routes, 0);
+        fixture.shutdown_stopped().await;
+    }
 }

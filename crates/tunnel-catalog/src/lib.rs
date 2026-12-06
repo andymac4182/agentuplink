@@ -301,6 +301,18 @@ pub trait Catalog: Send + Sync {
         Err(CatalogError::Conflict(RELAY_BEACON_UNSUPPORTED))
     }
 
+    /// Delete `node_id`'s departure marker, whatever boot wrote it (task row
+    /// E1-33).  A starting relay calls this before it binds a listener, so
+    /// a marker its predecessor left cannot be read beside a process that
+    /// is coming up.  `Ok(true)` when a marker was there.
+    async fn clear_relay_departure(
+        &self,
+        _deployment_incarnation: &str,
+        _node_id: &str,
+    ) -> Result<bool, CatalogError> {
+        Err(CatalogError::Conflict(RELAY_BEACON_UNSUPPORTED))
+    }
+
     /// Read a node's beacon and departure marker in one step.  The same
     /// rule as [`Self::read_relay_beacon`]: only an authority that answered
     /// can report either absent.  A catalog without departure markers
@@ -919,6 +931,23 @@ mod tests {
         assert_eq!(
             catalog.read_relay_presence("inc", "node-d").await.unwrap(),
             presence(Some("boot-2"), Some("boot-1"))
+        );
+        // A starting relay deletes its node's marker, whatever boot wrote it.
+        assert!(
+            catalog
+                .clear_relay_departure("inc", "node-d")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !catalog
+                .clear_relay_departure("inc", "node-d")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            catalog.read_relay_presence("inc", "node-d").await.unwrap(),
+            presence(Some("boot-2"), None)
         );
         // The marker is never permanent: it lapses by its lifetime alone.
         catalog

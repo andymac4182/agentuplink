@@ -1389,17 +1389,25 @@ impl PeerRuntime {
             // authority whether the peer process is still alive (E1-14).
             // The read rides the probe's bounded concurrency and has its own
             // deadline; it is evidence for this pass alone.
-            let beacon = match (&result, &self.liveness) {
+            //
+            // A probe that was answered reads the same key for the boot
+            // identifier of the peer's beacon (E1-33): a later departure
+            // marker excuses the route at once only if it names that boot.
+            let presence = match (&result, &self.liveness) {
                 (Err(error), Some(liveness)) if probe_failure_may_be_absence(error) => {
-                    Some(liveness.observe_peer(target.node_id()).await)
+                    Some(liveness.observe_peer_presence(target.node_id()).await)
+                }
+                (Ok(_), Some(liveness)) => {
+                    Some(liveness.observe_peer_presence(target.node_id()).await)
                 }
                 _ => None,
             };
-            (target, result, beacon)
+            (target, result, presence)
         }))
         .buffer_unordered(MAX_CONCURRENT_PEER_PROBES);
         let mut first_error = None;
-        while let Some((target, result, beacon)) = probes.next().await {
+        while let Some((target, result, presence)) = probes.next().await {
+            let beacon = presence.as_ref().map(|presence| presence.state);
             match result {
                 Ok(observed_spki) => {
                     // Record which approved key proved the route, so a later
@@ -1412,6 +1420,16 @@ impl PeerRuntime {
                         .record_probe_proven_at(revision, &target, &observed_spki)
                         .await
                         .map_err(peer_readiness_error)?;
+                    if published
+                        && let Some(boot_id) = presence
+                            .as_ref()
+                            .and_then(|presence| presence.beacon_boot.as_deref())
+                    {
+                        readiness
+                            .record_beacon_boot_at(revision, &target, boot_id)
+                            .await
+                            .map_err(peer_readiness_error)?;
+                    }
                     if was_absent && published {
                         tracing::info!(
                             node_id = %target.node_id(),
@@ -1443,8 +1461,12 @@ impl PeerRuntime {
                         // No answer, no beacon, and the peer's own
                         // graceful-departure marker in the same read: the
                         // route is excused on this pass (E1-33).
+                        let marker_boot = presence
+                            .as_ref()
+                            .and_then(|presence| presence.departed_boot.as_deref())
+                            .unwrap_or_default();
                         readiness
-                            .record_departure_at(revision, &target)
+                            .record_departure_at(revision, &target, marker_boot)
                             .await
                             .map_err(peer_readiness_error)?
                     } else if beacon == Some(PeerBeaconObservation::Absent) {
@@ -1468,10 +1490,18 @@ impl PeerRuntime {
                     let is_absent = readiness
                         .route_readiness(target.node_id())
                         .is_some_and(|route| route.state == PeerProbeState::Absent);
+                    let by_departure = readiness.route_excused_by_departure(&target);
+                    if is_absent
+                        && !was_absent
+                        && by_departure
+                        && let Some(liveness) = &self.liveness
+                    {
+                        liveness.note_peer_departure_excuse();
+                    }
                     if is_absent && !was_absent {
                         tracing::warn!(
                             node_id = %target.node_id(),
-                            excused_by = if beacon == Some(PeerBeaconObservation::Departed) {
+                            excused_by = if by_departure {
                                 "departure"
                             } else {
                                 "confirmations"
