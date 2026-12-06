@@ -21147,6 +21147,98 @@ mod stream_identity_tests {
         ));
     }
 
+    /// Task row E1-31, the owner's half.  A device challenge whose catalog
+    /// read is still in flight is no part of the owner's STREAM_FORGET
+    /// proof: once the stream has closed in both directions the FORGET is
+    /// the next control message, with the challenge unanswered.  A challenge
+    /// that arrives after the FORGET names a stream this owner no longer
+    /// holds and gets no answer at all.  The connector must therefore take a
+    /// FORGET for a stream whose challenge is outstanding
+    /// (`release_input_withheld_from_a_forgotten_stream` in the client).
+    #[tokio::test]
+    async fn e1_31_the_owner_forgets_a_closed_stream_without_answering_its_challenge() {
+        let mut fixture =
+            open_terminal_latch_stream("e1-31-forget-unanswered", "forwarded-request-731").await;
+        let stream_id = fixture.registration.stream_id;
+        let operation_id = fixture.registration.operation_id.clone();
+        let (service_id, digest, revision) = fixture
+            .actor
+            .sessions
+            .get(&fixture.key.scope())
+            .and_then(|session| session.streams.get(&stream_id))
+            .map(|stream| {
+                let service_id = stream.service_id.to_string();
+                (
+                    service_id.clone(),
+                    super::wire::permission_digest(&stream.grant, &service_id),
+                    stream.grant.revision,
+                )
+            })
+            .expect("the admitted stream");
+        let challenge = |label: &str| {
+            ControlMessage::AuthorizationChallenge(tunnel_protocol::AuthorizationChallenge::new(
+                format!("{label}-message"),
+                fixture.key.session_id.clone(),
+                fixture.key.epoch,
+                stream_id,
+                format!("{label}-challenge"),
+                format!("{label}-nonce"),
+                service_id.clone(),
+                digest.clone(),
+                revision,
+            ))
+        };
+        let in_flight = challenge("in-flight");
+        let late = challenge("late");
+
+        // The challenge is accepted and its catalog read started.  The
+        // read's result returns through the actor's command queue, which
+        // this test never drains: the read stays in flight, as it does for
+        // the length of a real catalog round trip.
+        fixture
+            .actor
+            .inbound_control(fixture.key.clone(), in_flight)
+            .await;
+        assert!(
+            fixture
+                .actor
+                .sessions
+                .get(&fixture.key.scope())
+                .and_then(|session| session.streams.get(&stream_id))
+                .is_some_and(|stream| stream.authorization_in_flight && !stream.terminal),
+            "the control: the challenge is in flight on a live stream"
+        );
+
+        assert!(
+            fixture
+                .actor
+                .close_echo_stream(&fixture.key, stream_id, &operation_id)
+        );
+        // Asserts that the next control message is the STREAM_FORGET: no
+        // answer to the challenge precedes it.
+        drive_connector_fin_and_owner_forget(&mut fixture).await;
+        assert!(
+            !fixture
+                .actor
+                .sessions
+                .get(&fixture.key.scope())
+                .expect("the owner session is live")
+                .streams
+                .contains_key(&stream_id),
+            "the owner reclaimed the stream with its challenge unanswered"
+        );
+
+        // A challenge that reaches the owner after the FORGET is dropped.
+        fixture
+            .actor
+            .inbound_control(fixture.key.clone(), late)
+            .await;
+        assert!(
+            fixture.control.rx.try_recv().is_err(),
+            "a challenge for a forgotten stream gets no answer"
+        );
+    }
+
     #[tokio::test]
     async fn dropped_forwarded_stream_guard_latches_membership_expiry_cause_before_forget() {
         let mut fixture =

@@ -282,6 +282,28 @@ Evidence that **contradicts** the proof -- a mismatched cursor, byte count,
 terminal or identity -- or an owner snapshot that is invalid in itself stays a
 non-retryable protocol error, before or after the window.
 
+An outstanding `AUTHORIZATION_CHALLENGE` is no part of the owner's proof. The
+owner publishes `STREAM_FORGET` once both terminals and the final ACKs are in
+place, whether or not it has answered the connector's latest challenge for
+that stream: the answer may follow the FORGET on control, and a challenge that
+reaches the owner after it reclaimed the stream is dropped unanswered. The
+connector buffers relay input that arrives while a challenge is outstanding,
+so the FORGET can find input still buffered: an HTTP exchange whose response
+completed while its request FIN (or unread request bytes and the FIN) waited
+behind a refresh, or a record stream the connector reset for its own reason
+whose relay close then waited behind the next refresh. That input is not
+adapter debt once the FORGET's own sequence evidence holds -- the owner's
+terminal received and delivered in order, the connector's own terminal already
+sequenced -- because the stream's outcome is already on the wire and the owner
+has declared the stream finished. The connector then drops the buffered input
+undispatched, invalidates the stream's authorization without counting a lapse,
+and validates the FORGET as usual; it sends no further frame for the stream,
+and a late answer to the challenge changes nothing. A FORGET whose evidence
+does not prove both terminals releases nothing and remains a protocol error,
+as does any other undrained adapter input (task row E1-31; before this, the
+buffered input failed the proof and one stream's race ended the device
+session).
+
 The connector also keeps a bounded monotonic record of reclaimed stream IDs,
 which covers the IDs it refused before journaling them: those can be above the
 watermark, since nothing was ever forgotten for them. That record is held as

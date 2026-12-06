@@ -1,0 +1,686 @@
+//! Task row E1-31: the owner's `STREAM_FORGET` for a stream that still holds
+//! relay input behind an authorization refresh the owner never answered.
+//!
+//! The owner publishes a stream's `STREAM_FORGET` as soon as the stream's own
+//! close makes it provable (docs/protocol.md, "OPEN retry horizon"): both
+//! terminals and the final ACKs.  An outstanding `AUTHORIZATION_CHALLENGE` is
+//! no part of that proof, and the challenge's answer and the FORGET are
+//! independent messages, so the FORGET can arrive first -- or alone, when the
+//! challenge reaches the owner after it reclaimed the stream.
+//!
+//! Every case here runs the connector actor against a scripted owner: the
+//! owner side is a real `StreamState`, every frame crosses in its wire
+//! encoding through `handle_carrier_message`, every control message through
+//! `handle_control`, and the FORGET's evidence is the scripted owner's own
+//! sequence snapshot, published only under the relay's rule
+//! (`owner_stream_forget_state` in the relay actor).
+use super::*;
+
+const STREAM: u64 = 7;
+const WINDOW: u64 = 64 * 1024;
+const OPERATION: &str = "operation";
+
+struct Fixture {
+    actor: M2Actor,
+    key: CarrierKey,
+    carrier: mpsc::Receiver<CarrierCommand>,
+    control: mpsc::Receiver<crate::QueuedMessage>,
+    /// The scripted owner's sequence state for the stream.
+    owner: StreamState,
+    /// FIN and RESET frames the connector put on the carrier, in order.
+    connector_terminals: Vec<FrameKind>,
+    barriers: usize,
+}
+
+impl Fixture {
+    /// One stream, confirmed, its grant close enough to its deadline that
+    /// the next refresh pass re-challenges it.
+    fn new(http: bool) -> Self {
+        let (mut actor, key, carrier, control) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut stream = test_stream();
+        stream.sequence = StreamState::new(STREAM, WINDOW).expect("connector sequence");
+        if http {
+            let (notifier, _signal) = tunnel_http_bridge::reset_signal_pair();
+            stream.operation = HTTP_FORWARD_OPERATION.to_owned();
+            stream.http = Some(m2_http::DeviceHttpState::new(
+                notifier,
+                WINDOW,
+                tunnel_http_bridge::PauseController::new(false),
+                None,
+            ));
+        }
+        stream
+            .auth
+            .transition(AuthEvent::Confirm)
+            .expect("the OPEN's challenge was confirmed");
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        // Inside the refresh margin, not expired.
+        stream.auth.deadline =
+            DualDeadline::new(now, wall, Duration::from_secs(1)).expect("grant deadline");
+        stream.auth.operation_deadline =
+            DualDeadline::new(now, wall, Duration::from_secs(60)).expect("operation deadline");
+        actor.streams.insert(STREAM, stream);
+        Self {
+            actor,
+            key,
+            carrier,
+            control,
+            owner: StreamState::new(STREAM, WINDOW).expect("owner sequence"),
+            connector_terminals: Vec::new(),
+            barriers: 0,
+        }
+    }
+
+    fn stream(&self) -> &M2Stream {
+        &self.actor.streams[&STREAM]
+    }
+
+    /// The connector's periodic refresh pass.  Returns the challenge it put
+    /// on the control socket, if it sent one.
+    async fn refresh(&mut self) -> Option<AuthorizationChallenge> {
+        self.actor
+            .refresh_authorizations()
+            .await
+            .expect("the refresh pass");
+        let mut challenge = None;
+        while let Ok(queued) = self.control.try_recv() {
+            if let Message::Text(text) = &queued.message
+                && let Ok(ControlMessage::AuthorizationChallenge(sent)) =
+                    decode_control(text.as_bytes())
+            {
+                challenge = Some(sent);
+            }
+        }
+        challenge
+    }
+
+    /// The outstanding challenge's deadline passes.
+    fn expire_challenge(&mut self) {
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("a past instant");
+        self.actor
+            .streams
+            .get_mut(&STREAM)
+            .expect("stream")
+            .auth
+            .deadline = DualDeadline::new(
+            past,
+            SystemTime::now() - Duration::from_secs(1),
+            Duration::from_millis(1),
+        )
+        .expect("an expired deadline");
+    }
+
+    /// Start a refresh and prove the challenge is really outstanding.
+    async fn outstanding_challenge(&mut self) -> AuthorizationChallenge {
+        let challenge = self
+            .refresh()
+            .await
+            .expect("the control: a refresh challenge was sent");
+        assert_eq!(challenge.stream_id, STREAM);
+        assert!(self.stream().auth.refreshing());
+        challenge
+    }
+
+    /// Everything the connector queued for the carrier reaches the owner.
+    fn owner_reads(&mut self) {
+        while let Ok(command) = self.carrier.try_recv() {
+            match command {
+                CarrierCommand::Frame(queued) => {
+                    let frame = Frame::decode(&queued.bytes).expect("connector frame decodes");
+                    if matches!(frame.kind, FrameKind::Fin | FrameKind::Reset) {
+                        self.connector_terminals.push(frame.kind);
+                    }
+                    self.owner
+                        .receive_frame(Direction::ConnectorToRelay, &frame)
+                        .expect("the owner accepts the connector's frame");
+                    for ready in self.owner.ready_frames(Direction::ConnectorToRelay) {
+                        self.owner
+                            .mark_delivered(Direction::ConnectorToRelay, ready.sequence)
+                            .expect("the owner delivers in order");
+                    }
+                }
+                CarrierCommand::Barrier => self.barriers += 1,
+                CarrierCommand::Close(_) => panic!("the connector closed its carrier"),
+            }
+        }
+    }
+
+    fn owner_cursor(&self) -> (u64, u64) {
+        (
+            self.owner
+                .direction(Direction::RelayToConnector)
+                .last_emitted()
+                + 1,
+            self.owner
+                .direction(Direction::ConnectorToRelay)
+                .recv_contiguous(),
+        )
+    }
+
+    /// The owner sends one sequenced frame; the connector reads it off the
+    /// data socket in its wire encoding.
+    async fn owner_sends(&mut self, frame: Frame) -> Result<(), ClientError> {
+        self.owner
+            .send_frame(Direction::RelayToConnector, &frame)
+            .expect("the owner's frame is in sequence and within credit");
+        self.actor
+            .handle_carrier_message(
+                self.key.clone(),
+                Message::Binary(frame.encode().expect("frame encodes").into()),
+            )
+            .await
+    }
+
+    async fn owner_data(&mut self, payload: Vec<u8>) {
+        self.owner_reads();
+        let (sequence, ack) = self.owner_cursor();
+        self.owner_sends(Frame::data(1, 1, STREAM, sequence, ack, payload))
+            .await
+            .expect("the owner's DATA is taken");
+    }
+
+    async fn owner_fin(&mut self) {
+        self.owner_reads();
+        let (sequence, ack) = self.owner_cursor();
+        self.owner_sends(Frame::fin(1, 1, STREAM, sequence, ack))
+            .await
+            .expect("the owner's FIN is taken");
+    }
+
+    async fn owner_reset(&mut self) {
+        self.owner_reads();
+        let (sequence, ack) = self.owner_cursor();
+        self.owner_sends(Frame::reset(
+            1,
+            1,
+            STREAM,
+            sequence,
+            ack,
+            tunnel_protocol::reset_reason::CANCELLED,
+        ))
+        .await
+        .expect("the owner's RESET is taken");
+    }
+
+    /// The owner's final data-channel ACK of everything the connector sent.
+    async fn owner_acks(&mut self) {
+        self.owner_reads();
+        let (_, ack) = self.owner_cursor();
+        let frame = Frame::ack(1, 1, STREAM, ack);
+        self.actor
+            .handle_carrier_message(
+                self.key.clone(),
+                Message::Binary(frame.encode().expect("ACK encodes").into()),
+            )
+            .await
+            .expect("the owner's ACK is taken");
+    }
+
+    /// The handler finishes its response (the bridge's own request).
+    async fn response_completes(&mut self, body: &[u8]) {
+        if !body.is_empty() {
+            let (reply, _written) = oneshot::channel();
+            self.actor
+                .handle_http_request(crate::http_forward::HttpActorRequest::Write {
+                    stream_id: STREAM,
+                    data: body.to_vec(),
+                    reply,
+                })
+                .await
+                .expect("the response body is written");
+        }
+        let (reply, finished) = oneshot::channel();
+        self.actor
+            .handle_http_request(crate::http_forward::HttpActorRequest::Finish {
+                stream_id: STREAM,
+                reply,
+            })
+            .await
+            .expect("the response is finished");
+        assert_eq!(finished.await, Ok(true), "the response FIN was sequenced");
+    }
+
+    /// The `STREAM_FORGET` the owner publishes, under the relay's own rule:
+    /// both terminals in authoritative sequence state, its terminal
+    /// acknowledged, the connector's terminal received and delivered, and
+    /// nothing retained for replay.  A pending challenge is no part of it.
+    fn owner_forget(&mut self) -> tunnel_protocol::rotation_control::StreamForget {
+        self.owner_reads();
+        let snapshot = self.owner.snapshot();
+        let sent = snapshot.direction(Direction::RelayToConnector);
+        let received = snapshot.direction(Direction::ConnectorToRelay);
+        assert!(
+            sent.send_terminal.is_some()
+                && sent.send_terminal_sequence == Some(sent.last_emitted)
+                && sent.peer_acked == sent.last_emitted
+                && sent.replay_floor.is_none()
+                && sent.replay_bytes == 0
+                && received.receive_terminal.is_some()
+                && received.receive_terminal_sequence == Some(received.recv_contiguous)
+                && received.recv_contiguous == received.delivered_contiguous
+                && received.reorder_frames == 0,
+            "the control: the owner's own rule lets it publish STREAM_FORGET: {sent:?} {received:?}"
+        );
+        tunnel_protocol::rotation_control::StreamForget {
+            message_id: "forget".to_owned(),
+            reply_to: String::new(),
+            session_id: "session".to_owned(),
+            epoch: 1,
+            stream_id: STREAM,
+            operation_id: OPERATION.to_owned(),
+            direction: Direction::RelayToConnector,
+            final_state: ResumeDirectionState::from_sequence_snapshot(STREAM, sent)
+                .expect("the owner's sender snapshot encodes"),
+        }
+    }
+
+    async fn forget(&mut self) -> Result<(), ClientError> {
+        let forget = self.owner_forget();
+        self.actor
+            .handle_control(ControlMessage::StreamForget(forget))
+            .await
+    }
+
+    /// The FORGET's carrier barrier drains; the stream is reclaimed.
+    fn reclaim(&mut self) {
+        self.owner_reads();
+        assert!(self.barriers > 0, "the FORGET queued its carrier barrier");
+        let key = self.key.clone();
+        self.actor
+            .handle_barrier_complete(&key)
+            .expect("the barrier completes");
+        assert!(
+            !self.actor.streams.contains_key(&STREAM),
+            "the stream is reclaimed"
+        );
+        assert!(self.actor.pending_forgets.is_empty());
+        assert_eq!(self.actor.forgotten_stream_through, STREAM);
+    }
+
+    /// The session is still usable: a second stream's frame is taken.
+    async fn session_survives(&mut self) {
+        let mut other = test_stream();
+        other.sequence = StreamState::new(STREAM + 2, WINDOW).expect("second stream");
+        other
+            .auth
+            .transition(AuthEvent::Confirm)
+            .expect("second stream confirmed");
+        let long = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+            .expect("deadline");
+        other.auth.deadline = long;
+        other.auth.operation_deadline = long;
+        other.operation = "echo".to_owned();
+        self.actor.streams.insert(STREAM + 2, other);
+        let frame = Frame::data(1, 1, STREAM + 2, 1, 0, vec![0x2a]);
+        self.actor
+            .handle_carrier_message(
+                self.key.clone(),
+                Message::Binary(frame.encode().expect("frame encodes").into()),
+            )
+            .await
+            .expect("the session still takes another stream's frame");
+    }
+
+    fn answer_stream_closed(&self, challenge: &AuthorizationChallenge) -> ControlMessage {
+        ControlMessage::AuthorizationInvalidated(AuthorizationInvalidated::new(
+            "answer",
+            "session",
+            1,
+            STREAM,
+            challenge.challenge_id.clone(),
+            challenge.grant_revision,
+            tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED,
+        ))
+    }
+
+    fn answer_confirmed(&self, challenge: &AuthorizationChallenge) -> ControlMessage {
+        ControlMessage::AuthorizationConfirmed(AuthorizationConfirmed::new(
+            "answer",
+            challenge.message_id.clone(),
+            "session",
+            1,
+            STREAM,
+            challenge.challenge_id.clone(),
+            challenge.nonce.clone(),
+            challenge.permission_digest.clone(),
+            challenge.grant_revision,
+            2_000,
+        ))
+    }
+}
+
+fn is_adapter_debt(error: &ClientError) -> bool {
+    matches!(error, ClientError::Protocol(message)
+        if message == "STREAM_FORGET before local adapter input debt drained")
+}
+
+/// What the request direction still carries when the owner closes it.
+#[derive(Clone, Copy, Debug)]
+enum Upload {
+    /// Only the request FIN.
+    Fin,
+    /// Request bytes the handler never read, then the FIN.
+    BodyThenFin,
+}
+
+/// An HTTP exchange whose response is complete, a refresh challenge
+/// outstanding, and the owner's request close buffered behind it.  Returns
+/// the fixture at the instant the owner can publish its FORGET.
+async fn http_close_behind_refresh(upload: Upload) -> (Fixture, AuthorizationChallenge) {
+    let mut fixture = Fixture::new(true);
+    fixture.response_completes(b"response").await;
+    let challenge = fixture.outstanding_challenge().await;
+    if matches!(upload, Upload::BodyThenFin) {
+        fixture.owner_data(b"late request bytes".to_vec()).await;
+    }
+    fixture.owner_fin().await;
+    let stream = fixture.stream();
+    assert!(
+        matches!(stream.pending.back(), Some(BufferedInput::Fin)),
+        "the control: the request FIN is buffered behind the refresh"
+    );
+    assert_eq!(
+        stream.pending.len(),
+        match upload {
+            Upload::Fin => 1,
+            Upload::BodyThenFin => 2,
+        }
+    );
+    assert!(stream.auth.refreshing(), "the challenge is unanswered");
+    (fixture, challenge)
+}
+
+async fn assert_reclaimed_without_a_reset(mut fixture: Fixture, case: &str) {
+    assert!(
+        fixture.stream().pending.is_empty() && fixture.stream().pending_bytes == 0,
+        "{case}: nothing is held for a confirmation that cannot matter"
+    );
+    fixture.reclaim();
+    assert_eq!(
+        fixture.connector_terminals,
+        [FrameKind::Fin],
+        "{case}: the complete response's FIN is the stream's only terminal"
+    );
+    assert_eq!(
+        fixture.actor.auth_expired_streams, 0,
+        "{case}: a complete response is no authorization lapse"
+    );
+    fixture.session_survives().await;
+}
+
+/// The row itself.  The response is complete, the request FIN is buffered
+/// behind a refresh challenge, and the owner -- holding both FINs and the
+/// final ACKs -- publishes STREAM_FORGET without answering the challenge.
+/// One stream's race must not end the device session.
+#[tokio::test]
+async fn e1_31_a_forget_with_the_request_fin_behind_an_unanswered_refresh_keeps_the_session() {
+    for upload in [Upload::Fin, Upload::BodyThenFin] {
+        let case = format!("{upload:?}");
+        let (mut fixture, _challenge) = http_close_behind_refresh(upload).await;
+        if let Err(error) = fixture.forget().await {
+            panic!(
+                "{case}: the owner's FORGET ended the session: {error:?} (adapter debt: {})",
+                is_adapter_debt(&error)
+            );
+        }
+        assert!(
+            fixture.stream().auth.invalidated(),
+            "{case}: nothing further is dispatched or refreshed"
+        );
+        assert_reclaimed_without_a_reset(fixture, &case).await;
+    }
+}
+
+/// The same close with the refused challenge's deadline passing before the
+/// FORGET is read: a settled exchange is not expired, so the expiry pass
+/// must not be what the FORGET depends on.
+#[tokio::test]
+async fn e1_31_a_forget_after_the_unanswered_challenge_deadline_keeps_the_session() {
+    let (mut fixture, _challenge) = http_close_behind_refresh(Upload::Fin).await;
+    fixture.expire_challenge();
+    assert!(
+        fixture.refresh().await.is_none(),
+        "a settled exchange is not re-challenged"
+    );
+    fixture
+        .forget()
+        .await
+        .expect("the owner's FORGET is accepted");
+    assert_reclaimed_without_a_reset(fixture, "deadline passed").await;
+}
+
+/// The answer and the FORGET in every order the owner can produce.  Before
+/// the FORGET the answer is either the refusal `stream closed` (the relay's
+/// stream was already terminal) or a confirmation; after it, the same
+/// answers arrive late, while the barrier is pending or once the stream is
+/// gone.  No order may end the session, send a RESET after the response FIN
+/// or count a lapse.
+#[tokio::test]
+async fn e1_31_the_refresh_answer_and_the_forget_commute() {
+    #[derive(Clone, Copy, Debug)]
+    enum Answer {
+        StreamClosed,
+        Confirmed,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Order {
+        AnswerThenForget,
+        ForgetThenAnswer,
+        ForgetReclaimThenAnswer,
+    }
+    for answer in [Answer::StreamClosed, Answer::Confirmed] {
+        for order in [
+            Order::AnswerThenForget,
+            Order::ForgetThenAnswer,
+            Order::ForgetReclaimThenAnswer,
+        ] {
+            let case = format!("{answer:?} {order:?}");
+            let (mut fixture, challenge) = http_close_behind_refresh(Upload::Fin).await;
+            let message = match answer {
+                Answer::StreamClosed => fixture.answer_stream_closed(&challenge),
+                Answer::Confirmed => fixture.answer_confirmed(&challenge),
+            };
+            match order {
+                Order::AnswerThenForget => {
+                    fixture
+                        .actor
+                        .handle_control(message)
+                        .await
+                        .unwrap_or_else(|error| panic!("{case}: answer: {error:?}"));
+                    if matches!(answer, Answer::Confirmed) {
+                        assert!(
+                            fixture.stream().input.fin(),
+                            "{case}: a confirmed refresh dispatches the request FIN"
+                        );
+                    }
+                    fixture
+                        .forget()
+                        .await
+                        .unwrap_or_else(|error| panic!("{case}: forget: {error:?}"));
+                }
+                Order::ForgetThenAnswer => {
+                    fixture
+                        .forget()
+                        .await
+                        .unwrap_or_else(|error| panic!("{case}: forget: {error:?}"));
+                    fixture
+                        .actor
+                        .handle_control(message)
+                        .await
+                        .unwrap_or_else(|error| panic!("{case}: late answer: {error:?}"));
+                    assert!(
+                        !fixture.stream().input.fin(),
+                        "{case}: nothing is dispatched to a stream the owner has forgotten"
+                    );
+                }
+                Order::ForgetReclaimThenAnswer => {
+                    fixture
+                        .forget()
+                        .await
+                        .unwrap_or_else(|error| panic!("{case}: forget: {error:?}"));
+                    fixture.reclaim();
+                    fixture
+                        .actor
+                        .handle_control(message)
+                        .await
+                        .unwrap_or_else(|error| panic!("{case}: answer after reclaim: {error:?}"));
+                    fixture.owner_reads();
+                    assert_eq!(fixture.connector_terminals, [FrameKind::Fin], "{case}");
+                    assert_eq!(fixture.actor.auth_expired_streams, 0, "{case}");
+                    fixture.session_survives().await;
+                    continue;
+                }
+            }
+            assert_reclaimed_without_a_reset(fixture, &case).await;
+        }
+    }
+}
+
+/// The owner RESETs the request direction instead of closing it, with
+/// request bytes buffered behind the refresh.  The RESET discards them
+/// (task row M6-C296), so the FORGET that follows finds nothing held.
+#[tokio::test]
+async fn e1_31_a_forget_after_an_owner_reset_behind_an_unanswered_refresh_keeps_the_session() {
+    let mut fixture = Fixture::new(true);
+    fixture.response_completes(b"response").await;
+    let _challenge = fixture.outstanding_challenge().await;
+    fixture.owner_data(b"late request bytes".to_vec()).await;
+    assert_eq!(fixture.stream().pending.len(), 1, "the control: buffered");
+    fixture.owner_reset().await;
+    assert!(fixture.stream().pending.is_empty());
+    fixture
+        .forget()
+        .await
+        .expect("the owner's FORGET is accepted");
+    fixture.reclaim();
+    assert_eq!(
+        fixture.connector_terminals,
+        [FrameKind::Fin],
+        "the response FIN stays the connector's terminal"
+    );
+    fixture.session_survives().await;
+}
+
+/// The same shape on a record stream.  The connector resets a stream for
+/// its own reason (an oversized record) while its grant is confirmed, the
+/// next refresh pass re-challenges it, and the owner's close -- sent before
+/// it read that RESET -- is buffered behind the challenge.  Both terminals
+/// are then in place and the owner forgets the stream.
+#[tokio::test]
+async fn e1_31_a_forget_with_a_record_stream_close_behind_an_unanswered_refresh_keeps_the_session()
+{
+    for with_record in [false, true] {
+        let case = format!("with_record={with_record}");
+        let mut fixture = Fixture::new(false);
+        let oversized = (M2_MAX_RECORD_BYTES as u32 + 1).to_be_bytes().to_vec();
+        fixture.owner_data(oversized).await;
+        assert!(
+            fixture.stream().output.reset(),
+            "{case}: the control: the connector reset the stream itself"
+        );
+        let challenge = fixture.outstanding_challenge().await;
+        // The owner's frames were sent before it read the RESET, so they do
+        // not acknowledge it; its final ACK follows.
+        let (sequence, _) = fixture.owner_cursor();
+        let mut sequence = sequence;
+        if with_record {
+            fixture
+                .owner_sends(Frame::data(1, 1, STREAM, sequence, 0, record(b"late")))
+                .await
+                .expect("the owner's record is taken");
+            sequence += 1;
+        }
+        fixture
+            .owner_sends(Frame::fin(1, 1, STREAM, sequence, 0))
+            .await
+            .expect("the owner's FIN is taken");
+        assert!(
+            matches!(fixture.stream().pending.back(), Some(BufferedInput::Fin)),
+            "{case}: the control: the owner's FIN is buffered behind the refresh"
+        );
+        fixture.owner_acks().await;
+        if let Err(error) = fixture.forget().await {
+            panic!(
+                "{case}: the owner's FORGET ended the session: {error:?} (adapter debt: {})",
+                is_adapter_debt(&error)
+            );
+        }
+        assert!(fixture.stream().pending.is_empty(), "{case}");
+        // Either late answer changes nothing: no second RESET, no lapse.
+        for message in [
+            fixture.answer_confirmed(&challenge),
+            fixture.answer_stream_closed(&challenge),
+        ] {
+            fixture
+                .actor
+                .handle_control(message)
+                .await
+                .unwrap_or_else(|error| panic!("{case}: late answer: {error:?}"));
+        }
+        // Nor does the unanswered challenge's deadline: the stream waits
+        // for its barrier invalidated, so the expiry pass counts no lapse
+        // and the refresh pass sends no challenge for a forgotten stream.
+        fixture.expire_challenge();
+        assert!(
+            fixture.refresh().await.is_none(),
+            "{case}: a forgotten stream is not re-challenged"
+        );
+        fixture.reclaim();
+        assert_eq!(
+            fixture.connector_terminals,
+            [FrameKind::Reset],
+            "{case}: the connector's own RESET stays the stream's explicit outcome"
+        );
+        assert_eq!(
+            fixture.actor.auth_expired_streams, 0,
+            "{case}: the stream was already reset; nothing lapsed"
+        );
+        fixture.session_survives().await;
+    }
+}
+
+/// The invariant the release leans on, pinned.  Input buffered behind a
+/// challenge is released only by a FORGET whose own evidence already
+/// proves both terminals.  A FORGET for a stream whose connector has not
+/// ended its direction is still a protocol error, with the input kept: the
+/// owner cannot hold the connector's terminal, so it broke its own rule.
+#[tokio::test]
+async fn e1_31_a_forget_before_the_connector_terminal_is_still_a_protocol_error() {
+    let mut fixture = Fixture::new(true);
+    let _challenge = fixture.outstanding_challenge().await;
+    fixture.owner_fin().await;
+    assert_eq!(fixture.stream().pending.len(), 1);
+    fixture.owner_reads();
+    assert!(
+        fixture.connector_terminals.is_empty(),
+        "the control: the response is still open"
+    );
+    let snapshot = fixture.owner.snapshot();
+    let sent = snapshot.direction(Direction::RelayToConnector);
+    let forget = tunnel_protocol::rotation_control::StreamForget {
+        message_id: "forget".to_owned(),
+        reply_to: String::new(),
+        session_id: "session".to_owned(),
+        epoch: 1,
+        stream_id: STREAM,
+        operation_id: OPERATION.to_owned(),
+        direction: Direction::RelayToConnector,
+        final_state: ResumeDirectionState::from_sequence_snapshot(STREAM, sent)
+            .expect("the owner's sender snapshot encodes"),
+    };
+    let error = fixture
+        .actor
+        .handle_control(ControlMessage::StreamForget(forget))
+        .await
+        .expect_err("a FORGET without the connector's terminal contradicts its own proof");
+    assert!(matches!(error, ClientError::Protocol(_)), "{error:?}");
+    assert_eq!(
+        fixture.stream().pending.len(),
+        1,
+        "an unproven FORGET releases nothing"
+    );
+    assert!(fixture.actor.pending_forgets.is_empty());
+}
