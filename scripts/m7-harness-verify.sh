@@ -148,6 +148,12 @@ gate "M7 partly delivered maximum-size synthetic response across same-owner rota
   cargo run --locked -p tunnel-test-harness -- verify-m7-i08-partial-response-rotation
 gate "M7 planned retirement and unexpected active-carrier recovery/failure" \
   cargo run --locked -p tunnel-test-harness -- verify-m7-i08-rotation-faults
+gate "E1-33 held peer-path cut under a real CLI: recovery on release, three attempts when held" \
+  cargo run --locked -p tunnel-test-harness -- verify-e1-33-held-cut-recovery
+gate "E1-33 the same held cut through the embedded client supervisor" \
+  cargo run --locked -p tunnel-test-harness -- verify-e1-33-held-cut-embedded
+gate "E1-33 graceful departure marker: survivors excused at once, a killed relay still fails closed" \
+  cargo run --locked -p tunnel-test-harness -- verify-e1-33-graceful-departure
 gate "M7 three failed recovery attempts and second-attempt recovery" \
   cargo run --locked -p tunnel-test-harness -- verify-m7-i08-recovery-attempts
 gate "M7 public negative-admission acceptance" \
