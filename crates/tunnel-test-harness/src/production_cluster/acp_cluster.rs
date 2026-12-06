@@ -1115,6 +1115,46 @@ impl Gate<'_> {
         }
     }
 
+    /// Each running relay's peer readiness as it is this instant, payload
+    /// free: booleans, a readiness label and route counters (task row E1-34).
+    ///
+    /// Synchronous on purpose.  A refusal at a case boundary is answered from
+    /// state that one peer refresh tick replaces, so a reading taken after an
+    /// await describes a later moment.  Five such refusals in 125 runs
+    /// (`CLUSTER_UNREADY` or `PEER_UNTRUSTED`, connector `active`) were left
+    /// without a cause because the failure named no relay's state.
+    fn peer_readiness_forensics(&self) -> String {
+        self.cluster
+            .relays
+            .iter()
+            .filter(|relay| relay.running.is_some())
+            .map(|relay| {
+                let routes = relay.peer_runtime.peer_readiness().map(|readiness| {
+                    let snapshot = readiness.snapshot();
+                    format!(
+                        "routes_known={} required={} reachable={} capacity_ready={} \
+                         excused={} capacity_known={}",
+                        snapshot.routes_known,
+                        snapshot.required_routes,
+                        snapshot.reachable_routes,
+                        snapshot.capacity_ready_routes,
+                        snapshot.excused_routes,
+                        snapshot.available_capacity.is_some(),
+                    )
+                });
+                format!(
+                    "{}: peer_ready={} pins_empty={} membership={:?} {}",
+                    relay.node_id,
+                    relay.peer_runtime.is_ready(),
+                    relay.pins.snapshot().is_empty(),
+                    relay.membership.readiness(),
+                    routes.as_deref().unwrap_or("routes=none"),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
     /// Per-relay membership, peer and ownership state for a refusal, payload
     /// free: readiness labels, counters and the pin/fault forensics line.
     async fn membership_forensics(&self) -> String {
@@ -1184,13 +1224,18 @@ impl Gate<'_> {
                         sleep(Duration::from_millis(MIN_RETRY_HINT_MS)).await;
                         continue;
                     }
+                    // Read before anything is awaited: this state moves within
+                    // one peer refresh tick, and the refusal is only
+                    // attributable to what it was when the refusal arrived.
+                    let peers = self.peer_readiness_forensics();
                     return Err(HarnessError::Process(format!(
                         "ACP GET refused {} time(s) with not_dispatched (code={}, retry \
                          budget {NOT_DISPATCHED_RETRIES}, coincided with an observed freeze: \
-                         {coincides}); {}",
+                         {coincides}); {}; E1-34 forensics at the refusal: {peers}; {}",
                         retries + 1,
                         refusal_code(&body),
-                        self.freeze.unexplained()
+                        self.freeze.unexplained(),
+                        self.membership_forensics().await,
                     )));
                 }
                 return Ok((status, headers, None));
