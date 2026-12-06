@@ -802,6 +802,70 @@ async fn a_proven_data_socket_attaches_with_its_ticket_in_the_proof() {
     }
 }
 
+/// A data proof signs the ticket its socket carried.  Replayed on a real
+/// socket whose `Authorization` carries another ticket, it is refused on its
+/// merits, whether it is replayed verbatim or re-signed for the new socket's
+/// challenge over the old ticket; and the socket never reaches the attach.
+#[tokio::test]
+async fn a_data_proof_is_refused_on_a_socket_carrying_another_ticket() {
+    let relay = start(true, false).await;
+    let (mut control, welcome) = registered(&relay).await;
+    let ticket = welcome.attachment_ticket.as_str();
+    let other_ticket = "e104-another-synthetic-ticket";
+
+    // Recorded on a socket that carried `other_ticket` and proved for it.
+    // The ticket is not this device's, so the socket is closed at the attach
+    // (after a valid proof); the proof is what an observer keeps.
+    let mut first = open(
+        &relay,
+        "/v1/tunnel/data",
+        DATA_KEY_PROOF_SUBPROTOCOL,
+        Some(other_ticket),
+    )
+    .await
+    .expect("upgrade");
+    let issued = challenge(&mut first).await;
+    let recorded = relay
+        .device
+        .prove(&answer(&issued, DeviceProofRole::Data, Some(other_ticket)));
+    send_proof(&mut first, recorded.clone()).await;
+    accepted(&mut first, &recorded.message_id).await;
+    drop(first);
+
+    for resign in [false, true] {
+        // The socket carries the device's real ticket.
+        let mut socket = open(
+            &relay,
+            "/v1/tunnel/data",
+            DATA_KEY_PROOF_SUBPROTOCOL,
+            Some(ticket),
+        )
+        .await
+        .expect("upgrade");
+        let fresh = challenge(&mut socket).await;
+        let proof = if resign {
+            // A fresh signature over this socket's nonce, but over the
+            // ticket of the other socket.
+            relay
+                .device
+                .prove(&answer(&fresh, DeviceProofRole::Data, Some(other_ticket)))
+        } else {
+            let mut replay = recorded.clone();
+            replay.reply_to = fresh.message_id.clone();
+            replay
+        };
+        send_proof(&mut socket, proof).await;
+        assert_close(
+            next(&mut socket).await,
+            DEVICE_PROOF_REJECTED_CLOSE_CODE,
+            DEVICE_PROOF_REJECTED_CLOSE_REASON,
+        );
+    }
+
+    // Neither refused socket spent the real ticket.
+    let _data = attach_data(&relay, &mut control, ticket).await;
+}
+
 #[tokio::test]
 async fn a_replayed_proof_is_refused_on_the_next_socket() {
     let relay = start(true, false).await;
