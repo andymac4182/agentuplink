@@ -81,6 +81,16 @@ async fn deploy(hostnames: &[&str]) -> Deployment {
 /// [`deploy`], with the terminator reporting what crosses each device
 /// connection to `tap` when one is given.
 async fn deploy_tapped(hostnames: &[&str], tap: Option<mpsc::UnboundedSender<Seen>>) -> Deployment {
+    deploy_with(hostnames, tap, None).await
+}
+
+/// [`deploy_tapped`], with the device's control socket passing through a
+/// [`held_path`] when a `hold` is given.
+async fn deploy_with(
+    hostnames: &[&str],
+    tap: Option<mpsc::UnboundedSender<Seen>>,
+    hold: Option<ControlHold>,
+) -> Deployment {
     let pki = FixturePki::new().expect("PKI");
     let topology = FixtureTopology::new(&pki).expect("topology");
     let oidc = OidcFixture::new("https://issuer.e1.test/", "agent-tunnel-e1").expect("OIDC");
@@ -145,19 +155,26 @@ async fn deploy_tapped(hostnames: &[&str], tap: Option<mpsc::UnboundedSender<See
             let acceptor = acceptor.clone();
             let ingress = handed.clone();
             let tap = tap.clone();
+            let hold = hold.clone();
             tokio::spawn(async move {
                 if let Ok(stream) = acceptor.accept(stream).await {
                     assert!(
                         stream.get_ref().1.peer_certificates().is_none(),
                         "the terminator must not have received a client certificate"
                     );
-                    let _ = match tap {
-                        Some(seen) => {
+                    let _ = match (tap, hold) {
+                        (Some(seen), Some(hold)) => {
+                            ingress
+                                .serve_io(Tapped::new(held_path(stream, hold), connection, seen))
+                                .await
+                        }
+                        (Some(seen), None) => {
                             ingress
                                 .serve_io(Tapped::new(stream, connection, seen))
                                 .await
                         }
-                        None => ingress.serve_io(stream).await,
+                        (None, Some(hold)) => ingress.serve_io(held_path(stream, hold)).await,
+                        (None, None) => ingress.serve_io(stream).await,
                     };
                 }
             });
@@ -349,7 +366,9 @@ enum Wire {
     Ping,
     Pong,
     Binary(Vec<u8>),
-    /// Any other WebSocket frame: text, or the closing handshake.
+    /// A text frame: a control message, or part of the key proof.
+    Text(String),
+    /// Any other WebSocket frame: the closing handshake.
     Other,
 }
 
@@ -419,6 +438,7 @@ impl WireParser {
                 }
             }
             seen.push(match first & 0x0f {
+                0x1 => Wire::Text(String::from_utf8_lossy(&payload).into_owned()),
                 0x2 => Wire::Binary(payload),
                 0x9 => Wire::Ping,
                 0xA => Wire::Pong,
@@ -506,6 +526,139 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tapped<S> {
     }
 }
 
+/// A switch on the device's control socket, device to relay only: while
+/// `held` is true nothing the device sends on that socket reaches the relay,
+/// and everything it sent is delivered in order when `held` clears.  The
+/// data socket and the relay's own control messages are not delayed.  This
+/// is two sockets with different latency, which is all the E1-27 race needs.
+#[derive(Clone)]
+struct ControlHold {
+    held: tokio::sync::watch::Receiver<bool>,
+    /// One entry for each `AUTHORIZATION_CHALLENGE` the device sent: whether
+    /// it is being held (true) or went straight through, and its challenge
+    /// id.
+    challenges: mpsc::UnboundedSender<(bool, String)>,
+    /// The relay's answer to each challenge, by challenge id.
+    answers: mpsc::UnboundedSender<(String, ChallengeAnswer)>,
+}
+
+/// How the relay answered one authorization challenge.
+#[derive(Debug, Eq, PartialEq)]
+enum ChallengeAnswer {
+    Confirmed,
+    /// `AUTHORIZATION_INVALIDATED`, with its reason.
+    Refused(String),
+}
+
+/// The `type` and `challenge_id` of a control message, and its `reason`.
+fn control_fields(text: &str) -> Option<(String, String, String)> {
+    let message: serde_json::Value = serde_json::from_str(text).ok()?;
+    let field = |name: &str| message.get(name)?.as_str().map(str::to_owned);
+    Some((
+        field("type")?,
+        field("challenge_id")?,
+        field("reason").unwrap_or_default(),
+    ))
+}
+
+/// The relay's end of a path from `device` that applies `hold`.
+fn held_path<S>(device: S, mut hold: ControlHold) -> DuplexStream
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let (relay_side, path_side) = tokio::io::duplex(64 * 1024);
+    let (mut from_device, mut to_device) = tokio::io::split(device);
+    let (mut from_relay, mut to_relay) = tokio::io::split(path_side);
+    let answers = hold.answers.clone();
+    tokio::spawn(async move {
+        // Relay to device: never delayed, only read for the relay's answers.
+        let mut parser = WireParser::default();
+        let mut buffer = vec![0_u8; 16 * 1024];
+        loop {
+            let Ok(read) = from_relay.read(&mut buffer).await else {
+                break;
+            };
+            if read == 0 {
+                break;
+            }
+            for wire in parser.push(&buffer[..read]) {
+                let Wire::Text(text) = wire else { continue };
+                let Some((kind, challenge_id, reason)) = control_fields(&text) else {
+                    continue;
+                };
+                let answer = match kind.as_str() {
+                    "AUTHORIZATION_CONFIRMED" => ChallengeAnswer::Confirmed,
+                    "AUTHORIZATION_INVALIDATED" => ChallengeAnswer::Refused(reason),
+                    _ => continue,
+                };
+                let _ = answers.send((challenge_id, answer));
+            }
+            if to_device.write_all(&buffer[..read]).await.is_err() {
+                break;
+            }
+        }
+        let _ = to_device.shutdown().await;
+    });
+    tokio::spawn(async move {
+        let mut parser = WireParser::default();
+        let mut control = false;
+        // Set when the switch is gone: nothing is held any more.
+        let mut released = false;
+        let mut waiting: std::collections::VecDeque<Vec<u8>> = Default::default();
+        let mut buffer = vec![0_u8; 16 * 1024];
+        loop {
+            tokio::select! {
+                read = from_device.read(&mut buffer) => {
+                    let Ok(read) = read else { return };
+                    if read == 0 {
+                        for chunk in waiting.drain(..) {
+                            let _ = to_relay.write_all(&chunk).await;
+                        }
+                        let _ = to_relay.shutdown().await;
+                        return;
+                    }
+                    let chunk = buffer[..read].to_vec();
+                    // Decided once for the chunk, so what is reported is
+                    // what happens to it.
+                    let frames = parser.push(&chunk);
+                    for wire in &frames {
+                        if let Wire::Head(line) = wire {
+                            control = line.contains("/v1/tunnel/control");
+                        }
+                    }
+                    let holding = control && !released && *hold.held.borrow();
+                    for wire in &frames {
+                        if let Wire::Text(text) = wire
+                            && control
+                            && let Some((kind, challenge_id, _)) = control_fields(text)
+                            && kind == "AUTHORIZATION_CHALLENGE"
+                        {
+                            let _ = hold.challenges.send((holding, challenge_id));
+                        }
+                    }
+                    waiting.push_back(chunk);
+                    if holding {
+                        continue;
+                    }
+                }
+                changed = hold.held.changed(), if !released => {
+                    if changed.is_err() {
+                        released = true;
+                    } else if *hold.held.borrow() {
+                        continue;
+                    }
+                }
+            }
+            for chunk in waiting.drain(..) {
+                if to_relay.write_all(&chunk).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    relay_side
+}
+
 /// One frame on the device's data socket.
 #[derive(Debug)]
 enum DataWire {
@@ -552,7 +705,7 @@ impl DataSocketLog {
             Wire::Pong => DataWire::Pong,
             Wire::Binary(bytes) => DataWire::Frame(Frame::decode(&bytes).expect("a tunnel frame")),
             // The key proof's text messages and the closing handshake.
-            Wire::Head(_) | Wire::Other => return,
+            Wire::Head(_) | Wire::Text(_) | Wire::Other => return,
         };
         self.log.push((seen.from_device, wire));
     }
@@ -854,6 +1007,189 @@ async fn a_keepalive_pong_between_stream_records_does_not_disturb_sequencing() {
     }
     assert_eq!(log.attachments, 1, "one data socket for the whole stream");
 
+    handle.shutdown().await.expect("client shutdown");
+    deployment.running.shutdown().await.expect("relay shutdown");
+}
+
+/// Task row E1-27, over real sockets with a real client and a real relay: a
+/// refresh for a stream the relay has already ended cleanly is answered on
+/// its merits.
+///
+/// The device re-challenges a long-lived stream's authorization and holds
+/// every frame that arrives meanwhile behind the outstanding challenge.  Here
+/// the challenge is in flight on the control socket (held by
+/// [`ControlHold`]) when the consumer closes, so the relay ends its stream
+/// and puts its FIN on the data socket before the challenge reaches it, and
+/// the device holds that FIN behind a refresh the relay has not seen.
+///
+/// Before the fix the relay refused such a challenge as `stream closed` only
+/// because its stream was terminal.  Now it reads the catalog as for an open
+/// stream and confirms it, and the device ends the stream with its FIN under
+/// a real confirmation.
+///
+/// What this cannot drive is the record half of the row.  The public echo
+/// stream handler takes no further consumer message, and so no close, while
+/// a record's answer is outstanding, so on a single relay a consumer cannot
+/// leave a record and the FIN behind one refresh; that needs a forwarded
+/// ingress, whose owner side ends the stream while a write is outstanding.
+/// The record half is proven at the two ends of the same wire message: the
+/// relay confirms with a record dispatched and unanswered
+/// (`actor_clean_close_refresh_tests.rs`), and the connector dispatches held
+/// records in order on that confirmation (`m2_runtime.rs`, `e1_27_`).
+#[tokio::test]
+async fn a_refresh_that_reaches_the_relay_after_a_clean_close_is_confirmed() {
+    let (tap, seen) = mpsc::unbounded_channel();
+    let mut log = DataSocketLog::new(seen);
+    let (hold, held) = tokio::sync::watch::channel(false);
+    let (challenges, mut challenged) = mpsc::unbounded_channel();
+    let (answers, mut answered) = mpsc::unbounded_channel();
+    let deployment = deploy_with(
+        &["localhost"],
+        Some(tap),
+        Some(ControlHold {
+            held,
+            challenges,
+            answers,
+        }),
+    )
+    .await;
+    let mut handle = timeout(
+        BUDGET,
+        tunnel_client::connect(ConnectOptions::new(deployment.client(key_proof()))),
+    )
+    .await
+    .expect("connect in time")
+    .expect("the key-proof profile connects");
+    timeout(BUDGET, handle.wait_ready())
+        .await
+        .expect("ready in time")
+        .expect("ready");
+
+    // A confirmed stream that has already carried a record each way.
+    let mut stream = deployment.echo_stream().await;
+    let first = stream_round_trip(&mut stream, b"E1-27 first record").await;
+    assert_eq!(first, expected_echo(b"E1-27 first record"));
+    let relay_first = log
+        .next(
+            "the first record to the device",
+            BUDGET,
+            |from_device, wire| {
+                !from_device
+                    && matches!(wire, DataWire::Frame(frame) if frame.kind == FrameKind::Data)
+            },
+        )
+        .await;
+    let stream_id = log.frame(relay_first).stream_id;
+    let on_stream = move |wire: &DataWire, kinds: &[FrameKind]| {
+        matches!(wire, DataWire::Frame(frame)
+            if frame.stream_id == stream_id && kinds.contains(&frame.kind))
+    };
+    let device_first = log
+        .next(
+            "the first record from the device",
+            BUDGET,
+            |from_device, wire| from_device && on_stream(wire, &[FrameKind::Data]),
+        )
+        .await;
+
+    // From here the device's next refresh challenge stays on the wire.
+    hold.send_replace(true);
+    let challenge_id = timeout(BUDGET, async {
+        loop {
+            let (held, challenge_id) = challenged.recv().await.expect("the path is up");
+            if held {
+                return challenge_id;
+            }
+        }
+    })
+    .await
+    .expect("the device refreshes a long-lived stream's authorization");
+
+    // The consumer closes cleanly; the relay ends its stream with a FIN.
+    stream.close(None).await.expect("close the stream");
+    let relay_fin = log
+        .next("the relay's FIN", BUDGET, |from_device, wire| {
+            !from_device && on_stream(wire, &[FrameKind::Fin, FrameKind::Reset])
+        })
+        .await;
+    assert_eq!(
+        log.frame(relay_fin).kind,
+        FrameKind::Fin,
+        "the consumer closed cleanly\n{}",
+        log.dump()
+    );
+    // The race is set: the FIN is on the data socket and the relay has not
+    // seen the challenge.  A device that was not holding the FIN behind its
+    // refresh would have answered it by now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Ok(seen) = log.seen.try_recv() {
+        log.record(seen);
+    }
+    assert!(
+        !log.log[device_first + 1..]
+            .iter()
+            .any(|(from_device, wire)| {
+                *from_device && on_stream(wire, &[FrameKind::Fin, FrameKind::Reset])
+            }),
+        "the device must be holding the FIN behind its refresh\n{}",
+        log.dump()
+    );
+
+    // The challenge reaches the relay, whose stream is already terminal.
+    hold.send_replace(false);
+    let answer = timeout(BUDGET, async {
+        loop {
+            let (answered_id, answer) = answered.recv().await.expect("the path is up");
+            if answered_id == challenge_id {
+                return answer;
+            }
+        }
+    })
+    .await
+    .expect("the relay answers the held challenge");
+    assert_eq!(
+        answer,
+        ChallengeAnswer::Confirmed,
+        "a still-valid authorization is confirmed for a cleanly closed stream, not refused \
+         because the stream is closed"
+    );
+    let device_end = log
+        .next(
+            "the device's terminal frame",
+            BUDGET,
+            |from_device, wire| from_device && on_stream(wire, &[FrameKind::Fin, FrameKind::Reset]),
+        )
+        .await;
+    assert_eq!(
+        log.frame(device_end).kind,
+        FrameKind::Fin,
+        "the device answers the clean close with FIN\n{}",
+        log.dump()
+    );
+    // Each direction numbered its frames without a gap or a repeat.
+    for device in [false, true] {
+        let sequenced: Vec<u64> = log
+            .log
+            .iter()
+            .filter_map(|(from_device, wire)| match wire {
+                DataWire::Frame(frame)
+                    if *from_device == device
+                        && frame.stream_id == stream_id
+                        && matches!(frame.kind, FrameKind::Data | FrameKind::Fin) =>
+                {
+                    Some(frame.sequence)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sequenced, [1, 2], "from_device={device}\n{}", log.dump());
+    }
+
+    // The session is intact: nothing was fenced, and the device still serves.
+    assert_eq!(log.attachments, 1, "one data socket throughout");
+    let (status, body) = deployment.echo(b"after the close").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, expected_echo(b"after the close"));
     handle.shutdown().await.expect("client shutdown");
     deployment.running.shutdown().await.expect("relay shutdown");
 }
