@@ -317,7 +317,10 @@ EXPECTED_GUARD_ANCHORS = {
     # gave the `m8c3` connection-cleanup case a second edit (167), and the
     # `m8c2` synchronous group kill is defeated in both `Drop`s it now lives
     # in (168).  Measured: 169 fails naming acp ("found 168"), then 168.
-    "acp-guard-deletion.py": 168,
+    # **170** after E1-22 added one `m8c2` case per half of that kill, each
+    # with a witness of its own.  Measured: 171 fails naming acp ("found
+    # 170"), then 170.
+    "acp-guard-deletion.py": 170,
     # Measured at the m5c8 tip: 100 anchors across 7 suites. The floor stood
     # at 82 and had gone stale across three chunks, so it no longer noticed a
     # suite dropping out.

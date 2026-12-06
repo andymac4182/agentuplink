@@ -949,9 +949,8 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
         # witness stayed green, with only the guard's it stayed green, and
         # with both it went red (measured on `embed-wk-g`).  Deleting one and
         # reporting its green would be a stale case; this defeats the rule the
-        # case names wherever it now lives.  What that leaves unmeasured is
-        # each half on its own -- no test drops the two in the order that
-        # makes exactly one of them the only signal.
+        # case names wherever it now lives.  Each half on its own is the two
+        # cases after this one (task row E1-22).
         "the child handle kills the group synchronously, not only from a task",
         [
             (
@@ -962,6 +961,43 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
         }""",
                 "        self.phase.request_kill();",
             ),
+            (
+                CHILD,
+                """        if !self.reaped {
+            let _ = kill_group(self.group);
+        }
+        let _ = self.phase.apply(ChildTransition::Reaped);""",
+                "        let _ = self.phase.apply(ChildTransition::Reaped);",
+            ),
+        ],
+        False,
+    ),
+    (
+        # E1-22, the owner's half alone.  The witness drops the handle while
+        # its current-thread runtime is alive and idle, so the supervising
+        # task is neither polled nor dropped and the handle's own signal is
+        # the only one the in-group helper can receive.
+        "the handle's own Drop signals the group when no task can run",
+        [
+            (
+                CHILD,
+                """        self.phase.request_kill();
+        if !self.phase.get().is_exited() {
+            let _ = kill_group(self.pid);
+        }""",
+                "        self.phase.request_kill();",
+            ),
+        ],
+        False,
+    ),
+    (
+        # E1-22, the supervising task's half alone.  The witness tears the
+        # runtime down while the owner still holds the handle, in a child
+        # copy of the test binary with the sentinel unlocatable, so
+        # `kill_on_drop` ends the leader only and the guard's signal is the
+        # only one the helper can receive.
+        "the reap guard signals the group when its task is dropped unrun",
+        [
             (
                 CHILD,
                 """        if !self.reaped {
@@ -2940,6 +2976,8 @@ WITNESSES: dict[tuple[str, str], frozenset[str]] = {
     ('m8c2', 'the deadline must be exceeded, not merely reached'): frozenset({'lifecycle::tests::a_permission_deadline_resolves_as_cancelled_never_approved'}),
     ('m8c2', 'only a permission expires on a permission deadline'): frozenset({'lifecycle::tests::only_a_permission_expires_on_the_permission_deadline'}),
     ('m8c2', 'the child handle kills the group synchronously, not only from a task'): frozenset({'a_runtime_torn_down_with_no_sentinel_still_kills_the_group'}),
+    ('m8c2', "the handle's own Drop signals the group when no task can run"): frozenset({'child::group_kill_halves_tests::dropping_the_handle_kills_the_group_while_no_task_can_run'}),
+    ('m8c2', 'the reap guard signals the group when its task is dropped unrun'): frozenset({'child::group_kill_halves_tests::tearing_the_runtime_down_kills_the_group_while_the_handle_is_held'}),
     ('m8c2', 'the deadline ticker ends when the child does'): frozenset({'nothing_holds_the_child_handle_once_the_child_is_gone'}),
     ('m8c2', 'the pending bound is reached at the bound, not one past it'): frozenset({'lifecycle::tests::the_pending_bound_is_exact_at_sixteen_per_direction'}),
     ('m8c2', 'the session bound is reached at the bound, not one past it'): frozenset({'lifecycle::tests::the_session_bound_is_exact_at_eight_per_connection'}),
