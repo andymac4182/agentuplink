@@ -684,3 +684,102 @@ async fn e1_31_a_forget_before_the_connector_terminal_is_still_a_protocol_error(
     );
     assert!(fixture.actor.pending_forgets.is_empty());
 }
+
+/// A neighbouring form of the same failure, with no challenge buffering
+/// involved: a record stream ends while a record is partly reassembled.  A
+/// record of the maximum size spans two DATA frames, and the connector reads
+/// its control socket and runs its expiry pass between them, so a
+/// revocation or an expiry can reset the stream with the first frame held;
+/// the owner closing mid-record is the same state reached directly.  The
+/// connector's terminal is a RESET in every case, so the truncated request
+/// is never reported as complete, and the partial record -- which nothing
+/// can complete or answer -- must not survive as adapter input debt for the
+/// owner's FORGET to refuse.
+#[tokio::test]
+async fn e1_31_a_forget_after_a_stream_ended_inside_a_record_keeps_the_session() {
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        OwnerFin,
+        OwnerFinBehindRefresh,
+        Revoked,
+        Expired,
+    }
+    let mut ended = Vec::new();
+    for end in [
+        End::OwnerFin,
+        End::OwnerFinBehindRefresh,
+        End::Revoked,
+        End::Expired,
+    ] {
+        let case = format!("{end:?}");
+        let mut fixture = Fixture::new(false);
+        // A record header promising eight bytes, and two of them.
+        let mut partial = 8_u32.to_be_bytes().to_vec();
+        partial.extend_from_slice(b"ab");
+        fixture.owner_data(partial).await;
+        assert!(
+            fixture.stream().record_expected.is_some()
+                || !fixture.stream().record_buffer.is_empty(),
+            "{case}: the control: a record is partly reassembled"
+        );
+        match end {
+            End::OwnerFin => fixture.owner_fin().await,
+            End::OwnerFinBehindRefresh => {
+                let challenge = fixture.outstanding_challenge().await;
+                fixture.owner_fin().await;
+                // The relay's answer for a stream it closed.
+                let answer = fixture.answer_stream_closed(&challenge);
+                fixture
+                    .actor
+                    .handle_control(answer)
+                    .await
+                    .expect("the refusal is handled");
+            }
+            End::Revoked => {
+                let revoked =
+                    ControlMessage::AuthorizationInvalidated(AuthorizationInvalidated::new(
+                        "revoked",
+                        "session",
+                        1,
+                        STREAM,
+                        fixture.stream().auth.challenge_id.clone(),
+                        fixture.stream().auth.grant_revision,
+                        "authorization changed",
+                    ));
+                fixture
+                    .actor
+                    .handle_control(revoked)
+                    .await
+                    .expect("the revocation is handled");
+                fixture.owner_reset().await;
+            }
+            End::Expired => {
+                fixture.expire_challenge();
+                assert!(fixture.refresh().await.is_none(), "{case}: expired");
+                fixture.owner_reset().await;
+            }
+        }
+        fixture.owner_acks().await;
+        assert!(
+            fixture.stream().record_expected.is_some()
+                || !fixture.stream().record_buffer.is_empty(),
+            "{case}: the control: the partial record is still held at the FORGET"
+        );
+        if let Err(error) = fixture.forget().await {
+            // Every case is reported, not only the first.
+            ended.push(format!("{case}: {error:?}"));
+            continue;
+        }
+        fixture.reclaim();
+        assert_eq!(
+            fixture.connector_terminals,
+            [FrameKind::Reset],
+            "{case}: a truncated request is reset, never finished"
+        );
+        fixture.session_survives().await;
+    }
+    assert!(
+        ended.is_empty(),
+        "the owner's FORGET ended the session: {ended:#?}"
+    );
+}

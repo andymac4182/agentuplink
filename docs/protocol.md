@@ -298,11 +298,16 @@ sequenced -- because the stream's outcome is already on the wire and the owner
 has declared the stream finished. The connector then drops the buffered input
 undispatched, invalidates the stream's authorization without counting a lapse,
 and validates the FORGET as usual; it sends no further frame for the stream,
-and a late answer to the challenge changes nothing. A FORGET whose evidence
-does not prove both terminals releases nothing and remains a protocol error,
-as does any other undrained adapter input (task row E1-31; before this, the
-buffered input failed the proof and one stream's race ended the device
-session).
+and a late answer to the challenge changes nothing. The same holds for a
+partly reassembled record on a record stream the connector ended with a RESET
+(the relay closed inside a record, or a revocation or expiry reset the stream
+between the two DATA frames of a maximum-size record): nothing can complete or
+answer it, and the RESET already reports the request as not completed, so the
+proven FORGET drops it. A FORGET whose evidence does not prove both terminals
+releases nothing and remains a protocol error, as does any other undrained
+adapter input, including a partial record on a stream that ended with its own
+FIN (task row E1-31; before this, the held input failed the proof and one
+stream's race ended the device session).
 
 The connector also keeps a bounded monotonic record of reclaimed stream IDs,
 which covers the IDs it refused before journaling them: those can be above the

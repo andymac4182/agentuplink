@@ -5963,6 +5963,17 @@ impl M2Actor {
     /// still reading the request is refused rather than handed a short
     /// body as complete.  Sequence state is untouched: the frames were
     /// marked delivered and acknowledged when they were buffered.
+    ///
+    /// **A partly reassembled record** is released under the same proof
+    /// when this connector's terminal is a RESET.  A record stream that
+    /// ends inside a record -- the relay closed mid-record, or a revocation
+    /// or an expiry reset the stream between the two DATA frames of a
+    /// maximum-size record -- kept the partial record, and the FORGET then
+    /// failed the same way.  With both terminals proven no byte can follow
+    /// to complete it and nothing can answer it; the RESET already reports
+    /// the request as not completed.  A stream that ended with its own FIN
+    /// while holding part of a record would have reported a truncated
+    /// request as complete, so that state is left to fail closed.
     fn release_input_withheld_from_a_forgotten_stream(
         &mut self,
         forget: &tunnel_protocol::rotation_control::StreamForget,
@@ -5970,8 +5981,10 @@ impl M2Actor {
         let Some(stream) = self.streams.get_mut(&forget.stream_id) else {
             return;
         };
-        if stream.pending.is_empty()
-            || stream.auth.confirmed()
+        let behind_challenge = !stream.pending.is_empty() && !stream.auth.confirmed();
+        let truncated_record = stream.output.reset()
+            && (stream.record_expected.is_some() || !stream.record_buffer.is_empty());
+        if !(behind_challenge || truncated_record)
             || stream.operation_id != forget.operation_id
             || Self::validate_owner_stream_forget_state_with(
                 &stream.sequence,
@@ -5983,12 +5996,18 @@ impl M2Actor {
         {
             return;
         }
-        // Unconfirmed and refreshing accept an invalidation; an invalidated
-        // stream buffers nothing.  See `AuthLifecycle`.
-        let _ = stream.auth.transition(AuthEvent::Invalidate);
-        stream.peer_close_awaited = false;
-        stream.pending.clear();
-        stream.pending_bytes = 0;
+        if behind_challenge {
+            // Unconfirmed and refreshing accept an invalidation; an
+            // invalidated stream buffers nothing.  See `AuthLifecycle`.
+            let _ = stream.auth.transition(AuthEvent::Invalidate);
+            stream.peer_close_awaited = false;
+            stream.pending.clear();
+            stream.pending_bytes = 0;
+        }
+        if truncated_record {
+            stream.record_buffer.clear();
+            stream.record_expected = None;
+        }
     }
 
     /// Return whether a failed STREAM_FORGET proof can still become valid from
@@ -14029,12 +14048,14 @@ mod tests {
         assert!(carrier_receiver.try_recv().is_err());
     }
 
-    /// Input buffered behind an unanswered challenge is the one form a
-    /// proven FORGET releases (task row E1-31, `tests/e1_31_forget_behind_refresh.rs`).
+    /// A proven FORGET releases input buffered behind an unanswered
+    /// challenge, and a partly reassembled record on a stream this
+    /// connector reset (task row E1-31, `tests/e1_31_forget_behind_refresh.rs`).
     /// Every other form is state nothing legitimate produces, and still
     /// fails closed: input queued on a stream whose grant is confirmed,
     /// which dispatches instead of buffering; a byte count with no input
-    /// behind it; and a partly reassembled record.
+    /// behind it; and a partly reassembled record on a stream that ended
+    /// with its own FIN.
     #[test]
     fn stream_forget_rejects_local_adapter_input_debt() {
         for debt in 0..4 {
