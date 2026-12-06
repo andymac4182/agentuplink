@@ -374,3 +374,7 @@ mod tests {
         assert_eq!(proxy_status(b""), None);
     }
 }
+
+#[cfg(test)]
+#[path = "device_transport_close_tests.rs"]
+mod close_tests;

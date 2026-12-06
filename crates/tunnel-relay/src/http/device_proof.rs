@@ -7,7 +7,9 @@
 //! transcript defined in `tunnel_protocol::device_proof`.  A verified proof
 //! is answered `DEVICE_PROOF_ACCEPTED` and yields the same [`TlsIdentity`]
 //! the mTLS listener extracts; the socket then continues on the unchanged
-//! control or data path.  A refused proof is answered with the typed close.
+//! control or data path.  A proof refused on its merits is answered with the
+//! terminal typed close; a socket that never produced a proof to judge is
+//! answered with a non-terminal one (see [`ProofRefusal::close`]).
 //!
 //! The relay verifies against its own view of every signed field: the nonce
 //! it generated for this socket, a hostname from its configuration, the role
@@ -20,8 +22,9 @@ use std::{sync::Arc, time::SystemTime};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::StreamExt;
-use tokio::time::timeout;
+use tokio::time::timeout_at;
 use tunnel_protocol::device_proof::{
+    DEVICE_PROOF_INCOMPLETE_CLOSE_CODE, DEVICE_PROOF_INCOMPLETE_CLOSE_REASON,
     DEVICE_PROOF_NONCE_BYTES, DEVICE_PROOF_REJECTED_CLOSE_CODE, DEVICE_PROOF_REJECTED_CLOSE_REASON,
     DEVICE_PROOF_TIMEOUT, DeviceProof, DeviceProofAccepted, DeviceProofChallenge,
     DeviceProofMessage, DeviceProofRole, DeviceProofTranscript, decode_device_proof_message,
@@ -108,13 +111,25 @@ impl DeviceKeyProofConfig {
     }
 }
 
-/// Why a key proof was refused.  Each maps to one fixed log label; the device
-/// sees only the one typed close.
+/// Why a key proof socket was closed without an identity.  Each maps to one
+/// fixed log label and to one typed close.
+///
+/// Only a `DEVICE_PROOF` the relay received and refused on its merits gets
+/// the terminal `DEVICE_PROOF_REJECTED`.  The first four causes judged no
+/// proof at all, so they get the non-terminal `DEVICE_PROOF_INCOMPLETE`: a
+/// device whose link stalled between challenge and proof must reconnect, not
+/// be told its credentials are bad.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ProofRefusal {
-    /// No proof arrived inside the deadline, or the socket ended.
+    /// No proof arrived inside the deadline.
     NoProof,
-    /// The message was not a bounded, well-formed `DEVICE_PROOF`.
+    /// The device closed the socket, or it ended, before a proof.
+    PeerClosed,
+    /// The socket failed before a proof (including a frame over the limit).
+    StreamError,
+    /// A frame arrived that is not a bounded, well-formed `DEVICE_PROOF`.
+    NotAProof,
+    /// A `DEVICE_PROOF` whose chain or signature field does not decode.
     Malformed,
     /// It did not answer this socket's challenge.
     WrongChallenge,
@@ -134,6 +149,9 @@ impl ProofRefusal {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::NoProof => "proof_not_received",
+            Self::PeerClosed => "proof_peer_closed",
+            Self::StreamError => "proof_stream_error",
+            Self::NotAProof => "proof_not_a_proof_message",
             Self::Malformed => "proof_malformed",
             Self::WrongChallenge => "proof_wrong_challenge",
             Self::WrongRole => "proof_wrong_role",
@@ -141,6 +159,28 @@ impl ProofRefusal {
             Self::WrongHostname => "proof_wrong_hostname",
             Self::Unverified => "proof_unverified",
             Self::DeviceMismatch => "proof_device_mismatch",
+        }
+    }
+
+    /// The typed close this cause is answered with: code and reason.
+    pub(crate) const fn close(self) -> (u16, &'static str) {
+        match self {
+            // No proof was judged.
+            Self::NoProof | Self::PeerClosed | Self::StreamError | Self::NotAProof => (
+                DEVICE_PROOF_INCOMPLETE_CLOSE_CODE,
+                DEVICE_PROOF_INCOMPLETE_CLOSE_REASON,
+            ),
+            // A proof was received and refused on its merits: terminal.
+            Self::Malformed
+            | Self::WrongChallenge
+            | Self::WrongRole
+            | Self::WrongProtocol
+            | Self::WrongHostname
+            | Self::Unverified
+            | Self::DeviceMismatch => (
+                DEVICE_PROOF_REJECTED_CLOSE_CODE,
+                DEVICE_PROOF_REJECTED_CLOSE_REASON,
+            ),
         }
     }
 }
@@ -260,15 +300,44 @@ fn log_proof_refusal(stage: &'static str, refusal: ProofRefusal, claimed_device:
     }
 }
 
-fn proof_rejected_close() -> Message {
+fn refusal_close(refusal: ProofRefusal) -> Message {
+    let (code, reason) = refusal.close();
     Message::Close(Some(CloseFrame {
-        code: DEVICE_PROOF_REJECTED_CLOSE_CODE,
-        reason: DEVICE_PROOF_REJECTED_CLOSE_REASON.into(),
+        code,
+        reason: reason.into(),
     }))
 }
 
+/// Wait for the one `DEVICE_PROOF` this socket owes, until `deadline`.
+///
+/// WebSocket Ping and Pong frames are not part of the exchange and are
+/// skipped (the socket layer answers a Ping); they do not extend the
+/// deadline, which is absolute.  Anything else that is not a `DEVICE_PROOF`
+/// ends the wait without a proof having been judged.
+async fn receive_proof(
+    socket: &mut WebSocket,
+    deadline: tokio::time::Instant,
+) -> Result<DeviceProof, ProofRefusal> {
+    loop {
+        match timeout_at(deadline, socket.next()).await {
+            Err(_) => return Err(ProofRefusal::NoProof),
+            Ok(None | Some(Ok(Message::Close(_)))) => return Err(ProofRefusal::PeerClosed),
+            Ok(Some(Err(_))) => return Err(ProofRefusal::StreamError),
+            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+            Ok(Some(Ok(Message::Text(text)))) => {
+                return match decode_device_proof_message(text.as_bytes()) {
+                    Ok(DeviceProofMessage::DeviceProof(proof)) => Ok(proof),
+                    _ => Err(ProofRefusal::NotAProof),
+                };
+            }
+            Ok(Some(Ok(Message::Binary(_)))) => return Err(ProofRefusal::NotAProof),
+        }
+    }
+}
+
 /// Run the exchange on a freshly upgraded socket.  On refusal the socket is
-/// answered with the typed close and `None` is returned; the caller drops it.
+/// answered with the cause's typed close and `None` is returned; the caller
+/// drops it.
 pub(crate) async fn prove_device(
     socket: &mut WebSocket,
     config: &DeviceKeyProofConfig,
@@ -286,16 +355,13 @@ pub(crate) async fn prove_device(
     if !super::send_socket(socket, Message::Text(encoded.into())).await {
         return None;
     }
-    let outcome = match timeout(DEVICE_PROOF_TIMEOUT, socket.next()).await {
-        Ok(Some(Ok(Message::Text(text)))) => match decode_device_proof_message(text.as_bytes()) {
-            Ok(DeviceProofMessage::DeviceProof(proof)) => challenge
-                .verify(config, role, attachment_ticket, &proof, SystemTime::now())
-                .map(|identity| (identity, proof.message_id.clone()))
-                .map_err(|refusal| (refusal, proof.connector_id)),
-            _ => Err((ProofRefusal::Malformed, String::new())),
-        },
-        Ok(Some(Ok(_))) => Err((ProofRefusal::Malformed, String::new())),
-        _ => Err((ProofRefusal::NoProof, String::new())),
+    let deadline = tokio::time::Instant::now() + DEVICE_PROOF_TIMEOUT;
+    let outcome = match receive_proof(socket, deadline).await {
+        Ok(proof) => challenge
+            .verify(config, role, attachment_ticket, &proof, SystemTime::now())
+            .map(|identity| (identity, proof.message_id.clone()))
+            .map_err(|refusal| (refusal, proof.connector_id)),
+        Err(refusal) => Err((refusal, String::new())),
     };
     match outcome {
         Ok((identity, proof_id)) => {
@@ -312,7 +378,7 @@ pub(crate) async fn prove_device(
         }
         Err((refusal, claimed_device)) => {
             log_proof_refusal(stage, refusal, &claimed_device);
-            let _ = super::send_socket(socket, proof_rejected_close()).await;
+            let _ = super::send_socket(socket, refusal_close(refusal)).await;
             None
         }
     }

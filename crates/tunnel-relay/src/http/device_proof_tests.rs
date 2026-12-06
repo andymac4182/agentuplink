@@ -33,9 +33,11 @@ use tunnel_protocol::{
     ControlMessage, Hello,
     device_proof::{
         CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL,
-        DEVICE_PROOF_REJECTED_CLOSE_CODE, DEVICE_PROOF_REJECTED_CLOSE_REASON, DeviceProof,
-        DeviceProofChallenge, DeviceProofMessage, DeviceProofRole, DeviceProofTranscript,
-        decode_device_proof_message, encode_device_proof_message,
+        DEVICE_PROOF_INCOMPLETE_CLOSE_CODE, DEVICE_PROOF_INCOMPLETE_CLOSE_REASON,
+        DEVICE_PROOF_REJECTED_CLOSE_CODE, DEVICE_PROOF_REJECTED_CLOSE_REASON,
+        DEVICE_PROOF_TIMEOUT, DeviceProof, DeviceProofChallenge, DeviceProofMessage,
+        DeviceProofRole, DeviceProofTranscript, decode_device_proof_message,
+        encode_device_proof_message,
     },
 };
 use tunnel_transport::{sign_key_proof, spki_sha256_from_der};
@@ -847,8 +849,12 @@ async fn a_wrong_host_proof_is_refused() {
     );
 }
 
+/// A frame that is not a `DEVICE_PROOF` message is not a proof the relay
+/// judged: it is answered with the non-terminal close, never with the
+/// terminal `DEVICE_PROOF_REJECTED`.
 #[tokio::test]
-async fn a_socket_that_skips_the_proof_is_refused() {
+async fn a_frame_that_is_not_a_proof_gets_the_non_terminal_close() {
+    let (mut captured, _guard) = capture();
     let relay = start(true, false).await;
     let mut socket = open(
         &relay,
@@ -863,9 +869,141 @@ async fn a_socket_that_skips_the_proof_is_refused() {
     hello(&mut socket, &relay.device).await;
     assert_close(
         next(&mut socket).await,
-        DEVICE_PROOF_REJECTED_CLOSE_CODE,
-        DEVICE_PROOF_REJECTED_CLOSE_REASON,
+        DEVICE_PROOF_INCOMPLETE_CLOSE_CODE,
+        DEVICE_PROOF_INCOMPLETE_CLOSE_REASON,
     );
+
+    // A binary frame is no proof either.
+    let mut socket = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("upgrade");
+    challenge(&mut socket).await;
+    socket
+        .send(ClientMessage::Binary(vec![0_u8; 8].into()))
+        .await
+        .expect("send");
+    assert_close(
+        next(&mut socket).await,
+        DEVICE_PROOF_INCOMPLETE_CLOSE_CODE,
+        DEVICE_PROOF_INCOMPLETE_CLOSE_REASON,
+    );
+    let text = captured.text();
+    assert_eq!(
+        text.matches("refusal=\"proof_not_a_proof_message\"").count(),
+        2,
+        "{text}"
+    );
+}
+
+/// A socket that sends nothing is closed at the proof deadline with the
+/// non-terminal close: a link stall between challenge and proof must not
+/// read as a refused credential.
+#[tokio::test]
+async fn a_silent_socket_gets_the_non_terminal_close_at_the_deadline() {
+    let (mut captured, _guard) = capture();
+    let relay = start(true, false).await;
+    let mut socket = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("upgrade");
+    challenge(&mut socket).await;
+    let opened = std::time::Instant::now();
+    let closed = timeout(DEVICE_PROOF_TIMEOUT + BUDGET, socket.next())
+        .await
+        .expect("closed at the proof deadline")
+        .expect("a close frame")
+        .expect("frame");
+    assert!(
+        opened.elapsed() >= DEVICE_PROOF_TIMEOUT - Duration::from_millis(500),
+        "closed after {:?}",
+        opened.elapsed()
+    );
+    assert_close(
+        closed,
+        DEVICE_PROOF_INCOMPLETE_CLOSE_CODE,
+        DEVICE_PROOF_INCOMPLETE_CLOSE_REASON,
+    );
+    let text = captured.text();
+    assert!(text.contains("refusal=\"proof_not_received\""), "{text}");
+}
+
+/// A WebSocket Ping (or an unsolicited Pong) is not the proof and is not a
+/// refusal: the relay answers it and keeps waiting, inside the same deadline.
+#[tokio::test]
+async fn a_ping_before_the_proof_does_not_end_the_exchange() {
+    let relay = start(true, false).await;
+    let mut socket = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("upgrade");
+    let issued = challenge(&mut socket).await;
+    socket
+        .send(ClientMessage::Ping(b"e1".to_vec().into()))
+        .await
+        .expect("ping");
+    socket
+        .send(ClientMessage::Pong(Vec::new().into()))
+        .await
+        .expect("pong");
+    match next(&mut socket).await {
+        ClientMessage::Pong(payload) => assert_eq!(payload.as_ref(), b"e1"),
+        other => panic!("expected the Pong, got {other:?}"),
+    }
+    let proof = relay
+        .device
+        .prove(&answer(&issued, DeviceProofRole::Control, None));
+    let proof_id = proof.message_id.clone();
+    send_proof(&mut socket, proof).await;
+    accepted(&mut socket, &proof_id).await;
+    hello(&mut socket, &relay.device).await;
+    assert_eq!(welcome(&mut socket).await.reply_to, "hello-1");
+}
+
+/// A device that closes before proving is not refused: its Close is echoed,
+/// no rejected close is sent, and the log names the cause.
+#[tokio::test]
+async fn a_close_before_the_proof_is_not_a_rejection() {
+    let (mut captured, _guard) = capture();
+    let relay = start(true, false).await;
+    let mut socket = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("upgrade");
+    challenge(&mut socket).await;
+    socket.close(None).await.expect("close");
+    // Whatever arrives until the socket ends, none of it is the terminal
+    // rejection.
+    while let Some(Ok(frame)) = timeout(BUDGET, socket.next())
+        .await
+        .expect("the socket ends")
+    {
+        if let ClientMessage::Close(Some(frame)) = &frame {
+            assert_ne!(frame.reason.as_str(), DEVICE_PROOF_REJECTED_CLOSE_REASON);
+        }
+    }
+    // The handler runs on this thread; let it log.
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    let text = captured.text();
+    assert!(text.contains("refusal=\"proof_peer_closed\""), "{text}");
 }
 
 #[tokio::test]

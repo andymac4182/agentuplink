@@ -47,9 +47,21 @@ pub const DEVICE_PROOF_TIMEOUT: std::time::Duration = std::time::Duration::from_
 
 /// WebSocket close code for a refused key proof.
 pub const DEVICE_PROOF_REJECTED_CLOSE_CODE: u16 = 1008;
-/// WebSocket close reason for a refused key proof.  No retry with the same
-/// credentials and relay URL can succeed.
+/// WebSocket close reason for a `DEVICE_PROOF` the relay received, decoded
+/// and refused on its merits.  **Terminal**: no retry with the same
+/// credentials and relay URL can succeed.  It is the only terminal close of
+/// the exchange; a device treats every other close during the key proof as a
+/// retryable transport failure.
 pub const DEVICE_PROOF_REJECTED_CLOSE_REASON: &str = "DEVICE_PROOF_REJECTED";
+
+/// WebSocket close code for a key proof exchange that did not complete.
+pub const DEVICE_PROOF_INCOMPLETE_CLOSE_CODE: u16 = 1008;
+/// WebSocket close reason when the relay judged no proof: none arrived
+/// inside [`DEVICE_PROOF_TIMEOUT`], the socket failed or was closed, or the
+/// frame that arrived was not a `DEVICE_PROOF` message.  **Not terminal**:
+/// it says nothing about the device's credentials (a link stall longer than
+/// the deadline produces it), so the device retries with backoff.
+pub const DEVICE_PROOF_INCOMPLETE_CLOSE_REASON: &str = "DEVICE_PROOF_INCOMPLETE";
 
 const TRANSCRIPT_DOMAIN: &[u8] = b"agent-tunnel device key proof v1\0";
 const MAX_ID_BYTES: usize = 256;
