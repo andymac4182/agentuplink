@@ -18,20 +18,31 @@
 // The fixtures this drives are Unix-only, like the rest of this crate.
 #![cfg(unix)]
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
+use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::mpsc,
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::{
+    WebSocketStream, client_async,
+    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
+};
 use tower::ServiceExt;
 use tunnel_catalog::{ApprovedJwk, Catalog, MemoryCatalog, OidcConfig, OidcVerifier};
 use tunnel_client::{
@@ -39,6 +50,7 @@ use tunnel_client::{
     LocalExport, LocalExportKind,
     credentials::{CredentialError, PinnedCredentials},
 };
+use tunnel_protocol::frame::{Frame, FrameKind};
 use tunnel_relay::{
     DeviceKeyProofConfig, EmbeddedIngress, EmbeddedOptions, ListenerSocketOptions, Relay,
     RelayOptions, RunningRelay,
@@ -63,6 +75,12 @@ struct Deployment {
 /// Start an embedded relay that accepts key proofs bound to `hostnames`,
 /// behind a TLS terminator on loopback.
 async fn deploy(hostnames: &[&str]) -> Deployment {
+    deploy_tapped(hostnames, None).await
+}
+
+/// [`deploy`], with the terminator reporting what crosses each device
+/// connection to `tap` when one is given.
+async fn deploy_tapped(hostnames: &[&str], tap: Option<mpsc::UnboundedSender<Seen>>) -> Deployment {
     let pki = FixturePki::new().expect("PKI");
     let topology = FixtureTopology::new(&pki).expect("topology");
     let oidc = OidcFixture::new("https://issuer.e1.test/", "agent-tunnel-e1").expect("OIDC");
@@ -121,16 +139,26 @@ async fn deploy(hostnames: &[&str]) -> Deployment {
     let terminator = listener.local_addr().expect("address");
     let handed = ingress.clone();
     tokio::spawn(async move {
+        let mut connection = 0_usize;
         while let Ok((stream, _)) = listener.accept().await {
+            connection += 1;
             let acceptor = acceptor.clone();
             let ingress = handed.clone();
+            let tap = tap.clone();
             tokio::spawn(async move {
                 if let Ok(stream) = acceptor.accept(stream).await {
                     assert!(
                         stream.get_ref().1.peer_certificates().is_none(),
                         "the terminator must not have received a client certificate"
                     );
-                    let _ = ingress.serve_io(stream).await;
+                    let _ = match tap {
+                        Some(seen) => {
+                            ingress
+                                .serve_io(Tapped::new(stream, connection, seen))
+                                .await
+                        }
+                        None => ingress.serve_io(stream).await,
+                    };
                 }
             });
         }
@@ -230,6 +258,340 @@ impl Deployment {
     }
 }
 
+/// The public echo stream subprotocol.
+const ECHO_STREAM_SUBPROTOCOL: &str = "agent-tunnel.echo.v1";
+
+impl Deployment {
+    /// Open one consumer echo stream on a connection handed to the relay, as
+    /// the host hands in an upgrade.
+    async fn echo_stream(&self) -> WebSocketStream<DuplexStream> {
+        let token = self
+            .oidc
+            .issue(&self.topology.consumers_a[0].name)
+            .expect("consumer token");
+        let (host_side, relay_side) = tokio::io::duplex(64 * 1024);
+        let ingress = self.ingress.clone();
+        tokio::spawn(async move { ingress.serve_io(relay_side).await });
+        let mut request = format!(
+            "ws://localhost{PREFIX}/v1/devices/{}/services/{}/stream",
+            self.device().id,
+            self.service()
+        )
+        .into_client_request()
+        .expect("request");
+        request.headers_mut().insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("bearer"),
+        );
+        request.headers_mut().insert(
+            "sec-websocket-protocol",
+            HeaderValue::from_static(ECHO_STREAM_SUBPROTOCOL),
+        );
+        let (stream, response) = timeout(BUDGET, client_async(request, host_side))
+            .await
+            .expect("stream upgrade answered in time")
+            .expect("stream upgrade accepted");
+        assert_eq!(response.status().as_u16(), 101);
+        stream
+    }
+}
+
+/// Send one length-prefixed echo record on a consumer stream and return the
+/// body of the record that comes back.
+async fn stream_round_trip(stream: &mut WebSocketStream<DuplexStream>, body: &[u8]) -> Vec<u8> {
+    let mut record = u32::try_from(body.len())
+        .expect("record length")
+        .to_be_bytes()
+        .to_vec();
+    record.extend_from_slice(body);
+    stream
+        .send(Message::Binary(record.into()))
+        .await
+        .expect("send the record");
+    let mut answer = Vec::new();
+    timeout(BUDGET, async {
+        loop {
+            match stream.next().await.expect("stream open").expect("frame") {
+                Message::Binary(bytes) => {
+                    answer.extend_from_slice(&bytes);
+                    if answer.len() >= 4 {
+                        let declared =
+                            u32::from_be_bytes([answer[0], answer[1], answer[2], answer[3]]);
+                        if answer.len() - 4 >= declared as usize {
+                            assert_eq!(answer.len() - 4, declared as usize, "one whole record");
+                            return;
+                        }
+                    }
+                }
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("expected the echoed record, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the record is echoed in time");
+    answer.split_off(4)
+}
+
+/// What the terminator saw cross one device connection, in the order the
+/// relay read or wrote it.
+#[derive(Debug)]
+struct Seen {
+    connection: usize,
+    from_device: bool,
+    wire: Wire,
+}
+
+#[derive(Debug)]
+enum Wire {
+    /// The first line of the upgrade request or of its response.
+    Head(String),
+    Ping,
+    Pong,
+    Binary(Vec<u8>),
+    /// Any other WebSocket frame: text, or the closing handshake.
+    Other,
+}
+
+/// One direction of a WebSocket connection, parsed just far enough to name
+/// each frame: the HTTP head, then unfragmented frames, unmasked.
+#[derive(Default)]
+struct WireParser {
+    head_done: bool,
+    buffer: Vec<u8>,
+}
+
+impl WireParser {
+    fn push(&mut self, bytes: &[u8]) -> Vec<Wire> {
+        self.buffer.extend_from_slice(bytes);
+        let mut seen = Vec::new();
+        if !self.head_done {
+            let Some(end) = self.buffer.windows(4).position(|w| w == b"\r\n\r\n") else {
+                return seen;
+            };
+            let head: Vec<u8> = self.buffer.drain(..end + 4).collect();
+            let line = head.split(|b| *b == b'\r').next().unwrap_or_default();
+            seen.push(Wire::Head(String::from_utf8_lossy(line).into_owned()));
+            self.head_done = true;
+        }
+        loop {
+            let available = self.buffer.len();
+            if available < 2 {
+                return seen;
+            }
+            let (first, second) = (self.buffer[0], self.buffer[1]);
+            assert_eq!(first & 0x80, 0x80, "the tap expects unfragmented frames");
+            let masked = second & 0x80 != 0;
+            let (length, mut offset) = match second & 0x7f {
+                126 if available >= 4 => (
+                    u16::from_be_bytes([self.buffer[2], self.buffer[3]]) as usize,
+                    4,
+                ),
+                127 if available >= 10 => {
+                    let mut wide = [0_u8; 8];
+                    wide.copy_from_slice(&self.buffer[2..10]);
+                    (
+                        usize::try_from(u64::from_be_bytes(wide)).expect("length"),
+                        10,
+                    )
+                }
+                126 | 127 => return seen,
+                short => (short as usize, 2),
+            };
+            let mask = if masked {
+                if available < offset + 4 {
+                    return seen;
+                }
+                let mut mask = [0_u8; 4];
+                mask.copy_from_slice(&self.buffer[offset..offset + 4]);
+                offset += 4;
+                Some(mask)
+            } else {
+                None
+            };
+            if available < offset + length {
+                return seen;
+            }
+            let mut payload: Vec<u8> = self.buffer.drain(..offset + length).skip(offset).collect();
+            if let Some(mask) = mask {
+                for (index, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= mask[index % 4];
+                }
+            }
+            seen.push(match first & 0x0f {
+                0x2 => Wire::Binary(payload),
+                0x9 => Wire::Ping,
+                0xA => Wire::Pong,
+                _ => Wire::Other,
+            });
+        }
+    }
+}
+
+/// A device connection as the terminator hands it to the relay, reporting
+/// every frame the relay reads from it or writes to it.
+struct Tapped<S> {
+    inner: S,
+    connection: usize,
+    from_device: WireParser,
+    from_relay: WireParser,
+    seen: mpsc::UnboundedSender<Seen>,
+}
+
+impl<S> Tapped<S> {
+    fn new(inner: S, connection: usize, seen: mpsc::UnboundedSender<Seen>) -> Self {
+        Self {
+            inner,
+            connection,
+            from_device: WireParser::default(),
+            from_relay: WireParser::default(),
+            seen,
+        }
+    }
+
+    fn observe(&mut self, from_device: bool, bytes: &[u8]) {
+        let parser = if from_device {
+            &mut self.from_device
+        } else {
+            &mut self.from_relay
+        };
+        for wire in parser.push(bytes) {
+            // The test may have finished; a closed tap is not an error.
+            let _ = self.seen.send(Seen {
+                connection: self.connection,
+                from_device,
+                wire,
+            });
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Tapped<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) {
+            let read = buf.filled()[before..].to_vec();
+            this.observe(true, &read);
+        }
+        poll
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Tapped<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = poll {
+            this.observe(false, &buf[..written]);
+        }
+        poll
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// One frame on the device's data socket.
+#[derive(Debug)]
+enum DataWire {
+    Ping,
+    Pong,
+    Frame(Frame),
+}
+
+/// The data socket's frames in order, read from the terminator's tap.
+struct DataSocketLog {
+    seen: mpsc::UnboundedReceiver<Seen>,
+    connection: Option<usize>,
+    /// How many data-socket upgrades the terminator saw.
+    attachments: usize,
+    /// `(from_device, frame)`.
+    log: Vec<(bool, DataWire)>,
+    cursor: usize,
+}
+
+impl DataSocketLog {
+    fn new(seen: mpsc::UnboundedReceiver<Seen>) -> Self {
+        Self {
+            seen,
+            connection: None,
+            attachments: 0,
+            log: Vec::new(),
+            cursor: 0,
+        }
+    }
+
+    fn record(&mut self, seen: Seen) {
+        if let Wire::Head(line) = &seen.wire {
+            if seen.from_device && line.contains("/v1/tunnel/data") {
+                self.connection = Some(seen.connection);
+                self.attachments += 1;
+            }
+            return;
+        }
+        if self.connection != Some(seen.connection) {
+            return;
+        }
+        let wire = match seen.wire {
+            Wire::Ping => DataWire::Ping,
+            Wire::Pong => DataWire::Pong,
+            Wire::Binary(bytes) => DataWire::Frame(Frame::decode(&bytes).expect("a tunnel frame")),
+            // The key proof's text messages and the closing handshake.
+            Wire::Head(_) | Wire::Other => return,
+        };
+        self.log.push((seen.from_device, wire));
+    }
+
+    /// The next frame at or after the cursor that `wanted` accepts, waiting
+    /// up to `budget` for it; the cursor moves past it.  Panics with `what`
+    /// when none arrives.
+    async fn next(
+        &mut self,
+        what: &str,
+        budget: Duration,
+        wanted: impl Fn(bool, &DataWire) -> bool,
+    ) -> usize {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            while self.cursor < self.log.len() {
+                let index = self.cursor;
+                self.cursor += 1;
+                let (from_device, wire) = &self.log[index];
+                if wanted(*from_device, wire) {
+                    return index;
+                }
+            }
+            match tokio::time::timeout_at(deadline, self.seen.recv()).await {
+                Ok(Some(seen)) => self.record(seen),
+                Ok(None) => panic!("{what}: the tap closed"),
+                Err(_) => panic!("{what}: not seen within {budget:?}"),
+            }
+        }
+    }
+
+    fn frame(&self, index: usize) -> &Frame {
+        match &self.log[index].1 {
+            DataWire::Frame(frame) => frame,
+            other => panic!("expected a tunnel frame, got {other:?}"),
+        }
+    }
+}
+
 fn key_proof() -> ConnectionConfig {
     ConnectionConfig {
         device_auth: DeviceAuth::KeyProof,
@@ -263,6 +625,164 @@ async fn the_client_reaches_ready_by_key_proof_and_serves_an_echo() {
     let (status, body) = deployment.echo(b"through the terminator").await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(body, expected_echo(b"through the terminator"));
+
+    handle.shutdown().await.expect("client shutdown");
+    deployment.running.shutdown().await.expect("relay shutdown");
+}
+
+/// Task row E1-13: a keepalive Ping and its Pong on the data socket, between
+/// two records of one open stream, do not disturb that stream's sequencing.
+///
+/// The real client holds the data socket; the terminator's tap names every
+/// frame the relay reads from it and writes to it, in order.  One consumer
+/// echo stream carries a record before the relay's keepalive Ping and one
+/// after the device's Pong, then ends.
+#[tokio::test]
+async fn a_keepalive_pong_between_stream_records_does_not_disturb_sequencing() {
+    const INTERVAL: Duration = tunnel_protocol::DEVICE_CONTROL_PING_INTERVAL;
+    let (tap, seen) = mpsc::unbounded_channel();
+    let mut log = DataSocketLog::new(seen);
+    let deployment = deploy_tapped(&["localhost"], Some(tap)).await;
+    let mut handle = timeout(
+        BUDGET,
+        tunnel_client::connect(ConnectOptions::new(deployment.client(key_proof()))),
+    )
+    .await
+    .expect("connect in time")
+    .expect("the key-proof profile connects through a TLS terminator");
+    timeout(BUDGET, handle.wait_ready())
+        .await
+        .expect("ready in time")
+        .expect("ready");
+
+    let relay_data = |from_device: bool, wire: &DataWire| {
+        !from_device && matches!(wire, DataWire::Frame(frame) if frame.kind == FrameKind::Data)
+    };
+    let device_data = |from_device: bool, wire: &DataWire| {
+        from_device && matches!(wire, DataWire::Frame(frame) if frame.kind == FrameKind::Data)
+    };
+
+    let mut stream = deployment.echo_stream().await;
+    let before = stream_round_trip(&mut stream, b"before the keepalive").await;
+    assert_eq!(before, expected_echo(b"before the keepalive"));
+    let relay_first = log
+        .next("the first record to the device", BUDGET, relay_data)
+        .await;
+    let device_first = log
+        .next("the first record from the device", BUDGET, device_data)
+        .await;
+
+    // The stream stays open and idle until the relay's next keepalive.
+    log.next(
+        "a keepalive Ping on the data socket after the first record",
+        INTERVAL + Duration::from_secs(5),
+        |from_device, wire| !from_device && matches!(wire, DataWire::Ping),
+    )
+    .await;
+    log.next(
+        "the device's Pong to the keepalive",
+        BUDGET,
+        |from_device, wire| from_device && matches!(wire, DataWire::Pong),
+    )
+    .await;
+
+    let after = stream_round_trip(&mut stream, b"after the keepalive").await;
+    assert_eq!(after, expected_echo(b"after the keepalive"));
+    let relay_second = log
+        .next("the second record to the device", BUDGET, relay_data)
+        .await;
+    let device_second = log
+        .next("the second record from the device", BUDGET, device_data)
+        .await;
+
+    // The consumer ends the stream; it completes with a FIN each way and the
+    // relay's closing handshake.
+    stream.close(None).await.expect("close the stream");
+    let closed = timeout(BUDGET, async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Close(_))) | None => return true,
+                Some(Ok(_)) => {}
+                Some(Err(_)) => return false,
+            }
+        }
+    })
+    .await
+    .expect("the stream closes in time");
+    assert!(closed, "the consumer stream must end with a clean close");
+    let relay_fin = log
+        .next("the relay's FIN", BUDGET, |from_device, wire| {
+            !from_device && matches!(wire, DataWire::Frame(frame) if frame.kind == FrameKind::Fin)
+        })
+        .await;
+    // The device's FIN can precede the relay's on the wire only if it
+    // answered before being asked; search from the relay's FIN.
+    let device_fin = log
+        .next("the device's FIN", BUDGET, |from_device, wire| {
+            from_device && matches!(wire, DataWire::Frame(frame) if frame.kind == FrameKind::Fin)
+        })
+        .await;
+
+    // Each direction numbers its records without a gap or a repeat across
+    // the keepalive, and each acknowledges exactly what it had received.
+    let (relay_first, device_first) = (log.frame(relay_first), log.frame(device_first));
+    let (relay_second, device_second) = (log.frame(relay_second), log.frame(device_second));
+    let (relay_fin, device_fin) = (log.frame(relay_fin), log.frame(device_fin));
+    let stream_id = relay_first.stream_id;
+    for frame in [
+        device_first,
+        relay_second,
+        device_second,
+        relay_fin,
+        device_fin,
+    ] {
+        assert_eq!(frame.stream_id, stream_id, "one stream throughout");
+    }
+    assert_eq!(
+        (relay_first.sequence, device_first.sequence),
+        (1, 1),
+        "the first record each way"
+    );
+    assert_eq!(device_first.ack, 1, "the device had the first record");
+    assert_eq!(
+        (relay_second.sequence, relay_second.ack),
+        (2, 1),
+        "the relay's record after the Pong"
+    );
+    assert_eq!(
+        (device_second.sequence, device_second.ack),
+        (2, 2),
+        "the device's record after the Pong"
+    );
+    assert_eq!(
+        (relay_fin.sequence, relay_fin.ack),
+        (3, 2),
+        "the relay's FIN"
+    );
+    assert_eq!(
+        (device_fin.sequence, device_fin.ack),
+        (3, 3),
+        "the device's FIN"
+    );
+    // Nothing sequenced was sent twice or out of order anywhere on the
+    // socket, and the session never re-attached its data socket.
+    for from_device in [false, true] {
+        let sequenced: Vec<u64> = log
+            .log
+            .iter()
+            .filter_map(|(direction, wire)| match wire {
+                DataWire::Frame(frame)
+                    if *direction == from_device
+                        && matches!(frame.kind, FrameKind::Data | FrameKind::Fin) =>
+                {
+                    Some(frame.sequence)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sequenced, [1, 2, 3], "from_device={from_device}");
+    }
+    assert_eq!(log.attachments, 1, "one data socket for the whole stream");
 
     handle.shutdown().await.expect("client shutdown");
     deployment.running.shutdown().await.expect("relay shutdown");
