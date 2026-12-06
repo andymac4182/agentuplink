@@ -8,18 +8,33 @@
 //! export wiring -- and forwards its events to JavaScript.  There is no
 //! protocol logic here.
 //!
+//! Events reach JavaScript through bounded queues only ([`EVENT_QUEUE_CAPACITY`]):
+//! a JavaScript thread that is busy for a long time costs dropped events,
+//! counted in the status snapshot, never unbounded native memory and never
+//! a supervisor that waits.
+//!
 //! Credentials are held in memory only: the host passes PEM text (from the
 //! operating system's credential store, say) and no credential file is read
 //! or written.  The profile lock and the supervisor socket are off, because
 //! there is no profile directory; the host must run one client per device.
 
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
 use napi::{
+    Status,
     bindgen_prelude::{Error, Result, spawn},
     threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
 };
 use napi_derive::napi;
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tunnel_client::{
     ClientError, ConnectConfig,
     credentials::PinnedCredentials,
@@ -85,20 +100,115 @@ pub struct Client {
     stop: StopHandle,
     outcome: watch::Receiver<Outcome>,
     status: watch::Receiver<Option<watch::Receiver<SupervisorStatus>>>,
+    events_dropped: Arc<AtomicU64>,
+}
+
+/// Events the supervisor has reported that the delivery task has not taken
+/// yet.  That task never waits on JavaScript, so this fills only if it is
+/// starved of a thread.
+const INBOX_EVENTS: usize = 32;
+/// Events the delivery task holds while JavaScript's queue is full.
+const BACKLOG_EVENTS: usize = 64;
+/// Events queued to the JavaScript thread: the threadsafe function's own
+/// queue, which Node bounds.
+const JS_QUEUE_EVENTS: usize = 32;
+
+/// The most supervisor events held in native memory for a JavaScript thread
+/// that is not taking them.  Past it, events are dropped and counted
+/// (`events_dropped` in the status snapshot): `status` events first, then
+/// the oldest, so the newest events -- the client's last state -- are the
+/// ones delivered when the thread is free again.
+#[napi]
+pub const EVENT_QUEUE_CAPACITY: u32 = (INBOX_EVENTS + BACKLOG_EVENTS + JS_QUEUE_EVENTS) as u32;
+
+/// How often a full JavaScript queue is tried again while events wait.
+const JS_QUEUE_RETRY: Duration = Duration::from_millis(10);
+
+/// The host's `onEvent`, with a bounded queue.
+type EventCallback = ThreadsafeFunction<String, (), String, Status, true, false, JS_QUEUE_EVENTS>;
+
+/// One event on its way to JavaScript.
+struct Queued {
+    json: String,
+    /// A `status` event: a snapshot at a bounded rate, superseded by the
+    /// next one and by `Client::status()`, so the first to be dropped.
+    rate: bool,
+}
+
+/// Keep `event` in a full or filling `backlog`.  When it is full: drop the
+/// oldest `status` event; failing that, drop `event` itself if it is one;
+/// failing that, drop the oldest event.  The newest state transition is
+/// therefore never the one dropped.
+fn hold(backlog: &mut VecDeque<Queued>, event: Queued, dropped: &AtomicU64) {
+    if backlog.len() >= BACKLOG_EVENTS {
+        dropped.fetch_add(1, Ordering::Relaxed);
+        match backlog.iter().position(|held| held.rate) {
+            Some(oldest_status) => {
+                backlog.remove(oldest_status);
+            }
+            None if event.rate => return,
+            None => {
+                backlog.pop_front();
+            }
+        }
+    }
+    backlog.push_back(event);
+}
+
+/// Deliver events to JavaScript in order until the supervisor's side is
+/// closed and everything held has been handed over.
+///
+/// This task, not the supervisor, is what meets a full queue: it keeps
+/// taking the supervisor's events into its bounded backlog and tries the
+/// queue again on a timer.  It never blocks a thread.
+async fn deliver(
+    mut inbox: mpsc::Receiver<Queued>,
+    callback: EventCallback,
+    dropped: Arc<AtomicU64>,
+) {
+    let mut backlog: VecDeque<Queued> = VecDeque::with_capacity(BACKLOG_EVENTS);
+    let mut open = true;
+    while open || !backlog.is_empty() {
+        while let Some(next) = backlog.front() {
+            match callback.call(
+                Ok(next.json.clone()),
+                ThreadsafeFunctionCallMode::NonBlocking,
+            ) {
+                Status::Ok => {
+                    backlog.pop_front();
+                }
+                Status::QueueFull => break,
+                // The environment is going away: nothing can be delivered.
+                _ => return,
+            }
+        }
+        tokio::select! {
+            received = inbox.recv(), if open => match received {
+                Some(event) => hold(&mut backlog, event, &dropped),
+                None => open = false,
+            },
+            // Only while events wait for room in JavaScript's queue.
+            () = tokio::time::sleep(JS_QUEUE_RETRY), if !backlog.is_empty() => {}
+        }
+    }
 }
 
 struct Forward {
-    events: ThreadsafeFunction<String>,
+    events: mpsc::Sender<Queued>,
+    dropped: Arc<AtomicU64>,
     status: watch::Sender<Option<watch::Receiver<SupervisorStatus>>>,
 }
 
 impl Forward {
-    fn send(&self, event: &Value) {
-        // Non-blocking: the supervisor's task never waits on JavaScript.
-        self.events.call(
-            Ok(event.to_string()),
-            ThreadsafeFunctionCallMode::NonBlocking,
-        );
+    fn send(&self, event: &Value, rate: bool) {
+        // Never waits: the supervisor's task is not held up by JavaScript.
+        let queued = Queued {
+            json: event.to_string(),
+            rate,
+        };
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.events.try_send(queued) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -106,6 +216,7 @@ impl Observer for Forward {
     fn event(&mut self, event: Event<'_>) {
         // Identifiers, phases, counters and codes only, as the library
         // provides them.
+        let rate = matches!(event, Event::Status(_));
         let event = match event {
             Event::RenewalRecovered { recovery } => {
                 json!({"type": "renewal_recovered", "recovery": recovery})
@@ -171,7 +282,7 @@ impl Observer for Forward {
                 "type": "stopped", "failurePolicy": failure_policy, "request": request.name(),
             }),
         };
-        self.send(&event);
+        self.send(&event, rate);
     }
 
     fn status_channel(&mut self, status: watch::Receiver<SupervisorStatus>) {
@@ -183,10 +294,7 @@ impl Observer for Forward {
 /// document per supervisor event; the client keeps running, reconnecting as
 /// its profile says, until `stop()` or a terminal cause.
 #[napi]
-pub fn start_client(
-    options: ClientOptions,
-    on_event: ThreadsafeFunction<String>,
-) -> Result<Client, CauseCode> {
+pub fn start_client(options: ClientOptions, on_event: EventCallback) -> Result<Client, CauseCode> {
     let mut config = ConnectConfig::parse(&options.profile_toml)
         .map_err(|error| refused(ClientError::Config(error)))?;
     config.credentials.pinned = Some(
@@ -200,8 +308,12 @@ pub fn start_client(
     let (stop, mut stops) = StopChannel::new();
     let (ended, outcome) = watch::channel(None);
     let (status_slot, status) = watch::channel(None);
+    let events_dropped = Arc::new(AtomicU64::new(0));
+    let (events, inbox) = mpsc::channel(INBOX_EVENTS);
+    let delivery = spawn(deliver(inbox, on_event, Arc::clone(&events_dropped)));
     let mut forward = Forward {
-        events: on_event,
+        events,
+        dropped: Arc::clone(&events_dropped),
         status: status_slot,
     };
     let options = SupervisorOptions {
@@ -223,12 +335,17 @@ pub fn start_client(
     spawn(async move {
         let _held = held;
         let result = supervisor::run(options, &mut stops, &mut forward).await;
+        // Hand the last events -- the final `stopped` among them -- to
+        // JavaScript before `wait()` settles.
+        drop(forward);
+        let _ = delivery.await;
         ended.send_replace(Some(result.map_err(|error| (error.code(), error.message))));
     });
     Ok(Client {
         stop,
         outcome,
         status,
+        events_dropped,
     })
 }
 
@@ -265,11 +382,18 @@ impl Client {
     }
 
     /// The supervisor's status snapshot as JSON -- the document the
-    /// executable's `status` command prints -- or `null` before it exists.
+    /// executable's `status` command prints, with `events_dropped` added:
+    /// how many events were not delivered to `onEvent` because JavaScript
+    /// was not taking them -- or `null` before it exists.
     #[napi]
     pub fn status(&self) -> Option<String> {
         let status = self.status.borrow();
         let snapshot = status.as_ref()?.borrow().clone();
-        serde_json::to_string(&snapshot).ok()
+        let mut snapshot = serde_json::to_value(&snapshot).ok()?;
+        snapshot.as_object_mut()?.insert(
+            "events_dropped".to_owned(),
+            self.events_dropped.load(Ordering::Relaxed).into(),
+        );
+        Some(snapshot.to_string())
     }
 }

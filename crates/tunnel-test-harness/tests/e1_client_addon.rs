@@ -235,3 +235,19 @@ async fn collecting_an_unreferenced_client_does_not_stop_it() {
     )
     .await;
 }
+
+/// A blocked JavaScript thread holds a bounded number of events in native
+/// memory; drops are counted and the newest events survive.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn a_blocked_javascript_thread_holds_a_bounded_number_of_events() {
+    let passed = run_scenario(
+        "blocked_thread",
+        Relay::Refusing,
+        100,
+        &[],
+        &[("BLOCK_MS", "10000")],
+    )
+    .await;
+    assert!(passed.contains("\"capacity\":"), "{passed}");
+}

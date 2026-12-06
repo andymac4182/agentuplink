@@ -61,9 +61,22 @@ export class Client {
    * message. A second `stop()` that abandons the drain rejects `CANCELLED`.
    */
   wait(): Promise<void>
-  /** The supervisor status snapshot as JSON, or null before it exists. */
+  /**
+   * The supervisor status snapshot as JSON, or null before it exists. Its
+   * `events_dropped` counts the events not delivered to `onEvent` because
+   * the JavaScript thread was not taking them.
+   */
   status(): string | null
 }
+
+/**
+ * The most supervisor events held in native memory while the JavaScript
+ * thread is busy. Past it events are dropped and counted (`events_dropped`
+ * in `status()`): `status` events first, then the oldest, so the newest --
+ * the client's last state -- are delivered when the thread is free again.
+ * The supervisor never waits for JavaScript.
+ */
+export const EVENT_QUEUE_CAPACITY: number
 
 /**
  * Start the supervised client. It runs until `stop()` or a terminal cause,

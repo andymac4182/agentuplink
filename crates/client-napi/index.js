@@ -89,4 +89,9 @@ function startClient(options, onEvent) {
   return new Client(native_client)
 }
 
-module.exports = { startClient }
+module.exports = {
+  startClient,
+  // The most events held in native memory for a JavaScript thread that is
+  // not taking them; see `startClient` in index.d.ts.
+  EVENT_QUEUE_CAPACITY: native.EVENT_QUEUE_CAPACITY,
+}
