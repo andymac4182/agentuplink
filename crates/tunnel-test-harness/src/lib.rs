@@ -3,29 +3,53 @@
 //! through authenticated sockets using isolated synthetic test identities.
 
 #![forbid(unsafe_code)]
-// Unix-only by declaration: see `src/entry.rs`.
-#![cfg(unix)]
+// Unix-only by declaration, except the fixture subset: see `src/entry.rs`.
+// The harness itself (processes, sockets, Redis, the acceptance command) is
+// `#[cfg(unix)]` item by item.  What compiles everywhere is what the E1-17
+// Electron gate needs on Windows: the synthetic PKI, OIDC issuer and catalog
+// topology, the addon package layout and the asar writer.  Those modules
+// hold helpers only the Unix-only modules call, hence the allowance.
+#![cfg_attr(not(unix), allow(dead_code))]
 
+#[cfg(unix)]
 pub mod acceptance;
+#[cfg(unix)]
 pub mod admission;
+/// A minimal asar archive writer for the packaged Electron gate (E1-17).
+pub mod asar;
+#[cfg(unix)]
 mod c11_capture;
+#[cfg(unix)]
 pub mod cluster_acceptance;
+#[cfg(unix)]
 pub mod cluster_fixture;
+#[cfg(unix)]
 pub mod cluster_transport;
 /// The gate-4 owner-relay fixture hold (harness only, gate 5).
+#[cfg(unix)]
 pub mod http_relay_hold;
+#[cfg(unix)]
 pub mod m2_acceptance;
+#[cfg(unix)]
 pub mod mcp_demo_client;
 /// The client addon's npm package, assembled for a test (E1-09).
 pub mod node_addon;
+#[cfg(unix)]
 pub mod peer;
+#[cfg(unix)]
 pub mod peer_fragmentation;
+#[cfg(unix)]
 pub mod peer_frames;
+#[cfg(unix)]
 pub mod production_cluster;
+#[cfg(unix)]
 pub mod redis_lane_restart;
+#[cfg(unix)]
 pub mod redis_restart;
+#[cfg(unix)]
 pub mod redis_tls;
 /// M6-C200: the shared TypeScript client against a real over-limit listener.
+#[cfg(unix)]
 pub mod ts_connection_limit;
 
 /// The catalog profile identifier of the synthetic gate-3/4 `http-forward`
@@ -33,25 +57,34 @@ pub mod ts_connection_limit;
 /// can be configured to serve.
 pub const FIXTURE_HTTP_FORWARD_PROFILE: &str = "fixture-http-forward";
 
+#[cfg(unix)]
 pub use production_cluster::{
     LateResponseEvidence, PublicAbandonedUpgradeEvidence, validate_late_response_evidence,
     validate_public_abandoned_upgrade_evidence, verify_public_abandoned_upgrade,
     verify_side_effect_late,
 };
 
+#[cfg(unix)]
 mod database;
 mod error;
+#[cfg(unix)]
 mod fanout_proxy;
 mod fixture;
+#[cfg(unix)]
 mod harness;
 mod oidc;
 mod pki;
+#[cfg(unix)]
 mod process;
+#[cfg(unix)]
 mod proxy;
 
+#[cfg(unix)]
 pub use cluster_fixture::ClusterFixture;
+#[cfg(unix)]
 pub use database::{RedisLease, RedisLeaseOptions};
 pub use error::{HarnessError, Result};
+#[cfg(unix)]
 pub use fanout_proxy::{
     FanoutConnection, FanoutProxy, FanoutProxyConfig, FanoutProxyDiagnostics, FanoutProxyHandle,
     FanoutRouteFault, FanoutRouteFlow, TcpFanoutProxy, TcpFanoutProxyConfig, TcpFanoutProxyHandle,
@@ -60,13 +93,16 @@ pub use fixture::{
     ConsumerFixture, DeviceFixture, FixtureTopology, PrincipalFixture, SharedFixtureIdentity,
     TenantFixture,
 };
+#[cfg(unix)]
 pub use harness::{Harness, HarnessOptions, MCP_GATE_SERVICES, McpServiceFixture, RunningHarness};
 pub use oidc::{OidcClaims, OidcFixture, OidcTokenOptions};
 pub use pki::{
     CertificateAuthority, CertificateMaterial, CertificateProfile, CertificateRole, FixturePki,
     Validity,
 };
+#[cfg(unix)]
 pub use process::{ManagedProcess, ProcessSpec};
+#[cfg(unix)]
 pub use proxy::{
     ConnectionId, Direction, FaultAction, FaultRule, FaultScript, ProxyConfig, ProxyConnection,
     ProxyDiagnostics, ProxyHandle, ProxyStats, TcpProxy,
@@ -94,7 +130,7 @@ pub const AUTHORIZATION_SNAPSHOT_MAX_AGE: std::time::Duration = std::time::Durat
 /// The five device fixture identities used by the M1 multi-tenant gate.
 pub const M1_DEVICE_COUNT: usize = 5;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod acceptance_test_support {
     use super::{HarnessError, acceptance_command_exit_code};
 
