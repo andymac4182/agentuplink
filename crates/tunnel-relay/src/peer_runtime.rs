@@ -361,6 +361,17 @@ where
     }
 }
 
+/// What [`PeerRuntime::unready_diagnostics`] reads (task row E1-34).
+#[derive(Clone, Copy, Debug)]
+pub struct PeerUnreadyDiagnostics {
+    /// No approved peer pin is published, so no peer dial can start.
+    pub pins_empty: bool,
+    /// The binding provider's own readiness (signed membership).
+    pub bindings_ready: bool,
+    /// The route and capacity table, when this runtime has one.
+    pub routes: Option<crate::PeerReadinessSnapshot>,
+}
+
 /// Errors raised while routing or bridging one peer request.
 #[derive(Debug)]
 pub enum PeerRuntimeError {
@@ -1264,6 +1275,21 @@ impl PeerRuntime {
                 .readiness
                 .as_ref()
                 .is_none_or(|readiness| readiness.is_ready())
+    }
+
+    /// The three prerequisites [`Self::is_ready`] combines, read separately
+    /// (task row E1-34).  Diagnostics only: booleans and route counters, and
+    /// nothing here influences admission.
+    #[must_use]
+    pub fn unready_diagnostics(&self) -> PeerUnreadyDiagnostics {
+        PeerUnreadyDiagnostics {
+            pins_empty: self.client.pin_snapshot().is_empty(),
+            bindings_ready: self.bindings.is_ready(),
+            routes: self
+                .readiness
+                .as_ref()
+                .map(|readiness| readiness.snapshot()),
+        }
     }
 
     /// The signed-membership readiness behind [`Self::is_ready`], when the
