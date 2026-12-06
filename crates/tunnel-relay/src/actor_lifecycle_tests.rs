@@ -1785,6 +1785,7 @@ async fn shutdown_drain_flushes_a_racing_stream_fin_before_the_device_close() {
         stream_id,
         operation_id,
         cause: None,
+        peer_admission: Default::default(),
         response: close_tx,
     });
 

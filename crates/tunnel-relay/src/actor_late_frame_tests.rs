@@ -1864,6 +1864,7 @@ async fn a_close_completed_by_the_shutdown_drain_latches_planned_drain() {
             stream_id: STREAM_A,
             operation_id: operation_id(STREAM_A),
             cause: None,
+            peer_admission: Default::default(),
             response,
         });
     assert_eq!(
@@ -1893,6 +1894,7 @@ async fn a_close_completed_by_the_shutdown_drain_latches_planned_drain() {
             stream_id: STREAM_B,
             operation_id: operation_id(STREAM_B),
             cause: Some(StreamTerminalCause::PeerMembershipExpired),
+            peer_admission: Default::default(),
             response,
         });
     assert_eq!(receiver.try_recv().ok(), Some(true));

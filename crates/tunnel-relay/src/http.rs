@@ -4879,14 +4879,26 @@ async fn handle_peer_consumer_stream(
         send.cancel();
         recv.cancel();
     }
+    // E1-27: a stream whose forwarding peer has lost its admission -- for
+    // any reason, not only expired trust -- is closed without the offer to
+    // answer a later refresh on its merits.  Read from the edge itself.
+    let peer_admission = if admission_context
+        .as_ref()
+        .is_some_and(crate::actor::peer_admission_lost)
+    {
+        crate::actor::PeerAdmissionAtClose::Cancelled
+    } else {
+        crate::actor::PeerAdmissionAtClose::LiveOrLocal
+    };
     if matches!(
         timeout(
             Duration::from_secs(5),
-            handle.close_echo_stream_with_cause(
+            handle.close_forwarded_echo_stream(
                 key,
                 stream_id,
                 operation_id,
                 termination.terminal_cause(),
+                peer_admission,
             ),
         )
         .await,

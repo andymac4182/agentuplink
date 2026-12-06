@@ -3626,6 +3626,7 @@ async fn an_http_stream_is_forgotten_at_its_own_close_once_its_proof_is_complete
             stream_id: STREAM_ID,
             operation_id: OPERATION_ID.to_owned(),
             cause: None,
+            peer_admission: Default::default(),
             response,
         })
         .await;
@@ -4287,6 +4288,119 @@ async fn a_unary_echo_abandoned_during_a_freeze_keeps_the_roster_and_resets_afte
         vec![(stream_id, operation_id)],
         "forgotten once the attempt released the roster"
     );
+}
+
+/// Task row E1-27: a FIN held behind the rotation freeze is a clean close
+/// and keeps the refresh offer -- until the carrier refuses it.  With the
+/// FIN published after COMMITTED a refresh is confirmed on its merits; with
+/// the FIN refused at the flush the offer is withdrawn, because a refresh
+/// confirmed then would have the connector dispatch what it holds and wait
+/// for a FIN that may never come.
+#[tokio::test]
+async fn e1_27_a_deferred_fin_keeps_the_offer_only_if_it_is_published() {
+    for published in [true, false] {
+        let mut fixture = FreezeFixture::new("e1-27-deferred-fin", false);
+        let _active = fixture.write(b"active-record");
+        assert_eq!(sequenced(&drain_data(&mut fixture.old_rx)).len(), 1);
+        fixture.quiesce();
+        assert!(fixture.complete_barrier().is_empty());
+        fixture.connector_frozen(0).await;
+        assert!(
+            fixture
+                .actor
+                .close_echo_stream(&fixture.key, STREAM_ID, OPERATION_ID)
+        );
+        assert_eq!(fixture.stream().pending_terminal, Some(Terminal::Fin));
+        assert_eq!(
+            fixture.stream().clean_close,
+            super::CleanCloseRefresh::Offered,
+            "a deferred FIN is a clean close"
+        );
+        if !published {
+            // The activated carrier takes nothing: the deferred FIN's flush
+            // is refused.
+            fixture.candidate_rx.close();
+        }
+        fixture.connector_drained().await;
+        fixture.connector_committed().await;
+        drop(fixture.drain_control());
+        if !fixture.session_alive() {
+            panic!("published={published}: the session must outlive the flush");
+        }
+
+        let challenge = tunnel_protocol::AuthorizationChallenge::new(
+            "e1-27-message",
+            fixture.key.session_id.clone(),
+            fixture.key.epoch,
+            STREAM_ID,
+            "e1-27-refresh",
+            "e1-27-nonce",
+            fixture.service_id.to_string(),
+            wire::permission_digest(&fixture.grant, &fixture.service_id.to_string()),
+            fixture.grant.revision,
+        );
+        let key = fixture.key.clone();
+        fixture.actor.begin_device_challenge(key.clone(), challenge);
+        if published {
+            assert!(!fixture.stream().terminal_fin_failure);
+            assert_eq!(
+                fixture.stream().clean_close,
+                super::CleanCloseRefresh::Offered
+            );
+            assert!(
+                fixture.drain_control().is_empty(),
+                "the challenge is read, not refused"
+            );
+            let result = fixture.authorizing_result(Duration::zero());
+            fixture.actor.finish_stream_challenge(
+                key,
+                DeviceChallenge {
+                    message_id: "e1-27-message".into(),
+                    stream_id: STREAM_ID,
+                    service_id: fixture.service_id.to_string(),
+                    challenge_id: "e1-27-refresh".into(),
+                    nonce: "e1-27-nonce".into(),
+                    permission_digest: wire::permission_digest(
+                        &fixture.grant,
+                        &fixture.service_id.to_string(),
+                    ),
+                    grant_revision: fixture.grant.revision,
+                    received_at: Instant::now(),
+                    lifetime: StdDuration::from_secs(2),
+                },
+                result,
+            );
+            assert!(
+                matches!(
+                    fixture.drain_control().as_slice(),
+                    [ControlMessage::AuthorizationConfirmed(confirmed)]
+                        if confirmed.challenge_id == "e1-27-refresh"
+                ),
+                "a published deferred FIN keeps the offer"
+            );
+        } else {
+            assert!(
+                fixture.stream().terminal_fin_failure,
+                "the flush was refused"
+            );
+            assert_eq!(
+                fixture.stream().clean_close,
+                super::CleanCloseRefresh::Withdrawn,
+                "an unpublished FIN is not a clean close"
+            );
+            assert!(
+                matches!(
+                    fixture.drain_control().as_slice(),
+                    [ControlMessage::AuthorizationInvalidated(invalidated)]
+                        if invalidated.challenge_id == "e1-27-refresh"
+                            && invalidated.reason
+                                == tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED
+                ),
+                "refused without a catalog read"
+            );
+            assert!(!fixture.stream().authorization_in_flight);
+        }
+    }
 }
 
 #[path = "actor_freeze_hold_tests.rs"]

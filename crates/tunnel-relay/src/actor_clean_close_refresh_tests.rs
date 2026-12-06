@@ -32,8 +32,8 @@ use uuid::Uuid;
 
 use super::{
     CarrierKey, ChallengeAuthorizationResult, CleanCloseRefresh, ControlOutbound, DataCarrier,
-    DataOutbound, DeviceChallenge, EchoOutcome, RelayActor, SessionKey,
-    stream_identity_tests::admitted_control_actor, wire,
+    DataOutbound, DeviceChallenge, EchoOutcome, PeerAdmissionAtClose, RelayActor, SessionKey,
+    StreamAdmissionReply, StreamTerminalCause, stream_identity_tests::admitted_control_actor, wire,
 };
 
 const EPOCH: u64 = 1;
@@ -608,7 +608,7 @@ async fn e1_27_a_close_whose_fin_was_not_published_is_not_offered() {
 /// one that arrives afterwards and one whose read was outstanding.
 #[tokio::test]
 async fn e1_27_the_offer_ends_with_the_connectors_terminal_frame() {
-    for outstanding in [false, true] {
+    for (outstanding, reset) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut fixture = Fixture::new("connector-fin").await;
         fixture.write(b"the last record");
         fixture.close_cleanly();
@@ -618,9 +618,22 @@ async fn e1_27_the_offer_ends_with_the_connectors_terminal_frame() {
         // The connector's own FIN.  It acknowledges the record (sequence 1)
         // but not yet the relay's FIN (sequence 2), so the owner cannot
         // forget the stream and the tombstone is still there to be asked.
-        let fin = Frame::fin(EPOCH, GENERATION, fixture.stream_id, 1, 1)
-            .encode()
-            .expect("connector FIN encodes");
+        // A RESET ends it exactly as a FIN does: the connector has
+        // discarded what it held.
+        let fin = if reset {
+            Frame::reset(
+                EPOCH,
+                GENERATION,
+                fixture.stream_id,
+                1,
+                1,
+                tunnel_protocol::reset_reason::CANCELLED,
+            )
+        } else {
+            Frame::fin(EPOCH, GENERATION, fixture.stream_id, 1, 1)
+        }
+        .encode()
+        .expect("connector terminal encodes");
         fixture
             .actor
             .inbound_data(fixture.carrier.clone(), fin)
@@ -631,12 +644,12 @@ async fn e1_27_the_offer_ends_with_the_connectors_terminal_frame() {
                 .sessions
                 .get(&fixture.key.scope())
                 .is_some_and(|session| session.streams.contains_key(&fixture.stream_id)),
-            "outstanding={outstanding}: the connector's FIN is accepted"
+            "outstanding={outstanding} reset={reset}: the connector's terminal is accepted"
         );
         assert_eq!(
             fixture.stream().clean_close,
             CleanCloseRefresh::Withdrawn,
-            "outstanding={outstanding}"
+            "outstanding={outstanding} reset={reset}"
         );
         if outstanding {
             fixture.answer("refresh", Read::Valid);
@@ -695,4 +708,279 @@ async fn e1_27_a_mismatched_challenge_on_a_cleanly_closed_stream_is_refused() {
     );
     assert_eq!(fixture.stream().clean_close, CleanCloseRefresh::Withdrawn);
     fixture.assert_tombstone_untouched("mismatch");
+}
+
+/// Which closes keep the offer, by typed cause and by the forwarding peer's
+/// admission: only a consumer's own close does.  A close caused by lost peer
+/// trust, a cancelled peer admission, a drain or any other relay-side cause
+/// is answered `stream closed`, so a record that ingress forwarded gets the
+/// explicit RESET it got before E1-27.
+#[tokio::test]
+async fn e1_27_only_a_consumers_close_keeps_the_offer() {
+    use PeerAdmissionAtClose::{Cancelled, LiveOrLocal};
+    use StreamTerminalCause as Cause;
+    for (cause, peer_admission, kept) in [
+        (None, LiveOrLocal, true),
+        (Some(Cause::DelayedCredit), LiveOrLocal, true),
+        (Some(Cause::PeerMembershipExpired), LiveOrLocal, false),
+        (Some(Cause::PeerMembershipExpired), Cancelled, false),
+        (Some(Cause::QueueExhausted), LiveOrLocal, false),
+        (Some(Cause::PhysicalWriteTimeout), LiveOrLocal, false),
+        (Some(Cause::AdmissionLeaseExpired), LiveOrLocal, false),
+        (Some(Cause::PlannedDrain), LiveOrLocal, false),
+        (None, Cancelled, false),
+        (Some(Cause::DelayedCredit), Cancelled, false),
+    ] {
+        let context = format!("{cause:?} / {peer_admission:?}");
+        let mut fixture = Fixture::new("cause").await;
+        fixture.write(b"the last record");
+        let operation_id = fixture.operation_id.clone();
+        assert!(fixture.actor.close_echo_stream_from(
+            &fixture.key.clone(),
+            fixture.stream_id,
+            &operation_id,
+            cause,
+            peer_admission,
+        ));
+        assert_eq!(
+            fixture.frames(),
+            [FrameKind::Fin],
+            "{context}: the close is a FIN whatever its cause"
+        );
+        fixture.challenge("refresh");
+        if kept {
+            assert_eq!(
+                fixture.stream().clean_close,
+                CleanCloseRefresh::Offered,
+                "{context}"
+            );
+            assert!(fixture.control().is_empty(), "{context}: read, not refused");
+            fixture.answer("refresh", Read::Valid);
+            assert_eq!(fixture.confirmed(), ["refresh"], "{context}");
+        } else {
+            assert_eq!(
+                fixture.stream().clean_close,
+                CleanCloseRefresh::Withdrawn,
+                "{context}"
+            );
+            assert_eq!(
+                fixture.refused(),
+                [(
+                    "refresh".to_owned(),
+                    AUTHORIZATION_INVALIDATED_STREAM_CLOSED.to_owned()
+                )],
+                "{context}: refused without a catalog read"
+            );
+            assert!(!fixture.stream().authorization_in_flight, "{context}");
+        }
+    }
+}
+
+/// A planned drain names its cause at the drain itself, and the cleanup
+/// guard of a forwarded stream reports a cancelled admission: both arrive
+/// through the real command and cleanup paths, not only the direct call.
+#[tokio::test]
+async fn e1_27_a_drain_and_a_cancelled_admission_withdraw_the_offer_through_their_own_paths() {
+    let mut fixture = Fixture::new("drain").await;
+    fixture.write(b"the last record");
+    let (response, closed) = oneshot::channel();
+    fixture
+        .actor
+        .apply_terminal_command_during_drain(super::Command::CloseEchoStream {
+            key: fixture.key.clone(),
+            stream_id: fixture.stream_id,
+            operation_id: fixture.operation_id.clone(),
+            cause: None,
+            peer_admission: PeerAdmissionAtClose::LiveOrLocal,
+            response,
+        });
+    assert!(closed.await.expect("drain close answered"));
+    assert_eq!(fixture.frames(), [FrameKind::Fin]);
+    assert_eq!(fixture.stream().clean_close, CleanCloseRefresh::Withdrawn);
+
+    let mut fixture = Fixture::new("guard").await;
+    fixture.write(b"the last record");
+    fixture
+        .actor
+        .handle_terminal_cleanup(super::TerminalCleanup::EchoStream {
+            key: fixture.key.clone(),
+            stream_id: fixture.stream_id,
+            operation_id: fixture.operation_id.clone(),
+            cause: None,
+            peer_admission: PeerAdmissionAtClose::Cancelled,
+        })
+        .await;
+    assert_eq!(fixture.frames(), [FrameKind::Fin]);
+    assert_eq!(fixture.stream().clean_close, CleanCloseRefresh::Withdrawn);
+    fixture.challenge("refresh");
+    assert_eq!(
+        fixture.refused(),
+        [(
+            "refresh".to_owned(),
+            AUTHORIZATION_INVALIDATED_STREAM_CLOSED.to_owned()
+        )]
+    );
+
+    // The control: the same cleanup with a live admission is a consumer
+    // that went away, and keeps the offer.
+    let mut fixture = Fixture::new("guard-live").await;
+    fixture.write(b"the last record");
+    fixture
+        .actor
+        .handle_terminal_cleanup(super::TerminalCleanup::EchoStream {
+            key: fixture.key.clone(),
+            stream_id: fixture.stream_id,
+            operation_id: fixture.operation_id.clone(),
+            cause: None,
+            peer_admission: PeerAdmissionAtClose::LiveOrLocal,
+        })
+        .await;
+    assert_eq!(fixture.frames(), [FrameKind::Fin]);
+    assert_eq!(fixture.stream().clean_close, CleanCloseRefresh::Offered);
+}
+
+/// An `http-forward/1` or filesystem stream is never offered.  Today its
+/// close before completion is a RESET, which already ends the offer; this
+/// pins the stream-kind guard itself by presenting a confirmed raw stream
+/// whose close is a FIN.
+#[tokio::test]
+async fn e1_27_a_raw_stream_is_never_offered() {
+    let mut fixture = Fixture::new("raw").await;
+    let mut grant = fixture.grant.clone();
+    grant
+        .permissions
+        .operations
+        .insert(crate::FS_SESSION_OPERATION.to_owned());
+    let (open_tx, open_rx) = oneshot::channel();
+    fixture.actor.open_consumer_stream(
+        AuthenticatedConsumer {
+            tenant_id: fixture.key.tenant_id,
+            principal_id: grant.principal_id,
+        },
+        fixture.key.device_id,
+        fixture.service_id,
+        grant.clone(),
+        Utc::now() + Duration::minutes(5),
+        None,
+        StreamAdmissionReply::Fs {
+            response: open_tx,
+            capabilities: "read,list".into(),
+        },
+    );
+    let registration = open_rx.await.expect("reply").expect("filesystem admitted");
+    let stream_id = registration.base.stream_id;
+    let operation_id = registration.base.operation_id.clone();
+    drop(fixture.control());
+    {
+        let stream = fixture
+            .actor
+            .sessions
+            .get_mut(&fixture.key.scope())
+            .expect("session")
+            .streams
+            .get_mut(&stream_id)
+            .expect("stream");
+        assert!(stream.http.is_some(), "a raw stream");
+        stream
+            .admission
+            .apply(crate::actor::AdmissionEvent::Admitted);
+        stream.authorized_until = Some(Instant::now() + StdDuration::from_secs(60));
+        // Both directions finished, so its close is a FIN and only the
+        // stream kind is left to end the offer.
+        let http = stream.http.as_mut().expect("raw state");
+        http.accept_fin();
+        http.mark_local_fin();
+        assert!(http.completed());
+    }
+    assert!(
+        fixture
+            .actor
+            .close_echo_stream(&fixture.key.clone(), stream_id, &operation_id)
+    );
+    let stream = &fixture.actor.sessions[&fixture.key.scope()].streams[&stream_id];
+    assert!(stream.terminal);
+    assert_eq!(stream.clean_close, CleanCloseRefresh::Withdrawn);
+    assert_eq!(stream.authorization_failure_code, None);
+
+    let challenge = AuthorizationChallenge::new(
+        "message-raw",
+        fixture.key.session_id.clone(),
+        fixture.key.epoch,
+        stream_id,
+        "raw",
+        "nonce-raw",
+        fixture.service_id.to_string(),
+        wire::permission_digest(&grant, &fixture.service_id.to_string()),
+        grant.revision,
+    );
+    fixture
+        .actor
+        .begin_device_challenge(fixture.key.clone(), challenge);
+    let refused: Vec<_> = fixture
+        .control()
+        .into_iter()
+        .filter_map(|message| match message {
+            ControlMessage::AuthorizationInvalidated(invalidated) => {
+                Some((invalidated.stream_id, invalidated.reason))
+            }
+            ControlMessage::AuthorizationConfirmed(confirmed) => {
+                panic!("a raw stream was confirmed: {confirmed:?}")
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        refused,
+        [(
+            stream_id,
+            AUTHORIZATION_INVALIDATED_STREAM_CLOSED.to_owned()
+        )]
+    );
+}
+
+/// The cleanup guard of a forwarded stream reads its admission edge when it
+/// fires: an edge cancelled for a reason other than expired trust leaves
+/// the cause unclassified, as before, and still reports the lost admission.
+#[tokio::test]
+async fn e1_27_the_cleanup_guard_reports_a_cancelled_admission() {
+    for cancelled in [true, false] {
+        let fixture = Fixture::new("guard-edge").await;
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_QUEUE_CAPACITY);
+        let dispatcher = super::TerminalCleanupDispatcher::new(cleanup_tx);
+        let token = tokio_util::sync::CancellationToken::new();
+        let admission = super::PeerAdmissionCancellation::from_token_with_deadline(
+            token.clone(),
+            Instant::now() + StdDuration::from_secs(60),
+        );
+        if cancelled {
+            token.cancel();
+        }
+        drop(dispatcher.guard_with_admission(
+            super::TerminalCleanup::EchoStream {
+                key: fixture.key.clone(),
+                stream_id: fixture.stream_id,
+                operation_id: fixture.operation_id.clone(),
+                cause: None,
+                peer_admission: PeerAdmissionAtClose::LiveOrLocal,
+            },
+            Some(admission),
+        ));
+        assert_eq!(
+            cleanup_rx
+                .try_recv()
+                .expect("the guard enqueued its cleanup"),
+            super::TerminalCleanup::EchoStream {
+                key: fixture.key.clone(),
+                stream_id: fixture.stream_id,
+                operation_id: fixture.operation_id.clone(),
+                cause: None,
+                peer_admission: if cancelled {
+                    PeerAdmissionAtClose::Cancelled
+                } else {
+                    PeerAdmissionAtClose::LiveOrLocal
+                },
+            },
+            "cancelled={cancelled}"
+        );
+    }
 }
