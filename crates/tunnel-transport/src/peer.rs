@@ -1091,19 +1091,27 @@ struct IdleMark {
 }
 
 impl ConnectionIdleEviction {
-    /// How often a connection that is in use, or was used since it was last
-    /// looked at, is sampled.  A connection first seen unused is next looked
-    /// at exactly one idle timeout later, so eviction happens between one and
-    /// one and a quarter idle timeouts after the last use, never earlier.
+    /// How often the connection is sampled.  A use is therefore noticed
+    /// within one interval, and eviction happens between one and one and a
+    /// quarter idle timeouts after the last use, never earlier.
     fn sample_interval(&self) -> Duration {
         std::cmp::max(self.idle_timeout / 4, Duration::from_millis(1))
     }
 
-    /// When to look at the connection next.
+    /// When to look at the connection next: one sample interval on, or the
+    /// instant an unused connection's idle timeout ends if that is sooner.
+    ///
+    /// It keeps sampling while a connection is marked unused.  Sleeping
+    /// straight through to the end of the idle timeout would notice a use
+    /// made in between only then, and restart the idle period from that
+    /// late sample: eviction up to two idle timeouts after the last use.
     fn next_sample(&self, mark: Option<IdleMark>, now: Instant) -> Instant {
+        let periodic = now + self.sample_interval();
         match mark {
-            Some(mark) => std::cmp::max(mark.since + self.idle_timeout, now),
-            None => now + self.sample_interval(),
+            Some(mark) => {
+                std::cmp::max(std::cmp::min(mark.since + self.idle_timeout, periodic), now)
+            }
+            None => periodic,
         }
     }
 
@@ -5840,6 +5848,44 @@ mod tests {
             max_streams: 4,
             idle_timeout,
             phase: watch::Sender::new(ClientConnectionPhase::Live),
+        }
+    }
+
+    /// A use made early in an idle period is noticed at the next sample,
+    /// not at the end of the period: the connection is evicted between one
+    /// and one and a quarter idle timeouts after its last use, wherever in
+    /// the sampling schedule that use fell.
+    #[tokio::test]
+    async fn idle_eviction_follows_the_last_use_by_at_most_a_quarter_more() {
+        let idle = Duration::from_secs(60);
+        for tenths in 0..=30_u32 {
+            let eviction = idle_eviction_fixture(idle);
+            let start = Instant::now();
+            let last_use = start + idle * tenths / 10 + Duration::from_millis(1);
+            let mut used = false;
+            let mut mark = None;
+            let mut now = start;
+            let claimed_at = loop {
+                if !used && now >= last_use {
+                    assert!(record_connection_use(&eviction.uses));
+                    used = true;
+                }
+                if eviction.claim_if_idle(&mut mark, now) {
+                    break now;
+                }
+                let next = eviction.next_sample(mark, now);
+                assert!(next > now, "the sampling schedule stalled");
+                // A use between two samples happens before the later one.
+                now = next;
+                assert!(now < start + idle * 10, "never evicted");
+            };
+            if used {
+                let after = claimed_at.duration_since(last_use);
+                assert!(
+                    after >= idle - Duration::from_millis(1) && after <= idle * 5 / 4,
+                    "use at {tenths}/10 idle: evicted {after:?} after the last use"
+                );
+            }
         }
     }
 
