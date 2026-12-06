@@ -19522,6 +19522,13 @@ async fn join_relay_task<E: std::fmt::Display>(
 pub struct RunningRelay {
     pub(crate) handle: RelayHandle,
     cancel: CancellationToken,
+    /// Closes the two public listening sockets without ending the serving
+    /// of accepted connections (E1-33).  Cancelled first in `shutdown`, so
+    /// no new device or consumer connection is accepted while the actor is
+    /// still to dequeue its shutdown command; `cancel` stays live until the
+    /// actor has closed its sessions and the departure is announced.  An
+    /// embedded relay has no listener: its host stops accepting.
+    stop_accepting: CancellationToken,
     consumer_task: JoinHandle<Result<(), tunnel_transport::TransportError>>,
     device_task: JoinHandle<Result<(), tunnel_transport::TransportError>>,
     peer_task: Option<JoinHandle<Result<(), PeerTransportError>>>,
@@ -19855,6 +19862,13 @@ impl RunningRelay {
         }
         let deadline = tokio::time::Instant::now() + RUNNING_RELAY_SHUTDOWN_TIMEOUT;
         let mut first_error = None;
+
+        // E1-33: close the public listening sockets now.  The shared token
+        // stays live until the actor answers (below), and the actor answers
+        // only once it has dequeued the shutdown command; without this the
+        // listeners went on accepting new device and consumer connections
+        // for that long.  Accepted connections are still served.
+        self.stop_accepting.cancel();
 
         // Ask the actor to shut down *before* cancelling the shared token.
         // Cancelling first tears the device listener down while a session's
@@ -20308,6 +20322,7 @@ impl Relay {
             listener_options.device_control_attach_barrier.clone(),
             device_key_proof,
         )?;
+        let stop_accepting = CancellationToken::new();
         let (consumer_task, device_task, embedded) = match listeners {
             PublicListeners::Sockets {
                 consumer_listener,
@@ -20319,8 +20334,10 @@ impl Relay {
                 let device_cancel = cancel.child_token();
                 let mut consumer_socket_options = listener_options.consumer;
                 consumer_socket_options.listener.get_or_insert("consumer");
+                consumer_socket_options.stop_accepting = Some(stop_accepting.clone());
                 let mut device_socket_options = listener_options.device;
                 device_socket_options.listener.get_or_insert("device");
+                device_socket_options.stop_accepting = Some(stop_accepting.clone());
                 let consumer_task = spawn_transport_listener(cancel.clone(), async move {
                     tunnel_transport::serve_with_socket_options(
                         consumer_listener,
@@ -20376,6 +20393,7 @@ impl Relay {
         Ok(RunningRelay {
             handle,
             cancel,
+            stop_accepting,
             consumer_task,
             device_task,
             peer_task,

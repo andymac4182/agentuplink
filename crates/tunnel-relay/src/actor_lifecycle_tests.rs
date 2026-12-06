@@ -431,6 +431,7 @@ async fn dropping_running_relay_stops_actor_and_maintenance_sender() {
     let running = RunningRelay {
         handle,
         cancel: cancel.clone(),
+        stop_accepting: CancellationToken::new(),
         consumer_task: listener_until_cancel(cancel.clone(), Arc::clone(&listeners_finished)),
         device_task: listener_until_cancel(cancel.clone(), Arc::clone(&listeners_finished)),
         peer_task: None,
@@ -504,6 +505,7 @@ async fn shutdown_joins_siblings_after_first_listener_error() {
     let running = RunningRelay {
         handle: test_handle(),
         cancel: CancellationToken::new(),
+        stop_accepting: CancellationToken::new(),
         consumer_task: consumer_error,
         device_task,
         peer_task: Some(peer_task),
@@ -1549,6 +1551,152 @@ async fn e1_33_departure_is_announced_only_after_a_complete_owner_release() {
         &Ok(Err(RelayError::Shutdown)),
         false
     ));
+}
+
+/// E1-33 review: a relay that stops because something in it *failed* never
+/// announces a departure.  The announced cases are the ones the table above
+/// covers (an explicit stop, or a cancellation the actor answered by running
+/// `close_all` to a complete owner release, which is how a listener failure
+/// or a cleanup overflow stops the relay).  An actor that ended without
+/// running `close_all` (a panic, modelled here by aborting its task, which
+/// is also what an expired shutdown deadline does) answers a typed error
+/// with no complete release recorded, and the peers then wait for the
+/// beacon to lapse.  NOT COVERED: a real panic inside the actor loop, and a
+/// maintenance task that fails on its own (no test can make either happen
+/// without a fault hook); both reach the same `shutdown_result` branch.
+#[tokio::test]
+async fn e1_33_an_actor_that_ended_without_close_all_announces_no_departure() {
+    // The actor ends as a panic ends it, with sessions live.
+    let catalog = HeldCatalog::new();
+    let handle = test_handle_with_catalog(
+        CancellationToken::new(),
+        Arc::new(catalog.clone()),
+        Duration::from_secs(30),
+    );
+    let (_tenant_id, _device_ids, registrations) =
+        register_live_sessions(&handle, &catalog, 2).await;
+    handle.abort_actor_task().await;
+    let answer = timeout(Duration::from_secs(5), handle.shutdown()).await;
+    assert!(
+        matches!(&answer, Ok(Err(RelayError::Transport(_)))),
+        "control: an aborted actor answers a typed failure: {answer:?}"
+    );
+    assert!(
+        !handle.owner_release_complete(),
+        "an actor that never ran close_all recorded a complete release"
+    );
+    assert!(!super::departure_may_be_published(
+        &answer,
+        handle.owner_release_complete()
+    ));
+    drop(registrations);
+}
+
+/// E1-33 review: a graceful stop closes the public listening sockets before
+/// it waits for the actor.  One poll of `shutdown` runs it up to its first
+/// wait, which is the actor's answer; on this single-threaded runtime the
+/// actor has not run yet, so nothing but `shutdown` itself can have
+/// cancelled anything.  Stop-accepting is already cancelled and the shared
+/// token, which the departure publication and every accepted connection
+/// depend on, is not.
+#[tokio::test]
+async fn e1_33_shutdown_stops_accepting_before_the_actor_is_asked() {
+    let cancel = CancellationToken::new();
+    let stop_accepting = CancellationToken::new();
+    let finished = Arc::new(AtomicUsize::new(0));
+    let running = RunningRelay {
+        handle: test_handle_with_cancel(cancel.clone()),
+        cancel: cancel.clone(),
+        stop_accepting: stop_accepting.clone(),
+        consumer_task: listener_until_cancel(cancel.clone(), Arc::clone(&finished)),
+        device_task: listener_until_cancel(cancel.clone(), Arc::clone(&finished)),
+        peer_task: None,
+        peer_runtime: None,
+        peer_diagnostics: None,
+        peer_planned_cancel: None,
+        readiness: crate::health::ReadinessChecks::default(),
+        consumer_addr: "127.0.0.1:0".parse().expect("consumer address"),
+        device_addr: "127.0.0.1:0".parse().expect("device address"),
+        embedded: None,
+    };
+    let mut shutdown = std::pin::pin!(running.shutdown());
+    assert!(
+        futures_util::poll!(shutdown.as_mut()).is_pending(),
+        "control: shutdown waits for the actor"
+    );
+    assert!(
+        stop_accepting.is_cancelled(),
+        "shutdown waited for the actor with the public listeners still accepting"
+    );
+    assert!(
+        !cancel.is_cancelled(),
+        "shutdown cancelled the shared token before the actor answered"
+    );
+    timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("shutdown deadline")
+        .expect("clean shutdown");
+    assert!(cancel.is_cancelled());
+}
+
+/// E1-33 review: the stop-accepting token reaches both real public
+/// listeners.  Cancelling it alone closes the two listening sockets (the
+/// operating system refuses a new connection) while the relay runs on: the
+/// shared token is live and the actor still answers.
+#[tokio::test]
+async fn e1_33_stop_accepting_closes_both_public_listening_sockets() {
+    let consumer_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind consumer listener");
+    let device_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind device listener");
+    let consumer_addr = consumer_listener.local_addr().expect("consumer address");
+    let device_addr = device_listener.local_addr().expect("device address");
+    let tls = test_server_config();
+    let running = Relay::start(
+        RelayOptions::new(test_oidc()),
+        Arc::new(MemoryCatalog::new()),
+        consumer_listener,
+        device_listener,
+        tls.clone(),
+        tls,
+    )
+    .await
+    .expect("start relay");
+    for address in [consumer_addr, device_addr] {
+        TcpStream::connect(address)
+            .await
+            .expect("control: the listener accepts before the stop");
+    }
+
+    running.stop_accepting.cancel();
+    for (role, address) in [("consumer", consumer_addr), ("device", device_addr)] {
+        // A connection that reached the listen backlog as the socket closed
+        // is reset; from then on the operating system refuses.
+        timeout(Duration::from_secs(2), async {
+            loop {
+                match TcpStream::connect(address).await {
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                    _ => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the {role} listening socket was open after stop-accepting"));
+    }
+    assert!(
+        !running.cancel.is_cancelled(),
+        "stop-accepting cancelled the relay"
+    );
+    assert!(
+        !running.consumer_task.is_finished() && !running.device_task.is_finished(),
+        "a listener task ended on stop-accepting; the relay treats that as a failure"
+    );
+    timeout(Duration::from_secs(5), running.shutdown())
+        .await
+        .expect("shutdown deadline")
+        .expect("clean shutdown after stop-accepting");
 }
 
 /// **Red first (task row M6-C189 (2)).** The cleanup worker wakes the actor
