@@ -578,10 +578,47 @@ impl DataSocketLog {
             }
             match tokio::time::timeout_at(deadline, self.seen.recv()).await {
                 Ok(Some(seen)) => self.record(seen),
-                Ok(None) => panic!("{what}: the tap closed"),
-                Err(_) => panic!("{what}: not seen within {budget:?}"),
+                Ok(None) => panic!("{what}: the tap closed\n{}", self.dump()),
+                Err(_) => panic!("{what}: not seen within {budget:?}\n{}", self.dump()),
             }
         }
+    }
+
+    /// The whole log in order, one frame a line, with the cursor marked:
+    /// direction, kind, stream, sequence and acknowledgement.  No payload.
+    fn dump(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = format!(
+            "data socket log: {} frames, cursor {}, attachments {}, connection {:?}\n",
+            self.log.len(),
+            self.cursor,
+            self.attachments,
+            self.connection
+        );
+        for (index, (from_device, wire)) in self.log.iter().enumerate() {
+            let direction = if *from_device {
+                "device->relay"
+            } else {
+                "relay->device"
+            };
+            let _ = match wire {
+                DataWire::Ping => writeln!(out, "  [{index}] {direction} Ping"),
+                DataWire::Pong => writeln!(out, "  [{index}] {direction} Pong"),
+                DataWire::Frame(frame) => writeln!(
+                    out,
+                    "  [{index}] {direction} {:?} stream={:?} sequence={} ack={} payload_len={}",
+                    frame.kind,
+                    frame.stream_id,
+                    frame.sequence,
+                    frame.ack,
+                    frame.payload.len()
+                ),
+            };
+            if index + 1 == self.cursor {
+                let _ = writeln!(out, "  ---- cursor ----");
+            }
+        }
+        out
     }
 
     fn frame(&self, index: usize) -> &Frame {
