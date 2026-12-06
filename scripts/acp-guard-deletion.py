@@ -937,20 +937,44 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
         False,
     ),
     (
-        # **Two edits since the lock-removal refactor (56c5e6a6), and each one
-        # alone is measured green.**  The synchronous group kill used to live
-        # in `ChildHandle::drop` only.  The refactor gave the supervising task
-        # a `ReapGuard` whose own `Drop` signals the group when the task is
-        # dropped instead of run -- it has to, because it then publishes
-        # `Reaped` and the handle skips its signal once the phase says exited.
-        # So "the group is killed from a `Drop`, with no task polled" is now
-        # held in two places, one per drop order, and the teardown the witness
-        # performs reaches both: with only the handle's kill deleted the
-        # witness stayed green, with only the guard's it stayed green, and
-        # with both it went red (measured on `embed-wk-g`).  Deleting one and
-        # reporting its green would be a stale case; this defeats the rule the
-        # case names wherever it now lives.  Each half on its own is the two
-        # cases after this one (task row E1-22).
+        # **Two edits since the lock-removal refactor (56c5e6a6): this case
+        # needs both, because only with both is its witness red in every drop
+        # order.**  The
+        # synchronous group kill used to live in `ChildHandle::drop` only.  The
+        # refactor gave the supervising task a `ReapGuard` whose own `Drop`
+        # signals the group when the task is dropped instead of run -- it has
+        # to, because it then publishes `Reaped` and the handle skips its
+        # signal once the phase says exited.  So "the group is killed from a
+        # `Drop`, with no task polled" is now held in two places, one per drop
+        # order, and the teardown the witness performs drops both in an order
+        # the runtime chooses.
+        #
+        # Measured on `e1-29-34-32-diagnosis` (task row E1-32), witness
+        # `a_runtime_torn_down_with_no_sentinel_still_kills_the_group`:
+        #
+        # * only the handle's kill deleted: green 10 of 10.  The guard signals
+        #   whenever the leader is unreaped, whichever is dropped first.
+        # * only the guard's kill deleted: red 19 of 22, green 3 of 22.  It is
+        #   **not deterministic**.  Read from the code, not instrumented: it
+        #   is red when the supervising task is dropped before the task
+        #   holding the handle (the guard publishes `Reaped` unsignalled and
+        #   the handle then skips its own signal) and green when the handle
+        #   goes first.  E1-16 recorded this edit as green and E1-22 as red;
+        #   each saw one outcome.  A single run of it is not evidence either
+        #   way, and this case must not be reduced to it.
+        # * both deleted (this case): red 10 of 10.
+        #
+        # Each half on its own is the two cases after this one (task row
+        # E1-22), whose witnesses hold the other half out of reach and do not
+        # depend on drop order: the guard's half was red 22 of 22 on its own
+        # witness in the same runs.
+        #
+        # Under the guard-only edit `a_runtime_torn_down_without_draining_
+        # still_kills_the_group` was green 22 of 22 with a `tunnel-deadman`
+        # executable beside the test binary and red 8 of 8 without one: this
+        # suite builds no sentinel (it has no `build`, see M3-19), so that
+        # test's colour under a mutation depends on what is lying in the
+        # target directory.  It is no case's witness in this suite.
         "the child handle kills the group synchronously, not only from a task",
         [
             (
