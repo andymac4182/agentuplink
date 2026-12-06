@@ -984,10 +984,18 @@ impl AuthorizationConfirmed {
 }
 
 /// The [`AuthorizationInvalidated::reason`] the relay gives a challenge whose
-/// stream it has already ended: the challenge can never be confirmed, and the
-/// relay's own terminal frame for the stream is on the data socket (or is
-/// held behind a rotation freeze).  Nothing was revoked.  The two travel on
-/// different sockets, so the connector may take either first.
+/// stream it has already ended and will not read the catalog for: the
+/// challenge can never be confirmed, and the relay's own terminal frame for
+/// the stream is on the data socket (or is held behind a rotation freeze).
+/// Nothing was revoked.  The two travel on different sockets, so the
+/// connector may take either first.
+///
+/// A record stream the relay ended with its own clean FIN does not get this
+/// answer while the connector may still hold frames behind the challenge: it
+/// is answered on its merits, confirmed or refused with the reason an open
+/// stream's refresh would carry (task row E1-27; docs/cluster.md, "A refresh
+/// for a stream the owner has already ended").  This reason is diagnostic and
+/// never unlocks dispatch.
 pub const AUTHORIZATION_INVALIDATED_STREAM_CLOSED: &str = "stream closed";
 
 /// AUTHORIZATION_INVALIDATED expires a previously confirmed grant snapshot.

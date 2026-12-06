@@ -78,6 +78,8 @@ use uuid::Uuid;
 mod c11_diagnostics;
 mod concurrent_load;
 #[cfg(test)]
+mod e1_27_forwarded_clean_close;
+#[cfg(test)]
 mod forwarded_control_liveness;
 mod i08_goaway_rotation;
 mod i08_synthetic_rotation;

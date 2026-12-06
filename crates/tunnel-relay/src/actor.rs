@@ -89,6 +89,11 @@ use unary_exchange::{UnaryConnector, UnaryConnectorEvent, UnaryEvent, UnaryExcha
 mod stream_admission;
 use stream_admission::{AdmissionEvent, StreamAdmission};
 
+#[path = "actor_clean_close_state.rs"]
+mod clean_close;
+pub(crate) use clean_close::PeerAdmissionAtClose;
+use clean_close::{CleanCloseEvent, CleanCloseFacts, CleanCloseRefresh};
+
 #[path = "actor_session_state.rs"]
 mod session_state;
 use session_state::{FailClosedDeadline, LeaseEvent, LeaseMaintenance};
@@ -124,6 +129,8 @@ const CHALLENGE_MISMATCH_REASON: &str = "challenge mismatch";
 /// code like every other reason outside `authorization_failure_code`.
 /// The connector reads this exact reason: with it, a refused refresh waits
 /// for the relay's terminal frame instead of resetting the stream.
+/// A record stream the relay ended with its own clean FIN is not answered
+/// with it while its refresh is still evaluated; see [`CleanCloseRefresh`].
 const TERMINAL_STREAM_CHALLENGE_REASON: &str =
     tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED;
 /// How long before its Redis lease expiry an owner stops relying on it.
@@ -2088,6 +2095,9 @@ enum TerminalCleanup {
         /// stream whose handler was dropped at the membership cancellation
         /// edge still records its typed expiry cause on the stream latch.
         cause: Option<StreamTerminalCause>,
+        /// Whether the forwarding peer's admission was cancelled when the
+        /// guard fired (E1-27: such a stream is never offered a refresh).
+        peer_admission: PeerAdmissionAtClose,
     },
 }
 
@@ -2181,18 +2191,35 @@ impl TerminalCleanupGuard {
 impl Drop for TerminalCleanupGuard {
     fn drop(&mut self) {
         if let Some(mut cleanup) = self.cleanup.take() {
-            if let TerminalCleanup::EchoStream { cause, .. } = &mut cleanup
-                && cause.is_none()
-                && self
-                    .admission
-                    .as_ref()
-                    .is_some_and(PeerAdmissionCancellation::trust_expired)
+            if let TerminalCleanup::EchoStream {
+                cause,
+                peer_admission,
+                ..
+            } = &mut cleanup
             {
-                *cause = Some(StreamTerminalCause::PeerMembershipExpired);
+                // Read from the edge itself at drop time, like the cause.
+                if self.admission.as_ref().is_some_and(peer_admission_lost) {
+                    *peer_admission = PeerAdmissionAtClose::Cancelled;
+                }
+                if cause.is_none()
+                    && self
+                        .admission
+                        .as_ref()
+                        .is_some_and(PeerAdmissionCancellation::trust_expired)
+                {
+                    *cause = Some(StreamTerminalCause::PeerMembershipExpired);
+                }
             }
             self.dispatcher.enqueue(cleanup);
         }
     }
+}
+
+/// Whether a forwarded stream's peer admission is no longer live: its token
+/// is cancelled, a reason is latched ahead of the cancel, or its signed
+/// trust deadline has passed.  Positive evidence read from the edge.
+pub(crate) fn peer_admission_lost(admission: &PeerAdmissionCancellation) -> bool {
+    admission.is_cancelled() || admission.reason().is_some() || admission.trust_expired()
 }
 
 async fn release_owner_bounded(catalog: &SharedCatalog, owner: &OwnerToken) {
@@ -3484,6 +3511,10 @@ struct M2Stream {
     /// terminal FIN. This debt is separate from owner FORGET queue debt so an
     /// unrelated successful FORGET cannot clear its fail-closed deadline.
     terminal_fin_failure: bool,
+    /// Whether an authorization refresh is still evaluated on its merits now
+    /// that the relay has ended this stream (see [`CleanCloseRefresh`], task
+    /// row E1-27).  It never decides the answer.
+    clean_close: CleanCloseRefresh,
     /// Admission of this exact OPEN (see [`StreamAdmission`]).
     ///
     /// The OPEN is pending only until the connector acknowledges it.  A later
@@ -4059,6 +4090,7 @@ enum Command {
         stream_id: u64,
         operation_id: String,
         cause: Option<StreamTerminalCause>,
+        peer_admission: PeerAdmissionAtClose,
         response: oneshot::Sender<bool>,
     },
     OpenHttpStream {
@@ -4579,6 +4611,7 @@ impl RelayHandle {
                 stream_id,
                 operation_id,
                 cause: None,
+                peer_admission: PeerAdmissionAtClose::LiveOrLocal,
             },
             admission,
         )
@@ -4981,6 +5014,27 @@ impl RelayHandle {
         operation_id: String,
         cause: Option<StreamTerminalCause>,
     ) -> bool {
+        self.close_forwarded_echo_stream(
+            key,
+            stream_id,
+            operation_id,
+            cause,
+            PeerAdmissionAtClose::LiveOrLocal,
+        )
+        .await
+    }
+
+    /// [`Self::close_echo_stream_with_cause`] for the owner side of a
+    /// forwarded stream, which also says whether the forwarding peer's
+    /// admission was still live at its exit.
+    pub(crate) async fn close_forwarded_echo_stream(
+        &self,
+        key: SessionKey,
+        stream_id: u64,
+        operation_id: String,
+        cause: Option<StreamTerminalCause>,
+        peer_admission: PeerAdmissionAtClose,
+    ) -> bool {
         let (response, receiver) = oneshot::channel();
         if self
             .tx
@@ -4989,6 +5043,7 @@ impl RelayHandle {
                 stream_id,
                 operation_id,
                 cause,
+                peer_admission,
                 response,
             })
             .await
@@ -5707,8 +5762,15 @@ impl RelayActor {
                 stream_id,
                 operation_id,
                 cause,
+                peer_admission,
             } => {
-                let _ = self.close_echo_stream_with_cause(&key, stream_id, &operation_id, cause);
+                let _ = self.close_echo_stream_from(
+                    &key,
+                    stream_id,
+                    &operation_id,
+                    cause,
+                    peer_admission,
+                );
             }
         }
     }
@@ -5879,10 +5941,16 @@ impl RelayActor {
                 stream_id,
                 operation_id,
                 cause,
+                peer_admission,
                 response,
             } => {
-                let closed =
-                    self.close_echo_stream_with_cause(&key, stream_id, &operation_id, cause);
+                let closed = self.close_echo_stream_from(
+                    &key,
+                    stream_id,
+                    &operation_id,
+                    cause,
+                    peer_admission,
+                );
                 // M3-31: the close is often the event that makes the stream's
                 // STREAM_FORGET provable (its FIN and ACK proofs arrived while
                 // the exchange task was still finishing).  Publish it now
@@ -7807,6 +7875,7 @@ impl RelayActor {
                 terminal: false,
                 pending_terminal: None,
                 terminal_fin_failure: false,
+                clean_close: CleanCloseRefresh::Open,
                 admission: StreamAdmission::OpenPending,
                 credit_held: false,
                 closed: closed.clone(),
@@ -8831,6 +8900,13 @@ impl RelayActor {
                 && let Some(stream) = session.streams.get_mut(&stream_id)
             {
                 stream.terminal_fin_failure = true;
+                // E1-27: a FIN held behind a rotation freeze was offered at
+                // the close; now that the carrier refused it, it is an
+                // unpublished FIN.  A refresh confirmed here would have the
+                // connector dispatch what it holds and then wait for a FIN
+                // that may never come.  The withdrawal is final even if the
+                // retry later publishes the FIN.
+                stream.clean_close.apply(CleanCloseEvent::EndedOtherwise);
             }
             self.arm_terminal_fin_failure_deadline(key);
         }
@@ -9435,6 +9511,27 @@ impl RelayActor {
         operation_id: &str,
         cause: Option<StreamTerminalCause>,
     ) -> bool {
+        self.close_echo_stream_from(
+            key,
+            stream_id,
+            operation_id,
+            cause,
+            PeerAdmissionAtClose::LiveOrLocal,
+        )
+    }
+
+    /// Close one consumer stream.  `cause` is the typed first cause the
+    /// caller proved, and `peer_admission` what a forwarded stream's owner
+    /// handler knew of its ingress's admission; both also decide whether the
+    /// stream keeps answering a refresh (see [`CleanCloseFacts`]).
+    fn close_echo_stream_from(
+        &mut self,
+        key: &SessionKey,
+        stream_id: u64,
+        operation_id: &str,
+        cause: Option<StreamTerminalCause>,
+        peer_admission: PeerAdmissionAtClose,
+    ) -> bool {
         // A consumer can disappear while its OPEN is still pending admission:
         // the public handler was dropped before the 101, the socket closed
         // before OPENED, or the unclaimed lease expired.  No sequenced frame
@@ -9647,6 +9744,36 @@ impl RelayActor {
                 if !fin_queued {
                     stream.terminal_fin_failure = true;
                 }
+                // E1-27: only a record stream ended by the relay's own FIN --
+                // on the wire, or held behind a rotation freeze -- whose
+                // authorization was confirmed at least once and has no
+                // failure recorded keeps answering a refresh on its merits,
+                // and only when the close is a consumer's: not one caused by
+                // lost peer trust, a drain or another relay-side cause.  A
+                // RESET, an unpublished FIN, an expired token (recorded just
+                // above as `AUTHORIZATION_EXPIRED`), a stream that was never
+                // confirmed (the relay dispatched nothing on it, so the
+                // connector holds no record) and every HTTP stream end the
+                // offer here.  The cause is the same one the terminal event
+                // below records.
+                let close_site_cause = if queue_exhausted {
+                    Some(StreamTerminalCause::QueueExhausted)
+                } else if credit_held {
+                    Some(StreamTerminalCause::DelayedCredit)
+                } else {
+                    None
+                };
+                stream.clean_close.apply(
+                    CleanCloseFacts {
+                        relay_fin_published: fin_queued && matches!(close_terminal, Terminal::Fin),
+                        record_stream: stream.http.is_none(),
+                        confirmed_once: stream.authorized_until.is_some(),
+                        authorization_failed: stream.authorization_failure_code.is_some(),
+                        cause: cause.or(close_site_cause),
+                        peer_admission,
+                    }
+                    .event(),
+                );
                 Self::release_echo_stream_state(stream, &queue_budget, false);
                 // A terminal still deferred behind a rotation freeze is
                 // recorded when it is reclaimed, so the record carries the
@@ -14209,6 +14336,11 @@ impl RelayActor {
             /// stream while it waits for an answer, so it is refused with the
             /// exact typed invalidation instead of being dropped.
             TerminalStream,
+            /// The challenge names a stream the relay ended with its own
+            /// clean FIN (E1-27) and does not match its frozen identity.  It
+            /// is refused like any mismatch, but with no stream-state change:
+            /// the FIN was published normally and owes no FIN debt.
+            CleanlyClosedStream,
         }
         let mut mismatched = None;
         // A challenge proves the connector admitted a unary echo's OPEN.  An
@@ -14279,14 +14411,24 @@ impl RelayActor {
             let identity_mismatch = challenge.permission_digest != expected_digest
                 || challenge.grant_revision != stream.grant.revision
                 || challenge.service_id != stream.service_id.to_string();
-            if stream.terminal {
+            // E1-27: a stream the relay ended with its own clean FIN still
+            // has its refresh evaluated on its merits, by the same read and
+            // the same checks as an open stream; see `CleanCloseRefresh`.
+            let cleanly_closed = stream.terminal && stream.clean_close.offered();
+            if stream.terminal && !cleanly_closed {
                 mismatched = Some(MismatchedChallenge::TerminalStream);
+                None
+            } else if identity_mismatch && cleanly_closed {
+                stream.clean_close.apply(CleanCloseEvent::RefreshRefused);
+                mismatched = Some(MismatchedChallenge::CleanlyClosedStream);
                 None
             } else if identity_mismatch {
                 mismatched = Some(MismatchedChallenge::Stream);
                 None
             } else {
-                stream.admission.apply(AdmissionEvent::Admitted);
+                if !cleanly_closed {
+                    stream.admission.apply(AdmissionEvent::Admitted);
+                }
                 stream.authorization_in_flight = true;
                 stream.authorization_started_at_ms = Some(authorization_started_at_ms);
                 stream.authorization_deadline_ms = Some(authorization_deadline_ms);
@@ -14328,6 +14470,13 @@ impl RelayActor {
                         &key,
                         &challenge,
                         TERMINAL_STREAM_CHALLENGE_REASON,
+                    );
+                }
+                Some(MismatchedChallenge::CleanlyClosedStream) => {
+                    self.answer_terminal_stream_challenge(
+                        &key,
+                        &challenge,
+                        CHALLENGE_MISMATCH_REASON,
                     );
                 }
                 None => {}
@@ -14812,12 +14961,19 @@ impl RelayActor {
         challenge: DeviceChallenge,
         result: ChallengeAuthorizationResult,
     ) {
-        let Some((grant, consumer_expires_at, challenge_id)) = self
+        // E1-27: a stream the relay ended with its own clean FIN while this
+        // read was outstanding (or before the challenge arrived) is still
+        // answered on its merits.  Everything below -- the owner fence, the
+        // device identity, the grant revision and digest, every expiry bound
+        // -- runs unchanged for it; only the answer's delivery differs,
+        // because a terminal stream has no relay stream state left to change
+        // (`refuse_stream_challenge`, and the confirmation further down).
+        let Some((grant, consumer_expires_at, challenge_id, cleanly_closed)) = self
             .session_for(&key)
             .and_then(|session| session.streams.get(&challenge.stream_id))
             .filter(|stream| {
                 stream.authorization_in_flight
-                    && !stream.terminal
+                    && (!stream.terminal || stream.clean_close.offered())
                     && stream.grant.revision == challenge.grant_revision
                     && stream.service_id.to_string() == challenge.service_id
             })
@@ -14826,6 +14982,7 @@ impl RelayActor {
                     stream.grant.clone(),
                     stream.consumer_expires_at,
                     stream.challenge_id.clone(),
+                    stream.terminal,
                 )
             })
         else {
@@ -14856,20 +15013,30 @@ impl RelayActor {
         let (current, owner, identity, owner_deadline) = match result {
             Ok(value) => value,
             Err(_) => {
-                self.invalidate_stream_challenge(&key, &challenge, "authorization unavailable");
+                self.refuse_stream_challenge(
+                    &key,
+                    &challenge,
+                    cleanly_closed,
+                    "authorization unavailable",
+                );
                 return;
             }
         };
         let Some(current) = current else {
-            self.invalidate_stream_challenge(&key, &challenge, "grant unavailable");
+            self.refuse_stream_challenge(&key, &challenge, cleanly_closed, "grant unavailable");
             return;
         };
         let Some(owner) = owner else {
-            self.invalidate_stream_challenge(&key, &challenge, "owner unavailable");
+            self.refuse_stream_challenge(&key, &challenge, cleanly_closed, "owner unavailable");
             return;
         };
         let Some(identity) = identity else {
-            self.invalidate_stream_challenge(&key, &challenge, "device authorization unavailable");
+            self.refuse_stream_challenge(
+                &key,
+                &challenge,
+                cleanly_closed,
+                "device authorization unavailable",
+            );
             return;
         };
         // Anchor the confirmation before reading the wall clock that bounds
@@ -14900,7 +15067,7 @@ impl RelayActor {
                 && grant.service_id == current.service_id
         });
         if !valid {
-            self.invalidate_stream_challenge(&key, &challenge, "authorization changed");
+            self.refuse_stream_challenge(&key, &challenge, cleanly_closed, "authorization changed");
             return;
         }
         let challenge_remaining = challenge
@@ -14942,7 +15109,7 @@ impl RelayActor {
                 OWNER_UNAVAILABLE_CODE => "owner unavailable",
                 _ => "authorization stale",
             };
-            self.invalidate_stream_challenge(&key, &challenge, reason);
+            self.refuse_stream_challenge(&key, &challenge, cleanly_closed, reason);
             return;
         }
         let confirmation = wire::authorization_confirmed(wire::AuthorizationConfirmation {
@@ -14957,7 +15124,23 @@ impl RelayActor {
             remaining_ms,
         });
         if self.send_control(&key, confirmation).is_err() {
-            self.invalidate_stream_challenge(&key, &challenge, "control unavailable");
+            self.refuse_stream_challenge(&key, &challenge, cleanly_closed, "control unavailable");
+            return;
+        }
+        if cleanly_closed {
+            // The confirmation is the whole effect: the connector dispatches
+            // what it held, in order, under a real confirmation, then answers
+            // the FIN.  The relay sends nothing more on this stream, so its
+            // own dispatch gate, admission deadline and grant snapshot are
+            // left as the terminal transition left them.  The offer stays
+            // open until the connector's terminal frame arrives.
+            if let Some(session) = self.session_mut(&key)
+                && let Some(stream) = session.streams.get_mut(&challenge.stream_id)
+            {
+                stream.authorization_in_flight = false;
+                stream.authorization_started_at_ms = None;
+                stream.authorization_deadline_ms = None;
+            }
             return;
         }
         let pending = if let Some(session) = self.session_mut(&key)
@@ -14999,6 +15182,36 @@ impl RelayActor {
         }
     }
 
+    /// Refuse one stream challenge after its catalog read.
+    ///
+    /// An open stream takes [`Self::invalidate_stream_challenge`].  A stream
+    /// the relay already ended with its own clean FIN (E1-27) is answered
+    /// with the same typed reason but no stream-state change -- its FIN was
+    /// published normally, so it owes no FIN debt and arms no fail-closed
+    /// deadline -- and its refresh offer ends: the connector resets what it
+    /// held, an explicit outcome for every undispatched record.
+    fn refuse_stream_challenge(
+        &mut self,
+        key: &SessionKey,
+        challenge: &DeviceChallenge,
+        cleanly_closed: bool,
+        reason: &str,
+    ) {
+        if !cleanly_closed {
+            self.invalidate_stream_challenge(key, challenge, reason);
+            return;
+        }
+        if let Some(session) = self.session_mut(key)
+            && let Some(stream) = session.streams.get_mut(&challenge.stream_id)
+        {
+            stream.authorization_in_flight = false;
+            stream.authorization_started_at_ms = None;
+            stream.authorization_deadline_ms = None;
+            stream.clean_close.apply(CleanCloseEvent::RefreshRefused);
+        }
+        self.answer_terminal_stream_challenge(key, challenge, reason);
+    }
+
     fn authorization_failure_code(reason: &str) -> &'static str {
         match reason {
             "authorization expired" => "AUTHORIZATION_EXPIRED",
@@ -15019,7 +15232,9 @@ impl RelayActor {
     /// public consumer registration is dropped, the unclaimed admission lease
     /// expires, or the stream closes normally, all of which can land between
     /// the connector's `AUTHORIZATION_CHALLENGE` and the relay's catalog
-    /// answer.  The relay releases its own admission slot at that terminal
+    /// answer.  (A record stream that closed normally with the relay's own
+    /// FIN is first answered on its merits, E1-27; it reaches this function
+    /// only for a refusal, with the reason an open stream would be given.)  The relay releases its own admission slot at that terminal
     /// transition, but the connector keeps the stream — and the slot it
     /// charges against its own `max_streams` — until it learns the outcome of
     /// its challenge; a silently dropped challenge therefore leaves the two
@@ -15254,6 +15469,7 @@ impl RelayActor {
             transitioned = !stream.terminal;
             stream.terminal = true;
             stream.terminal_fin_failure = true;
+            stream.clean_close.apply(CleanCloseEvent::EndedOtherwise);
             let pending_bytes = stream.pending_record_bytes;
             stream.pending_record_bytes = 0;
             // Partial response bytes and their charge stay with the
@@ -16070,10 +16286,12 @@ impl RelayActor {
                             }
                             FrameKind::Fin => {
                                 stream_terminal_receipt_observed = true;
+                                stream.clean_close.apply(CleanCloseEvent::ConnectorTerminal);
                                 http.accept_fin();
                             }
                             FrameKind::Reset => {
                                 stream_terminal_receipt_observed = true;
+                                stream.clean_close.apply(CleanCloseEvent::ConnectorTerminal);
                                 let reason = ready_frame
                                     .reset_reason()
                                     .ok()
@@ -16112,6 +16330,10 @@ impl RelayActor {
                         // the public side closed first). Record a receipt for
                         // the actual FIN/RESET independently of that latch.
                         stream_terminal_receipt_observed = true;
+                        // The connector has ended its direction: whatever it
+                        // held behind a refresh is dispatched or discarded,
+                        // so the clean-close offer (E1-27) ends here.
+                        stream.clean_close.apply(CleanCloseEvent::ConnectorTerminal);
                         if !stream.terminal {
                             stream_terminal_transitioned = true;
                             stream.terminal = true;
@@ -17672,6 +17894,7 @@ impl RelayActor {
                 stream_id,
                 operation_id,
                 cause,
+                peer_admission,
                 response,
             } => {
                 // Reaching this arm *is* the proof of a planned drain: the
@@ -17679,11 +17902,12 @@ impl RelayActor {
                 // commands are completed here. A cause the closing handler
                 // proved for itself stays exactly as it was; only an
                 // otherwise unclassified close is named a planned drain.
-                let _ = response.send(self.close_echo_stream_with_cause(
+                let _ = response.send(self.close_echo_stream_from(
                     &key,
                     stream_id,
                     &operation_id,
                     cause.or(Some(StreamTerminalCause::PlannedDrain)),
+                    peer_admission,
                 ));
             }
             Command::Shutdown(response) => {
@@ -20034,6 +20258,7 @@ mod stream_identity_tests {
                     terminal: false,
                     pending_terminal: None,
                     terminal_fin_failure: false,
+                    clean_close: Default::default(),
                     admission: crate::actor::StreamAdmission::Admitted,
                     credit_held: false,
                     closed: tokio_util::sync::CancellationToken::new(),
@@ -20192,6 +20417,7 @@ mod stream_identity_tests {
                     terminal: false,
                     pending_terminal: None,
                     terminal_fin_failure: false,
+                    clean_close: Default::default(),
                     admission: crate::actor::StreamAdmission::Admitted,
                     credit_held: false,
                     closed: tokio_util::sync::CancellationToken::new(),
@@ -21265,6 +21491,7 @@ mod stream_identity_tests {
                 stream_id,
                 operation_id: operation_id.clone(),
                 cause: None,
+                peer_admission: Default::default(),
             },
             Some(admission),
         ));
@@ -21278,6 +21505,8 @@ mod stream_identity_tests {
                 stream_id,
                 operation_id: operation_id.clone(),
                 cause: Some(super::StreamTerminalCause::PeerMembershipExpired),
+                // E1-27: the guard also reports the lost admission itself.
+                peer_admission: super::PeerAdmissionAtClose::Cancelled,
             }
         );
         fixture.actor.handle_terminal_cleanup(cleanup).await;
@@ -21361,6 +21590,7 @@ mod stream_identity_tests {
             stream_id: 11,
             operation_id: "operation-11".to_owned(),
             cause: None,
+            peer_admission: Default::default(),
         };
 
         // A local public stream has no admission edge.
@@ -21374,10 +21604,24 @@ mod stream_identity_tests {
         live.token().cancel();
         drop(dispatcher.guard_with_admission(cleanup.clone(), Some(live)));
 
-        for _ in 0..2 {
+        // E1-27: the cause stays unclassified in both, and the second also
+        // reports that its admission edge was cancelled.
+        let cancelled_edge = super::TerminalCleanup::EchoStream {
+            key: SessionKey {
+                tenant_id: Uuid::from_u128(1),
+                device_id: Uuid::from_u128(2),
+                session_id: "guard-unclassified".to_owned(),
+                epoch: 3,
+            },
+            stream_id: 11,
+            operation_id: "operation-11".to_owned(),
+            cause: None,
+            peer_admission: super::PeerAdmissionAtClose::Cancelled,
+        };
+        for expected in [cleanup, cancelled_edge] {
             assert_eq!(
                 cleanup_rx.try_recv().expect("guard enqueued cleanup"),
-                cleanup,
+                expected,
                 "no trust-expiry evidence must leave the terminal cause unclassified"
             );
         }
@@ -28979,6 +29223,10 @@ mod admission_race_tests;
 #[cfg(test)]
 #[path = "actor_challenge_mismatch_tests.rs"]
 mod challenge_mismatch_tests;
+
+#[cfg(test)]
+#[path = "actor_clean_close_refresh_tests.rs"]
+mod clean_close_refresh_tests;
 
 #[cfg(test)]
 #[path = "actor_unary_challenge_freshness_tests.rs"]
