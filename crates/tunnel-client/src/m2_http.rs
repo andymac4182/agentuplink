@@ -1359,6 +1359,115 @@ mod tests {
             http: state,
             fs_authority: None,
             peer_close_awaited: false,
+            peer_reset_discarded_record: false,
+        }
+    }
+
+    /// What the connector did with HTTP stream 1 when the relay refused its
+    /// refresh as `stream closed`.
+    struct RefusedHttpRefresh {
+        lapses: u64,
+        /// RESET frames the connector put on the carrier.
+        resets: usize,
+        invalidated: bool,
+        /// Input still held for a confirmation that can never come.
+        withheld: usize,
+    }
+
+    /// Drive HTTP stream 1, confirmed and then refreshing, with its response
+    /// complete or not, through the relay's request FIN and the refusal in
+    /// the given order.
+    async fn refused_http_refresh(response_complete: bool, fin_first: bool) -> RefusedHttpRefresh {
+        let (mut actor, key, mut receiver, _control_receiver) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut stream = http_stream(Some(state().0));
+        stream
+            .auth
+            .transition(crate::AuthEvent::Refresh)
+            .expect("refresh");
+        let long = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+            .expect("test deadline");
+        stream.auth.deadline = long;
+        stream.auth.operation_deadline = long;
+        if response_complete {
+            stream
+                .output
+                .transition(OutputEvent::FinSequenced)
+                .expect("the response FIN is sequenced");
+        }
+        actor.streams.insert(1, stream);
+        let session_id = actor.session.session_id.clone();
+        let epoch = actor.session.epoch;
+        for fin_step in [fin_first, !fin_first] {
+            if fin_step {
+                actor
+                    .handle_frame(key.clone(), Frame::fin(1, 1, 1, 1, 0))
+                    .await
+                    .expect("the relay's request FIN is taken");
+            } else {
+                actor
+                    .handle_authorization_invalidated(AuthorizationInvalidated::new(
+                        "invalidation",
+                        session_id.clone(),
+                        epoch,
+                        1,
+                        "challenge",
+                        1,
+                        tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED,
+                    ))
+                    .await
+                    .expect("the refusal is handled");
+            }
+        }
+        let mut resets = 0;
+        while let Ok(command) = receiver.try_recv() {
+            if let CarrierCommand::Frame(frame) = command
+                && Frame::decode(&frame.bytes).expect("frame decodes").kind == FrameKind::Reset
+            {
+                resets += 1;
+            }
+        }
+        let stream = &actor.streams[&1];
+        let outcome = RefusedHttpRefresh {
+            lapses: actor.auth_expired_streams,
+            resets,
+            invalidated: stream.auth.invalidated(),
+            withheld: stream.pending.len(),
+        };
+        drop(actor);
+        while receiver.recv().await.is_some() {}
+        outcome
+    }
+
+    /// Task row E1-28, the HTTP case.  The response is complete and the
+    /// relay, whose stream is terminal, refuses the refresh as `stream
+    /// closed` while its request FIN is on the data socket.  With the FIN
+    /// read first the exchange was already settled and nothing was counted;
+    /// with the refusal read first the connector counted an authorization
+    /// lapse and sent a RESET after its own FIN.  Neither order may count a
+    /// lapse or send a RESET, and neither may keep the FIN as input nothing
+    /// will dispatch, which the owner's STREAM_FORGET refuses.
+    #[tokio::test]
+    async fn e1_28_a_refusal_after_a_complete_response_is_no_lapse_in_either_order() {
+        for fin_first in [true, false] {
+            let outcome = refused_http_refresh(true, fin_first).await;
+            assert_eq!(outcome.lapses, 0, "fin_first={fin_first}");
+            assert_eq!(outcome.resets, 0, "fin_first={fin_first}");
+            assert!(outcome.invalidated, "fin_first={fin_first}");
+            assert_eq!(outcome.withheld, 0, "fin_first={fin_first}");
+        }
+    }
+
+    /// The control: a response the refusal cut short is a lapse and a RESET,
+    /// in either order.
+    #[tokio::test]
+    async fn e1_28_a_refusal_during_an_http_response_is_a_lapse_in_either_order() {
+        for fin_first in [true, false] {
+            let outcome = refused_http_refresh(false, fin_first).await;
+            assert_eq!(outcome.lapses, 1, "fin_first={fin_first}");
+            assert_eq!(outcome.resets, 1, "fin_first={fin_first}");
+            assert!(outcome.invalidated, "fin_first={fin_first}");
+            assert_eq!(outcome.withheld, 0, "fin_first={fin_first}");
         }
     }
 

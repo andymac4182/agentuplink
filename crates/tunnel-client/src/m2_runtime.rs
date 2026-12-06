@@ -1714,6 +1714,10 @@ struct M2Stream {
     /// a record arrives first or the refused challenge's deadline passes.
     /// See `finish_stream_closed_during_refresh`.
     peer_close_awaited: bool,
+    /// The relay's RESET discarded a record this stream was withholding
+    /// behind an unanswered challenge.  Read only when that challenge is
+    /// then refused as `stream closed`; see `stream_closed_refusal_lost_nothing`.
+    peer_reset_discarded_record: bool,
 }
 
 /// Consume as many complete length-prefixed echo records as are available.
@@ -4968,6 +4972,7 @@ impl M2Actor {
             http: None,
             fs_authority: None,
             peer_close_awaited: false,
+            peer_reset_discarded_record: false,
         };
         let mut stream = stream;
         if let Some(http_export) = http_export {
@@ -5534,10 +5539,88 @@ impl M2Actor {
                 stream.peer_close_awaited = true;
                 return Ok(());
             }
+            if invalidated.reason
+                == tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED
+                && self.stream_closed_refusal_lost_nothing(invalidated.stream_id)
+            {
+                return self
+                    .end_stream_the_relay_closed(invalidated.stream_id)
+                    .await;
+            }
             self.invalidate_stream(invalidated.stream_id, M2_RESET_AUTH_EXPIRED)
                 .await?;
         }
         Ok(())
+    }
+
+    /// Whether a refresh the relay refused as `stream closed` cost this
+    /// stream nothing, judged from what is already in hand.
+    ///
+    /// **When a refused refresh is an authorization lapse** (task row E1-28).
+    /// The rule is about what the relay sent and what this connector had
+    /// sent, never about which of the two sockets was read first:
+    ///
+    /// * A refusal for any reason other than `stream closed` is a lapse.
+    /// * `stream closed` means the relay's stream was already terminal when
+    ///   the challenge reached it.  That is **not** a lapse when the refusal
+    ///   cost the exchange nothing:
+    ///   * a record stream ends by the relay's own terminal frame -- its FIN
+    ///     or its RESET -- with no record withheld behind the challenge;
+    ///   * an HTTP stream's response was already complete.
+    /// * `stream closed` **is** a lapse otherwise: a record was withheld and
+    ///   never dispatched, the relay's terminal frame did not arrive by the
+    ///   refused challenge's deadline, or an HTTP response was cut short.
+    ///
+    /// The relay's FIN is handled before this is asked
+    /// (`finish_stream_closed_during_refresh`, in either order).  This holds
+    /// the two cases that used to count in one order only: the relay's RESET
+    /// read before the refusal, where the other order waits for it uncounted
+    /// (`peer_close_awaited`); and a complete HTTP response whose request FIN
+    /// is still on the data socket, where the other order finds the exchange
+    /// settled and counts nothing.
+    fn stream_closed_refusal_lost_nothing(&self, stream_id: u64) -> bool {
+        let response_fin_retained = self
+            .pending_outputs
+            .iter()
+            .any(|output| output.stream_id == stream_id && output.kind == FrameKind::Fin);
+        self.streams.get(&stream_id).is_some_and(|stream| {
+            if stream.is_http() {
+                // The response half of `http_exchange_settled`: the request
+                // half is the relay's own direction, which it says is closed.
+                (stream.output.fin() || response_fin_retained) && !stream.output.reset()
+            } else {
+                stream.auth.refreshing()
+                    && stream.input.reset()
+                    && !stream.peer_reset_discarded_record
+            }
+        })
+    }
+
+    /// End a stream whose refresh the relay refused as `stream closed` at no
+    /// cost to the exchange (`stream_closed_refusal_lost_nothing`): the
+    /// authorization is invalidated without counting a lapse, and input still
+    /// withheld behind the challenge is dropped, because nothing can ever
+    /// dispatch it and the owner's STREAM_FORGET refuses a stream that holds
+    /// any.
+    ///
+    /// A record stream then takes the ordinary invalidation, which finds the
+    /// transition already made and so counts nothing; its RESET was queued
+    /// when the relay's was taken.  A complete HTTP exchange gets no RESET
+    /// and no abort: one after its FIN is a RESET the owner, holding both
+    /// terminals, never acknowledges (see `http_exchange_settled`).
+    async fn end_stream_the_relay_closed(&mut self, stream_id: u64) -> Result<(), ClientError> {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return Ok(());
+        };
+        // Refreshing accepts an invalidation; see `AuthLifecycle`.
+        let _ = stream.auth.transition(AuthEvent::Invalidate);
+        if stream.is_http() {
+            stream.pending.clear();
+            stream.pending_bytes = 0;
+            return Ok(());
+        }
+        self.invalidate_stream(stream_id, M2_RESET_AUTH_EXPIRED)
+            .await
     }
 
     /// The relay's FIN, and nothing else, is buffered behind a refresh
@@ -6856,6 +6939,14 @@ impl M2Actor {
             // would end the whole session with a protocol error (task rows
             // M6-C256, M6-C296).  The frames were marked delivered above, so
             // the sequence evidence both sides compare is unchanged.
+            //
+            // Whether a record went with it is remembered: the refusal of
+            // that challenge may still be on the control socket, and what it
+            // counts must not depend on which socket was read first.
+            stream.peer_reset_discarded_record |= stream
+                .pending
+                .iter()
+                .any(|input| matches!(input, BufferedInput::Data(_)));
             stream.pending.clear();
             stream.pending_bytes = 0;
         }
@@ -9990,7 +10081,7 @@ mod tests {
         messages
     }
 
-    fn test_actor_with_carrier(
+    pub(super) fn test_actor_with_carrier(
         capacity: usize,
     ) -> (
         M2Actor,
@@ -11711,6 +11802,82 @@ mod tests {
         }
     }
 
+    /// Task row E1-28: the relay itself RESETs a stream while a refresh is
+    /// outstanding, and answers the challenge `stream closed`.  The RESET
+    /// travels on the data socket and the answer on the control socket.  With
+    /// the answer read first the connector waited for the terminal frame and
+    /// counted nothing; with the RESET read first the same answer counted an
+    /// authorization lapse.  Nothing lapsed in either: the relay ended the
+    /// stream and no record was withheld.  Both orders are driven, and both
+    /// put the same single RESET on the carrier.
+    #[tokio::test]
+    async fn e1_28_a_relay_reset_during_a_refresh_is_no_lapse_in_either_order() {
+        let reset = || Frame::reset(1, 1, 7, 1, 0, tunnel_protocol::reset_reason::CANCELLED);
+        for (order, before, after) in [
+            ("the RESET first", vec![reset()], Vec::new()),
+            ("the refusal first", Vec::new(), vec![reset()]),
+        ] {
+            let outcome = refused_refresh(before, STREAM_CLOSED, after, false).await;
+            assert_eq!(
+                outcome.lapses, 0,
+                "{order}: the relay ending the stream is not an authorization lapse"
+            );
+            assert_eq!(outcome.terminals, [FrameKind::Reset], "{order}");
+            assert!(!outcome.input_fin, "{order}");
+            assert!(!outcome.awaiting_close, "{order}");
+        }
+    }
+
+    /// The other half of the rule, in every order the two sockets allow: a
+    /// record withheld behind the refused refresh was never dispatched, so
+    /// the refusal is a lapse whether the relay's RESET discarded the record
+    /// before the answer was read, arrived after it, or both frames followed
+    /// it; and a refusal for any reason other than `stream closed` is a
+    /// lapse wherever the RESET falls.
+    #[tokio::test]
+    async fn e1_28_a_withheld_record_or_a_real_refusal_is_a_lapse_in_every_order() {
+        let reset_after_record =
+            || Frame::reset(1, 1, 7, 2, 0, tunnel_protocol::reset_reason::CANCELLED);
+        let reset = || Frame::reset(1, 1, 7, 1, 0, tunnel_protocol::reset_reason::CANCELLED);
+        for (case, before, reason, after) in [
+            (
+                "the record and the RESET first",
+                vec![one_record(), reset_after_record()],
+                STREAM_CLOSED,
+                Vec::new(),
+            ),
+            (
+                "the record, the refusal, the RESET",
+                vec![one_record()],
+                STREAM_CLOSED,
+                vec![reset_after_record()],
+            ),
+            (
+                "the refusal first",
+                Vec::new(),
+                STREAM_CLOSED,
+                vec![one_record(), reset_after_record()],
+            ),
+            (
+                "a real refusal after the RESET",
+                vec![reset()],
+                "authorization changed",
+                Vec::new(),
+            ),
+            (
+                "a real refusal before the RESET",
+                Vec::new(),
+                "authorization changed",
+                vec![reset()],
+            ),
+        ] {
+            let outcome = refused_refresh(before, reason, after, false).await;
+            assert_eq!(outcome.lapses, 1, "{case}");
+            assert_eq!(outcome.terminals, [FrameKind::Reset], "{case}");
+            assert!(!outcome.awaiting_close, "{case}");
+        }
+    }
+
     /// Task row M6-C296 (the cause of the M6-C256 hosted failure): the relay
     /// can reset a stream whose first challenge is still outstanding, and
     /// send STREAM_FORGET as soon as the RESET is acknowledged, before or
@@ -12163,6 +12330,7 @@ mod tests {
             http: None,
             fs_authority: None,
             peer_close_awaited: false,
+            peer_reset_discarded_record: false,
         }
     }
 
