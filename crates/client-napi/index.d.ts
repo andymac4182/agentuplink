@@ -33,4 +33,13 @@ export class Client {
   status(): string | null
 }
 
-export function startClient(options: ClientOptions, onEvent?: (event: ClientEvent) => void): Client
+/**
+ * Start the supervised client.
+ *
+ * `onEvent` should not throw. If it does -- or returns a promise that
+ * rejects -- the client keeps running and the error is emitted as a process
+ * warning (`process.on('warning', ...)`) with `name`
+ * `ClientEventHandlerWarning`, `code` `CLIENT_EVENT_HANDLER_THREW` and the
+ * thrown value as `cause`.
+ */
+export function startClient(options: ClientOptions, onEvent?: (event: ClientEvent) => void | Promise<void>): Client

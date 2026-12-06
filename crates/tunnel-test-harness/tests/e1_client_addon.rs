@@ -63,12 +63,8 @@ enum Relay {
     Silent,
 }
 
-/// What a scenario printed, when it exited 0 with `ok` as its last line.
-struct Passed {
-    stdout: String,
-}
-
-/// Run `tests/e1_client_addon/<scenario>.js` under plain Node.
+/// Run `tests/e1_client_addon/<scenario>.js` under plain Node and return
+/// what it printed, once it exited 0 with `ok` as its last line.
 ///
 /// `reconnect_ms` is the profile's `initial_delay_ms` and `max_delay_ms`.
 async fn run_scenario(
@@ -77,7 +73,7 @@ async fn run_scenario(
     reconnect_ms: u64,
     node_arguments: &[&str],
     environment: &[(&str, &str)],
-) -> Passed {
+) -> String {
     let pki = FixturePki::new().expect("PKI");
     let topology = FixtureTopology::new(&pki).expect("topology");
     let device = &topology.devices_a[0];
@@ -160,7 +156,7 @@ async fn run_scenario(
         Some("ok"),
         "{scenario}: the scenario did not reach its end\nstdout:\n{stdout}"
     );
-    Passed { stdout }
+    stdout
 }
 
 /// The shipped entry point loads the library beside it and nothing else: a
@@ -179,4 +175,12 @@ async fn the_package_loads_only_the_library_beside_it() {
         ],
     )
     .await;
+}
+
+/// A host callback that throws, or rejects, does not end the process or the
+/// client; each error is reported as a process warning.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn a_throwing_event_callback_does_not_take_the_client_down() {
+    run_scenario("throwing_callback", Relay::Refusing, 100, &[], &[]).await;
 }

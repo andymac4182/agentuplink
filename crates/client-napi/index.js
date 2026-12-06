@@ -14,6 +14,23 @@ const path = require('node:path')
 const native = require(path.join(__dirname, 'client-napi.node'))
 
 /**
+ * Report an error from the host's `onEvent` without letting it escape.  An
+ * exception thrown into the native callback would be an uncaught exception
+ * of the whole process, ending the client with no ordered stop; so it is
+ * caught and emitted as a process warning (`process.on('warning', ...)`)
+ * named `ClientEventHandlerWarning`, code `CLIENT_EVENT_HANDLER_THREW`, with
+ * the thrown value as its `cause`.  The client keeps running.
+ */
+function reportHandlerError(thrown) {
+  const detail = thrown instanceof Error ? thrown.message : String(thrown)
+  const warning = new Error(`the onEvent callback threw; the client keeps running: ${detail}`)
+  warning.name = 'ClientEventHandlerWarning'
+  warning.code = 'CLIENT_EVENT_HANDLER_THREW'
+  warning.cause = thrown
+  process.emitWarning(warning)
+}
+
+/**
  * Start the supervised client.  It dials the relay itself and keeps the
  * device connected -- reconnecting with backoff as the profile says -- until
  * `stop()` is called or a terminal cause ends it.
@@ -21,7 +38,15 @@ const native = require(path.join(__dirname, 'client-napi.node'))
 function startClient(options, onEvent) {
   return native.startClient(options, (error, json) => {
     if (error || !onEvent) return
-    onEvent(JSON.parse(json))
+    try {
+      const returned = onEvent(JSON.parse(json))
+      // An `async` callback: its rejection would otherwise be unhandled.
+      if (returned && typeof returned.then === 'function') {
+        returned.then(undefined, reportHandlerError)
+      }
+    } catch (thrown) {
+      reportHandlerError(thrown)
+    }
   })
 }
 
