@@ -1097,10 +1097,12 @@ impl Gate<'_> {
                 // Out of budget, or never correlated.  Either way this is a
                 // refusal the gate must report **as a refusal**, not hand back
                 // as a status for a caller to describe as a broken route.
+                let peers = self.peer_readiness_forensics();
                 return Err(HarnessError::Process(format!(
                     "ACP POST refused {} time(s) with not_dispatched (retry budget \
                      {NOT_DISPATCHED_RETRIES}, coincided with an observed freeze: {coincides}); \
-                     {}; M7-C130 forensics: refusal code={} retry_after_ms={}; {}",
+                     {}; E1-34 forensics at the refusal: {peers}; M7-C130 forensics: \
+                     refusal code={} retry_after_ms={}; {}",
                     retries + 1,
                     self.freeze.unexplained(),
                     refusal_code(&body),
@@ -1113,6 +1115,46 @@ impl Gate<'_> {
             }
             return Ok((status, headers, body));
         }
+    }
+
+    /// Each running relay's peer readiness as it is this instant, payload
+    /// free: booleans, a readiness label and route counters (task row E1-34).
+    ///
+    /// Synchronous on purpose.  A refusal at a case boundary is answered from
+    /// state that one peer refresh tick replaces, so a reading taken after an
+    /// await describes a later moment.  Five such refusals in 125 runs
+    /// (`CLUSTER_UNREADY` or `PEER_UNTRUSTED`, connector `active`) were left
+    /// without a cause because the failure named no relay's state.
+    fn peer_readiness_forensics(&self) -> String {
+        self.cluster
+            .relays
+            .iter()
+            .filter(|relay| relay.running.is_some())
+            .map(|relay| {
+                let routes = relay.peer_runtime.peer_readiness().map(|readiness| {
+                    let snapshot = readiness.snapshot();
+                    format!(
+                        "routes_known={} required={} reachable={} capacity_ready={} \
+                         excused={} capacity_known={}",
+                        snapshot.routes_known,
+                        snapshot.required_routes,
+                        snapshot.reachable_routes,
+                        snapshot.capacity_ready_routes,
+                        snapshot.excused_routes,
+                        snapshot.available_capacity.is_some(),
+                    )
+                });
+                format!(
+                    "{}: peer_ready={} pins_empty={} membership={:?} {}",
+                    relay.node_id,
+                    relay.peer_runtime.is_ready(),
+                    relay.pins.snapshot().is_empty(),
+                    relay.membership.readiness(),
+                    routes.as_deref().unwrap_or("routes=none"),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
     }
 
     /// Per-relay membership, peer and ownership state for a refusal, payload
@@ -1184,13 +1226,18 @@ impl Gate<'_> {
                         sleep(Duration::from_millis(MIN_RETRY_HINT_MS)).await;
                         continue;
                     }
+                    // Read before anything is awaited: this state moves within
+                    // one peer refresh tick, and the refusal is only
+                    // attributable to what it was when the refusal arrived.
+                    let peers = self.peer_readiness_forensics();
                     return Err(HarnessError::Process(format!(
                         "ACP GET refused {} time(s) with not_dispatched (code={}, retry \
                          budget {NOT_DISPATCHED_RETRIES}, coincided with an observed freeze: \
-                         {coincides}); {}",
+                         {coincides}); {}; E1-34 forensics at the refusal: {peers}; {}",
                         retries + 1,
                         refusal_code(&body),
-                        self.freeze.unexplained()
+                        self.freeze.unexplained(),
+                        self.membership_forensics().await,
                     )));
                 }
                 return Ok((status, headers, None));
@@ -1282,24 +1329,72 @@ impl Gate<'_> {
         }
     }
 
+    /// Wait until the peer mesh has **re-converged** after a change to trust
+    /// material: every running relay has finished a route refresh pass that
+    /// began after this call, and is ready.
+    ///
+    /// **`is_ready()` at one instant is not that condition, and runs proved
+    /// it (task row E1-34).**  A relay keeps a route's proof until its next
+    /// refresh pass.  When the change retired the key that proof was made
+    /// with, that pass resets the route to `Pending` and the relay is
+    /// unready until the new probe lands (`replace_routes`, M8-C30); a probe
+    /// already in flight across the change can fail and withdraw the route
+    /// for a whole interval.  So a relay reads ready right after the change
+    /// and stops being ready up to one refresh interval later -- inside the
+    /// next case.  Five of 155 runs failed that way, on the first request of
+    /// `owner-loss` or `genuine-peer-key-rotation`, with `CLUSTER_UNREADY` or
+    /// `PEER_UNTRUSTED` and the connector `active`; one captured refusal had
+    /// relay-b at one of two routes reachable and the other relays ready
+    /// again a few milliseconds after they refused.
+    ///
+    /// The readiness revision counts refresh passes: it is bumped when a pass
+    /// installs its route set, before that pass probes.  A pass numbered at
+    /// least two above the revision read here began after this call and
+    /// after the pass before it had recorded every result, so a relay that
+    /// is ready at that revision has re-proven its routes since the change.
+    /// This observes the relays' own state and can time out; it is not a
+    /// request retried until it stops being refused.
     async fn wait_peers_ready(&self) -> Result<()> {
+        let revision = |relay: &ProductionRelay| {
+            relay
+                .peer_runtime
+                .peer_readiness()
+                .map(|readiness| readiness.snapshot().revision)
+        };
+        let before: Vec<(String, Option<u64>)> = self
+            .cluster
+            .relays
+            .iter()
+            .map(|relay| (relay.node_id.clone(), revision(relay)))
+            .collect();
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if self
+            let reconverged = self
                 .cluster
                 .relays
                 .iter()
                 .filter(|relay| relay.running.is_some())
-                .all(|relay| relay.peer_runtime.is_ready())
-            {
+                .all(|relay| {
+                    let refreshed = before
+                        .iter()
+                        .find(|(node_id, _)| *node_id == relay.node_id)
+                        .is_none_or(|(_, before)| match (before, revision(relay)) {
+                            (Some(before), Some(now)) => now >= before.saturating_add(2),
+                            // No route table: nothing to re-prove.
+                            _ => true,
+                        });
+                    refreshed && relay.peer_runtime.is_ready()
+                });
+            if reconverged {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(HarnessError::Timeout(
-                    "peer readiness did not return after a membership re-sign".into(),
-                ));
+                return Err(HarnessError::Timeout(format!(
+                    "the peer mesh did not re-converge after a trust change: {}",
+                    self.peer_readiness_forensics()
+                )));
             }
-            sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(50)).await;
         }
     }
 

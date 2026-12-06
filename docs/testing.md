@@ -68,6 +68,15 @@ uses a synthetic owner callback. The production command uses real relay actors,
 CLI/device WebSockets and public consumers across three relays.
 
 The M7 script also runs the exact ignored test
+`production_cluster::e1_27_forwarded_clean_close::e1_27_a_record_and_a_fin_behind_one_refresh_are_confirmed_through_a_forwarded_ingress`
+(E1-27). The real client attaches to owner A through a path that delays only
+what it sends on its control socket; a consumer on ingress B writes a record
+and closes while the device's refresh challenge is in that path, so the device
+holds the record and A's FIN behind a refresh A has not seen. A must confirm
+the refresh, and the device must then answer the record and end the stream
+with its own FIN, with no RESET in either direction.
+
+The M7 script also runs the exact ignored test
 `production_cluster::forwarded_control_liveness::cli_reconnect::m6c68_cli_reconnects_after_both_forwarded_paths_vanish`.
 It starts the shipped CLI through ingress B onto remote owner A, requires 70
 seconds of healthy control-session idleness, then cuts both current client TCP
@@ -160,6 +169,25 @@ so these gates exercise cluster readiness with the absent-peer excuse of
   for the whole 24 second bound and requires the target's beacon present, no
   relay excusing it at any sample and the ingress still unready at the end;
   its first cut is released within a few seconds and would pass either way.
+  `verify-e1-33-held-cut-recovery` holds the cut with a device attached
+  through a non-owner ingress: released on the connector's report of recovery
+  attempt 2 the same session recovers, and held past the 30 second episode
+  the CLI exits retryable after three attempts (E1-33).  The released
+  episode also puts a record in flight across the cut on a second stream
+  (sampled emitted, unacknowledged, session still active) and requires it to
+  complete once with exact cursors; a third episode sends the consumer
+  through a non-owner ingress, where the cut stream must end explicitly and a
+  fresh stream must carry the next record.
+  `verify-e1-33-held-cut-embedded` runs the released and held cuts through
+  `supervisor::run` with `Resilience::Unattended`: released recovers the same
+  session with no `Disconnected` event; held ends that session with one
+  retryable `Disconnected` and the supervisor reconnects a fresh session.
+  `verify-e1-33-graceful-departure` stops the relay that owns a live session
+  and holds it between its departure marker and the rest of its shutdown: it
+  asserts the marker present, the beacon deleted and no owner for the device
+  at that point, and that every survivor excuses the relay by its departure.
+  It measures but does not assert that the peer listener is still open then;
+  on this tree it is not (docs/cluster.md, known gap).
 
 What the fixture does **not** model:
 

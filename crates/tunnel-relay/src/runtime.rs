@@ -228,6 +228,9 @@ pub struct RelaySessionSnapshot {
     /// forced retirement whose connector attestation was present.
     pub rotation_connector_retirement_missing: bool,
     pub rotation_diagnostics: Option<RelayRotationSnapshot>,
+    /// How long this session's due scheduled rotation has been held back,
+    /// when it is (task row E1-34).  `None` when nothing is deferred.
+    pub scheduled_rotation_deferred_ms: Option<u64>,
     pub streams: Vec<RelayStreamSnapshot>,
 }
 
@@ -552,6 +555,11 @@ pub struct RelaySnapshot {
     /// Monotonic count of authoritative duplicate-control/owner-busy
     /// admission rejections.  It contains no identity or error payload.
     pub control_registration_conflicts: u64,
+    /// Sessions whose due scheduled rotation the policy timer held back at
+    /// least once (task row E1-34), counted once for each such episode: the
+    /// relay would have refused the candidate, or the cap on scheduled
+    /// rotations still preparing was reached.
+    pub scheduled_rotations_deferred: u64,
     /// Monotonic count of `http-forward/1` and `fs_9p` chunks a momentarily
     /// full device writer queue parked instead of refusing (M6-C190).  Each
     /// chunk is counted once, however many retries it waited for.

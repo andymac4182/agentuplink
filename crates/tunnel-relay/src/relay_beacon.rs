@@ -20,6 +20,19 @@
 //!   timed-out read, or any probe outcome in which the peer answered keeps the
 //!   route unready exactly as before.
 //!
+//! - A relay that stops **gracefully** also announces it (task row E1-33):
+//!   after it has stopped its sessions and released what it owned, and
+//!   before it closes its peer listener and connections, it writes a
+//!   departure marker beside its beacon (same key family and scope, the
+//!   beacon's lifetime, never permanent) and deletes its beacon in the same
+//!   step.  A pass whose probe got no answer and whose one read finds the
+//!   marker present **and** the beacon absent excuses the route at once,
+//!   without the second confirmation.  Every other combination keeps the
+//!   rule above: a live beacon always wins over a marker, so a stale marker
+//!   can never excuse a running relay, and a relay that starts clears its
+//!   node's marker with its first beacon write.  A killed relay writes no
+//!   marker and is excused only by the confirmations.
+//!
 //! The beacon grants nothing.  It is never read for authorization, ownership,
 //! routing or trust: an absent peer is not routable, and a present beacon
 //! admits no one.  A partition still fails closed, because a partitioned but
@@ -154,8 +167,24 @@ pub(crate) enum PeerBeaconObservation {
     /// The authority answered and the peer's beacon is live: the peer is
     /// running, so its unreachability is this relay's or the path's fault.
     Present,
+    /// The authority answered: no beacon, and the peer's graceful-departure
+    /// marker is present (task row E1-33).  The peer said it was leaving
+    /// before it closed its listener.
+    Departed,
     /// The read failed or exceeded its deadline.  Never evidence of absence.
     ReadFailed,
+}
+
+impl PeerBeaconObservation {
+    /// The decision table over one successful read of a peer's beacon and
+    /// departure marker.  A live beacon wins whatever else is there.
+    pub(crate) fn from_presence(presence: &tunnel_catalog::RelayPresence) -> Self {
+        match (&presence.beacon, &presence.departed) {
+            (Some(_), _) => Self::Present,
+            (None, Some(_)) => Self::Departed,
+            (None, None) => Self::Absent,
+        }
+    }
 }
 
 /// Payload-free counters of this relay's beacon activity.  No key, boot
@@ -172,6 +201,65 @@ pub struct RelayLivenessDiagnostics {
     pub beacon_read_failures: u64,
     /// Whether the last beacon write was acknowledged.
     pub last_write_ok: bool,
+    /// Graceful departures this process published (0 or 1).
+    pub departures_published: u64,
+    /// Departure publications that failed or exceeded their deadline; the
+    /// peers then fall back to the absence confirmations.
+    pub departure_failures: u64,
+    /// Passes on which a peer's departure marker excused it at once.
+    pub peer_departures_observed: u64,
+}
+
+/// How long a fixture may hold a published departure before the relay goes
+/// on closing its listeners regardless.
+pub const DEPARTURE_BARRIER_BOUND: Duration = Duration::from_secs(5);
+
+/// A fixture-only one-shot hold inside [`RelayLiveness::publish_departure`],
+/// after the authority acknowledged the marker and before the caller closes
+/// its peer listener.  A gate arms it to sample what is true at exactly that
+/// point (task row E1-33).  Unarmed, which is every production relay, it
+/// does nothing; armed, the hold is bounded by [`DEPARTURE_BARRIER_BOUND`].
+#[derive(Debug)]
+pub struct DepartureBarrier {
+    armed: AtomicBool,
+    reached: tokio::sync::watch::Sender<bool>,
+    released: tokio::sync::watch::Sender<bool>,
+}
+
+impl DepartureBarrier {
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            armed: AtomicBool::new(false),
+            reached: tokio::sync::watch::Sender::new(false),
+            released: tokio::sync::watch::Sender::new(false),
+        })
+    }
+
+    /// Hold the next published departure until [`Self::release`].
+    pub fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    /// Resolves once a departure has been published and is being held.
+    pub async fn reached(&self) {
+        let mut reached = self.reached.subscribe();
+        let _ = reached.wait_for(|reached| *reached).await;
+    }
+
+    /// Let the held relay go on with its shutdown.
+    pub fn release(&self) {
+        self.released.send_replace(true);
+    }
+
+    async fn hold(&self) {
+        if !self.armed.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let mut released = self.released.subscribe();
+        self.reached.send_replace(true);
+        let _ = tokio::time::timeout(DEPARTURE_BARRIER_BOUND, released.wait_for(|go| *go)).await;
+    }
 }
 
 /// This relay process's liveness beacon and its view of its peers' beacons.
@@ -183,6 +271,14 @@ pub struct RelayLiveness {
     write_failures: AtomicU64,
     read_failures: AtomicU64,
     last_write_ok: AtomicBool,
+    /// Set before the departure is published and never cleared: from then
+    /// on this process writes no beacon.
+    departing: AtomicBool,
+    departures_published: AtomicU64,
+    departure_failures: AtomicU64,
+    peer_departures_observed: AtomicU64,
+    /// Fixture-only; never installed by `tunnel-relay serve`.
+    departure_barrier: std::sync::OnceLock<Arc<DepartureBarrier>>,
 }
 
 impl fmt::Debug for RelayLiveness {
@@ -228,7 +324,18 @@ impl RelayLiveness {
             write_failures: AtomicU64::new(0),
             read_failures: AtomicU64::new(0),
             last_write_ok: AtomicBool::new(false),
+            departing: AtomicBool::new(false),
+            departures_published: AtomicU64::new(0),
+            departure_failures: AtomicU64::new(0),
+            peer_departures_observed: AtomicU64::new(0),
+            departure_barrier: std::sync::OnceLock::new(),
         }))
+    }
+
+    /// Install the fixture-only hold (see [`DepartureBarrier`]).  The first
+    /// installation wins.
+    pub fn install_departure_barrier(&self, barrier: Arc<DepartureBarrier>) {
+        let _ = self.departure_barrier.set(barrier);
     }
 
     /// The validated timing this beacon is written with.
@@ -245,6 +352,9 @@ impl RelayLiveness {
             beacon_write_failures: self.write_failures.load(Ordering::Relaxed),
             beacon_read_failures: self.read_failures.load(Ordering::Relaxed),
             last_write_ok: self.last_write_ok.load(Ordering::Relaxed),
+            departures_published: self.departures_published.load(Ordering::Relaxed),
+            departure_failures: self.departure_failures.load(Ordering::Relaxed),
+            peer_departures_observed: self.peer_departures_observed.load(Ordering::Relaxed),
         }
     }
 
@@ -252,6 +362,12 @@ impl RelayLiveness {
     /// [`RELAY_BEACON_OPERATION_DEADLINE`].  A failure is counted and left
     /// to the next refresh; it never changes this relay's readiness.
     pub async fn refresh_once(&self) -> bool {
+        // A process that has announced its departure writes no beacon.  A
+        // write already in flight is refused by the authority while the
+        // marker lives.
+        if self.departing.load(Ordering::Acquire) {
+            return false;
+        }
         let written = matches!(
             tokio::time::timeout(
                 RELAY_BEACON_OPERATION_DEADLINE,
@@ -320,17 +436,66 @@ impl RelayLiveness {
         )
     }
 
-    /// One bounded read of a peer's beacon for the route refresh pass.
+    /// Announce a graceful stop (task row E1-33): stop writing the beacon,
+    /// then write the departure marker and delete this boot's beacon in one
+    /// bounded step.  The caller must already have stopped every session and
+    /// released what this relay owned, and must not yet have closed its peer
+    /// listener.  Best effort: a failure is counted and the peers fall back
+    /// to the absence confirmations.  Idempotent.
+    pub async fn publish_departure(&self) -> bool {
+        self.departing.store(true, Ordering::Release);
+        let published = matches!(
+            tokio::time::timeout(
+                RELAY_BEACON_OPERATION_DEADLINE,
+                self.catalog
+                    .publish_relay_departure(&self.beacon, self.timing.ttl),
+            )
+            .await,
+            Ok(Ok(()))
+        );
+        if published {
+            self.departures_published.fetch_add(1, Ordering::Relaxed);
+            tracing::info!(
+                node_id = %self.beacon.node_id,
+                "relay published its graceful departure; peers excuse it without confirmations"
+            );
+            if let Some(barrier) = self.departure_barrier.get() {
+                barrier.hold().await;
+            }
+        } else {
+            self.departure_failures.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                node_id = %self.beacon.node_id,
+                "relay departure publication failed; peers fall back to absence confirmations"
+            );
+        }
+        published
+    }
+
+    /// Whether this process has begun announcing its departure.
+    #[must_use]
+    pub fn departing(&self) -> bool {
+        self.departing.load(Ordering::Acquire)
+    }
+
+    /// One bounded read of a peer's beacon and departure marker for the
+    /// route refresh pass.
     pub(crate) async fn observe_peer(&self, node_id: &str) -> PeerBeaconObservation {
         match tokio::time::timeout(
             RELAY_BEACON_OPERATION_DEADLINE,
             self.catalog
-                .read_relay_beacon(&self.beacon.deployment_incarnation, node_id),
+                .read_relay_presence(&self.beacon.deployment_incarnation, node_id),
         )
         .await
         {
-            Ok(Ok(None)) => PeerBeaconObservation::Absent,
-            Ok(Ok(Some(_))) => PeerBeaconObservation::Present,
+            Ok(Ok(presence)) => {
+                let observation = PeerBeaconObservation::from_presence(&presence);
+                if observation == PeerBeaconObservation::Departed {
+                    self.peer_departures_observed
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                observation
+            }
             Ok(Err(_)) | Err(_) => {
                 self.read_failures.fetch_add(1, Ordering::Relaxed);
                 PeerBeaconObservation::ReadFailed

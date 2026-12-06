@@ -748,7 +748,8 @@ fn to_chrono(value: time::OffsetDateTime) -> Result<DateTime<Utc>> {
     })
 }
 
-#[cfg(test)]
+// Unix-only like the rest of the harness tests: see `lib.rs`.
+#[cfg(all(test, unix))]
 mod tests {
     use super::FixtureTopology;
     use crate::pki::FixturePki;

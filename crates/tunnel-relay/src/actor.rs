@@ -89,13 +89,21 @@ use unary_exchange::{UnaryConnector, UnaryConnectorEvent, UnaryEvent, UnaryExcha
 mod stream_admission;
 use stream_admission::{AdmissionEvent, StreamAdmission};
 
+#[path = "actor_clean_close_state.rs"]
+mod clean_close;
+pub(crate) use clean_close::PeerAdmissionAtClose;
+use clean_close::{CleanCloseEvent, CleanCloseFacts, CleanCloseRefresh};
+
 #[path = "actor_session_state.rs"]
 mod session_state;
 use session_state::{FailClosedDeadline, LeaseEvent, LeaseMaintenance};
 
 #[path = "actor_recovery_state.rs"]
 mod recovery_state;
-use recovery_state::{RecoveryEvent, RecoveryProgress, RecoveryRetry};
+use recovery_state::{
+    RecoveryEvent, RecoveryProgress, RecoveryRetry, UnattachedCandidate, UnattachedCandidateClock,
+    unattached_candidate,
+};
 
 #[path = "actor_rotation_attempt_state.rs"]
 mod rotation_attempt_state;
@@ -124,6 +132,8 @@ const CHALLENGE_MISMATCH_REASON: &str = "challenge mismatch";
 /// code like every other reason outside `authorization_failure_code`.
 /// The connector reads this exact reason: with it, a refused refresh waits
 /// for the relay's terminal frame instead of resetting the stream.
+/// A record stream the relay ended with its own clean FIN is not answered
+/// with it while its refresh is still evaluated; see [`CleanCloseRefresh`].
 const TERMINAL_STREAM_CHALLENGE_REASON: &str =
     tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED;
 /// How long before its Redis lease expiry an owner stops relying on it.
@@ -2088,6 +2098,9 @@ enum TerminalCleanup {
         /// stream whose handler was dropped at the membership cancellation
         /// edge still records its typed expiry cause on the stream latch.
         cause: Option<StreamTerminalCause>,
+        /// Whether the forwarding peer's admission was cancelled when the
+        /// guard fired (E1-27: such a stream is never offered a refresh).
+        peer_admission: PeerAdmissionAtClose,
     },
 }
 
@@ -2181,18 +2194,35 @@ impl TerminalCleanupGuard {
 impl Drop for TerminalCleanupGuard {
     fn drop(&mut self) {
         if let Some(mut cleanup) = self.cleanup.take() {
-            if let TerminalCleanup::EchoStream { cause, .. } = &mut cleanup
-                && cause.is_none()
-                && self
-                    .admission
-                    .as_ref()
-                    .is_some_and(PeerAdmissionCancellation::trust_expired)
+            if let TerminalCleanup::EchoStream {
+                cause,
+                peer_admission,
+                ..
+            } = &mut cleanup
             {
-                *cause = Some(StreamTerminalCause::PeerMembershipExpired);
+                // Read from the edge itself at drop time, like the cause.
+                if self.admission.as_ref().is_some_and(peer_admission_lost) {
+                    *peer_admission = PeerAdmissionAtClose::Cancelled;
+                }
+                if cause.is_none()
+                    && self
+                        .admission
+                        .as_ref()
+                        .is_some_and(PeerAdmissionCancellation::trust_expired)
+                {
+                    *cause = Some(StreamTerminalCause::PeerMembershipExpired);
+                }
             }
             self.dispatcher.enqueue(cleanup);
         }
     }
+}
+
+/// Whether a forwarded stream's peer admission is no longer live: its token
+/// is cancelled, a reason is latched ahead of the cancel, or its signed
+/// trust deadline has passed.  Positive evidence read from the edge.
+pub(crate) fn peer_admission_lost(admission: &PeerAdmissionCancellation) -> bool {
+    admission.is_cancelled() || admission.reason().is_some() || admission.trust_expired()
 }
 
 async fn release_owner_bounded(catalog: &SharedCatalog, owner: &OwnerToken) {
@@ -3484,6 +3514,10 @@ struct M2Stream {
     /// terminal FIN. This debt is separate from owner FORGET queue debt so an
     /// unrelated successful FORGET cannot clear its fail-closed deadline.
     terminal_fin_failure: bool,
+    /// Whether an authorization refresh is still evaluated on its merits now
+    /// that the relay has ended this stream (see [`CleanCloseRefresh`], task
+    /// row E1-27).  It never decides the answer.
+    clean_close: CleanCloseRefresh,
     /// Admission of this exact OPEN (see [`StreamAdmission`]).
     ///
     /// The OPEN is pending only until the connector acknowledges it.  A later
@@ -3818,10 +3852,28 @@ enum RecoveryRetryDispatch {
     Failed,
 }
 
+/// How the recovery candidate being replaced by the next attempt was lost.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CandidateLoss {
+    /// The candidate attached to this owner and its carrier then closed: the
+    /// pure state holds its reservation, which is released here.
+    Attached,
+    /// The candidate never reached this owner before its window ran out
+    /// (E1-33): nothing was reserved, so there is nothing to release, and
+    /// its unused ticket is withdrawn.
+    NeverAttached,
+}
+
 struct RecoveryRuntime {
     episode_id: String,
     attempt_no: u64,
     episode_deadline_ms: u64,
+    /// When this attempt's `ROTATE_PREPARE` was queued to the connector, on
+    /// the coordinator's monotonic clock.  The unattached-candidate window is
+    /// measured from here, not from the attempt's start: the closure round
+    /// trip and the ticket issue come first and are not the candidate's time
+    /// (E1-33).
+    prepare_sent_at_ms: Option<u64>,
     roster: StreamRoster,
     /// IDs released since the preceding authenticated closure pair. Older
     /// IDs remain fenced by RotationState and are intentionally omitted from
@@ -3907,6 +3959,11 @@ struct DeviceSession {
     http_freeze_published: bool,
     rotation: Option<RotationRuntime>,
     last_rotation: Instant,
+    /// When the policy timer first held this session's due rotation back
+    /// (task row E1-34): the relay would have refused the candidate, or the
+    /// cap on scheduled rotations still preparing was reached.  Cleared when
+    /// a rotation starts or the session is no longer due.
+    rotation_deferred_since: Option<Instant>,
     rotations_completed: u64,
     total_replayed_frames: u64,
     /// Why the most recent retained recovery of this session was entered,
@@ -3929,6 +3986,37 @@ struct DeviceSession {
     /// owner never sends it `PRINCIPAL_SESSIONS_END`.
     principal_sessions_end: bool,
 }
+
+/// Whether this relay's device data route would admit a rotation candidate
+/// right now (task row E1-34).
+///
+/// A cluster relay's device routes fail closed while its peer runtime is not
+/// ready: the data upgrade is answered `503 CLUSTER_UNREADY` before any
+/// ticket is read.  A scheduled rotation started in that state cannot
+/// succeed.  The connector's candidate dial is refused by this same relay,
+/// the connector freezes admission and old writes to await the owner's
+/// decision (docs/protocol.md, "Abort, deadline and loss during handover"),
+/// and the owner, which never saw a candidate, decides only at the candidate
+/// handshake deadline.  Until then every OPEN it forwards is refused `GOAWAY`
+/// by the connector and answered `503 DEVICE_REJECTED`, also after the
+/// cluster is ready again.  Measured in `verify-m8-acp-cluster`: 3 of 40 runs.
+///
+/// The actor holds no peer runtime, so the listener that owns one installs
+/// this reader once at startup.  It must be cheap and must not block: it is
+/// called on the actor task at most once for each due session on each
+/// maintenance tick.
+/// A relay with no peer runtime installs nothing and is always ready.
+/// Scheduled rotations this relay lets sit in `Preparing` at once (task row
+/// E1-34).  Every one of them is a candidate dial about to arrive: it takes a
+/// device socket permit and, under the key-proof profile, one of the 32
+/// pending proofs.  Sessions that became due together -- all released by the
+/// same return of readiness, or all attached by the same reconnect storm --
+/// would otherwise dial together, be refused `429 SOCKET_LIMIT`, and stay in
+/// step afterwards.  The rest stay due and start as these attach or abort.
+/// A connector-requested rotation is not counted against this and not held.
+pub(crate) const MAX_SCHEDULED_ROTATIONS_PREPARING: usize = 8;
+
+pub(crate) type CandidateAttachReadiness = Arc<dyn Fn() -> bool + Send + Sync>;
 
 enum Command {
     RegisterControl {
@@ -3961,6 +4049,10 @@ enum Command {
         response: oneshot::Sender<EchoOutcome>,
     },
     Tick,
+    /// E1-34: install the readiness of this relay's own device data route,
+    /// which the policy timer consults before it starts a scheduled rotation
+    /// (see [`CandidateAttachReadiness`]).
+    InstallCandidateAttachReadiness(CandidateAttachReadiness),
     /// M3-16: watch one consumer's authorization for one service on this
     /// device session, so the device can be told to end that consumer's
     /// protocol sessions when it is revoked.
@@ -4059,6 +4151,7 @@ enum Command {
         stream_id: u64,
         operation_id: String,
         cause: Option<StreamTerminalCause>,
+        peer_admission: PeerAdmissionAtClose,
         response: oneshot::Sender<bool>,
     },
     OpenHttpStream {
@@ -4163,6 +4256,7 @@ impl Command {
             Self::RegisterControl { .. }
             | Self::AttachData { .. }
             | Self::DispatchEcho { .. }
+            | Self::InstallCandidateAttachReadiness(_)
             | Self::Tick
             | Self::Shutdown(_)
             | Self::RegisterResolved { .. }
@@ -4265,6 +4359,9 @@ pub struct RelayHandle {
     actor_completion: ActorCompletion,
     maintenance_completion: ActorCompletion,
     background_failure: Arc<AtomicBool>,
+    /// Set by `close_all` when every owner release it had to run ran inside
+    /// the shutdown deadline (task row E1-33).
+    owner_release_complete: Arc<AtomicBool>,
     /// `None` only on a test handle with no task behind it.
     actor_task: Option<SupervisedTask>,
     maintenance_task: Option<SupervisedTask>,
@@ -4392,6 +4489,7 @@ impl RelayHandle {
         let actor_completion = ActorCompletion::default();
         let maintenance_completion = ActorCompletion::default();
         let background_failure = Arc::new(AtomicBool::new(false));
+        let owner_release_complete = Arc::new(AtomicBool::new(false));
         let consumer_chunk_reads = Arc::new(AtomicU64::new(0));
         let claim_handoffs = ClaimHandoffs::default();
         #[cfg(test)]
@@ -4423,6 +4521,7 @@ impl RelayHandle {
             actor_completion: actor_completion.clone(),
             maintenance_completion: maintenance_completion.clone(),
             background_failure: background_failure.clone(),
+            owner_release_complete: owner_release_complete.clone(),
             actor_task: None,
             maintenance_task: None,
             #[cfg(test)]
@@ -4468,8 +4567,11 @@ impl RelayHandle {
             cleanup_state,
             background_tasks: JoinSet::new(),
             background_failure,
+            owner_release_complete,
             lifecycle: ActorLifecycle::Running,
             freeze_hold: freeze_hold::FreezeHold::default(),
+            candidate_attach_readiness: None,
+            scheduled_rotations_deferred: 0,
             actor_load,
         };
         // Keep the actor failure boundary attached to the relay-wide
@@ -4539,6 +4641,41 @@ impl RelayHandle {
         handle
     }
 
+    /// Install the readiness of this relay's device data route (task row
+    /// E1-34; [`CandidateAttachReadiness`]).  Called where the device routes
+    /// are built with a peer runtime, so every relay that refuses device
+    /// sockets while unready also defers on the same reading; there is no
+    /// second place to remember.  Synchronous because that builder is: the
+    /// command queue is empty when routes are built, and a full or closed
+    /// queue only loses the deferral, never correctness.  Returns whether
+    /// the actor accepted it.
+    pub(crate) fn install_candidate_attach_readiness(
+        &self,
+        readiness: CandidateAttachReadiness,
+    ) -> bool {
+        self.tx
+            .try_send(Command::InstallCandidateAttachReadiness(readiness))
+            .is_ok()
+    }
+
+    /// What the installed reader says now, or `None` when none is installed.
+    #[cfg(test)]
+    pub(crate) async fn candidate_attach_reading_for_test(&self) -> Option<bool> {
+        let (done_tx, done_rx) = oneshot::channel();
+        self.tx
+            .send(Command::TestMutate(Box::new(move |actor| {
+                let _ = done_tx.send(
+                    actor
+                        .candidate_attach_readiness
+                        .as_ref()
+                        .map(|ready| ready()),
+                );
+            })))
+            .await
+            .expect("actor accepts the test mutation");
+        done_rx.await.expect("the reading was taken")
+    }
+
     /// Wait for one command's reply, bounded by the actor's own completion
     /// (task row M6-C162; see [`ActorCompletion::reply`]).
     async fn reply<T>(&self, mut receiver: oneshot::Receiver<T>) -> Option<T> {
@@ -4579,6 +4716,7 @@ impl RelayHandle {
                 stream_id,
                 operation_id,
                 cause: None,
+                peer_admission: PeerAdmissionAtClose::LiveOrLocal,
             },
             admission,
         )
@@ -4981,6 +5119,27 @@ impl RelayHandle {
         operation_id: String,
         cause: Option<StreamTerminalCause>,
     ) -> bool {
+        self.close_forwarded_echo_stream(
+            key,
+            stream_id,
+            operation_id,
+            cause,
+            PeerAdmissionAtClose::LiveOrLocal,
+        )
+        .await
+    }
+
+    /// [`Self::close_echo_stream_with_cause`] for the owner side of a
+    /// forwarded stream, which also says whether the forwarding peer's
+    /// admission was still live at its exit.
+    pub(crate) async fn close_forwarded_echo_stream(
+        &self,
+        key: SessionKey,
+        stream_id: u64,
+        operation_id: String,
+        cause: Option<StreamTerminalCause>,
+        peer_admission: PeerAdmissionAtClose,
+    ) -> bool {
         let (response, receiver) = oneshot::channel();
         if self
             .tx
@@ -4989,6 +5148,7 @@ impl RelayHandle {
                 stream_id,
                 operation_id,
                 cause,
+                peer_admission,
                 response,
             })
             .await
@@ -5180,6 +5340,12 @@ impl RelayHandle {
         self.join_actor_task().await;
         self.join_maintenance_task().await;
         self.shutdown_result(true)
+    }
+
+    /// Whether the actor's shutdown closed every session and ran every owner
+    /// release inside its deadline (task row E1-33).
+    pub(crate) fn owner_release_complete(&self) -> bool {
+        self.owner_release_complete.load(Ordering::Acquire)
     }
 
     fn shutdown_result(&self, clean_command: bool) -> Result<(), RelayError> {
@@ -5505,10 +5671,22 @@ struct RelayActor {
     /// Published to every [`RelayHandle`]: a background task panicked or
     /// could not be joined, or the cleanup worker failed to shut down.
     background_failure: Arc<AtomicBool>,
+    /// Published to every [`RelayHandle`] at the end of `close_all`: no
+    /// owner or claim release was abandoned, refused or left unjoined, so
+    /// this relay may announce its departure (task row E1-33).  A release
+    /// that ran and was refused by the authority is not visible here; see
+    /// `RunningRelay::shutdown`.
+    owner_release_complete: Arc<AtomicBool>,
     /// Changed only by [`RelayActor::lifecycle_event`].
     lifecycle: ActorLifecycle,
     /// New OPENs held across a data-rotation freeze (task row M3-15).
     freeze_hold: freeze_hold::FreezeHold,
+    /// E1-34: whether this relay's own device data route admits a rotation
+    /// candidate.  `None` (no peer runtime) is always ready.
+    candidate_attach_readiness: Option<CandidateAttachReadiness>,
+    /// E1-34: sessions whose due scheduled rotation the policy timer held
+    /// back at least once, counted once for each such episode.
+    scheduled_rotations_deferred: u64,
     actor_load: Arc<ActorLoad>,
     /// Test hook (task row M6-C214): block this long after a unary
     /// challenge's dispatch deadline is fixed, so a test can make the
@@ -5707,8 +5885,15 @@ impl RelayActor {
                 stream_id,
                 operation_id,
                 cause,
+                peer_admission,
             } => {
-                let _ = self.close_echo_stream_with_cause(&key, stream_id, &operation_id, cause);
+                let _ = self.close_echo_stream_from(
+                    &key,
+                    stream_id,
+                    &operation_id,
+                    cause,
+                    peer_admission,
+                );
             }
         }
     }
@@ -5814,6 +5999,9 @@ impl RelayActor {
                 self.check_principal_watches();
                 self.tick().await;
             }
+            Command::InstallCandidateAttachReadiness(readiness) => {
+                self.candidate_attach_readiness = Some(readiness);
+            }
             #[cfg(test)]
             Command::TestMutate(mutate) => mutate(self),
             Command::WatchPrincipalSessions {
@@ -5879,10 +6067,16 @@ impl RelayActor {
                 stream_id,
                 operation_id,
                 cause,
+                peer_admission,
                 response,
             } => {
-                let closed =
-                    self.close_echo_stream_with_cause(&key, stream_id, &operation_id, cause);
+                let closed = self.close_echo_stream_from(
+                    &key,
+                    stream_id,
+                    &operation_id,
+                    cause,
+                    peer_admission,
+                );
                 // M3-31: the close is often the event that makes the stream's
                 // STREAM_FORGET provable (its FIN and ACK proofs arrived while
                 // the exchange task was still finishing).  Publish it now
@@ -6738,6 +6932,7 @@ impl RelayActor {
                 http_freeze_published: false,
                 rotation,
                 last_rotation: Instant::now(),
+                rotation_deferred_since: None,
                 rotations_completed: 0,
                 total_replayed_frames: 0,
                 last_activated_recovery_reason: None,
@@ -7807,6 +8002,7 @@ impl RelayActor {
                 terminal: false,
                 pending_terminal: None,
                 terminal_fin_failure: false,
+                clean_close: CleanCloseRefresh::Open,
                 admission: StreamAdmission::OpenPending,
                 credit_held: false,
                 closed: closed.clone(),
@@ -8623,6 +8819,16 @@ impl RelayActor {
             .filter(|snapshot_id| !snapshot_id.is_empty())
     }
 
+    /// Whether the session is inside a retained-recovery episode, which
+    /// freezes the relay writer until a successor carrier is activated or the
+    /// episode's own deadline closes the session.
+    fn recovery_episode_running(session: &DeviceSession) -> bool {
+        session
+            .rotation
+            .as_ref()
+            .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Recovering)
+    }
+
     fn rotation_frozen(session: &DeviceSession) -> bool {
         session.rotation.as_ref().is_some_and(|rotation| {
             matches!(
@@ -8831,6 +9037,13 @@ impl RelayActor {
                 && let Some(stream) = session.streams.get_mut(&stream_id)
             {
                 stream.terminal_fin_failure = true;
+                // E1-27: a FIN held behind a rotation freeze was offered at
+                // the close; now that the carrier refused it, it is an
+                // unpublished FIN.  A refresh confirmed here would have the
+                // connector dispatch what it holds and then wait for a FIN
+                // that may never come.  The withdrawal is final even if the
+                // retry later publishes the FIN.
+                stream.clean_close.apply(CleanCloseEvent::EndedOtherwise);
             }
             self.arm_terminal_fin_failure_deadline(key);
         }
@@ -9435,6 +9648,27 @@ impl RelayActor {
         operation_id: &str,
         cause: Option<StreamTerminalCause>,
     ) -> bool {
+        self.close_echo_stream_from(
+            key,
+            stream_id,
+            operation_id,
+            cause,
+            PeerAdmissionAtClose::LiveOrLocal,
+        )
+    }
+
+    /// Close one consumer stream.  `cause` is the typed first cause the
+    /// caller proved, and `peer_admission` what a forwarded stream's owner
+    /// handler knew of its ingress's admission; both also decide whether the
+    /// stream keeps answering a refresh (see [`CleanCloseFacts`]).
+    fn close_echo_stream_from(
+        &mut self,
+        key: &SessionKey,
+        stream_id: u64,
+        operation_id: &str,
+        cause: Option<StreamTerminalCause>,
+        peer_admission: PeerAdmissionAtClose,
+    ) -> bool {
         // A consumer can disappear while its OPEN is still pending admission:
         // the public handler was dropped before the 101, the socket closed
         // before OPENED, or the unclaimed lease expired.  No sequenced frame
@@ -9489,6 +9723,8 @@ impl RelayActor {
         // Set only by the terminal-frame refusal below, from state sampled at
         // the refusal itself.
         let mut queue_exhausted = false;
+        // Set with it: the refusal found no live carrier at all.
+        let mut carrier_lost = false;
         let mut close_terminal = Terminal::Fin;
         let http_diagnostics = self.http_forward_diagnostics.clone();
         let disposition = {
@@ -9574,6 +9810,7 @@ impl RelayActor {
                     .is_some_and(|data_tx| data_tx.capacity() == 0);
                 let budget_full = session.queue_budget.data_exhausted();
                 queue_exhausted = carrier_live && (slots_full || budget_full);
+                carrier_lost = !carrier_live;
                 TerminalDisposition::Failed
             }
         };
@@ -9593,11 +9830,18 @@ impl RelayActor {
             // A *deferred* terminal is not a failure and arms no deadline.
             self.arm_terminal_fin_failure_deadline(key);
             // An HTTP stream keeps its refused terminal for an ordered retry
-            // while that deadline runs.
+            // while that deadline runs.  So does any stream whose terminal
+            // was refused because the carrier is gone (E1-33): the close can
+            // arrive after the carrier died and before the actor has frozen
+            // the writer for the recovery that follows.  Retained, the
+            // terminal is published on the successor carrier with the
+            // continuing sequence, exactly as one deferred behind the freeze
+            // is; dropped, nothing could ever publish it and the deadline was
+            // certain to end a session that was about to recover.
             if let Some(stream) = self
                 .session_mut(key)
                 .and_then(|session| session.streams.get_mut(&stream_id))
-                && stream.http.is_some()
+                && (stream.http.is_some() || !queue_exhausted && carrier_lost)
             {
                 stream.pending_terminal = Some(close_terminal);
             }
@@ -9647,6 +9891,36 @@ impl RelayActor {
                 if !fin_queued {
                     stream.terminal_fin_failure = true;
                 }
+                // E1-27: only a record stream ended by the relay's own FIN --
+                // on the wire, or held behind a rotation freeze -- whose
+                // authorization was confirmed at least once and has no
+                // failure recorded keeps answering a refresh on its merits,
+                // and only when the close is a consumer's: not one caused by
+                // lost peer trust, a drain or another relay-side cause.  A
+                // RESET, an unpublished FIN, an expired token (recorded just
+                // above as `AUTHORIZATION_EXPIRED`), a stream that was never
+                // confirmed (the relay dispatched nothing on it, so the
+                // connector holds no record) and every HTTP stream end the
+                // offer here.  The cause is the same one the terminal event
+                // below records.
+                let close_site_cause = if queue_exhausted {
+                    Some(StreamTerminalCause::QueueExhausted)
+                } else if credit_held {
+                    Some(StreamTerminalCause::DelayedCredit)
+                } else {
+                    None
+                };
+                stream.clean_close.apply(
+                    CleanCloseFacts {
+                        relay_fin_published: fin_queued && matches!(close_terminal, Terminal::Fin),
+                        record_stream: stream.http.is_none(),
+                        confirmed_once: stream.authorized_until.is_some(),
+                        authorization_failed: stream.authorization_failure_code.is_some(),
+                        cause: cause.or(close_site_cause),
+                        peer_admission,
+                    }
+                    .event(),
+                );
                 Self::release_echo_stream_state(stream, &queue_budget, false);
                 // A terminal still deferred behind a rotation freeze is
                 // recorded when it is reclaimed, so the record carries the
@@ -9726,6 +10000,84 @@ impl RelayActor {
             self.arm_terminal_fin_failure_deadline(key);
         }
         queued
+    }
+
+    /// Whether a rotation candidate dialled now would pass this relay's own
+    /// device data route (task row E1-34; [`CandidateAttachReadiness`]).
+    /// Decide whether a due scheduled rotation starts on this tick, and keep
+    /// the deferral record (task row E1-34).
+    ///
+    /// Held back while this relay's own device data route would refuse the
+    /// candidate, but for no longer than one candidate handshake window: the
+    /// reading is this relay's, and the candidate may land on another relay
+    /// that would accept it, so past that bound the rotation is attempted
+    /// anyway.  Held back, without a bound, while
+    /// [`MAX_SCHEDULED_ROTATIONS_PREPARING`] scheduled rotations have not
+    /// attached a candidate yet; that count falls as they attach or abort.
+    fn release_scheduled_rotation(&mut self, key: &SessionKey, due: bool) -> bool {
+        if !due {
+            if let Some(session) = self.session_mut(key) {
+                session.rotation_deferred_since = None;
+            }
+            return false;
+        }
+        let deferred_for = self
+            .session_for(key)
+            .and_then(|session| session.rotation_deferred_since)
+            .map(|since| since.elapsed());
+        let ceiling = self
+            .session_for(key)
+            .and_then(|session| session.rotation.as_ref())
+            .map(|rotation| Duration::from_millis(rotation.state.config().handshake_timeout_ms));
+        let past_ceiling = matches!(
+            (deferred_for, ceiling),
+            (Some(waited), Some(ceiling)) if waited >= ceiling
+        );
+        let release = (past_ceiling || self.candidate_attach_admitted(key))
+            && self.scheduled_rotations_preparing() < MAX_SCHEDULED_ROTATIONS_PREPARING;
+        let first_deferral = !release && deferred_for.is_none();
+        if let Some(session) = self.session_mut(key) {
+            if release {
+                session.rotation_deferred_since = None;
+            } else if first_deferral {
+                session.rotation_deferred_since = Some(Instant::now());
+            }
+        }
+        if first_deferral {
+            self.scheduled_rotations_deferred = self.scheduled_rotations_deferred.saturating_add(1);
+        }
+        release
+    }
+
+    /// Sessions whose rotation is `Preparing`: PREPARE is out, or its ticket
+    /// is being issued, and no candidate has attached.
+    fn scheduled_rotations_preparing(&self) -> usize {
+        self.sessions
+            .values()
+            .filter(|session| {
+                session
+                    .rotation
+                    .as_ref()
+                    .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Preparing)
+            })
+            .count()
+    }
+
+    fn candidate_attach_admitted(&self, key: &SessionKey) -> bool {
+        let admitted = self
+            .candidate_attach_readiness
+            .as_ref()
+            .is_none_or(|ready| ready());
+        if !admitted {
+            tracing::debug!(
+                device_id = %key.device_id,
+                session_id = %key.session_id,
+                epoch = key.epoch,
+                reason = "policy_timer",
+                phase = "rotation_deferred_cluster_unready",
+            );
+        }
+        admitted
     }
 
     fn start_rotation(
@@ -10184,6 +10536,9 @@ impl RelayActor {
             && let Some(rotation) = session.rotation.as_mut()
         {
             rotation.pending_ticket = None;
+            if let Some(recovery) = rotation.recovery.as_mut() {
+                recovery.prepare_sent_at_ms = Some(monotonic_millis());
+            }
             rotation.prepare_message_id = prepare_id.clone();
             rotation.last_message_id = prepare_id;
             if pending.request.is_none()
@@ -10424,6 +10779,7 @@ impl RelayActor {
                 episode_id: local_closed.episode_id.clone(),
                 attempt_no: 1,
                 episode_deadline_ms,
+                prepare_sent_at_ms: None,
                 roster,
                 expected_closed_connection_ids: local_closed.closed_connection_ids.clone(),
                 local_closed: Some(local_closed.clone()),
@@ -10601,7 +10957,11 @@ impl RelayActor {
         if !dispatched {
             return RecoveryRetryDispatch::NotPending;
         }
-        if self.retry_recovery_after_candidate_loss(key, &failed_connection_id) {
+        if self.retry_recovery_after_candidate_loss(
+            key,
+            &failed_connection_id,
+            CandidateLoss::Attached,
+        ) {
             RecoveryRetryDispatch::Started
         } else {
             RecoveryRetryDispatch::Failed
@@ -10628,10 +10988,17 @@ impl RelayActor {
     /// generation. Each retry attests only the newly released candidate;
     /// earlier IDs remain fenced in the pure state and are already covered by
     /// the preceding authenticated closure pair.
+    ///
+    /// A candidate that never attached ([`CandidateLoss::NeverAttached`]) is
+    /// replaced the same way.  The connector reserved that candidate's
+    /// identity when it took the attempt's `ROTATE_PREPARE`, so its next
+    /// `RECOVERY_CLOSED` attests exactly that identity, as it does for an
+    /// attached candidate; the owner reserved nothing and releases nothing.
     fn retry_recovery_after_candidate_loss(
         &mut self,
         key: &SessionKey,
         failed_connection_id: &str,
+        loss: CandidateLoss,
     ) -> bool {
         let now_ms = monotonic_millis();
         let journal_bytes = self.options.limits.max_queue_bytes.min(4 * 1024 * 1024);
@@ -10651,8 +11018,17 @@ impl RelayActor {
             let Some(previous_recovery) = rotation.recovery.as_ref() else {
                 return false;
             };
+            let loss_matches_progress = match loss {
+                CandidateLoss::Attached => previous_recovery.progress.candidate_attached(),
+                CandidateLoss::NeverAttached => {
+                    previous_recovery.progress.peer_closure_accepted()
+                        && !previous_recovery.progress.candidate_attached()
+                        && rotation.pending_ticket.is_none()
+                        && rotation.candidate.is_none()
+                }
+            };
             if rotation.state.phase() != RotationPhase::Recovering
-                || !previous_recovery.progress.candidate_attached()
+                || !loss_matches_progress
                 || previous_attempt.new_connection_id != failed_connection_id
             {
                 return false;
@@ -10667,14 +11043,15 @@ impl RelayActor {
             // history, but repeating them would exceed the wire's two-entry
             // physical closure bound before attempt three.
             let expected = vec![failed_connection_id.to_owned()];
-            if rotation
-                .state
-                .close_for_recovery(
-                    failed_connection_id,
-                    ClosureEvidence::closed(failed_connection_id),
-                    now_ms,
-                )
-                .is_err()
+            if loss == CandidateLoss::Attached
+                && rotation
+                    .state
+                    .close_for_recovery(
+                        failed_connection_id,
+                        ClosureEvidence::closed(failed_connection_id),
+                        now_ms,
+                    )
+                    .is_err()
             {
                 return false;
             }
@@ -10760,6 +11137,7 @@ impl RelayActor {
                 episode_id: previous_episode_id,
                 attempt_no,
                 episode_deadline_ms: previous_deadline,
+                prepare_sent_at_ms: None,
                 roster,
                 expected_closed_connection_ids: expected,
                 local_closed: Some(local_closed),
@@ -10791,8 +11169,132 @@ impl RelayActor {
         let Some((control_tx, budget, begin, closed)) = prepared else {
             return false;
         };
+        if loss == CandidateLoss::NeverAttached {
+            // The abandoned candidate's ticket was never redeemed here.
+            // Withdrawing it is what makes that credential dead: a later
+            // presentation finds no ticket and is refused before any
+            // redemption starts.
+            self.tickets.retain(|_, ticket| {
+                !(ticket.tenant_id == key.tenant_id
+                    && ticket.device_id == key.device_id
+                    && ticket.session_id == key.session_id
+                    && ticket.epoch == key.epoch
+                    && ticket.connection_id == failed_connection_id
+                    && ticket.is_candidate())
+            });
+        }
         queue_control(&control_tx, &budget, begin).is_ok()
             && queue_control(&control_tx, &budget, closed).is_ok()
+    }
+
+    /// The maintenance tick's question about a recovery candidate that has
+    /// not attached (E1-33); see [`unattached_candidate`].  Returns the
+    /// decision and, for `Abandon`, the candidate's connection ID.
+    ///
+    /// Before this existed the attempt deadline was the only clock on such a
+    /// candidate, and it ended the whole episode: with a device attached
+    /// through a non-owner ingress and the owner's peer path cut, the
+    /// connector's recovery dial is refused by the ingress in milliseconds,
+    /// nothing ever reaches this owner, and the session closed
+    /// `ROTATION_DEADLINE_EXPIRED` at the first attempt's deadline with the
+    /// rest of the episode budget unused.
+    fn poll_unattached_recovery_candidate(
+        &self,
+        key: &SessionKey,
+        now_ms: u64,
+    ) -> (UnattachedCandidate, Option<String>) {
+        let not_applicable = (UnattachedCandidate::NotApplicable, None);
+        let Some(rotation) = self
+            .session_for(key)
+            .and_then(|session| session.rotation.as_ref())
+        else {
+            return not_applicable;
+        };
+        if rotation.state.phase() != RotationPhase::Recovering {
+            return not_applicable;
+        }
+        let (Some(recovery), Some(attempt)) =
+            (rotation.recovery.as_ref(), rotation.attempt.as_ref())
+        else {
+            return not_applicable;
+        };
+        // Not sent yet, a ticket still being issued, or a candidate this
+        // owner already holds: not this decision's case.
+        let Some(prepare_sent_at_ms) = recovery
+            .prepare_sent_at_ms
+            .filter(|_| rotation.pending_ticket.is_none() && rotation.candidate.is_none())
+        else {
+            return not_applicable;
+        };
+        // A ticket this owner is redeeming right now belongs to a candidate
+        // that has reached it; its checks end by themselves, attaching the
+        // candidate or rolling the ticket back.
+        let ticket_consuming = self.tickets.values().any(|ticket| {
+            ticket.is_candidate()
+                && ticket.is_consuming()
+                && ticket.tenant_id == key.tenant_id
+                && ticket.device_id == key.device_id
+                && ticket.session_id == key.session_id
+                && ticket.epoch == key.epoch
+                && ticket.connection_id == attempt.new_connection_id
+        });
+        let decision = unattached_candidate(
+            &recovery.progress,
+            ticket_consuming,
+            UnattachedCandidateClock {
+                attempt_no: recovery.attempt_no,
+                maximum_attempts: u64::from(tunnel_protocol::rotation::MAX_RECOVERY_ATTEMPTS),
+                prepare_sent_at_ms,
+                episode_deadline_ms: recovery.episode_deadline_ms,
+                window_ms: tunnel_protocol::rotation::unattached_recovery_window_ms(
+                    rotation.state.config().recovery_timeout_ms,
+                ),
+                now_ms,
+            },
+        );
+        let candidate =
+            (decision == UnattachedCandidate::Abandon).then(|| attempt.new_connection_id.clone());
+        (decision, candidate)
+    }
+
+    /// One maintenance tick's deadline decision for a session's rotation or
+    /// recovery attempt: `Some(reason)` when the session has to close.
+    ///
+    /// A recovery candidate that has not attached is decided first (E1-33).
+    /// While another attempt still fits in the episode, the attempt deadline
+    /// does not end the episode (`Waiting`); the wait ends at the attempt's
+    /// window, which is before the episode deadline, and the decision is
+    /// taken again on every tick.  When the window has run out the next
+    /// attempt begins, and only a refusal to begin it closes the session.
+    /// Every other situation is the ordinary attempt/episode deadline.
+    fn poll_recovery_and_rotation_deadline_at(
+        &mut self,
+        key: &SessionKey,
+        now_ms: u64,
+    ) -> Option<&'static str> {
+        match self.poll_unattached_recovery_candidate(key, now_ms) {
+            (UnattachedCandidate::NotApplicable, _) => self
+                .poll_rotation_deadline_at(key, now_ms)
+                .then_some("ROTATION_DEADLINE_EXPIRED"),
+            (UnattachedCandidate::Waiting, _) => None,
+            (UnattachedCandidate::Abandon, candidate) => {
+                let started = candidate.is_some_and(|connection_id| {
+                    self.retry_recovery_after_candidate_loss(
+                        key,
+                        &connection_id,
+                        CandidateLoss::NeverAttached,
+                    )
+                });
+                tracing::info!(
+                    device_id = %key.device_id,
+                    session_id = %key.session_id,
+                    epoch = key.epoch,
+                    started,
+                    stage = "recovery_unattached_candidate_abandoned",
+                );
+                (!started).then_some("RECOVERY_CANDIDATE_FAILED")
+            }
+        }
     }
 
     fn begin_rotation_quiesce(&mut self, key: &SessionKey) {
@@ -12129,14 +12631,12 @@ impl RelayActor {
     /// fails closed rather than leaving an old or candidate carrier allocated
     /// indefinitely; after commit the lingering old transport is force-retired
     /// instead, because the candidate is already serving the retained streams.
-    fn poll_rotation_deadline(&mut self, key: &SessionKey) -> bool {
-        self.poll_rotation_deadline_at(key, monotonic_millis())
-    }
-
-    /// Explicit-clock body of [`Self::poll_rotation_deadline`].  Deterministic
-    /// regressions drive the absolute deadline directly instead of waiting on
-    /// the process monotonic clock; the production caller above always passes
-    /// the real sample.
+    ///
+    /// The clock is explicit.  Deterministic regressions drive the absolute
+    /// deadline directly instead of waiting on the process monotonic clock;
+    /// the production caller, the maintenance tick through
+    /// [`Self::poll_recovery_and_rotation_deadline_at`], always passes the
+    /// real sample.
     fn poll_rotation_deadline_at(&mut self, key: &SessionKey, now_ms: u64) -> bool {
         let mut send_abort = false;
         let mut expired = false;
@@ -12684,6 +13184,7 @@ impl RelayActor {
                 })
                 .is_ok()
         {
+            recovery.prepare_sent_at_ms = Some(monotonic_millis());
             rotation.prepare_message_id = prepare_message_id.clone();
             rotation.last_message_id = prepare_message_id;
             rotation.abort.reset();
@@ -14209,6 +14710,11 @@ impl RelayActor {
             /// stream while it waits for an answer, so it is refused with the
             /// exact typed invalidation instead of being dropped.
             TerminalStream,
+            /// The challenge names a stream the relay ended with its own
+            /// clean FIN (E1-27) and does not match its frozen identity.  It
+            /// is refused like any mismatch, but with no stream-state change:
+            /// the FIN was published normally and owes no FIN debt.
+            CleanlyClosedStream,
         }
         let mut mismatched = None;
         // A challenge proves the connector admitted a unary echo's OPEN.  An
@@ -14279,14 +14785,24 @@ impl RelayActor {
             let identity_mismatch = challenge.permission_digest != expected_digest
                 || challenge.grant_revision != stream.grant.revision
                 || challenge.service_id != stream.service_id.to_string();
-            if stream.terminal {
+            // E1-27: a stream the relay ended with its own clean FIN still
+            // has its refresh evaluated on its merits, by the same read and
+            // the same checks as an open stream; see `CleanCloseRefresh`.
+            let cleanly_closed = stream.terminal && stream.clean_close.offered();
+            if stream.terminal && !cleanly_closed {
                 mismatched = Some(MismatchedChallenge::TerminalStream);
+                None
+            } else if identity_mismatch && cleanly_closed {
+                stream.clean_close.apply(CleanCloseEvent::RefreshRefused);
+                mismatched = Some(MismatchedChallenge::CleanlyClosedStream);
                 None
             } else if identity_mismatch {
                 mismatched = Some(MismatchedChallenge::Stream);
                 None
             } else {
-                stream.admission.apply(AdmissionEvent::Admitted);
+                if !cleanly_closed {
+                    stream.admission.apply(AdmissionEvent::Admitted);
+                }
                 stream.authorization_in_flight = true;
                 stream.authorization_started_at_ms = Some(authorization_started_at_ms);
                 stream.authorization_deadline_ms = Some(authorization_deadline_ms);
@@ -14328,6 +14844,13 @@ impl RelayActor {
                         &key,
                         &challenge,
                         TERMINAL_STREAM_CHALLENGE_REASON,
+                    );
+                }
+                Some(MismatchedChallenge::CleanlyClosedStream) => {
+                    self.answer_terminal_stream_challenge(
+                        &key,
+                        &challenge,
+                        CHALLENGE_MISMATCH_REASON,
                     );
                 }
                 None => {}
@@ -14812,12 +15335,19 @@ impl RelayActor {
         challenge: DeviceChallenge,
         result: ChallengeAuthorizationResult,
     ) {
-        let Some((grant, consumer_expires_at, challenge_id)) = self
+        // E1-27: a stream the relay ended with its own clean FIN while this
+        // read was outstanding (or before the challenge arrived) is still
+        // answered on its merits.  Everything below -- the owner fence, the
+        // device identity, the grant revision and digest, every expiry bound
+        // -- runs unchanged for it; only the answer's delivery differs,
+        // because a terminal stream has no relay stream state left to change
+        // (`refuse_stream_challenge`, and the confirmation further down).
+        let Some((grant, consumer_expires_at, challenge_id, cleanly_closed)) = self
             .session_for(&key)
             .and_then(|session| session.streams.get(&challenge.stream_id))
             .filter(|stream| {
                 stream.authorization_in_flight
-                    && !stream.terminal
+                    && (!stream.terminal || stream.clean_close.offered())
                     && stream.grant.revision == challenge.grant_revision
                     && stream.service_id.to_string() == challenge.service_id
             })
@@ -14826,6 +15356,7 @@ impl RelayActor {
                     stream.grant.clone(),
                     stream.consumer_expires_at,
                     stream.challenge_id.clone(),
+                    stream.terminal,
                 )
             })
         else {
@@ -14856,20 +15387,30 @@ impl RelayActor {
         let (current, owner, identity, owner_deadline) = match result {
             Ok(value) => value,
             Err(_) => {
-                self.invalidate_stream_challenge(&key, &challenge, "authorization unavailable");
+                self.refuse_stream_challenge(
+                    &key,
+                    &challenge,
+                    cleanly_closed,
+                    "authorization unavailable",
+                );
                 return;
             }
         };
         let Some(current) = current else {
-            self.invalidate_stream_challenge(&key, &challenge, "grant unavailable");
+            self.refuse_stream_challenge(&key, &challenge, cleanly_closed, "grant unavailable");
             return;
         };
         let Some(owner) = owner else {
-            self.invalidate_stream_challenge(&key, &challenge, "owner unavailable");
+            self.refuse_stream_challenge(&key, &challenge, cleanly_closed, "owner unavailable");
             return;
         };
         let Some(identity) = identity else {
-            self.invalidate_stream_challenge(&key, &challenge, "device authorization unavailable");
+            self.refuse_stream_challenge(
+                &key,
+                &challenge,
+                cleanly_closed,
+                "device authorization unavailable",
+            );
             return;
         };
         // Anchor the confirmation before reading the wall clock that bounds
@@ -14900,7 +15441,7 @@ impl RelayActor {
                 && grant.service_id == current.service_id
         });
         if !valid {
-            self.invalidate_stream_challenge(&key, &challenge, "authorization changed");
+            self.refuse_stream_challenge(&key, &challenge, cleanly_closed, "authorization changed");
             return;
         }
         let challenge_remaining = challenge
@@ -14942,7 +15483,7 @@ impl RelayActor {
                 OWNER_UNAVAILABLE_CODE => "owner unavailable",
                 _ => "authorization stale",
             };
-            self.invalidate_stream_challenge(&key, &challenge, reason);
+            self.refuse_stream_challenge(&key, &challenge, cleanly_closed, reason);
             return;
         }
         let confirmation = wire::authorization_confirmed(wire::AuthorizationConfirmation {
@@ -14957,7 +15498,23 @@ impl RelayActor {
             remaining_ms,
         });
         if self.send_control(&key, confirmation).is_err() {
-            self.invalidate_stream_challenge(&key, &challenge, "control unavailable");
+            self.refuse_stream_challenge(&key, &challenge, cleanly_closed, "control unavailable");
+            return;
+        }
+        if cleanly_closed {
+            // The confirmation is the whole effect: the connector dispatches
+            // what it held, in order, under a real confirmation, then answers
+            // the FIN.  The relay sends nothing more on this stream, so its
+            // own dispatch gate, admission deadline and grant snapshot are
+            // left as the terminal transition left them.  The offer stays
+            // open until the connector's terminal frame arrives.
+            if let Some(session) = self.session_mut(&key)
+                && let Some(stream) = session.streams.get_mut(&challenge.stream_id)
+            {
+                stream.authorization_in_flight = false;
+                stream.authorization_started_at_ms = None;
+                stream.authorization_deadline_ms = None;
+            }
             return;
         }
         let pending = if let Some(session) = self.session_mut(&key)
@@ -14999,6 +15556,36 @@ impl RelayActor {
         }
     }
 
+    /// Refuse one stream challenge after its catalog read.
+    ///
+    /// An open stream takes [`Self::invalidate_stream_challenge`].  A stream
+    /// the relay already ended with its own clean FIN (E1-27) is answered
+    /// with the same typed reason but no stream-state change -- its FIN was
+    /// published normally, so it owes no FIN debt and arms no fail-closed
+    /// deadline -- and its refresh offer ends: the connector resets what it
+    /// held, an explicit outcome for every undispatched record.
+    fn refuse_stream_challenge(
+        &mut self,
+        key: &SessionKey,
+        challenge: &DeviceChallenge,
+        cleanly_closed: bool,
+        reason: &str,
+    ) {
+        if !cleanly_closed {
+            self.invalidate_stream_challenge(key, challenge, reason);
+            return;
+        }
+        if let Some(session) = self.session_mut(key)
+            && let Some(stream) = session.streams.get_mut(&challenge.stream_id)
+        {
+            stream.authorization_in_flight = false;
+            stream.authorization_started_at_ms = None;
+            stream.authorization_deadline_ms = None;
+            stream.clean_close.apply(CleanCloseEvent::RefreshRefused);
+        }
+        self.answer_terminal_stream_challenge(key, challenge, reason);
+    }
+
     fn authorization_failure_code(reason: &str) -> &'static str {
         match reason {
             "authorization expired" => "AUTHORIZATION_EXPIRED",
@@ -15019,7 +15606,9 @@ impl RelayActor {
     /// public consumer registration is dropped, the unclaimed admission lease
     /// expires, or the stream closes normally, all of which can land between
     /// the connector's `AUTHORIZATION_CHALLENGE` and the relay's catalog
-    /// answer.  The relay releases its own admission slot at that terminal
+    /// answer.  (A record stream that closed normally with the relay's own
+    /// FIN is first answered on its merits, E1-27; it reaches this function
+    /// only for a refusal, with the reason an open stream would be given.)  The relay releases its own admission slot at that terminal
     /// transition, but the connector keeps the stream — and the slot it
     /// charges against its own `max_streams` — until it learns the outcome of
     /// its challenge; a silently dropped challenge therefore leaves the two
@@ -15254,6 +15843,7 @@ impl RelayActor {
             transitioned = !stream.terminal;
             stream.terminal = true;
             stream.terminal_fin_failure = true;
+            stream.clean_close.apply(CleanCloseEvent::EndedOtherwise);
             let pending_bytes = stream.pending_record_bytes;
             stream.pending_record_bytes = 0;
             // Partial response bytes and their charge stay with the
@@ -16070,10 +16660,12 @@ impl RelayActor {
                             }
                             FrameKind::Fin => {
                                 stream_terminal_receipt_observed = true;
+                                stream.clean_close.apply(CleanCloseEvent::ConnectorTerminal);
                                 http.accept_fin();
                             }
                             FrameKind::Reset => {
                                 stream_terminal_receipt_observed = true;
+                                stream.clean_close.apply(CleanCloseEvent::ConnectorTerminal);
                                 let reason = ready_frame
                                     .reset_reason()
                                     .ok()
@@ -16112,6 +16704,10 @@ impl RelayActor {
                         // the public side closed first). Record a receipt for
                         // the actual FIN/RESET independently of that latch.
                         stream_terminal_receipt_observed = true;
+                        // The connector has ended its direction: whatever it
+                        // held behind a refresh is dispatched or discarded,
+                        // so the clean-close offer (E1-27) ends here.
+                        stream.clean_close.apply(CleanCloseEvent::ConnectorTerminal);
                         if !stream.terminal {
                             stream_terminal_transitioned = true;
                             stream.terminal = true;
@@ -16646,9 +17242,19 @@ impl RelayActor {
                 self.close_session(&key, FLOW_CONTROL_UNDELIVERABLE).await;
                 continue;
             }
-            let terminal_fin_failure_expired = self
-                .session_for(&key)
-                .is_some_and(|session| session.terminal_fin_failure_deadline.expired(now));
+            // A terminal that could not be published is owed to the
+            // successor carrier while a recovery episode is running: the
+            // writer is frozen, so nothing can publish it before the episode
+            // ends, and the episode has its own absolute deadline.  The
+            // fail-closed window is not extended or re-armed.  It is checked
+            // again on the first tick after the episode ends, by which time
+            // `flush_frozen_writes` has either published the terminal on the
+            // activated carrier or the window closes the session as before
+            // (E1-33).  A failed episode closes the session itself.
+            let terminal_fin_failure_expired = self.session_for(&key).is_some_and(|session| {
+                session.terminal_fin_failure_deadline.expired(now)
+                    && !Self::recovery_episode_running(session)
+            });
             if terminal_fin_failure_expired {
                 self.close_session(&key, "TERMINAL_FIN_TIMEOUT").await;
                 continue;
@@ -16660,8 +17266,10 @@ impl RelayActor {
                 self.close_session(&key, "OWNER_FORGET_TIMEOUT").await;
                 continue;
             }
-            if self.poll_rotation_deadline(&key) {
-                self.close_session(&key, "ROTATION_DEADLINE_EXPIRED").await;
+            if let Some(reason) =
+                self.poll_recovery_and_rotation_deadline_at(&key, monotonic_millis())
+            {
+                self.close_session(&key, reason).await;
                 continue;
             }
             self.poll_rotation_barrier(&key);
@@ -16694,6 +17302,11 @@ impl RelayActor {
                                 )
                     })
             });
+            // E1-34: a scheduled rotation waits while this relay would refuse
+            // its own candidate, or while enough scheduled rotations are
+            // still preparing.  The session stays due, so a later tick
+            // starts it; nothing is skipped.
+            let rotation_due = self.release_scheduled_rotation(&key, rotation_due);
             if rotation_due
                 && let RotationStart::Failed(close_reason) =
                     self.start_rotation(&key, None, "policy_timer", None)
@@ -17672,6 +18285,7 @@ impl RelayActor {
                 stream_id,
                 operation_id,
                 cause,
+                peer_admission,
                 response,
             } => {
                 // Reaching this arm *is* the proof of a planned drain: the
@@ -17679,11 +18293,12 @@ impl RelayActor {
                 // commands are completed here. A cause the closing handler
                 // proved for itself stays exactly as it was; only an
                 // otherwise unclassified close is named a planned drain.
-                let _ = response.send(self.close_echo_stream_with_cause(
+                let _ = response.send(self.close_echo_stream_from(
                     &key,
                     stream_id,
                     &operation_id,
                     cause.or(Some(StreamTerminalCause::PlannedDrain)),
+                    peer_admission,
                 ));
             }
             Command::Shutdown(response) => {
@@ -17881,6 +18496,16 @@ impl RelayActor {
                 capacity = CLEANUP_QUEUE_CAPACITY,
                 "owner claims beyond the cleanup queue were released at relay shutdown"
             );
+        }
+        // E1-33: every session is closed and every release this relay had
+        // to run has run.  Only then may it announce its departure.
+        if joined
+            && owners_abandoned == 0
+            && abandoned == 0
+            && refused == 0
+            && !self.background_failure.load(Ordering::Acquire)
+        {
+            self.owner_release_complete.store(true, Ordering::Release);
         }
     }
 
@@ -18187,6 +18812,9 @@ impl RelayActor {
                 rotation_deadline_forced_retirement,
                 rotation_connector_retirement_missing,
                 rotation_diagnostics,
+                scheduled_rotation_deferred_ms: session
+                    .rotation_deferred_since
+                    .map(|since| u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)),
                 streams,
             });
         }
@@ -18196,6 +18824,7 @@ impl RelayActor {
             lifetime_application_dispatches: self.lifetime_application_dispatches,
             lifetime_consumer_chunk_reads: self.consumer_chunk_reads.load(Ordering::Acquire),
             control_registration_conflicts: self.control_registration_conflicts,
+            scheduled_rotations_deferred: self.scheduled_rotations_deferred,
             http_writer_parks: self.http_maintenance.writer_parks_total,
             http_writer_reparks: self.http_maintenance.writer_reparks_total,
             consumer_write_diagnostics: self.consumer_write_diagnostics.snapshot(),
@@ -19374,6 +20003,26 @@ impl RunningRelay {
         // also cancels the same token itself when `run` returns, and `Drop`
         // remains the emergency cancellation path.
         let actor_shutdown = tokio::time::timeout_at(deadline, self.handle.shutdown()).await;
+
+        // E1-33: a graceful stop is announced here, and only here: the
+        // first point at which the actor has closed every session and run
+        // every owner release.  KNOWN GAP: `close_all` cancels the shared
+        // shutdown token before it closes sessions, and the private peer
+        // listener stops on that token, so peers can already have seen
+        // this relay refuse a probe (with its beacon still present, which
+        // keeps them unready) before the marker is readable.  Not announced when the actor's shutdown failed,
+        // timed out, raced an earlier cancellation or left a release
+        // unfinished: the peers then use the absence confirmations.  One
+        // bounded authority call; `Drop` never reaches this.
+        if matches!(actor_shutdown, Ok(Ok(())))
+            && self.handle.owner_release_complete()
+            && let Some(liveness) = self
+                .peer_runtime
+                .as_ref()
+                .and_then(|peer_runtime| peer_runtime.relay_liveness())
+        {
+            let _ = liveness.publish_departure().await;
+        }
         self.cancel.cancel();
 
         // Cancellation can still win the actor's select before the explicit
@@ -20034,6 +20683,7 @@ mod stream_identity_tests {
                     terminal: false,
                     pending_terminal: None,
                     terminal_fin_failure: false,
+                    clean_close: Default::default(),
                     admission: crate::actor::StreamAdmission::Admitted,
                     credit_held: false,
                     closed: tokio_util::sync::CancellationToken::new(),
@@ -20192,6 +20842,7 @@ mod stream_identity_tests {
                     terminal: false,
                     pending_terminal: None,
                     terminal_fin_failure: false,
+                    clean_close: Default::default(),
                     admission: crate::actor::StreamAdmission::Admitted,
                     credit_held: false,
                     closed: tokio_util::sync::CancellationToken::new(),
@@ -20787,6 +21438,7 @@ mod stream_identity_tests {
             http_freeze_published: false,
             rotation: None,
             last_rotation: std::time::Instant::now(),
+            rotation_deferred_since: None,
             rotations_completed: 0,
             total_replayed_frames: 0,
             last_activated_recovery_reason: None,
@@ -20846,8 +21498,11 @@ mod stream_identity_tests {
             }),
             background_tasks: tokio::task::JoinSet::new(),
             background_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            owner_release_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lifecycle: super::ActorLifecycle::Running,
             freeze_hold: super::freeze_hold::FreezeHold::default(),
+            candidate_attach_readiness: None,
+            scheduled_rotations_deferred: 0,
             actor_load: Arc::default(),
         };
         (
@@ -21147,6 +21802,102 @@ mod stream_identity_tests {
         ));
     }
 
+    /// Task row E1-31, the owner's half, for a stream that was never
+    /// confirmed (since task row E1-27 its close withdraws the refresh offer
+    /// at once; the case with the offer live is
+    /// `e1_31_the_owner_forgets_a_cleanly_closed_stream_whose_refresh_read_is_in_flight`
+    /// in `actor_clean_close_refresh_tests.rs`).  A device challenge whose catalog
+    /// read is still in flight is no part of the owner's STREAM_FORGET
+    /// proof: once the stream has closed in both directions the FORGET is
+    /// the next control message, with the challenge unanswered.  A challenge
+    /// that arrives after the FORGET names a stream this owner no longer
+    /// holds and gets no answer at all.  The connector must therefore take a
+    /// FORGET for a stream whose challenge is outstanding
+    /// (`release_input_withheld_from_a_forgotten_stream` in the client).
+    #[tokio::test]
+    async fn e1_31_the_owner_forgets_a_closed_stream_without_answering_its_challenge() {
+        let mut fixture =
+            open_terminal_latch_stream("e1-31-forget-unanswered", "forwarded-request-731").await;
+        let stream_id = fixture.registration.stream_id;
+        let operation_id = fixture.registration.operation_id.clone();
+        let (service_id, digest, revision) = fixture
+            .actor
+            .sessions
+            .get(&fixture.key.scope())
+            .and_then(|session| session.streams.get(&stream_id))
+            .map(|stream| {
+                let service_id = stream.service_id.to_string();
+                (
+                    service_id.clone(),
+                    super::wire::permission_digest(&stream.grant, &service_id),
+                    stream.grant.revision,
+                )
+            })
+            .expect("the admitted stream");
+        let challenge = |label: &str| {
+            ControlMessage::AuthorizationChallenge(tunnel_protocol::AuthorizationChallenge::new(
+                format!("{label}-message"),
+                fixture.key.session_id.clone(),
+                fixture.key.epoch,
+                stream_id,
+                format!("{label}-challenge"),
+                format!("{label}-nonce"),
+                service_id.clone(),
+                digest.clone(),
+                revision,
+            ))
+        };
+        let in_flight = challenge("in-flight");
+        let late = challenge("late");
+
+        // The challenge is accepted and its catalog read started.  The
+        // read's result returns through the actor's command queue, which
+        // this test never drains: the read stays in flight, as it does for
+        // the length of a real catalog round trip.
+        fixture
+            .actor
+            .inbound_control(fixture.key.clone(), in_flight)
+            .await;
+        assert!(
+            fixture
+                .actor
+                .sessions
+                .get(&fixture.key.scope())
+                .and_then(|session| session.streams.get(&stream_id))
+                .is_some_and(|stream| stream.authorization_in_flight && !stream.terminal),
+            "the control: the challenge is in flight on a live stream"
+        );
+
+        assert!(
+            fixture
+                .actor
+                .close_echo_stream(&fixture.key, stream_id, &operation_id)
+        );
+        // Asserts that the next control message is the STREAM_FORGET: no
+        // answer to the challenge precedes it.
+        drive_connector_fin_and_owner_forget(&mut fixture).await;
+        assert!(
+            !fixture
+                .actor
+                .sessions
+                .get(&fixture.key.scope())
+                .expect("the owner session is live")
+                .streams
+                .contains_key(&stream_id),
+            "the owner reclaimed the stream with its challenge unanswered"
+        );
+
+        // A challenge that reaches the owner after the FORGET is dropped.
+        fixture
+            .actor
+            .inbound_control(fixture.key.clone(), late)
+            .await;
+        assert!(
+            fixture.control.rx.try_recv().is_err(),
+            "a challenge for a forgotten stream gets no answer"
+        );
+    }
+
     #[tokio::test]
     async fn dropped_forwarded_stream_guard_latches_membership_expiry_cause_before_forget() {
         let mut fixture =
@@ -21173,6 +21924,7 @@ mod stream_identity_tests {
                 stream_id,
                 operation_id: operation_id.clone(),
                 cause: None,
+                peer_admission: Default::default(),
             },
             Some(admission),
         ));
@@ -21186,6 +21938,8 @@ mod stream_identity_tests {
                 stream_id,
                 operation_id: operation_id.clone(),
                 cause: Some(super::StreamTerminalCause::PeerMembershipExpired),
+                // E1-27: the guard also reports the lost admission itself.
+                peer_admission: super::PeerAdmissionAtClose::Cancelled,
             }
         );
         fixture.actor.handle_terminal_cleanup(cleanup).await;
@@ -21269,6 +22023,7 @@ mod stream_identity_tests {
             stream_id: 11,
             operation_id: "operation-11".to_owned(),
             cause: None,
+            peer_admission: Default::default(),
         };
 
         // A local public stream has no admission edge.
@@ -21282,10 +22037,24 @@ mod stream_identity_tests {
         live.token().cancel();
         drop(dispatcher.guard_with_admission(cleanup.clone(), Some(live)));
 
-        for _ in 0..2 {
+        // E1-27: the cause stays unclassified in both, and the second also
+        // reports that its admission edge was cancelled.
+        let cancelled_edge = super::TerminalCleanup::EchoStream {
+            key: SessionKey {
+                tenant_id: Uuid::from_u128(1),
+                device_id: Uuid::from_u128(2),
+                session_id: "guard-unclassified".to_owned(),
+                epoch: 3,
+            },
+            stream_id: 11,
+            operation_id: "operation-11".to_owned(),
+            cause: None,
+            peer_admission: super::PeerAdmissionAtClose::Cancelled,
+        };
+        for expected in [cleanup, cancelled_edge] {
             assert_eq!(
                 cleanup_rx.try_recv().expect("guard enqueued cleanup"),
-                cleanup,
+                expected,
                 "no trust-expiry evidence must leave the terminal cause unclassified"
             );
         }
@@ -22764,6 +23533,7 @@ mod stream_identity_tests {
                     http_freeze_published: false,
                     rotation: None,
                     last_rotation: std::time::Instant::now(),
+                    rotation_deferred_since: None,
                     rotations_completed: 0,
                     total_replayed_frames: 0,
                     last_activated_recovery_reason: None,
@@ -26764,6 +27534,7 @@ mod stream_identity_tests {
             http_freeze_published: false,
             rotation: None,
             last_rotation: std::time::Instant::now(),
+            rotation_deferred_since: None,
             rotations_completed: 0,
             total_replayed_frames: 0,
             last_activated_recovery_reason: None,
@@ -27055,6 +27826,7 @@ mod stream_identity_tests {
             episode_id: "recovery-episode".to_owned(),
             attempt_no: 1,
             episode_deadline_ms: now.saturating_add(20_000),
+            prepare_sent_at_ms: None,
             roster: StreamRoster::new("recovery-roster", vec![stream_id]),
             expected_closed_connection_ids: Vec::new(),
             local_closed: None,
@@ -27849,6 +28621,358 @@ mod stream_identity_tests {
         }
     }
 
+    /// The connector's `RECOVERY_CLOSED` for the session's current recovery
+    /// attempt, attesting exactly what the relay expects it to have closed.
+    fn connector_recovery_closed(actor: &RelayActor, key: &SessionKey) -> super::RecoveryClosed {
+        let rotation = actor
+            .sessions
+            .get(&key.scope())
+            .and_then(|session| session.rotation.as_ref())
+            .expect("recovery rotation");
+        let recovery = rotation.recovery.as_ref().expect("recovery runtime");
+        let mut closed = super::RecoveryClosed {
+            message_id: super::wire::random_token(),
+            reply_to: rotation.last_message_id.clone(),
+            attempt: rotation.attempt.clone().expect("recovery attempt"),
+            episode_id: recovery.episode_id.clone(),
+            attempt_no: recovery.attempt_no,
+            closed_connection_ids: recovery.expected_closed_connection_ids.clone(),
+            closure_digest: String::new(),
+        };
+        closed.closure_digest = closed
+            .closure_digest_for(super::RecoverySide::Connector)
+            .expect("connector closure digest");
+        closed
+    }
+
+    /// E1-33.  A recovery candidate that never reaches the owner produces no
+    /// loss event there, so only a clock can end its attempt.  That clock
+    /// used to be the attempt deadline, and it closed the session
+    /// `ROTATION_DEADLINE_EXPIRED` on the first attempt with the episode
+    /// budget unused.  While another attempt still fits in the episode the
+    /// attempt deadline must not end it; when the attempt's window runs out
+    /// the next attempt begins under the same episode deadline, attesting the
+    /// abandoned candidate; the third attempt is final and keeps the
+    /// deadline it always had.  Explicit clocks throughout: nothing waits.
+    #[tokio::test]
+    async fn an_unattached_recovery_candidate_is_replaced_within_the_episode() {
+        let now_ms = super::monotonic_millis();
+        let (fixture, device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
+        let catalog = MemoryCatalog::new();
+        catalog
+            .seed_fixture(&fixture)
+            .await
+            .expect("seed unattached-candidate fixture");
+        let identity = catalog
+            .resolve_device(&spki, Utc::now())
+            .await
+            .expect("resolve unattached-candidate identity")
+            .expect("unattached-candidate identity present");
+        let key = SessionKey {
+            tenant_id,
+            device_id,
+            session_id: "unattached-candidate".to_owned(),
+            epoch: 1,
+        };
+        let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
+        let owner_id = actor
+            .sessions
+            .get(&key.scope())
+            .map(|session| super::runtime::owner_id(&session.owner))
+            .expect("unattached-candidate owner identity");
+        let initial_attempt = session_attempt(&key, &owner_id, "unattached-candidate", 1);
+        let old_connection_id = initial_attempt.old_connection_id.clone();
+        // A 2 second overlap inside the 30 second episode, as the production
+        // fixture configures: the attempt deadline falls long before the
+        // 10 second window.
+        let config = RotationConfig::new(300_000, 1_000, 2_000).expect("fixture rotation policy");
+        let window_ms =
+            tunnel_protocol::rotation::unattached_recovery_window_ms(config.recovery_timeout_ms);
+        let mut rotation = test_rotation_runtime_with_config(
+            now_ms,
+            initial_attempt,
+            now_ms.saturating_add(30_000),
+            config,
+        );
+        rotation.attempt = None;
+        rotation.old_connection_id = old_connection_id.clone();
+        let (active_tx, _active_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
+        if let Some(session) = actor.sessions.get_mut(&key.scope()) {
+            session.profile = super::RuntimeProfile::M2;
+            session.connection_id = old_connection_id.clone();
+            session.active_carrier = Some(DataCarrier {
+                context: CarrierContext::new(
+                    key.session_id.clone(),
+                    key.epoch,
+                    1,
+                    old_connection_id.clone(),
+                ),
+                tx: active_tx,
+            });
+            session.rotation = Some(rotation);
+        } else {
+            panic!("unattached-candidate session missing");
+        }
+        actor
+            .disconnect_data(CarrierKey {
+                session: key.clone(),
+                generation: 1,
+                connection_id: old_connection_id.clone(),
+            })
+            .await;
+
+        struct Attempt {
+            no: u64,
+            identity: RotationAttemptIdentity,
+            started_at_ms: u64,
+            deadline_ms: u64,
+            episode_deadline_ms: u64,
+            prepare_sent_at_ms: Option<u64>,
+            expected_closed: Vec<String>,
+            reason: Option<super::RecoveryReason>,
+        }
+        fn current(actor: &RelayActor, key: &SessionKey) -> Attempt {
+            let rotation = actor
+                .sessions
+                .get(&key.scope())
+                .and_then(|session| session.rotation.as_ref())
+                .expect("the recovery session is retained");
+            let recovery = rotation.recovery.as_ref().expect("recovery runtime");
+            let status = rotation.state.status();
+            Attempt {
+                no: recovery.attempt_no,
+                identity: rotation.attempt.clone().expect("recovery attempt"),
+                started_at_ms: status.started_at_ms.expect("attempt start"),
+                deadline_ms: status.deadline_ms.expect("attempt deadline"),
+                episode_deadline_ms: recovery.episode_deadline_ms,
+                prepare_sent_at_ms: recovery.prepare_sent_at_ms,
+                expected_closed: recovery.expected_closed_connection_ids.clone(),
+                reason: status.recovery_reason,
+            }
+        }
+        /// Move the attempt's recorded PREPARE time, as a slow closure round
+        /// trip or ticket issue would have.
+        fn set_prepare_sent_at(actor: &mut RelayActor, key: &SessionKey, at_ms: u64) {
+            actor
+                .sessions
+                .get_mut(&key.scope())
+                .and_then(|session| session.rotation.as_mut())
+                .and_then(|rotation| rotation.recovery.as_mut())
+                .expect("recovery runtime")
+                .prepare_sent_at_ms = Some(at_ms);
+        }
+        /// Present a ticket on a data socket and return the actor's answer.
+        async fn present(
+            actor: &mut RelayActor,
+            identity: &tunnel_transport::TlsIdentity,
+            ticket: &str,
+        ) -> Option<Result<(), RelayError>> {
+            let (response, answer) = oneshot::channel();
+            actor.begin_attach_data(identity.clone(), ticket.to_owned(), response);
+            tokio::time::timeout(std::time::Duration::from_secs(1), answer)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|result| result.map(|_| ()))
+        }
+        let device_tls = {
+            let tls_key = rcgen::KeyPair::generate().expect("synthetic key");
+            let mut params =
+                rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
+            params.subject_alt_names.push(rcgen::SanType::URI(
+                format!("urn:agent-tunnel:device:{device_id}")
+                    .try_into()
+                    .expect("URI"),
+            ));
+            let certificate = params.self_signed(&tls_key).expect("synthetic certificate");
+            tunnel_transport::leaf_identity_from_der(certificate.der()).expect("device identity")
+        };
+        fn candidate_tickets(actor: &RelayActor, connection_id: &str) -> usize {
+            actor
+                .tickets
+                .values()
+                .filter(|ticket| ticket.is_candidate() && ticket.connection_id == connection_id)
+                .count()
+        }
+
+        let first = current(&actor, &key);
+        assert_eq!(first.no, 1);
+        assert_eq!(first.reason, Some(super::RecoveryReason::OldTransportLost));
+        assert!(first.deadline_ms < first.episode_deadline_ms);
+
+        // Before the connector's closure record there is no PREPARE and the
+        // connector has reserved nothing: the ordinary deadline still rules.
+        assert_eq!(first.prepare_sent_at_ms, None);
+        assert_eq!(
+            actor.poll_unattached_recovery_candidate(&key, first.deadline_ms),
+            (super::UnattachedCandidate::NotApplicable, None)
+        );
+        let closed = connector_recovery_closed(&actor, &key);
+        actor.handle_recovery_closed(&key, closed).await;
+        assert_eq!(
+            candidate_tickets(&actor, &first.identity.new_connection_id),
+            1,
+            "the closure record is answered with the attempt's PREPARE and ticket"
+        );
+        assert!(
+            current(&actor, &key).prepare_sent_at_ms.is_some(),
+            "queuing PREPARE starts the candidate's window"
+        );
+        // The window is the candidate's, so it runs from PREPARE.  A closure
+        // round trip that took 9.6 seconds must not leave the candidate 400
+        // milliseconds: measured from the attempt's start it would be
+        // abandoned here.
+        let prepared_at_ms = first.started_at_ms + 9_600;
+        set_prepare_sent_at(&mut actor, &key, prepared_at_ms);
+        assert_eq!(
+            actor.poll_unattached_recovery_candidate(&key, first.started_at_ms + window_ms),
+            (super::UnattachedCandidate::Waiting, None),
+            "the window is not measured from the attempt's start"
+        );
+        // A candidate whose ticket this owner is redeeming has reached it and
+        // is not abandoned while that lasts, even past its window.
+        let first_ticket = actor
+            .tickets
+            .values()
+            .find(|ticket| ticket.connection_id == first.identity.new_connection_id)
+            .cloned()
+            .expect("the first candidate's ticket");
+        if let Some(ticket) = actor.tickets.get_mut(&first_ticket.value) {
+            ticket.spki = device_tls.spki_sha256().to_hex();
+            ticket
+                .transition(super::TicketEvent::BeginConsume)
+                .expect("an issued ticket begins its redemption");
+        }
+        assert_eq!(
+            actor.poll_unattached_recovery_candidate(&key, prepared_at_ms + window_ms),
+            (super::UnattachedCandidate::Waiting, None),
+            "a redemption in flight defers the replacement"
+        );
+        if let Some(ticket) = actor.tickets.get_mut(&first_ticket.value) {
+            ticket
+                .transition(super::TicketEvent::RollBack)
+                .expect("the redemption is rolled back");
+        }
+
+        // The candidate never attaches.  Past the attempt deadline and inside
+        // the window the episode is kept.
+        assert_eq!(
+            actor.poll_recovery_and_rotation_deadline_at(&key, first.deadline_ms + 1),
+            None,
+            "an unattached candidate's attempt deadline must not end an episode with budget"
+        );
+        assert_eq!(current(&actor, &key).identity, first.identity);
+        assert_eq!(
+            actor.poll_recovery_and_rotation_deadline_at(&key, prepared_at_ms + window_ms - 1),
+            None
+        );
+        assert_eq!(current(&actor, &key).no, 1);
+
+        // The window has run out: attempt two replaces the candidate.
+        assert_eq!(
+            actor.poll_recovery_and_rotation_deadline_at(&key, prepared_at_ms + window_ms),
+            None
+        );
+        let second = current(&actor, &key);
+        assert_eq!(second.no, 2);
+        assert_eq!(second.episode_deadline_ms, first.episode_deadline_ms);
+        assert_eq!(
+            second.expected_closed,
+            vec![first.identity.new_connection_id.clone()]
+        );
+        assert_eq!(
+            second.reason,
+            Some(super::RecoveryReason::CandidateTransportLost)
+        );
+        assert_eq!(
+            second.identity.new_generation,
+            first.identity.new_generation + 1
+        );
+        assert_eq!(second.identity.old_connection_id, old_connection_id);
+        assert_ne!(
+            second.identity.new_connection_id,
+            first.identity.new_connection_id
+        );
+        assert_eq!(
+            candidate_tickets(&actor, &first.identity.new_connection_id),
+            0,
+            "the abandoned candidate's ticket is withdrawn"
+        );
+        // The abandoned candidate's credential is dead: its ticket was
+        // withdrawn with the attempt, so presenting it is refused at once,
+        // before any background redemption starts.  No candidate appears and
+        // the socket bound is untouched.
+        assert!(matches!(
+            present(&mut actor, &device_tls, &first_ticket.value).await,
+            Some(Err(RelayError::Unauthorized))
+        ));
+        assert!(
+            actor.rx.try_recv().is_err(),
+            "a refused presentation must not start background work"
+        );
+        {
+            let session = actor.sessions.get(&key.scope()).expect("session retained");
+            let rotation = session.rotation.as_ref().expect("rotation retained");
+            assert!(rotation.candidate.is_none(), "no candidate was admitted");
+            assert!(session.active_carrier.is_none());
+            assert_eq!(current(&actor, &key).no, 2);
+        }
+        // The abandoned identity cannot be replaced a second time.
+        assert!(!actor.retry_recovery_after_candidate_loss(
+            &key,
+            &first.identity.new_connection_id,
+            super::CandidateLoss::NeverAttached
+        ));
+
+        // Attempt two, the same way, to the third and final attempt.
+        let closed = connector_recovery_closed(&actor, &key);
+        actor.handle_recovery_closed(&key, closed).await;
+        assert_eq!(
+            candidate_tickets(&actor, &second.identity.new_connection_id),
+            1
+        );
+        let second_prepared_at_ms = current(&actor, &key)
+            .prepare_sent_at_ms
+            .expect("attempt two's PREPARE time");
+        assert!(second_prepared_at_ms >= second.started_at_ms);
+        assert_eq!(
+            actor.poll_recovery_and_rotation_deadline_at(&key, second_prepared_at_ms + window_ms),
+            None
+        );
+        let third = current(&actor, &key);
+        assert_eq!(third.no, 3);
+        assert_eq!(third.episode_deadline_ms, first.episode_deadline_ms);
+        assert_eq!(
+            third.expected_closed,
+            vec![second.identity.new_connection_id.clone()]
+        );
+
+        // The final attempt is never replaced: inside its attempt deadline
+        // nothing happens, and at that deadline the session closes with the
+        // reason it always had.
+        let closed = connector_recovery_closed(&actor, &key);
+        actor.handle_recovery_closed(&key, closed).await;
+        assert_eq!(
+            actor.poll_unattached_recovery_candidate(&key, third.started_at_ms + window_ms),
+            (super::UnattachedCandidate::NotApplicable, None)
+        );
+        assert_eq!(
+            actor.poll_recovery_and_rotation_deadline_at(&key, third.deadline_ms - 1),
+            None
+        );
+        assert_eq!(
+            actor.poll_recovery_and_rotation_deadline_at(&key, third.deadline_ms),
+            Some("ROTATION_DEADLINE_EXPIRED")
+        );
+        actor.options.shutdown.cancel();
+        let shutdown_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        assert!(
+            actor
+                .shutdown_background_tasks(shutdown_deadline, shutdown_deadline)
+                .await
+        );
+    }
+
     #[tokio::test]
     async fn recovery_retry_waits_for_policy_gap_and_stale_timer_cannot_resurrect() {
         let now_ms = super::monotonic_millis();
@@ -27962,7 +29086,11 @@ mod stream_identity_tests {
             actor.rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
-        assert!(!actor.retry_recovery_after_candidate_loss(&key, "stale-candidate"));
+        assert!(!actor.retry_recovery_after_candidate_loss(
+            &key,
+            "stale-candidate",
+            super::CandidateLoss::Attached
+        ));
 
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         let retry_command =
@@ -28761,6 +29889,328 @@ mod stream_identity_tests {
         );
     }
 
+    /// Task row E1-34.  While this relay's own device data route would
+    /// refuse a rotation candidate (a cluster relay whose peer runtime is not
+    /// ready), a due policy timer starts no rotation: no attempt, no ticket
+    /// and no PREPARE, and the machine stays `Active`.  The session stays
+    /// due, so the first tick after readiness returns starts the rotation.
+    ///
+    /// Before this, the owner sent PREPARE, refused the candidate it had
+    /// asked for with `503 CLUSTER_UNREADY`, and learned nothing; the
+    /// connector froze admission until the owner's handshake deadline, and
+    /// every OPEN in between was answered `503 DEVICE_REJECTED`
+    /// (`verify-m8-acp-cluster`, 3 of 40 runs).
+    #[tokio::test]
+    async fn e134_a_due_scheduled_rotation_waits_while_the_relay_would_refuse_its_candidate() {
+        let now_ms = super::monotonic_millis();
+        let (fixture, device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
+        let catalog = MemoryCatalog::new();
+        catalog
+            .seed_fixture(&fixture)
+            .await
+            .expect("seed deferred-rotation fixture");
+        let identity = catalog
+            .resolve_device(&spki, Utc::now())
+            .await
+            .expect("resolve deferred-rotation identity")
+            .expect("deferred-rotation identity present");
+        let key = SessionKey {
+            tenant_id,
+            device_id,
+            session_id: "e134-deferred-rotation".to_owned(),
+            epoch: 1,
+        };
+        let (mut actor, mut registration) = admitted_control_actor(identity, key.clone());
+        let owner_id = actor
+            .sessions
+            .get(&key.scope())
+            .map(|session| super::runtime::owner_id(&session.owner))
+            .expect("owner identity");
+        let attempt = session_attempt(&key, &owner_id, "e134-deferred-rotation", 1);
+        let old_connection_id = attempt.old_connection_id.clone();
+        let mut rotation =
+            test_rotation_runtime_with_config(now_ms, attempt, now_ms + 60_000, due_test_config());
+        rotation.attempt = None;
+        rotation.attempt_deadline_ms = None;
+        rotation.old_connection_id = old_connection_id.clone();
+        let budget = QueueBudget::new(actor.options.limits.max_queue_bytes);
+        let _data_rx =
+            install_rotation_due_session(&mut actor, &key, rotation, &old_connection_id, budget);
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (reader, reader_asked) = (ready.clone(), asked.clone());
+        // Installed through the command the listener sends, not by writing
+        // the field: deleting that command's handler must turn this red.
+        actor
+            .handle(super::Command::InstallCandidateAttachReadiness(Arc::new(
+                move || {
+                    reader_asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    reader.load(std::sync::atomic::Ordering::SeqCst)
+                },
+            )))
+            .await;
+        let phase = |actor: &RelayActor| {
+            actor
+                .sessions
+                .get(&key.scope())
+                .and_then(|session| session.rotation.as_ref())
+                .map(|rotation| (rotation.state.phase(), rotation.attempt.is_some()))
+        };
+
+        // Two ticks, so a deferral that consumed the due timer would show.
+        for _ in 0..2 {
+            actor.tick().await;
+            assert_eq!(
+                phase(&actor),
+                Some((RotationPhase::Active, false)),
+                "an unready relay must not begin a rotation it would refuse the candidate of"
+            );
+            assert!(
+                actor.tickets.is_empty(),
+                "no candidate ticket is issued for a deferred rotation"
+            );
+            assert!(
+                registration.rx.try_recv().is_err(),
+                "no PREPARE reaches the connector for a deferred rotation"
+            );
+        }
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the policy timer consulted the readiness once for each due tick"
+        );
+
+        ready.store(true, std::sync::atomic::Ordering::SeqCst);
+        actor.tick().await;
+        assert_eq!(
+            phase(&actor),
+            Some((RotationPhase::Preparing, true)),
+            "the deferred rotation starts on the first tick after readiness returns"
+        );
+        assert_eq!(actor.tickets.len(), 1, "the candidate ticket is issued");
+        match registration.rx.try_recv() {
+            Ok(ControlOutbound::Text(mut queued)) => queued.release(),
+            _ => panic!("PREPARE was queued for the connector"),
+        }
+    }
+
+    /// One more rotation-due M2 session in `actor`, on a device of its own.
+    fn add_rotation_due_session(
+        actor: &mut RelayActor,
+        identity: &DeviceIdentity,
+        tenant_id: Uuid,
+        index: usize,
+    ) -> (
+        SessionKey,
+        ControlRegistration,
+        mpsc::Receiver<DataOutbound>,
+    ) {
+        let now_ms = super::monotonic_millis();
+        let key = SessionKey {
+            tenant_id,
+            device_id: Uuid::new_v4(),
+            session_id: format!("e134-session-{index}"),
+            epoch: 1,
+        };
+        let (mut donor, registration) = admitted_control_actor(identity.clone(), key.clone());
+        let session = donor
+            .sessions
+            .remove(&key.scope())
+            .expect("the donor actor holds the session");
+        let owner_id = super::runtime::owner_id(&session.owner);
+        actor.sessions.insert(key.scope(), session);
+        let attempt = session_attempt(&key, &owner_id, &format!("e134-attempt-{index}"), 1);
+        let old_connection_id = attempt.old_connection_id.clone();
+        let mut rotation =
+            test_rotation_runtime_with_config(now_ms, attempt, now_ms + 60_000, due_test_config());
+        rotation.attempt = None;
+        rotation.attempt_deadline_ms = None;
+        rotation.old_connection_id = old_connection_id.clone();
+        let budget = QueueBudget::new(actor.options.limits.max_queue_bytes);
+        let data_rx =
+            install_rotation_due_session(actor, &key, rotation, &old_connection_id, budget);
+        (key, registration, data_rx)
+    }
+
+    fn preparing(actor: &RelayActor) -> usize {
+        actor
+            .sessions
+            .values()
+            .filter(|session| {
+                session
+                    .rotation
+                    .as_ref()
+                    .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Preparing)
+            })
+            .count()
+    }
+
+    /// Task row E1-34 (review M2).  Forty sessions due on one tick -- more
+    /// than the 32 pending key proofs a relay admits -- do not all start:
+    /// at most [`super::MAX_SCHEDULED_ROTATIONS_PREPARING`] are preparing at
+    /// once, the rest stay due and are counted as deferred, and they start
+    /// as the earlier ones leave `Preparing`.  Before this every one of them
+    /// sent PREPARE on the same tick.
+    #[tokio::test]
+    async fn e134_sessions_due_together_start_a_bounded_number_of_rotations_at_once() {
+        let (fixture, _device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
+        let catalog = MemoryCatalog::new();
+        catalog.seed_fixture(&fixture).await.expect("seed fixture");
+        let identity = catalog
+            .resolve_device(&spki, Utc::now())
+            .await
+            .expect("resolve identity")
+            .expect("identity present");
+        let first = SessionKey {
+            tenant_id,
+            device_id: Uuid::new_v4(),
+            session_id: "e134-cap-seed".to_owned(),
+            epoch: 1,
+        };
+        let (mut actor, _seed_registration) =
+            admitted_control_actor(identity.clone(), first.clone());
+        actor.sessions.remove(&first.scope());
+        const DUE: usize = 40;
+        let mut held = Vec::new();
+        for index in 0..DUE {
+            held.push(add_rotation_due_session(
+                &mut actor, &identity, tenant_id, index,
+            ));
+        }
+        let cap = super::MAX_SCHEDULED_ROTATIONS_PREPARING;
+        assert!(
+            cap < 32 && DUE > 32,
+            "the case is about more sessions than proofs"
+        );
+
+        actor.tick().await;
+        assert_eq!(
+            preparing(&actor),
+            cap,
+            "one tick starts the cap and no more"
+        );
+        assert_eq!(
+            actor.tickets.len(),
+            cap,
+            "one candidate ticket for each started"
+        );
+        let snapshot = actor.snapshot();
+        assert_eq!(snapshot.scheduled_rotations_deferred, (DUE - cap) as u64);
+        assert_eq!(
+            snapshot
+                .sessions
+                .iter()
+                .filter(|session| session.scheduled_rotation_deferred_ms.is_some())
+                .count(),
+            DUE - cap,
+            "every held session reports that it is deferred"
+        );
+
+        actor.tick().await;
+        assert_eq!(
+            preparing(&actor),
+            cap,
+            "nothing more starts while those prepare"
+        );
+        assert_eq!(
+            actor.snapshot().scheduled_rotations_deferred,
+            (DUE - cap) as u64,
+            "a session still held is one episode, not one per tick"
+        );
+
+        // Those rotations leave `Preparing` (here: their sessions end).
+        let started: Vec<_> = actor
+            .sessions
+            .iter()
+            .filter(|(_, session)| {
+                session
+                    .rotation
+                    .as_ref()
+                    .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Preparing)
+            })
+            .map(|(scope, _)| scope.clone())
+            .collect();
+        for scope in started {
+            actor.sessions.remove(&scope);
+        }
+        actor.tick().await;
+        assert_eq!(
+            preparing(&actor),
+            cap,
+            "the next batch starts once the first has left"
+        );
+        assert_eq!(actor.sessions.len(), DUE - cap);
+    }
+
+    /// Task row E1-34 (review L1).  The deferral for this relay's own
+    /// unreadiness has a ceiling of one candidate handshake window: the
+    /// candidate may land on a relay that would accept it, so past the
+    /// ceiling the rotation is attempted anyway.  The session reports how
+    /// long it has been deferred until then.
+    #[tokio::test]
+    async fn e134_a_deferred_rotation_is_attempted_after_one_handshake_window() {
+        let (fixture, _device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
+        let catalog = MemoryCatalog::new();
+        catalog.seed_fixture(&fixture).await.expect("seed fixture");
+        let identity = catalog
+            .resolve_device(&spki, Utc::now())
+            .await
+            .expect("resolve identity")
+            .expect("identity present");
+        let seed = SessionKey {
+            tenant_id,
+            device_id: Uuid::new_v4(),
+            session_id: "e134-ceiling-seed".to_owned(),
+            epoch: 1,
+        };
+        let (mut actor, _seed_registration) =
+            admitted_control_actor(identity.clone(), seed.clone());
+        actor.sessions.remove(&seed.scope());
+        let (key, _registration, _data_rx) =
+            add_rotation_due_session(&mut actor, &identity, tenant_id, 0);
+        actor
+            .handle(super::Command::InstallCandidateAttachReadiness(Arc::new(
+                || false,
+            )))
+            .await;
+
+        actor.tick().await;
+        assert_eq!(preparing(&actor), 0, "an unready relay defers");
+        let snapshot = actor.snapshot();
+        assert_eq!(snapshot.scheduled_rotations_deferred, 1);
+        assert!(
+            snapshot.sessions[0]
+                .scheduled_rotation_deferred_ms
+                .is_some()
+        );
+
+        let window = actor
+            .sessions
+            .get(&key.scope())
+            .and_then(|session| session.rotation.as_ref())
+            .map(|rotation| {
+                std::time::Duration::from_millis(rotation.state.config().handshake_timeout_ms)
+            })
+            .expect("rotation config");
+        let session = actor.sessions.get_mut(&key.scope()).expect("session");
+        session.rotation_deferred_since = Some(
+            std::time::Instant::now()
+                .checked_sub(window)
+                .expect("the monotonic clock is older than one handshake window"),
+        );
+        actor.tick().await;
+        assert_eq!(
+            preparing(&actor),
+            1,
+            "past the ceiling the rotation is attempted although the relay still reads unready"
+        );
+        assert_eq!(
+            actor.snapshot().sessions[0].scheduled_rotation_deferred_ms,
+            None,
+            "a started rotation is no longer deferred"
+        );
+    }
+
     #[tokio::test]
     async fn exhausted_connection_history_terminates_session_with_typed_reason() {
         let now_ms = super::monotonic_millis();
@@ -28887,6 +30337,10 @@ mod admission_race_tests;
 #[cfg(test)]
 #[path = "actor_challenge_mismatch_tests.rs"]
 mod challenge_mismatch_tests;
+
+#[cfg(test)]
+#[path = "actor_clean_close_refresh_tests.rs"]
+mod clean_close_refresh_tests;
 
 #[cfg(test)]
 #[path = "actor_unary_challenge_freshness_tests.rs"]

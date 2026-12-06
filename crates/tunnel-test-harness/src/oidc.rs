@@ -128,6 +128,8 @@ impl OidcFixture {
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some(self.key_id.clone());
         let token = encode(&header, &claims, &self.encoding_key)?;
+        // The C11 capture hooks belong to the Unix-only harness.
+        #[cfg(unix)]
         crate::c11_capture::record_sentinel("credential", token.as_bytes())?;
         Ok(token)
     }
@@ -178,7 +180,8 @@ fn unix_seconds(time: SystemTime) -> Result<i64> {
         })
 }
 
-#[cfg(test)]
+// Unix-only like the rest of the harness tests: see `lib.rs`.
+#[cfg(all(test, unix))]
 mod tests {
     use super::{OidcFixture, OidcTokenOptions};
     use std::time::{Duration, SystemTime};

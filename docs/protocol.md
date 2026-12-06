@@ -282,6 +282,43 @@ Evidence that **contradicts** the proof -- a mismatched cursor, byte count,
 terminal or identity -- or an owner snapshot that is invalid in itself stays a
 non-retryable protocol error, before or after the window.
 
+An outstanding `AUTHORIZATION_CHALLENGE` is no part of the owner's proof. The
+owner publishes `STREAM_FORGET` once both terminals and the final ACKs are in
+place, whether or not it has answered the connector's latest challenge for
+that stream: the answer may follow the FORGET on control, and a challenge that
+reaches the owner after it reclaimed the stream is dropped unanswered. The
+connector buffers relay input that arrives while a challenge is outstanding,
+so the FORGET can find input still buffered: an HTTP exchange whose response
+completed while its request FIN (or unread request bytes and the FIN) waited
+behind a refresh. That input is not adapter debt once the FORGET's own
+sequence evidence holds -- the owner's terminal received and delivered in
+order, the connector's own terminal already sequenced, with only the owner's
+final ACK allowed to be outstanding -- because the stream's outcome is already
+on the wire and the owner has declared the stream finished. The connector then
+drops the buffered input undispatched, invalidates the stream's authorization
+without counting a lapse, and validates the FORGET as usual; it sends no
+further frame for the stream, and a late answer to the challenge changes
+nothing. A FORGET whose evidence does not prove both terminals releases
+nothing and remains a protocol error, as does any other undrained adapter
+input (task row E1-31; before this, the buffered input failed the proof and
+one stream's race ended the device session).
+
+A stream the connector resets for a reason of its own -- a record over the
+limit, a request truncated inside a record, a failed HTTP handler, an owner
+`CANCEL` for an HTTP or filesystem exchange that has ended but is not settled
+-- has nothing left to authorize. Its authorization ends at that RESET without
+counting a lapse: the connector sends no further challenge for it,
+acknowledges and drops the relay's later frames instead of buffering them, and
+ignores the answer to a challenge already in flight, so what the stream counts
+does not depend on whether that answer or the owner's `STREAM_FORGET` arrives
+first. Every RESET the connector queues also frees a partly reassembled record
+(a record of the maximum size spans two DATA frames, and a revocation or an
+expiry can land between them), so none is held until the FORGET. For a
+filesystem stream every one of these ends -- the connector's own RESET, the
+relay's `stream closed` answer, the FORGET-time release -- is published to the
+authority its provider reads before each host call at the same step, so no
+filesystem operation starts under an authorization the connector has ended.
+
 The connector also keeps a bounded monotonic record of reclaimed stream IDs,
 which covers the IDs it refused before journaling them: those can be above the
 watermark, since nothing was ever forgotten for them. That record is held as
@@ -433,6 +470,10 @@ The first filesystem profile restores no fids across a consumer WebSocket reconn
 ## Rotation state machine
 
 Use monotonic time. Initial policy values are a 300-second rotation interval, a 10-second candidate attachment deadline and a 30-second total overlap deadline measured from the start of the candidate WebSocket connection attempt, including its handshake. Configuration must satisfy `0 < handshake_timeout < overlap_timeout < rotation_interval` and relay limits; the negotiated effective values are visible in `WELCOME`. Scheduling jitter, if enabled, is explicit in that policy. Timer-driven rotation, configuration changes and operator requests all enter the same state machine. The repository's initial configuration scaffold validates these values; the state machine described here remains planned implementation work.
+
+**A candidate refused before the upgrade is redialled, and a scheduled rotation may be held back (task row E1-34).** A candidate dial is answered by whichever relay the load balancer chose, and that relay can refuse it before any ticket is read: `503 CLUSTER_UNREADY` from a cluster relay whose peer runtime is not ready, `503` or `429` from a listener, socket or pending-proof limit, `503 PEER_UNAVAILABLE` from an ingress that cannot reach the owner. Nothing attached, and where the refusal came before the ticket was read the single-use ticket is unspent; if a ticket was spent on the way, the redial is refused with another status and is a candidate loss as before. The connector does not treat a `429` or `503` answer to the upgrade request as the loss of the candidate. It dials again inside the same attempt with the same ticket: the wait is uniform over the upper half of a ceiling that doubles from 100 ms to 1 s, is never shorter than a delay the answer names, and stops at twelve redials or when the next wait would not fit the attempt's handshake budget. Admission and old writes stay open meanwhile, because the old carrier is still the only one. No message changes; a relay sees the same upgrade request again. Every other dial failure (connect, TLS, any other status, anything after the upgrade) is a candidate loss as described under "Abort, deadline and loss during handover": the connector freezes and the owner decides. The owner sees no candidate in either case and decides at the candidate handshake deadline; that an owner decides no sooner is read from the code and was not measured.
+
+Two owner-side rules reduce doomed and simultaneous dials; neither is needed for correctness. First, the policy timer starts no scheduled rotation while this relay's own device routes read unready, for at most one candidate handshake window; after that the rotation is attempted anyway, since the reading is this relay's and the candidate may land on another relay. Second, at most eight scheduled rotations may be `Preparing` on one relay at once, so sessions that became due together (released by the same return of readiness, or attached by the same reconnect) do not all dial on one tick; the rest stay due and start as those attach or abort. A held session stays due, reports how long it has been held (`scheduled_rotation_deferred_ms`), and is counted once per episode (`scheduled_rotations_deferred`). A connector-requested rotation and a recovery attachment are never held. Measured before any of this in `verify-m8-acp-cluster` (3 of 40 runs): the owner sent `ROTATE_PREPARE` while unready and refused the candidate dial itself; the connector froze admission; and every OPEN the owner forwarded until its decision was refused `GOAWAY` and answered `503 DEVICE_REJECTED` `not_dispatched`. What remains unchanged: a candidate the connector loses for a reason other than a `429`/`503` upgrade answer before QUIESCE still has its `GOAWAY` reach the consumer as `DEVICE_REJECTED` until the owner's `ROTATE_ABORT`, because the owner treats a `GOAWAY` while the attempt is only preparing as the connector shutting down (task rows M6-C204 and M6-C215).
 
 Both endpoints enforce a local monotonic deadline; the coordinator starts its budget when issuing preparation, conservatively before the dial, and the connector starts no later than beginning its dial. Messages carry remaining budget, never an extension or a wall-clock comparison. Quiescing, draining, committing and the old WebSocket close handshake all share the original overlap budget.
 
@@ -608,7 +649,7 @@ explicitly, including unknown outcomes when necessary. Recovery cannot
 accumulate sockets or silently reset the last successful rotation timestamp;
 it is not a shortcut around the scheduled drain gate.
 
-Rotation limits socket lifetime; it is not a substitute for authorization expiry or application credential rotation. Revoking a user grant, connector credential or capability takes effect independently of the five-minute timer.
+Rotation limits socket lifetime; it is not a substitute for authorization expiry or application credential rotation. The limit is the interval plus any time a due rotation is held back (task row E1-34): at most one candidate handshake window while the owner's device routes are unready, and for as long as eight other scheduled rotations on the same relay are still preparing, each of which ends by its own handshake deadline. Revoking a user grant, connector credential or capability takes effect independently of the five-minute timer.
 
 A session retains every physical connection identifier it has claimed, including aborted and recovery candidates, in a bounded immutable history of 256 entries; identifiers are never evicted or reused because delayed closure evidence references them. The claim that would exceed that bound, whether for a scheduled candidate or a recovery attempt, is an explicit resource-exhausted outcome: the owner closes the session with the typed reason `CONNECTION_HISTORY_EXHAUSTED`, surfaces the used-history counter and terminal reason in its payload-free diagnostics, and the connector establishes a fresh session rather than continuing on a carrier that can no longer rotate.
 

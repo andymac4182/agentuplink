@@ -53,11 +53,13 @@ use tunnel_protocol::{
 };
 use url::Url;
 
+mod candidate_redial;
 mod forget_barriers;
 #[path = "m2_http.rs"]
 mod m2_http;
 mod stream_state;
 use crate::http_forward::{HttpActorRequest, HttpHandlers};
+pub(crate) use candidate_redial::UpgradeRefusal;
 use forget_barriers::{BarrierEvent, ForgetBarriers};
 use m2_http::{DeviceHttpState, FS_STREAM_OPERATION, HTTP_FORWARD_OPERATION};
 use stream_state::{InputEvent, InputState, OutputEvent, OutputState};
@@ -924,6 +926,12 @@ struct RecoveryRuntime {
     /// The current recovery candidate's bounded attachment/phase deadline.
     /// This is separate from the immutable episode deadline and survives the
     /// pending-candidate bookkeeping until the recovery handshake activates.
+    ///
+    /// It bounds a candidate, so it ends with the candidate: once the
+    /// candidate is lost and its closure recorded there is nothing left for
+    /// it to bound, and `finish_recovery_candidate_loss` clears it.  From
+    /// then on only the immutable episode deadline (`deadline_ms`) bounds
+    /// the wait for the coordinator's next `RECOVERY_BEGIN` (E1-33).
     attempt_deadline_ms: Option<u64>,
     /// Connection IDs whose closure was already authenticated by the prior
     /// RECOVERY_CLOSED pair in this episode. They remain in the local fence
@@ -5278,7 +5286,8 @@ impl M2Actor {
                 return self.expire_stream(stream_id).await;
             }
         }
-        self.pending_output_bytes = self.pending_output_bytes.saturating_sub(pending_bytes);
+        // `pending_bytes` is buffered input, counted per stream; it was
+        // never part of `pending_output_bytes` (deferred output only).
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             stream.pending_bytes = 0;
         }
@@ -5506,7 +5515,13 @@ impl M2Actor {
             .get(&invalidated.stream_id)
             .is_some_and(|stream| stream.auth.challenge_id == invalidated.challenge_id)
         {
-            if self.peer_fin_waits_only_on_refresh(invalidated.stream_id) {
+            // Only `stream closed` says the relay's stream had ended and
+            // nothing else: every other reason is the relay's verdict on the
+            // authorization itself, and is a lapse whatever is already in
+            // hand (see `stream_closed_refusal_lost_nothing`).
+            let stream_closed = invalidated.reason
+                == tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED;
+            if stream_closed && self.peer_fin_waits_only_on_refresh(invalidated.stream_id) {
                 return self
                     .finish_stream_closed_during_refresh(invalidated.stream_id)
                     .await;
@@ -5522,8 +5537,7 @@ impl M2Actor {
             // The same close with the two sockets read in the other order:
             // the relay says it ended the stream, and its terminal frame is
             // still on the data carrier.  Wait for it rather than reset.
-            if invalidated.reason
-                == tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED
+            if stream_closed
                 && let Some(stream) = self.streams.get_mut(&invalidated.stream_id)
                 && !stream.is_http()
                 && stream.auth.refreshing()
@@ -5539,10 +5553,7 @@ impl M2Actor {
                 stream.peer_close_awaited = true;
                 return Ok(());
             }
-            if invalidated.reason
-                == tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED
-                && self.stream_closed_refusal_lost_nothing(invalidated.stream_id)
-            {
+            if stream_closed && self.stream_closed_refusal_lost_nothing(invalidated.stream_id) {
                 return self
                     .end_stream_the_relay_closed(invalidated.stream_id)
                     .await;
@@ -5560,7 +5571,15 @@ impl M2Actor {
     /// The rule is about what the relay sent and what this connector had
     /// sent, never about which of the two sockets was read first:
     ///
-    /// * A refusal for any reason other than `stream closed` is a lapse.
+    /// * A refusal for any reason other than `stream closed` is a lapse:
+    ///   RESET `AUTHORIZATION_EXPIRED` and one counted lapse, whether or not
+    ///   the relay's FIN is already buffered behind the challenge.  Since
+    ///   task row E1-27 the relay answers a refresh for a stream it closed
+    ///   cleanly on its merits, so such a refusal ("authorization changed",
+    ///   "grant unavailable", "authorization expired", ...) can arrive for a
+    ///   stream whose FIN is in hand.  The authorization really did end
+    ///   while the stream existed; a clean FIN there would report it only
+    ///   when the data socket happened to be read first.
     /// * `stream closed` means the relay's stream was already terminal when
     ///   the challenge reached it.  That is **not** a lapse when the refusal
     ///   cost the exchange nothing:
@@ -5571,7 +5590,7 @@ impl M2Actor {
     ///   never dispatched, the relay's terminal frame did not arrive by the
     ///   refused challenge's deadline, or an HTTP response was cut short.
     ///
-    /// The relay's FIN is handled before this is asked
+    /// For `stream closed` the relay's FIN is handled before this is asked
     /// (`finish_stream_closed_during_refresh`, in either order).  This holds
     /// the two cases that used to count in one order only: the relay's RESET
     /// read before the refusal, where the other order waits for it uncounted
@@ -5614,6 +5633,11 @@ impl M2Actor {
         };
         // Refreshing accepts an invalidation; see `AuthLifecycle`.
         let _ = stream.auth.transition(AuthEvent::Invalidate);
+        // A filesystem provider reads this before every host call: it must
+        // see the authorization end where the runtime ends it.
+        if let Some(authority) = stream.fs_authority.as_ref() {
+            authority.invalidate();
+        }
         if stream.is_http() {
             stream.pending.clear();
             stream.pending_bytes = 0;
@@ -5629,9 +5653,15 @@ impl M2Actor {
     /// A long-lived stream re-challenges its authorization every refresh
     /// interval, and input that arrives while a challenge is outstanding is
     /// buffered for the confirmation.  When the consumer closes in that
-    /// window the relay's FIN is buffered here, and the relay -- whose stream
-    /// is already terminal -- answers the challenge with an invalidation
-    /// (`answer_terminal_stream_challenge` in the relay actor).
+    /// window the relay's FIN is buffered here.  A relay that still finds
+    /// the authorization valid confirms the challenge (task row E1-27) and
+    /// the FIN is dispatched as usual.  This predicate serves one other
+    /// answer only, the invalidation `stream closed`, which the relay gives
+    /// when it does not evaluate the refresh at all because its stream is
+    /// terminal (`answer_terminal_stream_challenge` in the relay actor).  An
+    /// invalidation for any other reason is the relay's verdict on the
+    /// authorization and resets the stream as a lapse, FIN in hand or not;
+    /// the caller checks the reason.
     fn peer_fin_waits_only_on_refresh(&self, stream_id: u64) -> bool {
         self.streams.get(&stream_id).is_some_and(|stream| {
             !stream.is_http()
@@ -5788,6 +5818,10 @@ impl M2Actor {
             // none: a RESET after its FIN would trail a stream the owner is
             // already reclaiming, and the owner never acknowledges it.
             if self.http_cancel(cancel.stream_id) && !self.http_stream_settled(cancel.stream_id) {
+                // This RESET ends the stream like any other the connector
+                // sends for its own reason; a live exchange task reaches the
+                // same handling through `http_reset`.
+                self.end_authorization_at_own_reset(cancel.stream_id);
                 self.emit_or_defer(PendingOutput {
                     stream_id: cancel.stream_id,
                     kind: FrameKind::Reset,
@@ -5800,7 +5834,7 @@ impl M2Actor {
         }
         if matches_operation {
             self.http_abort(cancel.stream_id, tunnel_protocol::reset_reason::CANCELLED);
-            let pending_bytes = {
+            {
                 let stream = self
                     .streams
                     .get_mut(&cancel.stream_id)
@@ -5814,11 +5848,8 @@ impl M2Actor {
                 stream.record_buffer.clear();
                 stream.record_expected = None;
                 stream.pending.clear();
-                let pending_bytes = stream.pending_bytes;
                 stream.pending_bytes = 0;
-                pending_bytes
-            };
-            self.pending_output_bytes = self.pending_output_bytes.saturating_sub(pending_bytes);
+            }
             self.emit_or_defer(PendingOutput {
                 stream_id: cancel.stream_id,
                 kind: FrameKind::Reset,
@@ -5869,6 +5900,7 @@ impl M2Actor {
                 "STREAM_FORGET changed while carrier barriers were pending".to_owned(),
             ));
         }
+        self.release_input_withheld_from_a_forgotten_stream(&forget);
         // The control and data sockets are independent. An owner can publish
         // a fully authenticated FORGET after it has observed the peer's
         // terminal/ACK while this connector has not yet observed the final ACK
@@ -5922,6 +5954,85 @@ impl M2Actor {
         self.queue_pending_forget_barriers(vec![stream_id])?;
         self.publish_status();
         Ok(())
+    }
+
+    /// Drop relay input still buffered behind an authorization challenge on
+    /// a stream whose `STREAM_FORGET` already proves both terminals (task
+    /// row E1-31).
+    ///
+    /// Input that arrives while a challenge is outstanding is buffered for
+    /// the confirmation.  The owner publishes `STREAM_FORGET` as soon as the
+    /// stream's own close makes it provable -- both terminals and the final
+    /// ACKs -- and an outstanding challenge is no part of that proof
+    /// (docs/protocol.md, "OPEN retry horizon").  So the FORGET can arrive
+    /// before the challenge's answer, or with none at all: a challenge that
+    /// reaches the owner after it reclaimed the stream is dropped.  Kept,
+    /// that input failed the FORGET as "adapter input debt" and one stream's
+    /// race ended the whole device session with a protocol error.  The
+    /// shape is an HTTP exchange whose response completed while its request
+    /// FIN, or unread request bytes and the FIN, waited behind a refresh.
+    ///
+    /// The buffer is not debt once the proof holds.  The check below is the
+    /// FORGET's own sequence validation, with only the owner's final ACK
+    /// allowed to be pending: the owner's terminal is received and marked
+    /// delivered in order, nothing sits in a reorder or ready set, and this
+    /// connector's own terminal is already sequenced.  The stream's outcome
+    /// is therefore already on the wire -- the complete response's FIN --
+    /// and no dispatch of the withheld input could
+    /// change it or reach the owner, which has declared the stream finished.
+    /// Nothing is dispatched: unconfirmed input is dropped, never delivered.
+    /// A FORGET that does not prove both terminals releases nothing and
+    /// stays the protocol error it is.
+    ///
+    /// The authorization is invalidated as it is when the relay answers
+    /// `stream closed` for the same close (`end_stream_the_relay_closed`),
+    /// so the two arrival orders leave the stream in the same state: no
+    /// lapse is counted, a late confirmation dispatches nothing, the
+    /// refresh and expiry passes leave the stream alone, and a handler
+    /// still reading the request is refused rather than handed a short
+    /// body as complete.  Sequence state is untouched: the frames were
+    /// marked delivered and acknowledged when they were buffered.
+    ///
+    /// Only an exchange that ended with its own FIN reaches this with input
+    /// buffered: a stream this connector reset has its authorization ended
+    /// and its buffer dropped at that RESET
+    /// (`end_authorization_at_own_reset`), as a relay RESET and an
+    /// invalidation already did.  A partly reassembled record is not
+    /// released here either: every RESET frees it when it is queued
+    /// (`emit_or_defer`), and a stream that ended with its own FIN while
+    /// holding part of a record would have reported a truncated request as
+    /// complete, so that state is left to fail closed.
+    fn release_input_withheld_from_a_forgotten_stream(
+        &mut self,
+        forget: &tunnel_protocol::rotation_control::StreamForget,
+    ) {
+        let Some(stream) = self.streams.get_mut(&forget.stream_id) else {
+            return;
+        };
+        if stream.pending.is_empty()
+            || stream.auth.confirmed()
+            || stream.operation_id != forget.operation_id
+            || Self::validate_owner_stream_forget_state_with(
+                &stream.sequence,
+                forget.direction,
+                &forget.final_state,
+                true,
+            )
+            .is_err()
+        {
+            return;
+        }
+        // Unconfirmed and refreshing accept an invalidation; an invalidated
+        // stream buffers nothing.  See `AuthLifecycle`.
+        let _ = stream.auth.transition(AuthEvent::Invalidate);
+        // A filesystem provider reads this before every host call: it must
+        // see the authorization end where the runtime ends it.
+        if let Some(authority) = stream.fs_authority.as_ref() {
+            authority.invalidate();
+        }
+        stream.peer_close_awaited = false;
+        stream.pending.clear();
+        stream.pending_bytes = 0;
     }
 
     /// Return whether a failed STREAM_FORGET proof can still become valid from
@@ -7549,6 +7660,7 @@ impl M2Actor {
                 stream.record_buffer.clear();
                 stream.record_expected = None;
             }
+            self.end_authorization_at_own_reset(stream_id);
             return self
                 .emit_or_defer(PendingOutput {
                     stream_id,
@@ -7562,6 +7674,41 @@ impl M2Actor {
             self.emit_payload(stream_id, response).await?;
         }
         Ok(())
+    }
+
+    /// End a stream's authorization because this connector is about to
+    /// reset the stream for a reason of its own -- a record over the limit,
+    /// a request truncated inside a record, a failed HTTP handler, an owner
+    /// CANCEL for an HTTP or filesystem exchange that is not settled.
+    ///
+    /// Such a stream has nothing left to authorize: its outcome is the RESET
+    /// and nothing more is dispatched.  Left current, it was re-challenged
+    /// by the next refresh pass and the relay's remaining frames were
+    /// buffered behind that challenge; what the stream then counted depended
+    /// on which arrived first, the relay's `stream closed` answer (an
+    /// authorization lapse) or the owner's STREAM_FORGET (none) (task row
+    /// E1-31, review).  Invalidated here, uncounted, it is never
+    /// re-challenged, the relay's later frames are acknowledged and dropped
+    /// as for any invalidated stream, an answer to a challenge already in
+    /// flight changes nothing, and input already buffered behind such a
+    /// challenge is dropped with it.
+    ///
+    /// A RESET that answers the relay's own RESET does not come through
+    /// here: whether that one is a lapse is decided by the rule in
+    /// `stream_closed_refusal_lost_nothing`.
+    fn end_authorization_at_own_reset(&mut self, stream_id: u64) {
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
+            // An already invalidated authorization stays invalidated.
+            let _ = stream.auth.transition(AuthEvent::Invalidate);
+            // A filesystem provider reads this before every host call: it
+            // must see the authorization end where the runtime ends it.
+            if let Some(authority) = stream.fs_authority.as_ref() {
+                authority.invalidate();
+            }
+            stream.peer_close_awaited = false;
+            stream.pending.clear();
+            stream.pending_bytes = 0;
+        }
     }
 
     async fn dispatch_fin(&mut self, stream_id: u64) -> Result<(), ClientError> {
@@ -7598,6 +7745,7 @@ impl M2Actor {
             stream.input.transition(InputEvent::Fin);
         }
         if incomplete_record {
+            self.end_authorization_at_own_reset(stream_id);
             return self
                 .emit_or_defer(PendingOutput {
                     stream_id,
@@ -7665,6 +7813,15 @@ impl M2Actor {
             if !queue_reset_once(stream) {
                 return Ok(());
             }
+            // A RESET ends record reassembly.  Every RESET of a known stream
+            // is queued here, and each caller has already closed dispatch --
+            // the input is reset or the authorization invalidated -- so
+            // nothing refills the buffer.  Freed here, a partial record (up
+            // to one maximum-size record) is not held until the owner's
+            // STREAM_FORGET, which refuses a stream that still holds one
+            // (task row E1-31).
+            stream.record_buffer.clear();
+            stream.record_expected = None;
         }
         // A same-stream output already retained for the carrier must be sent
         // first.  Keeping the new output deferred preserves sequence order;
@@ -7958,41 +8115,62 @@ impl M2Actor {
                 }
             };
             let data_url = data_url_for(&control_url);
-            match tokio::time::timeout(
-                dial_timeout,
-                open_socket(
-                    &data_url,
-                    tls,
-                    Some(&ticket),
-                    super::DATA_SUBPROTOCOL,
-                    MAX_FRAME_LEN,
-                    &cancellation,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(socket)) => {
+            // E1-34: a `429` or `503` answer to the upgrade itself is not
+            // the loss of a candidate.  It is redialled inside this attempt's
+            // budget with the same ticket; see `candidate_redial`.
+            let started = tokio::time::Instant::now();
+            let mut redials = 0_u32;
+            let socket = loop {
+                let mut refusal = None;
+                let remaining = dial_timeout.saturating_sub(started.elapsed());
+                let outcome = tokio::time::timeout(
+                    remaining,
+                    super::open_socket_noting_refusal(
+                        &data_url,
+                        tls.clone(),
+                        Some(&ticket),
+                        super::DATA_SUBPROTOCOL,
+                        MAX_FRAME_LEN,
+                        &cancellation,
+                        &mut refusal,
+                    ),
+                )
+                .await;
+                match (outcome, refusal) {
+                    (Ok(Ok(socket)), _) => break Some(socket),
+                    (Ok(Err(_)), Some(refusal)) => {
+                        match candidate_redial::decide(
+                            redials,
+                            refusal,
+                            started.elapsed(),
+                            dial_timeout,
+                            crate::supervisor::jitter_random(),
+                        ) {
+                            candidate_redial::Decision::Redial(wait) => {
+                                redials += 1;
+                                tokio::select! {
+                                    _ = cancellation.cancelled() => break None,
+                                    _ = tokio::time::sleep(wait) => {}
+                                }
+                            }
+                            candidate_redial::Decision::GiveUp => break None,
+                        }
+                    }
+                    _ => break None,
+                }
+            };
+            let event = match socket {
+                Some(socket) => {
                     let local_addr = super::socket_local_addr(&socket);
-                    let _ = send_carrier_event(
-                        &event_tx,
-                        ActorEvent::Data(CarrierEvent::CandidateOpened {
-                            attempt,
-                            socket: Box::new(socket),
-                            local_addr,
-                        }),
-                        &cancellation,
-                    )
-                    .await;
+                    CarrierEvent::CandidateOpened {
+                        attempt,
+                        socket: Box::new(socket),
+                        local_addr,
+                    }
                 }
-                Ok(Err(_)) | Err(_) => {
-                    let _ = send_carrier_event(
-                        &event_tx,
-                        ActorEvent::Data(CarrierEvent::CandidateFailed { attempt }),
-                        &cancellation,
-                    )
-                    .await;
-                }
-            }
+                None => CarrierEvent::CandidateFailed { attempt },
+            };
+            let _ = send_carrier_event(&event_tx, ActorEvent::Data(event), &cancellation).await;
         });
         // Nothing above awaits, so the dial task cannot have delivered its
         // event before the candidate that owns it exists.
@@ -9484,10 +9662,8 @@ impl M2Actor {
             if let Some(authority) = stream.fs_authority.as_ref() {
                 authority.invalidate();
             }
-            let pending_bytes = stream.pending_bytes;
             stream.pending.clear();
             stream.pending_bytes = 0;
-            self.pending_output_bytes = self.pending_output_bytes.saturating_sub(pending_bytes);
         }
         self.emit_or_defer(PendingOutput {
             stream_id,
@@ -9719,6 +9895,16 @@ impl M2Actor {
             })?;
         self.closed_for_recovery
             .insert(evidence.connection_id.clone(), evidence);
+        // The phase deadline belonged to the candidate that is now closed.
+        // Left armed, it ended the whole episode at the next maintenance
+        // tick although the candidate it bounded was already released and
+        // the episode still had budget (E1-33): a candidate the coordinator
+        // never saw attach is retried by the coordinator, and the connector
+        // has to be there for that RECOVERY_BEGIN.  The wait is bounded by
+        // the episode deadline, which `handle_rotation_deadline` enforces.
+        if let Some(recovery) = self.recovery.as_mut() {
+            recovery.attempt_deadline_ms = None;
+        }
         // `candidate_closed` records only this connector's side of the
         // bilateral closure.  RotationState still owns the physical
         // allocation until the next RECOVERY_BEGIN consumes this evidence via
@@ -10017,8 +10203,10 @@ mod tests {
     use super::*;
     pub(super) mod c240_actor_loop;
     mod c240_queue_boundary;
+    mod e1_31_forget_behind_refresh;
     #[cfg(unix)]
     mod fs_report_retirement;
+    mod retained_output_accounting;
     use crate::test_hooks;
     use futures_util::{SinkExt, StreamExt};
     use std::sync::{Arc, atomic::AtomicBool};
@@ -10914,7 +11102,6 @@ mod tests {
         };
         stream.pending.push_back(BufferedInput::Data(vec![0x2a]));
         stream.pending_bytes = 1;
-        actor.pending_output_bytes = 1;
         actor.streams.insert(7, stream);
         actor.admission.apply(if frozen {
             AdmissionEvent::Freeze
@@ -11616,6 +11803,11 @@ mod tests {
         lapses: u64,
         input_fin: bool,
         awaiting_close: bool,
+        /// The reason code of each RESET in `terminals`.
+        reset_reasons: Vec<u16>,
+        /// DATA frames the connector put on the carrier: answers to records
+        /// it dispatched.
+        dispatched: usize,
     }
 
     /// Drive stream 7, confirmed and then refreshing, through `before` (relay
@@ -11684,11 +11876,19 @@ mod tests {
                 .expect("the deadline pass");
         }
         let mut terminals = Vec::new();
+        let mut reset_reasons = Vec::new();
+        let mut dispatched = 0;
         while let Ok(command) = receiver.try_recv() {
             if let CarrierCommand::Frame(frame) = command {
                 let frame = Frame::decode(&frame.bytes).expect("frame decodes");
                 if matches!(frame.kind, FrameKind::Fin | FrameKind::Reset) {
                     terminals.push(frame.kind);
+                }
+                if let Ok(Some(reason)) = frame.reset_reason() {
+                    reset_reasons.push(reason);
+                }
+                if frame.kind == FrameKind::Data {
+                    dispatched += 1;
                 }
             }
         }
@@ -11706,10 +11906,80 @@ mod tests {
             lapses: actor.auth_expired_streams,
             input_fin: stream.input.fin(),
             awaiting_close: stream.peer_close_awaited,
+            reset_reasons,
+            dispatched,
         };
         drop(actor);
         while receiver.recv().await.is_some() {}
         outcome
+    }
+
+    /// A refresh refused on its merits is an authorization lapse whichever
+    /// socket is read first (the E1-28 rule; review of the combined E1-27
+    /// and E1-31 tree).  Since task row E1-27 the relay answers a refresh
+    /// for a stream it closed cleanly on its merits, so a consumer that
+    /// closes inside the refresh round trip while its grant is revoked gets
+    /// the refusal an open stream would: "authorization changed", "grant
+    /// unavailable", "authorization expired".  The relay's FIN travels on
+    /// the data socket and that refusal on control.  With the FIN read first
+    /// the connector answered it with a clean FIN and counted nothing; with
+    /// the refusal read first it reset the stream and counted a lapse.  The
+    /// authorization really did end while the stream existed, so both orders
+    /// are RESET `AUTHORIZATION_EXPIRED` and one counted lapse, with only a
+    /// FIN held and with records and the FIN held, and no held record is
+    /// ever dispatched.  `stream closed` keeps its own handling: a clean FIN
+    /// and no lapse when nothing was withheld.
+    #[tokio::test]
+    async fn a_refresh_refused_on_its_merits_is_a_lapse_in_either_socket_order() {
+        let fin = || Frame::fin(1, 1, 7, 1, 0);
+        let fin_after_record = || Frame::fin(1, 1, 7, 2, 0);
+        let mut wrong = Vec::new();
+        for reason in [
+            "authorization changed",
+            "grant unavailable",
+            "authorization expired",
+            STREAM_CLOSED,
+        ] {
+            for (held, frames) in [
+                ("FIN", vec![fin()]),
+                ("record + FIN", vec![one_record(), fin_after_record()]),
+            ] {
+                for fin_first in [true, false] {
+                    let case = format!("{reason:?}, {held} held, fin_first={fin_first}");
+                    let (before, after) = if fin_first {
+                        (frames.clone(), Vec::new())
+                    } else {
+                        (Vec::new(), frames.clone())
+                    };
+                    let outcome = refused_refresh(before, reason, after, false).await;
+                    let clean_close = reason == STREAM_CLOSED && held == "FIN";
+                    let expected = if clean_close {
+                        (vec![FrameKind::Fin], Vec::new(), 0, true)
+                    } else {
+                        (
+                            vec![FrameKind::Reset],
+                            vec![tunnel_protocol::reset_reason::AUTHORIZATION_EXPIRED],
+                            1,
+                            false,
+                        )
+                    };
+                    let got = (
+                        outcome.terminals.clone(),
+                        outcome.reset_reasons.clone(),
+                        outcome.lapses,
+                        outcome.input_fin,
+                    );
+                    if got != expected || outcome.dispatched != 0 || outcome.awaiting_close {
+                        wrong.push(format!(
+                            "{case}: (terminals, reasons, lapses, input_fin)={got:?} \
+                             expected {expected:?}; dispatched={} awaiting={}",
+                            outcome.dispatched, outcome.awaiting_close
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     const STREAM_CLOSED: &str = tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED;
@@ -11743,11 +12013,13 @@ mod tests {
                 "{order}: a clean close is not an authorization lapse"
             );
         }
-        // The FIN in hand is local evidence of the close: the answer's reason
-        // does not matter then.
+        // Only `stream closed` is answered this way.  A refusal on the
+        // merits is a lapse even with the FIN in hand; see
+        // `a_refresh_refused_on_its_merits_is_a_lapse_in_either_socket_order`.
         let outcome =
             refused_refresh(vec![fin()], "authorization changed", Vec::new(), false).await;
-        assert_eq!(outcome.terminals, [FrameKind::Fin]);
+        assert_eq!(outcome.terminals, [FrameKind::Reset]);
+        assert_eq!(outcome.lapses, 1);
     }
 
     /// While the relay's terminal frame is still on its way the connector
@@ -11800,6 +12072,103 @@ mod tests {
             assert!(!outcome.awaiting_close, "{case}");
             assert_eq!(outcome.lapses, 1, "{case}");
         }
+    }
+
+    /// Task row E1-27, the connector's half.  Records and the relay's FIN are
+    /// held behind a refresh challenge.  The relay now answers that challenge
+    /// on its merits even though its own stream is terminal, so a still-valid
+    /// authorization is confirmed: the held records are dispatched in the
+    /// order they arrived, under that real confirmation, and the stream then
+    /// ends with a FIN.  (The refusal the relay used to give for the same
+    /// frames resets the stream with nothing dispatched: see
+    /// `e1_13_a_refused_refresh_with_withheld_input_or_a_real_refusal_still_resets`,
+    /// which is unchanged.  A reason string never unlocks dispatch.)
+    #[tokio::test]
+    async fn e1_27_records_and_a_fin_held_behind_a_refresh_are_dispatched_in_order_when_confirmed()
+    {
+        let (mut actor, key, mut receiver, _control_receiver) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut stream = test_stream();
+        stream.sequence = StreamState::new(7, 1_024).expect("test stream sequence");
+        stream.auth.transition(AuthEvent::Confirm).expect("confirm");
+        stream.auth.transition(AuthEvent::Refresh).expect("refresh");
+        let long = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+            .expect("test deadline");
+        stream.auth.deadline = long;
+        stream.auth.operation_deadline = long;
+        actor.streams.insert(7, stream);
+        for frame in [
+            Frame::data(1, 1, 7, 1, 0, vec![0, 0, 0, 1, 0x2a]),
+            Frame::data(1, 1, 7, 2, 0, vec![0, 0, 0, 1, 0x2b]),
+            Frame::fin(1, 1, 7, 3, 0),
+        ] {
+            actor
+                .handle_frame(key.clone(), frame)
+                .await
+                .expect("the relay frame is buffered behind the refresh");
+        }
+        let held = |receiver: &mut mpsc::Receiver<CarrierCommand>| {
+            let mut frames = Vec::new();
+            while let Ok(command) = receiver.try_recv() {
+                if let CarrierCommand::Frame(frame) = command {
+                    let frame = Frame::decode(&frame.bytes).expect("frame decodes");
+                    if matches!(
+                        frame.kind,
+                        FrameKind::Data | FrameKind::Fin | FrameKind::Reset
+                    ) {
+                        frames.push((frame.kind, frame.sequence, frame.payload));
+                    }
+                }
+            }
+            frames
+        };
+        assert!(
+            held(&mut receiver).is_empty(),
+            "nothing is dispatched or answered before the challenge is"
+        );
+        assert_eq!(actor.streams[&7].pending.len(), 3, "all three are held");
+
+        let session_id = actor.session.session_id.clone();
+        let epoch = actor.session.epoch;
+        actor
+            .handle_authorization_confirmed(AuthorizationConfirmed::new(
+                "confirmation",
+                "challenge-message",
+                session_id,
+                epoch,
+                7,
+                "challenge",
+                "nonce",
+                "permission",
+                1,
+                2_000,
+            ))
+            .await
+            .expect("the confirmation is handled");
+
+        let frames = held(&mut receiver);
+        let kinds: Vec<(FrameKind, u64)> = frames
+            .iter()
+            .map(|(kind, sequence, _)| (*kind, *sequence))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (FrameKind::Data, 1),
+                (FrameKind::Data, 2),
+                (FrameKind::Fin, 3)
+            ],
+            "both records are answered in order, then the FIN"
+        );
+        assert_eq!(frames[0].2.last(), Some(&0x2a), "the first record first");
+        assert_eq!(frames[1].2.last(), Some(&0x2b), "the second record second");
+        let stream = &actor.streams[&7];
+        assert!(stream.input.fin(), "the relay's FIN was taken");
+        assert!(stream.pending.is_empty() && stream.pending_bytes == 0);
+        assert_eq!(actor.auth_expired_streams, 0, "nothing lapsed");
+
+        drop(actor);
+        while receiver.recv().await.is_some() {}
     }
 
     /// Task row E1-28: the relay itself RESETs a stream while a refresh is
@@ -13961,6 +14330,13 @@ mod tests {
         assert!(carrier_receiver.try_recv().is_err());
     }
 
+    /// A proven FORGET releases input buffered behind an unanswered
+    /// challenge (task row E1-31, `tests/e1_31_forget_behind_refresh.rs`).
+    /// Every other form is state nothing legitimate produces, and still
+    /// fails closed: input queued on a stream whose grant is confirmed,
+    /// which dispatches instead of buffering; a byte count with no input
+    /// behind it; and a partly reassembled record, which every RESET frees
+    /// when it is queued and a FIN never leaves behind.
     #[test]
     fn stream_forget_rejects_local_adapter_input_debt() {
         for debt in 0..4 {
@@ -13969,6 +14345,7 @@ mod tests {
             let (mut stream, final_state) = test_stream_with_owner_forget_proof(1);
             match debt {
                 0 => {
+                    stream.auth.transition(AuthEvent::Confirm).expect("confirm");
                     stream.pending.push_back(BufferedInput::Fin);
                     stream.pending_bytes = 1;
                 }
@@ -13990,7 +14367,11 @@ mod tests {
                     final_state,
                 })
                 .expect_err("local adapter debt must block physical reclamation");
-            assert!(matches!(error, ClientError::Protocol(_)));
+            assert!(
+                matches!(&error, ClientError::Protocol(message)
+                    if message == "STREAM_FORGET before local adapter input debt drained"),
+                "debt {debt}: {error:?}"
+            );
             assert!(actor.pending_forgets.is_empty());
             assert!(carrier_receiver.try_recv().is_err());
         }
@@ -15635,6 +16016,217 @@ mod tests {
                 .closed_connection_ids,
             vec![second_candidate]
         );
+    }
+
+    /// E1-33: a recovery candidate that is lost before its phase deadline
+    /// leaves the episode waiting for the coordinator's next attempt.  The
+    /// candidate's phase deadline used to stay armed after the candidate was
+    /// released, so the next maintenance tick past it ended the whole episode
+    /// (`recovery candidate phase deadline expired`) with the episode budget
+    /// unused.  The episode must outlive the lost candidate's deadline,
+    /// accept the next `RECOVERY_BEGIN`, and still end at the immutable
+    /// episode deadline.
+    #[tokio::test]
+    async fn a_lost_recovery_candidates_phase_deadline_does_not_end_the_episode() {
+        let (mut actor, active_key, active_receiver, mut control_receiver) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        drop(active_receiver);
+        let (active_tx, mut active_commands) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
+        let reader_cancel = actor.active.reader_cancel.clone();
+        actor.active.tx = active_tx;
+        actor.active.reader = Some(tokio::spawn(async move {
+            reader_cancel.cancelled().await;
+        }));
+        actor.active.writer = Some(tokio::spawn(async move {
+            while let Some(command) = active_commands.recv().await {
+                if let CarrierCommand::Close(reply) = command {
+                    let _ = reply.send(());
+                    break;
+                }
+            }
+        }));
+        actor.remember_recovery_trigger(RecoveryTriggerClass::ReaderClosed, &active_key);
+
+        let roster =
+            tunnel_protocol::rotation_control::StreamRoster::new("lost-candidate-snapshot", vec![]);
+        let episode_id = "lost-candidate-episode".to_owned();
+        let first_attempt = RotationAttemptIdentity::new(
+            "session",
+            1,
+            "owner",
+            "lost-candidate-one",
+            active_key.generation,
+            active_key.generation + 1,
+            active_key.connection_id.clone(),
+            "lost-candidate-first",
+        );
+        let recovery_timeout_ms = actor.rotation.config().recovery_timeout_ms;
+        actor
+            .handle_recovery_begin(RecoveryBegin {
+                message_id: "lost-candidate-begin-one".to_owned(),
+                reply_to: String::new(),
+                attempt: first_attempt.clone(),
+                episode_id: episode_id.clone(),
+                attempt_no: 1,
+                roster: roster.clone(),
+                remaining_ms: recovery_timeout_ms,
+            })
+            .await
+            .expect("first recovery begin closes the active carrier");
+        let _ = drain_control_messages(&mut control_receiver);
+        let mut peer_closed = {
+            let recovery = actor.recovery.as_ref().expect("recovery context");
+            RecoveryClosed {
+                message_id: "lost-candidate-closed-one".to_owned(),
+                reply_to: recovery.begin.message_id.clone(),
+                attempt: recovery.begin.attempt.clone(),
+                episode_id: recovery.begin.episode_id.clone(),
+                attempt_no: recovery.begin.attempt_no,
+                closed_connection_ids: recovery.local_closed.closed_connection_ids.clone(),
+                closure_digest: String::new(),
+            }
+        };
+        peer_closed.closure_digest = peer_closed
+            .closure_digest_for(RecoverySide::Relay)
+            .expect("relay closure digest");
+        actor
+            .handle_recovery_closed(peer_closed)
+            .expect("owner closure proof authenticates the first pair");
+
+        // The owner's ROTATE_PREPARE reserves the socket, arms the
+        // candidate's phase deadline and starts the dial.  Nothing is driven
+        // by hand: the deadline below is the one the handler armed.
+        let (reply_to, closure_digest) = {
+            let recovery = actor.recovery.as_ref().expect("recovery context");
+            (
+                recovery.local_closed.message_id.clone(),
+                recovery
+                    .progress
+                    .combined_digest()
+                    .expect("both closure proofs are combined")
+                    .to_owned(),
+            )
+        };
+        const CANDIDATE_PHASE_MS: u64 = 50;
+        actor
+            .handle_rotate_prepare(RotatePrepare {
+                message_id: "lost-candidate-prepare-one".to_owned(),
+                reply_to,
+                attempt: first_attempt.clone(),
+                attachment_purpose: DataAttachmentPurpose::Recovery {
+                    episode_id: episode_id.clone(),
+                    attempt_no: 1,
+                    closure_digest,
+                },
+                attachment_ticket: "lost-candidate-ticket".to_owned(),
+                reconnect_credential: None,
+                remaining_ms: CANDIDATE_PHASE_MS,
+            })
+            .await
+            .expect("the first recovery candidate is prepared");
+        let (episode_deadline_ms, candidate_deadline_ms) = {
+            let recovery = actor.recovery.as_ref().expect("recovery context");
+            (
+                recovery.deadline_ms,
+                recovery
+                    .attempt_deadline_ms
+                    .expect("ROTATE_PREPARE arms the candidate's phase deadline"),
+            )
+        };
+        assert!(
+            candidate_deadline_ms < episode_deadline_ms,
+            "the candidate's phase deadline is inside the episode"
+        );
+
+        // The dial failed: the carrier event closes the candidate and
+        // records it as lost.
+        let first_candidate = first_attempt.new_connection_id.clone();
+        actor
+            .handle_carrier_event(CarrierEvent::CandidateFailed {
+                attempt: first_attempt.clone(),
+            })
+            .await
+            .expect("first candidate loss records local closure");
+        assert!(
+            actor.pending_candidate.is_none(),
+            "the candidate is released"
+        );
+
+        // The condition: the lost candidate's phase deadline has passed and
+        // the episode still has budget.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while actor.now_ms() <= candidate_deadline_ms {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the candidate's phase deadline passes");
+        assert!(
+            actor.now_ms() < episode_deadline_ms,
+            "the episode still has budget"
+        );
+
+        actor
+            .handle_rotation_deadline()
+            .await
+            .expect("a released candidate's phase deadline must not end an episode with budget");
+        assert!(
+            actor.recovery.is_some() && actor.rotation.phase() == RotationPhase::Recovering,
+            "the episode waits for the coordinator's next attempt"
+        );
+
+        // The coordinator's next attempt is accepted and attests exactly the
+        // lost candidate.
+        actor
+            .handle_recovery_begin(RecoveryBegin {
+                message_id: "lost-candidate-begin-two".to_owned(),
+                reply_to: String::new(),
+                attempt: RotationAttemptIdentity::new(
+                    "session",
+                    1,
+                    "owner",
+                    "lost-candidate-two",
+                    active_key.generation,
+                    active_key.generation + 2,
+                    active_key.connection_id.clone(),
+                    "lost-candidate-second",
+                ),
+                episode_id,
+                attempt_no: 2,
+                roster,
+                remaining_ms: episode_deadline_ms.saturating_sub(actor.now_ms()).max(1),
+            })
+            .await
+            .expect("attempt two starts after the lost candidate's deadline");
+        let expired_at = actor.now_ms();
+        let recovery = actor.recovery.as_mut().expect("second attempt context");
+        assert_eq!(recovery.begin.attempt_no, 2);
+        assert_eq!(
+            recovery.local_closed.closed_connection_ids,
+            vec![first_candidate]
+        );
+        assert_eq!(
+            recovery.deadline_ms, episode_deadline_ms,
+            "a retry never moves the episode deadline"
+        );
+
+        // The bound that remains is the episode deadline, and it still ends
+        // the episode with its own published detail.
+        recovery.deadline_ms = expired_at;
+        let error = actor
+            .handle_rotation_deadline()
+            .await
+            .expect_err("the episode deadline still ends the episode");
+        match error {
+            ClientError::Transport { scope, detail } => {
+                assert_eq!(scope, "retained recovery");
+                assert!(
+                    detail.starts_with("recovery episode deadline expired"),
+                    "unexpected detail: {detail}"
+                );
+            }
+            other => panic!("episode deadline returned the wrong error category: {other:?}"),
+        }
     }
 
     /// M7-C123: recovery activation moves the attempt into
