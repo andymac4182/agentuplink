@@ -304,8 +304,9 @@ input (task row E1-31; before this, the buffered input failed the proof and
 one stream's race ended the device session).
 
 A stream the connector resets for a reason of its own -- a record over the
-limit, a request truncated inside a record, a failed HTTP handler -- has
-nothing left to authorize. Its authorization ends at that RESET without
+limit, a request truncated inside a record, a failed HTTP handler, an owner
+`CANCEL` for an HTTP or filesystem exchange that has ended but is not settled
+-- has nothing left to authorize. Its authorization ends at that RESET without
 counting a lapse: the connector sends no further challenge for it,
 acknowledges and drops the relay's later frames instead of buffering them, and
 ignores the answer to a challenge already in flight, so what the stream counts

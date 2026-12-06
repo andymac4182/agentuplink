@@ -984,3 +984,88 @@ async fn e1_27_the_cleanup_guard_reports_a_cancelled_admission() {
         );
     }
 }
+
+/// Task row E1-31, the owner's half, with the E1-27 offer active.  The
+/// stream was confirmed, the consumer closed it cleanly, and the device's
+/// refresh is at the catalog -- the one state in which this owner would
+/// answer on the merits.  The device's own terminal then arrives with the
+/// relay's FIN acknowledged.  That ends the offer and completes the
+/// STREAM_FORGET proof: the FORGET is published with the challenge
+/// unanswered, and the read's late result, whatever it is, names a stream
+/// this owner no longer holds and sends nothing.  The connector therefore
+/// has to take a FORGET for a stream whose challenge is outstanding
+/// (`release_input_withheld_from_a_forgotten_stream` in the client).
+///
+/// The older test of this name's case in `actor.rs` never confirms its
+/// stream, so since E1-27 its close withdraws the offer at once; this is
+/// the case with the offer live.
+#[tokio::test]
+async fn e1_31_the_owner_forgets_a_cleanly_closed_stream_whose_refresh_read_is_in_flight() {
+    for late in [Read::Valid, Read::GrantRevoked, Read::CatalogUnavailable] {
+        let mut fixture = Fixture::new("forget-unanswered").await;
+        fixture.close_cleanly();
+        fixture.challenge("refresh");
+        {
+            let stream = fixture.stream();
+            assert!(
+                stream.authorization_in_flight
+                    && stream.clean_close == CleanCloseRefresh::Offered
+                    && stream.challenge_id.as_deref() == Some("refresh"),
+                "{late:?}: the control: the offer is active with a catalog read in flight"
+            );
+        }
+        assert!(
+            fixture.control().is_empty(),
+            "{late:?}: the control: nothing is answered while the read is in flight"
+        );
+
+        // The device's own FIN, acknowledging the relay's FIN (sequence 1).
+        let fin = Frame::fin(EPOCH, GENERATION, fixture.stream_id, 1, 1)
+            .encode()
+            .expect("connector FIN encodes");
+        fixture
+            .actor
+            .inbound_data(fixture.carrier.clone(), fin)
+            .await;
+
+        let control = fixture.control();
+        let forgets = control
+            .iter()
+            .filter(|message| {
+                matches!(message, ControlMessage::StreamForget(forget)
+                    if forget.stream_id == fixture.stream_id
+                        && forget.operation_id == fixture.operation_id)
+            })
+            .count();
+        assert_eq!(
+            forgets, 1,
+            "{late:?}: the owner publishes its STREAM_FORGET: {control:?}"
+        );
+        assert!(
+            !control.iter().any(|message| matches!(
+                message,
+                ControlMessage::AuthorizationConfirmed(_)
+                    | ControlMessage::AuthorizationInvalidated(_)
+            )),
+            "{late:?}: the challenge is unanswered at the FORGET: {control:?}"
+        );
+        assert!(
+            !fixture.actor.sessions[&fixture.key.scope()]
+                .streams
+                .contains_key(&fixture.stream_id),
+            "{late:?}: the owner reclaimed the stream"
+        );
+
+        // The catalog read returns after the FORGET.
+        fixture.answer("refresh", late);
+        let control = fixture.control();
+        assert!(
+            control.is_empty(),
+            "{late:?}: a read that returns for a forgotten stream sends nothing: {control:?}"
+        );
+        assert!(
+            fixture.actor.sessions.contains_key(&fixture.key.scope()),
+            "{late:?}: the owner session is live"
+        );
+    }
+}

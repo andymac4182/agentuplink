@@ -5507,7 +5507,13 @@ impl M2Actor {
             .get(&invalidated.stream_id)
             .is_some_and(|stream| stream.auth.challenge_id == invalidated.challenge_id)
         {
-            if self.peer_fin_waits_only_on_refresh(invalidated.stream_id) {
+            // Only `stream closed` says the relay's stream had ended and
+            // nothing else: every other reason is the relay's verdict on the
+            // authorization itself, and is a lapse whatever is already in
+            // hand (see `stream_closed_refusal_lost_nothing`).
+            let stream_closed = invalidated.reason
+                == tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED;
+            if stream_closed && self.peer_fin_waits_only_on_refresh(invalidated.stream_id) {
                 return self
                     .finish_stream_closed_during_refresh(invalidated.stream_id)
                     .await;
@@ -5523,8 +5529,7 @@ impl M2Actor {
             // The same close with the two sockets read in the other order:
             // the relay says it ended the stream, and its terminal frame is
             // still on the data carrier.  Wait for it rather than reset.
-            if invalidated.reason
-                == tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED
+            if stream_closed
                 && let Some(stream) = self.streams.get_mut(&invalidated.stream_id)
                 && !stream.is_http()
                 && stream.auth.refreshing()
@@ -5540,10 +5545,7 @@ impl M2Actor {
                 stream.peer_close_awaited = true;
                 return Ok(());
             }
-            if invalidated.reason
-                == tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED
-                && self.stream_closed_refusal_lost_nothing(invalidated.stream_id)
-            {
+            if stream_closed && self.stream_closed_refusal_lost_nothing(invalidated.stream_id) {
                 return self
                     .end_stream_the_relay_closed(invalidated.stream_id)
                     .await;
@@ -5561,7 +5563,15 @@ impl M2Actor {
     /// The rule is about what the relay sent and what this connector had
     /// sent, never about which of the two sockets was read first:
     ///
-    /// * A refusal for any reason other than `stream closed` is a lapse.
+    /// * A refusal for any reason other than `stream closed` is a lapse:
+    ///   RESET `AUTHORIZATION_EXPIRED` and one counted lapse, whether or not
+    ///   the relay's FIN is already buffered behind the challenge.  Since
+    ///   task row E1-27 the relay answers a refresh for a stream it closed
+    ///   cleanly on its merits, so such a refusal ("authorization changed",
+    ///   "grant unavailable", "authorization expired", ...) can arrive for a
+    ///   stream whose FIN is in hand.  The authorization really did end
+    ///   while the stream existed; a clean FIN there would report it only
+    ///   when the data socket happened to be read first.
     /// * `stream closed` means the relay's stream was already terminal when
     ///   the challenge reached it.  That is **not** a lapse when the refusal
     ///   cost the exchange nothing:
@@ -5572,7 +5582,7 @@ impl M2Actor {
     ///   never dispatched, the relay's terminal frame did not arrive by the
     ///   refused challenge's deadline, or an HTTP response was cut short.
     ///
-    /// The relay's FIN is handled before this is asked
+    /// For `stream closed` the relay's FIN is handled before this is asked
     /// (`finish_stream_closed_during_refresh`, in either order).  This holds
     /// the two cases that used to count in one order only: the relay's RESET
     /// read before the refusal, where the other order waits for it uncounted
@@ -5637,11 +5647,13 @@ impl M2Actor {
     /// buffered for the confirmation.  When the consumer closes in that
     /// window the relay's FIN is buffered here.  A relay that still finds
     /// the authorization valid confirms the challenge (task row E1-27) and
-    /// the FIN is dispatched as usual; this is the other answer, an
-    /// invalidation, which a relay gives when the authorization did not
-    /// survive its read or, before E1-27, only because its stream was
-    /// already terminal (`answer_terminal_stream_challenge` in the relay
-    /// actor).
+    /// the FIN is dispatched as usual.  This predicate serves one other
+    /// answer only, the invalidation `stream closed`, which the relay gives
+    /// when it does not evaluate the refresh at all because its stream is
+    /// terminal (`answer_terminal_stream_challenge` in the relay actor).  An
+    /// invalidation for any other reason is the relay's verdict on the
+    /// authorization and resets the stream as a lapse, FIN in hand or not;
+    /// the caller checks the reason.
     fn peer_fin_waits_only_on_refresh(&self, stream_id: u64) -> bool {
         self.streams.get(&stream_id).is_some_and(|stream| {
             !stream.is_http()
@@ -5798,6 +5810,10 @@ impl M2Actor {
             // none: a RESET after its FIN would trail a stream the owner is
             // already reclaiming, and the owner never acknowledges it.
             if self.http_cancel(cancel.stream_id) && !self.http_stream_settled(cancel.stream_id) {
+                // This RESET ends the stream like any other the connector
+                // sends for its own reason; a live exchange task reaches the
+                // same handling through `http_reset`.
+                self.end_authorization_at_own_reset(cancel.stream_id);
                 self.emit_or_defer(PendingOutput {
                     stream_id: cancel.stream_id,
                     kind: FrameKind::Reset,
@@ -7654,7 +7670,8 @@ impl M2Actor {
 
     /// End a stream's authorization because this connector is about to
     /// reset the stream for a reason of its own -- a record over the limit,
-    /// a request truncated inside a record, a failed HTTP handler.
+    /// a request truncated inside a record, a failed HTTP handler, an owner
+    /// CANCEL for an HTTP or filesystem exchange that is not settled.
     ///
     /// Such a stream has nothing left to authorize: its outcome is the RESET
     /// and nothing more is dispatched.  Left current, it was re-challenged
@@ -11747,6 +11764,11 @@ mod tests {
         lapses: u64,
         input_fin: bool,
         awaiting_close: bool,
+        /// The reason code of each RESET in `terminals`.
+        reset_reasons: Vec<u16>,
+        /// DATA frames the connector put on the carrier: answers to records
+        /// it dispatched.
+        dispatched: usize,
     }
 
     /// Drive stream 7, confirmed and then refreshing, through `before` (relay
@@ -11815,11 +11837,19 @@ mod tests {
                 .expect("the deadline pass");
         }
         let mut terminals = Vec::new();
+        let mut reset_reasons = Vec::new();
+        let mut dispatched = 0;
         while let Ok(command) = receiver.try_recv() {
             if let CarrierCommand::Frame(frame) = command {
                 let frame = Frame::decode(&frame.bytes).expect("frame decodes");
                 if matches!(frame.kind, FrameKind::Fin | FrameKind::Reset) {
                     terminals.push(frame.kind);
+                }
+                if let Ok(Some(reason)) = frame.reset_reason() {
+                    reset_reasons.push(reason);
+                }
+                if frame.kind == FrameKind::Data {
+                    dispatched += 1;
                 }
             }
         }
@@ -11837,10 +11867,80 @@ mod tests {
             lapses: actor.auth_expired_streams,
             input_fin: stream.input.fin(),
             awaiting_close: stream.peer_close_awaited,
+            reset_reasons,
+            dispatched,
         };
         drop(actor);
         while receiver.recv().await.is_some() {}
         outcome
+    }
+
+    /// A refresh refused on its merits is an authorization lapse whichever
+    /// socket is read first (the E1-28 rule; review of the combined E1-27
+    /// and E1-31 tree).  Since task row E1-27 the relay answers a refresh
+    /// for a stream it closed cleanly on its merits, so a consumer that
+    /// closes inside the refresh round trip while its grant is revoked gets
+    /// the refusal an open stream would: "authorization changed", "grant
+    /// unavailable", "authorization expired".  The relay's FIN travels on
+    /// the data socket and that refusal on control.  With the FIN read first
+    /// the connector answered it with a clean FIN and counted nothing; with
+    /// the refusal read first it reset the stream and counted a lapse.  The
+    /// authorization really did end while the stream existed, so both orders
+    /// are RESET `AUTHORIZATION_EXPIRED` and one counted lapse, with only a
+    /// FIN held and with records and the FIN held, and no held record is
+    /// ever dispatched.  `stream closed` keeps its own handling: a clean FIN
+    /// and no lapse when nothing was withheld.
+    #[tokio::test]
+    async fn a_refresh_refused_on_its_merits_is_a_lapse_in_either_socket_order() {
+        let fin = || Frame::fin(1, 1, 7, 1, 0);
+        let fin_after_record = || Frame::fin(1, 1, 7, 2, 0);
+        let mut wrong = Vec::new();
+        for reason in [
+            "authorization changed",
+            "grant unavailable",
+            "authorization expired",
+            STREAM_CLOSED,
+        ] {
+            for (held, frames) in [
+                ("FIN", vec![fin()]),
+                ("record + FIN", vec![one_record(), fin_after_record()]),
+            ] {
+                for fin_first in [true, false] {
+                    let case = format!("{reason:?}, {held} held, fin_first={fin_first}");
+                    let (before, after) = if fin_first {
+                        (frames.clone(), Vec::new())
+                    } else {
+                        (Vec::new(), frames.clone())
+                    };
+                    let outcome = refused_refresh(before, reason, after, false).await;
+                    let clean_close = reason == STREAM_CLOSED && held == "FIN";
+                    let expected = if clean_close {
+                        (vec![FrameKind::Fin], Vec::new(), 0, true)
+                    } else {
+                        (
+                            vec![FrameKind::Reset],
+                            vec![tunnel_protocol::reset_reason::AUTHORIZATION_EXPIRED],
+                            1,
+                            false,
+                        )
+                    };
+                    let got = (
+                        outcome.terminals.clone(),
+                        outcome.reset_reasons.clone(),
+                        outcome.lapses,
+                        outcome.input_fin,
+                    );
+                    if got != expected || outcome.dispatched != 0 || outcome.awaiting_close {
+                        wrong.push(format!(
+                            "{case}: (terminals, reasons, lapses, input_fin)={got:?} \
+                             expected {expected:?}; dispatched={} awaiting={}",
+                            outcome.dispatched, outcome.awaiting_close
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     const STREAM_CLOSED: &str = tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED;
@@ -11874,11 +11974,13 @@ mod tests {
                 "{order}: a clean close is not an authorization lapse"
             );
         }
-        // The FIN in hand is local evidence of the close: the answer's reason
-        // does not matter then.
+        // Only `stream closed` is answered this way.  A refusal on the
+        // merits is a lapse even with the FIN in hand; see
+        // `a_refresh_refused_on_its_merits_is_a_lapse_in_either_socket_order`.
         let outcome =
             refused_refresh(vec![fin()], "authorization changed", Vec::new(), false).await;
-        assert_eq!(outcome.terminals, [FrameKind::Fin]);
+        assert_eq!(outcome.terminals, [FrameKind::Reset]);
+        assert_eq!(outcome.lapses, 1);
     }
 
     /// While the relay's terminal frame is still on its way the connector
