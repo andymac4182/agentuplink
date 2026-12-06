@@ -102,9 +102,14 @@ impl ClusterRelay {
             beacon_guard,
         } = self;
         peer_runtime.set_peer_listener_state(PeerListenerState::Draining);
-        shutdown.cancel();
+        // The shared token is NOT cancelled before `running.shutdown()`
+        // (E1-33): cancelling first raced the actor into `close_all` ahead
+        // of the explicit shutdown request.  `RunningRelay::shutdown`
+        // requests the actor's shutdown and then cancels the same token on
+        // every path; the cancel below only covers the tasks that share it.
         membership_handle.cancel();
         let running_result = running.shutdown().await;
+        shutdown.cancel();
         let peer_result = peer_task
             .await
             .map_err(|error| format!("peer readiness task failed: {error}"));
@@ -113,8 +118,10 @@ impl ClusterRelay {
         let membership_result = membership_handle.shutdown().await;
         // The relay has drained and its ownership release has run.
         // `RunningRelay::shutdown` announced the departure (marker written,
-        // beacon deleted) before it closed the peer listener when that
-        // release was complete (E1-33).  Stop the beacon writer and delete
+        // beacon deleted) when that release was complete (E1-33).  The
+        // peer listener had already stopped by then: the actor's
+        // `close_all` cancels the shared token before it releases owners
+        // (docs/cluster.md, known gap).  Stop the beacon writer and delete
         // the beacon here for the cases where it was not announced (best
         // effort, this exact boot only): peers then excuse the stop after
         // the absence confirmations, without waiting out the beacon lifetime.

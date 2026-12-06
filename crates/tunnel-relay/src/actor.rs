@@ -19447,6 +19447,21 @@ where
     })
 }
 
+/// Whether a stopping relay may announce its departure (task row E1-33).
+///
+/// The precondition is the actor's own: `close_all` ran to its end with no
+/// owner or claim release abandoned, refused or unjoined, which is what
+/// `owner_release_complete` records.  How the actor was asked does not
+/// matter: `RelayError::Shutdown` is the answer when a cancellation reached
+/// the actor before the explicit request did, and `close_all` runs on that
+/// path too.  A typed failure or an expired deadline never announces.
+fn departure_may_be_published(
+    actor_shutdown: &Result<Result<(), RelayError>, tokio::time::error::Elapsed>,
+    owner_release_complete: bool,
+) -> bool {
+    owner_release_complete && matches!(actor_shutdown, Ok(Ok(()) | Err(RelayError::Shutdown)))
+}
+
 fn record_first_error(slot: &mut Option<RelayError>, error: RelayError) {
     if slot.is_none() {
         *slot = Some(error);
@@ -19835,12 +19850,9 @@ impl RunningRelay {
         // shutdown token before it closes sessions, and the private peer
         // listener stops on that token, so peers can already have seen
         // this relay refuse a probe (with its beacon still present, which
-        // keeps them unready) before the marker is readable.  Not announced when the actor's shutdown failed,
-        // timed out, raced an earlier cancellation or left a release
-        // unfinished: the peers then use the absence confirmations.  One
-        // bounded authority call; `Drop` never reaches this.
-        if matches!(actor_shutdown, Ok(Ok(())))
-            && self.handle.owner_release_complete()
+        // keeps them unready) before the marker is readable.  One bounded
+        // authority call; `Drop` never reaches this.
+        if departure_may_be_published(&actor_shutdown, self.handle.owner_release_complete())
             && let Some(liveness) = self
                 .peer_runtime
                 .as_ref()
