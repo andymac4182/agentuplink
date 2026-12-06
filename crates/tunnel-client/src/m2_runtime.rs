@@ -111,7 +111,27 @@ const M2_DEADLINE_POLL: Duration = Duration::from_millis(100);
 const M2_RECOVERY_RESET_FENCED_SUCCESSOR: &str = "fenced_successor_activated";
 const M2_EVENT_CAPACITY: usize = 256;
 const M2_CARRIER_QUEUE_FRAMES: usize = 128;
-const M2_MAX_WEBSOCKET_CONTROL_PAYLOAD: usize = 125;
+// **Who answers the relay's WebSocket Ping** (task row E1-28): the WebSocket
+// layer, once, and nothing in this module.
+//
+// `tungstenite` queues a Pong the moment it reads a Ping and writes it before
+// it reads the next frame, or with the next write on that socket, whichever
+// comes first.  This client used to queue a Pong of its own to the socket's
+// writer task as well, so the relay received two for every Ping: the
+// reader's next poll flushed the automatic one before the writer got to the
+// second.  (Written before any further read, a Pong *replaces* the automatic
+// one, which is why the handshake loops that answer on the unsplit socket
+// send exactly one.)
+//
+// The automatic Pong is enough because every device socket is read
+// continuously: each data socket has a reader task that polls again as soon
+// as it has handed a frame to the actor, and the actor polls the control
+// socket on every turn of its loop.  Where a read is held back -- the actor
+// is behind, or the control read gate is closed for want of spill headroom --
+// the old Pong was held back with it, behind the same actor; and any frame
+// this client writes meanwhile carries the queued Pong and is itself the
+// inbound frame the relay's idle deadline asks for.  The Pong costs no queue
+// slot and no budget: the layer keeps at most one, the latest.
 // Keep a small part of the existing carrier queue available for cumulative
 // control and terminal frames while bulk DATA is backpressured.  This is a
 // reservation inside the fixed queue, not additional capacity.
@@ -662,7 +682,6 @@ impl CarrierKey {
 #[derive(Debug)]
 enum CarrierCommand {
     Frame(QueuedCarrierFrame),
-    Message(Message),
     Barrier,
     Close(oneshot::Sender<()>),
 }
@@ -1834,10 +1853,6 @@ struct M2Actor {
     control_queue: OutboundQueue,
     pending_critical_controls: VecDeque<PendingCriticalControl>,
     pending_critical_control_bytes: usize,
-    /// The latest unanswered WebSocket Ping on the control socket, answered
-    /// best-effort: at most one is retained, the next Ping replaces it, and
-    /// it has no deadline, so a late Pong can never end the session.
-    pending_control_pong: Option<Message>,
     data_budget: Arc<QueueBudget>,
     events: mpsc::Sender<ActorEvent>,
     /// Registered in-process HTTP exports and their diagnostics.
@@ -1922,7 +1937,6 @@ struct M2Actor {
     sent_drain_proof: bool,
     quiesce: QuiesceStep<RotateQuiesce>,
     pending_retire: Option<RotateRetire>,
-    pending_pongs: BTreeMap<CarrierKey, Message>,
     pending_forgets: BTreeMap<u64, PendingStreamForget>,
     /// When this session first refused an OPEN because its retention (the
     /// OPEN journal, or the retained stream table full of terminal streams)
@@ -2058,7 +2072,6 @@ async fn run_m2_session(
         control_queue,
         pending_critical_controls: VecDeque::new(),
         pending_critical_control_bytes: 0,
-        pending_control_pong: None,
         data_budget,
         events: events_tx.clone(),
         http_handlers,
@@ -2109,7 +2122,6 @@ async fn run_m2_session(
         sent_drain_proof: false,
         quiesce: QuiesceStep::Idle,
         pending_retire: None,
-        pending_pongs: BTreeMap::new(),
         pending_forgets: BTreeMap::new(),
         open_retention_exhausted_since: None,
         open_retention_paused_at: None,
@@ -2154,12 +2166,6 @@ async fn run_m2_session(
                     break Err(error);
                 }
                 if let Err(error) = actor.flush_pending_critical_controls() {
-                    break Err(error);
-                }
-                if let Err(error) = actor.flush_pending_control_pong() {
-                    break Err(error);
-                }
-                if let Err(error) = actor.flush_pending_pongs() {
                     break Err(error);
                 }
                 if let Err(error) = actor.flush_pending_carrier_controls() {
@@ -2445,19 +2451,6 @@ async fn carrier_writer_loop(
                         };
                         return;
                     }
-                }
-            }
-            CarrierCommand::Message(message) => {
-                let result = tokio::time::timeout(M2_WRITER_TIMEOUT, sink.send(message)).await;
-                if !matches!(result, Ok(Ok(()))) {
-                    let _ = tokio::select! {
-                        _ = cancellation.cancelled() => false,
-                        result = events.send(ActorEvent::Data(CarrierEvent::WriterFailed {
-                            key: key.clone(),
-                            detail: "data writer stopped",
-                        })) => result.is_ok(),
-                    };
-                    return;
                 }
             }
             CarrierCommand::Barrier => {
@@ -3176,34 +3169,6 @@ impl M2Actor {
         }
     }
 
-    /// Offer the retained control-socket WebSocket Pong to the writer queue.
-    /// It is not ordered behind a deferred OPEN or spilled critical response
-    /// (WebSocket control frames carry no application ordering), but while
-    /// an OPEN waits for its atomic pair the Pong never takes a slot the pair
-    /// needs. A full queue keeps the Pong for the next timer tick; it has no
-    /// deadline and is replaced by the next Ping, so it can be late or lost
-    /// but never ends the session.
-    fn flush_pending_control_pong(&mut self) -> Result<(), ClientError> {
-        let Some(pong) = self.pending_control_pong.take() else {
-            return Ok(());
-        };
-        if self.pending_open.is_some() && self.control_queue.capacity() <= 2 {
-            self.pending_control_pong = Some(pong);
-            return Ok(());
-        }
-        match self
-            .control_queue
-            .try_send_with_deadline(pong.clone(), None)
-        {
-            Ok(()) => Ok(()),
-            Err(ClientError::QueueLimit) => {
-                self.pending_control_pong = Some(pong);
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     fn is_rotation_journal_message(message: &ControlMessage) -> bool {
         matches!(
             message,
@@ -3899,16 +3864,9 @@ impl M2Actor {
             Message::Binary(_) => Err(ClientError::Protocol(
                 "binary message on control socket".to_owned(),
             )),
-            Message::Ping(payload) => {
-                // A WebSocket Pong is a liveness hint, not an ordered
-                // response: the relay evicts only after a full idle window
-                // with no inbound frame at all. Answer it best-effort rather
-                // than through the critical spill, whose deadline would end
-                // the session if an OPEN stayed deferred for too long.
-                self.pending_control_pong = Some(Message::Pong(payload));
-                self.flush_pending_control_pong()
-            }
-            Message::Pong(_) | Message::Frame(_) => Ok(()),
+            // The WebSocket layer has already queued the Pong ("Who answers
+            // the relay's WebSocket Ping", above).  Nothing is sent from here.
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Ok(()),
             Message::Close(_) => Err(self.control_lost_error("control socket closed".to_owned())),
         }
     }
@@ -6714,8 +6672,9 @@ impl M2Actor {
                 }
                 self.handle_frame(key, frame).await
             }
-            Message::Ping(payload) => self.send_carrier_message(&key, Message::Pong(payload)),
-            Message::Pong(_) | Message::Frame(_) => Ok(()),
+            // The WebSocket layer has already queued the Pong ("Who answers
+            // the relay's WebSocket Ping", above).  Nothing is sent from here.
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Ok(()),
             Message::Text(_) => Err(ClientError::Protocol(
                 "text message on data socket".to_owned(),
             )),
@@ -7337,75 +7296,6 @@ impl M2Actor {
             .encode()
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
         self.queue_reserved_carrier_bytes(key, encoded)
-    }
-
-    fn send_carrier_message(
-        &mut self,
-        key: &CarrierKey,
-        message: Message,
-    ) -> Result<(), ClientError> {
-        if let Message::Pong(payload) = &message
-            && payload.len() > M2_MAX_WEBSOCKET_CONTROL_PAYLOAD
-        {
-            return Err(ClientError::Protocol(
-                "data ping payload exceeds websocket control bound".to_owned(),
-            ));
-        }
-        let Some(tx) = self.carrier_for_key(key).map(|carrier| carrier.tx.clone()) else {
-            return Ok(());
-        };
-        // Heartbeats may use ordinary queue capacity, but never consume the
-        // four slots reserved for ACK/WINDOW/terminal traffic.  If the
-        // ordinary portion is full, retain only the latest bounded Pong and
-        // let the timer retry it after the writer drains.
-        let is_pong = matches!(&message, Message::Pong(_));
-        if is_pong && tx.capacity() <= M2_CARRIER_RESERVED_FRAMES {
-            self.pending_pongs.insert(key.clone(), message);
-            return Ok(());
-        }
-        match tx.try_reserve_owned() {
-            Ok(permit) => {
-                permit.send(CarrierCommand::Message(message));
-                Ok(())
-            }
-            Err(mpsc::error::TrySendError::Full(_)) if is_pong => {
-                self.pending_pongs.insert(key.clone(), message);
-                Ok(())
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => Err(ClientError::QueueLimit),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(ClientError::Transport {
-                scope: "data writer",
-                detail: "data writer stopped".to_owned(),
-            }),
-        }
-    }
-
-    fn flush_pending_pongs(&mut self) -> Result<(), ClientError> {
-        let pending = std::mem::take(&mut self.pending_pongs);
-        for (key, message) in pending {
-            let Some(tx) = self.carrier_for_key(&key).map(|carrier| carrier.tx.clone()) else {
-                continue;
-            };
-            if tx.capacity() <= M2_CARRIER_RESERVED_FRAMES {
-                self.pending_pongs.insert(key, message);
-                continue;
-            }
-            match tx.try_reserve_owned() {
-                Ok(permit) => {
-                    permit.send(CarrierCommand::Message(message));
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.pending_pongs.insert(key, message);
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Err(ClientError::Transport {
-                        scope: "data writer",
-                        detail: "data writer stopped".to_owned(),
-                    });
-                }
-            }
-        }
-        Ok(())
     }
 
     fn queue_carrier_bytes(&self, key: &CarrierKey, bytes: Vec<u8>) -> Result<(), ClientError> {
@@ -10179,7 +10069,6 @@ mod tests {
             control_queue,
             pending_critical_controls: VecDeque::new(),
             pending_critical_control_bytes: 0,
-            pending_control_pong: None,
             data_budget,
             events,
             http_handlers: HttpHandlers::default(),
@@ -10229,7 +10118,6 @@ mod tests {
             sent_drain_proof: false,
             quiesce: QuiesceStep::Idle,
             pending_retire: None,
-            pending_pongs: BTreeMap::new(),
             pending_forgets: BTreeMap::new(),
             open_retention_exhausted_since: None,
             open_retention_paused_at: None,
@@ -11530,7 +11418,7 @@ mod tests {
         // part of the fixed carrier queue while bulk work remains saturated.
         for _ in 0..M2_CARRIER_RESERVED_FRAMES {
             sender
-                .try_send(CarrierCommand::Message(Message::Pong(Vec::new().into())))
+                .try_send(CarrierCommand::Barrier)
                 .expect("reserved carrier slot should accept control traffic");
         }
         assert_eq!(sender.capacity(), 0);
@@ -11547,10 +11435,28 @@ mod tests {
         while receiver.recv().await.is_some() {}
     }
 
+    /// Task row E1-28: a WebSocket Ping on a data socket is answered by the
+    /// WebSocket layer, once.  The actor queues nothing for it -- a Pong of
+    /// its own was a second one on the wire -- so a Ping costs no carrier
+    /// slot, even with only the reserved slots left.
     #[tokio::test]
-    async fn pong_flood_coalesces_without_consuming_critical_slots() {
+    async fn a_data_socket_ping_queues_nothing_on_the_carrier() {
         let (mut actor, key, mut receiver, _control_receiver) =
             test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let ping = |payload: Vec<u8>| CarrierEvent::Message {
+            key: key.clone(),
+            message: Box::new(Message::Ping(payload.into())),
+        };
+        actor
+            .handle_carrier_event(ping(vec![1]))
+            .await
+            .expect("a data-socket Ping is accepted");
+        assert_eq!(
+            actor.active.tx.capacity(),
+            M2_CARRIER_QUEUE_FRAMES,
+            "no Pong was queued for the writer"
+        );
+
         for _ in 0..(M2_CARRIER_QUEUE_FRAMES - M2_CARRIER_RESERVED_FRAMES) {
             actor
                 .active
@@ -11559,24 +11465,22 @@ mod tests {
                 .expect("bulk queue should accept its non-reserved capacity");
         }
         actor
-            .send_carrier_message(&key, Message::Pong(vec![1].into()))
-            .expect("first full heartbeat is deferred");
-        actor
-            .send_carrier_message(&key, Message::Pong(vec![2].into()))
-            .expect("later heartbeat replaces the pending one");
-        assert_eq!(actor.pending_pongs.len(), 1);
-
-        let ack = Frame::ack(1, 1, 1, 1).encode().expect("ACK frame encodes");
-        for _ in 0..M2_CARRIER_RESERVED_FRAMES {
-            actor
-                .queue_reserved_carrier_bytes(&key, ack.clone())
-                .expect("critical ACK uses the reserved slot");
-        }
-        assert_eq!(actor.active.tx.capacity(), 0);
-        assert_eq!(actor.pending_pongs.len(), 1);
+            .handle_carrier_event(ping(vec![2]))
+            .await
+            .expect("a Ping on a saturated carrier is accepted");
+        assert_eq!(
+            actor.active.tx.capacity(),
+            M2_CARRIER_RESERVED_FRAMES,
+            "the reserved slots are untouched"
+        );
 
         drop(actor);
-        while receiver.recv().await.is_some() {}
+        let mut queued = 0;
+        while let Some(command) = receiver.recv().await {
+            assert!(matches!(command, CarrierCommand::Barrier));
+            queued += 1;
+        }
+        assert_eq!(queued, M2_CARRIER_QUEUE_FRAMES - M2_CARRIER_RESERVED_FRAMES);
     }
 
     /// A relay FIN can arrive after the connector has already reset a stream
@@ -16115,12 +16019,13 @@ mod tests {
         )));
     }
 
-    /// M6-C75: a relay WebSocket Ping on the control socket that arrives
-    /// while an OPEN waits for its atomic pair must not inherit the critical
-    /// response deadline. `DualDeadline` reads the std clocks, so the test
-    /// waits out the real 5 s critical deadline instead of pausing tokio time.
+    /// M6-C75 and E1-28: a relay WebSocket Ping on the control socket takes
+    /// nothing from the actor.  The WebSocket layer answers it, so it has no
+    /// slot in the control queue, no place in the critical spill and no
+    /// deadline: a Ping that arrives while an OPEN waits for its atomic pair
+    /// can neither take the pair's slot nor end the session.
     #[tokio::test]
-    async fn control_websocket_ping_behind_pending_open_never_ends_the_session() {
+    async fn a_control_websocket_ping_takes_no_queue_slot_and_no_spill() {
         let (mut actor, _active_key, _carrier_receiver, mut control_receiver) =
             test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
         fill_control_queue_before_open(&mut actor)
@@ -16131,55 +16036,29 @@ mod tests {
             .await
             .expect("queue pressure should defer one bounded OPEN");
         assert!(actor.pending_open.is_some());
-        actor
-            .handle_control_message(Message::Ping(vec![1].into()))
-            .await
-            .expect("a WebSocket Ping behind a pending OPEN is accepted");
-        actor
-            .handle_control_message(Message::Ping(vec![2].into()))
-            .await
-            .expect("a second WebSocket Ping replaces the first");
-
-        // No flush for longer than the critical response deadline. The
-        // critical spill and the retained Pong are inspected while the OPEN
-        // is still the head; the OPEN's own operation deadline is a separate
-        // bounded path, exercised only afterwards.
-        tokio::time::sleep(M2_CRITICAL_CONTROL_TIMEOUT + Duration::from_millis(250)).await;
-        actor
-            .flush_pending_critical_controls()
-            .expect("a late WebSocket Pong must not end the session");
-        actor
-            .flush_pending_control_pong()
-            .expect("a retained WebSocket Pong must not end the session");
-        assert!(actor.pending_open.is_some());
+        let queued = control_receiver.len();
+        for payload in [vec![1], vec![2]] {
+            actor
+                .handle_control_message(Message::Ping(payload.into()))
+                .await
+                .expect("a WebSocket Ping behind a pending OPEN is accepted");
+        }
+        assert_eq!(control_receiver.len(), queued, "no Pong was queued");
         assert!(actor.pending_critical_controls.is_empty());
-        assert!(matches!(
-            &actor.pending_control_pong,
-            Some(Message::Pong(payload)) if payload.as_ref() == [2]
-        ));
-        // The Pong never took the slot the OPEN pair is waiting for.
-        assert_eq!(control_receiver.len(), 15);
+        assert!(actor.pending_open.is_some());
 
-        let mut pongs = Vec::new();
+        let mut pongs = 0;
         while let Ok(item) = control_receiver.try_recv() {
-            if let Message::Pong(payload) = &item.message {
-                pongs.push(payload.to_vec());
-            }
+            pongs += usize::from(matches!(item.message, Message::Pong(_)));
         }
         actor
             .flush_pending_open()
             .expect("a drained queue resolves the deferred OPEN");
-        actor
-            .flush_pending_control_pong()
-            .expect("the retained Pong should reach the writer queue");
         assert!(actor.pending_open.is_none());
-        assert!(actor.pending_control_pong.is_none());
         while let Ok(item) = control_receiver.try_recv() {
-            if let Message::Pong(payload) = &item.message {
-                pongs.push(payload.to_vec());
-            }
+            pongs += usize::from(matches!(item.message, Message::Pong(_)));
         }
-        assert_eq!(pongs, vec![vec![2_u8]]);
+        assert_eq!(pongs, 0, "the actor sends no WebSocket Pong of its own");
     }
 
     #[tokio::test]
@@ -16390,72 +16269,6 @@ mod tests {
                 < rejection_index.expect("expired OPEN should have an index"),
             "critical responses must retain their receive order"
         );
-    }
-
-    /// M6-C75: at full control capacity a raw WebSocket Ping is answered
-    /// best-effort -- retained outside the critical spill, with no deadline,
-    /// and delivered once the queue has room.
-    #[tokio::test]
-    async fn raw_websocket_ping_is_retained_best_effort_at_full_control_capacity() {
-        let (mut actor, _active_key, _carrier_receiver, mut control_receiver) =
-            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
-        fill_control_queue_before_open(&mut actor)
-            .await
-            .expect("initial OPEN burst should be admitted");
-        actor
-            .handle_control(ControlMessage::Ping(Ping::new(
-                "fill-control-queue",
-                "session",
-                1,
-                1,
-            )))
-            .await
-            .expect("last control slot should accept the logical PING");
-        actor
-            .handle_control(ControlMessage::Open(test_open(9)))
-            .await
-            .expect("OPEN should be retained once its pair cannot fit");
-
-        actor
-            .handle_control_message(Message::Ping(b"ws-ping".to_vec().into()))
-            .await
-            .expect("raw WebSocket PING is retained best-effort, not failed");
-        assert_eq!(control_receiver.len(), 16);
-        assert!(actor.pending_critical_controls.is_empty());
-        assert!(matches!(
-            &actor.pending_control_pong,
-            Some(Message::Pong(payload)) if payload.as_ref() == b"ws-ping"
-        ));
-
-        control_receiver
-            .try_recv()
-            .expect("first queued response should drain");
-        control_receiver
-            .try_recv()
-            .expect("second queued response should drain");
-        actor
-            .flush_pending_open()
-            .expect("drained queue should admit the pending OPEN");
-        control_receiver
-            .try_recv()
-            .expect("first OPEN response should drain");
-        control_receiver
-            .try_recv()
-            .expect("second OPEN response should drain");
-        actor
-            .flush_pending_control_pong()
-            .expect("raw WebSocket PONG should drain once the queue has room");
-        assert!(actor.pending_control_pong.is_none());
-
-        let mut saw_pong = false;
-        while let Ok(item) = control_receiver.try_recv() {
-            if let Message::Pong(payload) = &item.message
-                && payload.as_ref() == b"ws-ping"
-            {
-                saw_pong = true;
-            }
-        }
-        assert!(saw_pong, "raw WebSocket PING should receive a bounded PONG");
     }
 
     #[tokio::test]

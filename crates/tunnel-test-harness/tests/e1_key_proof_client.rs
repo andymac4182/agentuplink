@@ -710,12 +710,13 @@ async fn a_keepalive_pong_between_stream_records_does_not_disturb_sequencing() {
         .await;
 
     // The stream stays open and idle until the relay's next keepalive.
-    log.next(
-        "a keepalive Ping on the data socket after the first record",
-        INTERVAL + Duration::from_secs(5),
-        |from_device, wire| !from_device && matches!(wire, DataWire::Ping),
-    )
-    .await;
+    let keepalive = log
+        .next(
+            "a keepalive Ping on the data socket after the first record",
+            INTERVAL + Duration::from_secs(5),
+            |from_device, wire| !from_device && matches!(wire, DataWire::Ping),
+        )
+        .await;
     log.next(
         "the device's Pong to the keepalive",
         BUDGET,
@@ -731,6 +732,38 @@ async fn a_keepalive_pong_between_stream_records_does_not_disturb_sequencing() {
     let device_second = log
         .next("the second record from the device", BUDGET, device_data)
         .await;
+
+    // Task row E1-28: the device answers a keepalive Ping with exactly one
+    // Pong.  The WebSocket layer answers a Ping by itself, before it reads
+    // the next frame; a second Pong sent by the client on top of that one
+    // reached the relay too.  The device reads a Ping that precedes the
+    // relay's second record before it reads that record, so every Pong owed
+    // by then is on the wire before the device's own second record.  A Ping
+    // that lands between those two records may or may not be answered yet,
+    // so the count is held between the two.
+    let count = |from: usize, to: usize, device: bool, pong: bool| {
+        log.log[from..to]
+            .iter()
+            .filter(|(from_device, wire)| {
+                *from_device == device
+                    && match wire {
+                        DataWire::Ping => !pong,
+                        DataWire::Pong => pong,
+                        DataWire::Frame(_) => false,
+                    }
+            })
+            .count()
+    };
+    let pongs = count(keepalive, device_second, true, true);
+    let pings_owed = count(keepalive, relay_second, false, false);
+    let pings_seen = count(keepalive, device_second, false, false);
+    assert!(pings_owed >= 1, "the keepalive is in the window");
+    assert!(
+        (pings_owed..=pings_seen).contains(&pongs),
+        "one Pong for each keepalive Ping: {pongs} Pong(s) for {pings_owed} Ping(s) \
+         ({pings_seen} by the device's second record)\n{}",
+        log.dump()
+    );
 
     // The consumer ends the stream; it completes with a FIN each way and the
     // relay's closing handshake.

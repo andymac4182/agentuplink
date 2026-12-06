@@ -1328,12 +1328,6 @@ impl OutboundQueue {
         self.try_send_with_deadline(message, None)
     }
 
-    /// Free frame slots in the writer queue right now.  Best-effort traffic
-    /// uses it to avoid taking a slot that an atomic OPEN pair still needs.
-    fn capacity(&self) -> usize {
-        self.sender.capacity()
-    }
-
     /// Enqueue without waiting for capacity, while retaining the writer-side
     /// deadline used by authorization-bearing control messages. M1 continues
     /// to use [`Self::send`] and its cancellation/deadline-aware backpressure;
@@ -1912,8 +1906,10 @@ impl SessionActor {
             Message::Binary(_) => Err(ClientError::Protocol(
                 "binary message on control socket".to_owned(),
             )),
-            Message::Ping(payload) => self.control_queue.send(Message::Pong(payload), None).await,
-            Message::Pong(_) | Message::Frame(_) => Ok(()),
+            // The WebSocket layer answers a Ping by itself, before it reads
+            // the next frame; a second Pong queued here reached the relay as
+            // well (task row E1-28).  The data socket below never sent one.
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Ok(()),
             Message::Close(_) => Err(ClientError::Transport {
                 scope: "control read",
                 detail: "control socket closed".to_owned(),
