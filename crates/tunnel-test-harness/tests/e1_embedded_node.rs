@@ -235,6 +235,9 @@ struct Kept {
     name: String,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    /// Newest output past the capture bound, when there was any.
+    stdout_newest: Vec<u8>,
+    stderr_newest: Vec<u8>,
 }
 
 /// The most ended processes whose streams are kept.  The scenario ends
@@ -242,7 +245,14 @@ struct Kept {
 const KEPT_PROCESSES: usize = 32;
 
 /// A line of evidence is withheld if it contains one of these.
-const WITHHELD_MARKERS: [&str; 4] = ["PRIVATE KEY", "Bearer ", "bearer ", CANARY];
+const WITHHELD_MARKERS: [&str; 6] = [
+    "private key",
+    "bearer",
+    "token=",
+    "password",
+    "authorization:",
+    "secret",
+];
 
 /// A scheduling stall of this gate's own runtime worth recording: a
 /// one-second sleep that returned this late.
@@ -331,22 +341,69 @@ async fn load_average() -> String {
 
 /// `bytes` as text with every line that could carry a secret or a payload
 /// replaced by a marker, and how many lines were withheld.
+///
+/// Withheld: a line naming a per-run secret; a line with a credential word
+/// in any case ([`WITHHELD_MARKERS`]); a line carrying the echo canary; a
+/// line holding something shaped like a JWT; and **every** line of a PEM
+/// block, from its `-----BEGIN` to its `-----END`, not only the first.  A
+/// block that never ends withholds the rest of the stream.
 fn scrub(bytes: &[u8], secrets: &[&str]) -> (String, usize) {
     let mut withheld = 0;
+    let mut in_pem = false;
     let mut text = String::with_capacity(bytes.len());
     for line in String::from_utf8_lossy(bytes).lines() {
+        let begins = line.contains("-----BEGIN ");
+        let ends = line.contains("-----END ");
+        let lowered = line.to_ascii_lowercase();
         let secret = secrets
             .iter()
             .any(|secret| !secret.is_empty() && line.contains(secret));
-        if secret || WITHHELD_MARKERS.iter().any(|marker| line.contains(marker)) {
+        if in_pem
+            || begins
+            || ends
+            || secret
+            || line.contains(CANARY)
+            || looks_like_a_jwt(line)
+            || WITHHELD_MARKERS
+                .iter()
+                .any(|marker| lowered.contains(marker))
+        {
             withheld += 1;
             text.push_str("[line withheld]");
         } else {
             text.push_str(line);
         }
         text.push('\n');
+        if begins && !ends {
+            in_pem = true;
+        } else if ends {
+            in_pem = false;
+        }
     }
     (text, withheld)
+}
+
+/// Whether `line` holds a compact JWT with no label: `eyJ`, then three
+/// base64url parts separated by dots.
+fn looks_like_a_jwt(line: &str) -> bool {
+    let part = |text: &str| {
+        text.len() >= 4
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    };
+    line.match_indices("eyJ").any(|(start, _)| {
+        let token: &str = line[start..]
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            .next()
+            .unwrap_or_default();
+        let mut parts = token.split('.');
+        matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(header), Some(claims), Some(signature))
+                if part(header) && part(claims) && part(signature)
+        )
+    })
 }
 
 /// What one host reports about the tunnel traffic it carried.
@@ -539,6 +596,8 @@ impl Deployment {
                 name,
                 stdout: process.stdout(),
                 stderr: process.stderr(),
+                stdout_newest: process.stdout_overflow_tail(),
+                stderr_newest: process.stderr_overflow_tail(),
             });
         }
     }
@@ -551,11 +610,26 @@ impl Deployment {
         let parent = env::var_os("E1_EVIDENCE_DIR").map_or_else(env::temp_dir, PathBuf::from);
         let directory = parent.join(format!("e1-10-evidence-{}", Uuid::new_v4().simple()));
         fs::create_dir_all(&directory).ok()?;
+        // Owner only: the lines kept are identifiers and phases, but this is
+        // a temp directory other local users could otherwise list and read.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).ok()?;
+        }
         let mut streams: Vec<(String, Vec<u8>)> = Vec::new();
         for (index, kept) in self.kept.iter().enumerate() {
             let stem = format!("ended-{index:02}-{}", kept.name);
             streams.push((format!("{stem}.stdout.log"), kept.stdout.clone()));
             streams.push((format!("{stem}.stderr.log"), kept.stderr.clone()));
+            for (suffix, newest) in [
+                ("stdout", &kept.stdout_newest),
+                ("stderr", &kept.stderr_newest),
+            ] {
+                if !newest.is_empty() {
+                    streams.push((format!("{stem}.{suffix}.newest.log"), newest.clone()));
+                }
+            }
         }
         let mut live: Vec<(String, &ManagedProcess)> = Vec::new();
         for host in &self.hosts {
@@ -575,6 +649,17 @@ impl Deployment {
         for (stem, process) in live {
             streams.push((format!("{stem}.stdout.log"), process.stdout()));
             streams.push((format!("{stem}.stderr.log"), process.stderr()));
+            // The capture keeps the first mebibyte.  A process that wrote
+            // more has its newest output here: those are the lines from the
+            // time of the failure.
+            for (suffix, tail) in [
+                ("stdout", process.stdout_overflow_tail()),
+                ("stderr", process.stderr_overflow_tail()),
+            ] {
+                if !tail.is_empty() {
+                    streams.push((format!("{stem}.{suffix}.newest.log"), tail));
+                }
+            }
         }
         // Envoy's access log and its own warnings.  The container is removed
         // by cleanup, which runs after this.
@@ -2124,31 +2209,74 @@ async fn embedded_relay_behind_envoy_serves_a_key_proof_device_across_three_host
 /// many lines it withheld.
 #[test]
 fn evidence_withholds_secret_and_payload_lines() {
-    let secret = "per-run-acl-password";
+    let secret = "per-run-acl-password-value";
     // Assembled at run time.  This repository is public and its release gate
     // scans every blob for secret-shaped text (M6-04), so no literal here may
     // itself be a PEM key header, a URL with an inline password or a JWT.
+    let jwt = [
+        "eyJhbGciOiJFZERTQSJ9",
+        "eyJzdWIiOiJkZXZpY2UifQ",
+        "c2lnbmF0dXJl",
+    ]
+    .join(".");
+    let jwt = jwt.as_str();
     let url = format!("{}://user:{secret}@127.0.0.1", "redis");
     let begin_key = format!("-----BEGIN {} KEY-----", "PRIVATE");
     let input = format!(
         "{{\"phase\":\"session_closed\",\"reason\":\"CONTROL_CLOSED\"}}\n\
          {url}\n\
          {begin_key}\n\
+         MC4CAQAwBQYDK2VwBCIEIFirstLineOfKeyMaterial\n\
+         SecondLineOfKeyMaterial==\n\
+         -----END PRIVATE KEY-----\n\
+         -----BEGIN CERTIFICATE-----\n\
+         MIIBcertificatebody\n\
+         -----END CERTIFICATE-----\n\
          authorization: Bearer abc.def\n\
+         AUTHORIZATION: BEARER abc.def\n\
+         proxy says bEaReR abc\n\
+         GET /v1/thing?token=abc123\n\
+         unlabelled {jwt} in a line\n\
          body {CANARY}payload\n\
-         e1-access code=101 flags=SI duration_ms=15003\n"
+         e1-access code=101 flags=SI duration_ms=15003\n\
+         eyJ is only a prefix here, and a.b.c is only dots\n"
     );
     let (text, withheld) = scrub(input.as_bytes(), &[secret, ""]);
-    assert_eq!(withheld, 4);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 17);
     assert_eq!(
-        text,
-        "{\"phase\":\"session_closed\",\"reason\":\"CONTROL_CLOSED\"}\n\
-         [line withheld]\n[line withheld]\n[line withheld]\n[line withheld]\n\
-         e1-access code=101 flags=SI duration_ms=15003\n"
+        lines[0],
+        "{\"phase\":\"session_closed\",\"reason\":\"CONTROL_CLOSED\"}"
     );
-    for forbidden in [secret, "PRIVATE KEY", "Bearer", CANARY] {
+    for (index, line) in lines.iter().enumerate().take(15).skip(1) {
+        assert_eq!(*line, "[line withheld]", "line {index} was kept");
+    }
+    assert_eq!(lines[15], "e1-access code=101 flags=SI duration_ms=15003");
+    assert_eq!(
+        lines[16], "eyJ is only a prefix here, and a.b.c is only dots",
+        "a line that only resembles a token is evidence and is kept"
+    );
+    assert_eq!(withheld, 14);
+    for forbidden in [
+        secret,
+        "PRIVATE KEY",
+        "KeyMaterial",
+        "certificatebody",
+        "abc.def",
+        "abc123",
+        jwt,
+        CANARY,
+    ] {
         assert!(!text.contains(forbidden), "{forbidden} survived the scrub");
     }
+
+    // A block that never ends withholds everything after it.
+    let (open, withheld) = scrub(format!("kept\n{begin_key}\nAAAA\nBBBB\n").as_bytes(), &[]);
+    assert_eq!(
+        open,
+        "kept\n[line withheld]\n[line withheld]\n[line withheld]\n"
+    );
+    assert_eq!(withheld, 3);
 }
 
 fn tail(bytes: &[u8]) -> String {
