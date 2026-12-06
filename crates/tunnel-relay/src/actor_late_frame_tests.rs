@@ -151,6 +151,7 @@ impl LateFixture {
                     terminal: false,
                     pending_terminal: None,
                     terminal_fin_failure: false,
+                    clean_close: Default::default(),
                     admission: crate::actor::StreamAdmission::Admitted,
                     closed: CancellationToken::new(),
                     admission_lease: CancellationToken::new(),

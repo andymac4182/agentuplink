@@ -159,6 +159,7 @@ fn fixture_stream(
         terminal: false,
         pending_terminal: None,
         terminal_fin_failure: false,
+        clean_close: Default::default(),
         // No fixture drops a registration, so no deferred pre-admission
         // terminal cause applies.
         admission: if open_pending {
