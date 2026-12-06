@@ -73,7 +73,10 @@ use tunnel_relay::{
     DeviceKeyProofConfig, EmbeddedIngress, EmbeddedOptions, ListenerSocketOptions, Relay,
     RelayOptions, RunningRelay,
 };
-use tunnel_test_harness::{DeviceFixture, FixturePki, FixtureTopology, OidcFixture};
+use tunnel_test_harness::{
+    DeviceFixture, FixturePki, FixtureTopology, OidcFixture,
+    node_addon::install_client_addon_package,
+};
 
 /// How long any one step may take.
 const STEP: Duration = Duration::from_secs(30);
@@ -336,9 +339,18 @@ impl Electron {
         let certificate = write("device-cert.pem", &device.certificate.certificate_pem);
         let key = write("device-key.pem", &device.certificate.private_key_pem);
         let server_ca = write("server-ca.pem", &deployment.pki.server_ca.certificate_pem);
-        // Node loads a native addon by its `.node` extension.
-        let addon = work.join("client-napi.node");
-        fs::copy(client_addon(), &addon).expect("copy the addon");
+        // The application Electron runs: a copy of `tests/electron-host`
+        // with the addon's package assembled under its `node_modules`, the
+        // way an installed application has it.  Nothing in the environment
+        // names the library.
+        let application = work.join("app");
+        fs::create_dir(&application).expect("application directory");
+        for name in ["main.js", "utility.js", "package.json"] {
+            fs::copy(host_directory().join(name), application.join(name))
+                .expect("copy the application");
+        }
+        install_client_addon_package(&application, &client_addon())
+            .expect("assemble the addon package");
         let user_data = work.join("user-data");
         fs::create_dir(&user_data).expect("user data directory");
 
@@ -348,13 +360,8 @@ impl Electron {
             command.args(extra.split_whitespace());
         }
         command
-            .arg(host_directory())
+            .arg(&application)
             .env_remove("ELECTRON_RUN_AS_NODE")
-            .env(
-                "CLIENT_NAPI_DIR",
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../client-napi"),
-            )
-            .env("CLIENT_NAPI_BINARY", addon)
             .env("USER_DATA_DIR", &user_data)
             .env("PROFILE_PATH", profile)
             .env("DEVICE_CERT_PATH", certificate)

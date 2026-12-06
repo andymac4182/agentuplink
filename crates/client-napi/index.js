@@ -1,7 +1,9 @@
 'use strict'
 // Run the tunnel client inside a Node or Electron application (task row
-// E1-09).  The addon is `client-napi.node` beside this file, or the file
-// CLIENT_NAPI_BINARY names (a `cargo build -p client-napi` output, renamed).
+// E1-09).  The addon is `client-napi.node` beside this file (a
+// `cargo build -p client-napi` output, renamed) and nothing else: no
+// environment variable or option names another library, so whatever can set
+// a packaged application's environment cannot make it load one.
 //
 // In Electron, load this in a utilityProcess, not the main process: the
 // client then cannot stall the user interface and a fault in it cannot take
@@ -9,7 +11,7 @@
 
 const path = require('node:path')
 
-const native = require(process.env.CLIENT_NAPI_BINARY || path.join(__dirname, 'client-napi.node'))
+const native = require(path.join(__dirname, 'client-napi.node'))
 
 /**
  * Start the supervised client.  It dials the relay itself and keeps the

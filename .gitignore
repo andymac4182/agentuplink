@@ -8,3 +8,5 @@
 /work/
 /.claude/worktrees/
 __pycache__/
+# Native addon build outputs renamed beside a package for a local run.
+*.node

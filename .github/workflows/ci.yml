@@ -655,8 +655,11 @@ jobs:
 
   # E1-15: the two napi-rs addons (`relay-napi`, `client-napi`) built as the
   # E1-10 harness builds them and, on Linux and macOS, loaded by Node the way
-  # the harness loads them: the cdylib copied to `<name>.node` and named by
-  # RELAY_NAPI_BINARY / CLIENT_NAPI_BINARY to the package's own `index.js`.
+  # the harness loads them: the cdylib copied to `<name>.node`.  The relay's
+  # is named by RELAY_NAPI_BINARY to the package's own `index.js`; the
+  # client's is put beside its `index.js`, the only library that package
+  # loads, with CLIENT_NAPI_BINARY naming a file that does not exist to show
+  # the variable is not read.
   # Windows links both addons and checks the DLLs exist; nothing loads them
   # there (the relay refuses to start off Unix, M6-C83).
   #
@@ -710,7 +713,9 @@ jobs:
           mkdir -p "$addons"
           # Node loads a native addon only from a `.node` file name.
           cp "target/debug/librelay_napi.${suffix}" "$addons/relay-napi.node"
-          cp "target/debug/libclient_napi.${suffix}" "$addons/client-napi.node"
+          # The client package loads only the library beside its `index.js`
+          # (no environment variable names another), so it is put there.
+          cp "target/debug/libclient_napi.${suffix}" crates/client-napi/client-napi.node
           node --version
           RELAY_NAPI_BINARY="$addons/relay-napi.node" node -e '
             const assert = require("node:assert")
@@ -720,7 +725,7 @@ jobs:
             assert.strictEqual(typeof relay.initLogging, "function")
             console.log("e1-addons loaded relay-napi")
           ' | tee "$RUNNER_TEMP/relay-load.log"
-          CLIENT_NAPI_BINARY="$addons/client-napi.node" node -e '
+          CLIENT_NAPI_BINARY="$addons/planted-not-a-library.node" node -e '
             const assert = require("node:assert")
             const client = require("./crates/client-napi")
             assert.strictEqual(typeof client.startClient, "function")

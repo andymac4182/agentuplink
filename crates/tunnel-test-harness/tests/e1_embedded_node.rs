@@ -66,7 +66,7 @@ use tunnel_protocol::device_proof::{
 };
 use tunnel_test_harness::{
     ClusterFixture, DeviceFixture, FixturePki, FixtureTopology, ManagedProcess, OidcFixture,
-    ProcessSpec,
+    ProcessSpec, node_addon::install_client_addon_package,
 };
 use tunnel_transport::{load_server_config_from_pem, sign_key_proof};
 use uuid::Uuid;
@@ -755,12 +755,18 @@ async fn deploy(
             &fs::read(&relay_addon).map_err(|error| error.to_string())?,
         )
         .map_err(text)?;
-    let client_addon_path = files
-        .write(
-            "client-napi.node",
-            &fs::read(&client_addon).map_err(|error| error.to_string())?,
-        )
-        .map_err(text)?;
+    // The device's application: `device.js` beside a `node_modules` holding
+    // the assembled client package, so the addon is loaded by name and
+    // nothing in the environment says where its library is.
+    let device_script = write(
+        "device.js",
+        &fs::read(here("device.js")).map_err(|error| error.to_string())?,
+    )?;
+    install_client_addon_package(
+        device_script.parent().ok_or("device script directory")?,
+        &client_addon,
+    )
+    .map_err(|error| error.to_string())?;
 
     let mut hosts = Vec::new();
     let mut host_ports = Vec::new();
@@ -925,15 +931,7 @@ async fn deploy(
             device.certificate.private_key_pem.as_bytes(),
         )?;
         Ok(ProcessSpec::new(&node)
-            .arg(here("device.js"))
-            .env(
-                "CLIENT_NAPI_DIR",
-                format!("{}/../client-napi", env!("CARGO_MANIFEST_DIR")),
-            )
-            .env(
-                "CLIENT_NAPI_BINARY",
-                client_addon_path.display().to_string(),
-            )
+            .arg(device_script.display().to_string())
             .env("PROFILE_PATH", profile.display().to_string())
             .env("DEVICE_CERT_PATH", certificate.display().to_string())
             .env("DEVICE_KEY_PATH", key.display().to_string())

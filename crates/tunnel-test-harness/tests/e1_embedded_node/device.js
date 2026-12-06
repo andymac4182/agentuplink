@@ -4,11 +4,14 @@
 // prints every supervisor event as one JSON line, and stops in order on
 // SIGTERM.  Synthetic credentials only.
 //
-// Environment: CLIENT_NAPI_DIR, PROFILE_PATH, DEVICE_CERT_PATH,
-// DEVICE_KEY_PATH, SERVER_CA_PATH.
+// The harness copies this file beside a `node_modules` directory holding
+// the assembled `@agentuplink/client-napi` package, so the addon is loaded
+// by name, as an application loads it.
+//
+// Environment: PROFILE_PATH, DEVICE_CERT_PATH, DEVICE_KEY_PATH,
+// SERVER_CA_PATH.
 
 const fs = require('node:fs')
-const path = require('node:path')
 
 const env = (name) => {
   const value = process.env[name]
@@ -16,7 +19,7 @@ const env = (name) => {
   return value
 }
 
-const { startClient } = require(path.resolve(env('CLIENT_NAPI_DIR')))
+const { startClient } = require('@agentuplink/client-napi')
 
 const client = startClient(
   {

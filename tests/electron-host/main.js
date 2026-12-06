@@ -7,8 +7,9 @@
 // only.
 //
 // Environment: USER_DATA_DIR, PROFILE_PATH, DEVICE_CERT_PATH,
-// DEVICE_KEY_PATH, SERVER_CA_PATH, HARD_TIMEOUT_MS; CLIENT_NAPI_DIR and
-// CLIENT_NAPI_BINARY are read by the utility process, which inherits them.
+// DEVICE_KEY_PATH, SERVER_CA_PATH, HARD_TIMEOUT_MS.  Nothing in the
+// environment says where the addon is: the utility process requires
+// `@agentuplink/client-napi`.
 //
 // Commands, one per line on stdin: `status`, `stop`.  End of input is `stop`
 // first and a kill two seconds later, so a vanished driver leaves nothing.

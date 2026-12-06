@@ -1,13 +1,13 @@
 'use strict'
 // The Electron utility process of the E1-15 smoke test: the client addon,
 // loaded and driven the way docs/embedding.md tells an application to.  It
-// speaks only over `process.parentPort`.
+// speaks only over `process.parentPort`.  The addon is loaded by its package
+// name: the harness runs a copy of this directory with the package assembled
+// under `node_modules`.
 //
 // From the main process: {type: 'start', options}, {type: 'status'},
 // {type: 'stop'}.  To it: 'hello', 'loaded', 'started', 'event', 'status',
 // 'ended', 'failed'.
-
-const path = require('node:path')
 
 const port = process.parentPort
 const tell = (message) => port.postMessage(message)
@@ -15,7 +15,7 @@ const tell = (message) => port.postMessage(message)
 let client = null
 
 const start = (options) => {
-  const { startClient } = require(path.resolve(process.env.CLIENT_NAPI_DIR))
+  const { startClient } = require('@agentuplink/client-napi')
   tell({ type: 'loaded' })
   client = startClient(options, (event) => tell({ type: 'event', event }))
   tell({ type: 'started' })
