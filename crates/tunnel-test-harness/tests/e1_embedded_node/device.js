@@ -31,6 +31,17 @@ const client = startClient(
   (event) => console.log(JSON.stringify({ at: Date.now(), ...event })),
 )
 
+// E1-29: this process's own scheduling stalls, as events, so a failure under
+// CPU pressure shows whether the device was starved.  A one-second timer
+// that fires half a second late or more is reported; nothing otherwise.
+let lastTick = Date.now()
+setInterval(() => {
+  const now = Date.now()
+  const late = now - lastTick - 1_000
+  lastTick = now
+  if (late >= 500) console.log(JSON.stringify({ at: now, type: 'event_loop_late', ms: late }))
+}, 1_000).unref()
+
 process.on('SIGTERM', () => client.stop())
 process.on('SIGINT', () => client.stop())
 
