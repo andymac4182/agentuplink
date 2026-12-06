@@ -730,6 +730,76 @@ async fn one_stream_over_the_limit_is_refused_not_queued() {
     }
 }
 
+/// Plain requests the host forwards as service calls are bounded with the
+/// handed-in streams, by the same permits: the limit is on what the relay is
+/// serving in its HTTP phase, however it arrived.
+#[tokio::test]
+async fn plain_requests_share_the_connection_limit_with_streams() {
+    let fixture = start(None, 2).await;
+    let ingress = ingress(&fixture);
+    let livez = |request: &tunnel_relay::EmbeddedRequest| {
+        let router = request.router();
+        async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .uri("/livez")
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("the router is infallible")
+                .status()
+        }
+    };
+
+    // Two requests in flight hold both permits, answered or not.
+    let first = ingress.admit_request().expect("first request");
+    let second = ingress.admit_request().expect("second request");
+    assert_eq!(livez(&first).await, StatusCode::OK);
+    assert!(matches!(
+        ingress.admit_request(),
+        Err(EmbeddedServeError::ConnectionLimit)
+    ));
+    // A stream is refused by the same limit.
+    let (_io, refused) = hand_in(&ingress);
+    let refused = timeout(BUDGET, refused)
+        .await
+        .expect("a refusal does not wait for a permit")
+        .expect("serve task");
+    assert!(matches!(refused, Err(EmbeddedServeError::ConnectionLimit)));
+
+    // A request that is over returns its permit...
+    drop(first);
+    let third = ingress.admit_request().expect("a permit returned");
+    assert_eq!(livez(&third).await, StatusCode::OK);
+    drop(third);
+    // ...and a stream holding one refuses a request.
+    let (idle_io, idle) = hand_in(&ingress);
+    tokio::task::yield_now().await;
+    assert!(matches!(
+        ingress.admit_request(),
+        Err(EmbeddedServeError::ConnectionLimit)
+    ));
+    drop(idle_io);
+    timeout(BUDGET, idle)
+        .await
+        .expect("the idle stream ends when its peer closes")
+        .expect("serve task")
+        .expect("a clean end");
+    drop(second);
+
+    // A relay that is shutting down admits nothing.
+    timeout(BUDGET, fixture.running.shutdown())
+        .await
+        .expect("shutdown is bounded")
+        .expect("orderly shutdown");
+    assert!(matches!(
+        ingress.admit_request(),
+        Err(EmbeddedServeError::Shutdown)
+    ));
+}
+
 /// A handed-in stream is the one upgrade request the host chose to pass on.
 /// When the relay refuses that upgrade, the stream must not become an
 /// HTTP/1.1 keep-alive connection: a second request written on the same

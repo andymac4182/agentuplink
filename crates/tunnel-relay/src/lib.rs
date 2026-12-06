@@ -40,7 +40,7 @@ pub mod startup;
 mod wire;
 
 pub use actor::{
-    EmbeddedIngress, EmbeddedOptions, EmbeddedServeError, ListenerSocketOptions,
+    EmbeddedIngress, EmbeddedOptions, EmbeddedRequest, EmbeddedServeError, ListenerSocketOptions,
     OwnershipSurrenderCheck, PeerListenerConfig, Relay, RelayError, RelayHandle, RunningRelay,
 };
 pub use config::{

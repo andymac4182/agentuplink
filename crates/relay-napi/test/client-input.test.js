@@ -62,11 +62,11 @@ test('a header name the relay cannot represent is answered 400', async () => {
   assert.strictEqual(response.status, 400)
 })
 
-test('more headers than the relay can hold are answered 400', async () => {
+test('far more headers than the relay accepts are answered 431', async () => {
   let head = 'GET /small HTTP/1.1\r\nHost: test\r\n'
   for (let index = 0; index < 40000; index += 1) head += `x-${index}: 1\r\n`
   const response = await exchange(raw(head + '\r\n'))
-  assert.strictEqual(response.status, 400)
+  assert.strictEqual(response.status, 431)
 })
 
 test('an unknown method is answered', async () => {

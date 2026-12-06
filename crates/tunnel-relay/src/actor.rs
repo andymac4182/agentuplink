@@ -19087,11 +19087,60 @@ impl std::fmt::Display for EmbeddedServeError {
 
 impl std::error::Error for EmbeddedServeError {}
 
+/// One plain request admitted by [`EmbeddedIngress::admit_request`].  It
+/// holds one of the relay's connection permits until it is dropped: keep it
+/// until the response body has been read to its end or given up.
+pub struct EmbeddedRequest {
+    router: Router,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl EmbeddedRequest {
+    /// The router to call, once, with the admitted request.
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+}
+
 impl EmbeddedIngress {
     /// The relay's consumer and device routes, under the configured path
     /// prefix when there is one.  Cloning is cheap.
+    ///
+    /// Calling this router directly is **not bounded** by the relay: no
+    /// connection permit is taken and a relay that is shutting down is not
+    /// refused.  A host that forwards requests it does not bound itself
+    /// uses [`Self::admit_request`].
     pub fn router(&self) -> Router {
         self.router.clone()
+    }
+
+    /// Admit one plain request the host has already parsed, under the same
+    /// bound as [`Self::serve_io`]: it takes one of the same connection
+    /// permits, so plain requests in flight and handed-in streams in their
+    /// HTTP phase together never exceed the configured number.  One more is
+    /// refused, not queued.  The permit is held by the returned value.
+    ///
+    /// The relay's listener deadlines (handshake, first request, request
+    /// head) all end when a request is dispatched, and the host's own server
+    /// has already parsed this one: none of them applies here, and none
+    /// applies after dispatch on the relay's own listeners either.  The
+    /// request's body and response are bounded by the route that serves it.
+    ///
+    /// # Errors
+    /// [`EmbeddedServeError::ConnectionLimit`] or
+    /// [`EmbeddedServeError::Shutdown`]; never
+    /// [`EmbeddedServeError::Transport`].
+    pub fn admit_request(&self) -> Result<EmbeddedRequest, EmbeddedServeError> {
+        if self.cancel.is_cancelled() {
+            return Err(EmbeddedServeError::Shutdown);
+        }
+        let Ok(permit) = self.connections.clone().try_acquire_owned() else {
+            return Err(EmbeddedServeError::ConnectionLimit);
+        };
+        Ok(EmbeddedRequest {
+            router: self.router.clone(),
+            _permit: permit,
+        })
     }
 
     /// Serve the router over one byte stream, with the HTTP limits and

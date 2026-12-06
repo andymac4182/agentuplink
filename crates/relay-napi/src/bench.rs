@@ -290,10 +290,14 @@ pub struct BenchRelay {
     refuse: std::sync::atomic::AtomicU8,
     /// Why the stand-in "failed", when `stopItself` said so.
     failure: std::sync::Arc<std::sync::OnceLock<String>>,
+    /// Stands for the relay's connection permits, for plain requests.
+    requests: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
+/// `max_requests`: plain requests in flight at once before one more is
+/// refused as at the relay's connection limit; unbounded when absent.
 #[napi]
-pub fn start_bench_relay() -> BenchRelay {
+pub fn start_bench_relay(max_requests: Option<u32>) -> BenchRelay {
     let cancel = CancellationToken::new();
     let failure = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
     let life = Life::watch_over(cancel.clone(), {
@@ -310,6 +314,9 @@ pub fn start_bench_relay() -> BenchRelay {
         life,
         refuse: std::sync::atomic::AtomicU8::new(0),
         failure,
+        requests: std::sync::Arc::new(tokio::sync::Semaphore::new(
+            max_requests.map_or(tokio::sync::Semaphore::MAX_PERMITS, |max| max as usize),
+        )),
     }
 }
 
@@ -332,9 +339,12 @@ impl BenchRelay {
     #[napi]
     pub fn request(&self, head: RequestHead) -> RelayRequest {
         if self.life.stopping() {
-            return refused_request();
+            return refused_request(Refusal::Stopped);
         }
-        open_request(self.router.clone(), &head)
+        match std::sync::Arc::clone(&self.requests).try_acquire_owned() {
+            Ok(permit) => open_request(self.router.clone(), permit, &head),
+            Err(_) => refused_request(Refusal::ConnectionLimit),
+        }
     }
 
     #[napi]

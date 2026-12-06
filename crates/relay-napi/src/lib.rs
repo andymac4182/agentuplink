@@ -323,9 +323,17 @@ impl Relay {
     #[napi]
     pub fn request(&self, head: RequestHead) -> RelayRequest {
         if self.life.stopping() {
-            return refused_request();
+            return refused_request(Refusal::Stopped);
         }
-        open_request(self.ingress.router(), &head)
+        // One of the relay's connection permits, shared with the streams
+        // `connect` hands in, held until the response is over.
+        match self.ingress.admit_request() {
+            Ok(admitted) => open_request(admitted.router(), admitted, &head),
+            Err(EmbeddedServeError::ConnectionLimit) => refused_request(Refusal::ConnectionLimit),
+            Err(EmbeddedServeError::Shutdown | EmbeddedServeError::Transport(_)) => {
+                refused_request(Refusal::Stopped)
+            }
+        }
     }
 
     /// Open a byte stream the relay serves as one HTTP connection, for an
@@ -367,11 +375,22 @@ const BAD_REQUEST_BODY: &str = concat!(
     r#""message":"the request target, method or a header is not valid"}"#
 );
 
-/// The answer to a plain request handed to a relay that is stopping or has
-/// stopped: the router is not called.
-pub(crate) fn refused_request() -> RelayRequest {
+/// The answer to a request with more headers than the relay's own listener
+/// reads (`tunnel_transport::DEFAULT_MAX_HTTP1_HEADERS`).
+const TOO_MANY_HEADERS_BODY: &str = concat!(
+    r#"{"code":"BAD_REQUEST","execution":"not_dispatched","#,
+    r#""message":"the request has more headers than the relay accepts"}"#
+);
+
+/// The answer to a plain request the relay does not take: it is at its
+/// connection limit, or it is stopping or has stopped.  The router is not
+/// called.  The same `503` a refused stream is answered with.
+pub(crate) fn refused_request(refusal: Refusal) -> RelayRequest {
+    if matches!(refusal, Refusal::ConnectionLimit) {
+        refusal.log();
+    }
     let retry_after = REFUSAL_RETRY_AFTER_SECONDS.to_string();
-    answered(503, &[("retry-after", &retry_after)], RELAY_STOPPED_BODY)
+    answered(503, &[("retry-after", &retry_after)], refusal.body())
 }
 
 /// A request the relay never sees, already answered.  Its body is refused,
@@ -409,7 +428,17 @@ fn answered(status: u16, headers: &[(&str, &str)], body: &'static str) -> RelayR
 /// A target, method or header that is not valid HTTP for the relay (the
 /// host's parser may be more lenient) is answered `400` here: nothing a
 /// client sends makes this fail.
-fn open_request(router: axum::Router, head: &RequestHead) -> RelayRequest {
+///
+/// `admitted` is whatever bounds the request (the relay's connection
+/// permit): it is held until the response is over or given up.
+fn open_request<A>(router: axum::Router, admitted: A, head: &RequestHead) -> RelayRequest
+where
+    A: Send + 'static,
+{
+    // The bound the relay's own listener puts on a request head it parses.
+    if head.headers.len() > tunnel_transport::DEFAULT_MAX_HTTP1_HEADERS {
+        return answered(431, &[("connection", "close")], TOO_MANY_HEADERS_BODY);
+    }
     let mut builder = http::Request::builder()
         .method(head.method.as_str())
         .uri(head.target.as_str());
@@ -449,6 +478,7 @@ fn open_request(router: axum::Router, head: &RequestHead) -> RelayRequest {
     let (abort, mut aborted) = watch::channel(false);
     spawn(async move {
         let _live = Live::new(&LIVE_REQUESTS);
+        let _admitted = admitted;
         // Resolves when the host aborted, or dropped every handle.
         let abandoned = async move {
             let _ = aborted.wait_for(|aborted| *aborted).await;
@@ -800,6 +830,15 @@ const REFUSAL_RETRY_AFTER_SECONDS: u64 =
     tunnel_transport::CONNECTION_LIMIT_RETRY_AFTER_MS.div_ceil(1_000);
 
 impl Refusal {
+    /// The body of the `503`: the relay listener's own for a connection over
+    /// its limit.
+    const fn body(self) -> &'static str {
+        match self {
+            Self::ConnectionLimit => tunnel_transport::CONNECTION_LIMIT_BODY,
+            Self::Stopped => RELAY_STOPPED_BODY,
+        }
+    }
+
     const fn label(self) -> &'static str {
         match self {
             Self::ConnectionLimit => "connection_limit",
@@ -811,10 +850,7 @@ impl Refusal {
     /// body the relay's own listener answers a connection over its limit
     /// with, as HTTP/1.1 bytes.  Built from constants only.
     fn response(self) -> Vec<u8> {
-        let body = match self {
-            Self::ConnectionLimit => tunnel_transport::CONNECTION_LIMIT_BODY,
-            Self::Stopped => RELAY_STOPPED_BODY,
-        };
+        let body = self.body();
         format!(
             "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\nretry-after: {REFUSAL_RETRY_AFTER_SECONDS}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
             body.len()
@@ -852,7 +888,7 @@ impl Refusal {
         tracing::warn!(
             reason = self.label(),
             refused_since_last_line = UNLOGGED.swap(0, Ordering::Relaxed),
-            "embedded relay refused an upgrade stream: answered 503"
+            "embedded relay refused a request or an upgrade stream: answered 503"
         );
     }
 }
