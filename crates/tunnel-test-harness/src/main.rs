@@ -5,6 +5,22 @@ use tunnel_test_harness::{
     redis_tls,
 };
 
+/// Build one command's future on the heap.
+///
+/// Every arm of `main`'s command `match` goes through this.  In an
+/// unoptimised build each future an `async` body creates gets its own slot
+/// in that body's stack frame, whether or not its arm runs, so `main`'s
+/// frame was the sum of every scenario future: 6388 KiB of the 8160 KiB
+/// main-thread stack on macOS arm64, measured, which left `verify-m2-faults`
+/// (the deepest gate: it runs the client's `connect` in process) without
+/// room and aborted it with a stack overflow.  Here the future is created in
+/// this function's frame, which is gone before it is polled, and `main`
+/// holds a pointer.  Never inlined, or the slot would be back in `main`.
+#[inline(never)]
+fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 #[tokio::main]
 pub(crate) async fn main() -> ExitCode {
     // The process-wide `rustls` provider is chosen here, explicitly, rather
@@ -27,14 +43,18 @@ pub(crate) async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
         [command] if command == "verify" => {
+            boxed(move || async move {
             match tokio::time::timeout(Duration::from_secs(180), acceptance::verify()).await {
                 Ok(result) => result,
                 Err(_) => Err(HarnessError::Timeout(
                     "M1 acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m2" => {
+            boxed(move || async move {
             match m2_outer_timeout(Duration::from_secs(300), Duration::from_secs(270)) {
                 Ok(budget) => match tokio::time::timeout(budget, m2_acceptance::verify()).await {
                     Ok(result) => result,
@@ -44,8 +64,11 @@ pub(crate) async fn main() -> ExitCode {
                 },
                 Err(error) => Err(error),
             }
+            })
+            .await
         }
         [command] if command == "verify-m2-default" => {
+            boxed(move || async move {
             match m2_outer_timeout(Duration::from_secs(1_020), Duration::from_secs(1_020)) {
                 Ok(budget) => {
                     match tokio::time::timeout(budget, m2_acceptance::verify_default()).await {
@@ -58,8 +81,11 @@ pub(crate) async fn main() -> ExitCode {
                 }
                 Err(error) => Err(error),
             }
+            })
+            .await
         }
         [command] if command == "verify-m2-faults" => {
+            boxed(move || async move {
             match m2_outer_timeout(Duration::from_secs(300), Duration::from_secs(270)) {
                 Ok(budget) => {
                     match tokio::time::timeout(budget, m2_acceptance::verify_faults()).await {
@@ -72,8 +98,11 @@ pub(crate) async fn main() -> ExitCode {
                 }
                 Err(error) => Err(error),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-transport" => {
+            boxed(move || async move {
             match FixturePki::new()
                 .and_then(|pki| ClusterFixture::new(&pki).map(|fixture| (pki, fixture)))
             {
@@ -104,8 +133,11 @@ pub(crate) async fn main() -> ExitCode {
                     }),
                 Err(error) => Err(error),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-redis-tls" => {
+            boxed(move || async move {
             let redis_url =
                 std::env::var("TEST_REDIS_URL").map_err(|_| HarnessError::MissingRedisUrl {
                     env_var: "TEST_REDIS_URL",
@@ -137,8 +169,11 @@ pub(crate) async fn main() -> ExitCode {
                 }
                 Err(error) => Err(error),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-production" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(300),
                 tunnel_test_harness::production_cluster::verify(),
@@ -234,8 +269,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 production acceptance exceeded 300 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-i08-partial-response-rotation" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_i08_partial_response_rotation()
                 .await
                 .and_then(|evidence| {
@@ -306,8 +344,11 @@ pub(crate) async fn main() -> ExitCode {
                     }
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-i08-synthetic-rotation" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_i08_synthetic_rotation()
                 .await
                 .and_then(|evidence| {
@@ -363,8 +404,11 @@ pub(crate) async fn main() -> ExitCode {
                     }
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-i08-goaway-rotation" => {
+            boxed(move || async move {
             // The verifier owns startup, scenario, and bounded cleanup
             // deadlines.  Do not cancel it from an outer timeout and drop its
             // live cluster/process handles before those joins complete.
@@ -408,8 +452,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-i08-rotation-faults" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_i08_rotation_faults()
                 .await
                 .and_then(|evidence| {
@@ -454,8 +501,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-i08-recovery-attempts" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_i08_recovery_attempts()
                 .await
                 .and_then(|evidence| {
@@ -476,15 +526,21 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-admission-framing" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_c10_actual_path().await.and_then(|evidence| {
                 tunnel_test_harness::production_cluster::validate_c10_actual_path_evidence(&evidence)?;
                 println!("M7 admission framing passed: relays={} fresh_control={} fresh_epoch={} empty_single_prefix={} empty_owner_read={} empty_dispatch={:?} unary_exact={} unary_owner_read={} unary_dispatch={:?} truncated_read={} truncated_not_dispatched={} raw_bearer_owner_revalidated={} owner_token_changed_before_101={} owner_change_pre_101_rejected={} owner_change_pre_101_not_dispatched={} owner_change_pre_101_body_not_polled={} cleanup_joined={}", evidence.relay_count, evidence.fresh_control_after_no_live_owner, evidence.fresh_epoch_advanced, evidence.empty_body_single_prefix, evidence.empty_body_owner_read, evidence.empty_body_dispatch_delta, evidence.empty_unary_body_response_exact, evidence.empty_unary_body_owner_read, evidence.empty_unary_body_dispatch_delta, evidence.truncated_body_owner_read, evidence.truncated_body_not_dispatched, evidence.raw_bearer_owner_revalidated, evidence.owner_token_changed_before_101, evidence.owner_change_pre_101_rejected, evidence.owner_change_pre_101_not_dispatched, evidence.owner_change_pre_101_body_not_polled, evidence.cleanup_joined);
                 Ok(())
             })
+            })
+            .await
         }
         [command] if command == "verify-m7-ec041-device-attachment" => {
+            boxed(move || async move {
             // The verifier owns its own bounded scenario deadline and joins
             // every socket, barrier and relay in cleanup, so it must not be
             // dropped mid-join by an outer timeout.
@@ -528,8 +584,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-ec025-handover" => {
+            boxed(move || async move {
             // The verifier owns its own bounded scenario deadline and joins
             // every connector, barrier and relay in cleanup.
             tunnel_test_harness::production_cluster::verify_ec025_handover()
@@ -574,8 +633,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-ec023-owner-death" => {
+            boxed(move || async move {
             // The verifier owns its own bounded scenario deadline and joins
             // every connector, barrier and relay in cleanup.
             tunnel_test_harness::production_cluster::verify_ec023_owner_death()
@@ -607,8 +669,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-admission" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::production_cluster::verify_public_admission(),
@@ -646,8 +711,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 public admission acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-i04-fail-closed" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(300),
                 tunnel_test_harness::production_cluster::verify_fail_closed_admission(),
@@ -736,8 +804,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 I04 fail-closed admission acceptance exceeded 300 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-device-revocation" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_device_revocation().await.and_then(
                 |evidence| {
                     tunnel_test_harness::production_cluster::validate_device_revocation_evidence(
@@ -757,8 +828,11 @@ pub(crate) async fn main() -> ExitCode {
                     Ok(())
                 },
             )
+            })
+            .await
         }
         [command] if command == "verify-m7-credential-expiry-rotation" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_credential_expiry_rotation()
                 .await
                 .and_then(|evidence| {
@@ -823,8 +897,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-side-effect" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_side_effect(),
@@ -856,8 +933,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 synthetic side-effect acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-side-effect-late" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_side_effect_late()
                 .await
                 .and_then(|evidence| {
@@ -897,8 +977,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-public-abandoned-upgrade" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_public_abandoned_upgrade()
                 .await
                 .and_then(|evidence| {
@@ -938,8 +1021,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-peer-fragmentation" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::peer_fragmentation::verify(),
@@ -969,8 +1055,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 peer-fragmentation acceptance exceeded 180 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-ec044-peer-frames" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::peer_frames::verify(),
@@ -986,8 +1075,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 EC-044 peer-frame acceptance exceeded 180 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-saturated-peer-frames" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::peer_frames::saturated::verify(),
@@ -1003,8 +1095,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 saturated peer-frame acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-concurrent-load" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_concurrent_load(),
@@ -1018,8 +1113,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 concurrent load acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-owner-loss-effect" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_owner_loss_effect(),
@@ -1038,8 +1136,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 owner-loss effect acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-successor-pending-owner" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_successor_pending_owner(),
@@ -1057,8 +1158,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 successor pending owner acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-owner-local-capacity" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_owner_local_capacity(),
@@ -1076,8 +1180,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 owner-local capacity acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-peer-capacity" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_peer_capacity(),
@@ -1095,8 +1202,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 peer capacity acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-timing-boundaries" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_timing_boundaries(),
@@ -1114,8 +1224,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 timing boundaries acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-pending-owner" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_pending_owner(),
@@ -1161,8 +1274,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 pending-owner acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-process-pause" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::production_cluster::verify_process_pause(),
@@ -1183,8 +1299,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 process-pause acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-chaos" => {
+            boxed(move || async move {
             // The chaos scenario owns its own bounded deadline and cleanup
             // joins, like the recovery-attempts gate, so there is no outer
             // tokio timeout that could drop its owned processes and sockets.
@@ -1195,8 +1314,11 @@ pub(crate) async fn main() -> ExitCode {
                     println!("M7 chaos passed: {}", evidence.summary());
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-redis-partition" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::production_cluster::verify_redis_partition(),
@@ -1222,8 +1344,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 Redis partition acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-key-rotation" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::production_cluster::verify_key_revocation_during_rotation(),
@@ -1254,8 +1379,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 key-rotation acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-resign-stream" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_resign_stream()
                 .await
                 .and_then(|evidence| {
@@ -1279,8 +1407,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-trust-expiry" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_trust_expiry()
                 .await
                 .and_then(|evidence| {
@@ -1310,8 +1441,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-membership-hint-drop" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_membership_hint_drop()
                 .await
                 .and_then(|evidence| {
@@ -1346,8 +1480,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-owner-contention" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::production_cluster::verify_owner_contention(),
@@ -1380,8 +1517,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 owner-contention acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-owner-lease-expiry" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_owner_lease_expiry(),
@@ -1420,8 +1560,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 owner-lease expiry acceptance exceeded 240 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-e1-33-held-cut-recovery" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(600),
                 tunnel_test_harness::production_cluster::verify_held_cut_recovery(),
@@ -1448,8 +1591,11 @@ pub(crate) async fn main() -> ExitCode {
                     "E1-33 held-cut recovery exceeded 600 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-e1-33-held-cut-embedded" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(480),
                 tunnel_test_harness::production_cluster::verify_held_cut_embedded(),
@@ -1472,8 +1618,11 @@ pub(crate) async fn main() -> ExitCode {
                     "E1-33 embedded held-cut recovery exceeded 480 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-e1-33-graceful-departure" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_graceful_departure(),
@@ -1491,8 +1640,11 @@ pub(crate) async fn main() -> ExitCode {
                     "E1-33 graceful departure exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-peer-readiness" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::production_cluster::verify_peer_readiness_loss(),
@@ -1528,8 +1680,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 peer-readiness acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-lifecycle" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_lifecycle(),
@@ -1563,8 +1718,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 stream lifecycle acceptance exceeded 240 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-pressure" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::production_cluster::verify_pressure(),
@@ -1595,8 +1753,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 pressure acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-remote-body-limits" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(200),
                 tunnel_test_harness::production_cluster::verify_remote_body_limits(),
@@ -1650,8 +1811,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m7-remote-body-limits exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m3-http-forward-real-path" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(300),
                 tunnel_test_harness::production_cluster::verify_http_forward_real_path(),
@@ -1743,8 +1907,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m3-http-forward-real-path exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m3-http-forward-long-lived" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(300),
                 tunnel_test_harness::production_cluster::verify_http_forward_long_lived(),
@@ -1795,8 +1962,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m3-http-forward-long-lived exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m8-acp-real-path" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(600),
                 tunnel_test_harness::production_cluster::verify_acp_real_path(),
@@ -1854,8 +2024,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m8-acp-real-path exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m8-acp-cluster" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(900),
                 tunnel_test_harness::production_cluster::verify_acp_cluster(),
@@ -1932,8 +2105,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m8-acp-cluster exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-real-path" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(300),
                 tunnel_test_harness::production_cluster::verify_fs_real_path(),
@@ -2034,8 +2210,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-real-path exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-write-path" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(300),
                 tunnel_test_harness::production_cluster::verify_fs_write_path(),
@@ -2093,8 +2272,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-write-path exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-rotation" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(360),
                 tunnel_test_harness::production_cluster::verify_fs_rotation(),
@@ -2156,8 +2338,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-rotation exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-rotation-write" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(480),
                 tunnel_test_harness::production_cluster::verify_fs_rotation_write(),
@@ -2240,8 +2425,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-rotation-write exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-consumer-loss" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(360),
                 tunnel_test_harness::production_cluster::verify_fs_consumer_loss(),
@@ -2296,11 +2484,14 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-consumer-loss exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command]
             if command == "verify-m4-fs-data-recovery"
                 || command == "verify-m4-fs-data-recovery-lost-ack" =>
         {
+            boxed(move || async move {
             use tunnel_test_harness::production_cluster::FsDataRecoveryFailurePoint as Point;
             // Gate 11 destroys the data socket after the device produced the
             // held reply; gate 11b while that reply is parked for credit, the
@@ -2387,8 +2578,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-data-recovery exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-epoch-change" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(360),
                 tunnel_test_harness::production_cluster::verify_fs_epoch_change(),
@@ -2450,8 +2644,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-epoch-change exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-process-restart" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(360),
                 tunnel_test_harness::production_cluster::verify_fs_process_restart(),
@@ -2531,8 +2728,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-process-restart exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-write-restart" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(360),
                 tunnel_test_harness::production_cluster::verify_fs_write_restart(),
@@ -2610,8 +2810,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-write-restart exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-rename-restart" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(360),
                 tunnel_test_harness::production_cluster::verify_fs_rename_restart(),
@@ -2695,8 +2898,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-rename-restart exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m6-ts-connection-limit" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::ts_connection_limit::verify_ts_connection_limit(),
@@ -2729,24 +2935,33 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m6-ts-connection-limit exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m6-ts-fid-ordering" => {
+            boxed(move || async move {
             async {
                 let evidence = tunnel_test_harness::production_cluster::verify_fs_fid_ordering().await?;
                 tunnel_test_harness::production_cluster::validate_fs_fid_ordering_evidence(&evidence)?;
                 println!("Filesystem fid confirmation passed: {}", serde_json::to_string(&evidence).map_err(HarnessError::Json)?);
                 Ok::<(), HarnessError>(())
             }.await
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-adapters-rotation" => {
+            boxed(move || async move {
             async {
             let evidence = tunnel_test_harness::production_cluster::verify_fs_adapters_rotation().await?;
             tunnel_test_harness::production_cluster::validate_fs_adapters_rotation_evidence(&evidence)?;
             println!("M4 installed-framework rotation passed: {}", serde_json::to_string(&evidence).map_err(HarnessError::Json)?);
             Ok::<(), HarnessError>(())
             }.await
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-client-e2e" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(600),
                 tunnel_test_harness::production_cluster::verify_fs_client_e2e(),
@@ -2826,8 +3041,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-client-e2e exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m3-http-forward-rotation" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(480),
                 tunnel_test_harness::production_cluster::verify_http_forward_rotation(),
@@ -2906,8 +3124,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m3-http-forward-rotation exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m3-mcp-cloud-client" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(1_500),
                 tunnel_test_harness::production_cluster::verify_mcp_cloud_client(),
@@ -3070,8 +3291,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m3-mcp-cloud-client exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m3-mcp-isolation" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(1_500),
                 tunnel_test_harness::production_cluster::verify_mcp_isolation(),
@@ -3180,8 +3404,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m3-mcp-isolation exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-queue-saturation" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_queue_saturation(),
@@ -3255,8 +3482,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 queue saturation acceptance exceeded 240 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-c11-diagnostics" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_c11_diagnostics()
                 .await
                 .map(|evidence| {
@@ -3273,8 +3503,11 @@ pub(crate) async fn main() -> ExitCode {
                         evidence.matrix_ended_utc_ms,
                     );
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-og02-correlation" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_og02_correlation()
                 .await
                 .map(|evidence| {
@@ -3313,9 +3546,14 @@ pub(crate) async fn main() -> ExitCode {
                         evidence.window_ended_utc_ms,
                     );
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-cluster" => {
+            boxed(move || async move {
             cluster_acceptance::verify().await.map(|_| ())
+            })
+            .await
         }
         [
             command,
@@ -3332,6 +3570,7 @@ pub(crate) async fn main() -> ExitCode {
             && namespace_flag == "--namespace"
             && receipt_flag == "--receipt-file" =>
         {
+            boxed(move || async move {
             let operation = async {
                 if command == "redis-restart-seed" {
                     redis_restart::seed(url, namespace, receipt).await
@@ -3345,6 +3584,8 @@ pub(crate) async fn main() -> ExitCode {
                     "Redis restart probe exceeded 30 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [
             command,
@@ -3359,6 +3600,7 @@ pub(crate) async fn main() -> ExitCode {
             && namespace_flag == "--namespace"
             && handshake_flag == "--handshake-file" =>
         {
+            boxed(move || async move {
             // The owning script restarts the Redis process between this
             // command's two handshake signals, so the command's own bound is
             // the module's bounded wait plus its bounded post-restart probes.
@@ -3368,23 +3610,34 @@ pub(crate) async fn main() -> ExitCode {
                     println!("{}", evidence.evidence_line());
                 })
                 .map_err(|error| HarnessError::Redis(error.to_string()))
+            })
+            .await
         }
         [] => {
+            boxed(move || async move {
             print_help();
             Ok(())
+            })
+            .await
         }
         [command] if matches!(command.as_str(), "help" | "--help" | "-h") => {
+            boxed(move || async move {
             print_help();
             Ok(())
+            })
+            .await
         }
         // The MCP demo's cloud-side client (docs/demo/mcp.md).  Not a
         // verification gate: it prints what a real client sees and exits
         // non-zero on the first step that fails.
         [command, rest @ ..] if command == "mcp-demo-client" => {
+            boxed(move || async move {
             match tunnel_test_harness::mcp_demo_client::DemoArgs::parse(rest) {
                 Ok(demo) => tunnel_test_harness::mcp_demo_client::run(demo).await,
                 Err(error) => Err(error),
             }
+            })
+            .await
         }
         _ => Err(HarnessError::InvalidInput(
             "unknown command; use --help".to_owned(),
