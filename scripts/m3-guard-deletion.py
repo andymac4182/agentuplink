@@ -1121,8 +1121,8 @@ RETIRING_ADMISSION_CASES: list[Case] = [
                 # `writes_frozen = true`; "admitting with the writer frozen"
                 # has no `Admission` variant, so dropping the event also drops
                 # M7-C98's writer freeze on a carrier lost outside `Active`.
-                # Measured: only the witness below goes red, so that second
-                # half has no test of its own in this suite's surface.  The
+                # That second half had no test in this suite's surface until
+                # E1-22; it is the next case, which defeats it alone.  The
                 # alternative -- leaving the event and loosening the one read
                 # in `try_admit_open` -- would admit through a GOAWAY as well,
                 # which is wider in a different direction, so it was not taken.
@@ -1135,6 +1135,36 @@ RETIRING_ADMISSION_CASES: list[Case] = [
             {
                 "m2_runtime::tests::"
                 "an_open_after_the_active_carrier_dies_while_retiring_is_refused_as_draining"
+            }
+        ),
+    ),
+    Case(
+        # M7-C98 / E1-22: losing the active carrier freezes the *writer* in
+        # every phase, not only admission.  Outside `Active` the freeze is
+        # replaced by GOAWAY's state -- admission closed, writer running --
+        # which is the one `Admission` variant that separates the two halves:
+        # the admission witness of the case above stays green, and a terminal
+        # frame handed to the writer reaches the recovery placeholder and
+        # fails the session.
+        "the writer freezes when the active carrier is lost while retiring",
+        [
+            (
+                CLIENT / "src" / "m2_runtime.rs",
+                "            self.admission.apply(AdmissionEvent::Freeze);\n"
+                "            if !self.recovery_requested",
+                "            self.admission\n"
+                "                .apply(if self.rotation.phase() == RotationPhase::Active {\n"
+                "                    AdmissionEvent::Freeze\n"
+                "                } else {\n"
+                "                    AdmissionEvent::GoAway\n"
+                "                });\n"
+                "            if !self.recovery_requested",
+            )
+        ],
+        frozenset(
+            {
+                "m2_runtime::tests::"
+                "an_output_after_the_active_carrier_dies_while_retiring_is_retained_not_written"
             }
         ),
     ),

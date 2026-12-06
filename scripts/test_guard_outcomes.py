@@ -427,7 +427,10 @@ EXPECTED_GUARD_ANCHORS = {
     # Then **94** on `embed-node-electron` after E1-16 narrowed the
     # writer-resumes-at-COMMITTED case to the writer's own two gates:
     # `--check-anchors` reports 94 across 22 suites; 95 fails naming m3.
-    "m3-guard-deletion.py": 94,
+    # Then **95** after E1-22 added the case that defeats the writer freeze
+    # on a carrier lost while retiring, alone, to `m7c97-retiring-admission`:
+    # `--check-anchors` reports 95 across 22 suites; 96 fails naming m3.
+    "m3-guard-deletion.py": 95,
     # **Two harnesses that were never in this registry at all**, added by the
     # m6c3 worker (M6-C06/M6-C07).  Absence here is quieter than a stale
     # floor: every rule this file holds over a guard harness -- the

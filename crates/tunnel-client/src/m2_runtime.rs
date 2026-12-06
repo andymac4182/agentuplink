@@ -19868,6 +19868,68 @@ mod tests {
         assert!(!actor.streams.contains_key(&open.stream_id));
     }
 
+    /// Task rows M7-C98 and E1-22.  Since M7-C98 the writer runs in
+    /// `Retiring`, so losing the active (new) carrier there must freeze it as
+    /// it does in `Active`: the carrier is replaced by a placeholder whose
+    /// sender is closed from the moment it is made.  A terminal frame is the
+    /// one that shows it -- it may use the carrier's reserved slots, so an
+    /// unfrozen writer hands it straight to the placeholder and fails the
+    /// session as `data writer stopped` instead of retaining it for the
+    /// recovered carrier.  (A DATA frame is deferred by the placeholder's
+    /// one-slot queue whether or not the writer is frozen, and would prove
+    /// nothing.)
+    #[tokio::test]
+    async fn an_output_after_the_active_carrier_dies_while_retiring_is_retained_not_written() {
+        let (
+            mut actor,
+            _attempt,
+            candidate_key,
+            _old_closed,
+            _old_carrier_task,
+            _candidate_receiver,
+            _control_receiver,
+        ) = retiring_connector_actor().await;
+        assert_eq!(actor.rotation.phase(), RotationPhase::Retiring);
+        assert!(
+            !actor.admission.writes_frozen(),
+            "the writer runs while retiring"
+        );
+        actor
+            .mark_carrier_closed(&candidate_key, true, true)
+            .await
+            .expect("the active carrier's loss is recorded");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Retiring);
+        assert!(is_recovery_placeholder(&actor.active.key));
+        assert!(
+            actor.admission.writes_frozen(),
+            "losing the active carrier freezes the writer outside `Active` too"
+        );
+
+        actor
+            .emit_or_defer(PendingOutput {
+                stream_id: 1,
+                kind: FrameKind::Fin,
+                payload: Vec::new(),
+                reset_reason: None,
+            })
+            .await
+            .expect("an output with no carrier to take it is retained, not a session failure");
+        assert_eq!(
+            actor.pending_outputs.len(),
+            1,
+            "the FIN waits for the recovered carrier"
+        );
+        assert_eq!(actor.pending_outputs[0].kind, FrameKind::Fin);
+        assert_eq!(
+            actor.streams[&1]
+                .sequence
+                .direction(Direction::ConnectorToRelay)
+                .last_emitted(),
+            0,
+            "no sequence was spent on a frame that could not be sent"
+        );
+    }
+
     /// protocol.md, reply-target table: "Owner COMPLETE | Connector RETIRED;
     /// empty only for a forced completion whose connector RETIRED never
     /// arrived".  A connector that stalled through the overlap deadline must
