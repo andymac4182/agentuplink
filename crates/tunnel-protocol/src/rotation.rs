@@ -661,6 +661,19 @@ impl RotationState {
         self.config
     }
 
+    /// The candidate handshake deadline of the attempt, while it is still
+    /// `Preparing`: the instant at which [`Self::tick`] moves it to
+    /// `Aborting`.  `None` in every other phase.
+    #[must_use]
+    pub fn handshake_deadline_ms(&self) -> Option<RotationTime> {
+        if self.phase != RotationPhase::Preparing {
+            return None;
+        }
+        self.attempt
+            .as_ref()
+            .map(|attempt| attempt.handshake_deadline_ms)
+    }
+
     /// Return the current bounded status snapshot.
     #[must_use]
     pub fn status(&self) -> RotationStatus {

@@ -73,6 +73,8 @@ use crate::{
     wire::{self, WireError},
 };
 
+#[path = "actor_deadline_wake.rs"]
+mod deadline_wake;
 #[path = "actor_freeze_hold.rs"]
 mod freeze_hold;
 use freeze_hold::sleep_until_hold_deadline;
@@ -4589,6 +4591,7 @@ impl RelayHandle {
             owner_release_complete,
             lifecycle: ActorLifecycle::Running,
             freeze_hold: freeze_hold::FreezeHold::default(),
+            deadline_wakes: deadline_wake::DeadlineWakes::default(),
             candidate_attach_readiness: handle.candidate_attach_readiness.clone(),
             scheduled_rotations_deferred: 0,
             #[cfg(test)]
@@ -5696,6 +5699,9 @@ struct RelayActor {
     lifecycle: ActorLifecycle,
     /// New OPENs held across a data-rotation freeze (task row M3-15).
     freeze_hold: freeze_hold::FreezeHold,
+    /// Rotation attempt deadlines polled when they pass, not at the next
+    /// maintenance tick; see [`deadline_wake`].
+    deadline_wakes: deadline_wake::DeadlineWakes,
     /// E1-34: whether this relay's own device data route admits a rotation
     /// candidate.  `None` (no peer runtime) is always ready.
     candidate_attach_readiness: watch::Sender<Option<CandidateAttachReadiness>>,
@@ -5780,6 +5786,11 @@ impl RelayActor {
                     if !self.freeze_hold.is_empty() =>
                 {
                     self.service_held_opens(tokio::time::Instant::now());
+                }
+                () = sleep_until_hold_deadline(self.deadline_wakes.next_deadline()),
+                    if !self.deadline_wakes.is_empty() =>
+                {
+                    self.service_deadline_wakes(tokio::time::Instant::now()).await;
                 }
             }
             if !self.lifecycle.is_running() {
@@ -10202,13 +10213,73 @@ impl RelayActor {
         reason: &str,
         request: Option<ControlMessage>,
     ) -> RotationStart {
-        if self
+        let started = if self
             .session_for(key)
             .is_some_and(|session| session.owner_fencing.is_cluster())
         {
-            return self.start_catalog_rotation(key, reply_to, reason, request);
+            self.start_catalog_rotation(key, reply_to, reason, request)
+        } else {
+            self.start_rotation_local(key, reply_to, reason)
+        };
+        if matches!(started, RotationStart::Started(_) | RotationStart::Pending) {
+            self.arm_handshake_deadline_wake(key);
         }
-        self.start_rotation_local(key, reply_to, reason)
+        started
+    }
+
+    /// Have the candidate handshake deadline of `key`'s attempt polled when
+    /// it passes (see [`deadline_wake`]).  The pure machine started that
+    /// clock at `prepare`, before any ticket or PREPARE, so the deadline is
+    /// read from it and not recomputed.
+    fn arm_handshake_deadline_wake(&mut self, key: &SessionKey) {
+        let Some(deadline_ms) = self
+            .session_for(key)
+            .and_then(|session| session.rotation.as_ref())
+            .and_then(|rotation| rotation.state.handshake_deadline_ms())
+        else {
+            return;
+        };
+        let remaining = Duration::from_millis(deadline_ms.saturating_sub(monotonic_millis()));
+        let at = tokio::time::Instant::now() + remaining + deadline_wake::WAKE_MARGIN;
+        // A full set holds nothing: the maintenance tick decides as before.
+        let _ = self.deadline_wakes.arm(at, key.clone());
+    }
+
+    /// Have the window of `key`'s unattached recovery candidate polled when
+    /// it ends (E1-33, [`Self::poll_unattached_recovery_candidate`]), so the
+    /// next attempt begins then and not up to a maintenance tick later.
+    fn arm_recovery_candidate_wake(&mut self, key: &SessionKey) {
+        let Some(abandon_at_ms) = self
+            .session_for(key)
+            .and_then(|session| session.rotation.as_ref())
+            .and_then(|rotation| {
+                let sent_at_ms = rotation.recovery.as_ref()?.prepare_sent_at_ms?;
+                sent_at_ms.checked_add(tunnel_protocol::rotation::unattached_recovery_window_ms(
+                    rotation.state.config().recovery_timeout_ms,
+                ))
+            })
+        else {
+            return;
+        };
+        let remaining = Duration::from_millis(abandon_at_ms.saturating_sub(monotonic_millis()));
+        let at = tokio::time::Instant::now() + remaining + deadline_wake::WAKE_MARGIN;
+        let _ = self.deadline_wakes.arm(at, key.clone());
+    }
+
+    /// Poll the attempt deadline of every session whose wake is due, exactly
+    /// as the maintenance tick does: the handshake-deadline ROTATE_ABORT
+    /// leaves now, and a session the poll ends is closed with its reason.
+    async fn service_deadline_wakes(&mut self, now: tokio::time::Instant) {
+        for key in self.deadline_wakes.take_due(now) {
+            if self.session_for(&key).is_none() {
+                continue;
+            }
+            if let Some(reason) =
+                self.poll_recovery_and_rotation_deadline_at(&key, monotonic_millis())
+            {
+                self.close_session(&key, reason).await;
+            }
+        }
     }
 
     /// Map a refused pure-machine PREPARE to the start outcome.  History
@@ -10647,12 +10718,14 @@ impl RelayActor {
             return;
         }
         let mut journal_error = None;
+        let mut recovery_prepare_sent = false;
         if let Some(session) = self.session_mut(key)
             && let Some(rotation) = session.rotation.as_mut()
         {
             rotation.pending_ticket = None;
             if let Some(recovery) = rotation.recovery.as_mut() {
                 recovery.prepare_sent_at_ms = Some(monotonic_millis());
+                recovery_prepare_sent = true;
             }
             rotation.prepare_message_id = prepare_id.clone();
             rotation.last_message_id = prepare_id;
@@ -10677,6 +10750,8 @@ impl RelayActor {
         }
         if let Some(reason) = journal_error {
             self.protocol_failure(key, reason).await;
+        } else if recovery_prepare_sent {
+            self.arm_recovery_candidate_wake(key);
         }
     }
 
@@ -13305,6 +13380,7 @@ impl RelayActor {
             rotation.abort.reset();
             Self::clear_phase_message_ids(rotation);
         }
+        self.arm_recovery_candidate_wake(key);
     }
 
     /// Send both immutable relay snapshots after the recovery candidate is
@@ -21658,6 +21734,7 @@ mod stream_identity_tests {
             owner_release_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lifecycle: super::ActorLifecycle::Running,
             freeze_hold: super::freeze_hold::FreezeHold::default(),
+            deadline_wakes: super::deadline_wake::DeadlineWakes::default(),
             candidate_attach_readiness: tokio::sync::watch::channel(None).0,
             preparing_scan_sessions: 0,
             scheduled_rotations_deferred: 0,
@@ -30047,6 +30124,151 @@ mod stream_identity_tests {
             actor.tickets.is_empty(),
             "the never-published candidate ticket must be withdrawn"
         );
+    }
+
+    /// The owner's ROTATE_ABORT for a candidate that never attached leaves
+    /// at the candidate handshake deadline, through the real actor loop and
+    /// with no maintenance tick at all: only the deadline wake can send it.
+    ///
+    /// Measured in `verify-m7-trust-expiry` (4 failures in 30 runs).  The
+    /// deadline was polled on the 500 ms maintenance tick only, so the ABORT
+    /// left up to a tick late; the connector, which enforces the same
+    /// deadline itself, sat frozen for that long and refused the OPENs the
+    /// owner forwarded.  The rotation clock is the process monotonic clock,
+    /// so this runs in real time against a 300 ms handshake window.
+    #[tokio::test]
+    async fn the_handshake_deadline_abort_leaves_at_the_deadline_without_a_tick() {
+        const HANDSHAKE_MS: u64 = 300;
+        // Far inside one maintenance tick, generous for a loaded host.
+        const LATEST_AFTER_DEADLINE: std::time::Duration = std::time::Duration::from_millis(250);
+        const _: () =
+            assert!(LATEST_AFTER_DEADLINE.as_millis() < super::MAINTENANCE_TICK.as_millis());
+        let now_ms = super::monotonic_millis();
+        let (fixture, device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
+        let catalog = MemoryCatalog::new();
+        catalog
+            .seed_fixture(&fixture)
+            .await
+            .expect("seed deadline-wake fixture");
+        let identity = catalog
+            .resolve_device(&spki, Utc::now())
+            .await
+            .expect("resolve deadline-wake identity")
+            .expect("deadline-wake identity present");
+        let key = SessionKey {
+            tenant_id,
+            device_id,
+            session_id: "handshake-deadline-wake".to_owned(),
+            epoch: 1,
+        };
+        let (mut actor, mut registration) = admitted_control_actor(identity, key.clone());
+        let owner_id = actor
+            .sessions
+            .get(&key.scope())
+            .map(|session| super::runtime::owner_id(&session.owner))
+            .expect("owner identity");
+        let attempt = session_attempt(&key, &owner_id, "handshake-deadline-wake", 1);
+        let old_connection_id = attempt.old_connection_id.clone();
+        let config = RotationConfig::new(5_000, HANDSHAKE_MS, 2_000).expect("deadline-wake policy");
+        let mut rotation =
+            test_rotation_runtime_with_config(now_ms, attempt, now_ms + 60_000, config);
+        rotation.attempt = None;
+        rotation.attempt_deadline_ms = None;
+        rotation.old_connection_id = old_connection_id.clone();
+        let budget = QueueBudget::new(actor.options.limits.max_queue_bytes);
+        let _data_rx =
+            install_rotation_due_session(&mut actor, &key, rotation, &old_connection_id, budget);
+
+        // Started as the policy timer starts it, without the rest of a
+        // maintenance tick (whose identity recheck has no catalog here).
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            actor.start_rotation(&key, None, "policy_timer", None),
+            super::RotationStart::Started(_)
+        ));
+        assert_eq!(
+            actor
+                .sessions
+                .get(&key.scope())
+                .and_then(|session| session.rotation.as_ref())
+                .map(|rotation| rotation.state.phase()),
+            Some(RotationPhase::Preparing),
+            "the rotation is waiting for its candidate"
+        );
+        assert_eq!(actor.deadline_wakes.len(), 1, "its deadline wake is armed");
+
+        // No Tick is ever sent: the sender only keeps the loop's inbox open.
+        let commands = actor.command_tx.clone();
+        let running = tokio::spawn(actor.run());
+        let abort = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                match registration.rx.recv().await {
+                    Some(ControlOutbound::Text(mut queued)) => {
+                        let message = crate::wire::parse_control(queued.as_bytes())
+                            .expect("relay control message decodes");
+                        queued.release();
+                        if let ControlMessage::RotateAbort(abort) = message {
+                            break abort;
+                        }
+                    }
+                    Some(ControlOutbound::Close) => panic!("the relay closed the control socket"),
+                    None => panic!("the control queue closed before ROTATE_ABORT"),
+                }
+            }
+        })
+        .await
+        .expect("ROTATE_ABORT leaves without a maintenance tick");
+        let elapsed = started.elapsed();
+        assert_eq!(abort.reason, "candidate handshake timeout");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(HANDSHAKE_MS),
+            "not before the handshake deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(HANDSHAKE_MS) + LATEST_AFTER_DEADLINE,
+            "ROTATE_ABORT left {elapsed:?} after the rotation started, not at its {HANDSHAKE_MS} ms deadline"
+        );
+        drop(commands);
+        running.abort();
+    }
+
+    /// The deadline-wake set is bounded and ordered: a full set refuses a
+    /// new entry and holds nothing for it, and due entries leave earliest
+    /// first, later ones staying.
+    #[tokio::test(start_paused = true)]
+    async fn deadline_wakes_are_bounded_and_served_in_order() {
+        use super::deadline_wake::{DeadlineWakes, MAX_DEADLINE_WAKES};
+        let key = |n: usize| SessionKey {
+            tenant_id: Uuid::from_u128(1),
+            device_id: Uuid::from_u128(2),
+            session_id: format!("wake-{n}"),
+            epoch: 1,
+        };
+        let now = tokio::time::Instant::now();
+        let at = |ms: u64| now + std::time::Duration::from_millis(ms);
+        let mut wakes = DeadlineWakes::default();
+        assert!(wakes.is_empty() && wakes.next_deadline().is_none());
+        assert!(wakes.arm(at(30), key(3)));
+        assert!(wakes.arm(at(10), key(1)));
+        assert!(wakes.arm(at(10), key(2)));
+        assert_eq!(wakes.next_deadline(), Some(at(10)));
+        assert!(wakes.take_due(at(9)).is_empty());
+        assert_eq!(wakes.take_due(at(10)), [key(1), key(2)]);
+        assert_eq!(wakes.next_deadline(), Some(at(30)));
+        assert_eq!(wakes.take_due(at(1_000)), [key(3)]);
+        assert!(wakes.is_empty());
+
+        for n in 0..MAX_DEADLINE_WAKES {
+            assert!(wakes.arm(at(5), key(n)));
+        }
+        assert!(!wakes.arm(at(1), key(usize::MAX)), "a full set refuses");
+        assert_eq!(wakes.len(), MAX_DEADLINE_WAKES);
+        assert_eq!(
+            wakes.next_deadline(),
+            Some(at(5)),
+            "and holds nothing for it"
+        );
+        assert_eq!(wakes.take_due(at(5)).len(), MAX_DEADLINE_WAKES);
     }
 
     /// Task row E1-34.  While this relay's own device data route would
