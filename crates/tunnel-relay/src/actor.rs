@@ -13055,19 +13055,22 @@ impl RelayActor {
                 },
                 &report.attempt,
             );
-            if decision == Decision::Abort
-                && rotation
-                    .state
-                    .abort(
-                        &report.attempt,
-                        now_ms,
-                        RecoveryReason::CandidateTransportLost,
-                    )
-                    .is_err()
-            {
-                decision = Decision::Ignore(Ignored::Refused);
+            if decision != Decision::Abort {
+                return Ok(());
             }
-            Ok::<(), tunnel_protocol::rotation::RotationError>(())
+            // The machine is the second fence: it refuses an attempt that is
+            // not exactly its own, and one whose deadline has passed.  The
+            // error is returned so `with_rotation_mut` records an expired
+            // deadline as it does for every other rotation message; the
+            // deadline poll then decides the attempt.
+            rotation
+                .state
+                .abort(
+                    &report.attempt,
+                    now_ms,
+                    RecoveryReason::CandidateTransportLost,
+                )
+                .inspect_err(|_| decision = Decision::Ignore(Ignored::Refused))
         });
         self.candidate_failure_reports.record(decision);
         match decision {
@@ -28196,7 +28199,7 @@ mod stream_identity_tests {
         }
     }
 
-    fn test_recovery_runtime(now: u64, stream_id: u64) -> RecoveryRuntime {
+    pub(super) fn test_recovery_runtime(now: u64, stream_id: u64) -> RecoveryRuntime {
         RecoveryRuntime {
             episode_id: "recovery-episode".to_owned(),
             attempt_no: 1,

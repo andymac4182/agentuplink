@@ -11,7 +11,7 @@ use tunnel_protocol::rotation_control::{
     RotateAbort, RotateAborted, RotateCandidateFailed, RotationAttemptIdentity,
 };
 
-use super::stream_identity_tests::actor_with_a_preparing_rotation;
+use super::stream_identity_tests::{actor_with_a_preparing_rotation, test_recovery_runtime};
 use super::{
     CandidateFailureReports, ControlOutbound, ControlRegistration, RelayActor, SessionKey,
 };
@@ -260,5 +260,103 @@ async fn a_report_on_a_session_that_did_not_negotiate_it_ends_the_session() {
     assert_eq!(
         actor.snapshot().candidate_failure_reports,
         CandidateFailureReports::default()
+    );
+}
+
+fn reports(actor: &RelayActor) -> CandidateFailureReports {
+    actor.snapshot().candidate_failure_reports
+}
+
+/// The owner's own handshake deadline and the connector's report can cross.
+/// Whichever the owner acts on first sends the one ROTATE_ABORT; a report
+/// that arrives after the deadline abort changes nothing.
+#[tokio::test]
+async fn a_report_that_crosses_the_owners_deadline_abort_sends_no_second_abort() {
+    let (mut actor, mut registration, key, attempt) = negotiated("candidate-failed-crossing").await;
+    actor.poll_rotation_deadline_at(&key, super::monotonic_millis() + HANDSHAKE_MS + 1);
+    let aborts = queued_aborts(&mut registration);
+    assert_eq!(aborts.len(), 1, "the deadline abort");
+    assert_eq!(aborts[0].reason, "candidate handshake timeout");
+
+    actor
+        .inbound_control(key.clone(), report(&attempt, "report-late"))
+        .await;
+
+    assert!(queued_aborts(&mut registration).is_empty());
+    assert_eq!(phase(&actor, &key), Some(RotationPhase::Aborting));
+    assert_eq!(
+        reports(&actor),
+        CandidateFailureReports {
+            accepted: 0,
+            ignored: 1
+        }
+    );
+}
+
+/// A report during a recovery episode is left to the recovery: nothing is
+/// aborted and the episode is untouched.
+#[tokio::test]
+async fn a_report_during_a_recovery_episode_is_ignored() {
+    let (mut actor, mut registration, key, attempt) = negotiated("candidate-failed-recovery").await;
+    actor
+        .sessions
+        .get_mut(&key.scope())
+        .expect("session")
+        .rotation
+        .as_mut()
+        .expect("rotation")
+        .recovery = Some(test_recovery_runtime(super::monotonic_millis(), 1));
+
+    actor
+        .inbound_control(key.clone(), report(&attempt, "report-recovering"))
+        .await;
+
+    assert!(queued_aborts(&mut registration).is_empty());
+    assert_eq!(phase(&actor, &key), Some(RotationPhase::Preparing));
+    assert_eq!(
+        reports(&actor),
+        CandidateFailureReports {
+            accepted: 0,
+            ignored: 1
+        }
+    );
+}
+
+/// A report for an attempt whose candidate this owner holds is wrong about
+/// the owner's side of it: the owner sees that socket itself and decides on
+/// its own evidence.
+#[tokio::test]
+async fn a_report_for_a_candidate_the_owner_holds_is_ignored() {
+    let (mut actor, mut registration, key, attempt) = negotiated("candidate-failed-attached").await;
+    let (candidate_tx, _candidate_rx) = tokio::sync::mpsc::channel(4);
+    actor
+        .sessions
+        .get_mut(&key.scope())
+        .expect("session")
+        .rotation
+        .as_mut()
+        .expect("rotation")
+        .candidate = Some(super::DataCarrier {
+        context: super::CarrierContext::new(
+            key.session_id.clone(),
+            key.epoch,
+            attempt.new_generation,
+            attempt.new_connection_id.clone(),
+        ),
+        tx: candidate_tx,
+    });
+
+    actor
+        .inbound_control(key.clone(), report(&attempt, "report-attached"))
+        .await;
+
+    assert!(queued_aborts(&mut registration).is_empty());
+    assert_eq!(phase(&actor, &key), Some(RotationPhase::Preparing));
+    assert_eq!(
+        reports(&actor),
+        CandidateFailureReports {
+            accepted: 0,
+            ignored: 1
+        }
     );
 }
