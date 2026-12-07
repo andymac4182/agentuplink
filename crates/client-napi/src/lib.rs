@@ -206,6 +206,13 @@ async fn deliver(
                 _ => return,
             }
         }
+        // Both sides closed and the last held event just handed over: done.
+        // Without this every branch below is disabled, and `select!` panics
+        // when it has no branch to wait on (task row E1-64): the state a
+        // full JavaScript queue leaves once the tail has closed.
+        if !open && !tail_open && backlog.is_empty() {
+            return;
+        }
         tokio::select! {
             received = inbox.recv(), if open => match received {
                 Some(event) => hold(&mut backlog, event, &dropped),
@@ -449,8 +456,15 @@ impl Client {
     pub fn abort(&self) {
         // The library's rule: the first request stops in order, the second
         // abandons the bounded wait that stop is in.
-        for _ in self.stop_requests.swap(2, Ordering::Relaxed)..2 {
-            self.stop.request();
+        match self.stop_requests.swap(2, Ordering::Relaxed) {
+            // Both at once, as one message.  Sent as two, the supervisor --
+            // on another thread -- could take the first, find the cancelled
+            // connect attempt already unwound, and end in order before the
+            // second arrived (task row E1-65).
+            0 => self.stop.abandon(),
+            // `stop()` asked already: this is the second request.
+            1 => self.stop.request(),
+            _ => {}
         }
     }
 
