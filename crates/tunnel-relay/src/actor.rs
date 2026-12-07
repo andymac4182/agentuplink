@@ -5795,7 +5795,8 @@ impl RelayActor {
                 () = sleep_until_hold_deadline(self.deadline_wakes.next_deadline()),
                     if !self.deadline_wakes.is_empty() =>
                 {
-                    self.service_deadline_wakes(tokio::time::Instant::now()).await;
+                    self.service_deadline_wakes(tokio::time::Instant::now(), monotonic_millis())
+                        .await;
                 }
             }
             if !self.lifecycle.is_running() {
@@ -10246,8 +10247,7 @@ impl RelayActor {
         };
         let remaining = Duration::from_millis(deadline_ms.saturating_sub(monotonic_millis()));
         let at = tokio::time::Instant::now() + remaining + deadline_wake::WAKE_MARGIN;
-        // A full set holds nothing: the maintenance tick decides as before.
-        let _ = self.deadline_wakes.arm(at, key.clone());
+        self.deadline_wakes.arm(at, key);
     }
 
     /// Have the window of `key`'s unattached recovery candidate polled when
@@ -10268,23 +10268,41 @@ impl RelayActor {
         };
         let remaining = Duration::from_millis(abandon_at_ms.saturating_sub(monotonic_millis()));
         let at = tokio::time::Instant::now() + remaining + deadline_wake::WAKE_MARGIN;
-        let _ = self.deadline_wakes.arm(at, key.clone());
+        self.deadline_wakes.arm(at, key);
     }
 
     /// Poll the attempt deadline of every session whose wake is due, exactly
     /// as the maintenance tick does: the handshake-deadline ROTATE_ABORT
     /// leaves now, and a session the poll ends is closed with its reason.
-    async fn service_deadline_wakes(&mut self, now: tokio::time::Instant) {
-        for key in self.deadline_wakes.take_due(now) {
-            if self.session_for(&key).is_none() {
+    /// `now_ms` is the rotation clock the poll reads; production passes
+    /// [`monotonic_millis`].
+    ///
+    /// A poll can freeze the owner's writer (the abort) or end a session, so
+    /// each polled session gets the work the loop does after a command that
+    /// names it: its HTTP writer freeze is published, writer-held HTTP
+    /// frames are retried and held OPENs are settled, none of which may wait
+    /// for the next tick.  `close_session` already answers the held OPENs of
+    /// a session it ends; settling them here keeps the wake identical to a
+    /// command and is not separately tested.
+    async fn service_deadline_wakes(&mut self, now: tokio::time::Instant, now_ms: u64) {
+        let due = self.deadline_wakes.take_due(now);
+        if due.is_empty() {
+            return;
+        }
+        for key in &due {
+            if self.session_for(key).is_none() {
                 continue;
             }
-            if let Some(reason) =
-                self.poll_recovery_and_rotation_deadline_at(&key, monotonic_millis())
-            {
-                self.close_session(&key, reason).await;
+            if let Some(reason) = self.poll_recovery_and_rotation_deadline_at(key, now_ms) {
+                self.close_session(key, reason).await;
             }
         }
+        self.retry_writer_held_http();
+        for key in &due {
+            self.after_command_http_maintenance(HttpMaintenanceScope::Session(key.scope()))
+                .await;
+        }
+        self.service_held_opens(now);
     }
 
     /// Map a refused pure-machine PREPARE to the start outcome.  History
@@ -18298,6 +18316,7 @@ impl RelayActor {
         let Some(mut session) = self.sessions.remove(&key.scope()) else {
             return;
         };
+        self.deadline_wakes.remove(key);
         if let Some(event) = unregister {
             self.retain_owner_unregister_event(event);
         }
@@ -29060,6 +29079,21 @@ mod stream_identity_tests {
             current(&actor, &key).prepare_sent_at_ms.is_some(),
             "queuing PREPARE starts the candidate's window"
         );
+        // The window's end is polled when it passes, not at the next
+        // maintenance tick: sending the PREPARE arms the session's deadline
+        // wake for it.
+        let armed = actor
+            .deadline_wakes
+            .armed_for(&key)
+            .expect("the recovery PREPARE arms the candidate window's wake");
+        let until_wake = armed.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            until_wake
+                <= std::time::Duration::from_millis(window_ms) + super::deadline_wake::WAKE_MARGIN
+                && until_wake + std::time::Duration::from_secs(2)
+                    > std::time::Duration::from_millis(window_ms),
+            "the wake is {until_wake:?} away, not the {window_ms} ms window"
+        );
         // The window is the candidate's, so it runs from PREPARE.  A closure
         // round trip that took 9.6 seconds must not leave the candidate 400
         // milliseconds: measured from the attempt's start it would be
@@ -30131,23 +30165,18 @@ mod stream_identity_tests {
         );
     }
 
-    /// The owner's ROTATE_ABORT for a candidate that never attached leaves
-    /// at the candidate handshake deadline, through the real actor loop and
-    /// with no maintenance tick at all: only the deadline wake can send it.
-    ///
-    /// Measured in `verify-m7-trust-expiry` (4 failures in 30 runs).  The
-    /// deadline was polled on the 500 ms maintenance tick only, so the ABORT
-    /// left up to a tick late; the connector, which enforces the same
-    /// deadline itself, sat frozen for that long and refused the OPENs the
-    /// owner forwarded.  The rotation clock is the process monotonic clock,
-    /// so this runs in real time against a 300 ms handshake window.
-    #[tokio::test]
-    async fn the_handshake_deadline_abort_leaves_at_the_deadline_without_a_tick() {
-        const HANDSHAKE_MS: u64 = 300;
-        // Far inside one maintenance tick, generous for a loaded host.
-        const LATEST_AFTER_DEADLINE: std::time::Duration = std::time::Duration::from_millis(250);
-        const _: () =
-            assert!(LATEST_AFTER_DEADLINE.as_millis() < super::MAINTENANCE_TICK.as_millis());
+    /// An admitted session whose scheduled rotation has just been started
+    /// and is `Preparing` with no candidate, its deadline wake armed.
+    async fn actor_with_a_preparing_rotation(
+        session: &str,
+        handshake_ms: u64,
+    ) -> (
+        RelayActor,
+        ControlRegistration,
+        SessionKey,
+        mpsc::Receiver<DataOutbound>,
+        std::time::Instant,
+    ) {
         let now_ms = super::monotonic_millis();
         let (fixture, device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
         let catalog = MemoryCatalog::new();
@@ -30163,25 +30192,25 @@ mod stream_identity_tests {
         let key = SessionKey {
             tenant_id,
             device_id,
-            session_id: "handshake-deadline-wake".to_owned(),
+            session_id: session.to_owned(),
             epoch: 1,
         };
-        let (mut actor, mut registration) = admitted_control_actor(identity, key.clone());
+        let (mut actor, registration) = admitted_control_actor(identity, key.clone());
         let owner_id = actor
             .sessions
             .get(&key.scope())
             .map(|session| super::runtime::owner_id(&session.owner))
             .expect("owner identity");
-        let attempt = session_attempt(&key, &owner_id, "handshake-deadline-wake", 1);
+        let attempt = session_attempt(&key, &owner_id, session, 1);
         let old_connection_id = attempt.old_connection_id.clone();
-        let config = RotationConfig::new(5_000, HANDSHAKE_MS, 2_000).expect("deadline-wake policy");
+        let config = RotationConfig::new(5_000, handshake_ms, 2_000).expect("deadline-wake policy");
         let mut rotation =
             test_rotation_runtime_with_config(now_ms, attempt, now_ms + 60_000, config);
         rotation.attempt = None;
         rotation.attempt_deadline_ms = None;
         rotation.old_connection_id = old_connection_id.clone();
         let budget = QueueBudget::new(actor.options.limits.max_queue_bytes);
-        let _data_rx =
+        let data_rx =
             install_rotation_due_session(&mut actor, &key, rotation, &old_connection_id, budget);
 
         // Started as the policy timer starts it, without the rest of a
@@ -30201,6 +30230,29 @@ mod stream_identity_tests {
             "the rotation is waiting for its candidate"
         );
         assert_eq!(actor.deadline_wakes.len(), 1, "its deadline wake is armed");
+
+        (actor, registration, key, data_rx, started)
+    }
+
+    /// The owner's ROTATE_ABORT for a candidate that never attached leaves
+    /// at the candidate handshake deadline, through the real actor loop and
+    /// with no maintenance tick at all: only the deadline wake can send it.
+    ///
+    /// Measured in `verify-m7-trust-expiry` (4 failures in 30 runs).  The
+    /// deadline was polled on the 500 ms maintenance tick only, so the ABORT
+    /// left up to a tick late; the connector, which enforces the same
+    /// deadline itself, sat frozen for that long and refused the OPENs the
+    /// owner forwarded.  The rotation clock is the process monotonic clock,
+    /// so this runs in real time against a 300 ms handshake window.
+    #[tokio::test]
+    async fn the_handshake_deadline_abort_leaves_at_the_deadline_without_a_tick() {
+        const HANDSHAKE_MS: u64 = 300;
+        // Far inside one maintenance tick, generous for a loaded host.
+        const LATEST_AFTER_DEADLINE: std::time::Duration = std::time::Duration::from_millis(250);
+        const _: () =
+            assert!(LATEST_AFTER_DEADLINE.as_millis() < super::MAINTENANCE_TICK.as_millis());
+        let (actor, mut registration, _key, _data_rx, started) =
+            actor_with_a_preparing_rotation("handshake-deadline-wake", HANDSHAKE_MS).await;
 
         // No Tick is ever sent: the sender only keeps the loop's inbox open.
         let commands = actor.command_tx.clone();
@@ -30237,14 +30289,55 @@ mod stream_identity_tests {
         running.abort();
     }
 
-    /// The deadline-wake set is bounded and ordered: a full set refuses a
-    /// new entry and holds nothing for it, and due entries leave earliest
-    /// first, later ones staying.
+    /// A deadline wake that moves an attempt to `Aborting` does the work the
+    /// loop does after a command that names the session: the owner's writer
+    /// freeze is published to the session's HTTP exchanges in the same turn,
+    /// not at the next command or maintenance tick.
+    #[tokio::test]
+    async fn a_deadline_wake_that_aborts_an_attempt_publishes_the_writer_freeze_at_once() {
+        const HANDSHAKE_MS: u64 = 1_000;
+        let (mut actor, _registration, key, _data_rx, _started) =
+            actor_with_a_preparing_rotation("deadline-wake-freeze", HANDSHAKE_MS).await;
+        let published = |actor: &RelayActor| {
+            actor
+                .sessions
+                .get(&key.scope())
+                .map(|session| session.http_freeze_published)
+        };
+        assert_eq!(published(&actor), Some(false));
+        let now = tokio::time::Instant::now();
+        actor.deadline_wakes.arm(now, &key);
+        // Past the handshake deadline and inside the overlap deadline on the
+        // rotation clock, so the poll aborts the attempt and keeps the session.
+        actor
+            .service_deadline_wakes(now, super::monotonic_millis() + HANDSHAKE_MS + 1)
+            .await;
+        assert_eq!(
+            actor
+                .sessions
+                .get(&key.scope())
+                .and_then(|session| session.rotation.as_ref())
+                .map(|rotation| rotation.state.phase()),
+            Some(RotationPhase::Aborting),
+            "the poll aborted the attempt at its handshake deadline"
+        );
+        assert_eq!(
+            published(&actor),
+            Some(true),
+            "the wake published the writer freeze itself"
+        );
+        assert!(actor.deadline_wakes.is_empty());
+    }
+
+    /// The deadline-wake set holds one entry for each session, so it is
+    /// bounded by the sessions and never refuses: re-arming a session
+    /// replaces its wake in place, due entries leave earliest first, and a
+    /// closed session's wake is removed.
     #[tokio::test(start_paused = true)]
-    async fn deadline_wakes_are_bounded_and_served_in_order() {
-        use super::deadline_wake::{DeadlineWakes, MAX_DEADLINE_WAKES};
-        let key = |n: usize| SessionKey {
-            tenant_id: Uuid::from_u128(1),
+    async fn deadline_wakes_hold_one_entry_per_session_and_are_served_in_order() {
+        use super::deadline_wake::DeadlineWakes;
+        let key = |tenant: u128, n: usize| SessionKey {
+            tenant_id: Uuid::from_u128(tenant),
             device_id: Uuid::from_u128(2),
             session_id: format!("wake-{n}"),
             epoch: 1,
@@ -30253,27 +30346,73 @@ mod stream_identity_tests {
         let at = |ms: u64| now + std::time::Duration::from_millis(ms);
         let mut wakes = DeadlineWakes::default();
         assert!(wakes.is_empty() && wakes.next_deadline().is_none());
-        assert!(wakes.arm(at(30), key(3)));
-        assert!(wakes.arm(at(10), key(1)));
-        assert!(wakes.arm(at(10), key(2)));
+        wakes.arm(at(30), &key(1, 3));
+        wakes.arm(at(10), &key(1, 1));
+        wakes.arm(at(10), &key(1, 2));
         assert_eq!(wakes.next_deadline(), Some(at(10)));
         assert!(wakes.take_due(at(9)).is_empty());
-        assert_eq!(wakes.take_due(at(10)), [key(1), key(2)]);
+        assert_eq!(wakes.take_due(at(10)), [key(1, 1), key(1, 2)]);
         assert_eq!(wakes.next_deadline(), Some(at(30)));
-        assert_eq!(wakes.take_due(at(1_000)), [key(3)]);
+
+        // Re-arming replaces: the earlier instant is gone, not served twice.
+        wakes.arm(at(50), &key(1, 3));
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes.armed_for(&key(1, 3)), Some(at(50)));
+        assert!(wakes.take_due(at(30)).is_empty());
+        assert_eq!(wakes.take_due(at(50)), [key(1, 3)]);
         assert!(wakes.is_empty());
 
-        for n in 0..MAX_DEADLINE_WAKES {
-            assert!(wakes.arm(at(5), key(n)));
+        // A closed session's wake is removed; removing twice is harmless.
+        wakes.arm(at(60), &key(1, 4));
+        wakes.remove(&key(1, 4));
+        wakes.remove(&key(1, 4));
+        assert!(wakes.is_empty() && wakes.next_deadline().is_none());
+    }
+
+    /// One session re-arming over and over (a connector asking for rotation
+    /// after rotation, each aborted before its deadline) holds one entry
+    /// however often it churns, and many sessions each keep their own: no
+    /// wake is refused or displaced.  With a capped set that dropped new
+    /// entries when full, about thirty churning sessions cost every other
+    /// session its wake.
+    #[tokio::test(start_paused = true)]
+    async fn churning_sessions_cannot_cost_another_tenant_its_deadline_wake() {
+        use super::deadline_wake::DeadlineWakes;
+        let key = |tenant: u128, n: usize| SessionKey {
+            tenant_id: Uuid::from_u128(tenant),
+            device_id: Uuid::from_u128(n as u128),
+            session_id: format!("wake-{tenant}-{n}"),
+            epoch: 1,
+        };
+        let now = tokio::time::Instant::now();
+        let at = |ms: u64| now + std::time::Duration::from_millis(ms);
+        let mut wakes = DeadlineWakes::default();
+        // Tenant B's one session arms first, for a deadline far out.
+        let quiet = key(0xB, 0);
+        wakes.arm(at(10_000), &quiet);
+        // Tenant A: 64 sessions, each re-arming 200 times.
+        const CHURNING: usize = 64;
+        for round in 0..200_u64 {
+            for n in 0..CHURNING {
+                wakes.arm(at(20_000 + round), &key(0xA, n));
+            }
         }
-        assert!(!wakes.arm(at(1), key(usize::MAX)), "a full set refuses");
-        assert_eq!(wakes.len(), MAX_DEADLINE_WAKES);
+        assert_eq!(wakes.len(), CHURNING + 1, "one entry for each session");
+        assert_eq!(wakes.armed_for(&quiet), Some(at(10_000)));
+        assert_eq!(wakes.next_deadline(), Some(at(10_000)));
         assert_eq!(
-            wakes.next_deadline(),
-            Some(at(5)),
-            "and holds nothing for it"
+            wakes.take_due(at(10_000)),
+            [quiet],
+            "tenant B's wake is served at its own instant"
         );
-        assert_eq!(wakes.take_due(at(5)).len(), MAX_DEADLINE_WAKES);
+        // A fleet-sized arming keeps every session's wake.
+        const FLEET: usize = 5_000;
+        for n in 0..FLEET {
+            wakes.arm(at(30_000), &key(0xC, n));
+        }
+        assert_eq!(wakes.len(), CHURNING + FLEET);
+        assert_eq!(wakes.take_due(at(30_000)).len(), CHURNING + FLEET);
+        assert!(wakes.is_empty());
     }
 
     /// Task row E1-34.  While this relay's own device data route would

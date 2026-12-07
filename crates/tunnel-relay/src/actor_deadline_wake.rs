@@ -1,4 +1,4 @@
-//! One bounded wake for rotation deadlines that must not wait for the
+//! One wake per session for a rotation deadline that must not wait for the
 //! maintenance tick.
 //!
 //! The owner decides a rotation attempt whose candidate never attached only
@@ -13,21 +13,22 @@
 //! This is a latency aid, not a second deadline authority.  An entry only
 //! says "poll this session's attempt deadline at this instant"; the poll is
 //! the one the maintenance tick makes, the pure rotation clock decides, and a
-//! stale entry (the attempt ended, the session closed) polls to nothing.  The
-//! set is bounded: when it is full a new entry is dropped and that attempt is
-//! decided on the tick as before.
+//! stale entry (the attempt ended before its deadline) polls to nothing and
+//! leaves at its instant.
+//!
+//! # Bound
+//!
+//! A session holds at most one entry.  Arming a session again replaces its
+//! entry in place, and closing the session removes it, so the set never
+//! holds more entries than there are live sessions and nothing is ever
+//! refused or dropped: one session's churn, or another tenant's, cannot cost
+//! a session its wake.  The actor sleeps on the single earliest instant.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeSet, HashMap};
 
 use tokio::time::Instant;
 
 use super::SessionKey;
-
-/// Entries held at once.  An attempt has one handshake deadline and scheduled
-/// rotations in `Preparing` are capped far below this
-/// (`MAX_SCHEDULED_ROTATIONS_PREPARING`); the rest is headroom for
-/// connector-requested rotations.
-pub(super) const MAX_DEADLINE_WAKES: usize = 256;
 
 /// The wake is armed this long after the deadline, so the clock the poll
 /// reads has passed it when the wake fires.
@@ -35,46 +36,92 @@ pub(super) const WAKE_MARGIN: std::time::Duration = std::time::Duration::from_mi
 
 #[derive(Default)]
 pub(super) struct DeadlineWakes {
-    /// Ordered by wake instant; the sequence number keeps equal instants
-    /// distinct.
-    entries: BTreeMap<(Instant, u64), SessionKey>,
+    /// The one wake of each armed session, with the sequence number that
+    /// orders it among equal instants.
+    by_session: HashMap<SessionKey, (Instant, u64)>,
+    /// The same wakes by instant.  Holds exactly one element for each entry
+    /// of `by_session`.
+    order: BTreeSet<(Instant, u64, SessionKeyOrd)>,
     sequence: u64,
+}
+
+/// A [`SessionKey`] in a total order, for the ordered index only.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct SessionKeyOrd(uuid::Uuid, uuid::Uuid, String, u64);
+
+impl From<&SessionKey> for SessionKeyOrd {
+    fn from(key: &SessionKey) -> Self {
+        Self(
+            key.tenant_id,
+            key.device_id,
+            key.session_id.clone(),
+            key.epoch,
+        )
+    }
+}
+
+impl From<SessionKeyOrd> for SessionKey {
+    fn from(key: SessionKeyOrd) -> Self {
+        Self {
+            tenant_id: key.0,
+            device_id: key.1,
+            session_id: key.2,
+            epoch: key.3,
+        }
+    }
 }
 
 impl DeadlineWakes {
     pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.by_session.is_empty()
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.entries.len()
+        debug_assert_eq!(self.by_session.len(), self.order.len());
+        self.by_session.len()
+    }
+
+    /// The wake armed for `key`, if any.
+    #[cfg(test)]
+    pub(super) fn armed_for(&self, key: &SessionKey) -> Option<Instant> {
+        self.by_session.get(key).map(|(at, _)| *at)
     }
 
     /// The earliest wake.
     pub(super) fn next_deadline(&self) -> Option<Instant> {
-        self.entries.keys().next().map(|(at, _)| *at)
+        self.order.first().map(|(at, _, _)| *at)
     }
 
-    /// Ask for a poll of `key` at `at`.  Returns false, holding nothing, when
-    /// the set is full.
-    pub(super) fn arm(&mut self, at: Instant, key: SessionKey) -> bool {
-        if self.entries.len() >= MAX_DEADLINE_WAKES {
-            return false;
-        }
+    /// Ask for a poll of `key` at `at`, replacing the wake it already has.
+    pub(super) fn arm(&mut self, at: Instant, key: &SessionKey) {
+        self.remove(key);
         self.sequence = self.sequence.wrapping_add(1);
-        self.entries.insert((at, self.sequence), key);
-        true
+        self.by_session.insert(key.clone(), (at, self.sequence));
+        self.order.insert((at, self.sequence, key.into()));
     }
 
-    /// Remove and return every session whose wake is due at `now`.
+    /// Forget the wake of `key`: its session closed.
+    pub(super) fn remove(&mut self, key: &SessionKey) {
+        if let Some((at, sequence)) = self.by_session.remove(key) {
+            self.order.remove(&(at, sequence, key.into()));
+        }
+    }
+
+    /// Remove and return every session whose wake is due at `now`, earliest
+    /// first.
     pub(super) fn take_due(&mut self, now: Instant) -> Vec<SessionKey> {
         let mut due = Vec::new();
-        while let Some(entry) = self.entries.first_entry() {
-            if entry.key().0 > now {
+        while let Some(first) = self.order.first() {
+            if first.0 > now {
                 break;
             }
-            due.push(entry.remove());
+            let Some((_, _, key)) = self.order.pop_first() else {
+                break;
+            };
+            let key = SessionKey::from(key);
+            self.by_session.remove(&key);
+            due.push(key);
         }
         due
     }
