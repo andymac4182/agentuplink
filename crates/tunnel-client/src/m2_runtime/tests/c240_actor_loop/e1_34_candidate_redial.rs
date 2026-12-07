@@ -220,13 +220,14 @@ async fn an_open_is_admitted_mid_redial_and_an_abort_during_a_dial_joins_it() {
 
 /// The connector gives up first, through the real loop: the relay refuses
 /// before the upgrade and names a delay longer than the attempt, so the dial
-/// task reports the candidate failed after one request, with the ticket
-/// never presented.  The owner has seen no candidate and aborts only at its
+/// task reports the candidate failed after one request, which no relay
+/// upgraded.  The owner has seen no candidate and aborts only at its
 /// handshake deadline; an OPEN it forwards before then is admitted.
 ///
-/// Measured in `verify-m7-trust-expiry` (4 failures in 30 runs): the
-/// connector froze at the give-up and refused that OPEN `GOAWAY` "connector
-/// is draining", which the consumer saw as a close after its upgrade.
+/// Without this the connector froze at the give-up and refused that OPEN
+/// `GOAWAY` "connector is draining", which a consumer sees as a close after
+/// its upgrade (the failure `verify-m7-trust-expiry` reported, there from
+/// the connector's own handshake deadline).
 ///
 /// The owner's ROTATE_ABORT then settles the attempt as before.  That the
 /// give-up came first is evidenced by the abort finding no dial task to
@@ -240,10 +241,14 @@ async fn an_open_after_the_redial_gave_up_is_admitted_until_the_owner_aborts() {
     run(&[REFUSE_PAST_THE_ATTEMPT], false, async |fixture| {
         fixture.control.control(prepare(10_000)).await?;
         until("the refused dial", || dials(fixture) == 1).await?;
-        // The dial task gives up at once (the named delay does not fit) and
-        // its event reaches the session loop; nothing on the wire marks that,
-        // so allow it far longer than it takes.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The dial task gives up at once (the named delay does not fit).
+        // Wait until the session loop has handled its event: the candidate's
+        // closure is then held for the owner's ROTATE_ABORT.  The OPEN below
+        // is sent only after that, so it cannot be admitted mid-dial.
+        fixture
+            .probe
+            .wait(|state| state.candidate_closure_held)
+            .await?;
 
         let mut open = test_open(1);
         open.initial_send_window = WINDOW;
@@ -312,6 +317,41 @@ async fn an_open_after_the_redial_gave_up_is_admitted_until_the_owner_aborts() {
     })
     .await
     .expect("an OPEN after the redial gave up");
+}
+
+/// A rotation candidate's dials end at this connector's candidate handshake
+/// deadline, not at the PREPARE's `remaining_ms`, which is the overlap
+/// budget.  Past the handshake deadline both endpoints hold the attempt in
+/// `Aborting`, so nothing could use a socket opened then.
+///
+/// Measured in `verify-m7-trust-expiry`: with a 1 s handshake window and a
+/// 2 s overlap, a redial was still pending 150 ms after the connector's own
+/// handshake deadline.  Here the fixture's policy is the default (10 s
+/// handshake, 30 s overlap) and the PREPARE leaves 25 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotation_candidates_dial_budget_ends_at_the_handshake_deadline() {
+    const REFUSE_PAST_THE_ATTEMPT: Step = Step::Refuse {
+        status: 503,
+        retry_after_seconds: Some(30),
+    };
+    run(&[REFUSE_PAST_THE_ATTEMPT], false, async |fixture| {
+        fixture.control.control(prepare(25_000)).await?;
+        until("the refused dial", || dials(fixture) == 1).await?;
+        let budgets = fixture.probe.evidence.borrow().dial_budgets.clone();
+        let handshake =
+            Duration::from_millis(tunnel_protocol::rotation::DEFAULT_HANDSHAKE_TIMEOUT_MS);
+        require!(
+            budgets.len() == 1
+                && budgets[0] <= handshake
+                && budgets[0] > handshake - Duration::from_secs(1),
+            "the dial budget is {budgets:?}, not the {handshake:?} handshake window"
+        );
+        fixture.control.control(abort()).await?;
+        aborted_reply(fixture).await?;
+        Ok(())
+    })
+    .await
+    .expect("a rotation candidate's dial budget");
 }
 
 /// ROTATE_ABORT while the redial is waiting out a named delay: the wait is

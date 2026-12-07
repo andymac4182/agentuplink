@@ -4003,13 +4003,18 @@ struct DeviceSession {
 /// A cluster relay's device routes fail closed while its peer runtime is not
 /// ready: the data upgrade is answered `503 CLUSTER_UNREADY` before any
 /// ticket is read.  A scheduled rotation started in that state cannot
-/// succeed.  The connector's candidate dial is refused by this same relay,
-/// the connector freezes admission and old writes to await the owner's
-/// decision (docs/protocol.md, "Abort, deadline and loss during handover"),
-/// and the owner, which never saw a candidate, decides only at the candidate
-/// handshake deadline.  Until then every OPEN it forwards is refused `GOAWAY`
-/// by the connector and answered `503 DEVICE_REJECTED`, also after the
-/// cluster is ready again.  Measured in `verify-m8-acp-cluster`: 3 of 40 runs.
+/// succeed if its candidate lands here: the dial is refused by this same
+/// relay, and the owner, which never saw a candidate, decides only at the
+/// candidate handshake deadline.  Before E1-34 the connector froze admission
+/// and old writes at that first refusal, so until the owner's decision every
+/// OPEN it forwarded was refused `GOAWAY` and answered `503
+/// DEVICE_REJECTED`, also after the cluster was ready again (measured in
+/// `verify-m8-acp-cluster`: 3 of 40 runs).  The connector now redials such
+/// a refusal and keeps admitting, also once the redials give up; it freezes
+/// only from the owner's ROTATE_ABORT to the final ROTATE_ABORTED, or at its
+/// own handshake deadline if that ABORT has not arrived, which is why the
+/// ABORT leaves at the deadline and not at the next maintenance tick
+/// ([`deadline_wake`]; docs/protocol.md, "Scheduled handover").
 ///
 /// The actor holds no peer runtime, so the listener that owns one installs
 /// this reader once at startup.  It must be cheap and must not block: it is

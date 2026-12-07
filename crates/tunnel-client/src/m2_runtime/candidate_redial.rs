@@ -153,14 +153,19 @@ pub(super) fn redial_budget(attempt_budget: Duration) -> Duration {
 /// Why a candidate dial produced no socket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DialFailure {
-    /// Every dial was answered `429` or `503` before the upgrade and there
-    /// was no room for another.  The ticket was never presented and nothing
-    /// attached anywhere, so the owner cannot hold a candidate for this
-    /// attempt: the old carrier is still the only one.
+    /// Every dial was answered `429` or `503` to the upgrade request itself
+    /// and there was no room for another.  Every request carried the ticket
+    /// (`Authorization: Bearer`), but a relay gives each of those answers
+    /// before it reads or redeems one: the cluster-readiness gate, device
+    /// authentication and the socket limit of its data route all answer
+    /// first, and the ticket is redeemed only after the `101`
+    /// (`tunnel-relay`, `http::data`).  So no relay attached a candidate,
+    /// the owner cannot hold one for this attempt, and the old carrier is
+    /// still the only one.
     RefusedBeforeUpgrade,
     /// Anything else: a failure that is not such a refusal, a dial that
-    /// outran its bound, or cancellation.  The ticket may have been
-    /// presented.
+    /// outran its bound, or cancellation.  A relay may have upgraded the
+    /// socket and redeemed the ticket.
     Lost,
 }
 

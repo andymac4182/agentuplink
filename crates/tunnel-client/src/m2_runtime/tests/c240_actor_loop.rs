@@ -52,6 +52,9 @@ struct Observation {
     pending_terminals: usize,
     recovery: bool,
     expired: u64,
+    /// A candidate's closure is held for the owner's ROTATE_ABORT: the
+    /// candidate was given up and its dial task has ended.
+    candidate_closure_held: bool,
 }
 
 #[derive(Default)]
@@ -64,6 +67,8 @@ struct Evidence {
     task_joins: Vec<bool>,
     carrier_closes: Vec<(String, bool)>,
     dial_joins: Vec<bool>,
+    /// The budget each candidate dial task was started with.
+    dial_budgets: Vec<Duration>,
     control_join: Option<bool>,
     stopping_at: Option<Instant>,
     closed_at: Option<Instant>,
@@ -125,6 +130,7 @@ pub(in crate::m2_runtime) fn observe(actor: &M2Actor, rejected: Option<usize>) {
                 .count(),
             recovery: actor.recovery_requested || actor.recovery.is_some(),
             expired: actor.auth_expired_streams,
+            candidate_closure_held: actor.pending_candidate_close.is_some(),
         };
         note(|evidence| {
             evidence
@@ -159,6 +165,9 @@ pub(in crate::m2_runtime) fn carrier_closed(id: &str, ok: bool) {
 }
 pub(in crate::m2_runtime) fn dial_joined(ok: bool) {
     note(|e| e.dial_joins.push(ok));
+}
+pub(in crate::m2_runtime) fn dial_budget(budget: Duration) {
+    note(|e| e.dial_budgets.push(budget));
 }
 pub(in crate::m2_runtime) fn control_joined(ok: bool) {
     note(|e| e.control_join = Some(ok));
