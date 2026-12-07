@@ -2986,8 +2986,10 @@ async fn data(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     // Every refusal this handler returns, here and below, is given before
-    // the attachment ticket is read from the request, and the ticket is
-    // redeemed only inside `on_upgrade`, after the `101`.  The connector
+    // the attachment ticket is redeemed: the ticket is only parsed from the
+    // `Authorization` header (after the readiness gate and device
+    // authentication, before the socket limit) and nothing is done with it
+    // until `on_upgrade`, after the `101`.  The connector
     // relies on that (task row E1-34, `tunnel-client`
     // `candidate_redial::DialFailure::RefusedBeforeUpgrade`): it redials a
     // candidate answered `429` or `503` with the same ticket, and keeps
@@ -3028,8 +3030,8 @@ async fn data(
             "not_dispatched",
         );
     }
-    // `429 SOCKET_LIMIT`: the ticket has been read from the header above
-    // but not redeemed (see the note at the top of this handler).
+    // `429 SOCKET_LIMIT`: the ticket has been parsed from the header above
+    // and not redeemed (see the note at the top of this handler).
     let admission = match DeviceSocketAdmission::reserve(&state, authentication) {
         Ok(admission) => admission,
         Err(response) => return *response,

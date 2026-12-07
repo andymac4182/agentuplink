@@ -25,15 +25,19 @@
 //! A redial is only worth making while the attempt it belongs to can still
 //! succeed, and the connector knows two limits on that:
 //!
-//! * the attempt's own deadline, from the `ROTATE_PREPARE` (`remaining_ms`,
-//!   and for a recovery candidate the episode deadline as well); and
+//! * the attempt's dial budget, which the caller passes: for a recovery
+//!   candidate the `remaining_ms` of its `ROTATE_PREPARE` bounded by the
+//!   episode deadline, and for a rotation candidate the sooner of that
+//!   `remaining_ms` (the overlap budget) and this connector's own candidate
+//!   handshake deadline, past which both endpoints hold the attempt in
+//!   `Aborting`; and
 //! * the ticket's lifetime,
 //!   [`tunnel_protocol::rotation::ATTACHMENT_TICKET_TTL_MS`], measured from
 //!   that `ROTATE_PREPARE`.
 //!
-//! The redial budget is the sooner of the two.  The first dial keeps the
-//! whole attempt deadline, as it always had; every later dial, and every
-//! wait, must end inside the redial budget.  One attempt makes at most
+//! The redial budget is the sooner of the two.  The first dial may take the
+//! whole dial budget; every later dial, and every wait, must end inside the
+//! redial budget.  One attempt makes at most
 //! `1 + MAX_REDIALS` dials, so a recovery episode of
 //! [`tunnel_protocol::rotation::MAX_RECOVERY_ATTEMPTS`] attempts makes at
 //! most `3 * 13 = 39`.
@@ -162,6 +166,12 @@ pub(super) enum DialFailure {
     /// (`tunnel-relay`, `http::data`).  So no relay attached a candidate,
     /// the owner cannot hold one for this attempt, and the old carrier is
     /// still the only one.
+    ///
+    /// That premise is about the relay's own data route.  A proxy between
+    /// the connector and the relay that answers `429` or `503` itself is
+    /// outside it: nothing here establishes that such an intermediary only
+    /// answers before the relay has upgraded (open question for the Fly
+    /// edge, docs/protocol.md "Scheduled handover").
     RefusedBeforeUpgrade,
     /// Anything else: a failure that is not such a refusal, a dial that
     /// outran its bound, or cancellation.  A relay may have upgraded the
@@ -252,6 +262,7 @@ mod tests {
         assert_eq!(max_dials(MIN_DIAL), 1);
         assert_eq!(max_dials(Duration::from_millis(300)), 2);
         assert_eq!(max_dials(Duration::from_secs(2)), 7);
+        assert_eq!(max_dials(Duration::from_secs(1)), 5);
         assert_eq!(max_dials(Duration::from_millis(1_999)), 6);
         assert_eq!(max_dials(Duration::from_secs(10)), 1 + MAX_REDIALS);
         // The ticket's lifetime caps the budget, so a longer deadline adds none.
