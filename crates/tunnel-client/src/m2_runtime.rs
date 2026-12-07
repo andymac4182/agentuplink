@@ -3313,6 +3313,7 @@ impl M2Actor {
             ControlMessage::DataReady(ready) => {
                 !self.is_recovery_rotation_message(message)
                     && !self.is_released_recovery_candidate_ready(ready)
+                    && !self.is_closed_rotation_candidate_ready(ready)
             }
             _ => true,
         }
@@ -3332,6 +3333,32 @@ impl M2Actor {
             && self
                 .closed_for_recovery
                 .contains_key(ready.connection_id.as_str())
+    }
+
+    /// A DATA_READY naming the rotation candidate this attempt has already
+    /// closed and is holding for the owner's ROTATE_ABORT.  A relay queues a
+    /// candidate's DATA_READY on the control socket before it attaches the
+    /// candidate, so a candidate that attached and was then lost has its
+    /// readiness in flight on another socket, and the loss can be observed
+    /// first: by `poll_unattached_candidate`, or by a dial that failed after
+    /// a relay redeemed its ticket.  The readiness is then late, not
+    /// foreign.  It must name the held closure's generation and connection
+    /// and answer this attempt's ROTATE_PREPARE; nothing is remembered for
+    /// it beyond the closure and the PREPARE ID the attempt already holds,
+    /// and both go when the attempt ends.
+    fn is_closed_rotation_candidate_ready(&self, ready: &DataReady) -> bool {
+        self.pending_candidate.is_none()
+            && ready.session_id == self.session.session_id
+            && ready.epoch == self.session.epoch
+            && self
+                .pending_candidate_close
+                .as_ref()
+                .is_some_and(|(attempt, _)| {
+                    ready.generation == attempt.new_generation
+                        && ready.connection_id == attempt.new_connection_id
+                        && self.rotation.status().attempt.as_ref() == Some(attempt)
+                })
+            && self.rotation_prepare_message_id.as_deref() == Some(ready.reply_to.as_str())
     }
 
     fn is_recovery_rotation_message(&self, message: &ControlMessage) -> bool {
@@ -8331,7 +8358,9 @@ impl M2Actor {
             // violation; the initial DATA_READY is consumed before the actor
             // starts and a stale readiness must not attach an untracked
             // socket.
-            if self.is_released_recovery_candidate_ready(&ready) {
+            if self.is_released_recovery_candidate_ready(&ready)
+                || self.is_closed_rotation_candidate_ready(&ready)
+            {
                 return Ok(());
             }
             return Err(ClientError::Protocol("unexpected DATA_READY".to_owned()));

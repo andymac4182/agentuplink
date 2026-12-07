@@ -184,6 +184,72 @@ async fn a_close_after_the_upgrade_is_noticed_and_reported_before_the_deadline()
     .expect("a close after the upgrade is reported");
 }
 
+/// The owner's readiness for the candidate this attempt already closed.
+fn ready_for(connection_id: &str) -> ControlMessage {
+    ControlMessage::DataReady(DataReady::new(
+        "c240-ready",
+        "c240-prepare",
+        "session",
+        1,
+        2,
+        connection_id,
+    ))
+}
+
+/// A relay queues a candidate's DATA_READY on the control socket before it
+/// attaches the candidate, so a candidate that attached and then closed has
+/// a DATA_READY in flight on another socket.  A connector that polls the
+/// candidate can see the close first; the readiness is then late, not
+/// foreign, and must not end the session (review of #313).  The attempt
+/// still ends by the owner's ROTATE_ABORT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_data_ready_that_arrives_after_the_close_was_seen_is_late_not_foreign() {
+    run(&[Step::CloseAfterUpgrade], false, true, async |fixture| {
+        fixture.control.control(prepare(10_000)).await?;
+        the_one_report(fixture, "closed").await?;
+        fixture.probe.wait(|state| state.frozen).await?;
+        fixture.control.control(ready_for("c240-candidate")).await?;
+        fixture.control.barrier(b"e1-41-after-late-ready").await?;
+        require!(
+            fixture
+                .actor
+                .as_ref()
+                .is_some_and(|actor| !actor.is_finished()),
+            "a late DATA_READY for the closed candidate ended the session"
+        );
+        owner_aborts(fixture).await
+    })
+    .await
+    .expect("a late DATA_READY for the closed candidate is ignored");
+}
+
+/// Only the closed candidate's own readiness is late.  One naming any other
+/// connection while the closure is held is still a protocol violation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_data_ready_for_another_connection_is_still_refused_after_the_close() {
+    let outcome = run(&[Step::CloseAfterUpgrade], false, true, async |fixture| {
+        fixture.control.control(prepare(10_000)).await?;
+        the_one_report(fixture, "closed").await?;
+        fixture.probe.wait(|state| state.frozen).await?;
+        fixture.control.control(ready_for("c240-other")).await?;
+        let actor = fixture.actor.as_mut().ok_or("no actor")?;
+        let ended = timeout(Duration::from_secs(5), async {
+            while !actor.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        require!(
+            ended.is_ok(),
+            "a foreign DATA_READY did not end the session"
+        );
+        Ok(())
+    })
+    .await;
+    let error = outcome.expect_err("the session ends with a protocol error");
+    assert!(error.contains("DATA_READY"), "{error}");
+}
+
 /// The other direction of an upgrade: an owner whose WELCOME does not list
 /// the feature (every relay built before it) is sent nothing.  Such an owner
 /// cannot decode the message and ends the control socket on it
