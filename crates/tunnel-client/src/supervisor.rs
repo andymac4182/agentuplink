@@ -230,13 +230,25 @@ const STOP_CHANNEL_REQUESTS: usize = 2;
 /// stop it.
 #[derive(Debug)]
 pub struct StopChannel {
-    requests: Option<tokio::sync::mpsc::Receiver<()>>,
+    requests: Option<tokio::sync::mpsc::Receiver<Ask>>,
+    /// The second request of a [`StopHandle::abandon`] whose first has been
+    /// yielded: the next `recv` returns it without waiting.
+    owed: bool,
+}
+
+/// What a [`StopHandle`] sends.
+#[derive(Clone, Copy, Debug)]
+enum Ask {
+    /// One stop request.
+    Stop,
+    /// Two: the stop and the request that abandons it.
+    Abandon,
 }
 
 /// The sending half of a [`StopChannel`]. Cheap to clone.
 #[derive(Clone, Debug)]
 pub struct StopHandle {
-    requests: tokio::sync::mpsc::Sender<()>,
+    requests: tokio::sync::mpsc::Sender<Ask>,
 }
 
 impl StopChannel {
@@ -248,6 +260,7 @@ impl StopChannel {
             StopHandle { requests: sender },
             Self {
                 requests: Some(receiver),
+                owed: false,
             },
         )
     }
@@ -257,18 +270,40 @@ impl StopHandle {
     /// Ask the supervisor to stop. Never blocks; a request beyond the two
     /// that can matter is dropped, since it could change nothing.
     pub fn request(&self) {
-        let _ = self.requests.try_send(());
+        let _ = self.requests.try_send(Ask::Stop);
+    }
+
+    /// Ask the supervisor to stop without waiting for what an orderly stop
+    /// waits for: the request that starts the stop and the one that
+    /// abandons it, as **one** message. Never blocks.
+    ///
+    /// Two [`request`](Self::request) calls are not the same thing. The
+    /// supervisor runs on another thread: between the two it can take the
+    /// first, find nothing left to wait for -- a cancelled connect attempt
+    /// unwinds at once -- and end in order, before the second exists (task
+    /// row E1-65). After a `request` already made, call `request` again:
+    /// that one is the second.
+    pub fn abandon(&self) {
+        // Full means two requests are already waiting, which abandon too.
+        let _ = self.requests.try_send(Ask::Abandon);
     }
 }
 
 impl StopSource for StopChannel {
     async fn recv(&mut self) -> Result<StopRequest, SupervisorError> {
+        if std::mem::take(&mut self.owed) {
+            return Ok(StopRequest::Embedder);
+        }
         match self.requests.as_mut() {
             Some(requests) => {
-                // `mpsc::recv` is cancel-safe. `None` is every handle
-                // dropped: one request, after which there are no more.
-                if requests.recv().await.is_none() {
-                    self.requests = None;
+                // `mpsc::recv` is cancel-safe, and nothing is awaited after
+                // it: `owed` is set in the poll that returns. `None` is
+                // every handle dropped: one request, after which there are
+                // no more.
+                match requests.recv().await {
+                    Some(Ask::Stop) => {}
+                    Some(Ask::Abandon) => self.owed = true,
+                    None => self.requests = None,
                 }
                 Ok(StopRequest::Embedder)
             }
@@ -2671,6 +2706,53 @@ fn closed_session_error(reason: String, stop_result: Result<(), ClientError>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// E1-65: `abandon()` is both requests in one message, so no schedule
+    /// of the supervisor's thread can see the first without the second.
+    #[tokio::test]
+    async fn abandon_is_two_stop_requests_in_one_message() {
+        use futures_util::FutureExt as _;
+
+        let (handle, mut source) = StopChannel::new();
+        assert!(source.recv().now_or_never().is_none(), "nothing asked yet");
+        handle.abandon();
+        assert!(source.recv().now_or_never().is_some(), "the stop");
+        assert!(
+            source.recv().now_or_never().is_some(),
+            "the request that abandons it, with no second send"
+        );
+        assert!(source.recv().now_or_never().is_none(), "and no third");
+
+        // A dropped `recv` loses nothing: the owed request is still there.
+        handle.abandon();
+        drop(source.recv());
+        assert!(source.recv().now_or_never().is_some());
+        assert!(source.recv().now_or_never().is_some());
+        assert!(source.recv().now_or_never().is_none());
+
+        // `request()` is still exactly one, and after it one more is the
+        // second.
+        handle.request();
+        assert!(source.recv().now_or_never().is_some());
+        assert!(source.recv().now_or_never().is_none());
+        handle.request();
+        assert!(source.recv().now_or_never().is_some());
+        assert!(source.recv().now_or_never().is_none());
+
+        // An ordered stop already waiting, then an abandon: three requests,
+        // of which the supervisor needs two.
+        handle.request();
+        handle.abandon();
+        for _ in 0..3 {
+            assert!(source.recv().now_or_never().is_some());
+        }
+        assert!(source.recv().now_or_never().is_none());
+
+        // Every handle dropped is one request, once.
+        drop(handle);
+        assert!(source.recv().now_or_never().is_some());
+        assert!(source.recv().now_or_never().is_none());
+    }
 
     fn snapshot_of(phase: &str) -> Box<crate::supervisor_ipc::SessionStatus> {
         Box::new(crate::supervisor_ipc::SessionStatus {

@@ -289,6 +289,13 @@ async fn run_scenario(
         Some("ok"),
         "{scenario}: the scenario did not reach its end\nstdout:\n{stdout}"
     );
+    // A panic in one of the addon's tasks is caught by its runtime: the
+    // scenario can still exit 0 and print `ok` (task row E1-64).  No
+    // scenario here expects one, so a panic message on stderr fails it.
+    assert!(
+        !stderr.contains("panicked at"),
+        "{scenario}: a native task panicked\nstderr:\n{stderr}"
+    );
     stdout
 }
 

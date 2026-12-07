@@ -765,6 +765,54 @@ async fn a_stop_request_during_a_connect_attempt_ends_as_the_host_selected() {
     deployment.running.shutdown().await.expect("relay shutdown");
 }
 
+/// Case 4b (E1-65): `abandon()` during a connect attempt ends `CANCELLED`
+/// with no `stopped` event, even for a host whose single stop request is an
+/// ordered stop.  It is one message, so it does not depend on the second of
+/// two requests arriving before the supervisor has finished with the first:
+/// case 4 shows the supervisor ends in order as soon as it has the first.
+#[tokio::test]
+async fn abandon_during_a_connect_attempt_ends_cancelled() {
+    let deployment = deploy(&["localhost"]).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let (stop, source) = embedder_stop();
+    let options = offline_options(&deployment, port, 100, OfflineStop::Ordered);
+    let mut embedded = Embedded::start(options, source).await;
+    embedded
+        .status_where(|status| status.state == "connecting")
+        .await;
+    // Long enough for the attempt to be inside the handshake.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    stop.abandon();
+    let (result, seen) = embedded.join().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "abandoning is prompt: {:?}",
+        started.elapsed()
+    );
+    let error = result.expect_err("an abandoned connect attempt is not an ordered stop");
+    assert_eq!(error.cause, Cause::Cancelled, "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("the cancelled connect attempt to unwind"),
+        "{}",
+        error.message
+    );
+    assert_eq!(seen, Vec::<Seen>::new(), "no stopped event");
+
+    silent.abort();
+    deployment.running.shutdown().await.expect("relay shutdown");
+}
+
 /// Case 5: a stop request during the wait to reconnect -- nothing listens,
 /// so the first attempt is refused and the supervisor backs off for a
 /// minute.  The same two endings as case 4.
