@@ -23,7 +23,6 @@ use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
 use redis::{ConnectionAddr, IntoConnectionInfo};
-use rsa::{RsaPublicKey, pkcs8::DecodePublicKey, traits::PublicKeyParts};
 use serde::Deserialize;
 use tempfile::TempDir;
 use tokio::{
@@ -401,13 +400,11 @@ pub(crate) fn toml_path(path: &Path) -> String {
 }
 
 pub(crate) fn jwks_json(oidc: &OidcFixture) -> Result<String> {
-    let public_key = RsaPublicKey::from_public_key_pem(oidc.public_key_pem())
-        .map_err(|error| HarnessError::Pki(format!("reading OIDC public key: {error}")))?;
     Ok(format!(
         "{{\"keys\":[{{\"kid\":{},\"kty\":\"RSA\",\"alg\":\"RS256\",\"n\":{},\"e\":{}}}]}}",
         serde_json::to_string(&oidc.key_id)?,
-        serde_json::to_string(&base64_url(&public_key.n().to_bytes_be()))?,
-        serde_json::to_string(&base64_url(&public_key.e().to_bytes_be()))?,
+        serde_json::to_string(&base64_url(oidc.public_modulus()))?,
+        serde_json::to_string(&base64_url(oidc.public_exponent()))?,
     ))
 }
 
