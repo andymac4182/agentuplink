@@ -51,11 +51,6 @@ use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
-use rsa::{
-    RsaPrivateKey,
-    pkcs8::{EncodePrivateKey, LineEnding},
-    traits::PublicKeyParts,
-};
 use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
@@ -78,7 +73,7 @@ use tunnel_protocol::device_proof::{
 };
 use tunnel_test_harness::{
     ClusterFixture, DeviceFixture, FixturePki, FixtureTopology, ManagedProcess, OidcFixture,
-    ProcessSpec,
+    ProcessSpec, RsaFixtureKey,
     node_addon::{install_client_addon_package, install_relay_addon_package},
 };
 use tunnel_transport::{load_server_config_from_pem, sign_key_proof};
@@ -1169,21 +1164,14 @@ async fn deploy(
     // The host application's own signing key: consumer tokens are minted by
     // Node, and the relays trust only its public half.
     let oidc = OidcFixture::new("https://host-app.e1.invalid", "agent-tunnel").map_err(text)?;
-    let jwt_key =
-        RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).map_err(|error| error.to_string())?;
-    let jwt_key_path = write(
-        "host-jwt-key.pem",
-        jwt_key
-            .to_pkcs8_pem(LineEnding::LF)
-            .map_err(|error| error.to_string())?
-            .as_bytes(),
-    )?;
+    let jwt_key = RsaFixtureKey::generate().map_err(text)?;
+    let jwt_key_path = write("host-jwt-key.pem", jwt_key.private_key_pem.as_bytes())?;
     let jwt_kid = "host-app-1";
     let jwks = write(
         "jwks.json",
         json!({"keys": [{"kid": jwt_kid, "kty": "RSA", "alg": "RS256",
-            "n": base64_url(&jwt_key.n().to_bytes_be()),
-            "e": base64_url(&jwt_key.e().to_bytes_be())}]})
+            "n": base64_url(&jwt_key.modulus),
+            "e": base64_url(&jwt_key.exponent)}]})
         .to_string()
         .as_bytes(),
     )?;

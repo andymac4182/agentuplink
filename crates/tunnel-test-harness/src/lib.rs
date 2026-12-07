@@ -95,7 +95,7 @@ pub use fixture::{
 };
 #[cfg(unix)]
 pub use harness::{Harness, HarnessOptions, MCP_GATE_SERVICES, McpServiceFixture, RunningHarness};
-pub use oidc::{OidcClaims, OidcFixture, OidcTokenOptions};
+pub use oidc::{OidcClaims, OidcFixture, OidcTokenOptions, RsaFixtureKey};
 pub use pki::{
     CertificateAuthority, CertificateMaterial, CertificateProfile, CertificateRole, FixturePki,
     Validity,
