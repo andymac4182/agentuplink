@@ -452,6 +452,35 @@ struct AcceptContext {
     stats: Arc<StatsInner>,
     connections: watch::Sender<ConnectionView>,
     global_pause: GlobalPauseControls,
+    refuse: Arc<RefuseGate>,
+}
+
+/// Refusals armed for connections that have not arrived yet.
+///
+/// Kept apart from [`StatsInner`]: a refused connection is dropped before it
+/// is given an identity, so it never appears as accepted, active or completed.
+#[derive(Default)]
+struct RefuseGate {
+    /// Connections still to refuse.
+    pending: AtomicU64,
+    /// Connections refused so far.
+    refused: AtomicU64,
+}
+
+impl RefuseGate {
+    /// Consume one armed refusal, if any.
+    fn take(&self) -> bool {
+        let took = self
+            .pending
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pending| {
+                pending.checked_sub(1)
+            })
+            .is_ok();
+        if took {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+        }
+        took
+    }
 }
 
 /// A TCP proxy that leaves TLS opaque and can inject bounded transport faults.
@@ -485,6 +514,8 @@ impl TcpProxy {
         let global_pause = GlobalPauseControls::default();
         let accept_stats = Arc::clone(&stats);
         let accept_global_pause = global_pause.clone();
+        let refuse = Arc::new(RefuseGate::default());
+        let accept_refuse = Arc::clone(&refuse);
         let accept_faults = config.fault_script.clone();
         let read_buffer_bytes = config.read_buffer_bytes;
         let target_receive_buffer_bytes = config.target_receive_buffer_bytes;
@@ -500,6 +531,7 @@ impl TcpProxy {
                     stats: accept_stats,
                     connections: publish_connections,
                     global_pause: accept_global_pause,
+                    refuse: accept_refuse,
                 },
                 accept_shutdown,
                 command_rx,
@@ -511,6 +543,7 @@ impl TcpProxy {
             target_addr,
             stats,
             connections,
+            refuse,
             shutdown_tx,
             command_tx,
             accept_task: Some(accept_task),
@@ -523,6 +556,7 @@ pub struct ProxyHandle {
     target_addr: SocketAddr,
     stats: Arc<StatsInner>,
     connections: watch::Receiver<ConnectionView>,
+    refuse: Arc<RefuseGate>,
     shutdown_tx: broadcast::Sender<()>,
     command_tx: mpsc::Sender<ProxyCommand>,
     accept_task: Option<JoinHandle<()>>,
@@ -549,6 +583,24 @@ impl ProxyHandle {
 
     pub fn stats(&self) -> ProxyStats {
         ProxyStats::snapshot(&self.stats)
+    }
+
+    /// Drop the next `count` connections as they arrive, before any byte is
+    /// forwarded and before the target is dialled.  The peer sees a transport
+    /// failure during its handshake; the target never learns of the attempt.
+    /// A refused connection is not counted in [`ProxyStats`].
+    pub fn refuse_next(&self, count: u64) {
+        self.refuse.pending.fetch_add(count, Ordering::SeqCst);
+    }
+
+    /// Withdraw refusals that have not been used; returns how many there were.
+    pub fn cancel_refusals(&self) -> u64 {
+        self.refuse.pending.swap(0, Ordering::SeqCst)
+    }
+
+    /// Connections refused so far by [`Self::refuse_next`].
+    pub fn refused(&self) -> u64 {
+        self.refuse.refused.load(Ordering::SeqCst)
     }
 
     /// Return a bounded diagnostic snapshot suitable for status endpoints.
@@ -739,6 +791,7 @@ async fn accept_loop(
         stats,
         connections: view,
         global_pause,
+        refuse,
     } = context;
     let mut connections: JoinSet<ConnectionOutcome> = JoinSet::new();
     let mut routes = HashMap::new();
@@ -768,6 +821,10 @@ async fn accept_loop(
                 continue;
             }
         };
+        if refuse.take() {
+            drop(client);
+            continue;
+        }
         let connection_stats = Arc::clone(&stats);
         let connection_faults = faults.clone();
         let connection_id = record_accept(&stats, &view, source_addr);
@@ -1676,6 +1733,47 @@ mod tests {
         assert_eq!(stats.accepted, 1);
         assert!(stats.bytes_client_to_target >= 5);
         assert!(stats.bytes_target_to_client >= 5);
+        proxy.shutdown().await.expect("shutdown");
+    }
+
+    /// Task row E1-41: an armed refusal drops exactly that many arriving
+    /// connections without dialling the target or counting them, and the
+    /// next connection is forwarded as usual.
+    #[tokio::test]
+    async fn an_armed_refusal_drops_only_the_next_connection_and_never_reaches_the_target() {
+        let target = TcpListener::bind(("127.0.0.1", 0)).await.expect("target");
+        let target_addr = target.local_addr().expect("target addr");
+        let target_task = tokio::spawn(spawn_echo_target(target, 1));
+        let proxy = TcpProxy::bind(target_addr, ProxyConfig::default())
+            .await
+            .expect("proxy");
+        proxy.refuse_next(1);
+        let mut refused = tokio::net::TcpStream::connect(proxy.local_addr())
+            .await
+            .expect("refused client connects at the TCP layer");
+        let mut byte = [0_u8; 1];
+        let read = timeout(Duration::from_secs(5), refused.read(&mut byte))
+            .await
+            .expect("the refused connection is closed promptly");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+        assert_eq!(proxy.refused(), 1);
+        assert_eq!(proxy.stats().accepted, 0);
+
+        let mut client = tokio::net::TcpStream::connect(proxy.local_addr())
+            .await
+            .expect("client");
+        client.write_all(b"ok").await.expect("client write");
+        let mut response = [0_u8; 2];
+        client.read_exact(&mut response).await.expect("client read");
+        assert_eq!(&response, b"ok");
+        assert_eq!(proxy.refused(), 1);
+        assert_eq!(proxy.stats().accepted, 1);
+        client.shutdown().await.expect("client shutdown");
+        target_task.await.expect("target task");
+
+        proxy.refuse_next(2);
+        assert_eq!(proxy.cancel_refusals(), 2);
+        assert_eq!(proxy.cancel_refusals(), 0);
         proxy.shutdown().await.expect("shutdown");
     }
 
