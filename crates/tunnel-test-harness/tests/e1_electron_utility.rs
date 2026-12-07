@@ -127,6 +127,14 @@ const SCENARIO_BOUND: Duration = Duration::from_secs(120);
 /// seconds.
 const ORPHAN_BOUND: Duration = Duration::from_secs(20);
 const CANARY: &str = "e1-15-electron-canary:";
+/// What a Rust panic prints.  The addon's runtime catches a panic in one of
+/// its tasks, so a scenario can pass over one (task rows E1-64, E1-66).
+const PANIC_MARKER: &str = "panicked at";
+/// The most panic lines kept for the failure message; later ones are dropped.
+const PANIC_LINES: usize = 16;
+/// How long the output readers get to reach the end of Electron's streams
+/// once it has exited.
+const READER_BOUND: Duration = Duration::from_secs(5);
 const PREFIX: &str = "/tunnel";
 
 fn host_directory() -> PathBuf {
@@ -614,6 +622,10 @@ struct Electron {
     seen: Vec<Value>,
     /// The tasks that hold the read ends of Electron's stdout and stderr.
     readers: Vec<tokio::task::JoinHandle<()>>,
+    /// Lines of either stream that carry [`PANIC_MARKER`].  The utility
+    /// process's stderr arrives on the main process's stdout, as
+    /// `utility_output` lines, so both readers look.
+    panics: mpsc::Receiver<String>,
     started: Instant,
 }
 
@@ -783,9 +795,14 @@ impl Electron {
         let stdout = child.stdout.take().expect("stdout");
         let stderr = child.stderr.take().expect("stderr");
         let (sender, lines) = mpsc::unbounded_channel();
+        let (panic_sender, panics) = mpsc::channel(PANIC_LINES);
+        let stdout_panics = panic_sender.clone();
         let output = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
+                if line.contains(PANIC_MARKER) {
+                    let _ = stdout_panics.try_send(format!("stdout: {line}"));
+                }
                 // Chromium may print lines of its own; only ours are JSON.
                 let value = serde_json::from_str(&line)
                     .unwrap_or_else(|_| serde_json::json!({"type": "main_output", "line": line}));
@@ -798,6 +815,9 @@ impl Electron {
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 eprintln!("[electron stderr] {line}");
+                if line.contains(PANIC_MARKER) {
+                    let _ = panic_sender.try_send(format!("stderr: {line}"));
+                }
             }
         });
         Self {
@@ -809,6 +829,7 @@ impl Electron {
             lines,
             seen: Vec::new(),
             readers: vec![output, errors],
+            panics,
             started: Instant::now(),
         }
     }
@@ -852,6 +873,29 @@ impl Electron {
             })
             .await;
         line["message"]["event"].clone()
+    }
+
+    /// Fail if any process of this run printed a native panic.  No scenario
+    /// here expects one.  Called once the main process has exited: the
+    /// readers are given [`READER_BOUND`] to reach the end of its streams, so
+    /// a panic printed during the stop is seen too.  After [`Self::die`] the
+    /// readers are gone and only what was printed before it is covered.
+    async fn assert_no_native_panic(&mut self, label: &str) {
+        for mut reader in self.readers.drain(..) {
+            if timeout(READER_BOUND, &mut reader).await.is_err() {
+                reader.abort();
+                let _ = reader.await;
+            }
+        }
+        let mut found = Vec::new();
+        while let Ok(line) = self.panics.try_recv() {
+            found.push(line);
+        }
+        assert!(
+            found.is_empty(),
+            "{label}: a native panic was printed:\n{}",
+            found.join("\n")
+        );
     }
 
     /// Close the driver's side of the channel, as the death of this
@@ -1071,6 +1115,7 @@ async fn scenario(
         .expect("the second instance exits in time")
         .expect("the second instance's exit status");
     assert_eq!(refused.code(), Some(7), "the second instance: {refused:?}");
+    second.assert_no_native_panic("the second instance").await;
     assert!(
         !second
             .seen
@@ -1159,6 +1204,7 @@ async fn scenario(
         .expect("Electron exits in time")
         .expect("Electron's exit status");
     assert_eq!(status.code(), Some(0), "Electron's exit status: {status:?}");
+    electron.assert_no_native_panic("Electron").await;
 
     // Nothing is left: not the utility process; no helper of this run (each
     // carries the run's user-data directory on its command line); none of
@@ -1299,6 +1345,7 @@ async fn commands_before_start_find_no_client_and_do_not_fail() {
             .expect("Electron exits in time")
             .expect("Electron's exit status");
         assert_eq!(status.code(), Some(0), "Electron's exit status: {status:?}");
+        electron.assert_no_native_panic("Electron").await;
         assert!(
             !electron.seen.iter().any(|line| {
                 line["message"]["type"] == "failed" || line["message"]["type"] == "loaded"
@@ -1359,6 +1406,7 @@ async fn a_vanished_driver_stops_the_application_in_order() {
             .expect("Electron exits in time")
             .expect("Electron's exit status");
         assert_eq!(status.code(), Some(0), "Electron's exit status: {status:?}");
+        electron.assert_no_native_panic("Electron").await;
         assert!(
             !electron
                 .seen
@@ -1420,6 +1468,7 @@ async fn a_dead_driver_leaves_no_application() {
             .expect("Electron exits in time")
             .expect("Electron's exit status");
         assert_eq!(status.code(), Some(0), "Electron's exit status: {status:?}");
+        electron.assert_no_native_panic("Electron").await;
         // The fixture leaves this file for an exception nobody caught.
         let uncaught = work_path.join("user-data").join("main-uncaught.json");
         assert!(

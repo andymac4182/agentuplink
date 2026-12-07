@@ -240,6 +240,11 @@ struct Kept {
 /// about ten; each stream is already bounded at 1 MiB by `ManagedProcess`.
 const KEPT_PROCESSES: usize = 32;
 
+/// What a Rust panic prints.  A panic in a task of the relay addon is caught
+/// by its runtime, so the scenario can pass over one (task rows E1-64,
+/// E1-66); no case here expects one.
+const PANIC_MARKER: &str = "panicked at";
+
 /// A line of evidence is withheld if it contains one of these.
 const WITHHELD_MARKERS: [&str; 6] = [
     "private key",
@@ -704,6 +709,46 @@ impl Deployment {
         }
     }
 
+    /// Fail if any process of this run printed a native panic on stderr:
+    /// every process still running, and every ended one in `kept`.  Each
+    /// stream is the first 1 MiB and the newest tail past it, so a panic in
+    /// the middle of a longer stream is not seen.  Only the name of the
+    /// process and the panic's own line are reported.
+    fn no_native_panic(&self) -> Gate {
+        let mut streams: Vec<(String, Vec<u8>, Vec<u8>)> = self
+            .kept
+            .iter()
+            .map(|kept| {
+                (
+                    kept.name.clone(),
+                    kept.stderr.clone(),
+                    kept.stderr_newest.clone(),
+                )
+            })
+            .collect();
+        let running = self
+            .hosts
+            .iter()
+            .filter_map(|host| Some((format!("host-{}", host.index), host.process.as_ref()?)))
+            .chain(
+                [
+                    ("device", &self.device),
+                    ("second-device", &self.second_device),
+                    ("authority", &self.authority),
+                ]
+                .into_iter()
+                .filter_map(|(name, process)| Some((name.to_owned(), process.as_ref()?))),
+            );
+        for (name, process) in running {
+            streams.push((name, process.stderr(), process.stderr_overflow_tail()));
+        }
+        let found = native_panics(&streams);
+        require(
+            found.is_empty(),
+            format!("a native panic was printed: {}", found.join("; ")),
+        )
+    }
+
     /// Write the evidence of a failed run and return its directory (task row
     /// E1-29).  Called before cleanup, so every process still running is read
     /// while it is alive.  Best effort: `None` if the directory cannot be
@@ -931,9 +976,13 @@ impl Deployment {
         let mut failures = Vec::new();
         if let Some(mut device) = self.device.take() {
             let _ = device.request_stop().await;
+            // Read after it has gone, so a panic during its stop is kept.
+            let _ = wait_for_exit(&mut device, Duration::from_secs(10)).await;
+            self.keep("device-cleanup".to_owned(), &device);
             let _ = device.shutdown(Duration::from_secs(10)).await;
         }
         if let Some(device) = self.second_device.take() {
+            self.keep("second-device-cleanup".to_owned(), &device);
             let _ = device.shutdown(Duration::from_millis(100)).await;
         }
         if let Some(pressure) = self.pressure.take() {
@@ -948,7 +997,14 @@ impl Deployment {
         }
         if let Some(mut authority) = self.authority.take() {
             let _ = authority.request_stop().await;
+            let _ = wait_for_exit(&mut authority, PROCESS_BOUND).await;
+            self.keep("authority-cleanup".to_owned(), &authority);
             let _ = authority.shutdown(PROCESS_BOUND).await;
+        }
+        // Everything has ended and is in `kept`: the hosts stopped above
+        // and the processes ended during the scenario.
+        if let Err(error) = self.no_native_panic() {
+            failures.push(error);
         }
         let _ = docker(&["rm", "-f", &self.envoy]).await;
         if let Some(proxy) = self.proxy.take() {
@@ -956,6 +1012,23 @@ impl Deployment {
         }
         require(failures.is_empty(), failures.join("; "))
     }
+}
+
+/// The panic lines in `streams` (a name, the captured stderr, and its
+/// newest tail), at most eight, each cut to 300 characters.
+fn native_panics(streams: &[(String, Vec<u8>, Vec<u8>)]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (name, stderr, newest) in streams {
+        for bytes in [stderr, newest] {
+            for line in String::from_utf8_lossy(bytes).lines() {
+                if line.contains(PANIC_MARKER) && found.len() < 8 {
+                    let line: String = line.chars().take(300).collect();
+                    found.push(format!("{name}: {line}"));
+                }
+            }
+        }
+    }
+    found
 }
 
 fn events(process: Option<&ManagedProcess>) -> Vec<Value> {
@@ -2306,7 +2379,10 @@ async fn embedded_relay_behind_envoy_serves_a_key_proof_device_across_three_host
                 let result = timeout(SCENARIO_BOUND, scenario(&mut deployment, &catalog))
                     .await
                     .map_err(|_| "the scenario exceeded its deadline".to_owned())
-                    .and_then(|result| result);
+                    .and_then(|result| result)
+                    // Here too, so that a panic fails the run while the
+                    // evidence can still be written.
+                    .and_then(|()| deployment.no_native_panic());
                 let result = match result {
                     Ok(()) => Ok(()),
                     Err(error) => {
@@ -2364,6 +2440,32 @@ async fn embedded_relay_behind_envoy_serves_a_key_proof_device_across_three_host
         .query_async(&mut admin)
         .await;
     outcome.expect("E1-10 embedded deployment acceptance");
+}
+
+/// Task row E1-66: a panic line is found in the captured stream and in the
+/// newest tail past the capture bound, and nothing else is.
+#[test]
+fn a_native_panic_line_is_found_in_either_part_of_a_stream() {
+    let quiet = (
+        "host-0".to_owned(),
+        b"relay started\nan error that is not a panic\n".to_vec(),
+        Vec::new(),
+    );
+    assert!(native_panics(std::slice::from_ref(&quiet)).is_empty());
+    let captured = (
+        "host-1".to_owned(),
+        b"ok\nthread 'tokio-runtime-worker' panicked at src/lib.rs:1:1:\nboom\n".to_vec(),
+        Vec::new(),
+    );
+    let tail = (
+        "device".to_owned(),
+        b"ok\n".to_vec(),
+        b"thread 'main' panicked at src/main.rs:2:2:\n".to_vec(),
+    );
+    let found = native_panics(&[quiet, captured, tail]);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found[0].starts_with("host-1: thread 'tokio-runtime-worker' panicked at"));
+    assert!(found[1].starts_with("device: thread 'main' panicked at"));
 }
 
 /// Task row E1-29: the evidence directory holds no line that carries a
