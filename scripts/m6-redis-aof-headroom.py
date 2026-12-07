@@ -6,8 +6,13 @@ the Dockerfile-pinned base image before this gate; the measured trial never
 builds or pulls images. Only its uniquely labelled container is controlled.
 
 The exploratory protocol allowed an eight-second stopped rewrite child. This
-gate uses a six-second in-container watchdog and at most five seconds of
-paused churn, then verifies the actual stop lasted at most eight seconds.
+gate gives paused churn a budget fixed before the rewrite starts: three times
+the fill this run just measured, never under five seconds nor over fifteen.
+The in-container watchdog is that budget plus one second, and the actual stop
+must last at most the budget plus three. A host that fills in under 1.67 s
+therefore runs the original five, six and eight seconds. The budget follows
+the host's write rate because a fixed five seconds measured the runner, not
+Redis: a host that needs 4.6 s to fill cannot rewrite every key in 5 s.
 At least one complete paused pass and >=75% raw-payload AOF CoW are required.
 Success is local workload evidence, not a production capacity guarantee.
 """
@@ -41,6 +46,12 @@ MAX_INPUT_BYTES = 1024 * MIB
 MAX_SAMPLES = 4096
 TRIAL_SECONDS = 180
 REWRITE_SECONDS = 45
+RESUMED_OBSERVATION_SECONDS = 15
+PAUSE_FLOOR_SECONDS = 5
+PAUSE_CAP_SECONDS = 15
+PAUSE_FILL_MULTIPLE = 3
+PAUSE_WATCHDOG_MARGIN_SECONDS = 1
+PAUSE_STOP_MARGIN_SECONDS = 3
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 ENTRYPOINT = SOURCE_ROOT / "deploy/fly/redis/entrypoint.sh"
 DOCKERFILE = SOURCE_ROOT / "deploy/fly/redis/Dockerfile"
@@ -358,6 +369,9 @@ resume() {
 
 CAPTURE_CHILD = CHILD_FUNCTIONS + r'''
 pid=; born=; title=
+watchdog=$2
+case "$watchdog" in ''|*[!0-9]*) exit 2;; esac
+[ "$watchdog" -ge 1 ] && [ "$watchdog" -le 16 ] || exit 2
 begin=$(uptime_now); begin=${begin%.*}
 printf 'ARMED\n'
 while :; do
@@ -375,7 +389,7 @@ while :; do
         stopped=$(uptime_now)
         printf 'STOPPED\t%s\t%s\t%s\t%s\n' "$pid" "$born" "$stopped" "$title"
         reason=watchdog
-        if read -r -t 6 request; then
+        if read -r -t "$watchdog" request; then
             if [ "$request" = resume ]; then reason=manual; else reason=bad_request; fi
         fi
         resume || exit 5
@@ -412,11 +426,14 @@ class RewriteChild:
         self.process = None
         self.stopped = None
         self.resumed = None
+        self.stop_max_seconds = None
 
-    def start(self):
+    def start(self, budget: dict):
         self.container.inspect()
+        self.stop_max_seconds = budget["stop_max_seconds"]
         self.process = subprocess.Popen(["docker", "exec", "-i", self.container.identity,
-                                         "sh", "-c", CAPTURE_CHILD, "c239-child", self.metadata],
+                                         "sh", "-c", CAPTURE_CHILD, "c239-child", self.metadata,
+                                         str(budget["watchdog_seconds"])],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                         bufsize=0)
         require(self._line(3) == b"ARMED\n", "rewrite child observer did not arm")
@@ -452,13 +469,15 @@ class RewriteChild:
         self.container.inspect()
         try:
             output, _ = self.process.communicate(b"resume\n", timeout=8)
+            require(self.stop_max_seconds is not None, "rewrite child was started without a pause budget")
             require(self.process.returncode == 0, "rewrite child controller failed")
             fields = output.decode("ascii").strip().split("\t")
             require(len(fields) == 3 and fields[0] == "RESUMED", "rewrite child resume evidence missing")
             self.resumed = dict(reason=fields[1], uptime=float(fields[2]))
             require(self.stopped is not None, "rewrite child stopped without captured identity")
             self.resumed["stopped_seconds"] = self.resumed["uptime"] - self.stopped["uptime"]
-            require(0 <= self.resumed["stopped_seconds"] <= 8, "rewrite child exceeded eight-second stop bound")
+            require(0 <= self.resumed["stopped_seconds"] <= self.stop_max_seconds,
+                    "rewrite child exceeded its stop bound")
             require(self.resumed["reason"] == "manual", "rewrite safety watchdog fired before manual resume")
         except BaseException:
             # Closing the controller input wakes its independent EOF/watchdog
@@ -532,6 +551,30 @@ class Workload:
         return accepted
 
 
+def paused_churn_budget(fill_seconds: float) -> dict:
+    """The paused-churn budget for a host that took `fill_seconds` to fill.
+
+    One paused pass rewrites every key the fill wrote, so it costs about one
+    fill on the same host.  Three fills leave room for the copy-on-write the
+    pass forces; the floor keeps a fast host on the original five seconds and
+    the cap keeps the stop, the 15 s observation and the rewrite's completion
+    inside the 45 s rewrite deadline.  Whole seconds: the in-container
+    watchdog is a shell `read -t`.
+    """
+    require(isinstance(fill_seconds, (int, float)) and 0 < fill_seconds < 90, "fill duration outside its bound")
+    churn = min(PAUSE_CAP_SECONDS, max(PAUSE_FLOOR_SECONDS, -(-fill_seconds * PAUSE_FILL_MULTIPLE // 1)))
+    churn = int(churn)
+    budget = {
+        "fill_seconds": fill_seconds,
+        "churn_seconds": churn,
+        "watchdog_seconds": churn + PAUSE_WATCHDOG_MARGIN_SECONDS,
+        "stop_max_seconds": churn + PAUSE_STOP_MARGIN_SECONDS,
+    }
+    require(budget["stop_max_seconds"] + RESUMED_OBSERVATION_SECONDS < REWRITE_SECONDS,
+            "pause budget leaves no room inside the rewrite deadline")
+    return budget
+
+
 def validate_success(final: dict, initial: dict, samples: list[dict], raw_payload: int,
                      paused_acks: int, key_count: int, refused: int) -> None:
     require(paused_acks >= key_count and key_count > 0, "paused churn did not cover one complete filled dataset")
@@ -579,9 +622,13 @@ def run_gate(image_reference: str, output: Path) -> int:
             "swap_bytes": 0, "cpu_count": 1, "pids_limit": 64,
             "value_bytes": VALUE_BYTES, "value_seeds": [239, 240], "fill_headroom_bytes": 4 * MIB,
             "max_keys": MAX_KEYS, "fill_seconds": 90, "max_write_wire_bytes": MAX_INPUT_BYTES,
-            "paused_churn_max_passes": 2, "paused_churn_seconds": 5,
-            "child_watchdog_seconds": 6, "child_stop_max_seconds": 8,
-            "resumed_observation_seconds": 15, "rewrite_seconds": REWRITE_SECONDS,
+            "paused_churn_max_passes": 2,
+            "paused_churn_seconds": {
+                "fill_multiple": PAUSE_FILL_MULTIPLE, "floor": PAUSE_FLOOR_SECONDS, "cap": PAUSE_CAP_SECONDS,
+            },
+            "child_watchdog_margin_seconds": PAUSE_WATCHDOG_MARGIN_SECONDS,
+            "child_stop_max_margin_seconds": PAUSE_STOP_MARGIN_SECONDS,
+            "resumed_observation_seconds": RESUMED_OBSERVATION_SECONDS, "rewrite_seconds": REWRITE_SECONDS,
             "trial_seconds": TRIAL_SECONDS, "minimum_aof_cow_percent_of_raw_payload": 75,
         },
         "interpretation": (
@@ -693,23 +740,32 @@ def run_gate(image_reference: str, output: Path) -> int:
                 require(workload.write(batch, value, False), "fill exhausted total input ceiling")
                 keys.extend(batch)
             raw_payload = len(keys) * VALUE_BYTES
+            fill_seconds = time.monotonic() - fill_started
+            # Fixed here, before the rewrite starts and from this run's own
+            # fill, so the watchdog is armed with the bound it will enforce.
+            budget = paused_churn_budget(fill_seconds)
+            result["phases"]["paused_budget"] = budget
             persistence = numeric_info(connection.info("persistence"), ("aof_rewrites", "aof_rewrite_in_progress", "rdb_bgsave_in_progress"))
             require(all(value == 0 for value in persistence.values()), "another persistence child preceded explicit AOF rewrite")
             result["phases"]["filled"] = {
                 "keys": len(keys), "raw_payload_bytes": raw_payload,
                 "memory": numeric_info(connection.info("memory"), ("used_memory", "used_memory_rss", "maxmemory")),
-                "cgroup": sampler.sample(), "seconds": time.monotonic() - fill_started,
+                "cgroup": sampler.sample(), "seconds": fill_seconds,
             }
 
             phase = sampler.phase = "rewrite_child_capture"
-            child.start()
+            child.start(budget)
             rewrite_started = time.monotonic()
             require(connection.command("BGREWRITEAOF") == b"Background append only file rewriting started", "explicit AOF rewrite was not started")
             result["phases"]["stopped_child"] = child.capture()
             child.verify_stopped()
             phase = sampler.phase = "paused_rewrite_churn"
             pause_started = time.monotonic()
-            paused_acks = workload.churn(keys, changed, pause_started + 5, 2)
+            paused_acks = workload.churn(keys, changed, pause_started + budget["churn_seconds"], 2)
+            # Kept on failure too: how far the pass got is the evidence.
+            result["phases"]["paused_churn_attempt"] = {
+                "acknowledged": paused_acks, "keys": len(keys), "seconds": time.monotonic() - pause_started,
+            }
             require(paused_acks >= len(keys), "paused churn did not complete one full dataset pass")
             child.verify_stopped()
             child.resume()
@@ -720,7 +776,7 @@ def run_gate(image_reference: str, output: Path) -> int:
 
             phase = sampler.phase = "resumed_rewrite_churn"
             resumed_started = time.monotonic()
-            resumed_end = resumed_started + 15
+            resumed_end = resumed_started + RESUMED_OBSERVATION_SECONDS
             resumed_acks = workload.churn(keys, value, resumed_end, None)
             write_seconds = time.monotonic() - resumed_started
             while time.monotonic() < resumed_end:

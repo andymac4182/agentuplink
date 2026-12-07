@@ -112,12 +112,28 @@ requires meaningful paused-child churn and measured copy-on-write, and retains
 results on failure. Hosted CI runs it against the image produced by the existing
 Fly proof. Generated keys and passwords are excluded from its output artifacts.
 Its independent in-container controller arms before `BGREWRITEAOF`, checks the
-child's parent, exact title and process start time, and has a six-second watchdog.
-Paused churn is limited to five seconds, must cover at least one complete dataset
-pass, and must end while the child is still stopped; actual stopped duration must
-remain below eight seconds. Final AOF copy-on-write must cover at least 75% of
-the filled raw payload. This tightens the exploratory pause protocol without
+child's parent, exact title and process start time, and has a watchdog.
+Paused churn must cover at least one complete dataset pass and must end while the
+child is still stopped. Final AOF copy-on-write must cover at least 75% of the
+filled raw payload. This tightens the exploratory pause protocol without
 claiming two full passes on slower hardware.
+
+As first shipped, the paused churn was limited to a fixed five seconds, with a
+six-second watchdog and an eight-second bound on the actual stopped duration.
+Since 2026-12-07 (M6-C301) the three bounds come from one budget fixed before
+the rewrite starts: the churn limit is three times this run's measured fill
+duration in whole seconds, never below five and never above 15; the watchdog is
+one second longer and the stop bound three seconds longer. A host that fills in
+under 1.67 seconds therefore runs the original five, six and eight seconds. The
+fixed limit assumed a host speed: a paused pass rewrites the same keys the fill
+wrote and costs about as long (two passes took 1.9 to 2.0 times the fill in six
+hosted runs), and a hosted runner that needed 4.61 seconds to fill could not
+finish one pass in five. What the gate requires is unchanged: one complete pass
+while the child is stopped, no refused write, the 75% copy-on-write threshold,
+no OOM and no swap. The cap keeps the longest stop (18 seconds) plus the
+15-second resumed observation inside the 45-second rewrite deadline. The budget
+and the paused attempt (acknowledgements and seconds) are written to
+`result.json`, including when the pass is not completed.
 
 Final profile-image validation and hosted verification are recorded separately
 from the exploratory candidate above. No live deployment has been changed.

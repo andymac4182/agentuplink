@@ -144,5 +144,78 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(failed["passed"])
 
 
+class PausedChurnBudgetTests(unittest.TestCase):
+    """M6-C301: the paused-churn budget follows the host's measured fill."""
+
+    def test_a_fast_host_keeps_the_original_five_six_and_eight_seconds(self):
+        for fill in (0.2, 1.22, 1.66):
+            with self.subTest(fill=fill):
+                budget = gate.paused_churn_budget(fill)
+                self.assertEqual(
+                    (budget["churn_seconds"], budget["watchdog_seconds"], budget["stop_max_seconds"]), (5, 6, 8))
+
+    def test_a_slow_host_gets_three_fills_and_the_hosted_failure_would_have_fitted(self):
+        # PR #316, run 47802259794: 4,672 keys filled in 4.61 s, then one
+        # paused pass did not finish in the fixed 5 s.
+        budget = gate.paused_churn_budget(4.61)
+        self.assertEqual(budget["churn_seconds"], 14)
+        self.assertGreaterEqual(budget["churn_seconds"], 3 * 4.61)
+        self.assertEqual(gate.paused_churn_budget(2.05)["churn_seconds"], 7)
+
+    def test_the_budget_is_capped_and_stays_inside_the_rewrite_deadline(self):
+        for fill in (5.0, 30, 89.9):
+            with self.subTest(fill=fill):
+                budget = gate.paused_churn_budget(fill)
+                self.assertEqual(budget["churn_seconds"], gate.PAUSE_CAP_SECONDS)
+                self.assertEqual(budget["watchdog_seconds"], 16)
+                self.assertEqual(budget["stop_max_seconds"], 18)
+                self.assertLess(
+                    budget["stop_max_seconds"] + gate.RESUMED_OBSERVATION_SECONDS, gate.REWRITE_SECONDS)
+        for fill in (0, -1, 90, float("nan"), "1"):
+            with self.subTest(refused=fill):
+                with self.assertRaises(gate.GateError):
+                    gate.paused_churn_budget(fill)
+
+    def test_the_watchdog_and_the_stop_bound_always_outlast_the_churn(self):
+        for tenths in range(1, 900):
+            budget = gate.paused_churn_budget(tenths / 10)
+            self.assertIsInstance(budget["watchdog_seconds"], int)
+            self.assertLess(budget["churn_seconds"], budget["watchdog_seconds"])
+            self.assertLess(budget["watchdog_seconds"], budget["stop_max_seconds"])
+            self.assertGreaterEqual(budget["churn_seconds"], gate.PAUSE_FLOOR_SECONDS)
+
+    def test_the_stop_bound_enforced_is_the_budgets_not_a_fixed_eight_seconds(self):
+        def resumed_after(stopped_seconds, stop_max):
+            controller = gate.RewriteChild(Mock(token="a" * 32))
+            controller.process = Mock(returncode=0)
+            controller.process.communicate.return_value = (
+                f"RESUMED\tmanual\t{100 + stopped_seconds}\n".encode(), None)
+            controller.process.poll.return_value = 0
+            controller.stopped = {"uptime": 100.0}
+            controller.stop_max_seconds = stop_max
+            controller.resume()
+            return controller.resumed["stopped_seconds"]
+
+        self.assertAlmostEqual(resumed_after(16.5, 17), 16.5)
+        with self.assertRaises(gate.GateError):
+            resumed_after(8.5, 8)
+        with self.assertRaises(gate.GateError):
+            resumed_after(17.5, 17)
+        with self.assertRaises(gate.GateError):
+            resumed_after(1, None)
+
+    def test_the_run_takes_its_deadline_and_its_watchdog_from_the_budget(self):
+        # The trial itself needs Linux and Docker, so what a unit test can
+        # hold is the wiring: no literal pause deadline or watchdog is left.
+        source = Path(gate.__file__).read_text()
+        self.assertIn('workload.churn(keys, changed, pause_started + budget["churn_seconds"], 2)', source)
+        self.assertNotRegex(source, r"pause_started \+ \d")
+        self.assertIn("child.start(budget)", source)
+        self.assertIn('read -r -t "$watchdog" request', gate.CAPTURE_CHILD)
+        self.assertNotRegex(gate.CAPTURE_CHILD, r"read -r -t \d")
+        self.assertLess(source.index("budget = paused_churn_budget(fill_seconds)"), source.index("child.start(budget)"))
+        self.assertLess(source.index("child.start(budget)"), source.index('"BGREWRITEAOF"'))
+
+
 if __name__ == "__main__":
     unittest.main()
