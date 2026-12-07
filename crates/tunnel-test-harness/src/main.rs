@@ -4439,8 +4439,8 @@ mod tests {
     fn m2_fault_gate_requires_every_stage() {
         let complete = m2_acceptance::M2FaultEvidence {
             stages: m2_acceptance::M2_FAULT_STAGES.to_vec(),
-            faults_injected: 5,
-            sessions_recovered: 2,
+            faults_injected: 6,
+            sessions_recovered: 3,
             sessions_ended: 3,
             revocation_outcome_ms: 1_200,
             consumer_rejections: 4,
@@ -4462,8 +4462,8 @@ mod tests {
         reordered.stages.swap(0, 1);
         assert!(m2_acceptance::require_m2_fault_evidence(&reordered).is_err());
         for mutate in [
-            |evidence: &mut m2_acceptance::M2FaultEvidence| evidence.faults_injected = 4,
-            |evidence: &mut m2_acceptance::M2FaultEvidence| evidence.sessions_recovered = 1,
+            |evidence: &mut m2_acceptance::M2FaultEvidence| evidence.faults_injected = 5,
+            |evidence: &mut m2_acceptance::M2FaultEvidence| evidence.sessions_recovered = 2,
             |evidence: &mut m2_acceptance::M2FaultEvidence| evidence.sessions_ended = 2,
             |evidence: &mut m2_acceptance::M2FaultEvidence| evidence.consumer_rejections = 3,
         ] {

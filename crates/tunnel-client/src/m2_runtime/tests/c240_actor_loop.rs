@@ -18,6 +18,7 @@ macro_rules! require {
 
 // Declared after `require!` so the macro is in scope there.
 mod e1_34_candidate_redial;
+mod e1_41_candidate_failed;
 
 // Task-local scope avoids global state, cross-test traffic and setters. Every
 // hook below observes the actor; none changes a queue, deadline or decision.
@@ -363,6 +364,8 @@ struct Script {
     held: Notify,
     /// Lets every `Hold` step answer.
     release: CancellationToken,
+    /// The owner's WELCOME lists `rotate-candidate-failed-v1` (E1-41/E1-51).
+    reports_candidate_failure: bool,
 }
 
 // Only a real candidate dial may enable the frozen cases. The initial two
@@ -694,6 +697,15 @@ impl Fixture {
         config.limits.max_streams = 2;
         config.limits.max_queue_bytes = LIMIT;
         config.limits.grant_timeout_ms = 5_000;
+        let mut welcome = runtime_welcome();
+        if script
+            .as_ref()
+            .is_some_and(|script| script.reports_candidate_failure)
+        {
+            welcome
+                .supported_features
+                .push(tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE.to_owned());
+        }
         let prepared = match script {
             Some(script) => Some(Candidate::prepare(&mut config, Arc::new(script)).await?),
             None => None,
@@ -728,7 +740,7 @@ impl Fixture {
             run_m2_session(
                 config,
                 session,
-                runtime_welcome(),
+                welcome,
                 "owner".to_owned(),
                 None,
                 RotationConfig::default(),

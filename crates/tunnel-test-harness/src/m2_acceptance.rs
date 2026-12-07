@@ -1316,9 +1316,10 @@ pub struct M2FaultEvidence {
 }
 
 /// The fault stages, in the order `run_fault_sequence` runs them.
-pub const M2_FAULT_STAGES: [&str; 6] = [
+pub const M2_FAULT_STAGES: [&str; 7] = [
     "data_loss_replay",
     "candidate_abort",
+    "candidate_dial_failure",
     "control_loss",
     "cancellation",
     "revocation",
@@ -1328,8 +1329,8 @@ pub const M2_FAULT_STAGES: [&str; 6] = [
 /// Refuse fault evidence that does not show every stage having run.
 pub fn require_m2_fault_evidence(evidence: &M2FaultEvidence) -> Result<()> {
     if evidence.stages != M2_FAULT_STAGES
-        || evidence.faults_injected != 5
-        || evidence.sessions_recovered != 2
+        || evidence.faults_injected != 6
+        || evidence.sessions_recovered != 3
         || evidence.sessions_ended != 3
         || evidence.consumer_rejections != 4
     {
@@ -1482,6 +1483,37 @@ async fn run_fault_sequence(context: FaultScenario<'_>) -> Result<M2FaultEvidenc
         ));
     }
     evidence.stages.push("candidate_abort");
+    evidence.faults_injected += 1;
+    evidence.sessions_recovered += 1;
+
+    // Candidate dial failure (task rows E1-41, E1-51): the next rotation's
+    // candidate never reaches the relay.  Only the connector knows that, so
+    // the abort must come from its ROTATE_CANDIDATE_FAILED report rather than
+    // from the owner's handshake deadline.
+    let after_dial_failure = run_candidate_dial_failure_gate(CandidateDialFailureGate {
+        harness,
+        handle,
+        stream,
+        proxy,
+        device_id,
+        session_id,
+        epoch: gap_epoch,
+        active_generation: before_generation,
+        stream_id,
+        canary,
+        budget: CANDIDATE_GATE_WAIT,
+    })
+    .await
+    .map_err(|error| stage_error("candidate-dial-failure", error))?;
+    if after_dial_failure.relay.active_generation != before_generation
+        || after_dial_failure.relay.session_id != initial.relay.session_id
+        || after_dial_failure.stream.operation_id != initial.stream.operation_id
+    {
+        return Err(HarnessError::Process(
+            "M2 candidate dial failure changed the active logical session".to_owned(),
+        ));
+    }
+    evidence.stages.push("candidate_dial_failure");
     evidence.faults_injected += 1;
     evidence.sessions_recovered += 1;
 
@@ -1945,6 +1977,129 @@ struct CandidateAbortDecisionWait<'a> {
     active_generation: u64,
     candidate_generation: u64,
     budget: Duration,
+}
+
+struct CandidateDialFailureGate<'a> {
+    harness: &'a RunningHarness,
+    handle: &'a ConnectionHandle,
+    stream: &'a mut ConsumerStream,
+    proxy: &'a ProxyHandle,
+    device_id: Uuid,
+    session_id: &'a str,
+    epoch: u64,
+    active_generation: u64,
+    stream_id: u64,
+    canary: &'a [u8],
+    budget: Duration,
+}
+
+/// Task rows E1-41 and E1-51: a rotation candidate that fails at the
+/// connector is aborted by the owner on the connector's report.
+///
+/// The proxy drops the next device connection as it arrives, which is the
+/// next rotation's candidate dial: the control and active data sockets are
+/// already up and nothing else dials while the session is active.  The relay
+/// never sees that socket, so before `ROTATE_CANDIDATE_FAILED` its only
+/// evidence was its own handshake deadline.
+///
+/// The proof that the abort came from the report is the relay's
+/// `candidate_failure_reports.accepted` counter moving by exactly one: the
+/// relay counts a report as accepted only when it aborts a still-preparing
+/// attempt on it, and a deadline abort does not touch the counter.  That
+/// holds whatever the scheduler does, so the gate asserts no latency; the
+/// elapsed time is printed for the reader.
+async fn run_candidate_dial_failure_gate(
+    context: CandidateDialFailureGate<'_>,
+) -> Result<StreamSnapshot> {
+    let CandidateDialFailureGate {
+        harness,
+        handle,
+        stream,
+        proxy,
+        device_id,
+        session_id,
+        epoch,
+        active_generation,
+        stream_id,
+        canary,
+        budget,
+    } = context;
+    let reports_before = harness
+        .production_snapshot()
+        .await?
+        .candidate_failure_reports;
+    let refused_before = proxy.refused();
+    let accepted_before = proxy.stats().accepted;
+    proxy.refuse_next(1);
+    let outcome = async {
+        let started = Instant::now();
+        while proxy.refused() == refused_before {
+            if started.elapsed() >= budget {
+                return Err(HarnessError::Timeout(format!(
+                    "M2 connector did not dial a rotation candidate within {budget:?}"
+                )));
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        let refused_at = Instant::now();
+        let reports = loop {
+            let reports = harness.production_snapshot().await?.candidate_failure_reports;
+            if reports.accepted > reports_before.accepted {
+                break reports;
+            }
+            if refused_at.elapsed() >= budget {
+                return Err(HarnessError::Timeout(format!(
+                    "M2 owner accepted no candidate-failure report within {budget:?} of the refused dial: before={reports_before:?} now={reports:?}"
+                )));
+            }
+            sleep(Duration::from_millis(5)).await;
+        };
+        let report_ms = refused_at.elapsed().as_millis();
+        if reports.accepted != reports_before.accepted + 1 {
+            return Err(HarnessError::Process(format!(
+                "M2 owner accepted more than one report for one failed candidate: before={reports_before:?} now={reports:?}"
+            )));
+        }
+        let settled = wait_for_candidate_abort_completion(CandidateAbortCompletion {
+            harness,
+            handle,
+            device_id,
+            session_id,
+            epoch,
+            active_generation,
+            stream_id,
+            budget,
+        })
+        .await?;
+        // The refused dial was the only one: the relay never held a third
+        // socket, and the connector did not redial a transport failure.
+        if proxy.refused() != refused_before + 1 || proxy.stats().accepted != accepted_before {
+            return Err(HarnessError::Process(format!(
+                "M2 candidate dial failure was followed by another dial inside the attempt: refused={} accepted={} (before {accepted_before})",
+                proxy.refused(),
+                proxy.stats().accepted
+            )));
+        }
+        // Admission is open again on the same stream and carrier.
+        let payload = record_payload(105);
+        stream.send_record(&payload).await?;
+        let response = stream.receive_response().await?;
+        stream.validate_response(&response, canary, &payload)?;
+        println!(
+            "M2 candidate dial failure aborted on the connector's report: report_accepted_ms={report_ms} accepted={} ignored={}",
+            reports.accepted - reports_before.accepted,
+            reports.ignored - reports_before.ignored,
+        );
+        Ok(settled)
+    }
+    .await;
+    let unused = proxy.cancel_refusals();
+    match outcome {
+        Ok(_) if unused != 0 => Err(HarnessError::Process(
+            "M2 candidate dial failure left an unused proxy refusal armed".to_owned(),
+        )),
+        outcome => outcome,
+    }
 }
 
 fn is_candidate_precommit_phase(phase: &str) -> bool {

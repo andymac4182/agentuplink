@@ -47,9 +47,9 @@ use tunnel_protocol::{
     AuthorizationChallenge, AuthorizationConfirmed, AuthorizationInvalidated, Cancel,
     ControlMessage, DataReady, Direction, Frame, FrameKind, Hello, MAX_CONTROL_MESSAGE_BYTES,
     MAX_FRAME_LEN, MAX_PAYLOAD_LEN, Open, Opened, OwnerFence, OwnerFenceState, Ping, Pong,
-    Rejected, RotateAbort, RotateAborted, RotateCommit, RotateCommitted, RotateComplete,
-    RotateDrained, RotateFrozen, RotatePrepare, RotateQuiesce, RotateRequest, RotateRetire,
-    RotateRetired, decode_control,
+    Rejected, RotateAbort, RotateAborted, RotateCandidateFailed, RotateCommit, RotateCommitted,
+    RotateComplete, RotateDrained, RotateFrozen, RotatePrepare, RotateQuiesce, RotateRequest,
+    RotateRetire, RotateRetired, decode_control,
 };
 use url::Url;
 
@@ -451,6 +451,9 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
     // M3-16: this connector handles `PRINCIPAL_SESSIONS_END`; a relay sends
     // it only to connectors that say so.
     features.push("principal-sessions-end-v1".to_owned());
+    // E1-41/E1-51: this connector can report a lost rotation candidate.  It
+    // does so only on a session whose WELCOME lists the feature back.
+    features.push(tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE.to_owned());
     let hello = Hello {
         message_id: message_id(),
         connector_id: config.device_id.clone(),
@@ -771,6 +774,42 @@ struct Carrier {
     writer: Option<JoinHandle<()>>,
 }
 
+/// How this connector lost a rotation candidate it has already closed.
+///
+/// It decides two things in `defer_candidate_abort`: whether admission may
+/// stay open (only [`Self::RefusedBeforeUpgrade`]), and what, if anything,
+/// is reported to the owner in `ROTATE_CANDIDATE_FAILED` (task rows E1-41,
+/// E1-51).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CandidateLoss {
+    /// Every dial was answered `429` or `503` before the upgrade
+    /// (`candidate_redial::DialFailure::RefusedBeforeUpgrade`) and the
+    /// redials gave up: no relay redeemed the ticket and nothing attached.
+    RefusedBeforeUpgrade,
+    /// A dial failed any other way, or was cut at its bound.
+    DialFailed,
+    /// The candidate's socket closed after it opened: before `DATA_READY`,
+    /// noticed by `poll_unattached_candidate`, or after the carrier was
+    /// installed.
+    Closed,
+    /// The candidate's own deadline passed.  The owner's deadline has
+    /// passed too, so nothing is reported.
+    Deadline,
+}
+
+impl CandidateLoss {
+    /// The `ROTATE_CANDIDATE_FAILED` reason, one of
+    /// `tunnel_protocol::ROTATE_CANDIDATE_FAILED_REASONS`.
+    fn report_reason(self) -> Option<&'static str> {
+        match self {
+            Self::RefusedBeforeUpgrade => Some("refused_before_upgrade"),
+            Self::DialFailed => Some("dial_failed"),
+            Self::Closed => Some("closed"),
+            Self::Deadline => None,
+        }
+    }
+}
+
 struct PendingCandidate {
     attempt: RotationAttemptIdentity,
     prepare_message_id: String,
@@ -912,6 +951,18 @@ mod candidate_state {
             };
             self.0 = next;
             outcome
+        }
+
+        /// The opened socket while the relay's `DATA_READY` is still
+        /// awaited.  Nothing reads the socket in that state, so this is the
+        /// only way its close can be noticed before the candidate deadline.
+        pub(super) fn awaiting_ready_socket(&mut self) -> Option<&mut S> {
+            match &mut self.0 {
+                Phase::SocketOpen(socket) => Some(socket),
+                Phase::Dialing | Phase::ReadyAcked | Phase::Installable(_) | Phase::Installed => {
+                    None
+                }
+            }
         }
 
         /// The socket this candidate still holds, ending its lifecycle.
@@ -1888,6 +1939,14 @@ struct M2Actor {
     retiring: Option<Carrier>,
     pending_candidate: Option<PendingCandidate>,
     pending_candidate_close: Option<(RotationAttemptIdentity, ClosureEvidence)>,
+    /// The owner's WELCOME listed `rotate-candidate-failed-v1` (task rows
+    /// E1-41, E1-51).  Without it nothing is reported and an opened
+    /// candidate is not watched before its `DATA_READY`: an owner that does
+    /// not know the message fails the control socket on it, and noticing a
+    /// loss early would only freeze admission sooner with nobody to tell.
+    reports_candidate_failure: bool,
+    /// The attempt whose candidate loss was reported; one report an attempt.
+    candidate_failure_reported: Option<RotationAttemptIdentity>,
     recovery: Option<RecoveryRuntime>,
     /// Retain the completed recovery handshake until its immutable episode
     /// deadline so duplicate READY/SNAPSHOT requests can be answered from the
@@ -2105,6 +2164,11 @@ async fn run_m2_session(
         retiring: None,
         pending_candidate: None,
         pending_candidate_close: None,
+        reports_candidate_failure: welcome
+            .supported_features
+            .iter()
+            .any(|feature| feature == tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE),
+        candidate_failure_reported: None,
         recovery: None,
         completed_recovery: None,
         control_journal: None,
@@ -2660,6 +2724,9 @@ impl M2Actor {
             .is_some_and(|pending| now >= pending.deadline_ms)
         {
             return self.expire_pending_candidate().await;
+        }
+        if self.poll_unattached_candidate() {
+            return self.lose_unattached_candidate().await;
         }
         if self.recovery.as_ref().is_some_and(|recovery| {
             recovery
@@ -3246,6 +3313,7 @@ impl M2Actor {
             ControlMessage::DataReady(ready) => {
                 !self.is_recovery_rotation_message(message)
                     && !self.is_released_recovery_candidate_ready(ready)
+                    && !self.is_closed_rotation_candidate_ready(ready)
             }
             _ => true,
         }
@@ -3265,6 +3333,32 @@ impl M2Actor {
             && self
                 .closed_for_recovery
                 .contains_key(ready.connection_id.as_str())
+    }
+
+    /// A DATA_READY naming the rotation candidate this attempt has already
+    /// closed and is holding for the owner's ROTATE_ABORT.  A relay queues a
+    /// candidate's DATA_READY on the control socket before it attaches the
+    /// candidate, so a candidate that attached and was then lost has its
+    /// readiness in flight on another socket, and the loss can be observed
+    /// first: by `poll_unattached_candidate`, or by a dial that failed after
+    /// a relay redeemed its ticket.  The readiness is then late, not
+    /// foreign.  It must name the held closure's generation and connection
+    /// and answer this attempt's ROTATE_PREPARE; nothing is remembered for
+    /// it beyond the closure and the PREPARE ID the attempt already holds,
+    /// and both go when the attempt ends.
+    fn is_closed_rotation_candidate_ready(&self, ready: &DataReady) -> bool {
+        self.pending_candidate.is_none()
+            && ready.session_id == self.session.session_id
+            && ready.epoch == self.session.epoch
+            && self
+                .pending_candidate_close
+                .as_ref()
+                .is_some_and(|(attempt, _)| {
+                    ready.generation == attempt.new_generation
+                        && ready.connection_id == attempt.new_connection_id
+                        && self.rotation.status().attempt.as_ref() == Some(attempt)
+                })
+            && self.rotation_prepare_message_id.as_deref() == Some(ready.reply_to.as_str())
     }
 
     fn is_recovery_rotation_message(&self, message: &ControlMessage) -> bool {
@@ -4032,6 +4126,10 @@ impl M2Actor {
             }
             ControlMessage::RotateRequest(_) => Err(ClientError::Protocol(
                 "connector received an unsolicited ROTATE_REQUEST".to_owned(),
+            )),
+            // Connector to owner only (task rows E1-41, E1-51).
+            ControlMessage::RotateCandidateFailed(_) => Err(ClientError::Protocol(
+                "connector received a ROTATE_CANDIDATE_FAILED".to_owned(),
             )),
             // Only the device reports adapter outcomes; the owner never sends
             // RESULT_STATUS to a connector.
@@ -6858,8 +6956,12 @@ impl M2Actor {
                     }
                     // A socket in hand means a dial completed the upgrade,
                     // whatever the dial task reported afterwards.
-                    let never_upgraded = refused_before_upgrade && !had_socket;
-                    self.defer_candidate_abort(attempt, evidence, never_upgraded)?;
+                    let loss = if refused_before_upgrade && !had_socket {
+                        CandidateLoss::RefusedBeforeUpgrade
+                    } else {
+                        CandidateLoss::DialFailed
+                    };
+                    self.defer_candidate_abort(attempt, evidence, loss)?;
                     return Ok(());
                 }
                 Ok(())
@@ -8256,7 +8358,9 @@ impl M2Actor {
             // violation; the initial DATA_READY is consumed before the actor
             // starts and a stale readiness must not attach an untracked
             // socket.
-            if self.is_released_recovery_candidate_ready(&ready) {
+            if self.is_released_recovery_candidate_ready(&ready)
+                || self.is_closed_rotation_candidate_ready(&ready)
+            {
                 return Ok(());
             }
             return Err(ClientError::Protocol("unexpected DATA_READY".to_owned()));
@@ -9767,7 +9871,106 @@ impl M2Actor {
         if recovery {
             self.finish_recovery_candidate_loss(attempt, evidence).await
         } else {
-            self.defer_candidate_abort(attempt, evidence, false)
+            self.defer_candidate_abort(attempt, evidence, CandidateLoss::Deadline)
+        }
+    }
+
+    /// Whether the rotation candidate's opened socket has closed while its
+    /// `DATA_READY` is still awaited (task row E1-41).
+    ///
+    /// Nothing reads a candidate before it is installed, so an ingress that
+    /// upgraded and then could not route, and closed the socket without a
+    /// frame, was noticed only at the candidate deadline.  The socket is
+    /// polled here without waiting, on the deadline poll.  A relay sends
+    /// nothing on a candidate before the connector's own fences, so any
+    /// frame other than a WebSocket ping or pong is treated as the loss of
+    /// the candidate, not delivered.
+    ///
+    /// Only on a session that can report the loss (see
+    /// `reports_candidate_failure`), only for a rotation candidate, and
+    /// only in `Preparing`.
+    fn poll_unattached_candidate(&mut self) -> bool {
+        if !self.reports_candidate_failure || self.rotation.phase() != RotationPhase::Preparing {
+            return false;
+        }
+        let Some(pending) = self.pending_candidate.as_mut() else {
+            return false;
+        };
+        if pending.recovery {
+            return false;
+        }
+        let Some(socket) = pending.state.awaiting_ready_socket() else {
+            return false;
+        };
+        // A bounded number of keepalive frames may be skipped in one poll.
+        for _ in 0..4 {
+            match futures_util::FutureExt::now_or_never(socket.next()) {
+                None => return false,
+                Some(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+                Some(_) => return true,
+            }
+        }
+        false
+    }
+
+    /// Close a rotation candidate whose socket closed before `DATA_READY`
+    /// and hand its closure to `defer_candidate_abort`.
+    async fn lose_unattached_candidate(&mut self) -> Result<(), ClientError> {
+        let Some(pending) = self.pending_candidate.take() else {
+            return Ok(());
+        };
+        let (attempt, dial, socket) = pending.into_resources();
+        // The dial task delivered this socket and has nothing left to do.
+        let _ = tokio::time::timeout(M2_CLOSE_TIMEOUT, dial).await;
+        let connection_id = attempt.new_connection_id.clone();
+        let evidence = match socket {
+            Some(socket) => close_unattached_socket(*socket, connection_id).await,
+            None => ClosureEvidence {
+                connection_id,
+                local_closed: true,
+                peer_closed: false,
+            },
+        };
+        self.defer_candidate_abort(attempt, evidence, CandidateLoss::Closed)
+    }
+
+    /// Tell the owner that this attempt's candidate is closed and will not
+    /// attach, so it decides `ROTATE_ABORT` now and not at its candidate
+    /// handshake deadline (task rows E1-41, E1-51).
+    ///
+    /// Sent at most once an attempt, only where the owner's WELCOME listed
+    /// the feature, and only in `Preparing`: once the candidate is installed
+    /// and QUIESCE has begun the owner holds the candidate itself and sees
+    /// its close.  The caller has already closed the candidate locally, so
+    /// the report is true when it is sent.  It is advisory: a full control
+    /// queue drops it and the attempt is left to the owner's deadline, as it
+    /// was before the message existed.
+    fn report_candidate_failure(
+        &mut self,
+        attempt: &RotationAttemptIdentity,
+        loss: CandidateLoss,
+    ) -> Result<(), ClientError> {
+        let Some(reason) = loss.report_reason() else {
+            return Ok(());
+        };
+        if !self.reports_candidate_failure
+            || self.rotation.phase() != RotationPhase::Preparing
+            || self.candidate_failure_reported.as_ref() == Some(attempt)
+        {
+            return Ok(());
+        }
+        let report = ControlMessage::RotateCandidateFailed(RotateCandidateFailed {
+            message_id: message_id(),
+            attempt: attempt.clone(),
+            reason: reason.to_owned(),
+        });
+        match self.send_control(report, None) {
+            Ok(()) => {
+                self.candidate_failure_reported = Some(attempt.clone());
+                Ok(())
+            }
+            Err(ClientError::QueueLimit) => Ok(()),
+            Err(error) => Err(error),
         }
     }
 
@@ -9902,7 +10105,7 @@ impl M2Actor {
         &mut self,
         attempt: RotationAttemptIdentity,
         evidence: ClosureEvidence,
-        never_upgraded: bool,
+        loss: CandidateLoss,
     ) -> Result<(), ClientError> {
         if !evidence.local_closed {
             return Err(ClientError::Transport {
@@ -9940,9 +10143,14 @@ impl M2Actor {
                 "multiple candidate closures share one rotation attempt".to_owned(),
             ));
         }
+        // The candidate is closed on this side; say so before anything
+        // else, so the owner's decision is not waiting on this handler.
+        self.report_candidate_failure(&attempt, loss)?;
         self.pending_candidate_close = Some((attempt, evidence));
         self.pending_candidate = None;
-        if never_upgraded && self.rotation.phase() == RotationPhase::Preparing {
+        if loss == CandidateLoss::RefusedBeforeUpgrade
+            && self.rotation.phase() == RotationPhase::Preparing
+        {
             // Nothing was lost: see above.
             self.publish_status();
             return Ok(());
@@ -10043,7 +10251,7 @@ impl M2Actor {
             if self.recovery.is_some() {
                 return self.finish_recovery_candidate_loss(attempt, evidence).await;
             }
-            return self.defer_candidate_abort(attempt, evidence, false);
+            return self.defer_candidate_abort(attempt, evidence, CandidateLoss::Closed);
         }
         if self.active.key == *key {
             let carried_controls = std::mem::take(&mut self.active.pending_controls);
@@ -10446,6 +10654,8 @@ mod tests {
             retiring: None,
             pending_candidate: None,
             pending_candidate_close: None,
+            reports_candidate_failure: false,
+            candidate_failure_reported: None,
             recovery: None,
             completed_recovery: None,
             control_journal: None,
@@ -21217,6 +21427,97 @@ mod tests {
         assert_eq!(actor.admission, Admission::Open);
         assert!(actor.pending_candidate.is_none());
         (actor, attempt, active_receiver, control_receiver)
+    }
+
+    fn candidate_failure_reports(messages: &[ControlMessage]) -> Vec<&RotateCandidateFailed> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                ControlMessage::RotateCandidateFailed(report) => Some(report),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// E1-41/E1-51: one attempt is reported once, whatever calls for it
+    /// again, and only while this connector still holds the attempt in
+    /// `Preparing`.  Past that the owner holds the candidate itself, or has
+    /// already decided.
+    #[tokio::test]
+    async fn a_candidate_failure_is_reported_once_an_attempt_and_only_while_preparing() {
+        let (mut actor, attempt, _active_receiver, mut control_receiver) =
+            actor_with_a_dialling_candidate();
+        actor.reports_candidate_failure = true;
+        drain_control_messages(&mut control_receiver);
+        for loss in [
+            CandidateLoss::DialFailed,
+            CandidateLoss::Closed,
+            CandidateLoss::RefusedBeforeUpgrade,
+        ] {
+            actor
+                .report_candidate_failure(&attempt, loss)
+                .expect("a report is queued or skipped");
+        }
+        let queued = drain_control_messages(&mut control_receiver);
+        let reports = candidate_failure_reports(&queued);
+        assert_eq!(reports.len(), 1, "{queued:?}");
+        assert_eq!(reports[0].attempt, attempt);
+        assert_eq!(reports[0].reason, "dial_failed");
+
+        // A deadline loss is never reported, and nothing is reported once
+        // the attempt has left `Preparing`.
+        let (mut actor, attempt, _active_receiver, mut control_receiver) =
+            actor_with_a_dialling_candidate();
+        actor.reports_candidate_failure = true;
+        drain_control_messages(&mut control_receiver);
+        actor
+            .report_candidate_failure(&attempt, CandidateLoss::Deadline)
+            .expect("skipped");
+        actor
+            .rotation
+            .abort(
+                &attempt,
+                actor.now_ms(),
+                RecoveryReason::CandidateTransportLost,
+            )
+            .expect("the attempt leaves Preparing");
+        actor
+            .report_candidate_failure(&attempt, CandidateLoss::DialFailed)
+            .expect("skipped");
+        let queued = drain_control_messages(&mut control_receiver);
+        assert!(candidate_failure_reports(&queued).is_empty(), "{queued:?}");
+    }
+
+    /// Every reason this connector can send is one the protocol accepts.
+    #[test]
+    fn every_reported_candidate_loss_uses_a_protocol_reason_code() {
+        let mut reasons = Vec::new();
+        for loss in [
+            CandidateLoss::RefusedBeforeUpgrade,
+            CandidateLoss::DialFailed,
+            CandidateLoss::Closed,
+            CandidateLoss::Deadline,
+        ] {
+            if let Some(reason) = loss.report_reason() {
+                assert!(tunnel_protocol::ROTATE_CANDIDATE_FAILED_REASONS.contains(&reason));
+                reasons.push(reason);
+            }
+        }
+        assert_eq!(reasons, tunnel_protocol::ROTATE_CANDIDATE_FAILED_REASONS);
+    }
+
+    /// HELLO names the feature, so an owner that knows it can list it back.
+    #[test]
+    fn hello_names_the_candidate_failed_feature() {
+        let ControlMessage::Hello(hello) = m2_hello(&RuntimeConfig::default()) else {
+            panic!("m2_hello builds a HELLO");
+        };
+        assert!(
+            hello
+                .features
+                .iter()
+                .any(|feature| feature == tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE)
+        );
     }
 
     /// The exemption ends at this connector's own candidate handshake

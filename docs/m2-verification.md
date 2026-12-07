@@ -25,6 +25,17 @@ carriers, no per-direction sequence reset, owner loss as an interruption) is
 enforced by the I08 rotation gates' validators since `3026dd2`; see M2-06 in
 [the task tracker](tasks.md). The table above keeps its historical figures.
 
+**Fault stage added on 2026-12-07 (task rows E1-41 and E1-51).** The fault
+suite gained a seventh stage, `candidate_dial_failure`, which did not exist
+when the table above was recorded: the proxy drops a rotation candidate's
+connection before the relay sees it, and the stage passes only when the
+relay counts the connector's `ROTATE_CANDIDATE_FAILED` report as accepted
+exactly once with the session, stream and active generation unchanged. It
+passed locally on macOS arm64 at `2f1ee9bc` and failed, as intended, with a
+connector changed not to send the report. The pass line now reads
+`faults_injected=6 sessions_recovered=3`. Hosted CI had not run it when this
+was written.
+
 The default run used the final runtime. A subsequent harness-only cleanup
 adjustment accepts terminal socket errors when a peer Close frame was already
 observed; the updated accelerated and fault suites passed separately. It does

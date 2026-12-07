@@ -31,7 +31,7 @@ fn script(steps: &[Step]) -> Script {
     }
 }
 
-fn prepare(remaining_ms: u64) -> ControlMessage {
+pub(super) fn prepare(remaining_ms: u64) -> ControlMessage {
     ControlMessage::RotatePrepare(RotatePrepare {
         message_id: "c240-prepare".to_owned(),
         reply_to: String::new(),
@@ -43,7 +43,7 @@ fn prepare(remaining_ms: u64) -> ControlMessage {
     })
 }
 
-fn abort() -> ControlMessage {
+pub(super) fn abort() -> ControlMessage {
     ControlMessage::RotateAbort(RotateAbort {
         message_id: "c240-abort".to_owned(),
         reply_to: String::new(),
@@ -53,7 +53,7 @@ fn abort() -> ControlMessage {
     })
 }
 
-async fn until(what: &str, condition: impl Fn() -> bool) -> Proof {
+pub(super) async fn until(what: &str, condition: impl Fn() -> bool) -> Proof {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !condition() {
         require!(Instant::now() < deadline, "timed out waiting for {what}");
@@ -62,7 +62,7 @@ async fn until(what: &str, condition: impl Fn() -> bool) -> Proof {
     Ok(())
 }
 
-fn listener(fixture: &Fixture) -> (Arc<Script>, usize) {
+pub(super) fn listener(fixture: &Fixture) -> (Arc<Script>, usize) {
     let candidate = fixture.candidate.as_ref().expect("candidate listener");
     (
         candidate.script.clone(),
@@ -70,11 +70,11 @@ fn listener(fixture: &Fixture) -> (Arc<Script>, usize) {
     )
 }
 
-fn dials(fixture: &Fixture) -> usize {
+pub(super) fn dials(fixture: &Fixture) -> usize {
     listener(fixture).0.dials.load(Ordering::SeqCst)
 }
 
-async fn aborted_reply(fixture: &Fixture) -> Proof<RotateAborted> {
+pub(super) async fn aborted_reply(fixture: &Fixture) -> Proof<RotateAborted> {
     fixture
         .control
         .wait(|log| {
@@ -92,7 +92,7 @@ async fn aborted_reply(fixture: &Fixture) -> Proof<RotateAborted> {
 /// Stop the session and join everything the fixture owns.  The C240
 /// ownership check counts the carriers of its own scenarios, so it is not
 /// applied here; a session that fails to stop is still an error.
-async fn stop(fixture: &mut Fixture) -> Proof {
+pub(super) async fn stop(fixture: &mut Fixture) -> Proof {
     fixture.cancellation.cancel();
     let actor = match fixture.actor.take() {
         Some(mut actor) => match timeout(CLEANUP, &mut actor).await {
