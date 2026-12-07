@@ -1997,6 +1997,7 @@ impl SessionActor {
             | ControlMessage::RotateComplete(_)
             | ControlMessage::RotateAbort(_)
             | ControlMessage::RotateAborted(_)
+            | ControlMessage::RotateCandidateFailed(_)
             | ControlMessage::StreamForget(_)
             | ControlMessage::Resume(_)
             | ControlMessage::RecoveryBegin(_)

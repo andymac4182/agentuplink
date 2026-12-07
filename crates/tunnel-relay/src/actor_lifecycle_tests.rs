@@ -2130,3 +2130,143 @@ async fn e134_the_readiness_reader_is_installed_while_the_command_queue_is_full(
     );
     let _ = handle.shutdown().await;
 }
+
+/// Register one device and return its decoded WELCOME.
+async fn welcome_for(hello: tunnel_protocol::Hello) -> tunnel_protocol::Welcome {
+    let (catalog, _tenant_id, _device_id, identity) = prepared_lifecycle_catalog().await;
+    let handle = test_handle_with_catalog(
+        CancellationToken::new(),
+        Arc::new(catalog),
+        Duration::from_secs(30),
+    );
+    let control = handle
+        .register_forwarded_control(identity, LIFECYCLE_SPKI.to_owned(), hello)
+        .await
+        .expect("register lifecycle device");
+    let welcome =
+        match serde_json::from_str::<ControlMessage>(&control.welcome).expect("WELCOME decodes") {
+            ControlMessage::Welcome(welcome) => welcome,
+            other => panic!("registration returned {other:?} instead of a WELCOME"),
+        };
+    let _ = handle.shutdown().await;
+    welcome
+}
+
+/// E1-41/E1-51, both directions of an upgrade.  The owner lists
+/// `rotate-candidate-failed-v1` in WELCOME only for a connector whose HELLO
+/// named it, and only on the ordered-rotation profile.  A connector that
+/// does not know the feature gets the feature list it always got, so the
+/// WELCOME an older connector receives is unchanged; and a newer connector
+/// facing an owner that does not list it never sends the message (the
+/// connector's half is `tunnel-client`'s
+/// `a_connector_does_not_report_to_an_owner_that_did_not_list_the_feature`).
+#[tokio::test]
+async fn the_candidate_failed_feature_is_listed_only_for_a_connector_that_named_it() {
+    let feature = tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE;
+    let (_, _, device_id) = lifecycle_fixture();
+    let ordered = || {
+        let mut hello = lifecycle_hello(device_id);
+        hello
+            .features
+            .push(crate::wire::ORDERED_ROTATION_FEATURE.to_owned());
+        hello
+    };
+
+    let older = welcome_for(ordered()).await;
+    assert_eq!(
+        older.supported_features,
+        [
+            crate::wire::M1_PROFILE_FEATURE,
+            "authorization-challenge",
+            "echo",
+            crate::wire::ORDERED_ROTATION_FEATURE,
+        ],
+        "the WELCOME of a connector that did not name the feature is unchanged"
+    );
+
+    let mut newer_hello = ordered();
+    newer_hello.features.push(feature.to_owned());
+    let newer = welcome_for(newer_hello).await;
+    assert_eq!(
+        newer.supported_features.last().map(String::as_str),
+        Some(feature)
+    );
+    assert_eq!(
+        newer.supported_features[..newer.supported_features.len() - 1],
+        older.supported_features[..],
+        "naming the feature adds exactly that feature"
+    );
+
+    // Without ordered rotation there is no rotation to report on.
+    let mut m1_hello = lifecycle_hello(device_id);
+    m1_hello.features.push(feature.to_owned());
+    let m1 = welcome_for(m1_hello).await;
+    assert!(!m1.supported_features.iter().any(|listed| listed == feature));
+}
+
+/// The message itself, on a registered session through the real command
+/// loop.  A connector that negotiated it may send it at any time: with no
+/// rotation in flight it is late, counted and ignored, and the session
+/// lives.  A connector that did not negotiate it is closed.
+#[tokio::test]
+async fn a_candidate_failed_report_is_ignored_when_late_and_fatal_when_unnegotiated() {
+    let feature = tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE;
+    for negotiated in [true, false] {
+        let (catalog, _tenant_id, device_id, identity) = prepared_lifecycle_catalog().await;
+        let handle = test_handle_with_catalog(
+            CancellationToken::new(),
+            Arc::new(catalog),
+            Duration::from_secs(30),
+        );
+        let mut hello = lifecycle_hello(device_id);
+        hello
+            .features
+            .push(crate::wire::ORDERED_ROTATION_FEATURE.to_owned());
+        if negotiated {
+            hello.features.push(feature.to_owned());
+        }
+        let mut control = handle
+            .register_forwarded_control(identity, LIFECYCLE_SPKI.to_owned(), hello)
+            .await
+            .expect("register lifecycle device");
+        let key = control.key.clone();
+        let report = ControlMessage::RotateCandidateFailed(
+            tunnel_protocol::rotation_control::RotateCandidateFailed {
+                message_id: "late-report".to_owned(),
+                attempt: tunnel_protocol::rotation_control::RotationAttemptIdentity::new(
+                    key.session_id.clone(),
+                    key.epoch,
+                    "owner",
+                    "no-such-rotation",
+                    1,
+                    2,
+                    "old-connection",
+                    "candidate-connection",
+                ),
+                reason: "dial_failed".to_owned(),
+            },
+        );
+        handle
+            .inbound_control(key.clone(), report)
+            .await
+            .expect("the command is accepted");
+        let snapshot = handle.snapshot().await.expect("snapshot");
+        let live = snapshot
+            .sessions
+            .iter()
+            .any(|session| session.session_id == key.session_id);
+        let closed = matches!(control.rx.try_recv(), Ok(ControlOutbound::Close));
+        if negotiated {
+            assert!(live && !closed, "a late report must not end the session");
+            assert_eq!(snapshot.candidate_failure_reports.accepted, 0);
+            assert_eq!(snapshot.candidate_failure_reports.ignored, 1);
+        } else {
+            assert!(
+                !live,
+                "an unnegotiated report must end the session (closed={closed})"
+            );
+            assert_eq!(snapshot.candidate_failure_reports.ignored, 0);
+        }
+        let _ = handle.shutdown().await;
+    }
+}

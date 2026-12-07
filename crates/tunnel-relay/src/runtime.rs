@@ -491,6 +491,7 @@ pub(crate) fn terminal_close_reason(reason: &str) -> &'static str {
         "ROTATION_START_FAILED",
         "ROTATION_DUPLICATE_STATE",
         "UNEXPECTED_ROTATE_ABORT",
+        "UNEXPECTED_ROTATE_CANDIDATE_FAILED",
         "UNEXPECTED_RECOVERY_BEGIN",
         "FRAME_LIMIT",
         "INVALID_FRAME",
@@ -560,6 +561,10 @@ pub struct RelaySnapshot {
     /// relay would have refused the candidate, or the cap on scheduled
     /// rotations still preparing was reached.
     pub scheduled_rotations_deferred: u64,
+    /// What became of the connectors' `ROTATE_CANDIDATE_FAILED` reports
+    /// (task rows E1-41, E1-51): how many brought a `ROTATE_ABORT` forward
+    /// and how many changed nothing.
+    pub candidate_failure_reports: crate::actor::CandidateFailureReports,
     /// Monotonic count of `http-forward/1` and `fs_9p` chunks a momentarily
     /// full device writer queue parked instead of refusing (M6-C190).  Each
     /// chunk is counted once, however many retries it waited for.

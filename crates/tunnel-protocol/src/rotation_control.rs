@@ -1094,6 +1094,44 @@ pub struct RotateAborted {
     pub closed_connection_id: String,
 }
 
+/// The feature a connector names in `HELLO` and an owner echoes in `WELCOME`
+/// when both handle [`RotateCandidateFailed`].  A connector sends the message
+/// only on a session whose `WELCOME` lists it (task rows E1-41, E1-51).
+pub const ROTATE_CANDIDATE_FAILED_FEATURE: &str = "rotate-candidate-failed-v1";
+
+/// The only reasons a [`RotateCandidateFailed`] may carry.  They are codes,
+/// not text: nothing a relay, proxy or operating system said is copied.
+///
+/// * `refused_before_upgrade`: every dial was answered `429` or `503` before
+///   the WebSocket upgrade and the redials gave up;
+/// * `dial_failed`: a dial failed any other way (connect, TLS, another
+///   status, a dial cut at its bound);
+/// * `closed`: the candidate's socket closed after it opened, before
+///   `ROTATE_QUIESCE`.
+pub const ROTATE_CANDIDATE_FAILED_REASONS: [&str; 3] =
+    ["refused_before_upgrade", "dial_failed", "closed"];
+
+/// ROTATE_CANDIDATE_FAILED tells the owner that the connector has closed its
+/// candidate for this attempt and will not attach it (task rows E1-41,
+/// E1-51).
+///
+/// Connector to owner only, and only where
+/// [`ROTATE_CANDIDATE_FAILED_FEATURE`] was negotiated.  It is a report, not a
+/// decision: the owner alone decides `ROTATE_ABORT`, and decides it now
+/// instead of at its candidate handshake deadline when the report names its
+/// current attempt, that attempt is still preparing and no candidate has
+/// attached.  Anything else is ignored.  The message is not journaled, has
+/// no reply and is never retransmitted; one that is lost leaves the attempt
+/// to the handshake deadline exactly as before.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateCandidateFailed {
+    pub message_id: String,
+    pub attempt: RotationAttemptIdentity,
+    /// One of [`ROTATE_CANDIDATE_FAILED_REASONS`].
+    pub reason: String,
+}
+
 /// STREAM_FORGET releases one terminal stream after final cursor evidence.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1320,6 +1358,21 @@ pub(crate) fn validate_rotate_aborted(message: &RotateAborted) -> Result<(), Con
     if message.closed_connection_id != message.attempt.new_connection_id {
         return Err(ControlError::WrongConnection {
             field: "closed_connection_id",
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_rotate_candidate_failed(
+    message: &RotateCandidateFailed,
+) -> Result<(), ControlError> {
+    validate_id("message_id", &message.message_id)?;
+    message.attempt.validate()?;
+    if !ROTATE_CANDIDATE_FAILED_REASONS.contains(&message.reason.as_str()) {
+        return Err(ControlError::InvalidIdentifier {
+            field: "reason",
+            length: message.reason.len(),
+            maximum: MAX_REASON_BYTES,
         });
     }
     Ok(())
@@ -1630,6 +1683,60 @@ mod tests {
             Some(TerminalState::Reset { reason: u16::MAX }),
             Some(u64::MAX),
         )
+    }
+
+    /// E1-41/E1-51.  The report carries the attempt and one of a closed set
+    /// of reason codes, and nothing else.
+    #[test]
+    fn rotate_candidate_failed_round_trips_with_each_reason_code_only() {
+        for reason in ROTATE_CANDIDATE_FAILED_REASONS {
+            let report = ControlMessage::RotateCandidateFailed(RotateCandidateFailed {
+                message_id: "report".to_owned(),
+                attempt: attempt(),
+                reason: reason.to_owned(),
+            });
+            let encoded = encode_control(&report).expect("a known reason encodes");
+            let text = std::str::from_utf8(&encoded).expect("UTF-8");
+            assert!(
+                text.starts_with(r#"{"type":"ROTATE_CANDIDATE_FAILED","#),
+                "{text}"
+            );
+            assert_eq!(decode_control(&encoded).expect("decodes"), report);
+            assert_eq!(report.reply_to(), None, "the report is never a reply");
+        }
+        for reason in ["", "connect refused by 10.0.0.1", "REFUSED_BEFORE_UPGRADE"] {
+            let report = ControlMessage::RotateCandidateFailed(RotateCandidateFailed {
+                message_id: "report".to_owned(),
+                attempt: attempt(),
+                reason: reason.to_owned(),
+            });
+            assert!(
+                encode_control(&report).is_err(),
+                "free text {reason:?} must not be a reason"
+            );
+        }
+        let worst = ControlMessage::RotateCandidateFailed(RotateCandidateFailed {
+            message_id: "m".repeat(64),
+            attempt: worst_attempt(),
+            reason: "refused_before_upgrade".to_owned(),
+        });
+        assert!(encode_control(&worst).expect("worst case encodes").len() < 1024);
+    }
+
+    /// The report has exactly three fields.  A field a later version might
+    /// add is refused, so the message cannot quietly grow a payload.
+    #[test]
+    fn rotate_candidate_failed_refuses_unknown_fields_and_a_reply_target() {
+        let report = ControlMessage::RotateCandidateFailed(RotateCandidateFailed {
+            message_id: "report".to_owned(),
+            attempt: attempt(),
+            reason: "closed".to_owned(),
+        });
+        let encoded = String::from_utf8(encode_control(&report).expect("encodes")).expect("UTF-8");
+        for extra in [r#","detail":"x"}"#, r#","reply_to":"prepare"}"#] {
+            let grown = format!("{}{extra}", encoded.strip_suffix('}').expect("an object"));
+            assert!(decode_control(grown.as_bytes()).is_err(), "{grown}");
+        }
     }
 
     /// M7-C45.  COMPLETE replies to the connector's RETIRED; only a forced

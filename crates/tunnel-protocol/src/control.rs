@@ -13,11 +13,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::owner_fencing::{MAX_OWNER_FENCING_MESSAGE_BYTES, OwnerFence, OwnerFenced};
 use crate::rotation_control::{
-    RecoveryBegin, RecoveryClosed, Resume, Resumed, RotateAbort, RotateAborted, RotateCommit,
-    RotateCommitted, RotateComplete, RotateDrained, RotateFrozen, RotatePrepare, RotateQuiesce,
-    RotateRequest, RotateRetire, RotateRetired, StreamForget, validate_recovery_begin,
-    validate_recovery_closed, validate_resume, validate_resumed, validate_rotate_abort,
-    validate_rotate_aborted, validate_rotate_commit, validate_rotate_committed,
+    RecoveryBegin, RecoveryClosed, Resume, Resumed, RotateAbort, RotateAborted,
+    RotateCandidateFailed, RotateCommit, RotateCommitted, RotateComplete, RotateDrained,
+    RotateFrozen, RotatePrepare, RotateQuiesce, RotateRequest, RotateRetire, RotateRetired,
+    StreamForget, validate_recovery_begin, validate_recovery_closed, validate_resume,
+    validate_resumed, validate_rotate_abort, validate_rotate_aborted,
+    validate_rotate_candidate_failed, validate_rotate_commit, validate_rotate_committed,
     validate_rotate_complete, validate_rotate_drained, validate_rotate_frozen,
     validate_rotate_prepare, validate_rotate_quiesce, validate_rotate_request,
     validate_rotate_retire, validate_rotate_retired, validate_stream_forget,
@@ -1093,6 +1094,7 @@ pub enum ControlMessage {
     RotateComplete(RotateComplete),
     RotateAbort(RotateAbort),
     RotateAborted(RotateAborted),
+    RotateCandidateFailed(RotateCandidateFailed),
     StreamForget(StreamForget),
     Resume(Resume),
     Resumed(Resumed),
@@ -1138,6 +1140,7 @@ impl ControlMessage {
             Self::RotateComplete(message) => &message.message_id,
             Self::RotateAbort(message) => &message.message_id,
             Self::RotateAborted(message) => &message.message_id,
+            Self::RotateCandidateFailed(message) => &message.message_id,
             Self::StreamForget(message) => &message.message_id,
             Self::PrincipalSessionsEnd(message) => &message.message_id,
             Self::Resume(message) => &message.message_id,
@@ -1193,6 +1196,7 @@ impl ControlMessage {
             | Self::AuthorizationChallenge(_)
             | Self::AuthorizationInvalidated(_)
             | Self::PrincipalSessionsEnd(_)
+            | Self::RotateCandidateFailed(_)
             | Self::OwnerFence(_) => return None,
         };
         (!value.is_empty()).then_some(value)
@@ -1230,6 +1234,7 @@ impl ControlMessage {
             Self::RotateComplete(_) => "ROTATE_COMPLETE",
             Self::RotateAbort(_) => "ROTATE_ABORT",
             Self::RotateAborted(_) => "ROTATE_ABORTED",
+            Self::RotateCandidateFailed(_) => "ROTATE_CANDIDATE_FAILED",
             Self::StreamForget(_) => "STREAM_FORGET",
             Self::Resume(_) => "RESUME",
             Self::Resumed(_) => "RESUMED",
@@ -1390,6 +1395,7 @@ impl ControlMessage {
             Self::RotateComplete(message) => validate_rotate_complete(message)?,
             Self::RotateAbort(message) => validate_rotate_abort(message)?,
             Self::RotateAborted(message) => validate_rotate_aborted(message)?,
+            Self::RotateCandidateFailed(message) => validate_rotate_candidate_failed(message)?,
             Self::StreamForget(message) => validate_stream_forget(message)?,
             Self::Resume(message) => validate_resume(message)?,
             Self::Resumed(message) => validate_resumed(message)?,

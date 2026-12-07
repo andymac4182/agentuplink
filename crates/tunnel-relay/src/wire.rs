@@ -137,6 +137,10 @@ pub(crate) struct WelcomeM2Params<'a> {
     pub handshake_timeout_ms: u64,
     pub overlap_timeout_ms: u64,
     pub owner_fencing: bool,
+    /// The connector's HELLO named `rotate-candidate-failed-v1`.  The
+    /// feature is listed back only then, so a connector that does not know
+    /// it gets the WELCOME it always got.
+    pub candidate_failure_reports: bool,
 }
 
 pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
@@ -160,6 +164,11 @@ pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
         welcome
             .supported_features
             .push(OWNER_FENCING_FEATURE.to_owned());
+    }
+    if params.candidate_failure_reports {
+        welcome
+            .supported_features
+            .push(tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE.to_owned());
     }
     welcome.owner_id = Some(owner_id(params.owner));
     welcome.rotation_interval_ms = Some(params.rotation_interval_ms);

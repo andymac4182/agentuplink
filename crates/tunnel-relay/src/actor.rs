@@ -73,6 +73,9 @@ use crate::{
     wire::{self, WireError},
 };
 
+#[path = "actor_candidate_failure.rs"]
+mod candidate_failure;
+pub use candidate_failure::CandidateFailureReports;
 #[path = "actor_deadline_wake.rs"]
 mod deadline_wake;
 #[path = "actor_freeze_hold.rs"]
@@ -3995,6 +3998,11 @@ struct DeviceSession {
     /// refuses an unknown control kind by ending its whole session, so the
     /// owner never sends it `PRINCIPAL_SESSIONS_END`.
     principal_sessions_end: bool,
+    /// E1-41/E1-51: the connector advertised `rotate-candidate-failed-v1` in
+    /// HELLO and this owner listed it back in WELCOME, so the connector may
+    /// send `ROTATE_CANDIDATE_FAILED`.  One arriving on any other session is
+    /// a protocol violation.
+    candidate_failure_reports: bool,
 }
 
 /// Whether this relay's device data route would admit a rotation candidate
@@ -4599,6 +4607,7 @@ impl RelayHandle {
             deadline_wakes: deadline_wake::DeadlineWakes::default(),
             candidate_attach_readiness: handle.candidate_attach_readiness.clone(),
             scheduled_rotations_deferred: 0,
+            candidate_failure_reports: CandidateFailureReports::default(),
             #[cfg(test)]
             preparing_scan_sessions: 0,
             actor_load,
@@ -5713,6 +5722,9 @@ struct RelayActor {
     /// E1-34: sessions whose due scheduled rotation the policy timer held
     /// back at least once, counted once for each such episode.
     scheduled_rotations_deferred: u64,
+    /// E1-41/E1-51: what became of the `ROTATE_CANDIDATE_FAILED` reports
+    /// received on sessions that negotiated them.
+    candidate_failure_reports: CandidateFailureReports,
     /// Sessions visited by [`RelayActor::rotations_preparing`], so a test
     /// can show the count is taken once a tick and not once a due session.
     #[cfg(test)]
@@ -6694,6 +6706,10 @@ impl RelayActor {
             .features
             .iter()
             .any(|feature| feature == wire::PRINCIPAL_SESSIONS_END_FEATURE);
+        let advertises_candidate_failure = hello
+            .features
+            .iter()
+            .any(|feature| feature == tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE);
         let profile = if hello
             .features
             .iter()
@@ -6806,6 +6822,7 @@ impl RelayActor {
                 handshake_timeout_ms,
                 overlap_timeout_ms,
                 owner_fencing: cluster_profile,
+                candidate_failure_reports: advertises_candidate_failure,
             }),
         };
         let welcome = match wire::encode_control_message(&welcome) {
@@ -6976,6 +6993,9 @@ impl RelayActor {
                 lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                 closed: false,
                 principal_sessions_end: advertises_principal_sessions_end,
+                // Only the M2 WELCOME lists the feature back.
+                candidate_failure_reports: advertises_candidate_failure
+                    && matches!(profile, RuntimeProfile::M2),
             },
         );
         // The session now owns this exact token.  Its close path performs the
@@ -12992,6 +13012,87 @@ impl RelayActor {
         self.finish_rotation_if_ready(key);
     }
 
+    /// A connector says it has closed its rotation candidate (task rows
+    /// E1-41, E1-51; see [`candidate_failure`]).
+    ///
+    /// The report is judged against the session's own rotation and nothing
+    /// else: the session is the one the authenticated control socket
+    /// belongs to, so a report naming another session's attempt simply does
+    /// not match.  An accepted report takes the path a candidate the owner
+    /// itself lost takes: the pure machine moves to `Aborting`, and
+    /// `emit_rotation_abort` queues the one `ROTATE_ABORT`, withdraws the
+    /// unspent candidate ticket and records the owner's side of the closure.
+    /// The handshake deadline is untouched, so an abort that cannot be
+    /// queued here is sent by the deadline poll as before.
+    ///
+    /// On a session that did not negotiate the message it is a protocol
+    /// violation, like any other control message the owner does not expect
+    /// from a connector.
+    async fn handle_rotate_candidate_failed(
+        &mut self,
+        key: &SessionKey,
+        report: tunnel_protocol::rotation_control::RotateCandidateFailed,
+    ) {
+        use candidate_failure::{AttemptView, Decision, Ignored};
+        let Some(session) = self.session_for(key) else {
+            return;
+        };
+        if !session.candidate_failure_reports {
+            self.protocol_failure(key, "UNEXPECTED_ROTATE_CANDIDATE_FAILED")
+                .await;
+            return;
+        }
+        let now_ms = monotonic_millis();
+        let mut decision = Decision::Ignore(Ignored::NoAttempt);
+        let _ = self.with_rotation_mut(key, |_session, rotation| {
+            decision = candidate_failure::decide(
+                AttemptView {
+                    attempt: rotation.attempt.as_ref(),
+                    phase: rotation.state.phase(),
+                    recovering: rotation.recovery.is_some(),
+                    candidate_attached: rotation.candidate.is_some(),
+                    abort_sent: rotation.abort.is_sent(),
+                },
+                &report.attempt,
+            );
+            if decision == Decision::Abort
+                && rotation
+                    .state
+                    .abort(
+                        &report.attempt,
+                        now_ms,
+                        RecoveryReason::CandidateTransportLost,
+                    )
+                    .is_err()
+            {
+                decision = Decision::Ignore(Ignored::Refused);
+            }
+            Ok::<(), tunnel_protocol::rotation::RotationError>(())
+        });
+        self.candidate_failure_reports.record(decision);
+        match decision {
+            Decision::Abort => {
+                tracing::info!(
+                    device_id = %key.device_id,
+                    session_id = %key.session_id,
+                    epoch = key.epoch,
+                    reason = %report.reason,
+                    phase = "rotation_candidate_failed_reported",
+                );
+                self.emit_rotation_abort(key, CANDIDATE_FAILED_ABORT_REASON);
+            }
+            Decision::Ignore(ignored) => {
+                tracing::debug!(
+                    device_id = %key.device_id,
+                    session_id = %key.session_id,
+                    epoch = key.epoch,
+                    ignored = ignored.as_str(),
+                    phase = "rotation_candidate_failed_ignored",
+                );
+            }
+        }
+    }
+
     /// Queue the coordinator's physical-failure decision exactly once.  The
     /// empty reply target is intentional: a timeout is an owner-generated
     /// decision and must not overwrite a cached FROZEN/DRAINED journal reply.
@@ -14716,6 +14817,9 @@ impl RelayActor {
             }
             ControlMessage::RotateAborted(aborted) => {
                 self.handle_rotate_aborted(&key, aborted).await;
+            }
+            ControlMessage::RotateCandidateFailed(report) => {
+                self.handle_rotate_candidate_failed(&key, report).await;
             }
             ControlMessage::RecoveryClosed(closed) => {
                 self.handle_recovery_closed(&key, closed).await;
@@ -19044,6 +19148,7 @@ impl RelayActor {
             lifetime_consumer_chunk_reads: self.consumer_chunk_reads.load(Ordering::Acquire),
             control_registration_conflicts: self.control_registration_conflicts,
             scheduled_rotations_deferred: self.scheduled_rotations_deferred,
+            candidate_failure_reports: self.candidate_failure_reports,
             http_writer_parks: self.http_maintenance.writer_parks_total,
             http_writer_reparks: self.http_maintenance.writer_reparks_total,
             consumer_write_diagnostics: self.consumer_write_diagnostics.snapshot(),
@@ -19441,6 +19546,11 @@ fn direction_snapshot_from_resume(
         reorder_bytes: 0,
     }
 }
+
+/// The `ROTATE_ABORT` reason for an attempt ended by the connector's
+/// `ROTATE_CANDIDATE_FAILED`.  It must not contain "deadline": the connector
+/// reads that word as the deadline outcome.
+const CANDIDATE_FAILED_ABORT_REASON: &str = "candidate failed at connector";
 
 fn is_rotation_message(message: &ControlMessage) -> bool {
     matches!(
@@ -21705,6 +21815,7 @@ mod stream_identity_tests {
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
             closed: false,
             principal_sessions_end: false,
+            candidate_failure_reports: false,
         };
         let (command_tx, command_rx) = mpsc::channel(4);
         let (terminal_tx, terminal_cleanup_rx) =
@@ -21762,6 +21873,7 @@ mod stream_identity_tests {
             candidate_attach_readiness: tokio::sync::watch::channel(None).0,
             preparing_scan_sessions: 0,
             scheduled_rotations_deferred: 0,
+            candidate_failure_reports: super::CandidateFailureReports::default(),
             actor_load: Arc::default(),
         };
         (
@@ -23803,6 +23915,7 @@ mod stream_identity_tests {
                     lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                     closed: false,
                     principal_sessions_end: false,
+                    candidate_failure_reports: false,
                 },
                 control_rx,
             )
@@ -27805,6 +27918,7 @@ mod stream_identity_tests {
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
             closed: false,
             principal_sessions_end: false,
+            candidate_failure_reports: false,
         }
     }
 
@@ -30167,7 +30281,7 @@ mod stream_identity_tests {
 
     /// An admitted session whose scheduled rotation has just been started
     /// and is `Preparing` with no candidate, its deadline wake armed.
-    async fn actor_with_a_preparing_rotation(
+    pub(super) async fn actor_with_a_preparing_rotation(
         session: &str,
         handshake_ms: u64,
     ) -> (
@@ -31234,6 +31348,10 @@ mod stream_authorization_stale_tests;
 #[cfg(test)]
 #[path = "actor_rotation_freeze_tests.rs"]
 mod rotation_freeze_tests;
+
+#[cfg(test)]
+#[path = "actor_candidate_failure_tests.rs"]
+mod candidate_failure_tests;
 
 #[cfg(test)]
 #[path = "actor_late_frame_tests.rs"]

@@ -37,8 +37,9 @@ pub use owner_fencing::{
     OwnerFenced,
 };
 pub use rotation_control::{
-    DataAttachmentPurpose, RecoveryBegin, RecoveryClosed, RecoverySide, Resume, ResumeStage,
-    Resumed, RotateAbort, RotateAborted, RotateCommit, RotateCommitted, RotateComplete,
+    DataAttachmentPurpose, ROTATE_CANDIDATE_FAILED_FEATURE, ROTATE_CANDIDATE_FAILED_REASONS,
+    RecoveryBegin, RecoveryClosed, RecoverySide, Resume, ResumeStage, Resumed, RotateAbort,
+    RotateAborted, RotateCandidateFailed, RotateCommit, RotateCommitted, RotateComplete,
     RotateDrained, RotateFrozen, RotatePrepare, RotateQuiesce, RotateRequest, RotateRetire,
     RotateRetired, StreamForget, combined_closure_digest,
 };
