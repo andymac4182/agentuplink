@@ -24,6 +24,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     files['/releases.js'] = 'releases.js';
     files['/architecture.css'] = 'architecture.css';
     files['/architecture.js'] = 'architecture.js';
+    files['/deployments.js'] = 'deployments.js';
     const doc = route.match(/^\/docs(?:\/(index|downloads|join|setup|architecture|mcp|acp|cua|filesystems|support))?\/?$/);
     if (doc) files[route] = `docs/${doc[1] || 'index'}.html`;
     if (!files[route]) { res.writeHead(404).end(); return; }
@@ -286,6 +287,89 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         await context.close();
       }
       console.log(`PASS architecture ${width}x${height}: scenes, stepping, relay choice, failure, rotation, panel keyboard, text size, hash, light and dark`);
+    }
+
+    // 3b. Native and embedded pairings on the architecture page.
+    for (const [width, height] of [[1440, 1000], [768, 1024], [390, 844], [320, 740]]) {
+      for (const colorScheme of ['light', 'dark']) {
+        const { context, page, failures } = await open({ viewport: { width, height }, colorScheme });
+        await page.goto(url('/docs/architecture'), { waitUntil: 'networkidle' });
+        const section = page.locator('#native-and-embedded');
+        const diagram = section.locator('.dx-svg:visible');
+        assert.equal(await diagram.count(), 1);
+        const smallest = await diagram.evaluate(svg => {
+          const scale = svg.getBoundingClientRect().width / svg.viewBox.baseVal.width;
+          return Math.min(...[...svg.querySelectorAll('text')].map(text => Number.parseFloat(getComputedStyle(text).fontSize) * scale));
+        });
+        assert(smallest >= 12, `pairing diagram text is ${smallest.toFixed(1)}px at ${width}`);
+        const inside = await diagram.evaluate(svg => [...svg.querySelectorAll('.dx-node')].every(node => {
+          const box = node.querySelector('rect').getBoundingClientRect();
+          return [...node.querySelectorAll('text')].every(text => { const t = text.getBoundingClientRect(); return t.left >= box.left && t.right <= box.right; });
+        }));
+        assert(inside, `a pairing diagram label leaves its box at ${width}`);
+        const pressed = () => section.locator('.dx-btn[aria-pressed="true"]').allInnerTexts();
+        const shown = () => section.locator('.dx-combo:visible h4').allInnerTexts();
+        const active = () => diagram.locator('.is-active').evaluateAll(parts => parts.map(part => part.dataset.dxNode || part.dataset.dxLink).sort());
+        // At rest: all four pairings drawn, the shared rule shown, nothing accented.
+        assert.deepEqual(await pressed(), ['Show all four']);
+        assert.equal(await diagram.locator('[data-dx-link^="dev-"]').count(), 4);
+        assert(await section.locator('.dx-rule').isVisible());
+        assert.deepEqual(await shown(), []);
+        assert.deepEqual(await active(), []);
+        assert(await section.getByRole('button', { name: 'Send a request' }).isDisabled());
+        // One side chosen: the other defaults to its natural partner.
+        await section.getByRole('button', { name: 'Embedded in Node' }).click();
+        assert.deepEqual(await pressed(), ['Embedded in Node', 'Embedded in Electron']);
+        assert.deepEqual(await shown(), ['Electron client to a relay embedded in Node']);
+        assert.deepEqual(await active(), ['caps', 'client-electron', 'consumer', 'dev-node-electron', 'local-electron', 'pub-node', 'relay-node']);
+        assert.equal(await diagram.locator('.dx-packet').count(), 3);
+        // Every pairing is reachable and names how the device proves its key.
+        for (const [relay, client, title, profile] of [
+          ['Standalone binary', 'Command-line client', 'Command-line client to a standalone relay', 'device_auth = "mtls"'],
+          ['Standalone binary', 'Embedded in Electron', 'Electron client to a standalone relay', 'device_auth = "mtls"'],
+          ['Embedded in Node', 'Command-line client', 'Command-line client to a relay embedded in Node', 'device_auth = "key-proof"'],
+          ['Embedded in Node', 'Embedded in Electron', 'Electron client to a relay embedded in Node', 'device_auth = "key-proof"'],
+        ]) {
+          await section.getByRole('button', { name: relay }).click();
+          await section.getByRole('button', { name: client }).click();
+          assert.deepEqual(await shown(), [title]);
+          assert.equal(await section.locator('.dx-combo:visible code').innerText(), profile);
+          assert.equal((await active()).length, 7);
+          assert(await fits(page), `pairings overflow at ${width}`);
+        }
+        // The diagram itself is a pointer shortcut to the same choices.
+        await diagram.locator('[data-dx-node="relay-standalone"]').click();
+        assert.deepEqual(await shown(), ['Electron client to a standalone relay']);
+        await section.getByRole('button', { name: 'Show all four' }).click();
+        assert.deepEqual(await active(), []);
+        assert.equal(await diagram.locator('.dx-packet').count(), 0);
+        // The explainer above is untouched by this section's controls.
+        assert.equal(await page.locator('.ax-count').innerText(), 'Step 1 of 9');
+        await section.screenshot({ path: path.join(shots, `agentuplink-pairings-${colorScheme}-${width}.png`) });
+        assert.deepEqual(failures, []);
+        await context.close();
+      }
+      console.log(`PASS pairings ${width}x${height}: rest state, partner default, four pairings, diagram click, text size, light and dark`);
+    }
+    {
+      const { context, page, failures } = await open({ viewport: { width: 1280, height: 900 }, javaScriptEnabled: false });
+      await page.goto(url('/docs/architecture'), { waitUntil: 'networkidle' });
+      assert.equal(await page.locator('#native-and-embedded .dx-combo:visible').count(), 4);
+      assert(await page.locator('#native-and-embedded .dx-rule').isVisible());
+      assert.equal(await page.locator('#native-and-embedded .dx-controls:visible').count(), 0);
+      assert.deepEqual(failures, []);
+      await context.close();
+      console.log('PASS pairings without JavaScript: static diagram, the rule and all four pairings as text');
+    }
+    {
+      const { context, page, failures } = await open({ viewport: { width: 1280, height: 900 }, reducedMotion: 'reduce' });
+      await page.goto(url('/docs/architecture'), { waitUntil: 'networkidle' });
+      await page.locator('#native-and-embedded').getByRole('button', { name: 'Embedded in Node' }).click();
+      assert.equal(await page.locator('#native-and-embedded .dx-svg:visible .is-active').count(), 7);
+      assert.equal(await page.locator('.dx-packet').count(), 0);
+      assert.deepEqual(failures, []);
+      await context.close();
+      console.log('PASS pairings with reduced motion: highlighted pairing, no packets');
     }
 
     // 4. Reduced motion: highlights without moving packets.

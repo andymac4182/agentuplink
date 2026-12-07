@@ -30,6 +30,15 @@ tabs, a stepper, moving packets, a detail panel and a linkable URL hash. Without
 JavaScript the page keeps the static diagram and every step as text. Correct a
 fact in `build-architecture.cjs` and regenerate; do not edit the engine for it.
 
+Below it, "Native and embedded, together" shows the two forms of the relay
+(standalone binary, embedded in Node) and of the client (command-line, embedded
+in Electron) and the four ways they pair. Its content and geometry are plain
+data in `build-deployments.cjs`; `deployments.js` holds no content and adds the
+choice buttons, the highlighted pairing and the moving packets. Without
+JavaScript the section is the static diagram, the shared rule and all four
+pairings as text. Each pairing says what exercises it; keep those statements
+in step with `../docs/embedding.md` and the E1 rows of `../docs/tasks.md`.
+
 ## Documentation publishing
 
 The downloads/setup pages query public GitHub releases for the newest complete
