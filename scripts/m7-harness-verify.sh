@@ -154,6 +154,8 @@ gate "E1-33 the same held cut through the embedded client supervisor" \
   cargo run --locked -p tunnel-test-harness -- verify-e1-33-held-cut-embedded
 gate "E1-33 graceful departure marker: survivors excused at once, a killed relay still fails closed" \
   cargo run --locked -p tunnel-test-harness -- verify-e1-33-graceful-departure
+gate "E1-63 rotation candidate closed after its upgrade: reported and aborted; late DATA_READY ignored" \
+  cargo run --locked -p tunnel-test-harness -- verify-e1-63-candidate-close
 gate "M7 three failed recovery attempts and second-attempt recovery" \
   cargo run --locked -p tunnel-test-harness -- verify-m7-i08-recovery-attempts
 gate "M7 public negative-admission acceptance" \

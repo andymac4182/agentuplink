@@ -1,5 +1,33 @@
 # M7 implementation and verification
 
+## A rotation candidate closed after its upgrade, over real sockets (E1-63 items 1 and 4) — 2026-12-08T08:58:53+10:00
+
+Local evidence only (macOS, branch `e1-63-candidate-close-gate` from main `0700848f`), against the shared development Redis at `127.0.0.1:63790`. No hosted CI ran, and nothing ran on Linux.
+
+`verify-e1-63-candidate-close` is a new gate on the E1-33 held-cut fixture: three in-process production relays, one real `tunnel-client connect --no-reconnect`, control on the owner (`relay-a`), data through `relay-c`, and the first scheduled rotation's candidate routed to `relay-b`. The device fanout parks that candidate dial at accept (a new fixture fault; the proxy still never reads a byte), so the fixture acts between the connector dialling and any relay seeing the dial.
+
+**Episode `ingress_cannot_route` (item 1).** With the dial parked, the fixture drops every packet `relay-b` sends to the owner's peer endpoint and then releases the dial. `relay-b` has not noticed and is still ready, so it answers the upgrade and only then fails to carry the socket to the owner; it closes the socket when its peer open gives up. Rotation policy 30 s interval, 20 s handshake window, 25 s overlap, so that the relay's 10 s peer liveness bound falls about half way through the window. Asserted: the fanout saw the relay end the socket while the connector still held it; exactly one candidate socket (a `429` or `503` before the upgrade would have been redialled); the owner never recorded the candidate ready; `candidate_failure_reports` moved from 0/0 to exactly 1 accepted, 0 ignored, within 1 s of the close; the connector was `active` again within 1.5 s of the close on the same session, epoch, generation and connection; the same consumer stream carried the next record; the next scheduled rotation (candidate through `relay-c`) completed; three records, three dispatches.
+
+**Episode `late_data_ready` (item 4).** `relay-b` is healthy. With the dial parked the fixture withholds the owner-to-connector direction of the control socket (bytes stay unread in the kernel and are delivered in order on release), releases the dial, waits for the owner to record the candidate ready and for the upgrade answer to have been forwarded, waits a further fixed 300 ms for the connector to finish reading that answer (the one wait that is not an observed condition; the connector publishes nothing at that point), and closes the candidate. It then waits for the owner to count the connector's report, which it counts as ignored, while the connector's last published phase is still `preparing`, and only then releases the control socket. The connector therefore reads a `DATA_READY` for a candidate it has already closed and reported. Rotation policy 8 s interval, 4 s handshake window, 6 s overlap. Asserted: counters 0/0 to exactly 0 accepted, 1 ignored; the connector returns to `active` on the same session and generation and stays up; the stream, the next record and the next scheduled rotation as above.
+
+**Measured, 14 of 14 green** (two runs while the gate was written, then 12 consecutive on the final gate code, logs `int-logs/e163/loop`; one run is both episodes, about 90 s):
+
+| Interval | `ingress_cannot_route` min / median / max | `late_data_ready` min / median / max |
+| --- | --- | --- |
+| Relay held the upgraded socket before closing it | 10 005 / 10 018 / 10 023 ms | not applicable (the fixture closes it) |
+| Candidate close to the owner counting the report | 0 / 52 / 100 ms | 29 / 58 / 101 ms |
+| Candidate close to the connector `active` again | 1 / 53 / 103 ms | 37 / 66 / 110 ms |
+| Handshake window left at the close | 9 975 / 9 983 / 9 995 ms | 3 669 / 3 677 / 3 686 ms |
+
+The close is timed when the fixture's 5 ms poll sees it, after one owner snapshot, so each interval can be short by that much; the 0 and 1 ms readings are that. The close-to-`active` interval contains the connector's admission freeze and up to one 100 ms deadline poll before the freeze begins. The freeze itself is not published by the connector and was not measured; the earlier figure this replaces (a 1.5 s attempt frozen for 1.5 s, E1-41) was the same kind of interval in another fixture and was not repeated here. Loopback only, on a development machine that other builds were using during some of the runs.
+
+**Shown red, each once, source restored and rebuilt afterwards:**
+
+- A connector changed never to send `ROTATE_CANDIDATE_FAILED` (it still polls, notices the close and freezes): `ingress_cannot_route` fails with `the owner counted no candidate-failure report within 1s of the candidate's close`, the owner still `preparing`. With the gate's bounds also lifted for one run, that connector was `active` again 9 977 ms after the close: the owner's deadline abort.
+- A connector with the late-readiness rule of `8ba8d2af` removed: `ingress_cannot_route` passes, `late_data_ready` fails with the connector's `PROTOCOL_ERROR DATA_READY does not bind a known rotation candidate`, the defect the review of #313 found.
+
+**Not shown.** That the close in `ingress_cannot_route` followed a `101` is inferred, not read: the fanout is TLS-opaque, so the evidence is two bursts each way on the route, no redial, the relay ending the socket ten seconds after it answered, and the connector noticing by poll. The report's reason code is not visible in the relay's counters. `late_data_ready` cannot tell a close after the upgrade from a dial that failed after the ticket was redeemed if the 300 ms pause were too short; both take the same path and the same assertions. Neither episode runs the embedded supervisor, a key-proof device, or a relay or connector built before the feature (E1-63 item 3). The fixture's relays are in-process; only the connector is a separate process.
+
 ## The in-process fixture gains relay liveness; stop and path-loss gates rerun (E1-26) — 2026-12-06T18:50:00+10:00
 
 Local evidence only, on branch `wk-fixture` (from `embed-node-electron` at eab93257), against the shared development Redis at `127.0.0.1:63790`. No hosted CI ran.

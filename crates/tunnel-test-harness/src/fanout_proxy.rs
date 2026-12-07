@@ -143,6 +143,14 @@ pub enum FanoutRouteFault {
     /// own; it exists to make an attach-then-lose fault observable rather
     /// than timing dependent.
     HoldTargetToClientAfterClientFlight(u32),
+    /// Accept the client's socket and do nothing with it -- no target
+    /// connection, no byte forwarded -- until the fixture calls
+    /// [`FanoutProxyHandle::release_route`].  The accept itself is the
+    /// signal that the client has begun this dial, so a fixture can change
+    /// the world between "the client dialled" and "the target saw the dial"
+    /// without racing either (task row E1-63).  After the release the route
+    /// forwards normally.
+    HoldAcceptedUntilReleased,
 }
 
 /// Payload-free flow record for one accepted route.  Counters describe byte
@@ -158,6 +166,16 @@ pub struct FanoutRouteFlow {
     pub held: bool,
     /// The fixture closed this route through [`FanoutProxyHandle::close_route`].
     pub closed_by_fixture: bool,
+    /// The route is accepted and parked by
+    /// [`FanoutRouteFault::HoldAcceptedUntilReleased`]: nothing has been
+    /// connected or forwarded yet.
+    pub awaiting_release: bool,
+    /// The target ended its side of the route (an orderly end of stream or a
+    /// read error) while the client's side was still open.  Latched by the
+    /// forwarding task at the instant it observes it, so a fixture can time
+    /// "the relay closed this socket" without inferring it from the client's
+    /// reaction, and can tell it from a socket the client gave up first.
+    pub target_closed: bool,
 }
 
 /// The fixture's handle on one accepted route's flow record.
@@ -170,6 +188,18 @@ pub struct FanoutRouteFlow {
 struct RouteFlowView {
     flow: watch::Receiver<FanoutRouteFlow>,
     closed_by_fixture: Arc<AtomicBool>,
+}
+
+/// The fixture's live controls on one open route.
+#[derive(Debug)]
+struct RouteControl {
+    /// Cancelled once: releases a route parked by
+    /// [`FanoutRouteFault::HoldAcceptedUntilReleased`].
+    release: CancellationToken,
+    /// Whether target-to-client bytes are withheld right now.  Unlike the
+    /// byte-burst hold this one is switched by the fixture while the route is
+    /// open, and releases.
+    withhold_target_to_client: watch::Sender<bool>,
 }
 
 /// Faults armed by the fixture, keyed by accept index. The fixture handle is
@@ -225,6 +255,8 @@ struct ListenerView {
     diagnostics: DiagnosticsState,
     /// Cancel tokens of the routes that are currently open.
     cancels: BTreeMap<u64, CancellationToken>,
+    /// Release and withhold controls of the routes that are currently open.
+    controls: BTreeMap<u64, RouteControl>,
     /// Flow views of a bounded number of routes, in accept order.
     flows: BTreeMap<u64, RouteFlowView>,
 }
@@ -315,6 +347,7 @@ impl FanoutProxy {
         let (publish_view, view) = watch::channel(ListenerView {
             diagnostics: DiagnosticsState::new(config.diagnostics_capacity),
             cancels: BTreeMap::new(),
+            controls: BTreeMap::new(),
             flows: BTreeMap::new(),
         });
         let (faults, armed_faults) = watch::channel(RouteFaults::new());
@@ -444,6 +477,35 @@ impl FanoutProxyHandle {
             route.closed_by_fixture.store(true, Ordering::Release);
         }
         cancel.cancel();
+        Ok(true)
+    }
+
+    /// Release a route parked by
+    /// [`FanoutRouteFault::HoldAcceptedUntilReleased`].  Returns `false` when
+    /// the index is not currently open.  Releasing a route that was never
+    /// parked, or twice, changes nothing.
+    pub fn release_route(&self, accept_index: u64) -> Result<bool> {
+        let view = self.view.borrow();
+        let Some(control) = view.controls.get(&accept_index) else {
+            return Ok(false);
+        };
+        control.release.cancel();
+        Ok(true)
+    }
+
+    /// Withhold (`true`) or resume (`false`) the target-to-client direction
+    /// of one open route.  Client-to-target bytes keep flowing, and withheld
+    /// bytes stay unread in the kernel and are delivered in order on resume;
+    /// nothing is dropped or reordered.  Returns `false` when the index is
+    /// not currently open.  This makes "the peer's message is in flight but
+    /// has not arrived" a state the fixture holds, not a race (task row
+    /// E1-63, the late `DATA_READY`).
+    pub fn withhold_target_to_client(&self, accept_index: u64, withhold: bool) -> Result<bool> {
+        let view = self.view.borrow();
+        let Some(control) = view.controls.get(&accept_index) else {
+            return Ok(false);
+        };
+        control.withhold_target_to_client.send_replace(withhold);
         Ok(true)
     }
 
@@ -617,6 +679,8 @@ async fn accept_loop(
                 let target = targets[(accept_index % targets.len() as u64) as usize];
                 let task_cancellation = cancellation.clone();
                 let route_cancel = CancellationToken::new();
+                let release = CancellationToken::new();
+                let (withhold, withheld) = watch::channel(false);
                 let (flow, flow_view) = watch::channel(FanoutRouteFlow {
                     index: accept_index,
                     ..FanoutRouteFlow::default()
@@ -628,6 +692,13 @@ async fn accept_loop(
                 view.send_modify(|view| {
                     view.diagnostics.accepted(target);
                     view.cancels.insert(route.index, route_cancel.clone());
+                    view.controls.insert(
+                        route.index,
+                        RouteControl {
+                            release: release.clone(),
+                            withhold_target_to_client: withhold,
+                        },
+                    );
                     if view.flows.len() >= MAX_CONNECTIONS
                         && let Some(oldest) = view.flows.keys().next().copied()
                     {
@@ -651,6 +722,8 @@ async fn accept_loop(
                         RouteFault {
                             fault,
                             cancel: route_cancel,
+                            release,
+                            withheld,
                             flow,
                         },
                     )
@@ -678,6 +751,7 @@ fn complete_connection(
     };
     view.send_modify(|view| {
         view.cancels.remove(&route.index);
+        view.controls.remove(&route.index);
         view.diagnostics.closed(route);
     });
 }
@@ -686,6 +760,10 @@ fn complete_connection(
 struct RouteFault {
     fault: Option<FanoutRouteFault>,
     cancel: CancellationToken,
+    /// Cancelled by the fixture to release a parked route.
+    release: CancellationToken,
+    /// The fixture's switch on the target-to-client direction.
+    withheld: watch::Receiver<bool>,
     /// This route's flow record; the forwarding task is its only writer.
     flow: watch::Sender<FanoutRouteFlow>,
 }
@@ -739,8 +817,17 @@ async fn forward_connection(
     target_addr: SocketAddr,
     read_buffer_bytes: usize,
     cancellation: CancellationToken,
-    route: RouteFault,
+    mut route: RouteFault,
 ) -> Result<()> {
+    if route.fault == Some(FanoutRouteFault::HoldAcceptedUntilReleased) {
+        route.flow.send_modify(|flow| flow.awaiting_release = true);
+        tokio::select! {
+            _ = cancellation.cancelled() => return Ok(()),
+            _ = route.cancel.cancelled() => return Ok(()),
+            _ = route.release.cancelled() => {}
+        }
+        route.flow.send_modify(|flow| flow.awaiting_release = false);
+    }
     let target = tokio::select! {
         _ = cancellation.cancelled() => return Ok(()),
         _ = route.cancel.cancelled() => return Ok(()),
@@ -761,10 +848,18 @@ async fn forward_connection(
     let mut target_open = true;
     // A held route keeps its target bytes unread in the kernel; the route
     // ends only through cancellation or a client-side close.
+    let mut withheld = *route.withheld.borrow_and_update();
+    let mut switch_open = true;
     while client_open || (target_open && !held) {
         tokio::select! {
             _ = cancellation.cancelled() => break,
             _ = route.cancel.cancelled() => break,
+            changed = route.withheld.changed(), if switch_open => {
+                // The sender lives in the listener's view until this route
+                // completes; if it is gone the listener is shutting down.
+                switch_open = changed.is_ok();
+                withheld = switch_open && *route.withheld.borrow_and_update();
+            }
             read = client_read.read(&mut client_buffer), if client_open => {
                 let read = read.map_err(HarnessError::Io)?;
                 if read == 0 {
@@ -784,9 +879,16 @@ async fn forward_connection(
                     .await
                     .map_err(HarnessError::Io)?;
             }
-            read = target_read.read(&mut target_buffer), if target_open && !held => {
-                let read = read.map_err(HarnessError::Io)?;
+            read = target_read.read(&mut target_buffer), if target_open && !held && !withheld => {
+                let read = match read {
+                    Ok(read) => read,
+                    Err(error) => {
+                        route.flow.send_modify(|flow| flow.target_closed = client_open);
+                        return Err(HarnessError::Io(error));
+                    }
+                };
                 if read == 0 {
+                    route.flow.send_modify(|flow| flow.target_closed = client_open);
                     target_open = false;
                     let _ = client_write.shutdown().await;
                     continue;
@@ -1098,6 +1200,119 @@ mod tests {
             proxy.set_route_fault(0, FanoutRouteFault::HoldTargetToClientAfterClientFlight(3)),
             Err(HarnessError::InvalidInput(_))
         ));
+        proxy.shutdown().await.expect("proxy shutdown");
+    }
+
+    /// A parked route reaches the target only after its release (E1-63): the
+    /// accept is visible first, the target sees no connection meanwhile, and
+    /// the bytes the client wrote while parked arrive afterwards.
+    #[tokio::test]
+    async fn fanout_parked_route_reaches_the_target_only_after_release() {
+        let target = TcpListener::bind(("127.0.0.1", 0)).await.expect("target");
+        let target_address = target.local_addr().expect("target address");
+        let proxy = FanoutProxy::bind(
+            vec![target_address],
+            FanoutProxyConfig::with_max_concurrent_connections(2),
+        )
+        .await
+        .expect("fanout proxy");
+        proxy
+            .set_route_fault(0, FanoutRouteFault::HoldAcceptedUntilReleased)
+            .expect("arm route zero");
+        let mut client = TcpStream::connect(proxy.local_addr())
+            .await
+            .expect("client");
+        client.write_all(b"parked").await.expect("client write");
+        timeout(Duration::from_secs(2), async {
+            while !proxy
+                .route_flow(0)
+                .is_some_and(|flow| flow.awaiting_release)
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("route parked");
+        assert!(
+            timeout(Duration::from_millis(200), target.accept())
+                .await
+                .is_err(),
+            "a parked route must not reach its target"
+        );
+        assert!(!proxy.release_route(7).expect("unknown route"));
+        assert!(proxy.release_route(0).expect("release"));
+        let (mut accepted, _) = timeout(Duration::from_secs(2), target.accept())
+            .await
+            .expect("target accept after release")
+            .expect("accept");
+        let mut received = [0_u8; 6];
+        timeout(Duration::from_secs(2), accepted.read_exact(&mut received))
+            .await
+            .expect("parked bytes arrive")
+            .expect("read");
+        assert_eq!(&received, b"parked");
+        let flow = proxy.route_flow(0).expect("flow");
+        assert!(!flow.awaiting_release && !flow.target_closed);
+        // The target ending its side is latched before the client reacts.
+        drop(accepted);
+        timeout(Duration::from_secs(2), async {
+            while !proxy.route_flow(0).is_some_and(|flow| flow.target_closed) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("target close latched");
+        drop(client);
+        proxy.shutdown().await.expect("proxy shutdown");
+    }
+
+    /// The switchable hold withholds target bytes while it is on, keeps
+    /// client bytes flowing, and delivers what it withheld in order when it
+    /// is turned off (E1-63).
+    #[tokio::test]
+    async fn fanout_switchable_hold_delays_target_bytes_and_delivers_them_in_order() {
+        let target = TcpListener::bind(("127.0.0.1", 0)).await.expect("target");
+        let target_address = target.local_addr().expect("target address");
+        let proxy = FanoutProxy::bind(
+            vec![target_address],
+            FanoutProxyConfig::with_max_concurrent_connections(2),
+        )
+        .await
+        .expect("fanout proxy");
+        let mut client = TcpStream::connect(proxy.local_addr())
+            .await
+            .expect("client");
+        let (mut accepted, _) = timeout(Duration::from_secs(2), target.accept())
+            .await
+            .expect("target accept")
+            .expect("accept");
+        assert!(!proxy.withhold_target_to_client(3, true).expect("unknown"));
+        assert!(proxy.withhold_target_to_client(0, true).expect("withhold"));
+        accepted.write_all(b"first").await.expect("target write");
+        client.write_all(b"up").await.expect("client write");
+        let mut up = [0_u8; 2];
+        timeout(Duration::from_secs(2), accepted.read_exact(&mut up))
+            .await
+            .expect("client bytes still flow")
+            .expect("read");
+        assert_eq!(&up, b"up");
+        let mut byte = [0_u8; 1];
+        assert!(
+            timeout(Duration::from_millis(200), client.read(&mut byte))
+                .await
+                .is_err(),
+            "withheld target bytes must not reach the client"
+        );
+        accepted.write_all(b"second").await.expect("target write");
+        assert!(proxy.withhold_target_to_client(0, false).expect("resume"));
+        let mut received = [0_u8; 11];
+        timeout(Duration::from_secs(2), client.read_exact(&mut received))
+            .await
+            .expect("withheld bytes arrive on resume")
+            .expect("read");
+        assert_eq!(&received, b"firstsecond");
+        drop(client);
+        drop(accepted);
         proxy.shutdown().await.expect("proxy shutdown");
     }
 }

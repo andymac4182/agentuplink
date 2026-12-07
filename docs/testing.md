@@ -221,6 +221,20 @@ so these gates exercise cluster readiness with the absent-peer excuse of
   `supervisor::run` with `Resilience::Unattended`: released recovers the same
   session with no `Disconnected` event; held ends that session with one
   retryable `Disconnected` and the supervisor reconnects a fresh session.
+  `verify-e1-63-candidate-close` cuts one ingress (`relay-b`) off from the
+  owner for a different purpose: the cut is applied while a scheduled
+  rotation's candidate dial is parked at the device fanout and before that
+  ingress can notice, so the ingress upgrades the socket, cannot carry it to
+  the owner, and closes it when its peer open gives up (10 s, the fixture's
+  peer liveness bound).  With `rotate-candidate-failed-v1` negotiated the
+  owner must count the connector's report as accepted within 1 s of that
+  close and the connector must be active again within 1.5 s, in a 20 s
+  handshake window; the same session, stream and generation must carry the
+  next record and the next scheduled rotation must complete.  A second
+  episode withholds the owner-to-connector bytes of the control socket, lets
+  the candidate attach, closes it, waits for the owner to count the
+  connector's report as ignored, and only then delivers the withheld
+  `DATA_READY`; the session must survive it (E1-63, items 1 and 4).
   `verify-e1-33-graceful-departure` stops the relay that owns a live session
   and holds it between its departure marker and the rest of its shutdown: it
   asserts the marker present, the beacon deleted and no owner record naming
