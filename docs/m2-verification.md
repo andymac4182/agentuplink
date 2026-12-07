@@ -12,7 +12,7 @@ verification does not claim a released alpha or implemented remote adapters.
 | M1 regression | Five clients across two tenants; 21 echo requests, CLI smoke/echo, authorization, revocation, quota and cleanup assertions pass. |
 | Accelerated M2 | Three rotations, generations 1–4, 12.14 seconds; initial/empty/split/coalesced records, three maximum-size records, slow consumption, post-handover traffic and cleanup. |
 | Actual default | Three rotations at the 300-second policy, generations 1–4, 903.05 seconds, with traffic and cleanup. |
-| Targeted faults | Retained data recovery, deterministic pre-commit candidate abort, a candidate dial dropped before the relay sees it and aborted on the connector's `ROTATE_CANDIDATE_FAILED` report (task rows E1-41, E1-51), control loss, cancellation and revocation pass with bounded cleanup. |
+| Targeted faults | Retained data recovery, deterministic pre-commit candidate abort, control loss, cancellation and revocation pass with bounded cleanup. |
 
 **Rerun on 2026-09-24 at `50b12df` (task rows M2-05 and M2-06).** Every
 command in the validation list below passed locally on macOS arm64, including
@@ -24,6 +24,17 @@ owner forwarding (non-owner ingress, three rotations with replacement data
 carriers, no per-direction sequence reset, owner loss as an interruption) is
 enforced by the I08 rotation gates' validators since `3026dd2`; see M2-06 in
 [the task tracker](tasks.md). The table above keeps its historical figures.
+
+**Fault stage added on 2026-12-07 (task rows E1-41 and E1-51).** The fault
+suite gained a seventh stage, `candidate_dial_failure`, which did not exist
+when the table above was recorded: the proxy drops a rotation candidate's
+connection before the relay sees it, and the stage passes only when the
+relay counts the connector's `ROTATE_CANDIDATE_FAILED` report as accepted
+exactly once with the session, stream and active generation unchanged. It
+passed locally on macOS arm64 at `2f1ee9bc` and failed, as intended, with a
+connector changed not to send the report. The pass line now reads
+`faults_injected=6 sessions_recovered=3`. Hosted CI had not run it when this
+was written.
 
 The default run used the final runtime. A subsequent harness-only cleanup
 adjustment accepts terminal socket errors when a peer Close frame was already
