@@ -83,7 +83,9 @@ pub use credentials::{CsrOutput, ImportedCredential};
 pub use device_liveness::DEVICE_SOCKET_RECEIVE_TIMEOUT;
 
 /// The most data sockets the connector dials for one rotation or recovery
-/// attempt whose `ROTATE_PREPARE` leaves `attempt_budget` (task row E1-34).
+/// attempt whose dial budget is `attempt_budget` (task row E1-34): for a
+/// recovery attempt what its `ROTATE_PREPARE` leaves, for a rotation attempt
+/// the sooner of that and the candidate handshake window.
 ///
 /// A candidate refused `429` or `503` before the upgrade is dialled again
 /// with the same ticket, so one attempt can open more than one socket.  The

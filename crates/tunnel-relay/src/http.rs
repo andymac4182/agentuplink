@@ -2985,6 +2985,19 @@ async fn data(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    // Every refusal this handler returns, here and below, is given before
+    // the attachment ticket is redeemed: the ticket is only parsed from the
+    // `Authorization` header (after the readiness gate and device
+    // authentication, before the socket limit) and nothing is done with it
+    // until `on_upgrade`, after the `101`.  The connector
+    // relies on that (task row E1-34, `tunnel-client`
+    // `candidate_redial::DialFailure::RefusedBeforeUpgrade`): it redials a
+    // candidate answered `429` or `503` with the same ticket, and keeps
+    // admitting streams when those redials give up, because no relay can
+    // have attached that candidate.  A gate added here that redeems or
+    // consumes the ticket and then answers `429` or `503` would break both:
+    // answer before touching the ticket, or redeem it only after the
+    // upgrade.
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
@@ -3017,6 +3030,8 @@ async fn data(
             "not_dispatched",
         );
     }
+    // `429 SOCKET_LIMIT`: the ticket has been parsed from the header above
+    // and not redeemed (see the note at the top of this handler).
     let admission = match DeviceSocketAdmission::reserve(&state, authentication) {
         Ok(admission) => admission,
         Err(response) => return *response,
