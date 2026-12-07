@@ -754,6 +754,10 @@ enum CarrierEvent {
     },
     CandidateFailed {
         attempt: RotationAttemptIdentity,
+        /// Every dial of this candidate was refused before the upgrade
+        /// (`candidate_redial::DialFailure::RefusedBeforeUpgrade`): the
+        /// ticket was never presented and nothing attached.
+        refused_before_upgrade: bool,
     },
 }
 
@@ -6822,7 +6826,10 @@ impl M2Actor {
                     Ok(())
                 }
             }
-            CarrierEvent::CandidateFailed { attempt } => {
+            CarrierEvent::CandidateFailed {
+                attempt,
+                refused_before_upgrade,
+            } => {
                 if self
                     .pending_candidate
                     .as_ref()
@@ -6836,6 +6843,7 @@ impl M2Actor {
                     let (attempt, dial, socket) = pending.into_resources();
                     let connection_id = attempt.new_connection_id.clone();
                     let _ = tokio::time::timeout(M2_CLOSE_TIMEOUT, dial).await;
+                    let had_socket = socket.is_some();
                     let evidence = if let Some(socket) = socket {
                         close_unattached_socket(*socket, connection_id.clone()).await
                     } else {
@@ -6848,7 +6856,10 @@ impl M2Actor {
                     if recovery_candidate {
                         return self.finish_recovery_candidate_loss(attempt, evidence).await;
                     }
-                    self.defer_candidate_abort(attempt, evidence)?;
+                    // A socket in hand means a dial completed the upgrade,
+                    // whatever the dial task reported afterwards.
+                    let never_upgraded = refused_before_upgrade && !had_socket;
+                    self.defer_candidate_abort(attempt, evidence, never_upgraded)?;
                     return Ok(());
                 }
                 Ok(())
@@ -8122,7 +8133,10 @@ impl M2Actor {
                 Err(_) => {
                     let _ = send_carrier_event(
                         &event_tx,
-                        ActorEvent::Data(CarrierEvent::CandidateFailed { attempt }),
+                        ActorEvent::Data(CarrierEvent::CandidateFailed {
+                            attempt,
+                            refused_before_upgrade: false,
+                        }),
                         &cancellation,
                     )
                     .await;
@@ -8134,7 +8148,10 @@ impl M2Actor {
                 Err(_) => {
                     let _ = send_carrier_event(
                         &event_tx,
-                        ActorEvent::Data(CarrierEvent::CandidateFailed { attempt }),
+                        ActorEvent::Data(CarrierEvent::CandidateFailed {
+                            attempt,
+                            refused_before_upgrade: false,
+                        }),
                         &cancellation,
                     )
                     .await;
@@ -8147,7 +8164,7 @@ impl M2Actor {
             // inside the sooner of this attempt's deadline and the ticket's
             // lifetime; see `candidate_redial`.  Every path that supersedes
             // the attempt aborts and joins this task first.
-            let socket = candidate_redial::dial(
+            let socket = candidate_redial::dial_outcome(
                 || async {
                     let mut refusal = None;
                     super::open_socket_noting_refusal(
@@ -8168,7 +8185,7 @@ impl M2Actor {
             )
             .await;
             let event = match socket {
-                Some(socket) => {
+                Ok(socket) => {
                     let local_addr = super::socket_local_addr(&socket);
                     CarrierEvent::CandidateOpened {
                         attempt,
@@ -8176,7 +8193,11 @@ impl M2Actor {
                         local_addr,
                     }
                 }
-                None => CarrierEvent::CandidateFailed { attempt },
+                Err(failure) => CarrierEvent::CandidateFailed {
+                    attempt,
+                    refused_before_upgrade: failure
+                        == candidate_redial::DialFailure::RefusedBeforeUpgrade,
+                },
             };
             let _ = send_carrier_event(&event_tx, ActorEvent::Data(event), &cancellation).await;
         });
@@ -8344,6 +8365,11 @@ impl M2Actor {
             // deadline, settles the attempt.
             // Failing the session here would turn a candidate loss the
             // protocol recovers from into a terminal protocol error.
+            // A candidate that never completed an upgrade left admission
+            // open (`defer_candidate_abort`); no QUIESCE can name it, since
+            // the owner never saw its DATA_READY.  Should one arrive anyway,
+            // restore the frozen state this branch relies on.
+            self.admission.apply(AdmissionEvent::Freeze);
             return Ok(());
         }
         if !pending_attempt_matches && !candidate_attempt_matches {
@@ -9720,7 +9746,7 @@ impl M2Actor {
         if recovery {
             self.finish_recovery_candidate_loss(attempt, evidence).await
         } else {
-            self.defer_candidate_abort(attempt, evidence)
+            self.defer_candidate_abort(attempt, evidence, false)
         }
     }
 
@@ -9823,10 +9849,34 @@ impl M2Actor {
         Ok(evidence)
     }
 
+    /// Record this connector's side of a candidate's closure and await the
+    /// owner's ROTATE_ABORT.
+    ///
+    /// `never_upgraded` is true only when no dial of this candidate ever
+    /// completed the upgrade: every one was answered `429` or `503` before
+    /// it (task row E1-34, `candidate_redial`).  The ticket was then never
+    /// presented, so no relay attached a candidate for this attempt, the
+    /// owner received no candidate DATA_READY, and it can send neither
+    /// ROTATE_QUIESCE nor ROTATE_COMMIT: both follow DATA_READY.  No fence
+    /// exists and none can be in flight, and the old carrier is the only
+    /// data socket.  That is the state the attempt was in while the dials
+    /// were still being refused, in which admission stays open, so it stays
+    /// open here too, in `Preparing` only.  Freezing it instead refused
+    /// every OPEN the owner forwarded until the owner's handshake deadline,
+    /// which is the only moment the owner, having seen no candidate, aborts:
+    /// `verify-m7-trust-expiry` failed 4 runs in 30 on a recovery echo that
+    /// landed in that gap.
+    ///
+    /// The owner's ROTATE_ABORT still freezes admission and old writes
+    /// until its final ROTATE_ABORTED (`handle_rotate_abort`), and this
+    /// connector's own overlap deadline still freezes them on entering
+    /// `Aborting`.  Every candidate that got past the upgrade is frozen
+    /// here as before: its QUIESCE may be on the wire.
     fn defer_candidate_abort(
         &mut self,
         attempt: RotationAttemptIdentity,
         evidence: ClosureEvidence,
+        never_upgraded: bool,
     ) -> Result<(), ClientError> {
         if !evidence.local_closed {
             return Err(ClientError::Transport {
@@ -9866,6 +9916,11 @@ impl M2Actor {
         }
         self.pending_candidate_close = Some((attempt, evidence));
         self.pending_candidate = None;
+        if never_upgraded && self.rotation.phase() == RotationPhase::Preparing {
+            // Nothing was lost: see above.
+            self.publish_status();
+            return Ok(());
+        }
         // The old carrier remains authoritative, but no new sequenced frame
         // may pass while the owner decides ABORT.  Bounded adapter output is
         // retained in the existing queue and control/auth traffic continues.
@@ -9962,7 +10017,7 @@ impl M2Actor {
             if self.recovery.is_some() {
                 return self.finish_recovery_candidate_loss(attempt, evidence).await;
             }
-            return self.defer_candidate_abort(attempt, evidence);
+            return self.defer_candidate_abort(attempt, evidence, false);
         }
         if self.active.key == *key {
             let carried_controls = std::mem::take(&mut self.active.pending_controls);
@@ -16203,6 +16258,7 @@ mod tests {
         actor
             .handle_carrier_event(CarrierEvent::CandidateFailed {
                 attempt: first_attempt.clone(),
+                refused_before_upgrade: true,
             })
             .await
             .expect("first candidate loss records local closure");
@@ -20856,6 +20912,261 @@ mod tests {
                     if detail == "candidate abort owner decision not received before overlap deadline"
             ),
             "{failure:?}"
+        );
+    }
+
+    /// Task row E1-34: an actor in `Preparing` whose candidate is still
+    /// dialling, as `handle_rotate_prepare` leaves it.
+    fn actor_with_a_dialling_candidate() -> (
+        M2Actor,
+        RotationAttemptIdentity,
+        mpsc::Receiver<CarrierCommand>,
+        mpsc::Receiver<crate::QueuedMessage>,
+    ) {
+        let (mut actor, active_key, active_receiver, control_receiver) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let attempt = RotationAttemptIdentity::new(
+            "session",
+            1,
+            "owner",
+            "rotation",
+            active_key.generation,
+            active_key.generation + 1,
+            active_key.connection_id.clone(),
+            "candidate",
+        );
+        let now = actor.now_ms();
+        actor
+            .rotation
+            .prepare(attempt.clone(), now)
+            .expect("rotation prepares");
+        actor.rotation_prepare_message_id = Some("prepare".to_owned());
+        actor.pending_candidate = Some(PendingCandidate {
+            attempt: attempt.clone(),
+            prepare_message_id: "prepare".to_owned(),
+            recovery: false,
+            deadline_ms: now + 5_000,
+            local_addr: None,
+            dial: tokio::spawn(async {}),
+            state: CandidateState::dialing(),
+        });
+        assert_eq!(actor.rotation.phase(), RotationPhase::Preparing);
+        assert!(actor.admission.accepting());
+        (actor, attempt, active_receiver, control_receiver)
+    }
+
+    /// Whether `open` was refused `GOAWAY` among the queued control replies.
+    fn refused_as_draining(responses: &[ControlMessage], open: &Open) -> bool {
+        responses.iter().any(|message| {
+            matches!(
+                message,
+                ControlMessage::Rejected(rejected)
+                    if rejected.reply_to == open.message_id && rejected.code == "GOAWAY"
+            )
+        })
+    }
+
+    /// Task row E1-34, measured in `verify-m7-trust-expiry` (4 failures in
+    /// 30 runs, "production echo closed before response").  A candidate
+    /// whose every dial was refused before the upgrade never presented its
+    /// ticket: the owner holds no candidate and aborts only at its handshake
+    /// deadline.  Until then it forwards OPENs, and they must be admitted on
+    /// the old carrier, as they were while the dials were being refused.
+    /// The connector froze admission when the redials gave up and refused
+    /// every one of them `GOAWAY` "connector is draining".
+    #[tokio::test]
+    async fn an_open_after_a_never_upgraded_candidate_gives_up_is_admitted() {
+        let (mut actor, attempt, _active_receiver, mut control_receiver) =
+            actor_with_a_dialling_candidate();
+        actor
+            .handle_carrier_event(CarrierEvent::CandidateFailed {
+                attempt: attempt.clone(),
+                refused_before_upgrade: true,
+            })
+            .await
+            .expect("a refused candidate is recorded for the owner's ABORT");
+        assert!(actor.pending_candidate.is_none());
+        assert!(
+            actor
+                .pending_candidate_close
+                .as_ref()
+                .is_some_and(|(closed, evidence)| closed == &attempt && evidence.local_closed),
+            "the closure is still held for the owner's ABORT"
+        );
+        assert_eq!(actor.rotation.phase(), RotationPhase::Preparing);
+        assert_eq!(
+            actor.admission,
+            Admission::Open,
+            "nothing was lost: the old carrier is still the only data socket"
+        );
+
+        let open = test_open(2);
+        actor
+            .handle_control(ControlMessage::Open(open.clone()))
+            .await
+            .expect("an OPEN in the gap before the owner's ABORT is handled");
+        let responses = drain_control_messages(&mut control_receiver);
+        assert!(
+            !refused_as_draining(&responses, &open),
+            "an OPEN before the owner's ABORT must not be refused as draining: {responses:?}"
+        );
+        assert!(actor.streams.contains_key(&open.stream_id));
+    }
+
+    /// The other half, and the refusal the gate observed: a candidate that
+    /// failed any other way may have presented its ticket, so its QUIESCE may
+    /// be on the wire.  It keeps the freeze, and an OPEN in the gap is
+    /// refused `GOAWAY`.
+    #[tokio::test]
+    async fn an_open_after_any_other_candidate_failure_is_still_refused_as_draining() {
+        let (mut actor, attempt, _active_receiver, mut control_receiver) =
+            actor_with_a_dialling_candidate();
+        actor
+            .handle_carrier_event(CarrierEvent::CandidateFailed {
+                attempt,
+                refused_before_upgrade: false,
+            })
+            .await
+            .expect("a lost candidate is recorded for the owner's ABORT");
+        assert_eq!(actor.admission, Admission::Frozen);
+        let open = test_open(2);
+        actor
+            .handle_control(ControlMessage::Open(open.clone()))
+            .await
+            .expect("an OPEN in the gap is handled");
+        let responses = drain_control_messages(&mut control_receiver);
+        assert!(refused_as_draining(&responses, &open), "{responses:?}");
+        assert!(!actor.streams.contains_key(&open.stream_id));
+    }
+
+    /// The owner's decisions arriving after the give-up.  ROTATE_ABORT, the
+    /// only one it can make having seen no candidate, freezes admission and
+    /// old writes, is answered with this connector's closure, and its final
+    /// ROTATE_ABORTED returns the attempt to `Active` with admission open
+    /// and the stream admitted in the gap intact.
+    #[tokio::test]
+    async fn the_owner_abort_after_a_never_upgraded_give_up_settles_the_attempt() {
+        let (mut actor, attempt, _active_receiver, mut control_receiver) =
+            actor_with_a_dialling_candidate();
+        actor
+            .handle_carrier_event(CarrierEvent::CandidateFailed {
+                attempt: attempt.clone(),
+                refused_before_upgrade: true,
+            })
+            .await
+            .expect("a refused candidate is recorded");
+        let open = test_open(2);
+        actor
+            .handle_control(ControlMessage::Open(open.clone()))
+            .await
+            .expect("the OPEN in the gap is admitted");
+        drain_control_messages(&mut control_receiver);
+
+        actor
+            .handle_control(ControlMessage::RotateAbort(RotateAbort {
+                message_id: "abort".to_owned(),
+                reply_to: String::new(),
+                attempt: attempt.clone(),
+                reason: "candidate handshake deadline".to_owned(),
+                remaining_ms: 5_000,
+            }))
+            .await
+            .expect("the owner's ABORT is accepted after the give-up");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Aborting);
+        assert_eq!(
+            actor.admission,
+            Admission::Frozen,
+            "from ABORT to the final ABORTED the attempt is frozen as before"
+        );
+        assert!(actor.pending_candidate_close.is_none());
+        let late = test_open(3);
+        actor
+            .handle_control(ControlMessage::Open(late.clone()))
+            .await
+            .expect("an OPEN during the abort exchange is handled");
+        let responses = drain_control_messages(&mut control_receiver);
+        assert!(refused_as_draining(&responses, &late), "{responses:?}");
+        let aborted = responses
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateAborted(aborted) => Some(aborted),
+                _ => None,
+            })
+            .expect("ROTATE_ABORTED is sent to the owner");
+        assert_eq!(aborted.reply_to, "abort");
+        assert_eq!(aborted.closed_connection_id, attempt.new_connection_id);
+
+        actor
+            .handle_control(ControlMessage::RotateAborted(RotateAborted {
+                message_id: "aborted-final".to_owned(),
+                reply_to: aborted.message_id,
+                attempt: attempt.clone(),
+                reason: aborted.reason,
+                closed_connection_id: attempt.new_connection_id.clone(),
+            }))
+            .await
+            .expect("the owner's final ABORTED completes the abort");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        assert_eq!(actor.admission, Admission::Open);
+        assert!(
+            actor.streams.contains_key(&open.stream_id),
+            "the stream admitted before the ABORT survives it"
+        );
+    }
+
+    /// No ROTATE_QUIESCE or ROTATE_COMMIT can follow a candidate that never
+    /// presented its ticket: both follow its DATA_READY.  If the owner sends
+    /// one anyway, the open admission must not let it through.  A QUIESCE for
+    /// the attempt restores the freeze and is not applied; a COMMIT is the
+    /// protocol error it always was, with no carrier promoted.
+    #[tokio::test]
+    async fn a_quiesce_or_commit_after_a_never_upgraded_give_up_fails_closed() {
+        let (mut actor, attempt, _active_receiver, _control_receiver) =
+            actor_with_a_dialling_candidate();
+        let active_key = actor.active.key.clone();
+        actor
+            .handle_carrier_event(CarrierEvent::CandidateFailed {
+                attempt: attempt.clone(),
+                refused_before_upgrade: true,
+            })
+            .await
+            .expect("a refused candidate is recorded");
+        assert_eq!(actor.admission, Admission::Open);
+
+        let commit = RotateCommit {
+            message_id: "commit".to_owned(),
+            reply_to: "drained".to_owned(),
+            attempt: attempt.clone(),
+            snapshot_id: "snapshot".to_owned(),
+            drain_proofs: Vec::new(),
+        };
+        let refused = actor
+            .handle_control(ControlMessage::RotateCommit(commit))
+            .await
+            .expect_err("a COMMIT with no drain proof and no candidate is refused");
+        assert!(matches!(refused, ClientError::Protocol(_)), "{refused:?}");
+        assert_eq!(actor.active.key, active_key, "no carrier was promoted");
+        assert!(actor.retiring.is_none());
+        assert_eq!(actor.rotation.phase(), RotationPhase::Preparing);
+
+        actor
+            .handle_control(ControlMessage::RotateQuiesce(RotateQuiesce {
+                message_id: "quiesce".to_owned(),
+                reply_to: "prepare".to_owned(),
+                attempt,
+                roster: tunnel_protocol::rotation_control::StreamRoster::new(
+                    "snapshot",
+                    Vec::new(),
+                ),
+                remaining_ms: 5_000,
+            }))
+            .await
+            .expect("a QUIESCE for the held closure is not a protocol error");
+        assert!(actor.quiesce.pending().is_none(), "nothing to barrier");
+        assert_eq!(
+            actor.admission,
+            Admission::Frozen,
+            "an impossible QUIESCE still ends in the frozen state"
         );
     }
 

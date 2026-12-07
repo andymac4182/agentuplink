@@ -150,20 +150,35 @@ pub(super) fn redial_budget(attempt_budget: Duration) -> Duration {
     ))
 }
 
+/// Why a candidate dial produced no socket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DialFailure {
+    /// Every dial was answered `429` or `503` before the upgrade and there
+    /// was no room for another.  The ticket was never presented and nothing
+    /// attached anywhere, so the owner cannot hold a candidate for this
+    /// attempt: the old carrier is still the only one.
+    RefusedBeforeUpgrade,
+    /// Anything else: a failure that is not such a refusal, a dial that
+    /// outran its bound, or cancellation.  The ticket may have been
+    /// presented.
+    Lost,
+}
+
 /// Dial a candidate, redialling a `429` or `503` upgrade answer.
 ///
 /// `dial_once` makes one dial and answers `Err(Some(_))` only for such a
 /// refusal.  The first dial may take the whole `attempt_budget`; a redial
 /// and the wait before it must end inside [`redial_budget`].  Returns the
-/// socket, or `None` when the candidate failed: a failure that is not a
-/// refusal, a refusal with no room left, a dial that outran its bound, or
-/// cancellation.  The caller aborting this future is the other way it ends.
-pub(super) async fn dial<S, D, F>(
+/// socket, or why the candidate failed: [`DialFailure::RefusedBeforeUpgrade`]
+/// for a refusal with no room left, [`DialFailure::Lost`] for a failure that
+/// is not a refusal, a dial that outran its bound, or cancellation.  The
+/// caller aborting this future is the other way it ends.
+pub(super) async fn dial_outcome<S, D, F>(
     mut dial_once: D,
     attempt_budget: Duration,
     cancellation: &tokio_util::sync::CancellationToken,
     random: fn() -> u64,
-) -> Option<S>
+) -> Result<S, DialFailure>
 where
     D: FnMut() -> F,
     F: Future<Output = Result<S, Option<UpgradeRefusal>>>,
@@ -179,21 +194,38 @@ where
         };
         let remaining = bound.saturating_sub(started.elapsed());
         let refusal = match tokio::time::timeout(remaining, dial_once()).await {
-            Ok(Ok(socket)) => return Some(socket),
+            Ok(Ok(socket)) => return Ok(socket),
             Ok(Err(Some(refusal))) => refusal,
-            Ok(Err(None)) | Err(_) => return None,
+            Ok(Err(None)) | Err(_) => return Err(DialFailure::Lost),
         };
         match decide(redials, refusal, started.elapsed(), redial_budget, random()) {
             Decision::Redial(wait) => {
                 redials += 1;
                 tokio::select! {
-                    () = cancellation.cancelled() => return None,
+                    () = cancellation.cancelled() => return Err(DialFailure::Lost),
                     () = tokio::time::sleep(wait) => {}
                 }
             }
-            Decision::GiveUp => return None,
+            Decision::GiveUp => return Err(DialFailure::RefusedBeforeUpgrade),
         }
     }
+}
+
+/// [`dial_outcome`] without the reason, as the redial tests read it.
+#[cfg(test)]
+async fn dial<S, D, F>(
+    dial_once: D,
+    attempt_budget: Duration,
+    cancellation: &tokio_util::sync::CancellationToken,
+    random: fn() -> u64,
+) -> Option<S>
+where
+    D: FnMut() -> F,
+    F: Future<Output = Result<S, Option<UpgradeRefusal>>>,
+{
+    dial_outcome(dial_once, attempt_budget, cancellation, random)
+        .await
+        .ok()
 }
 
 #[cfg(test)]
@@ -414,6 +446,65 @@ mod tests {
             assert_eq!(socket, None);
             assert_eq!(dials.load(Ordering::SeqCst), 1);
             assert_eq!(started.elapsed(), Duration::ZERO);
+        }
+
+        /// The reason is `RefusedBeforeUpgrade` only when the last answer was
+        /// a refusal with no room for another dial, so every dial was one.
+        /// A refusal followed by any other failure, a dial cut at its bound
+        /// and a cancelled wait are `Lost`: the ticket may have been
+        /// presented.
+        #[tokio::test(start_paused = true)]
+        async fn only_refusals_throughout_report_refused_before_upgrade() {
+            let refused: Result<(), _> = dial_outcome(
+                || async { Err(Some(REFUSED)) },
+                Duration::from_secs(2),
+                &CancellationToken::new(),
+                no_jitter,
+            )
+            .await;
+            assert_eq!(refused, Err(DialFailure::RefusedBeforeUpgrade));
+
+            let dials = AtomicU32::new(0);
+            let then_lost: Result<(), _> = dial_outcome(
+                || async {
+                    match dials.fetch_add(1, Ordering::SeqCst) {
+                        0 => Err(Some(REFUSED)),
+                        _ => Err(None),
+                    }
+                },
+                Duration::from_secs(10),
+                &CancellationToken::new(),
+                no_jitter,
+            )
+            .await;
+            assert_eq!(then_lost, Err(DialFailure::Lost));
+            assert_eq!(dials.load(Ordering::SeqCst), 2);
+
+            let dials = AtomicU32::new(0);
+            let then_hung: Result<(), _> = dial_outcome(
+                || async {
+                    if dials.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Err(Some(REFUSED));
+                    }
+                    std::future::pending().await
+                },
+                Duration::from_secs(3),
+                &CancellationToken::new(),
+                no_jitter,
+            )
+            .await;
+            assert_eq!(then_hung, Err(DialFailure::Lost));
+
+            let cancellation = CancellationToken::new();
+            cancellation.cancel();
+            let cancelled: Result<(), _> = dial_outcome(
+                || async { Err(Some(REFUSED)) },
+                Duration::from_secs(10),
+                &cancellation,
+                no_jitter,
+            )
+            .await;
+            assert_eq!(cancelled, Err(DialFailure::Lost));
         }
 
         /// A relay that names a delay longer than what is left is not slept

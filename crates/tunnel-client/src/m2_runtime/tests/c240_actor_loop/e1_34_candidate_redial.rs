@@ -218,6 +218,102 @@ async fn an_open_is_admitted_mid_redial_and_an_abort_during_a_dial_joins_it() {
     .expect("an abort during a redial dial");
 }
 
+/// The connector gives up first, through the real loop: the relay refuses
+/// before the upgrade and names a delay longer than the attempt, so the dial
+/// task reports the candidate failed after one request, with the ticket
+/// never presented.  The owner has seen no candidate and aborts only at its
+/// handshake deadline; an OPEN it forwards before then is admitted.
+///
+/// Measured in `verify-m7-trust-expiry` (4 failures in 30 runs): the
+/// connector froze at the give-up and refused that OPEN `GOAWAY` "connector
+/// is draining", which the consumer saw as a close after its upgrade.
+///
+/// The owner's ROTATE_ABORT then settles the attempt as before.  That the
+/// give-up came first is evidenced by the abort finding no dial task to
+/// join.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_after_the_redial_gave_up_is_admitted_until_the_owner_aborts() {
+    const REFUSE_PAST_THE_ATTEMPT: Step = Step::Refuse {
+        status: 503,
+        retry_after_seconds: Some(30),
+    };
+    run(&[REFUSE_PAST_THE_ATTEMPT], false, async |fixture| {
+        fixture.control.control(prepare(10_000)).await?;
+        until("the refused dial", || dials(fixture) == 1).await?;
+        // The dial task gives up at once (the named delay does not fit) and
+        // its event reaches the session loop; nothing on the wire marks that,
+        // so allow it far longer than it takes.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let mut open = test_open(1);
+        open.initial_send_window = WINDOW;
+        open.initial_receive_window = WINDOW;
+        open.metadata.insert(
+            "permission_digest".to_owned(),
+            "c240-synthetic-permission".to_owned(),
+        );
+        open.metadata
+            .insert("grant_revision".to_owned(), "7".to_owned());
+        let open_message_id = open.message_id.clone();
+        fixture.control.control(ControlMessage::Open(open)).await?;
+        let refusal = fixture
+            .control
+            .wait(|log| {
+                log.iter().find_map(|wire| match wire {
+                    Wire::Control(message) => match message.as_ref() {
+                        ControlMessage::Opened(opened) if opened.stream_id == 1 => Some(None),
+                        ControlMessage::Rejected(rejected)
+                            if rejected.reply_to == open_message_id =>
+                        {
+                            Some(Some(rejected.code.clone()))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+            })
+            .await?;
+        require!(
+            refusal.is_none(),
+            "an OPEN after the redial gave up was refused {refusal:?}"
+        );
+        let state = fixture.probe.wait(|_| true).await?;
+        require!(!state.frozen, "admission froze at the give-up");
+        let (_, upgrades) = listener(fixture);
+        require!(
+            dials(fixture) == 1 && upgrades == 0,
+            "the candidate dialled again or completed an upgrade"
+        );
+
+        fixture.control.control(abort()).await?;
+        let aborted = aborted_reply(fixture).await?;
+        require!(
+            aborted.closed_connection_id == "c240-candidate",
+            "the abort attested {:?}",
+            aborted.closed_connection_id
+        );
+        require!(
+            fixture.probe.evidence.borrow().dial_joins.is_empty(),
+            "the abort found a dial task: the give-up had not happened first"
+        );
+        fixture.probe.wait(|state| state.frozen).await?;
+        fixture
+            .control
+            .control(ControlMessage::RotateAborted(RotateAborted {
+                message_id: "c240-owner-aborted".to_owned(),
+                reply_to: aborted.message_id,
+                attempt: Fixture::attempt(),
+                reason: "synthetic owner abort".to_owned(),
+                closed_connection_id: "c240-candidate".to_owned(),
+            }))
+            .await?;
+        fixture.probe.wait(|state| !state.frozen).await?;
+        fixture.open(2).await
+    })
+    .await
+    .expect("an OPEN after the redial gave up");
+}
+
 /// ROTATE_ABORT while the redial is waiting out a named delay: the wait is
 /// abandoned and no dial follows it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -607,7 +703,7 @@ async fn a_recovery_candidate_refused_for_its_whole_attempt_fails_once_and_is_re
         );
         let ActorEvent::Data(event) = event;
         require!(
-            matches!(&event, CarrierEvent::CandidateFailed { attempt } if *attempt == recovery.attempt(1)),
+            matches!(&event, CarrierEvent::CandidateFailed { attempt, .. } if *attempt == recovery.attempt(1)),
             "the dial task did not report its own candidate failed"
         );
         let dials = recovery.dials();
