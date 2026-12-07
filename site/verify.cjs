@@ -21,6 +21,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     const route = new URL(req.url, 'http://localhost').pathname;
     const files = { '/': 'index.html', '/style.css': 'style.css', '/hero.jpg': 'hero.jpg', '/theme.css': 'theme.css', '/theme.js': 'theme.js', '/brand-lab': 'brand-lab.html', '/brand-lab.css': 'brand-lab.css', '/brand-lab.js': 'brand-lab.js', '/logo-board.png': 'logo-board.png' };
     files['/docs.css'] = 'docs.css';
+    files['/favicon.svg'] = 'favicon.svg';
     files['/releases.js'] = 'releases.js';
     files['/architecture.css'] = 'architecture.css';
     files['/architecture.js'] = 'architecture.js';
@@ -29,7 +30,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     if (doc) files[route] = `docs/${doc[1] || 'index'}.html`;
     if (!files[route]) { res.writeHead(404).end(); return; }
     for (const { key, value } of headers) res.setHeader(key, value);
-    res.setHeader('Content-Type', route.endsWith('.css') ? 'text/css' : route.endsWith('.js') ? 'text/javascript' : route.endsWith('.jpg') ? 'image/jpeg' : route.endsWith('.png') ? 'image/png' : 'text/html');
+    res.setHeader('Content-Type', route.endsWith('.svg') ? 'image/svg+xml' : route.endsWith('.css') ? 'text/css' : route.endsWith('.js') ? 'text/javascript' : route.endsWith('.jpg') ? 'image/jpeg' : route.endsWith('.png') ? 'image/png' : 'text/html');
     res.end(await fs.readFile(path.join(root, files[route])));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -51,6 +52,14 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     return { context, page, failures };
   }
   const background = page => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  // Every page declares the icon, and it loads: without the link a browser asks
+  // for /favicon.ico, which the site does not have, and logs a 404.
+  const icon = async page => {
+    assert.equal(await page.locator('link[rel="icon"]').getAttribute('href'), '/favicon.svg');
+    const response = await page.request.get(new URL('/favicon.svg', page.url()).href);
+    assert.equal(response.status(), 200);
+    assert.match(response.headers()['content-type'], /^image\/svg\+xml/);
+  };
   const fits = page => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
 
   try {
@@ -60,6 +69,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     for (const [width, height] of [[1440, 1000], [1920, 1080], [768, 1024], [390, 844], [320, 740]]) {
       const { context, page, failures } = await open({ viewport: { width, height } });
       await page.goto(base, { waitUntil: 'networkidle' });
+      await icon(page);
       assert.equal(await page.locator('h1').innerText(), 'Agent Uplink');
       for (const theme of ['dark', 'light']) {
         await page.getByLabel('Colour theme').selectOption(theme);
@@ -84,6 +94,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       await page.locator('.button').click();
       await page.waitForURL('**/docs/setup');
       await page.goto(url('/brand-lab'), { waitUntil: 'networkidle' });
+      await icon(page);
       assert.equal(await page.locator('.option').count(), 20);
       assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
       assert(await fits(page), `brand lab overflows at ${width}`);
@@ -92,6 +103,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
       for (const slug of DOCS) {
         const response = await page.goto(url(`/docs/${slug}`), { waitUntil: 'networkidle' });
+        await icon(page);
         assert.equal(response.status(), 200);
         assert.equal(await page.locator('h1').count(), 1);
         assert.equal(await page.locator('[aria-current="page"]').count(), 1);
