@@ -287,6 +287,12 @@ pub use held_cut_recovery::{
     validate_held_cut_recovery_evidence, verify as verify_held_cut_recovery,
     verify_embedded as verify_held_cut_embedded, verify_graceful_departure,
 };
+mod candidate_close;
+pub use candidate_close::{
+    CandidateCloseEpisodeEvidence, CandidateCloseEvidence, CandidateFailureReports,
+    validate_candidate_close_episode_evidence, validate_candidate_close_evidence,
+    verify as verify_candidate_close,
+};
 mod readiness;
 pub use readiness::{PeerReadinessEvidence, validate_peer_readiness_evidence};
 mod owner_local_capacity;
