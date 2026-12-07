@@ -2,7 +2,12 @@
 //!
 //! The first case holds the exact approved peer UDP address while the real
 //! configured relay starts.  Startup must fail within the bounded process
-//! deadline; the relay cannot choose another address.  The second case signs a
+//! deadline; the relay cannot choose another address.  The same case seeds a
+//! departure marker for the node, as its previous boot's graceful stop would
+//! have left, and requires the marker gone after the refused start: the
+//! production start path deletes it before it binds the peer endpoint (task
+//! row E1-33), and the process that failed at that bind never wrote a beacon,
+//! so nothing else can have deleted it.  The second case signs a
 //! versioned membership update for a freshly reserved UDP address, publishes
 //! the matching checkpoint, and proves that the configured process reaches
 //! readiness on that approved address before its joined shutdown and fixture
@@ -21,7 +26,7 @@ use std::{
 };
 
 use chrono::Utc;
-use tunnel_catalog::{RedisCatalog, RedisMembershipPublisher};
+use tunnel_catalog::{Catalog, RedisCatalog, RedisMembershipPublisher, RelayBeacon};
 use tunnel_test_harness::{
     ClusterFixture, FixturePki, HarnessError, ManagedProcess, OidcFixture, ProcessSpec, Result,
 };
@@ -41,6 +46,8 @@ const PROCESS_DEADLINE: Duration = Duration::from_secs(8);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(8);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(100);
 const DIAGNOSTIC_MAX: usize = 16 * 1024;
+/// Far longer than the test: the marker cannot lapse on its own inside it.
+const STALE_MARKER_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug)]
 enum PortScenario {
@@ -133,6 +140,8 @@ impl PartialFixture {
 struct ConfiguredFixture {
     _files: FixtureFiles,
     catalog: RedisCatalog,
+    deployment_incarnation: String,
+    node_id: String,
     redis_proxy: RedisTlsProxy,
     checkpoint_server: CheckpointServer,
     relay_binary: PathBuf,
@@ -242,6 +251,27 @@ async fn run_collision_process(fixture: &mut ConfiguredFixture) -> Result<()> {
         ));
     }
     initialize_state(&fixture.relay_binary, &fixture.config_path).await?;
+    // E1-33: the marker this node's previous boot would have left.
+    fixture
+        .catalog
+        .publish_relay_departure(
+            &RelayBeacon {
+                deployment_incarnation: fixture.deployment_incarnation.clone(),
+                node_id: fixture.node_id.clone(),
+                boot_id: "m7-port-binding-previous-boot".to_owned(),
+            },
+            STALE_MARKER_TTL,
+        )
+        .await
+        .map_err(|error| HarnessError::Redis(format!("seeding a departure marker: {error}")))?;
+    let seeded = relay_presence(fixture).await?;
+    if seeded.departed.as_deref() != Some("m7-port-binding-previous-boot")
+        || seeded.beacon.is_some()
+    {
+        return Err(HarnessError::Process(format!(
+            "control: the seeded departure marker is not what the authority holds: {seeded:?}"
+        )));
+    }
     let mut process = ManagedProcess::spawn(
         format!("m7-{}", PortScenario::Collision.label()),
         common::relay_serve_process_spec(&fixture.relay_binary)
@@ -262,6 +292,24 @@ async fn run_collision_process(fixture: &mut ConfiguredFixture) -> Result<()> {
     let diagnostic = process_diagnostic(&process);
     let joined_status = process.shutdown(SHUTDOWN_GRACE).await?;
     assert_addr_in_use_bind_failure(status, joined_status, &diagnostic)?;
+    // The process got as far as the peer endpoint bind and no further, so it
+    // wrote no beacon (the control below): only the startup clear, which runs
+    // just before that bind, can have deleted the seeded marker.
+    let after = relay_presence(fixture).await?;
+    if after.beacon.is_some() {
+        return Err(HarnessError::Process(
+            "control: a relay refused at its peer bind had written a beacon, so the beacon \
+             write could have deleted the marker instead of the startup clear"
+                .into(),
+        ));
+    }
+    if after.departed.is_some() {
+        return Err(HarnessError::Process(
+            "the production start path left its node's stale departure marker in place: a \
+             peer could read it beside the starting process"
+                .into(),
+        ));
+    }
     if UdpSocket::bind(fixture.peer_bind).is_ok() {
         return Err(HarnessError::Process(
             "occupied approved peer address became available before the relay refusal was asserted"
@@ -269,6 +317,14 @@ async fn run_collision_process(fixture: &mut ConfiguredFixture) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+async fn relay_presence(fixture: &ConfiguredFixture) -> Result<tunnel_catalog::RelayPresence> {
+    fixture
+        .catalog
+        .read_relay_presence(&fixture.deployment_incarnation, &fixture.node_id)
+        .await
+        .map_err(|error| HarnessError::Redis(format!("reading relay presence: {error}")))
 }
 
 fn assert_addr_in_use_bind_failure(
@@ -664,6 +720,8 @@ async fn create_fixture_inner(
     Ok(ConfiguredFixture {
         _files: files,
         catalog,
+        deployment_incarnation,
+        node_id,
         redis_proxy,
         checkpoint_server,
         relay_binary,

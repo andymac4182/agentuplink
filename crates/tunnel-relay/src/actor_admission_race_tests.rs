@@ -315,6 +315,7 @@ impl PendingOpenFixture {
                 // cause; the trust-expiry guard supplies one only when its
                 // admission edge proved the expiry.
                 cause: None,
+                peer_admission: Default::default(),
             })
             .await;
     }

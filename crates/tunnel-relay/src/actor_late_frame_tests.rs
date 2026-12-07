@@ -151,6 +151,7 @@ impl LateFixture {
                     terminal: false,
                     pending_terminal: None,
                     terminal_fin_failure: false,
+                    clean_close: Default::default(),
                     admission: crate::actor::StreamAdmission::Admitted,
                     closed: CancellationToken::new(),
                     admission_lease: CancellationToken::new(),
@@ -1863,6 +1864,7 @@ async fn a_close_completed_by_the_shutdown_drain_latches_planned_drain() {
             stream_id: STREAM_A,
             operation_id: operation_id(STREAM_A),
             cause: None,
+            peer_admission: Default::default(),
             response,
         });
     assert_eq!(
@@ -1892,6 +1894,7 @@ async fn a_close_completed_by_the_shutdown_drain_latches_planned_drain() {
             stream_id: STREAM_B,
             operation_id: operation_id(STREAM_B),
             cause: Some(StreamTerminalCause::PeerMembershipExpired),
+            peer_admission: Default::default(),
             response,
         });
     assert_eq!(receiver.try_recv().ok(), Some(true));

@@ -50,6 +50,13 @@ struct Fixture {
 
 impl Fixture {
     async fn start(timeouts: ListenerTimeouts) -> TestResult<Self> {
+        Self::start_with(timeouts, tunnel_transport::AcceptedSocketOptions::default()).await
+    }
+
+    async fn start_with(
+        timeouts: ListenerTimeouts,
+        options: tunnel_transport::AcceptedSocketOptions,
+    ) -> TestResult<Self> {
         let key = KeyPair::generate()?;
         let mut params = CertificateParams::default();
         params
@@ -94,7 +101,7 @@ impl Fixture {
             router,
             server_config,
             cancel.clone(),
-            tunnel_transport::AcceptedSocketOptions::default(),
+            options,
             timeouts,
         ));
 
@@ -358,5 +365,65 @@ async fn idle_keep_alive_connection_is_closed_by_the_header_read_bound() -> Test
     );
 
     drop(stream);
+    fixture.shutdown().await
+}
+
+/// E1-33: a stop-accepting request closes the listening socket at once and
+/// leaves every accepted connection served until the listener itself is
+/// cancelled.  A relay uses it at the start of a graceful stop, so no new
+/// device or consumer connection is admitted while the actor still drains.
+///
+/// Red without the stop-accepting branch in the accept loop: the connection
+/// attempted after the request is accepted and answered.
+#[tokio::test]
+async fn stop_accepting_refuses_new_connections_and_keeps_serving_accepted_ones() -> TestResult {
+    let stop_accepting = CancellationToken::new();
+    let fixture = Fixture::start_with(
+        ListenerTimeouts::default(),
+        tunnel_transport::AcceptedSocketOptions {
+            stop_accepting: Some(stop_accepting.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    // Control: the listener accepts and serves before the request.
+    let mut control = fixture.handshake().await?;
+    write_request(&mut control, "/quick", true).await?;
+    assert!(read_response(&mut control).await?.contains(QUICK_BODY));
+
+    // One request is in flight across the stop, one connection is idle.
+    let mut in_flight = fixture.handshake().await?;
+    write_request(&mut in_flight, "/slow", false).await?;
+    let mut idle = fixture.handshake().await?;
+    write_request(&mut idle, "/quick", false).await?;
+    assert!(read_response(&mut idle).await?.contains(QUICK_BODY));
+
+    stop_accepting.cancel();
+    let stopped_at = Instant::now();
+    // The listening socket is closed: the operating system refuses.
+    // (A connection that reached the listen backlog as the socket closed is
+    // reset; from then on every attempt is refused.)
+    loop {
+        match TcpStream::connect(fixture.address).await {
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+            _ if stopped_at.elapsed() < Duration::from_secs(1) => {
+                sleep(Duration::from_millis(5)).await;
+            }
+            _ => return Err("the listening socket was open 1 s after stop-accepting".into()),
+        }
+    }
+    assert!(
+        !fixture.server.is_finished(),
+        "the listener ended on stop-accepting instead of serving on"
+    );
+
+    // Accepted connections are still served: the in-flight request finishes
+    // and the idle keep-alive connection takes a new request.
+    assert!(read_response(&mut in_flight).await?.contains(SLOW_BODY));
+    write_request(&mut idle, "/quick", true).await?;
+    assert!(read_response(&mut idle).await?.contains(QUICK_BODY));
+    assert!(!fixture.server.is_finished());
+
     fixture.shutdown().await
 }

@@ -35,6 +35,12 @@ Configuration tests must preserve these defaults and reject invalid values:
 
 **A logged result counts only if it names the run that wrote it (M6-C16).** Concurrent agents in one session share a scratchpad directory, so a generic name such as `bundle.log` or `verify.log` can hold another worker's older output, in the right format, at the path the reader expects. Write each run's output to a new, unique name -- a nonce of label, UTC time and process id -- and put the nonce and the commit (`head=`) inside the file, as the first and last lines. Before quoting a figure from a file, check that its nonce and head are the run you started; a file that cannot be attributed is unmeasured. Scripts that choose their own output location do the same: the `m6-*-verify.sh` scripts use `mktemp -d`, `m7-local-source-parity-build.sh` makes a new `run-*` directory, and `m7-gates-parallel.sh` makes `gates-<label>-<UTC>-<pid>` with a `run.txt` stamp (`scripts/test_scratch_log_names.py` fails if two runs with one label share a directory).
 
+### The harness's main-thread stack
+
+`tunnel-test-harness` dispatches about eighty commands from one `match` in an `async fn main`. In an unoptimised build every future an `async` body creates gets a slot in that body's stack frame whether or not its arm runs, so the frame of `main` was the sum of every scenario future. Measured on macOS arm64 (debug profile, debug info off), read from the function prologue: 6388 KiB of the 8160 KiB main-thread stack. The deepest gate, `verify-m2-faults`, which runs the client's `connect` in process, needed between 8320 and 8448 KiB and aborted with `thread 'main' has overflowed its stack` (3 of 3 runs) from the commit that added the eightieth-odd arm; it was not recursion (38 frames, each function once) and not the client (its whole chain is about 0.4 MiB, and the largest frame in the debug `tunnel-client` binary is 116 KiB).
+
+Every arm now builds its future through `boxed` in `src/main.rs`: the future is created in that helper's frame and `main` holds a pointer. After the change `main`'s frame is 19 KiB and `verify-m2-faults` needs between 2048 and 2304 KiB, so about 5.8 MiB of the default stack is free at its deepest point. **A new command arm must go through `boxed`.** `tests/main_stack_frame.rs` runs the built binary's `--help` with the main-thread stack limited to 1024 KiB (`ulimit -s`); the frame is allocated on the first poll whichever command is asked for, so an arm added without `boxed` that brings the frame back over that limit aborts the test (red against the previous `main`: SIGABRT). The stack a gate needs is measured the same way: `( ulimit -s <KiB> && tunnel-test-harness <gate> )`.
+
 ## Repeatable M7 harness commands
 
 Build the workspace binaries with `cargo build --workspace --locked` before
@@ -68,6 +74,15 @@ uses a synthetic owner callback. The production command uses real relay actors,
 CLI/device WebSockets and public consumers across three relays.
 
 The M7 script also runs the exact ignored test
+`production_cluster::e1_27_forwarded_clean_close::e1_27_a_record_and_a_fin_behind_one_refresh_are_confirmed_through_a_forwarded_ingress`
+(E1-27). The real client attaches to owner A through a path that delays only
+what it sends on its control socket; a consumer on ingress B writes a record
+and closes while the device's refresh challenge is in that path, so the device
+holds the record and A's FIN behind a refresh A has not seen. A must confirm
+the refresh, and the device must then answer the record and end the stream
+with its own FIN, with no RESET in either direction.
+
+The M7 script also runs the exact ignored test
 `production_cluster::forwarded_control_liveness::cli_reconnect::m6c68_cli_reconnects_after_both_forwarded_paths_vanish`.
 It starts the shipped CLI through ingress B onto remote owner A, requires 70
 seconds of healthy control-session idleness, then cuts both current client TCP
@@ -83,6 +98,15 @@ control gate still proves protocol heartbeat bindings and isolates cleanup from
 the production 60-second peer timeout. All three negative controls and the
 restored CLI/raw/barrier checks passed locally; M6-C68 remains open for the
 complete combined candidate workspace and M1/M2/M7 gates.
+
+`verify-m7-production` takes its liveness/readiness split (`/livez` live
+while `/readyz` is unready) from a held cut of the surviving ingress's path
+to the owner relay while that relay runs, restored before the owner relay is
+stopped. Until E1-33 it took the split from the unready window after the
+owner relay's orderly stop; that stop is now announced and need not produce
+one. After the stop the gate requires the explicit no-owner answer, every
+survivor excusing the stopped relay by its departure within the bound, and
+`/readyz` ready; it prints how many unready observations followed the stop.
 
 `verify-m7-production` also records and asserts the IN-10/OG-05 heartbeat,
 liveness and shutdown evidence, printed as a
@@ -139,13 +163,37 @@ so these gates exercise cluster readiness with the absent-peer excuse of
   refresh pass whose probe got no answer.
 - **Stopping a relay** (`shutdown_node`, and cluster teardown) is the orderly
   drain, and ends as `ClusterRelay::shutdown` ends: the beacon is deleted, for
-  that boot only, after the relay has drained and released its ownership. The
-  survivors fail closed first and are ready again after two consecutive passes
-  that read no beacon. The fixture refreshes routes every second, so the bound
-  is 3 x (1 s interval + 5 s probe deadline + 2 s beacon read deadline) =
-  24 seconds from the return of the stop: two confirming passes, plus the pass
-  that was in flight and may have read the beacon before it was deleted.
-  Measured: 10.7 to 10.9 seconds.
+  that boot only, after the relay has drained and released its ownership.
+  Since E1-33 the stop is also announced: the relay writes its departure
+  marker when it owns nothing, and a survivor that had read its beacon
+  excuses it on its first unanswered pass. **A gate must not expect the
+  survivors to fail closed after this stop**: they may be unready for the
+  pass that ran before the marker was readable, or not at all. That is
+  asserted, not only printed: `verify-m7-production` and
+  `verify-e1-33-graceful-departure` sample every survivor's readiness every
+  5 ms from before the stop until after the release window, and fail on any
+  run of unready samples that began before the stop, began more than one
+  presence-read deadline (2 s) after the marker was readable, or outlasted
+  the window (marker + 1 s refresh period + 5 s probe deadline + 2 s read
+  deadline + 1 s). A run inside the window is the known ordering gap
+  (docs/cluster.md) and is reported with its length. Both gates also require
+  samples on both sides of the window, so the check cannot pass unsampled.
+  What is required besides is that the stopped relay owns nothing, that every
+  survivor holds its route `absent` (required, excused, not routable),
+  excused by departure, and is ready, within the same 24 second bound from
+  the return of the stop, 3 x (1 s interval + 5 s probe deadline + 2 s
+  beacon read deadline). Measured: 5.6 to 5.9 seconds, which is the probe
+  running into its deadline before the pass reads the marker.
+- **Killing a relay** (`ProductionRelay::kill`, used by
+  `verify-e1-33-graceful-departure` only) drops it without the ordered
+  shutdown: no departure is published and the beacon is left to lapse. This
+  is where the fail-closed rule is asserted for a relay that is gone: the
+  last relay must be unready and refuse consumers
+  `503 CLUSTER_UNREADY not_dispatched` for as long as the killed relay's
+  beacon is present, never excuse it in that time, read no marker, and
+  excuse it by confirmations within 24 seconds of the beacon lapsing.
+  Measured: unready 10.0 s after the kill, beacon lapsed after 13.9 s,
+  excused 6.1 s after the lapse (three runs).
 - **Cutting a peer path** (`set_peer_path_drop`, `set_peer_path_drop_from`)
   leaves the target running, so its beacon stays present and it is never
   excused: this is the alive-but-unreachable case, and it fails closed for as
@@ -160,14 +208,67 @@ so these gates exercise cluster readiness with the absent-peer excuse of
   for the whole 24 second bound and requires the target's beacon present, no
   relay excusing it at any sample and the ingress still unready at the end;
   its first cut is released within a few seconds and would pass either way.
+  `verify-e1-33-held-cut-recovery` holds the cut with a device attached
+  through a non-owner ingress: released on the connector's report of recovery
+  attempt 2 the same session recovers, and held past the 30 second episode
+  the CLI exits retryable after three attempts (E1-33).  The released
+  episode also puts a record in flight across the cut on a second stream
+  (sampled emitted, unacknowledged, session still active) and requires it to
+  complete once with exact cursors; a third episode sends the consumer
+  through a non-owner ingress, where the cut stream must end explicitly and a
+  fresh stream must carry the next record.
+  `verify-e1-33-held-cut-embedded` runs the released and held cuts through
+  `supervisor::run` with `Resilience::Unattended`: released recovers the same
+  session with no `Disconnected` event; held ends that session with one
+  retryable `Disconnected` and the supervisor reconnects a fresh session.
+  `verify-e1-33-graceful-departure` stops the relay that owns a live session
+  and holds it between its departure marker and the rest of its shutdown: it
+  asserts the marker present, the beacon deleted and no owner record naming
+  the stopped relay at that point (the device reconnects by itself, so it may
+  already be owned by a survivor), and that every survivor excuses the relay
+  by its departure.
+  It measures but does not assert that the peer listener is still open then;
+  on this tree it is not (docs/cluster.md, known gap).  It then requires the
+  departed route `absent` and every survivor ready, the device attached to a
+  survivor by itself and serving a record there, and finally kills the other
+  survivor to assert the fail-closed rule that an announced stop no longer
+  shows (see "Killing a relay" below).  The hold is
+  `tunnel_relay::DepartureBarrier`, compiled only with the relay crate's
+  `test-hooks` feature, which this harness alone enables, and the hold itself
+  only into a debug build: the harness is a workspace member, so a
+  `--workspace --release` build (`scripts/m7-local-source-parity-build.sh
+  --profile release`, the flood and listener-capacity demos) unifies the
+  feature into the relay it builds, and that relay has no hold.  The gate
+  refuses to run from a release build.  Builds that ship (`release.yml`,
+  `scripts/package_release.py`, both Dockerfiles, the soak workflow) build
+  their packages by name without the harness and never get the feature.  The fixture stops
+  its relays through `RunningRelay::shutdown`; it does not build a
+  `ClusterRelay`.  The production stop (`ClusterRelay::shutdown`) is covered
+  by `tests/e1_embedded_node.rs`: each host of its rolling restart must
+  leave the marker of the boot that was live and no beacon after
+  `relay.shutdown()`, its next boot must have deleted the marker, and a host
+  killed with SIGKILL must leave none.  Which stop publishes is decided by
+  `departure_may_be_published`, covered by unit tests of both ways the actor
+  can be stopped and of the refusing cases, including an actor that ended
+  without running `close_all`.  The production start path's delete of a
+  stale marker is covered by `tests/m7_deployment_port_binding.rs` (the
+  real binary, refused at its peer bind after the delete; red when the call
+  is removed from `startup.rs`).  A graceful stop closes the public
+  listening sockets before it waits for the actor: covered by
+  `stop_accepting_refuses_new_connections_and_keeps_serving_accepted_ones`
+  (transport) and the two `e1_33_*stop_accepting*` relay lifecycle tests.
 
 What the fixture does **not** model:
 
-- **A killed relay.** The fixture has no hard stop: it cannot leave a beacon
-  to lapse, so the 15 to 35 second path after a kill is not exercised by any
-  in-process gate. The `unreachable-peer` case of the
+- **A killed relay, outside one gate.** Only
+  `verify-e1-33-graceful-departure` kills a fixture relay (above); it drops
+  the relay's tasks, which is not a process kill: the dropped actor still
+  runs its own close, so ownership is released, unlike after `SIGKILL`.
+  The `unreachable-peer` case of the
   [process matrix](#process-bootstrap-and-capacity-fault-matrix) covers a
-  beacon that is present and then removed against the real executable.
+  beacon that is present and then removed against the real executable, and
+  `tests/e1_embedded_node.rs` kills a real host with `SIGKILL` and requires
+  the survivors unready, then ready again by themselves, with no marker.
 - **A request toward an excused relay.** The orderly stop releases the
   stopped relay's ownership, so no fixture device is ever left owned by an
   absent relay and the `PEER_UNAVAILABLE` / `peer_absent` fast refusal is not
@@ -530,7 +631,13 @@ bounded exit. Signed membership names a second relay whose advertised peer
 endpoint has no listener, and whose liveness beacon the fixture keeps present
 in Redis: a peer that is running but unreachable. The relay must stay alive,
 live and unready for 24 seconds while emitting its typed probe-failure
-diagnostic. The fixture then removes the beacon, and the same process must be
+diagnostic. That diagnostic is written when the first refresh pass returns,
+so it is required within one refresh tick plus the probe deadline plus the
+beacon read deadline plus a 2 second margin (11 s with this fixture), taken
+from the relay's exported constants; a test in the same file fails if the
+window is shorter than those bounds. It was previously checked once, 6 s
+after the start, against a diagnostic measured at 5.1 to 5.2 s. The fixture
+then removes the beacon, and the same process must be
 ready without its peer within 20 seconds and say so (E1-14: two refresh passes
 confirm the peer is gone). Last, the case binds a real peer listener at that
 exact advertised address, presenting the second relay's own signed peer

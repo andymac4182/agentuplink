@@ -40,8 +40,8 @@ pub use types::{
     GrantSpec, MAX_ATTACHMENT_TICKETS_PER_DEVICE, MAX_RELAY_BEACON_TTL,
     MAX_SIGNED_MEMBERSHIP_BYTES, MAX_SIGNED_MEMBERSHIP_RECORDS, MIN_RELAY_BEACON_TTL,
     MembershipRecord, MembershipRole, OwnerClaim, OwnerClaimRequest, OwnerToken, PermissionSet,
-    PrincipalIdentity, RelayBeacon, ServiceId, ServiceRecord, ServiceSpec, SignedMembershipRecord,
-    TenantId, TenantRecord, UserId, UserRecord,
+    PrincipalIdentity, RelayBeacon, RelayPresence, ServiceId, ServiceRecord, ServiceSpec,
+    SignedMembershipRecord, TenantId, TenantRecord, UserId, UserRecord,
 };
 
 use async_trait::async_trait;
@@ -285,7 +285,58 @@ pub trait Catalog: Send + Sync {
     async fn clear_relay_beacon(&self, _beacon: &RelayBeacon) -> Result<bool, CatalogError> {
         Err(CatalogError::Conflict(RELAY_BEACON_UNSUPPORTED))
     }
+
+    /// Announce a graceful stop (task row E1-33): in one step, write a
+    /// departure marker holding this boot identifier with lifetime `ttl` and
+    /// delete this exact boot's beacon.  The marker is never permanent.
+    ///
+    /// After it, [`Self::refresh_relay_beacon`] for the same boot is refused
+    /// while the marker lives, so a late refresh cannot resurrect the beacon;
+    /// a refresh by any other boot of the node deletes the marker.
+    async fn publish_relay_departure(
+        &self,
+        _beacon: &RelayBeacon,
+        _ttl: std::time::Duration,
+    ) -> Result<(), CatalogError> {
+        Err(CatalogError::Conflict(RELAY_BEACON_UNSUPPORTED))
+    }
+
+    /// Delete `node_id`'s departure marker, whatever boot wrote it (task row
+    /// E1-33).  A starting relay calls this before it binds its private
+    /// peer endpoint and before it serves anything, so a marker its
+    /// predecessor left cannot be read beside a process that answers a
+    /// probe.  The public TCP listeners are already bound by then (the
+    /// caller hands them in bound); none is served until after this call.
+    /// `Ok(true)` when a marker was there.
+    async fn clear_relay_departure(
+        &self,
+        _deployment_incarnation: &str,
+        _node_id: &str,
+    ) -> Result<bool, CatalogError> {
+        Err(CatalogError::Conflict(RELAY_BEACON_UNSUPPORTED))
+    }
+
+    /// Read a node's beacon and departure marker in one step.  The same
+    /// rule as [`Self::read_relay_beacon`]: only an authority that answered
+    /// can report either absent.  A catalog without departure markers
+    /// reports the beacon alone.
+    async fn read_relay_presence(
+        &self,
+        deployment_incarnation: &str,
+        node_id: &str,
+    ) -> Result<RelayPresence, CatalogError> {
+        Ok(RelayPresence {
+            beacon: self
+                .read_relay_beacon(deployment_incarnation, node_id)
+                .await?,
+            departed: None,
+        })
+    }
 }
+
+/// The `CatalogError::Conflict` detail of a beacon refresh by a boot that
+/// has already announced its departure.
+pub const RELAY_DEPARTED: &str = "relay has announced its departure";
 
 /// The `CatalogError::Conflict` detail of a catalog without relay beacons.
 pub const RELAY_BEACON_UNSUPPORTED: &str = "relay liveness beacon is not supported";
@@ -812,6 +863,116 @@ mod tests {
                 .await,
             Err(CatalogError::InvalidInput("signed membership count"))
         ));
+    }
+
+    /// E1-33 parity with the Redis catalog: the graceful-departure marker.
+    #[tokio::test]
+    async fn memory_relay_departure_matches_the_redis_contract() {
+        let catalog = MemoryCatalog::default();
+        let boot = |boot: &str| RelayBeacon {
+            deployment_incarnation: "inc".into(),
+            node_id: "node-d".into(),
+            boot_id: boot.into(),
+        };
+        let ttl = std::time::Duration::from_secs(2);
+        let presence = |beacon: Option<&str>, departed: Option<&str>| crate::RelayPresence {
+            beacon: beacon.map(str::to_owned),
+            departed: departed.map(str::to_owned),
+        };
+        assert_eq!(
+            catalog.read_relay_presence("inc", "node-d").await.unwrap(),
+            presence(None, None),
+            "control: nothing before the first write"
+        );
+        catalog
+            .refresh_relay_beacon(&boot("boot-1"), ttl)
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog.read_relay_presence("inc", "node-d").await.unwrap(),
+            presence(Some("boot-1"), None)
+        );
+        // Departure: the marker is written and this boot's beacon deleted
+        // in one step.
+        catalog
+            .publish_relay_departure(&boot("boot-1"), ttl)
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog.read_relay_presence("inc", "node-d").await.unwrap(),
+            presence(None, Some("boot-1"))
+        );
+        assert_eq!(
+            catalog.read_relay_presence("inc", "node-e").await.unwrap(),
+            presence(None, None),
+            "the marker is scoped to its node"
+        );
+        // A late refresh by the departed boot cannot resurrect its beacon.
+        assert!(matches!(
+            catalog.refresh_relay_beacon(&boot("boot-1"), ttl).await,
+            Err(crate::CatalogError::Conflict(crate::RELAY_DEPARTED))
+        ));
+        assert_eq!(
+            catalog.read_relay_presence("inc", "node-d").await.unwrap(),
+            presence(None, Some("boot-1"))
+        );
+        // A restart (another boot) clears the marker as it writes its beacon.
+        catalog
+            .refresh_relay_beacon(&boot("boot-2"), ttl)
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog.read_relay_presence("inc", "node-d").await.unwrap(),
+            presence(Some("boot-2"), None)
+        );
+        // A departure by a superseded boot leaves the successor's beacon:
+        // the marker is there, and the live beacon wins for every reader.
+        catalog
+            .publish_relay_departure(&boot("boot-1"), ttl)
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog.read_relay_presence("inc", "node-d").await.unwrap(),
+            presence(Some("boot-2"), Some("boot-1"))
+        );
+        // A starting relay deletes its node's marker, whatever boot wrote it.
+        assert!(
+            catalog
+                .clear_relay_departure("inc", "node-d")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !catalog
+                .clear_relay_departure("inc", "node-d")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            catalog.read_relay_presence("inc", "node-d").await.unwrap(),
+            presence(Some("boot-2"), None)
+        );
+        // The marker is never permanent: it lapses by its lifetime alone.
+        catalog
+            .publish_relay_departure(&boot("boot-2"), crate::MIN_RELAY_BEACON_TTL)
+            .await
+            .unwrap();
+        tokio::time::sleep(crate::MIN_RELAY_BEACON_TTL + std::time::Duration::from_millis(150))
+            .await;
+        assert_eq!(
+            catalog.read_relay_presence("inc", "node-d").await.unwrap(),
+            presence(None, None)
+        );
+        // A lifetime outside the beacon bounds is refused.
+        assert!(
+            catalog
+                .publish_relay_departure(
+                    &boot("boot-2"),
+                    crate::MAX_RELAY_BEACON_TTL + std::time::Duration::from_millis(1)
+                )
+                .await
+                .is_err()
+        );
     }
 
     /// E1-14 parity with the Redis catalog: write, refresh, successor

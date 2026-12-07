@@ -1097,10 +1097,12 @@ impl Gate<'_> {
                 // Out of budget, or never correlated.  Either way this is a
                 // refusal the gate must report **as a refusal**, not hand back
                 // as a status for a caller to describe as a broken route.
+                let peers = self.peer_readiness_forensics();
                 return Err(HarnessError::Process(format!(
                     "ACP POST refused {} time(s) with not_dispatched (retry budget \
                      {NOT_DISPATCHED_RETRIES}, coincided with an observed freeze: {coincides}); \
-                     {}; M7-C130 forensics: refusal code={} retry_after_ms={}; {}",
+                     {}; E1-34 forensics at the refusal: {peers}; M7-C130 forensics: \
+                     refusal code={} retry_after_ms={}; {}",
                     retries + 1,
                     self.freeze.unexplained(),
                     refusal_code(&body),
@@ -1113,6 +1115,46 @@ impl Gate<'_> {
             }
             return Ok((status, headers, body));
         }
+    }
+
+    /// Each running relay's peer readiness as it is this instant, payload
+    /// free: booleans, a readiness label and route counters (task row E1-34).
+    ///
+    /// Synchronous on purpose.  A refusal at a case boundary is answered from
+    /// state that one peer refresh tick replaces, so a reading taken after an
+    /// await describes a later moment.  Five such refusals in 125 runs
+    /// (`CLUSTER_UNREADY` or `PEER_UNTRUSTED`, connector `active`) were left
+    /// without a cause because the failure named no relay's state.
+    fn peer_readiness_forensics(&self) -> String {
+        self.cluster
+            .relays
+            .iter()
+            .filter(|relay| relay.running.is_some())
+            .map(|relay| {
+                let routes = relay.peer_runtime.peer_readiness().map(|readiness| {
+                    let snapshot = readiness.snapshot();
+                    format!(
+                        "routes_known={} required={} reachable={} capacity_ready={} \
+                         excused={} capacity_known={}",
+                        snapshot.routes_known,
+                        snapshot.required_routes,
+                        snapshot.reachable_routes,
+                        snapshot.capacity_ready_routes,
+                        snapshot.excused_routes,
+                        snapshot.available_capacity.is_some(),
+                    )
+                });
+                format!(
+                    "{}: peer_ready={} pins_empty={} membership={:?} {}",
+                    relay.node_id,
+                    relay.peer_runtime.is_ready(),
+                    relay.pins.snapshot().is_empty(),
+                    relay.membership.readiness(),
+                    routes.as_deref().unwrap_or("routes=none"),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
     }
 
     /// Per-relay membership, peer and ownership state for a refusal, payload
@@ -1184,13 +1226,18 @@ impl Gate<'_> {
                         sleep(Duration::from_millis(MIN_RETRY_HINT_MS)).await;
                         continue;
                     }
+                    // Read before anything is awaited: this state moves within
+                    // one peer refresh tick, and the refusal is only
+                    // attributable to what it was when the refusal arrived.
+                    let peers = self.peer_readiness_forensics();
                     return Err(HarnessError::Process(format!(
                         "ACP GET refused {} time(s) with not_dispatched (code={}, retry \
                          budget {NOT_DISPATCHED_RETRIES}, coincided with an observed freeze: \
-                         {coincides}); {}",
+                         {coincides}); {}; E1-34 forensics at the refusal: {peers}; {}",
                         retries + 1,
                         refusal_code(&body),
-                        self.freeze.unexplained()
+                        self.freeze.unexplained(),
+                        self.membership_forensics().await,
                     )));
                 }
                 return Ok((status, headers, None));
@@ -1282,24 +1329,145 @@ impl Gate<'_> {
         }
     }
 
+    /// Wait until the peer mesh has **re-converged** after a change to trust
+    /// material: every running relay holds the same verified membership
+    /// directory, has since begun two refresh passes, and is ready.
+    ///
+    /// **`is_ready()` at one instant is not that condition, and runs proved
+    /// it (task row E1-34).**  A relay keeps a route's proof until its next
+    /// refresh pass.  When the change retired the key that proof was made
+    /// with, that pass resets the route to `Pending` and the relay is
+    /// unready until the new probe lands (`replace_routes`, M8-C30); a probe
+    /// already in flight across the change can fail and withdraw the route
+    /// for a whole interval.  So a relay reads ready right after the change
+    /// and stops being ready up to one refresh interval later -- inside the
+    /// next case.  Ten of 480 runs failed that way, on the first request of
+    /// `owner-loss` or `genuine-peer-key-rotation`, with `CLUSTER_UNREADY` or
+    /// `PEER_UNTRUSTED` and the connector `active`; every captured refusal
+    /// had one relay at one of two routes reachable and the others ready,
+    /// and both `PEER_UNTRUSTED` captures had the ingress one membership
+    /// generation behind the owner with a membership validation fault 300 ms
+    /// earlier.
+    ///
+    /// What is observed, in order:
+    ///
+    /// 1. **The directories agree.**  For every node, each running relay
+    ///    that lists it holds the same record version and the same approved
+    ///    keys.  A relay still on the previous record refuses the others'
+    ///    forwarded work as untrusted, and would compute its next route set
+    ///    from stale trust.
+    /// 2. **Two refresh passes have begun since they agreed.**  The count is
+    ///    `route_installs`, which moves only when a pass installs its route
+    ///    set (before it probes).  The readiness `revision` is not that
+    ///    count: it also moves on a probe reset and on a trust withdrawal,
+    ///    so "revision plus two" could be met without any pass.  The second
+    ///    install began after the first pass that could have read the agreed
+    ///    directory had recorded every result.
+    /// 3. **Every relay is ready** at that point, with the directories still
+    ///    in agreement; if they diverge again the count starts over.
+    ///
+    /// A running relay with no peer route table cannot be observed this way.
+    /// Every relay of this gate has one, so its absence is an error and not
+    /// a relay that passes trivially.  This reads the relays' own state and
+    /// can time out; it is not a request retried until it stops being
+    /// refused.
+    ///
+    /// **Preconditions.**  At least two relays are running: a relay with no
+    /// running peer installs an empty route set, which `route_installs` does
+    /// not count, so the wait could only run out its bound.  And the set of
+    /// running relays does not change during the wait: the pass counts are
+    /// per relay and are taken against the set that was running when the
+    /// directories agreed.  Both are checked ([`peer_wait_preconditions`])
+    /// and fail at once with what was found, not after 45 s.
     async fn wait_peers_ready(&self) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(45);
-        loop {
-            if self
-                .cluster
+        let running_nodes = || -> Vec<String> {
+            self.cluster
                 .relays
                 .iter()
                 .filter(|relay| relay.running.is_some())
-                .all(|relay| relay.peer_runtime.is_ready())
-            {
-                return Ok(());
+                .map(|relay| relay.node_id.clone())
+                .collect()
+        };
+        let entered_with = running_nodes();
+        peer_wait_preconditions(&entered_with, &entered_with)?;
+        let running = || {
+            self.cluster
+                .relays
+                .iter()
+                .filter(|relay| relay.running.is_some())
+        };
+        let installs = || -> Result<Vec<(String, u64)>> {
+            running()
+                .map(|relay| {
+                    relay
+                        .peer_runtime
+                        .peer_readiness()
+                        .map(|readiness| {
+                            (relay.node_id.clone(), readiness.snapshot().route_installs)
+                        })
+                        .ok_or_else(|| {
+                            HarnessError::Process(format!(
+                                "{} has no peer route table, so its re-convergence cannot be observed",
+                                relay.node_id
+                            ))
+                        })
+                })
+                .collect()
+        };
+        // node -> (record version, approved keys), as each relay holds it.
+        let directories_agree = || {
+            let mut agreed: BTreeMap<String, (u64, Vec<String>)> = BTreeMap::new();
+            running().all(|relay| {
+                relay
+                    .membership
+                    .snapshot()
+                    .memberships
+                    .into_iter()
+                    .all(|record| {
+                        let mut keys = record.spki_sha256;
+                        keys.sort();
+                        let held = (record.record_version, keys);
+                        match agreed.get(&record.node_id) {
+                            Some(first) => *first == held,
+                            None => {
+                                agreed.insert(record.node_id, held);
+                                true
+                            }
+                        }
+                    })
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut agreed_at: Option<Vec<(String, u64)>> = None;
+        loop {
+            peer_wait_preconditions(&entered_with, &running_nodes())?;
+            if directories_agree() {
+                let now = installs()?;
+                let baseline = agreed_at.get_or_insert_with(|| now.clone());
+                let two_passes = now.iter().all(|(node_id, installs)| {
+                    baseline
+                        .iter()
+                        .find(|(known, _)| known == node_id)
+                        .is_some_and(|(_, before)| *installs >= before.saturating_add(2))
+                });
+                if two_passes && running().all(|relay| relay.peer_runtime.is_ready()) {
+                    return Ok(());
+                }
+            } else {
+                agreed_at = None;
             }
             if Instant::now() >= deadline {
-                return Err(HarnessError::Timeout(
-                    "peer readiness did not return after a membership re-sign".into(),
-                ));
+                return Err(HarnessError::Timeout(format!(
+                    "the peer mesh did not re-converge after a trust change \
+                     (directories agree: {}; route installs since they agreed: {:?} -> {:?}): {}; {}",
+                    directories_agree(),
+                    agreed_at,
+                    installs().ok(),
+                    self.peer_readiness_forensics(),
+                    self.membership_forensics().await
+                )));
             }
-            sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -1339,6 +1507,23 @@ impl Gate<'_> {
             sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+/// The preconditions of [`Gate::wait_peers_ready`]: at least two relays
+/// were running when the wait began, and the same relays are running now.
+fn peer_wait_preconditions(entered_with: &[String], running_now: &[String]) -> Result<()> {
+    if entered_with.len() < 2 {
+        return Err(HarnessError::InvalidInput(format!(
+            "peer re-convergence needs at least two running relays to observe; running: {entered_with:?}"
+        )));
+    }
+    if entered_with != running_now {
+        return Err(HarnessError::Process(format!(
+            "the set of running relays changed while waiting for the peer mesh to re-converge: \
+             {entered_with:?} -> {running_now:?}"
+        )));
+    }
+    Ok(())
 }
 
 /// One ACP connection over the real route.
@@ -3791,8 +3976,67 @@ impl Gate<'_> {
             permission_ids.push(id);
         }
 
+        // --- aligning the window ---
+        //
+        // The window has to be at least `REQUIRED_ROTATIONS` intervals long
+        // to show that the rotations in it were scheduled ones (the
+        // anti-cheat below).  Three completed rotations only take that long
+        // when the window opens at a completion: opened at an arbitrary
+        // phase of the timer, the first of them can complete at once and
+        // the three span little more than two intervals.
+        //
+        // The phase used to be an accident of how long the set-up above
+        // took after the device attached, and the accident was thin.
+        // Measured over 100 runs each: 10.9-11.6 s while the first case
+        // boundary's re-convergence wait returned at once, and 9.2-9.8 s
+        // against a 9 s schedule once that wait observed two refresh passes
+        // (task row E1-34) and so opened the window some two seconds later
+        // in the device's first interval.  A slower machine opened it later
+        // still and the gate failed on a hosted Linux runner with every
+        // rotation genuine.
+        //
+        // So the window opens at a rotation.  The owner starts a scheduled
+        // rotation no sooner than one interval after the previous one
+        // completed, so from one completion to the third after it is at
+        // least three intervals, whatever the machine's speed.  The window
+        // is measured from the last instant the aligning rotation was seen
+        // *not yet complete*: that is no later than its completion, so the
+        // measured span can only be longer than the true one by the polling
+        // step, never shorter, and three intervals is a floor it cannot
+        // miss honestly.  The held callbacks are already on the wire, so
+        // the aligning rotation is spanned by them as well.
+        let aligned_from = self
+            .client
+            .as_ref()
+            .ok_or_else(|| HarnessError::Process("the device client is gone".into()))?
+            .status_snapshot()
+            .rotations_completed;
+        let align_deadline = Instant::now() + Duration::from_secs(45);
+        let mut window_started = Instant::now();
+        loop {
+            let sampled_at = Instant::now();
+            let completed = self
+                .client
+                .as_ref()
+                .ok_or_else(|| HarnessError::Process("the device client is gone".into()))?
+                .status_snapshot()
+                .rotations_completed;
+            if completed > aligned_from {
+                break;
+            }
+            window_started = sampled_at;
+            if sampled_at >= align_deadline {
+                return Err(HarnessError::Timeout(
+                    "no rotation completed to align the rotation window with".into(),
+                ));
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        // The baseline below is read at a settled steady state, as each
+        // round's is.
+        self.steady_sockets().await?;
+
         // --- the window ---
-        let window_started = Instant::now();
         let client = self
             .client
             .as_mut()
@@ -3877,7 +4121,8 @@ impl Gate<'_> {
         evidence.rotation_span_ms = span.as_millis();
         // The anti-cheat i08 uses: a window shorter than the schedule counted
         // recovery activations, which bump the same counter, rather than
-        // scheduled rotations.
+        // scheduled rotations.  The window opened at a completion (above),
+        // so three scheduled rotations cannot fit in less.
         evidence.rotation_span_met_schedule =
             span >= Duration::from_secs(CLUSTER_ROTATION.interval_seconds * REQUIRED_ROTATIONS);
 
@@ -4912,6 +5157,36 @@ mod tests {
 
     /// Task row M7-C161: a not_dispatched refusal names its typed code, and
     /// nothing else from the body.
+    /// The peer re-convergence wait refuses at once what it could only
+    /// time out on: one running relay (no route install to count), and a
+    /// running set that changed under it.
+    #[test]
+    fn the_peer_wait_names_a_broken_precondition_at_once() {
+        let nodes = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let three = nodes(&["relay-a", "relay-b", "relay-c"]);
+        let two = nodes(&["relay-b", "relay-c"]);
+        assert!(peer_wait_preconditions(&three, &three).is_ok());
+        assert!(peer_wait_preconditions(&two, &two).is_ok());
+        for too_few in [nodes(&[]), nodes(&["relay-a"])] {
+            let refused = peer_wait_preconditions(&too_few, &too_few)
+                .expect_err("fewer than two relays cannot be observed");
+            assert!(
+                refused.to_string().contains("at least two running relays"),
+                "{refused}"
+            );
+        }
+        for changed in [two.clone(), nodes(&["relay-a", "relay-b", "relay-d"])] {
+            let refused = peer_wait_preconditions(&three, &changed)
+                .expect_err("a changed running set is refused");
+            assert!(refused.to_string().contains("changed"), "{refused}");
+        }
+    }
+
     #[test]
     fn a_refusal_message_names_only_the_typed_code() {
         assert_eq!(

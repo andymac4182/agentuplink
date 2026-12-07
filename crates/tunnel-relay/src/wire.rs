@@ -27,7 +27,8 @@ pub const M2_INITIAL_WINDOW_BYTES: usize = 128 * 1024;
 /// Maximum control WebSocket message in the M1 profile.
 pub const MAX_CONTROL_BYTES: usize = tunnel_protocol::MAX_CONTROL_MESSAGE_BYTES;
 /// Maximum attachment-ticket lifetime.  A ticket is supplemental to mTLS.
-pub const TICKET_TTL: Duration = Duration::from_secs(10);
+pub const TICKET_TTL: Duration =
+    Duration::from_millis(tunnel_protocol::rotation::ATTACHMENT_TICKET_TTL_MS);
 /// The negotiated M2 profile.  It is deliberately additive so an M1 client
 /// can continue to receive the finite profile without rotation fields.
 pub const ORDERED_ROTATION_FEATURE: &str = "ordered-rotation-v1";

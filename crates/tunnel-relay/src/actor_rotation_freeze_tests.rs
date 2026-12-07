@@ -159,6 +159,7 @@ fn fixture_stream(
         terminal: false,
         pending_terminal: None,
         terminal_fin_failure: false,
+        clean_close: Default::default(),
         // No fixture drops a registration, so no deferred pre-admission
         // terminal cause applies.
         admission: if open_pending {
@@ -1338,6 +1339,236 @@ async fn recovering_session_defers_consumer_fin_without_failure_deadline() {
     );
     assert!(fixture.session().terminal_fin_failure_deadline.is_idle());
     assert_eq!(fixture.relay_last_emitted(), 1);
+}
+
+/// E1-33: a consumer close that arrives after the data carrier died but
+/// before the actor has processed that loss finds no writable carrier and no
+/// freeze yet.  The FIN is a publication failure at that instant and arms the
+/// fail-closed window, but the recovery episode that begins a moment later
+/// freezes the writer, so nothing could publish it for the rest of the
+/// episode: measured against three real relays, the window ended a session
+/// 5 seconds into a 30 second episode (`TERMINAL_FIN_TIMEOUT`).  The terminal
+/// is now retained for the successor carrier and the window does not close a
+/// session inside its episode.  It is not cleared or extended: once the
+/// episode is over it applies exactly as before.
+async fn lost_carrier_fin_episode(successor: bool) {
+    let mut fixture = FreezeFixture::new("lost-carrier-fin", false);
+    {
+        let now_ms = super::monotonic_millis();
+        let mut rotation = test_rotation_runtime(now_ms, fixture.attempt.clone(), now_ms + 60_000);
+        rotation.attempt = None;
+        fixture
+            .actor
+            .sessions
+            .get_mut(&fixture.key.scope())
+            .expect("fixture session")
+            .rotation = Some(rotation);
+    }
+    let _active = fixture.write(b"active-record");
+    assert_eq!(sequenced(&drain_data(&mut fixture.old_rx)).len(), 1);
+
+    // The carrier's socket task is gone; the actor has not been told yet.
+    let (_unused_tx, unused_rx) = mpsc::channel(1);
+    drop(std::mem::replace(&mut fixture.old_rx, unused_rx));
+    assert_ne!(fixture.phase(), RotationPhase::Recovering);
+    assert!(
+        fixture
+            .actor
+            .close_echo_stream(&fixture.key, STREAM_ID, OPERATION_ID)
+    );
+    assert!(fixture.stream().terminal);
+    assert!(fixture.stream().terminal_fin_failure);
+    assert_eq!(
+        fixture.stream().pending_terminal,
+        Some(Terminal::Fin),
+        "the refused FIN is retained for the successor carrier"
+    );
+    assert!(fixture.session().terminal_fin_failure_deadline.is_armed());
+    assert_eq!(fixture.relay_last_emitted(), 1, "no phantom FIN sequence");
+
+    // Now the loss is processed and the recovery episode begins.
+    fixture
+        .actor
+        .disconnect_data(fixture.old_carrier.clone())
+        .await;
+    assert_eq!(fixture.phase(), RotationPhase::Recovering);
+
+    // The window runs out while the episode is still running.
+    let key = fixture.key.clone();
+    if let Some(session) = fixture.actor.sessions.get_mut(&key.scope()) {
+        session
+            .terminal_fin_failure_deadline
+            .set(Some(Instant::now()));
+    }
+    fixture.actor.tick().await;
+    assert!(
+        fixture.session_alive(),
+        "an unpublishable FIN must not end a session inside its recovery episode"
+    );
+    assert_eq!(fixture.phase(), RotationPhase::Recovering);
+    assert_eq!(fixture.stream().pending_terminal, Some(Terminal::Fin));
+    assert!(
+        fixture.session().terminal_fin_failure_deadline.is_armed(),
+        "the window is neither cleared nor extended by the episode"
+    );
+
+    // The wait is bounded absolutely: one recovery timeout past the armed
+    // window, whatever episode is running then.
+    let recovery_timeout = StdDuration::from_millis(
+        fixture
+            .session()
+            .rotation
+            .as_ref()
+            .expect("rotation")
+            .state
+            .config()
+            .recovery_timeout_ms,
+    );
+    let armed = fixture
+        .session()
+        .terminal_fin_failure_deadline
+        .deadline()
+        .expect("armed");
+    assert!(super::RelayActor::terminal_fin_window_waits_for_recovery(
+        fixture.session(),
+        armed + recovery_timeout - StdDuration::from_millis(1)
+    ));
+    assert!(!super::RelayActor::terminal_fin_window_waits_for_recovery(
+        fixture.session(),
+        armed + recovery_timeout
+    ));
+
+    if successor {
+        // The episode ends with a successor carrier.  The retained FIN is
+        // published on it with the continuing sequence: record 1 went out on
+        // the lost carrier, so the FIN is 2, with no gap and no repeat.
+        let (successor_tx, mut successor_rx) = mpsc::channel(8);
+        if let Some(session) = fixture.actor.sessions.get_mut(&key.scope()) {
+            session.rotation = None;
+            session.attach_data_for_test(successor_tx);
+        }
+        // The production call site of the ordered retry: the actor's tick.
+        fixture.actor.tick().await;
+        assert_eq!(
+            sequenced(&drain_data(&mut successor_rx))
+                .into_iter()
+                .map(|(kind, sequence, _)| (kind, sequence))
+                .collect::<Vec<_>>(),
+            vec![(FrameKind::Fin, 2)],
+            "the retained FIN reaches the successor carrier, in order"
+        );
+        assert!(fixture.stream().pending_terminal.is_none());
+        assert!(!fixture.stream().terminal_fin_failure);
+        assert!(fixture.session().terminal_fin_failure_deadline.is_idle());
+        fixture.actor.tick().await;
+        assert!(fixture.session_alive());
+        return;
+    }
+
+    // Once the episode is over and the FIN is still unpublished, the same
+    // window fails the session closed on the next tick.
+    if let Some(session) = fixture.actor.sessions.get_mut(&key.scope()) {
+        session.rotation = None;
+    }
+    fixture.actor.tick().await;
+    assert!(!fixture.session_alive());
+    assert_eq!(
+        fixture
+            .actor
+            .session_terminal_events
+            .back()
+            .map(|event| event.reason),
+        Some("TERMINAL_FIN_TIMEOUT")
+    );
+}
+
+#[tokio::test]
+async fn e1_33_a_fin_refused_by_a_lost_carrier_waits_for_the_recovery_episode() {
+    lost_carrier_fin_episode(false).await;
+}
+
+/// What the successor half proves: a FIN retained through the episode is
+/// published by the actor's tick (the production call site of
+/// `retry_failed_terminals`) on whatever carrier the session then has, with
+/// the continuing sequence, and clears the fail-closed window.
+///
+/// NOT EXERCISED: how the session gets that carrier.  The test ends the
+/// episode by hand (`session.rotation = None`) and attaches a channel as the
+/// data carrier (`attach_data_for_test`); it does not drive a real recovery
+/// candidate through authentication, fence exchange and commit.  No gate
+/// drives a retained FIN across a real recovery activation:
+/// `verify-e1-33-held-cut-recovery` recovers a real carrier with a record in
+/// flight across the cut, not a FIN.
+#[tokio::test]
+async fn e1_33_a_fin_retained_through_recovery_reaches_the_successor_in_order() {
+    lost_carrier_fin_episode(true).await;
+}
+
+/// E1-33: a FIN refused by a LIVE carrier whose writer queue is full is not
+/// retained (nothing owes it to a successor), and its fail-closed window is
+/// not suspended by a recovery episode that begins afterwards: the session
+/// closes `TERMINAL_FIN_TIMEOUT` at the window, during the episode.
+#[tokio::test]
+async fn e1_33_a_fin_refused_by_a_full_live_carrier_is_not_retained_or_suspended() {
+    let mut fixture = FreezeFixture::new("live-carrier-fin", false);
+    {
+        let now_ms = super::monotonic_millis();
+        let mut rotation = test_rotation_runtime(now_ms, fixture.attempt.clone(), now_ms + 60_000);
+        rotation.attempt = None;
+        fixture
+            .actor
+            .sessions
+            .get_mut(&fixture.key.scope())
+            .expect("fixture session")
+            .rotation = Some(rotation);
+    }
+    let _active = fixture.write(b"active-record");
+    // The carrier is alive and its bounded writer queue is full.
+    let data_tx = fixture
+        .session()
+        .data_tx()
+        .cloned()
+        .expect("fixture data writer");
+    while data_tx.try_send(super::DataOutbound::Close).is_ok() {}
+    assert!(!data_tx.is_closed(), "control: the carrier is live");
+    assert_ne!(fixture.phase(), RotationPhase::Recovering);
+    let _ = fixture
+        .actor
+        .close_echo_stream(&fixture.key, STREAM_ID, OPERATION_ID);
+    assert!(fixture.stream().terminal);
+    assert!(fixture.stream().terminal_fin_failure);
+    assert_eq!(
+        fixture.stream().pending_terminal,
+        None,
+        "a queue-exhausted refusal on a live carrier is not retained"
+    );
+    assert!(fixture.session().terminal_fin_failure_deadline.is_armed());
+
+    // The carrier is then lost and a recovery episode begins.
+    fixture
+        .actor
+        .disconnect_data(fixture.old_carrier.clone())
+        .await;
+    assert_eq!(fixture.phase(), RotationPhase::Recovering);
+    let key = fixture.key.clone();
+    if let Some(session) = fixture.actor.sessions.get_mut(&key.scope()) {
+        session
+            .terminal_fin_failure_deadline
+            .set(Some(Instant::now()));
+    }
+    fixture.actor.tick().await;
+    assert!(
+        !fixture.session_alive(),
+        "an unretained terminal's window was suspended by the recovery episode"
+    );
+    assert_eq!(
+        fixture
+            .actor
+            .session_terminal_events
+            .back()
+            .map(|event| event.reason),
+        Some("TERMINAL_FIN_TIMEOUT")
+    );
 }
 
 /// protocol.md, "Abort, deadline and loss during handover": "Old transport
@@ -3625,6 +3856,7 @@ async fn an_http_stream_is_forgotten_at_its_own_close_once_its_proof_is_complete
             stream_id: STREAM_ID,
             operation_id: OPERATION_ID.to_owned(),
             cause: None,
+            peer_admission: Default::default(),
             response,
         })
         .await;
@@ -4286,6 +4518,119 @@ async fn a_unary_echo_abandoned_during_a_freeze_keeps_the_roster_and_resets_afte
         vec![(stream_id, operation_id)],
         "forgotten once the attempt released the roster"
     );
+}
+
+/// Task row E1-27: a FIN held behind the rotation freeze is a clean close
+/// and keeps the refresh offer -- until the carrier refuses it.  With the
+/// FIN published after COMMITTED a refresh is confirmed on its merits; with
+/// the FIN refused at the flush the offer is withdrawn, because a refresh
+/// confirmed then would have the connector dispatch what it holds and wait
+/// for a FIN that may never come.
+#[tokio::test]
+async fn e1_27_a_deferred_fin_keeps_the_offer_only_if_it_is_published() {
+    for published in [true, false] {
+        let mut fixture = FreezeFixture::new("e1-27-deferred-fin", false);
+        let _active = fixture.write(b"active-record");
+        assert_eq!(sequenced(&drain_data(&mut fixture.old_rx)).len(), 1);
+        fixture.quiesce();
+        assert!(fixture.complete_barrier().is_empty());
+        fixture.connector_frozen(0).await;
+        assert!(
+            fixture
+                .actor
+                .close_echo_stream(&fixture.key, STREAM_ID, OPERATION_ID)
+        );
+        assert_eq!(fixture.stream().pending_terminal, Some(Terminal::Fin));
+        assert_eq!(
+            fixture.stream().clean_close,
+            super::CleanCloseRefresh::Offered,
+            "a deferred FIN is a clean close"
+        );
+        if !published {
+            // The activated carrier takes nothing: the deferred FIN's flush
+            // is refused.
+            fixture.candidate_rx.close();
+        }
+        fixture.connector_drained().await;
+        fixture.connector_committed().await;
+        drop(fixture.drain_control());
+        if !fixture.session_alive() {
+            panic!("published={published}: the session must outlive the flush");
+        }
+
+        let challenge = tunnel_protocol::AuthorizationChallenge::new(
+            "e1-27-message",
+            fixture.key.session_id.clone(),
+            fixture.key.epoch,
+            STREAM_ID,
+            "e1-27-refresh",
+            "e1-27-nonce",
+            fixture.service_id.to_string(),
+            wire::permission_digest(&fixture.grant, &fixture.service_id.to_string()),
+            fixture.grant.revision,
+        );
+        let key = fixture.key.clone();
+        fixture.actor.begin_device_challenge(key.clone(), challenge);
+        if published {
+            assert!(!fixture.stream().terminal_fin_failure);
+            assert_eq!(
+                fixture.stream().clean_close,
+                super::CleanCloseRefresh::Offered
+            );
+            assert!(
+                fixture.drain_control().is_empty(),
+                "the challenge is read, not refused"
+            );
+            let result = fixture.authorizing_result(Duration::zero());
+            fixture.actor.finish_stream_challenge(
+                key,
+                DeviceChallenge {
+                    message_id: "e1-27-message".into(),
+                    stream_id: STREAM_ID,
+                    service_id: fixture.service_id.to_string(),
+                    challenge_id: "e1-27-refresh".into(),
+                    nonce: "e1-27-nonce".into(),
+                    permission_digest: wire::permission_digest(
+                        &fixture.grant,
+                        &fixture.service_id.to_string(),
+                    ),
+                    grant_revision: fixture.grant.revision,
+                    received_at: Instant::now(),
+                    lifetime: StdDuration::from_secs(2),
+                },
+                result,
+            );
+            assert!(
+                matches!(
+                    fixture.drain_control().as_slice(),
+                    [ControlMessage::AuthorizationConfirmed(confirmed)]
+                        if confirmed.challenge_id == "e1-27-refresh"
+                ),
+                "a published deferred FIN keeps the offer"
+            );
+        } else {
+            assert!(
+                fixture.stream().terminal_fin_failure,
+                "the flush was refused"
+            );
+            assert_eq!(
+                fixture.stream().clean_close,
+                super::CleanCloseRefresh::Withdrawn,
+                "an unpublished FIN is not a clean close"
+            );
+            assert!(
+                matches!(
+                    fixture.drain_control().as_slice(),
+                    [ControlMessage::AuthorizationInvalidated(invalidated)]
+                        if invalidated.challenge_id == "e1-27-refresh"
+                            && invalidated.reason
+                                == tunnel_protocol::control::AUTHORIZATION_INVALIDATED_STREAM_CLOSED
+                ),
+                "refused without a catalog read"
+            );
+            assert!(!fixture.stream().authorization_in_flight);
+        }
+    }
 }
 
 #[path = "actor_freeze_hold_tests.rs"]

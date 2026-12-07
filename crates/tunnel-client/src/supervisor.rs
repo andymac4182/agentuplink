@@ -1305,7 +1305,7 @@ pub(crate) fn attempt_error(
 /// A random value for the jitter. `uuid`'s v4 generator draws from the
 /// operating system's generator, which is what jitter needs: independent
 /// across devices, not reproducible.
-fn jitter_random() -> u64 {
+pub(crate) fn jitter_random() -> u64 {
     uuid::Uuid::new_v4().as_u64_pair().0
 }
 

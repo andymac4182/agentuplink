@@ -227,6 +227,8 @@ pub(crate) struct PeerRouteMetrics {
     /// Routes excused as absent: probe unanswered and liveness beacon
     /// confirmed absent, observation fresh.
     pub(crate) excused: usize,
+    /// Of `excused`, routes excused by the peer's graceful-departure marker.
+    pub(crate) excused_by_departure: usize,
     /// `None` on a cluster relay without relay liveness installed.
     pub(crate) liveness: Option<crate::RelayLivenessDiagnostics>,
 }
@@ -558,6 +560,12 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
             "Required peer routes excused from readiness as absent: probe unanswered and the peer's liveness beacon confirmed absent. Excused routes are never routable.",
             routes.excused as u64,
         );
+        gauge(
+            &mut out,
+            "tunnel_relay_peer_routes_excused_by_departure",
+            "Of the excused required peer routes, those excused at once by the peer's graceful-departure marker instead of by absence confirmations.",
+            routes.excused_by_departure as u64,
+        );
         if let Some(liveness) = &routes.liveness {
             counter(
                 &mut out,
@@ -576,6 +584,24 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
                 "tunnel_relay_beacon_read_failures_total",
                 "Reads of a peer's liveness beacon that failed or exceeded their deadline; a failed read never excuses a peer.",
                 liveness.beacon_read_failures,
+            );
+            counter(
+                &mut out,
+                "tunnel_relay_departures_published_total",
+                "Graceful departures this relay process published once it owned nothing.",
+                liveness.departures_published,
+            );
+            counter(
+                &mut out,
+                "tunnel_relay_departure_failures_total",
+                "Graceful departure publications that failed or exceeded their deadline; peers fall back to absence confirmations.",
+                liveness.departure_failures,
+            );
+            counter(
+                &mut out,
+                "tunnel_relay_peer_departures_observed_total",
+                "Refresh passes on which a peer's graceful-departure marker excused its route at once.",
+                liveness.peer_departures_observed,
             );
         }
     }
@@ -807,6 +833,7 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
             required: readiness.required_routes,
             reachable: readiness.reachable_routes,
             excused: readiness.excused_routes,
+            excused_by_departure: readiness.excused_by_departure_routes,
             liveness: peer.relay_liveness().map(|liveness| liveness.diagnostics()),
         })
     });

@@ -81,6 +81,22 @@ pub use config::{
 };
 pub use credentials::{CsrOutput, ImportedCredential};
 pub use device_liveness::DEVICE_SOCKET_RECEIVE_TIMEOUT;
+
+/// The most data sockets the connector dials for one rotation or recovery
+/// attempt whose dial budget is `attempt_budget` (task row E1-34): for a
+/// recovery attempt what its `ROTATE_PREPARE` leaves, for a rotation attempt
+/// the sooner of that and the candidate handshake window.
+///
+/// A candidate refused `429` or `503` before the upgrade is dialled again
+/// with the same ticket, so one attempt can open more than one socket.  The
+/// count is bounded by the attempt's deadline and the ticket's lifetime:
+/// thirteen at most, and seven under a two-second attempt deadline.  A load
+/// balancer, a socket limit or an acceptance gate that reasons about
+/// "sockets per attempt" should use this bound and not one.
+#[must_use]
+pub fn max_candidate_dials(attempt_budget: std::time::Duration) -> u32 {
+    m2_runtime::max_candidate_dials(attempt_budget)
+}
 pub use tokio_util::sync::CancellationToken as ConnectCancellation;
 
 /// Every process exit status `tunnel-client` can produce to report a
@@ -868,6 +884,31 @@ async fn open_socket(
     max_message_size: usize,
     cancellation: &CancellationToken,
 ) -> Result<ClientWebSocket, ClientError> {
+    open_socket_noting_refusal(
+        url,
+        transport,
+        ticket,
+        base_subprotocol,
+        max_message_size,
+        cancellation,
+        &mut None,
+    )
+    .await
+}
+
+/// [`open_socket`], also recording a `429` or `503` answer to the upgrade
+/// request itself (task row E1-34).  `refusal` is set only for that answer:
+/// the relay refused before the upgrade, so nothing attached and a ticket
+/// sent with the request was not spent.  The returned error is unchanged.
+async fn open_socket_noting_refusal(
+    url: &Url,
+    transport: impl Into<device_transport::DeviceTransport>,
+    ticket: Option<&str>,
+    base_subprotocol: &'static str,
+    max_message_size: usize,
+    cancellation: &CancellationToken,
+    refusal: &mut Option<m2_runtime::UpgradeRefusal>,
+) -> Result<ClientWebSocket, ClientError> {
     let transport = transport.into();
     // Under the key-proof profile the device offers the `+keyproof` form of
     // the socket's subprotocol and proves its key after the upgrade (E1-06).
@@ -925,56 +966,53 @@ async fn open_socket(
         }
     });
     tokio::pin!(handshake);
-    let (mut socket, response) = tokio::select! {
+    let outcome = tokio::select! {
         _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
-        result = &mut handshake => result
-            .map_err(|_| ClientError::HandshakeTimeout)??
-            .map_err(|error| match tls_refusal(&error) {
-                // M6-C194 (a): a relay listener at its connection limit
-                // answers `503 CONNECTION_LIMIT`; keep its retry hint.
-                None if connection_limit_retry_after_ms(&error).is_some() => {
-                    ClientError::ConnectionLimit {
-                        retry_after_ms: connection_limit_retry_after_ms(&error)
-                            .unwrap_or(DEFAULT_CONNECTION_LIMIT_RETRY_AFTER_MS),
-                    }
-                }
-                // Any other `429` or `503` that names a delay: the same
-                // floor on the retry, without the connection-limit wording.
-                None if upgrade_retry_after_ms(&error).is_some() => {
-                    let (status, retry_after_ms) =
-                        upgrade_retry_after_ms(&error).unwrap_or_default();
-                    ClientError::RetryAfter {
-                        status,
-                        retry_after_ms,
-                    }
-                }
-                // Classified before `sanitize_error` erases it: the relay
-                // refusing this device's certificate is terminal, an endpoint
-                // whose own certificate this client cannot validate is
-                // retryable under its own code, a certificate that is only
-                // not current on someone's clock is retryable with its
-                // reason, and anything else is an opaque retryable failure.
-                Some(TlsFailure::Refused(reason)) => ClientError::TlsRefused(reason),
-                Some(TlsFailure::RelayUntrusted(reason)) => ClientError::RelayUntrusted(reason),
-                // The key-proof profile offers TLS 1.3 only.  A terminator
-                // without it is named as such, and is retryable: whatever
-                // answered may be a proxy or a portal in the path, and a
-                // terminator's TLS policy is changed without touching the
-                // device.  Under mTLS the classification is what it was:
-                // opaque, retryable.
-                Some(TlsFailure::NoCommonVersion) if key_proof => {
-                    ClientError::TlsVersionUnsupported
-                }
-                Some(TlsFailure::NotCurrent { scope, detail }) => ClientError::Transport {
-                    scope,
-                    detail: detail.to_owned(),
-                },
-                None | Some(TlsFailure::NoCommonVersion) => ClientError::Transport {
-                    scope: "websocket handshake",
-                    detail: sanitize_error(&error.to_string()),
-                },
-            })?,
+        result = &mut handshake => result.map_err(|_| ClientError::HandshakeTimeout)??,
     };
+    if let Err(error) = &outcome {
+        *refusal = upgrade_refusal(error);
+    }
+    let (mut socket, response) = outcome.map_err(|error| match tls_refusal(&error) {
+        // M6-C194 (a): a relay listener at its connection limit
+        // answers `503 CONNECTION_LIMIT`; keep its retry hint.
+        None if connection_limit_retry_after_ms(&error).is_some() => ClientError::ConnectionLimit {
+            retry_after_ms: connection_limit_retry_after_ms(&error)
+                .unwrap_or(DEFAULT_CONNECTION_LIMIT_RETRY_AFTER_MS),
+        },
+        // Any other `429` or `503` that names a delay: the same
+        // floor on the retry, without the connection-limit wording.
+        None if upgrade_retry_after_ms(&error).is_some() => {
+            let (status, retry_after_ms) = upgrade_retry_after_ms(&error).unwrap_or_default();
+            ClientError::RetryAfter {
+                status,
+                retry_after_ms,
+            }
+        }
+        // Classified before `sanitize_error` erases it: the relay
+        // refusing this device's certificate is terminal, an endpoint
+        // whose own certificate this client cannot validate is
+        // retryable under its own code, a certificate that is only
+        // not current on someone's clock is retryable with its
+        // reason, and anything else is an opaque retryable failure.
+        Some(TlsFailure::Refused(reason)) => ClientError::TlsRefused(reason),
+        Some(TlsFailure::RelayUntrusted(reason)) => ClientError::RelayUntrusted(reason),
+        // The key-proof profile offers TLS 1.3 only.  A terminator
+        // without it is named as such, and is retryable: whatever
+        // answered may be a proxy or a portal in the path, and a
+        // terminator's TLS policy is changed without touching the
+        // device.  Under mTLS the classification is what it was:
+        // opaque, retryable.
+        Some(TlsFailure::NoCommonVersion) if key_proof => ClientError::TlsVersionUnsupported,
+        Some(TlsFailure::NotCurrent { scope, detail }) => ClientError::Transport {
+            scope,
+            detail: detail.to_owned(),
+        },
+        None | Some(TlsFailure::NoCommonVersion) => ClientError::Transport {
+            scope: "websocket handshake",
+            detail: sanitize_error(&error.to_string()),
+        },
+    })?;
     let selected_protocol = response
         .headers()
         .get("sec-websocket-protocol")
@@ -2765,6 +2803,24 @@ fn connection_limit_retry_after_ms(error: &tokio_tungstenite::tungstenite::Error
 /// that names a delay is asking for it, and the hint is only ever a floor on
 /// a wait this client was going to make anyway.  Reads a status and one
 /// header; nothing from the response is logged.
+/// A `429` or `503` answer to the upgrade request, with the delay it named
+/// if it named one (task row E1-34).
+fn upgrade_refusal(
+    error: &tokio_tungstenite::tungstenite::Error,
+) -> Option<m2_runtime::UpgradeRefusal> {
+    let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+        return None;
+    };
+    let status = response.status();
+    (status == http::StatusCode::TOO_MANY_REQUESTS
+        || status == http::StatusCode::SERVICE_UNAVAILABLE)
+        .then(|| m2_runtime::UpgradeRefusal {
+            status: status.as_u16(),
+            retry_after_ms: connection_limit_retry_after_ms(error)
+                .or_else(|| upgrade_retry_after_ms(error).map(|(_, delay)| delay)),
+        })
+}
+
 fn upgrade_retry_after_ms(error: &tokio_tungstenite::tungstenite::Error) -> Option<(u16, u64)> {
     let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
         return None;
@@ -2974,6 +3030,14 @@ fn safe_rotation_detail(detail: &str) -> String {
     let (base, metadata) = detail
         .split_once("; recovery_trigger=")
         .map_or((detail, None), |(base, metadata)| (base, Some(metadata)));
+    // An attempt number can follow a base that has no trigger metadata: the
+    // episode's end is reported with its attempt whether or not a cause was
+    // recorded.  Taken as part of the base it matched nothing below, and the
+    // whole detail collapsed to the opaque fallback.
+    let (base, bare_attempt) = match (metadata, base.split_once("; recovery_attempt=")) {
+        (None, Some((base, attempt))) => (base, Some(attempt)),
+        _ => (base, None),
+    };
     let safe_base = match base {
         "candidate abort owner decision not received before overlap deadline" => {
             "owner abort decision deadline expired".to_owned()
@@ -2990,7 +3054,12 @@ fn safe_rotation_detail(detail: &str) -> String {
         _ => "bounded rotation state failure".to_owned(),
     };
     let Some(metadata) = metadata else {
-        return safe_base;
+        return match bare_attempt.map(str::parse::<u64>) {
+            Some(Ok(attempt)) if (1..=3).contains(&attempt) => {
+                format!("{safe_base}; recovery_attempt={attempt}")
+            }
+            _ => safe_base,
+        };
     };
     let Some((trigger, metadata)) = metadata.split_once("; recovery_role=") else {
         return safe_base;
@@ -3013,7 +3082,10 @@ fn safe_rotation_detail(detail: &str) -> String {
         },
     };
     let trigger = match trigger {
-        "data_writer_failed" | "data_reader_closed" | "data_writer_closed" => trigger,
+        "data_writer_failed"
+        | "data_reader_closed"
+        | "data_writer_closed"
+        | "owner_recovery_begin" => trigger,
         _ => return safe_base,
     };
     let role = match role {
@@ -3584,6 +3656,46 @@ mod tests {
         assert_eq!(error.retry_after(), Some(Duration::from_millis(1_000)));
         assert_eq!(diagnostics.capacity_refusals(), 1);
         cancel.cancel();
+    }
+
+    /// Task row E1-34: only a `429` or `503` answer to the upgrade request is
+    /// a refusal the candidate dial may repeat, and a delay it names is kept.
+    /// A connect failure, or any other status, is not one.
+    #[test]
+    fn e134_only_a_429_or_503_upgrade_answer_is_a_redialable_refusal() {
+        fn refusal(status: u16, retry_after: Option<&str>) -> Option<m2_runtime::UpgradeRefusal> {
+            let mut response = http::Response::builder().status(status);
+            if let Some(value) = retry_after {
+                response = response.header(http::header::RETRY_AFTER, value);
+            }
+            let body = Some(br#"{"code":"CLUSTER_UNREADY"}"#.to_vec());
+            upgrade_refusal(&tokio_tungstenite::tungstenite::Error::Http(Box::new(
+                response.body(body).expect("response"),
+            )))
+        }
+        assert_eq!(
+            refusal(503, None),
+            Some(m2_runtime::UpgradeRefusal {
+                status: 503,
+                retry_after_ms: None
+            })
+        );
+        assert_eq!(
+            refusal(429, Some("2")),
+            Some(m2_runtime::UpgradeRefusal {
+                status: 429,
+                retry_after_ms: Some(2_000)
+            })
+        );
+        for status in [400, 401, 403, 404, 500, 502, 504] {
+            assert_eq!(refusal(status, Some("1")), None, "status {status}");
+        }
+        assert_eq!(
+            upgrade_refusal(&tokio_tungstenite::tungstenite::Error::Io(
+                std::io::Error::from(std::io::ErrorKind::ConnectionRefused)
+            )),
+            None
+        );
     }
 
     /// Task row M7-C176: the retry-hint reader classifies a refusal by the

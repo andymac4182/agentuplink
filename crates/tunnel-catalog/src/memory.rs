@@ -67,6 +67,8 @@ struct State {
     /// and the monotonic instant it lapses.  Bounded by the nodes that wrote
     /// one; a lapsed entry is dropped by the next write or read of its key.
     relay_beacons: HashMap<(String, String), (String, std::time::Instant)>,
+    /// Graceful-departure markers, keyed and bounded as the beacons are.
+    relay_departures: HashMap<(String, String), (String, std::time::Instant)>,
 }
 
 #[derive(Clone)]
@@ -980,10 +982,19 @@ impl Catalog for MemoryCatalog {
         self.with_state(move |state| {
             let now = std::time::Instant::now();
             state.relay_beacons.retain(|_, (_, lapses)| *lapses > now);
-            state.relay_beacons.insert(
-                (beacon.deployment_incarnation, beacon.node_id),
-                (beacon.boot_id, now + ttl),
-            );
+            state
+                .relay_departures
+                .retain(|_, (_, lapses)| *lapses > now);
+            let key = (beacon.deployment_incarnation, beacon.node_id);
+            if state
+                .relay_departures
+                .get(&key)
+                .is_some_and(|(boot_id, _)| *boot_id == beacon.boot_id)
+            {
+                return Err(CatalogError::Conflict(crate::RELAY_DEPARTED));
+            }
+            state.relay_departures.remove(&key);
+            state.relay_beacons.insert(key, (beacon.boot_id, now + ttl));
             Ok(())
         })
         .await
@@ -1022,6 +1033,72 @@ impl Catalog for MemoryCatalog {
                 state.relay_beacons.remove(&key);
             }
             Ok(held)
+        })
+        .await
+    }
+
+    async fn publish_relay_departure(
+        &self,
+        beacon: &crate::RelayBeacon,
+        ttl: std::time::Duration,
+    ) -> Result<(), CatalogError> {
+        cluster::validate_relay_beacon(beacon, ttl)?;
+        let beacon = beacon.clone();
+        self.with_state(move |state| {
+            let key = (beacon.deployment_incarnation, beacon.node_id);
+            let now = std::time::Instant::now();
+            if state
+                .relay_beacons
+                .get(&key)
+                .is_some_and(|(boot_id, _)| *boot_id == beacon.boot_id)
+            {
+                state.relay_beacons.remove(&key);
+            }
+            state
+                .relay_departures
+                .insert(key, (beacon.boot_id, now + ttl));
+            Ok(())
+        })
+        .await
+    }
+
+    async fn clear_relay_departure(
+        &self,
+        deployment_incarnation: &str,
+        node_id: &str,
+    ) -> Result<bool, CatalogError> {
+        cluster::validate_identifier(deployment_incarnation, cluster::MAX_BEACON_IDENTIFIER_BYTES)?;
+        cluster::validate_identifier(node_id, cluster::MAX_BEACON_IDENTIFIER_BYTES)?;
+        let key = (deployment_incarnation.to_owned(), node_id.to_owned());
+        self.with_state(move |state| {
+            let now = std::time::Instant::now();
+            Ok(state
+                .relay_departures
+                .remove(&key)
+                .is_some_and(|(_, lapses)| lapses > now))
+        })
+        .await
+    }
+
+    async fn read_relay_presence(
+        &self,
+        deployment_incarnation: &str,
+        node_id: &str,
+    ) -> Result<crate::RelayPresence, CatalogError> {
+        cluster::validate_identifier(deployment_incarnation, cluster::MAX_BEACON_IDENTIFIER_BYTES)?;
+        cluster::validate_identifier(node_id, cluster::MAX_BEACON_IDENTIFIER_BYTES)?;
+        let key = (deployment_incarnation.to_owned(), node_id.to_owned());
+        self.with_state(move |state| {
+            let now = std::time::Instant::now();
+            let live = |map: &HashMap<(String, String), (String, std::time::Instant)>| {
+                map.get(&key)
+                    .filter(|(_, lapses)| *lapses > now)
+                    .map(|(boot_id, _)| boot_id.clone())
+            };
+            Ok(crate::RelayPresence {
+                beacon: live(&state.relay_beacons),
+                departed: live(&state.relay_departures),
+            })
         })
         .await
     }

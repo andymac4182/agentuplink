@@ -51,9 +51,9 @@ use uuid::Uuid;
 #[path = "common/m7_deployment.rs"]
 mod common;
 use common::{
-    CheckpointServer, FixtureFiles, ProcessConfigFixture, RedisTlsProxy, free_tcp_addr,
-    health_request, hex_encode, jwks_json, parse_plaintext_upstream, process_diagnostic,
-    relay_binary_path, wait_for_exit, wait_for_ports_released, wait_for_ready,
+    CheckpointServer, FixtureFiles, MEMBERSHIP_RECONCILE_SECONDS, ProcessConfigFixture,
+    RedisTlsProxy, free_tcp_addr, health_request, hex_encode, jwks_json, parse_plaintext_upstream,
+    process_diagnostic, relay_binary_path, wait_for_exit, wait_for_ports_released, wait_for_ready,
 };
 
 const PROCESS_DEADLINE: Duration = Duration::from_secs(8);
@@ -66,6 +66,23 @@ const PEER_HEALTH_PATH: &str = "/internal/v1/health";
 /// two-second reconcile ticks, so a readiness that flips without the peer is
 /// observed rather than missed.
 const UNREADY_OBSERVATION: Duration = Duration::from_secs(6);
+/// Scheduling allowance on top of the relay's own bounds below.
+const PROBE_DIAGNOSTIC_MARGIN: Duration = Duration::from_secs(2);
+/// How long after the relay starts its first failed-probe diagnostic may take
+/// by the relay's own constants: a refresh tick that found the relay not yet
+/// able to probe (one reconcile interval), the probe's deadline, and the
+/// bounded read of the peer's beacon that the pass makes before it returns.
+/// The diagnostic is written when the pass returns.  Measured, it appears
+/// 5.1 to 5.2 s after the start (the probe deadline plus startup) on macOS
+/// and in a Linux container; a fixed 6 s check left less than one second
+/// over a 5 s production timeout and failed once on hosted Linux.
+const PROBE_DIAGNOSTIC_BOUND: Duration = Duration::from_secs(
+    MEMBERSHIP_RECONCILE_SECONDS
+        + tunnel_relay::PEER_PROBE_TIMEOUT.as_secs()
+        + tunnel_relay::relay_beacon::RELAY_BEACON_OPERATION_DEADLINE.as_secs()
+        + PROBE_DIAGNOSTIC_MARGIN.as_secs(),
+);
+const PROBE_DIAGNOSTIC: &str = "authenticated peer readiness probe failed";
 /// How long the unreachable-peer relay must stay unready, measured from its
 /// start, while the unreachable peer's liveness beacon is present.  Longer
 /// than [`ABSENT_PEER_EXCUSE_BOUND`], so the beacon is what holds it.
@@ -87,6 +104,32 @@ const RETURNED_DIAGNOSTIC: &str = "excused peer answered its probe again";
 #[ignore = "requires TEST_REDIS_URL and the root-built relay binary"]
 async fn m7_configured_relay_bootstrap_fault_matrix() {
     run_fault_matrix().await.expect("M7 bootstrap fault matrix");
+}
+
+/// The window in which the unreachable-peer case requires the relay's
+/// failed-probe diagnostic must cover what the relay's own constants allow
+/// the first refresh pass to take, and must end while the case is still
+/// holding the relay unready.  A fixed 6 s window (the earlier check) is
+/// shorter than that worst case and fails this test.
+#[test]
+fn unreachable_peer_diagnostic_window_covers_the_relays_own_bounds() {
+    let refresh_tick =
+        Duration::from_secs(MEMBERSHIP_RECONCILE_SECONDS).min(Duration::from_secs(5));
+    let worst_case = refresh_tick
+        + tunnel_relay::PEER_PROBE_TIMEOUT
+        + tunnel_relay::relay_beacon::RELAY_BEACON_OPERATION_DEADLINE;
+    assert!(
+        PROBE_DIAGNOSTIC_BOUND > worst_case,
+        "the diagnostic window {PROBE_DIAGNOSTIC_BOUND:?} does not cover one refresh tick, the probe deadline and the beacon read ({worst_case:?})"
+    );
+    assert!(
+        PROBE_DIAGNOSTIC_BOUND < PEER_ALIVE_OBSERVATION,
+        "the diagnostic window must end inside the unready observation"
+    );
+    assert!(
+        UNREADY_OBSERVATION < worst_case,
+        "control: the first unready window alone is shorter than the worst case, so it must not be where the diagnostic is required"
+    );
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -216,7 +259,7 @@ impl Fault {
             // readiness warning it emits for each failed authenticated probe.
             // The line names the phase and carries no endpoint, identity, or
             // payload.
-            Self::UnreachablePeer => lower.contains("authenticated peer readiness probe failed"),
+            Self::UnreachablePeer => lower.contains(PROBE_DIAGNOSTIC),
         }
     }
 
@@ -528,10 +571,34 @@ async fn run_unreachable_peer_case(fixture: ProcessFixture) -> Result<()> {
     }
 
     // Phase two: the typed, credential-free diagnostic for the failed probe.
+    // It is written when the first refresh pass returns, so it is awaited,
+    // still asserting unready on every poll, for as long as the relay's own
+    // constants allow that pass to take -- not at a fixed instant.
+    let diagnostic_after = loop {
+        if String::from_utf8_lossy(&process.stderr()).contains(PROBE_DIAGNOSTIC) {
+            break Some(spawned_at.elapsed());
+        }
+        if spawned_at.elapsed() >= PROBE_DIAGNOSTIC_BOUND {
+            break None;
+        }
+        if let Err(error) =
+            hold_unready_while_peer_is_unreachable(&mut process, &fixture, Duration::ZERO).await
+        {
+            return fail_running_case(fixture, process, error).await;
+        }
+        sleep(Duration::from_millis(100)).await;
+    };
     let stderr = String::from_utf8_lossy(&process.stderr()).into_owned();
     if let Err(error) = assert_bounded_typed_failure(fault, &stderr) {
+        let error = HarnessError::Process(format!(
+            "{error}; the failed-probe diagnostic was awaited {:?} from the relay's start (bound {PROBE_DIAGNOSTIC_BOUND:?}) and was present by {diagnostic_after:?}",
+            spawned_at.elapsed()
+        ));
         return fail_running_case(fixture, process, error).await;
     }
+    eprintln!(
+        "m7 unreachable-peer: failed-probe diagnostic present by {diagnostic_after:?} after the relay's start, first checked after {UNREADY_OBSERVATION:?} (bound {PROBE_DIAGNOSTIC_BOUND:?})"
+    );
 
     // Phase two, continued: the relay stays unready for as long as the
     // unreachable peer's beacon is present -- well past the time the excuse

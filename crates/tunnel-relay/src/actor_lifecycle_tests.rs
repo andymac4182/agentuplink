@@ -431,6 +431,7 @@ async fn dropping_running_relay_stops_actor_and_maintenance_sender() {
     let running = RunningRelay {
         handle,
         cancel: cancel.clone(),
+        stop_accepting: CancellationToken::new(),
         consumer_task: listener_until_cancel(cancel.clone(), Arc::clone(&listeners_finished)),
         device_task: listener_until_cancel(cancel.clone(), Arc::clone(&listeners_finished)),
         peer_task: None,
@@ -504,6 +505,7 @@ async fn shutdown_joins_siblings_after_first_listener_error() {
     let running = RunningRelay {
         handle: test_handle(),
         cancel: CancellationToken::new(),
+        stop_accepting: CancellationToken::new(),
         consumer_task: consumer_error,
         device_task,
         peer_task: Some(peer_task),
@@ -1470,7 +1472,231 @@ async fn close_all_logs_the_abandoned_live_session_owner_count() {
         (0, kept),
         "not all {kept} kept owners were counted as abandoned"
     );
+    // E1-33: a relay that left owners to lease expiry must not announce its
+    // departure, however its shutdown request was answered.
+    assert!(
+        !handle.owner_release_complete(),
+        "abandoned owner releases were recorded as a complete release"
+    );
+    for answer in [Ok(()), Err(RelayError::Shutdown)] {
+        assert!(!super::departure_may_be_published(
+            &Ok(answer),
+            handle.owner_release_complete()
+        ));
+    }
     drop(registrations);
+}
+
+/// **Task row E1-33.** The departure precondition.  A shutdown that released
+/// every live session's owner records a complete release whether the actor
+/// was asked first or cancelled first (`ClusterRelay::shutdown` used to
+/// cancel first, which answers `Shutdown`), and only then may the relay
+/// announce.  A typed failure, an expired deadline or an incomplete release
+/// never announces.
+#[tokio::test]
+async fn e1_33_departure_is_announced_only_after_a_complete_owner_release() {
+    for cancel_first in [false, true] {
+        let catalog = HeldCatalog::new();
+        let cancel = CancellationToken::new();
+        let handle = test_handle_with_catalog(
+            cancel.clone(),
+            Arc::new(catalog.clone()),
+            Duration::from_secs(30),
+        );
+        let (tenant_id, device_ids, registrations) =
+            register_live_sessions(&handle, &catalog, 3).await;
+        assert!(
+            !handle.owner_release_complete(),
+            "a running relay recorded a complete release"
+        );
+        if cancel_first {
+            cancel.cancel();
+            // The actor is in `close_all` before the request is sent.
+            timeout(Duration::from_secs(10), handle.actor_completion.wait())
+                .await
+                .expect("the cancelled actor ends");
+        }
+        let answer = timeout(Duration::from_secs(30), handle.shutdown()).await;
+        if cancel_first {
+            assert!(
+                matches!(answer, Ok(Err(RelayError::Shutdown))),
+                "control: a cancel-first stop answers Shutdown: {answer:?}"
+            );
+        } else {
+            assert!(matches!(answer, Ok(Ok(()))), "{answer:?}");
+        }
+        assert_eq!(still_claimed(&catalog, tenant_id, &device_ids).await, 0);
+        assert!(
+            handle.owner_release_complete(),
+            "cancel_first={cancel_first}"
+        );
+        assert!(
+            super::departure_may_be_published(&answer, handle.owner_release_complete()),
+            "a complete release did not announce (cancel_first={cancel_first})"
+        );
+        drop(registrations);
+    }
+    // The table's refusing rows.
+    let failed = Ok(Err(RelayError::Transport("actor failed".to_owned())));
+    let expired = timeout(
+        Duration::ZERO,
+        std::future::pending::<Result<(), RelayError>>(),
+    )
+    .await;
+    assert!(expired.is_err(), "control: an expired deadline");
+    assert!(!super::departure_may_be_published(&failed, true));
+    assert!(!super::departure_may_be_published(&expired, true));
+    assert!(!super::departure_may_be_published(&Ok(Ok(())), false));
+    assert!(!super::departure_may_be_published(
+        &Ok(Err(RelayError::Shutdown)),
+        false
+    ));
+}
+
+/// E1-33 review: a relay that stops because something in it *failed* never
+/// announces a departure.  The announced cases are the ones the table above
+/// covers (an explicit stop, or a cancellation the actor answered by running
+/// `close_all` to a complete owner release, which is how a listener failure
+/// or a cleanup overflow stops the relay).  An actor that ended without
+/// running `close_all` (a panic, modelled here by aborting its task, which
+/// is also what an expired shutdown deadline does) answers a typed error
+/// with no complete release recorded, and the peers then wait for the
+/// beacon to lapse.  NOT COVERED: a real panic inside the actor loop, and a
+/// maintenance task that fails on its own (no test can make either happen
+/// without a fault hook); both reach the same `shutdown_result` branch.
+#[tokio::test]
+async fn e1_33_an_actor_that_ended_without_close_all_announces_no_departure() {
+    // The actor ends as a panic ends it, with sessions live.
+    let catalog = HeldCatalog::new();
+    let handle = test_handle_with_catalog(
+        CancellationToken::new(),
+        Arc::new(catalog.clone()),
+        Duration::from_secs(30),
+    );
+    let (_tenant_id, _device_ids, registrations) =
+        register_live_sessions(&handle, &catalog, 2).await;
+    handle.abort_actor_task().await;
+    let answer = timeout(Duration::from_secs(5), handle.shutdown()).await;
+    assert!(
+        matches!(&answer, Ok(Err(RelayError::Transport(_)))),
+        "control: an aborted actor answers a typed failure: {answer:?}"
+    );
+    assert!(
+        !handle.owner_release_complete(),
+        "an actor that never ran close_all recorded a complete release"
+    );
+    assert!(!super::departure_may_be_published(
+        &answer,
+        handle.owner_release_complete()
+    ));
+    drop(registrations);
+}
+
+/// E1-33 review: a graceful stop closes the public listening sockets before
+/// it waits for the actor.  One poll of `shutdown` runs it up to its first
+/// wait, which is the actor's answer; on this single-threaded runtime the
+/// actor has not run yet, so nothing but `shutdown` itself can have
+/// cancelled anything.  Stop-accepting is already cancelled and the shared
+/// token, which the departure publication and every accepted connection
+/// depend on, is not.
+#[tokio::test]
+async fn e1_33_shutdown_stops_accepting_before_the_actor_is_asked() {
+    let cancel = CancellationToken::new();
+    let stop_accepting = CancellationToken::new();
+    let finished = Arc::new(AtomicUsize::new(0));
+    let running = RunningRelay {
+        handle: test_handle_with_cancel(cancel.clone()),
+        cancel: cancel.clone(),
+        stop_accepting: stop_accepting.clone(),
+        consumer_task: listener_until_cancel(cancel.clone(), Arc::clone(&finished)),
+        device_task: listener_until_cancel(cancel.clone(), Arc::clone(&finished)),
+        peer_task: None,
+        peer_runtime: None,
+        peer_diagnostics: None,
+        peer_planned_cancel: None,
+        readiness: crate::health::ReadinessChecks::default(),
+        consumer_addr: "127.0.0.1:0".parse().expect("consumer address"),
+        device_addr: "127.0.0.1:0".parse().expect("device address"),
+        embedded: None,
+    };
+    let mut shutdown = std::pin::pin!(running.shutdown());
+    assert!(
+        futures_util::poll!(shutdown.as_mut()).is_pending(),
+        "control: shutdown waits for the actor"
+    );
+    assert!(
+        stop_accepting.is_cancelled(),
+        "shutdown waited for the actor with the public listeners still accepting"
+    );
+    assert!(
+        !cancel.is_cancelled(),
+        "shutdown cancelled the shared token before the actor answered"
+    );
+    timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("shutdown deadline")
+        .expect("clean shutdown");
+    assert!(cancel.is_cancelled());
+}
+
+/// E1-33 review: the stop-accepting token reaches both real public
+/// listeners.  Cancelling it alone closes the two listening sockets (the
+/// operating system refuses a new connection) while the relay runs on: the
+/// shared token is live and the actor still answers.
+#[tokio::test]
+async fn e1_33_stop_accepting_closes_both_public_listening_sockets() {
+    let consumer_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind consumer listener");
+    let device_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind device listener");
+    let consumer_addr = consumer_listener.local_addr().expect("consumer address");
+    let device_addr = device_listener.local_addr().expect("device address");
+    let tls = test_server_config();
+    let running = Relay::start(
+        RelayOptions::new(test_oidc()),
+        Arc::new(MemoryCatalog::new()),
+        consumer_listener,
+        device_listener,
+        tls.clone(),
+        tls,
+    )
+    .await
+    .expect("start relay");
+    for address in [consumer_addr, device_addr] {
+        TcpStream::connect(address)
+            .await
+            .expect("control: the listener accepts before the stop");
+    }
+
+    running.stop_accepting.cancel();
+    for (role, address) in [("consumer", consumer_addr), ("device", device_addr)] {
+        // A connection that reached the listen backlog as the socket closed
+        // is reset; from then on the operating system refuses.
+        timeout(Duration::from_secs(2), async {
+            loop {
+                match TcpStream::connect(address).await {
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                    _ => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the {role} listening socket was open after stop-accepting"));
+    }
+    assert!(
+        !running.cancel.is_cancelled(),
+        "stop-accepting cancelled the relay"
+    );
+    assert!(
+        !running.consumer_task.is_finished() && !running.device_task.is_finished(),
+        "a listener task ended on stop-accepting; the relay treats that as a failure"
+    );
+    timeout(Duration::from_secs(5), running.shutdown())
+        .await
+        .expect("shutdown deadline")
+        .expect("clean shutdown after stop-accepting");
 }
 
 /// **Red first (task row M6-C189 (2)).** The cleanup worker wakes the actor
@@ -1785,6 +2011,7 @@ async fn shutdown_drain_flushes_a_racing_stream_fin_before_the_device_close() {
         stream_id,
         operation_id,
         cause: None,
+        peer_admission: Default::default(),
         response: close_tx,
     });
 
@@ -1854,4 +2081,52 @@ async fn m6c183_actor_load_counts_every_handled_command() {
         "busy time {before:?} -> {after:?}"
     );
     handle.shutdown().await.expect("shutdown");
+}
+
+/// Task row E1-34 (second review, L4).  Installing the device data route's
+/// readiness reader cannot be refused by a busy actor.  It used to be a
+/// `try_send` on the bounded command queue with a warning on failure, so a
+/// router built while the queue was full silently lost the deferral.  Here
+/// the actor is held inside one command and the queue is filled to its
+/// bound; the reader is installed regardless, and the actor reads it once it
+/// runs again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e134_the_readiness_reader_is_installed_while_the_command_queue_is_full() {
+    let handle = test_handle();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    handle
+        .tx
+        .send(Command::TestMutate(Box::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        })))
+        .await
+        .expect("the actor accepts the holding command");
+    entered_rx.await.expect("the actor is inside the command");
+    let mut queued = 0_usize;
+    while handle.tx.try_send(Command::Tick).is_ok() {
+        queued += 1;
+        assert!(queued <= 1 << 20, "the command queue is bounded");
+    }
+    assert!(queued > 0);
+    assert!(
+        handle.tx.try_send(Command::Tick).is_err(),
+        "the command queue is full"
+    );
+
+    handle.install_candidate_attach_readiness(Arc::new(|| false));
+
+    release_tx.send(()).expect("the actor is still held");
+    assert_eq!(
+        timeout(
+            Duration::from_secs(10),
+            handle.candidate_attach_reading_for_test()
+        )
+        .await
+        .expect("the actor drains its queue"),
+        Some(false),
+        "the actor reads the reader that was installed while its queue was full"
+    );
+    let _ = handle.shutdown().await;
 }

@@ -102,19 +102,29 @@ impl ClusterRelay {
             beacon_guard,
         } = self;
         peer_runtime.set_peer_listener_state(PeerListenerState::Draining);
-        shutdown.cancel();
+        // The shared token is NOT cancelled before `running.shutdown()`
+        // (E1-33): cancelling first raced the actor into `close_all` ahead
+        // of the explicit shutdown request.  `RunningRelay::shutdown`
+        // requests the actor's shutdown and then cancels the same token on
+        // every path; the cancel below only covers the tasks that share it.
         membership_handle.cancel();
         let running_result = running.shutdown().await;
+        shutdown.cancel();
         let peer_result = peer_task
             .await
             .map_err(|error| format!("peer readiness task failed: {error}"));
         let _ = rekey_task.await;
         let _ = surrender_task.await;
         let membership_result = membership_handle.shutdown().await;
-        // The relay has drained and its ownership release has run.  Only now
-        // stop the liveness beacon and delete it (best effort, this exact
-        // boot only), so peers excuse a planned stop without waiting out the
-        // beacon lifetime, and never while this relay was still serving.
+        // The relay has drained and its ownership release has run.
+        // `RunningRelay::shutdown` announced the departure (marker written,
+        // beacon deleted) when that release was complete (E1-33).  The
+        // peer listener had already stopped by then: the actor's
+        // `close_all` cancels the shared token before it releases owners
+        // (docs/cluster.md, known gap).  Stop the beacon writer and delete
+        // the beacon here for the cases where it was not announced (best
+        // effort, this exact boot only): peers then excuse the stop after
+        // the absence confirmations, without waiting out the beacon lifetime.
         drop(beacon_guard);
         let _ = beacon_task.await;
         let _ = liveness.clear().await;
@@ -274,6 +284,16 @@ pub async fn start_cluster(
     peer_limits.apply_to_server_config(&mut peer_server_config)?;
     let mut peer_client_config = peer_identity.quinn_client_config(&peer_ca)?;
     peer_limits.apply_to_client_config(&mut peer_client_config)?;
+    // E1-33: a departure marker this node's previous boot left is deleted
+    // before the private peer endpoint is bound and before anything is
+    // served, so no peer can read it beside this process.  Bounded; a relay
+    // that cannot delete it does not start.
+    crate::relay_beacon::clear_departure_marker_before_start(
+        &catalog,
+        &options.deployment_incarnation,
+        &options.node_id,
+    )
+    .await?;
     let peer_server_endpoint = quinn::Endpoint::server(peer_server_config, cluster.peer_bind)?;
     let client_bind = std::net::SocketAddr::new(cluster.peer_bind.ip(), 0);
     let mut peer_client_endpoint = quinn::Endpoint::client(client_bind)?;

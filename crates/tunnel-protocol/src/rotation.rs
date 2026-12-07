@@ -53,6 +53,14 @@ pub const MAX_TOTAL_SOCKETS: u8 = CONTROL_SOCKETS + MAX_DATA_SOCKETS;
 pub const MAX_CONNECTION_ID_HISTORY: usize = 256;
 /// Maximum number of replacement candidates in one retained-state episode.
 pub const MAX_RECOVERY_ATTEMPTS: u8 = 3;
+
+/// The longest an attachment ticket is redeemable after it is issued, in
+/// milliseconds.  The relay issues every candidate ticket with this lifetime
+/// and the connector stops redialling a refused candidate when it has run
+/// out, measured from the `ROTATE_PREPARE` that carried the ticket: that is
+/// later than the issue, so the connector's bound can only be the looser one
+/// and a presentation past the real expiry is refused by the relay.
+pub const ATTACHMENT_TICKET_TTL_MS: RotationTime = 10_000;
 /// Fixed gaps between successive physical candidates after an unexpected
 /// candidate loss.  The first recovery attempt starts immediately; only the
 /// second and third attempts are delayed.  These are protocol policy values,
@@ -73,6 +81,27 @@ pub const fn recovery_retry_delay_ms(completed_attempt_no: u64) -> Option<Rotati
         2 => Some(RECOVERY_RETRY_DELAYS_MS[1]),
         _ => None,
     }
+}
+
+/// How long the coordinator waits for one recovery candidate that has not
+/// attached before it abandons that candidate and starts the next attempt.
+///
+/// A candidate the coordinator never saw attach produces no loss event on the
+/// coordinator: the connector's dial was refused or is still held somewhere
+/// short of the owner.  Only a clock can end such an attempt, and it must end
+/// early enough to leave room for the attempts that remain, so the episode
+/// budget is divided evenly between the [`MAX_RECOVERY_ATTEMPTS`] candidates:
+/// with the 30 second default that is 10 seconds each, attempts starting at
+/// 0, 10 and 20 seconds.  This wait is the pacing between unattached
+/// attempts; [`RECOVERY_RETRY_DELAYS_MS`] still paces the retry after a
+/// candidate that attached and was then lost.  The final attempt has no
+/// window: it runs until its own attempt deadline or the episode deadline.
+/// The window never extends the episode deadline and is at least one
+/// millisecond.
+#[must_use]
+pub const fn unattached_recovery_window_ms(recovery_timeout_ms: RotationTime) -> RotationTime {
+    let window = recovery_timeout_ms / MAX_RECOVERY_ATTEMPTS as RotationTime;
+    if window == 0 { 1 } else { window }
 }
 
 /// Configurable timing and roster policy for a rotation machine.
@@ -630,6 +659,19 @@ impl RotationState {
     #[must_use]
     pub const fn config(&self) -> RotationConfig {
         self.config
+    }
+
+    /// The candidate handshake deadline of the attempt, while it is still
+    /// `Preparing`: the instant at which [`Self::tick`] moves it to
+    /// `Aborting`.  `None` in every other phase.
+    #[must_use]
+    pub fn handshake_deadline_ms(&self) -> Option<RotationTime> {
+        if self.phase != RotationPhase::Preparing {
+            return None;
+        }
+        self.attempt
+            .as_ref()
+            .map(|attempt| attempt.handshake_deadline_ms)
     }
 
     /// Return the current bounded status snapshot.

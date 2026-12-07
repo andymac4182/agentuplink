@@ -284,6 +284,9 @@ enum EphemeralStringClass {
     /// A relay process's liveness beacon (task row E1-14): availability
     /// evidence only, holding the writer's boot identifier.
     RelayBeacon { incarnation: String, node: String },
+    /// A relay's graceful-departure marker (task row E1-33): the same scope
+    /// and value as its beacon, and as short-lived.
+    RelayDeparture { incarnation: String, node: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -736,6 +739,15 @@ fn classify_key(prefix: &str, key: &str) -> Result<ParsedClass, SnapshotSchemaEr
         }));
     }
     if let Some(tail) = rest.strip_prefix("coord:beacon:") {
+        if let Some(scope) = tail.strip_suffix(":departed") {
+            let parts = exact_parts(scope, 2)?;
+            return Ok(ParsedClass::EphemeralString(
+                EphemeralStringClass::RelayDeparture {
+                    incarnation: key_component(&parts[0])?,
+                    node: key_component(&parts[1])?,
+                },
+            ));
+        }
         let parts = exact_parts(tail, 2)?;
         return Ok(ParsedClass::EphemeralString(
             EphemeralStringClass::RelayBeacon {
@@ -940,7 +952,9 @@ fn validate_class_value(
             device,
             digest,
         }) => validate_ticket_fields(incarnation, tenant, device, digest, hash_value(observed)?),
-        ParsedClass::EphemeralString(EphemeralStringClass::RelayBeacon { .. }) => {
+        ParsedClass::EphemeralString(
+            EphemeralStringClass::RelayBeacon { .. } | EphemeralStringClass::RelayDeparture { .. },
+        ) => {
             // The writer's boot identifier: bounded, non-empty, never a
             // credential.  Its content is otherwise opaque to recovery.
             let value = string_value(observed)?;
@@ -1998,6 +2012,31 @@ mod tests {
         assert_eq!(
             validate_observed_catalog(PREFIX, &empty),
             Err(SnapshotSchemaError::InvalidValue)
+        );
+        // E1-33: the departure marker is the same kind of key.
+        let departure = |ttl_ms: i64, suffix: &str| {
+            ObservedRedisKey::string(
+                format!("{PREFIX}coord:beacon:incarnation-1:relay-a:{suffix}"),
+                ttl_ms,
+                "boot-1",
+            )
+        };
+        let mut with_departure = base_catalog();
+        with_departure.push(departure(9_000, "departed"));
+        let snapshot =
+            validate_observed_catalog(PREFIX, &with_departure).expect("marker is a known key");
+        assert_eq!(snapshot.canonical_bytes(), baseline.canonical_bytes());
+        let mut permanent = base_catalog();
+        permanent.push(departure(-1, "departed"));
+        assert_eq!(
+            validate_observed_catalog(PREFIX, &permanent),
+            Err(SnapshotSchemaError::TtlMismatch)
+        );
+        let mut unknown_suffix = base_catalog();
+        unknown_suffix.push(departure(9_000, "other"));
+        assert_eq!(
+            validate_observed_catalog(PREFIX, &unknown_suffix),
+            Err(SnapshotSchemaError::MalformedKey)
         );
         let mut malformed = base_catalog();
         malformed.push(ObservedRedisKey::string(

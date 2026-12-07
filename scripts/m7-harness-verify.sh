@@ -125,6 +125,11 @@ gate "actual CLI reconnects after both forwarded device paths vanish" \
     production_cluster::forwarded_control_liveness::cli_reconnect::m6c68_cli_reconnects_after_both_forwarded_paths_vanish \
     -- --ignored --exact --test-threads=1 --nocapture
 
+gate "a record and a FIN behind one refresh are confirmed through a forwarded ingress (E1-27)" \
+  cargo test -p tunnel-test-harness --lib --locked \
+    production_cluster::e1_27_forwarded_clean_close::e1_27_a_record_and_a_fin_behind_one_refresh_are_confirmed_through_a_forwarded_ingress \
+    -- --ignored --exact --test-threads=1 --nocapture
+
 gate "M7 transport acceptance" \
   cargo run --locked -p tunnel-test-harness -- verify-m7-transport
 gate "M7 authenticated peer body fragmentation and malformed records" \
@@ -143,6 +148,12 @@ gate "M7 partly delivered maximum-size synthetic response across same-owner rota
   cargo run --locked -p tunnel-test-harness -- verify-m7-i08-partial-response-rotation
 gate "M7 planned retirement and unexpected active-carrier recovery/failure" \
   cargo run --locked -p tunnel-test-harness -- verify-m7-i08-rotation-faults
+gate "E1-33 held peer-path cut under a real CLI: recovery on release, three attempts when held" \
+  cargo run --locked -p tunnel-test-harness -- verify-e1-33-held-cut-recovery
+gate "E1-33 the same held cut through the embedded client supervisor" \
+  cargo run --locked -p tunnel-test-harness -- verify-e1-33-held-cut-embedded
+gate "E1-33 graceful departure marker: survivors excused at once, a killed relay still fails closed" \
+  cargo run --locked -p tunnel-test-harness -- verify-e1-33-graceful-departure
 gate "M7 three failed recovery attempts and second-attempt recovery" \
   cargo run --locked -p tunnel-test-harness -- verify-m7-i08-recovery-attempts
 gate "M7 public negative-admission acceptance" \

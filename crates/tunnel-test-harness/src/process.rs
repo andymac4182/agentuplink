@@ -63,6 +63,12 @@ pub struct ManagedProcess {
     stderr: watch::Receiver<Vec<u8>>,
     stdout_overflow: Arc<AtomicBool>,
     stderr_overflow: Arc<AtomicBool>,
+    /// The most recent output past the capture bound (task row E1-29).  The
+    /// capture keeps the first mebibyte, which the gates parse from the
+    /// start; without this a child that logged more would lose exactly the
+    /// lines written at the time of a failure.
+    stdout_tail: watch::Receiver<Vec<u8>>,
+    stderr_tail: watch::Receiver<Vec<u8>>,
     stdout_read_error: Arc<AtomicBool>,
     stderr_read_error: Arc<AtomicBool>,
     stdout_task: Option<JoinHandle<()>>,
@@ -116,18 +122,22 @@ impl ManagedProcess {
         let (stderr_capture, stderr) = watch::channel(Vec::new());
         let stdout_overflow = Arc::new(AtomicBool::new(false));
         let stderr_overflow = Arc::new(AtomicBool::new(false));
+        let (stdout_tail_capture, stdout_tail) = watch::channel(Vec::new());
+        let (stderr_tail_capture, stderr_tail) = watch::channel(Vec::new());
         let stdout_read_error = Arc::new(AtomicBool::new(false));
         let stderr_read_error = Arc::new(AtomicBool::new(false));
         let stdout_task = spawn_drain(
             child.stdout.take(),
             stdout_capture,
             Arc::clone(&stdout_overflow),
+            stdout_tail_capture,
             Arc::clone(&stdout_read_error),
         );
         let stderr_task = spawn_drain(
             child.stderr.take(),
             stderr_capture,
             Arc::clone(&stderr_overflow),
+            stderr_tail_capture,
             Arc::clone(&stderr_read_error),
         );
         Ok(Self {
@@ -139,6 +149,8 @@ impl ManagedProcess {
             stderr,
             stdout_overflow,
             stderr_overflow,
+            stdout_tail,
+            stderr_tail,
             stdout_read_error,
             stderr_read_error,
             stdout_task,
@@ -197,6 +209,17 @@ impl ManagedProcess {
 
     pub fn stderr(&self) -> Vec<u8> {
         self.stderr.borrow().clone()
+    }
+
+    /// The last [`OVERFLOW_TAIL`] bytes written past the capture bound, or
+    /// empty when stdout never exceeded it.
+    pub fn stdout_overflow_tail(&self) -> Vec<u8> {
+        self.stdout_tail.borrow().clone()
+    }
+
+    /// The same for stderr.
+    pub fn stderr_overflow_tail(&self) -> Vec<u8> {
+        self.stderr_tail.borrow().clone()
     }
 
     pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>> {
@@ -393,10 +416,14 @@ impl Drop for ManagedProcess {
     }
 }
 
+/// How much output past the capture bound is kept, newest last.
+pub const OVERFLOW_TAIL: usize = 256 * 1024;
+
 fn spawn_drain(
     reader: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>,
     output: watch::Sender<Vec<u8>>,
     overflow: Arc<AtomicBool>,
+    tail: watch::Sender<Vec<u8>>,
     read_error: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
     reader.map(|mut reader| {
@@ -426,6 +453,14 @@ fn spawn_drain(
                             // remaining bytes are discarded, preventing a
                             // still-running child from blocking on a full pipe.
                             overflow.store(true, Ordering::Release);
+                            // Bounded as well: only the newest bytes stay.
+                            tail.send_modify(|tail| {
+                                tail.extend_from_slice(&buffer[accepted..read]);
+                                if tail.len() > OVERFLOW_TAIL {
+                                    let excess = tail.len() - OVERFLOW_TAIL;
+                                    tail.drain(..excess);
+                                }
+                            });
                         }
                     }
                 }
@@ -457,5 +492,40 @@ mod tests {
 
         assert!(!status.success());
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// Task row E1-29: output past the capture bound is not all lost.  The
+    /// capture still holds exactly the first mebibyte, and the newest bytes
+    /// -- the ones written at the time of a failure -- are kept beside it,
+    /// bounded.  Before this the last line here was discarded.
+    #[tokio::test]
+    async fn output_past_the_capture_bound_keeps_its_newest_bytes() {
+        let mut process = ManagedProcess::spawn(
+            "overflow-tail-test",
+            ProcessSpec::new("sh").arg("-c").arg(
+                "head -c 1500000 /dev/zero | tr '\\0' 'a'; printf 'THE-LAST-LINE\\n'; \
+                 printf 'short\\n' >&2",
+            ),
+        )
+        .await
+        .expect("spawn synthetic child");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !process.stdout_overflow_tail().ends_with(b"THE-LAST-LINE\n") {
+            assert!(Instant::now() < deadline, "the newest output never arrived");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(process.stdout().len(), 1024 * 1024, "the head is unchanged");
+        let newest = process.stdout_overflow_tail();
+        assert_eq!(
+            newest.len(),
+            super::OVERFLOW_TAIL,
+            "the newest output is bounded"
+        );
+        assert!(
+            process.stderr_overflow_tail().is_empty(),
+            "a stream inside the bound has no overflow tail"
+        );
+        let _ = process.try_wait();
+        let _ = process.shutdown(Duration::from_millis(200)).await;
     }
 }

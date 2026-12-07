@@ -105,8 +105,21 @@ async function startRelay() {
   }
 }
 
+// E1-29: this process's own scheduling stalls, on stderr beside the relay's
+// log, so a failure under CPU pressure shows whether this host was starved.
+function reportEventLoopStalls() {
+  let lastTick = Date.now()
+  setInterval(() => {
+    const now = Date.now()
+    const late = now - lastTick - 1_000
+    lastTick = now
+    if (late >= 500) console.error(JSON.stringify({ event: 'event_loop_late', instance, at: now, ms: late }))
+  }, 1_000).unref()
+}
+
 async function main() {
   if (process.env.RELAY_LOGS === '1') initLogging()
+  reportEventLoopStalls()
   const relay = await startRelay()
   // What this instance carried, for the harness to see where sockets landed.
   const seen = { instance, pid: process.pid, draining: process.env.START_DRAINING === '1', upgrades: [], tunnelRequests: 0, ownRequests: 0 }

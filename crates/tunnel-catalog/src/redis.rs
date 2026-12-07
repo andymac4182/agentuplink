@@ -1793,6 +1793,13 @@ impl RedisCatalog {
         )
     }
 
+    /// A relay's graceful-departure marker (task row E1-33): the beacon's
+    /// key with a `departed` suffix, so it shares the beacon's family and
+    /// incarnation/node scope.  Always written with a Redis TTL.
+    fn relay_departure_key(&self, incarnation: &str, node_id: &str) -> String {
+        format!("{}:departed", self.relay_beacon_key(incarnation, node_id))
+    }
+
     /// Epoch counters are durable coordination fences.  They have no TTL and
     /// are intentionally independent of deployment incarnation.
     fn owner_epoch_key(&self, tenant: Uuid, device: Uuid) -> String {
@@ -2756,6 +2763,7 @@ impl Catalog for RedisCatalog {
                     self.relay_beacon_key(incarnation, &beacon.node_id),
                     self.active_incarnation_key(),
                     self.redis_run_id_key(),
+                    self.relay_departure_key(incarnation, &beacon.node_id),
                 ],
                 &[
                     incarnation.to_owned(),
@@ -2767,6 +2775,7 @@ impl Catalog for RedisCatalog {
             .await?;
         match reply.first().map(String::as_str) {
             Some("ok") => Ok(()),
+            Some("departed") => Err(CatalogError::Conflict(crate::RELAY_DEPARTED)),
             Some("incarnation") => Err(CatalogError::Conflict("active deployment incarnation")),
             Some("authority") => Err(CatalogError::Conflict("Redis authority run")),
             _ => Err(CatalogError::Serialization(
@@ -2843,6 +2852,121 @@ impl Catalog for RedisCatalog {
             Some("stale") | Some("incarnation") | Some("authority") => Ok(false),
             _ => Err(CatalogError::Serialization(
                 "invalid Redis relay beacon clear reply".into(),
+            )),
+        }
+    }
+
+    /// Marker write and compare-and-delete of this boot's beacon in one
+    /// script on a maintenance lane (task row E1-33).  Never replayed.
+    async fn publish_relay_departure(
+        &self,
+        beacon: &crate::RelayBeacon,
+        ttl: Duration,
+    ) -> Result<(), CatalogError> {
+        cluster::validate_relay_beacon(beacon, ttl)?;
+        let incarnation = self.configured_incarnation()?;
+        if incarnation != beacon.deployment_incarnation {
+            return Err(CatalogError::Conflict("active deployment incarnation"));
+        }
+        let reply: Vec<String> = self
+            .eval_maintenance(
+                SCRIPT_PUBLISH_RELAY_DEPARTURE,
+                &[
+                    self.relay_beacon_key(incarnation, &beacon.node_id),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                    self.relay_departure_key(incarnation, &beacon.node_id),
+                ],
+                &[
+                    incarnation.to_owned(),
+                    bound_run_id().to_owned(),
+                    beacon.boot_id.clone(),
+                    ttl.as_millis().to_string(),
+                ],
+            )
+            .await?;
+        match reply.first().map(String::as_str) {
+            Some("ok") => Ok(()),
+            Some("incarnation") => Err(CatalogError::Conflict("active deployment incarnation")),
+            Some("authority") => Err(CatalogError::Conflict("Redis authority run")),
+            _ => Err(CatalogError::Serialization(
+                "invalid Redis relay departure reply".into(),
+            )),
+        }
+    }
+
+    /// Unconditional delete of the node's marker on a maintenance lane,
+    /// under the same incarnation and authority-run refusals.
+    async fn clear_relay_departure(
+        &self,
+        deployment_incarnation: &str,
+        node_id: &str,
+    ) -> Result<bool, CatalogError> {
+        cluster::validate_identifier(deployment_incarnation, MAX_IDENTIFIER_BYTES)?;
+        cluster::validate_identifier(node_id, MAX_IDENTIFIER_BYTES)?;
+        let incarnation = self.configured_incarnation()?;
+        if incarnation != deployment_incarnation {
+            return Err(CatalogError::Conflict("active deployment incarnation"));
+        }
+        let reply: Vec<String> = self
+            .eval_maintenance(
+                SCRIPT_CLEAR_RELAY_DEPARTURE,
+                &[
+                    self.relay_departure_key(incarnation, node_id),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                ],
+                &[incarnation.to_owned(), bound_run_id().to_owned()],
+            )
+            .await?;
+        match reply.first().map(String::as_str) {
+            Some("ok") => Ok(true),
+            Some("none") => Ok(false),
+            Some("incarnation") => Err(CatalogError::Conflict("active deployment incarnation")),
+            Some("authority") => Err(CatalogError::Conflict("Redis authority run")),
+            _ => Err(CatalogError::Serialization(
+                "invalid Redis relay departure clear reply".into(),
+            )),
+        }
+    }
+
+    /// Beacon and departure marker in one bounded read on the catalog lane,
+    /// under the same refusals as [`Self::read_relay_beacon`].
+    async fn read_relay_presence(
+        &self,
+        deployment_incarnation: &str,
+        node_id: &str,
+    ) -> Result<crate::RelayPresence, CatalogError> {
+        cluster::validate_identifier(deployment_incarnation, MAX_IDENTIFIER_BYTES)?;
+        cluster::validate_identifier(node_id, MAX_IDENTIFIER_BYTES)?;
+        let incarnation = self.configured_incarnation()?;
+        if incarnation != deployment_incarnation {
+            return Err(CatalogError::Conflict("active deployment incarnation"));
+        }
+        let reply: Vec<String> = self
+            .eval(
+                SCRIPT_READ_RELAY_PRESENCE,
+                &[
+                    self.relay_beacon_key(incarnation, node_id),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                    self.relay_departure_key(incarnation, node_id),
+                ],
+                &[incarnation.to_owned(), bound_run_id().to_owned()],
+            )
+            .await?;
+        let some = |value: &String| (!value.is_empty()).then(|| value.clone());
+        match reply.as_slice() {
+            [status, beacon, departed] if status == "ok" => Ok(crate::RelayPresence {
+                beacon: some(beacon),
+                departed: some(departed),
+            }),
+            [status] if status == "incarnation" => {
+                Err(CatalogError::Conflict("active deployment incarnation"))
+            }
+            [status] if status == "authority" => Err(CatalogError::Conflict("Redis authority run")),
+            _ => Err(CatalogError::Serialization(
+                "invalid Redis relay presence reply".into(),
             )),
         }
     }
@@ -3954,8 +4078,36 @@ return {'ok'}
 const SCRIPT_REFRESH_RELAY_BEACON: &str = r#"
 if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
 if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
+-- E1-33: a boot that announced its departure never resurrects its beacon;
+-- any other boot of the node is a restart and clears the stale marker.
+local departed = redis.call('GET', KEYS[4])
+if departed == ARGV[3] then return {'departed'} end
+if departed then redis.call('DEL', KEYS[4]) end
 redis.call('SET', KEYS[1], ARGV[3], 'PX', ARGV[4])
 return {'ok'}
+"#;
+
+/// Graceful departure (task row E1-33): the marker is written with a TTL and
+/// this exact boot's beacon is deleted in the same step.
+const SCRIPT_PUBLISH_RELAY_DEPARTURE: &str = r#"
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
+if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
+redis.call('SET', KEYS[4], ARGV[3], 'PX', ARGV[4])
+if redis.call('GET', KEYS[1]) == ARGV[3] then redis.call('DEL', KEYS[1]) end
+return {'ok'}
+"#;
+
+const SCRIPT_CLEAR_RELAY_DEPARTURE: &str = r#"
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
+if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
+if redis.call('DEL', KEYS[1]) == 1 then return {'ok'} end
+return {'none'}
+"#;
+
+const SCRIPT_READ_RELAY_PRESENCE: &str = r#"
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
+if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
+return {'ok', redis.call('GET', KEYS[1]) or '', redis.call('GET', KEYS[4]) or ''}
 "#;
 
 const SCRIPT_READ_RELAY_BEACON: &str = r#"

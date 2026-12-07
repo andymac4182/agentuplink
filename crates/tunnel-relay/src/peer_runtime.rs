@@ -361,6 +361,17 @@ where
     }
 }
 
+/// What [`PeerRuntime::unready_diagnostics`] reads (task row E1-34).
+#[derive(Clone, Copy, Debug)]
+pub struct PeerUnreadyDiagnostics {
+    /// No approved peer pin is published, so no peer dial can start.
+    pub pins_empty: bool,
+    /// The binding provider's own readiness (signed membership).
+    pub bindings_ready: bool,
+    /// The route and capacity table, when this runtime has one.
+    pub routes: Option<crate::PeerReadinessSnapshot>,
+}
+
 /// Errors raised while routing or bridging one peer request.
 #[derive(Debug)]
 pub enum PeerRuntimeError {
@@ -1266,6 +1277,21 @@ impl PeerRuntime {
                 .is_none_or(|readiness| readiness.is_ready())
     }
 
+    /// The three prerequisites [`Self::is_ready`] combines, read separately
+    /// (task row E1-34).  Diagnostics only: booleans and route counters, and
+    /// nothing here influences admission.
+    #[must_use]
+    pub fn unready_diagnostics(&self) -> PeerUnreadyDiagnostics {
+        PeerUnreadyDiagnostics {
+            pins_empty: self.client.pin_snapshot().is_empty(),
+            bindings_ready: self.bindings.is_ready(),
+            routes: self
+                .readiness
+                .as_ref()
+                .map(|readiness| readiness.snapshot()),
+        }
+    }
+
     /// The signed-membership readiness behind [`Self::is_ready`], when the
     /// binding provider has one (task row M0-03).
     #[must_use]
@@ -1389,17 +1415,23 @@ impl PeerRuntime {
             // authority whether the peer process is still alive (E1-14).
             // The read rides the probe's bounded concurrency and has its own
             // deadline; it is evidence for this pass alone.
-            let beacon = match (&result, &self.liveness) {
+            //
+            // An answered probe reads nothing here: its result must not wait
+            // for the authority.  The boot identifier of an answering peer's
+            // beacon is read once per pass, after every result is recorded.
+            let presence = match (&result, &self.liveness) {
                 (Err(error), Some(liveness)) if probe_failure_may_be_absence(error) => {
-                    Some(liveness.observe_peer(target.node_id()).await)
+                    Some(liveness.observe_peer_presence(target.node_id()).await)
                 }
                 _ => None,
             };
-            (target, result, beacon)
+            (target, result, presence)
         }))
         .buffer_unordered(MAX_CONCURRENT_PEER_PROBES);
         let mut first_error = None;
-        while let Some((target, result, beacon)) = probes.next().await {
+        let mut answered = Vec::new();
+        while let Some((target, result, presence)) = probes.next().await {
+            let beacon = presence.as_ref().map(|presence| presence.state);
             match result {
                 Ok(observed_spki) => {
                     // Record which approved key proved the route, so a later
@@ -1417,6 +1449,9 @@ impl PeerRuntime {
                             node_id = %target.node_id(),
                             "excused peer answered its probe again; its route is proven and routable"
                         );
+                    }
+                    if published {
+                        answered.push(target);
                     }
                     // A successful health stream proves one slot for this
                     // route only; stale results are deliberately ignored.
@@ -1439,7 +1474,19 @@ impl PeerRuntime {
                     // a stale Capacity error here turns an overlapping
                     // refresh into a false Ok(()) and hides the real probe
                     // failure from readiness reconciliation.
-                    let _published = if beacon == Some(PeerBeaconObservation::Absent) {
+                    let _published = if beacon == Some(PeerBeaconObservation::Departed) {
+                        // No answer, no beacon, and the peer's own
+                        // graceful-departure marker in the same read: the
+                        // route is excused on this pass (E1-33).
+                        let marker_boot = presence
+                            .as_ref()
+                            .and_then(|presence| presence.departed_boot.as_deref())
+                            .unwrap_or_default();
+                        readiness
+                            .record_departure_at(revision, &target, marker_boot)
+                            .await
+                            .map_err(peer_readiness_error)?
+                    } else if beacon == Some(PeerBeaconObservation::Absent) {
                         // The probe got no answer and the authority, read
                         // successfully just now, holds no beacon for the
                         // peer.  The table counts the confirmations; the
@@ -1460,9 +1507,22 @@ impl PeerRuntime {
                     let is_absent = readiness
                         .route_readiness(target.node_id())
                         .is_some_and(|route| route.state == PeerProbeState::Absent);
+                    let by_departure = readiness.route_excused_by_departure(&target);
+                    if is_absent
+                        && !was_absent
+                        && by_departure
+                        && let Some(liveness) = &self.liveness
+                    {
+                        liveness.note_peer_departure_excuse();
+                    }
                     if is_absent && !was_absent {
                         tracing::warn!(
                             node_id = %target.node_id(),
+                            excused_by = if by_departure {
+                                "departure"
+                            } else {
+                                "confirmations"
+                            },
                             "required peer is unreachable and has no liveness beacon; its route is excused from readiness and is not routable"
                         );
                     } else if was_absent && !is_absent {
@@ -1472,6 +1532,29 @@ impl PeerRuntime {
                         );
                     }
                     first_error.get_or_insert(error);
+                }
+            }
+        }
+        drop(probes);
+        // E1-33: a later departure marker excuses a route at once only if it
+        // names the boot whose beacon was read beside an answered probe.
+        // Those reads run here, together and after every probe result of the
+        // pass is published, so a slow authority costs the pass one read
+        // deadline and delays no reachable result.  A failed read records
+        // nothing: the route keeps the boot an earlier pass saw, or none,
+        // and a marker then excuses only through the confirmations.
+        if let Some(liveness) = &self.liveness {
+            let mut boots = stream::iter(answered.into_iter().map(|target| async move {
+                let presence = liveness.observe_peer_presence(target.node_id()).await;
+                (target, presence.beacon_boot)
+            }))
+            .buffer_unordered(MAX_CONCURRENT_PEER_PROBES);
+            while let Some((target, boot_id)) = boots.next().await {
+                if let Some(boot_id) = boot_id {
+                    readiness
+                        .record_beacon_boot_at(revision, &target, &boot_id)
+                        .await
+                        .map_err(peer_readiness_error)?;
                 }
             }
         }

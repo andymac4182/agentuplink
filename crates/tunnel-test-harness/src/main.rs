@@ -5,6 +5,22 @@ use tunnel_test_harness::{
     redis_tls,
 };
 
+/// Build one command's future on the heap.
+///
+/// Every arm of `main`'s command `match` goes through this.  In an
+/// unoptimised build each future an `async` body creates gets its own slot
+/// in that body's stack frame, whether or not its arm runs, so `main`'s
+/// frame was the sum of every scenario future: 6388 KiB of the 8160 KiB
+/// main-thread stack on macOS arm64, measured, which left `verify-m2-faults`
+/// (the deepest gate: it runs the client's `connect` in process) without
+/// room and aborted it with a stack overflow.  Here the future is created in
+/// this function's frame, which is gone before it is polled, and `main`
+/// holds a pointer.  Never inlined, or the slot would be back in `main`.
+#[inline(never)]
+fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 #[tokio::main]
 pub(crate) async fn main() -> ExitCode {
     // The process-wide `rustls` provider is chosen here, explicitly, rather
@@ -27,14 +43,18 @@ pub(crate) async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
         [command] if command == "verify" => {
+            boxed(move || async move {
             match tokio::time::timeout(Duration::from_secs(180), acceptance::verify()).await {
                 Ok(result) => result,
                 Err(_) => Err(HarnessError::Timeout(
                     "M1 acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m2" => {
+            boxed(move || async move {
             match m2_outer_timeout(Duration::from_secs(300), Duration::from_secs(270)) {
                 Ok(budget) => match tokio::time::timeout(budget, m2_acceptance::verify()).await {
                     Ok(result) => result,
@@ -44,8 +64,11 @@ pub(crate) async fn main() -> ExitCode {
                 },
                 Err(error) => Err(error),
             }
+            })
+            .await
         }
         [command] if command == "verify-m2-default" => {
+            boxed(move || async move {
             match m2_outer_timeout(Duration::from_secs(1_020), Duration::from_secs(1_020)) {
                 Ok(budget) => {
                     match tokio::time::timeout(budget, m2_acceptance::verify_default()).await {
@@ -58,8 +81,11 @@ pub(crate) async fn main() -> ExitCode {
                 }
                 Err(error) => Err(error),
             }
+            })
+            .await
         }
         [command] if command == "verify-m2-faults" => {
+            boxed(move || async move {
             match m2_outer_timeout(Duration::from_secs(300), Duration::from_secs(270)) {
                 Ok(budget) => {
                     match tokio::time::timeout(budget, m2_acceptance::verify_faults()).await {
@@ -72,8 +98,11 @@ pub(crate) async fn main() -> ExitCode {
                 }
                 Err(error) => Err(error),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-transport" => {
+            boxed(move || async move {
             match FixturePki::new()
                 .and_then(|pki| ClusterFixture::new(&pki).map(|fixture| (pki, fixture)))
             {
@@ -104,8 +133,11 @@ pub(crate) async fn main() -> ExitCode {
                     }),
                 Err(error) => Err(error),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-redis-tls" => {
+            boxed(move || async move {
             let redis_url =
                 std::env::var("TEST_REDIS_URL").map_err(|_| HarnessError::MissingRedisUrl {
                     env_var: "TEST_REDIS_URL",
@@ -137,8 +169,11 @@ pub(crate) async fn main() -> ExitCode {
                 }
                 Err(error) => Err(error),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-production" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(300),
                 tunnel_test_harness::production_cluster::verify(),
@@ -234,8 +269,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 production acceptance exceeded 300 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-i08-partial-response-rotation" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_i08_partial_response_rotation()
                 .await
                 .and_then(|evidence| {
@@ -306,8 +344,11 @@ pub(crate) async fn main() -> ExitCode {
                     }
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-i08-synthetic-rotation" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_i08_synthetic_rotation()
                 .await
                 .and_then(|evidence| {
@@ -363,8 +404,11 @@ pub(crate) async fn main() -> ExitCode {
                     }
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-i08-goaway-rotation" => {
+            boxed(move || async move {
             // The verifier owns startup, scenario, and bounded cleanup
             // deadlines.  Do not cancel it from an outer timeout and drop its
             // live cluster/process handles before those joins complete.
@@ -408,8 +452,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-i08-rotation-faults" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_i08_rotation_faults()
                 .await
                 .and_then(|evidence| {
@@ -454,8 +501,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-i08-recovery-attempts" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_i08_recovery_attempts()
                 .await
                 .and_then(|evidence| {
@@ -476,15 +526,21 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-admission-framing" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_c10_actual_path().await.and_then(|evidence| {
                 tunnel_test_harness::production_cluster::validate_c10_actual_path_evidence(&evidence)?;
                 println!("M7 admission framing passed: relays={} fresh_control={} fresh_epoch={} empty_single_prefix={} empty_owner_read={} empty_dispatch={:?} unary_exact={} unary_owner_read={} unary_dispatch={:?} truncated_read={} truncated_not_dispatched={} raw_bearer_owner_revalidated={} owner_token_changed_before_101={} owner_change_pre_101_rejected={} owner_change_pre_101_not_dispatched={} owner_change_pre_101_body_not_polled={} cleanup_joined={}", evidence.relay_count, evidence.fresh_control_after_no_live_owner, evidence.fresh_epoch_advanced, evidence.empty_body_single_prefix, evidence.empty_body_owner_read, evidence.empty_body_dispatch_delta, evidence.empty_unary_body_response_exact, evidence.empty_unary_body_owner_read, evidence.empty_unary_body_dispatch_delta, evidence.truncated_body_owner_read, evidence.truncated_body_not_dispatched, evidence.raw_bearer_owner_revalidated, evidence.owner_token_changed_before_101, evidence.owner_change_pre_101_rejected, evidence.owner_change_pre_101_not_dispatched, evidence.owner_change_pre_101_body_not_polled, evidence.cleanup_joined);
                 Ok(())
             })
+            })
+            .await
         }
         [command] if command == "verify-m7-ec041-device-attachment" => {
+            boxed(move || async move {
             // The verifier owns its own bounded scenario deadline and joins
             // every socket, barrier and relay in cleanup, so it must not be
             // dropped mid-join by an outer timeout.
@@ -528,8 +584,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-ec025-handover" => {
+            boxed(move || async move {
             // The verifier owns its own bounded scenario deadline and joins
             // every connector, barrier and relay in cleanup.
             tunnel_test_harness::production_cluster::verify_ec025_handover()
@@ -574,8 +633,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-ec023-owner-death" => {
+            boxed(move || async move {
             // The verifier owns its own bounded scenario deadline and joins
             // every connector, barrier and relay in cleanup.
             tunnel_test_harness::production_cluster::verify_ec023_owner_death()
@@ -607,8 +669,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-admission" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::production_cluster::verify_public_admission(),
@@ -646,8 +711,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 public admission acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-i04-fail-closed" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(300),
                 tunnel_test_harness::production_cluster::verify_fail_closed_admission(),
@@ -736,8 +804,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 I04 fail-closed admission acceptance exceeded 300 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-device-revocation" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_device_revocation().await.and_then(
                 |evidence| {
                     tunnel_test_harness::production_cluster::validate_device_revocation_evidence(
@@ -757,8 +828,11 @@ pub(crate) async fn main() -> ExitCode {
                     Ok(())
                 },
             )
+            })
+            .await
         }
         [command] if command == "verify-m7-credential-expiry-rotation" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_credential_expiry_rotation()
                 .await
                 .and_then(|evidence| {
@@ -823,8 +897,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-side-effect" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_side_effect(),
@@ -856,8 +933,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 synthetic side-effect acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-side-effect-late" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_side_effect_late()
                 .await
                 .and_then(|evidence| {
@@ -897,8 +977,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-public-abandoned-upgrade" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_public_abandoned_upgrade()
                 .await
                 .and_then(|evidence| {
@@ -938,8 +1021,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-peer-fragmentation" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::peer_fragmentation::verify(),
@@ -969,8 +1055,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 peer-fragmentation acceptance exceeded 180 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-ec044-peer-frames" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::peer_frames::verify(),
@@ -986,8 +1075,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 EC-044 peer-frame acceptance exceeded 180 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-saturated-peer-frames" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::peer_frames::saturated::verify(),
@@ -1003,8 +1095,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 saturated peer-frame acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-concurrent-load" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_concurrent_load(),
@@ -1018,8 +1113,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 concurrent load acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-owner-loss-effect" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_owner_loss_effect(),
@@ -1038,8 +1136,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 owner-loss effect acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-successor-pending-owner" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_successor_pending_owner(),
@@ -1057,8 +1158,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 successor pending owner acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-owner-local-capacity" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_owner_local_capacity(),
@@ -1076,8 +1180,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 owner-local capacity acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-peer-capacity" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_peer_capacity(),
@@ -1095,8 +1202,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 peer capacity acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-timing-boundaries" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_timing_boundaries(),
@@ -1114,8 +1224,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 timing boundaries acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-pending-owner" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_pending_owner(),
@@ -1161,8 +1274,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 pending-owner acceptance exceeded 240 seconds".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-process-pause" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::production_cluster::verify_process_pause(),
@@ -1183,8 +1299,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 process-pause acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-chaos" => {
+            boxed(move || async move {
             // The chaos scenario owns its own bounded deadline and cleanup
             // joins, like the recovery-attempts gate, so there is no outer
             // tokio timeout that could drop its owned processes and sockets.
@@ -1195,8 +1314,11 @@ pub(crate) async fn main() -> ExitCode {
                     println!("M7 chaos passed: {}", evidence.summary());
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-redis-partition" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::production_cluster::verify_redis_partition(),
@@ -1222,8 +1344,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 Redis partition acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-key-rotation" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::production_cluster::verify_key_revocation_during_rotation(),
@@ -1254,8 +1379,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 key-rotation acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-resign-stream" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_resign_stream()
                 .await
                 .and_then(|evidence| {
@@ -1279,8 +1407,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-trust-expiry" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_trust_expiry()
                 .await
                 .and_then(|evidence| {
@@ -1310,8 +1441,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-membership-hint-drop" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_membership_hint_drop()
                 .await
                 .and_then(|evidence| {
@@ -1346,8 +1480,11 @@ pub(crate) async fn main() -> ExitCode {
                     );
                     Ok(())
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-owner-contention" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::production_cluster::verify_owner_contention(),
@@ -1380,8 +1517,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 owner-contention acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-owner-lease-expiry" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_owner_lease_expiry(),
@@ -1420,8 +1560,91 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 owner-lease expiry acceptance exceeded 240 seconds".to_owned(),
                 )),
             }
+            })
+            .await
+        }
+        [command] if command == "verify-e1-33-held-cut-recovery" => {
+            boxed(move || async move {
+            match tokio::time::timeout(
+                Duration::from_secs(600),
+                tunnel_test_harness::production_cluster::verify_held_cut_recovery(),
+            )
+            .await
+            {
+                Ok(result) => result.and_then(|evidence| {
+                    tunnel_test_harness::production_cluster::validate_held_cut_recovery_evidence(
+                        &evidence,
+                    )?;
+                    println!(
+                        "E1-33 held-cut recovery passed: elapsed_ms={}",
+                        evidence.elapsed_ms
+                    );
+                    println!("E1-33 held-cut episode: {}", evidence.released.summary());
+                    println!(
+                        "E1-33 held-cut episode: {}",
+                        evidence.released_through_ingress.summary()
+                    );
+                    println!("E1-33 held-cut episode: {}", evidence.held.summary());
+                    Ok(())
+                }),
+                Err(_) => Err(tunnel_test_harness::HarnessError::Timeout(
+                    "E1-33 held-cut recovery exceeded 600 seconds".into(),
+                )),
+            }
+            })
+            .await
+        }
+        [command] if command == "verify-e1-33-held-cut-embedded" => {
+            boxed(move || async move {
+            match tokio::time::timeout(
+                Duration::from_secs(480),
+                tunnel_test_harness::production_cluster::verify_held_cut_embedded(),
+            )
+            .await
+            {
+                Ok(result) => result.and_then(|episodes| {
+                    for evidence in &episodes {
+                        tunnel_test_harness::production_cluster::validate_held_cut_embedded_evidence(
+                            evidence,
+                        )?;
+                    }
+                    println!("E1-33 embedded held-cut recovery passed");
+                    for evidence in &episodes {
+                        println!("E1-33 embedded held-cut episode: {}", evidence.summary());
+                    }
+                    Ok(())
+                }),
+                Err(_) => Err(tunnel_test_harness::HarnessError::Timeout(
+                    "E1-33 embedded held-cut recovery exceeded 480 seconds".into(),
+                )),
+            }
+            })
+            .await
+        }
+        [command] if command == "verify-e1-33-graceful-departure" => {
+            boxed(move || async move {
+            match tokio::time::timeout(
+                Duration::from_secs(240),
+                tunnel_test_harness::production_cluster::verify_graceful_departure(),
+            )
+            .await
+            {
+                Ok(result) => result.and_then(|evidence| {
+                    tunnel_test_harness::production_cluster::validate_graceful_departure_evidence(
+                        &evidence,
+                    )?;
+                    println!("E1-33 graceful departure passed: {}", evidence.summary());
+                    Ok(())
+                }),
+                Err(_) => Err(tunnel_test_harness::HarnessError::Timeout(
+                    "E1-33 graceful departure exceeded 240 seconds".into(),
+                )),
+            }
+            })
+            .await
         }
         [command] if command == "verify-m7-peer-readiness" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::production_cluster::verify_peer_readiness_loss(),
@@ -1457,8 +1680,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 peer-readiness acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-lifecycle" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_lifecycle(),
@@ -1492,8 +1718,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 stream lifecycle acceptance exceeded 240 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-pressure" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::production_cluster::verify_pressure(),
@@ -1524,8 +1753,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 pressure acceptance exceeded 180 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-remote-body-limits" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(200),
                 tunnel_test_harness::production_cluster::verify_remote_body_limits(),
@@ -1579,8 +1811,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m7-remote-body-limits exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m3-http-forward-real-path" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(300),
                 tunnel_test_harness::production_cluster::verify_http_forward_real_path(),
@@ -1672,8 +1907,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m3-http-forward-real-path exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m3-http-forward-long-lived" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(300),
                 tunnel_test_harness::production_cluster::verify_http_forward_long_lived(),
@@ -1724,8 +1962,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m3-http-forward-long-lived exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m8-acp-real-path" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(600),
                 tunnel_test_harness::production_cluster::verify_acp_real_path(),
@@ -1783,8 +2024,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m8-acp-real-path exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m8-acp-cluster" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(900),
                 tunnel_test_harness::production_cluster::verify_acp_cluster(),
@@ -1861,8 +2105,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m8-acp-cluster exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-real-path" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(300),
                 tunnel_test_harness::production_cluster::verify_fs_real_path(),
@@ -1963,8 +2210,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-real-path exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-write-path" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(300),
                 tunnel_test_harness::production_cluster::verify_fs_write_path(),
@@ -2022,8 +2272,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-write-path exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-rotation" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(360),
                 tunnel_test_harness::production_cluster::verify_fs_rotation(),
@@ -2085,8 +2338,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-rotation exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-rotation-write" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(480),
                 tunnel_test_harness::production_cluster::verify_fs_rotation_write(),
@@ -2169,8 +2425,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-rotation-write exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-consumer-loss" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(360),
                 tunnel_test_harness::production_cluster::verify_fs_consumer_loss(),
@@ -2225,11 +2484,14 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-consumer-loss exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command]
             if command == "verify-m4-fs-data-recovery"
                 || command == "verify-m4-fs-data-recovery-lost-ack" =>
         {
+            boxed(move || async move {
             use tunnel_test_harness::production_cluster::FsDataRecoveryFailurePoint as Point;
             // Gate 11 destroys the data socket after the device produced the
             // held reply; gate 11b while that reply is parked for credit, the
@@ -2316,8 +2578,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-data-recovery exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-epoch-change" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(360),
                 tunnel_test_harness::production_cluster::verify_fs_epoch_change(),
@@ -2379,8 +2644,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-epoch-change exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-process-restart" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(360),
                 tunnel_test_harness::production_cluster::verify_fs_process_restart(),
@@ -2460,8 +2728,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-process-restart exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-write-restart" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(360),
                 tunnel_test_harness::production_cluster::verify_fs_write_restart(),
@@ -2539,8 +2810,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-write-restart exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-rename-restart" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(360),
                 tunnel_test_harness::production_cluster::verify_fs_rename_restart(),
@@ -2624,8 +2898,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-rename-restart exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m6-ts-connection-limit" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(180),
                 tunnel_test_harness::ts_connection_limit::verify_ts_connection_limit(),
@@ -2658,24 +2935,29 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m6-ts-connection-limit exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m6-ts-fid-ordering" => {
-            async {
+            boxed(|| async {
                 let evidence = tunnel_test_harness::production_cluster::verify_fs_fid_ordering().await?;
                 tunnel_test_harness::production_cluster::validate_fs_fid_ordering_evidence(&evidence)?;
                 println!("Filesystem fid confirmation passed: {}", serde_json::to_string(&evidence).map_err(HarnessError::Json)?);
                 Ok::<(), HarnessError>(())
-            }.await
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-adapters-rotation" => {
-            async {
+            boxed(|| async {
             let evidence = tunnel_test_harness::production_cluster::verify_fs_adapters_rotation().await?;
             tunnel_test_harness::production_cluster::validate_fs_adapters_rotation_evidence(&evidence)?;
             println!("M4 installed-framework rotation passed: {}", serde_json::to_string(&evidence).map_err(HarnessError::Json)?);
             Ok::<(), HarnessError>(())
-            }.await
+            })
+            .await
         }
         [command] if command == "verify-m4-fs-client-e2e" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(600),
                 tunnel_test_harness::production_cluster::verify_fs_client_e2e(),
@@ -2755,8 +3037,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m4-fs-client-e2e exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m3-http-forward-rotation" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(480),
                 tunnel_test_harness::production_cluster::verify_http_forward_rotation(),
@@ -2835,8 +3120,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m3-http-forward-rotation exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m3-mcp-cloud-client" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(1_500),
                 tunnel_test_harness::production_cluster::verify_mcp_cloud_client(),
@@ -2999,8 +3287,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m3-mcp-cloud-client exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m3-mcp-isolation" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(1_500),
                 tunnel_test_harness::production_cluster::verify_mcp_isolation(),
@@ -3109,8 +3400,11 @@ pub(crate) async fn main() -> ExitCode {
                     "verify-m3-mcp-isolation exceeded its bounded deadline".into(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-queue-saturation" => {
+            boxed(move || async move {
             match tokio::time::timeout(
                 Duration::from_secs(240),
                 tunnel_test_harness::production_cluster::verify_queue_saturation(),
@@ -3184,8 +3478,11 @@ pub(crate) async fn main() -> ExitCode {
                     "M7 queue saturation acceptance exceeded 240 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [command] if command == "verify-m7-c11-diagnostics" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_c11_diagnostics()
                 .await
                 .map(|evidence| {
@@ -3202,8 +3499,11 @@ pub(crate) async fn main() -> ExitCode {
                         evidence.matrix_ended_utc_ms,
                     );
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-og02-correlation" => {
+            boxed(move || async move {
             tunnel_test_harness::production_cluster::verify_og02_correlation()
                 .await
                 .map(|evidence| {
@@ -3242,9 +3542,14 @@ pub(crate) async fn main() -> ExitCode {
                         evidence.window_ended_utc_ms,
                     );
                 })
+            })
+            .await
         }
         [command] if command == "verify-m7-cluster" => {
+            boxed(move || async move {
             cluster_acceptance::verify().await.map(|_| ())
+            })
+            .await
         }
         [
             command,
@@ -3261,6 +3566,7 @@ pub(crate) async fn main() -> ExitCode {
             && namespace_flag == "--namespace"
             && receipt_flag == "--receipt-file" =>
         {
+            boxed(move || async move {
             let operation = async {
                 if command == "redis-restart-seed" {
                     redis_restart::seed(url, namespace, receipt).await
@@ -3274,6 +3580,8 @@ pub(crate) async fn main() -> ExitCode {
                     "Redis restart probe exceeded 30 seconds".to_owned(),
                 )),
             }
+            })
+            .await
         }
         [
             command,
@@ -3288,6 +3596,7 @@ pub(crate) async fn main() -> ExitCode {
             && namespace_flag == "--namespace"
             && handshake_flag == "--handshake-file" =>
         {
+            boxed(move || async move {
             // The owning script restarts the Redis process between this
             // command's two handshake signals, so the command's own bound is
             // the module's bounded wait plus its bounded post-restart probes.
@@ -3297,23 +3606,34 @@ pub(crate) async fn main() -> ExitCode {
                     println!("{}", evidence.evidence_line());
                 })
                 .map_err(|error| HarnessError::Redis(error.to_string()))
+            })
+            .await
         }
         [] => {
+            boxed(move || async move {
             print_help();
             Ok(())
+            })
+            .await
         }
         [command] if matches!(command.as_str(), "help" | "--help" | "-h") => {
+            boxed(move || async move {
             print_help();
             Ok(())
+            })
+            .await
         }
         // The MCP demo's cloud-side client (docs/demo/mcp.md).  Not a
         // verification gate: it prints what a real client sees and exits
         // non-zero on the first step that fails.
         [command, rest @ ..] if command == "mcp-demo-client" => {
+            boxed(move || async move {
             match tunnel_test_harness::mcp_demo_client::DemoArgs::parse(rest) {
                 Ok(demo) => tunnel_test_harness::mcp_demo_client::run(demo).await,
                 Err(error) => Err(error),
             }
+            })
+            .await
         }
         _ => Err(HarnessError::InvalidInput(
             "unknown command; use --help".to_owned(),
@@ -3734,7 +4054,7 @@ fn require_m7_queue_saturation_evidence(
 /// The usage text.  Every `verify-*` dispatch arm must appear in its usage
 /// list and nothing else may (M4-39); `help_text_lists_every_verify_dispatch_arm`
 /// holds the two together.
-const HELP_TEXT: &str = "Usage: tunnel-test-harness verify\n       tunnel-test-harness verify-m2\n       tunnel-test-harness verify-m2-default\n       tunnel-test-harness verify-m2-faults\n       tunnel-test-harness verify-m7-transport\n       tunnel-test-harness verify-m7-redis-tls\n       tunnel-test-harness verify-m7-cluster\n       tunnel-test-harness verify-m7-production\n       tunnel-test-harness verify-m7-i08-synthetic-rotation\n       tunnel-test-harness verify-m7-i08-partial-response-rotation\n       tunnel-test-harness verify-m7-i08-goaway-rotation\n       tunnel-test-harness verify-m7-i08-rotation-faults\n       tunnel-test-harness verify-m7-i08-recovery-attempts\n       tunnel-test-harness verify-m7-admission-framing\n       tunnel-test-harness verify-m7-ec041-device-attachment\n       tunnel-test-harness verify-m7-ec023-owner-death\n       tunnel-test-harness verify-m7-ec025-handover\n       tunnel-test-harness verify-m7-admission\n       tunnel-test-harness verify-m7-i04-fail-closed\n       tunnel-test-harness verify-m7-queue-saturation\n       tunnel-test-harness verify-m7-remote-body-limits\n       tunnel-test-harness verify-m7-device-revocation\n       tunnel-test-harness verify-m7-credential-expiry-rotation\n       tunnel-test-harness verify-m7-redis-partition\n       tunnel-test-harness verify-m7-process-pause\n       tunnel-test-harness verify-m7-chaos\n       tunnel-test-harness verify-m7-pressure\n       tunnel-test-harness verify-m7-c11-diagnostics\n       tunnel-test-harness verify-m7-og02-correlation\n       tunnel-test-harness verify-m7-lifecycle\n       tunnel-test-harness verify-m7-side-effect\n       tunnel-test-harness verify-m7-side-effect-late\n       tunnel-test-harness verify-m7-public-abandoned-upgrade\n       tunnel-test-harness verify-m7-owner-loss-effect\n       tunnel-test-harness verify-m7-owner-lease-expiry\n       tunnel-test-harness verify-m7-timing-boundaries\n       tunnel-test-harness verify-m7-peer-fragmentation\n       tunnel-test-harness verify-m7-ec044-peer-frames\n       tunnel-test-harness verify-m7-saturated-peer-frames\n       tunnel-test-harness verify-m7-pending-owner\n       tunnel-test-harness verify-m7-successor-pending-owner\n       tunnel-test-harness verify-m7-concurrent-load\n       tunnel-test-harness verify-m7-key-rotation\n       tunnel-test-harness verify-m7-peer-readiness\n       tunnel-test-harness verify-m7-peer-capacity\n       tunnel-test-harness verify-m7-owner-local-capacity\n       tunnel-test-harness verify-m7-owner-contention\n       tunnel-test-harness verify-m7-trust-expiry\n       tunnel-test-harness verify-m7-resign-stream\n       tunnel-test-harness verify-m7-membership-hint-drop\n       tunnel-test-harness verify-m3-http-forward-real-path\n       tunnel-test-harness verify-m3-http-forward-long-lived\n       tunnel-test-harness verify-m3-http-forward-rotation\n       tunnel-test-harness verify-m3-mcp-cloud-client\n       tunnel-test-harness verify-m3-mcp-isolation\n       tunnel-test-harness verify-m4-fs-real-path\n       tunnel-test-harness verify-m4-fs-write-path\n       tunnel-test-harness verify-m4-fs-rotation\n       tunnel-test-harness verify-m4-fs-rotation-write\n       tunnel-test-harness verify-m4-fs-consumer-loss\n       tunnel-test-harness verify-m4-fs-data-recovery\n       tunnel-test-harness verify-m4-fs-data-recovery-lost-ack\n       tunnel-test-harness verify-m4-fs-epoch-change\n       tunnel-test-harness verify-m4-fs-process-restart\n       tunnel-test-harness verify-m4-fs-write-restart\n       tunnel-test-harness verify-m4-fs-rename-restart\n       tunnel-test-harness verify-m4-fs-client-e2e\n       tunnel-test-harness verify-m4-fs-adapters-rotation\n       tunnel-test-harness verify-m6-ts-connection-limit\n       tunnel-test-harness verify-m6-ts-fid-ordering\n       tunnel-test-harness verify-m8-acp-real-path\n       tunnel-test-harness verify-m8-acp-cluster\n       tunnel-test-harness redis-restart-{seed|check} --redis-url URL --namespace NAME --receipt-file PATH\n       tunnel-test-harness redis-lane-restart --redis-url URL --namespace NAME --handshake-file PATH\n\nverify, verify-m2, and verify-m7-redis-tls commands require TEST_REDIS_URL and built workspace binaries.\nRuns real Redis, HTTPS, device mTLS WebSocket, CLI and HTTP/3 acceptance checks.\nverify-m2 drives a long-lived public echo WebSocket through accelerated real rotations;\nverify-m2-default repeats the same flow at the 300-second policy.\nverify-m2-faults closes exact control/data/candidate sockets and checks explicit recovery outcomes.\nverify-m7-transport proves bounded peer mTLS/HTTP3 duplex exchange and negative identity cases.\nverify-m7-redis-tls proves the authenticated Redis TLS catalog connection and rejection cases.\nverify-m7-cluster connects three real relay peer listeners through signed membership,\nRedis owner fencing, control/data replacement generations and consumer ingress.\nverify-m7-production exercises the production relay actor, signed Redis directory,\nclient WebSockets and public consumer routing across three relays.\nverify-m7-i08-synthetic-rotation verifies a real CLI and checksummed synthetic Echo records across three same-owner rotations.\nverify-m7-i08-partial-response-rotation drives maximum-size multi-frame synthetic adapter responses\ncontinuously across three same-owner rotations and records what the product actually guarantees for a\npartly delivered response: the received prefix equals the source prefix at every observed consumer byte\ncursor, the reassembled response matches a checksum derived from the source rather than the delivery\npath, no bytes are duplicated, each rotation drains to an exact frame-sequence fence, and the adapter is\nshut down inside a rotation overlap window with a typed post-shutdown outcome.  The resume unit is\nrecorded as frame_sequence because the connector emits a response's frames without yielding and the\nrelay fences on last_emitted, so byte-offset resumption inside a record is not a state the product has.\nverify-m7-i08-recovery-attempts fails every retained-recovery attachment of a real CLI at the opaque\ndevice fanout after the owner attached it: three attempts under one absolute episode deadline end in\nthe typed exhaustion diagnostic, then a second attempt recovers the same session and stream.\nverify-m7-admission exercises public negative admission, route allowlisting,\nforged identity-header rejection and selected-owner failure across three relays.\nverify-m7-i04-fail-closed proves the fail-closed admission, readiness, routing and\nfallback matrix with a request-body sentinel: absent/unknown/inactive/ambiguous and\ncaller-destination targets rejected before any body read or owner selection, a\ncaller-named peer address never reached, an empty body distinguished from a failed\nbody, consumed/unpolled/failed bodies under a real owner process loss with no\nreselection, GET/HEAD/OPTIONS shapes at the lost owner's route typed and never\nreselected, the duplicate service label ambiguous through the stream upgrade too,\none bounded consumer-driven safe retry bridging successor readiness, and the\nexcluded browser route boundary recorded.\nverify-m7-ec041-device-attachment races two real device data attachments through two distinct\nnon-owner ingress relays after a successor owner replaces the complete owner token: a stale\npredecessor ticket and an already-consumed ticket are refused with a transport close and no\nDATA_READY, exactly one concurrent attachment wins, and the losing attachment resets no counter.\nverify-m7-device-revocation proves live Redis device-credential revocation,\nexisting-stream withdrawal, exact no-owner admission, and tenant sibling survival.\nverify-m7-credential-expiry-rotation proves a sixteen-second consumer credential\nexpires inside one exact candidate/old scheduled rotation and refresh challenge\nafter admitted baseline echo, with issuer/audience/subject identity and typed\nterminal checks.\nverify-m7-pressure exercises bounded production resource pressure, cancellation, and recovery.\nverify-m7-lifecycle holds one consumer response path and checks cancellation, sibling survival, and fresh-stream recovery.\nverify-m7-side-effect-late proves owner-side receipt and terminal rejection of one late DATA/FIN pair after a selected peer fault.\nverify-m7-public-abandoned-upgrade proves real owner-local and remote public WebSocket upgrades after admission, no 101 response, exact registration reclamation, capacity rejection, and sibling recovery.\nverify-m7-key-rotation exercises bounded recovery after peer-pin withdrawal during scheduled rotation.\nverify-m7-ec044-peer-frames injects reordered, duplicate and late device frames through a real\nmTLS/HTTP3 ingress-to-owner CompleteDeviceData forward into a live relay actor behind the\nproduction peer ingress handler: the owner's delivered contiguous cursor advances only for\nlegitimately ordered frames, a duplicate adds nothing, and a DATA frame after the terminal FIN\nleaves exactly one stream terminal, a typed INVALID_SEQUENCE close, an owner peer-fault tuple at\nthe forwarded-body stage, and no adapter bytes past the FIN cursor.\nverify-m7-saturated-peer-frames proves the M7-I07/M7-C22 conjunction on one genuinely saturated\nnon-owner-ingress route: the full 64-stream per-device cap is admitted with one 20,000-byte\nin-flight record each and the owner's bounded outbound data channel is held above a quarter of its\nconfigured slots, while a real AUTHORIZATION_INVALIDATED revocation close is delivered on the\ncontrol plane and acted on with the typed GRANT_UNAVAILABLE code and no dispatch, reordered,\nduplicate and post-FIN frames are injected on that same saturated carrier with the delivered\ncontiguous cursor advancing only for legitimate ordering and nothing delivered twice, a planned\npeer HTTP/3 GOAWAY refuses fresh peer streams while a sibling stream admitted before it completes\nits outstanding round trip, and the first stream terminal identity is re-sampled and immutable.\nverify-m7-og02-correlation drives the credential-expiry, trust-expiry, GOAWAY, recovery-attempt,\nlease-expiry, queue-saturation, remote-body-limit, Redis-partition, owner-loss and I04 fail-closed\ngates through the C11 capture scanner and reports per row whether the joined window carries\ncomplete OG-02 correlation and the relay's bounded peer stage/cause tuples. Completeness is\nper row: every row must carry all seven correlation families, and only a row declaring\npeer_fault_required must also carry a typed peer stage/cause tuple.\nlease-expiry, queue-saturation and remote-body-limit gates through the C11 capture scanner and\nreports per row whether the joined window carries complete OG-02 correlation and the relay's\nbounded peer stage/cause tuples; declared-complete rows are enforced.\nverify-m7-peer-readiness exercises authenticated peer path loss and fresh-path readiness recovery.\nverify-m7-owner-contention exercises concurrent CLI claims, terminal rejection and fenced successor cleanup.\nverify-m7-chaos cycles owner kill, peer UDP loss, Redis pause and CLI process pause against three relays for a fixed number of rounds, classifies every close/interruption into the closed diagnostics vocabulary, preserves unknown outcomes, and fails on any unclassified interruption or reconnect rate above the documented threshold.\nverify-m7-trust-expiry exercises signed peer-key expiry without a Redis invalidation hint,\npooled-stream closure, unrelated peer survival, and fresh signed-trust recovery.\nverify-m7-resign-stream keeps one consumer stream through a non-owner ingress across single and back-to-back\nsame-key membership re-signs: the admission is re-bound rather than invalidated, no pin set is ever empty and peer\nreadiness recovers within the bound (M7-C80, M7-C83).\nverify-m7-membership-hint-drop drops the process-local invalidation hint entirely and requires\nconvergence from the bounded membership refresh alone: a stream established during the staged\nkey overlap keeps delivering and is torn down only once the old key leaves the verifier, a\nnon-rotated identity's stream is untouched, and the withdrawn key is refused with a typed\nno-dispatch outcome inside the membership refresh bound.\nverify-m3-http-forward-real-path runs http-forward/1 implementation gate 3: a consumer HTTP request through\nnon-owner ingress, the peer HTTP/3 hop, the owner actor and the device WebSocket to an in-process handler, with\none checksummed 16 MiB echo saturated in both directions while a second exchange is cancelled (RESET, handler\ncancelled) and a third answers promptly, per-hop queue high-water bounds, and header credential/address leakage checks.\nverify-m3-http-forward-long-lived runs task row M4-71 over non-owner ingress, the peer HTTP/3 hop and the device WebSocket\nwith the connector's operation_timeout_ms at 2 s: an SSE GET whose events are 3 s apart lasts 33 s, longer than the\nconnector's timeout and the relay's 30 s operation timeout, and must end cleanly and byte-exact with no expired stream;\na POST whose handler never answers and one that answers only after twice the timeout must each fail at the\nconnector's timeout (502 HTTP_STREAM_INTERRUPTED through this ingress, M4-73), the late answer never reaching the consumer.\nverify-m3-http-forward-rotation runs http-forward/1 implementation gate 4: exchanges carried across real scheduled rotations at\nHEAD, inside a record header, inside a BODY payload, between END and FIN, after an early response, during a credit stall and\nthrough a long-lived SSE response; a control CANCEL raced with a RESET queued behind a held freeze; and outcome_unknown without\nretry after lost acknowledgements and owner loss following a synthetic side effect.\nverify-m3-mcp-cloud-client runs M3-03: the official rmcp client through non-owner ingress, the peer hop and the rotating tunnel\nto tunnel-client MCP exports (stdio and Streamable HTTP, mcp-2026-07-28 and mcp-2025-11-25) backed by the synthetic fixture:\ndiscovery and exact invocation, progress and log notifications, cancellation, backend crash, rotation during discovery and\ninvocation, and a byte-exact stream across three rotations with one dispatch.\nverify-m3-mcp-isolation runs M3-04: two distinct authenticated principals of one tenant drive raw MCP HTTP through\nnon-owner ingress and the rotating tunnel to the device's stdio exports and to a Streamable HTTP export backed by one\nshared synthetic server, and a fourth principal authorized only in another tenant drives the same device.  One principal's 2025-11-25 session ID is refused for\nthe other on POST, GET and DELETE with exactly an unknown session's answer, and no notification crosses between them;\nmany concurrent calls with deliberately colliding JSON-RPC IDs and progress tokens, reused across sessions and\nprincipals, are each answered to their own caller with exact results while a genuine duplicate on one session is\nrefused; the Streamable HTTP export, where one backend process and one session table serve every principal, refuses a\nforeign principal's session ID on all three routes, which separates the principal binding from the stdio export's\nper-session child; a consumer authorized in another tenant is refused before dispatch on every route, indistinguishably\nfrom one naming a session that never existed; a third principal's grant is revoked mid-call and mid-session and fails\nclosed with the recorded blast radius; one call spans three completed scheduled rotations exactly once; and a lost acknowledgement and owner process\nloss after a synthetic side effect each give the consumer an explicit unknown outcome with the side effect run once\nand nothing replayed.\nverify-m8-acp-real-path runs ACP over the three-relay production cluster with the device owned by relay-a and the\nconsumer entering at relay-c: an HTTP/2 initialize, the connection GET, a session whose identifier arrives on that\nstream, a session GET carrying no Acp-Session-Id (M8-C05), a prompt answered 202 whose stopReason is read off the\nwire, and permission allow and reject whose outcomes are read from the marker the agent itself wrote, with a\nresponse naming an unoffered option, one answering nothing outstanding and one on the wrong connection each\nrefused.  Membership is re-signed only at case boundaries and at most every 15 s: that is a harness accommodation\nfor M7-C80, not a claim that an ACP connection survives a membership re-sign.  Every not_dispatched refusal is\ncorrelated to an observed rotation freeze and an uncorrelated one fails the run by name (M3-15).\nverify-m8-acp-cluster runs M8 chunk 5: ACP across three relays with the device owned by relay-a and the consumer\nentering at relay-c.  Two sessions on one connection are carried across three completed scheduled device\ndata-socket rotations with a prompt, a permission callback and a pending response spanning each drain: the callback\narrives exactly once, an update arrives before and after, each held turn's side effect is counted once in the\nagent's own append-only ledger, the device holds two sockets at every settled steady state and never more than\nthree, and the device session and owner epoch are unchanged, so these are rotations and not a reconnect.  A\nscheduled rotation and a membership re-sign are different mechanisms and only the second is M7-C80, which is why\nthis is provable at all; membership is not re-signed while the streams are live, and because a peer admission's\ndeadline is never extended the case is bounded to finish inside one membership record rather than escaping that\nlimit.  Two users in two tenants then reuse identical JSON-RPC ids in both types and identical session ids on two\ndevices with two owners, each reply routed to its own caller; another principal of the same tenant, and a\nprincipal of the other tenant, are each refused a live connection id byte-identically to an id that never\nexisted, and a live connection id is inert in the other tenant's context.  A forged tunnel-principal-binding, a\nforged x-agent-tunnel-* header and a forged internal identity header are each refused before a byte reaches the\ndevice.  Both forwarding segments are driven over half their peer credit window at the same time with a live SSE\nstream still served.  A revoked grant withdraws the admitted exchange with execution unknown and dispatches\nnothing afterwards, and peer-key rotation and owner loss each produce an explicit interruption and never a\nfabricated stopReason.  It does not claim per-OS process-tree cleanup, any OS sandbox guarantee, or real-agent\ninteroperability: macOS is the only host and the agent is this repository's own synthetic fixture.\nverify-m4-fs-real-path runs the filesystem endpoint's implementation gate 4 against the production cluster:\nan authenticated HTTPS descriptor read on a read+list grant that carries no host path and no host identity field;\nthe refusal matrix before any 9P byte (403 for an empty grant and for an unsupported host, 401, 404, 405, a 409 on a\nstale grant revision and a 426 on an upgrade offering no agent-tunnel.9p.v1 subprotocol); a real WSS upgrade at the\nowning relay with the subprotocol selected, 9P2000.L and an msize negotiated and a directory qid attached; a forged\nTattach — a non-empty uname, and separately a non-NOFID afid — refused with a 1002 close and no Rattach; a checksummed\nread of a 393,216-byte synthetic file spanning more than four Rread messages; a forty-entry directory paged by opaque\ncookie over more than four pages with every name exactly once; the capability matrix on their own exports, list without\nread (stat succeeds with the real size, opening a file for reading is EPERM) and read without list (reading by name\nsucceeds, stat and enumerating a directory are EPERM); a pipelined Tread and Tflush whose Rflush arrives with no reply\nafter it and a surviving session; a fid-generation collision where a re-bound fid refuses a read against the previous\nbinding and then serves the new one; a relay that does not own the device answering 503 BACKEND_UNAVAILABLE; and every\nmutation refused with the host file unchanged.
+const HELP_TEXT: &str = "Usage: tunnel-test-harness verify\n       tunnel-test-harness verify-m2\n       tunnel-test-harness verify-m2-default\n       tunnel-test-harness verify-m2-faults\n       tunnel-test-harness verify-m7-transport\n       tunnel-test-harness verify-m7-redis-tls\n       tunnel-test-harness verify-m7-cluster\n       tunnel-test-harness verify-m7-production\n       tunnel-test-harness verify-m7-i08-synthetic-rotation\n       tunnel-test-harness verify-m7-i08-partial-response-rotation\n       tunnel-test-harness verify-m7-i08-goaway-rotation\n       tunnel-test-harness verify-m7-i08-rotation-faults\n       tunnel-test-harness verify-m7-i08-recovery-attempts\n       tunnel-test-harness verify-m7-admission-framing\n       tunnel-test-harness verify-m7-ec041-device-attachment\n       tunnel-test-harness verify-m7-ec023-owner-death\n       tunnel-test-harness verify-m7-ec025-handover\n       tunnel-test-harness verify-m7-admission\n       tunnel-test-harness verify-m7-i04-fail-closed\n       tunnel-test-harness verify-m7-queue-saturation\n       tunnel-test-harness verify-m7-remote-body-limits\n       tunnel-test-harness verify-m7-device-revocation\n       tunnel-test-harness verify-m7-credential-expiry-rotation\n       tunnel-test-harness verify-m7-redis-partition\n       tunnel-test-harness verify-m7-process-pause\n       tunnel-test-harness verify-m7-chaos\n       tunnel-test-harness verify-m7-pressure\n       tunnel-test-harness verify-m7-c11-diagnostics\n       tunnel-test-harness verify-m7-og02-correlation\n       tunnel-test-harness verify-m7-lifecycle\n       tunnel-test-harness verify-m7-side-effect\n       tunnel-test-harness verify-m7-side-effect-late\n       tunnel-test-harness verify-m7-public-abandoned-upgrade\n       tunnel-test-harness verify-m7-owner-loss-effect\n       tunnel-test-harness verify-m7-owner-lease-expiry\n       tunnel-test-harness verify-m7-timing-boundaries\n       tunnel-test-harness verify-m7-peer-fragmentation\n       tunnel-test-harness verify-m7-ec044-peer-frames\n       tunnel-test-harness verify-m7-saturated-peer-frames\n       tunnel-test-harness verify-m7-pending-owner\n       tunnel-test-harness verify-m7-successor-pending-owner\n       tunnel-test-harness verify-m7-concurrent-load\n       tunnel-test-harness verify-m7-key-rotation\n       tunnel-test-harness verify-m7-peer-readiness\n       tunnel-test-harness verify-e1-33-held-cut-recovery\n       tunnel-test-harness verify-e1-33-held-cut-embedded\n       tunnel-test-harness verify-e1-33-graceful-departure\n       tunnel-test-harness verify-m7-peer-capacity\n       tunnel-test-harness verify-m7-owner-local-capacity\n       tunnel-test-harness verify-m7-owner-contention\n       tunnel-test-harness verify-m7-trust-expiry\n       tunnel-test-harness verify-m7-resign-stream\n       tunnel-test-harness verify-m7-membership-hint-drop\n       tunnel-test-harness verify-m3-http-forward-real-path\n       tunnel-test-harness verify-m3-http-forward-long-lived\n       tunnel-test-harness verify-m3-http-forward-rotation\n       tunnel-test-harness verify-m3-mcp-cloud-client\n       tunnel-test-harness verify-m3-mcp-isolation\n       tunnel-test-harness verify-m4-fs-real-path\n       tunnel-test-harness verify-m4-fs-write-path\n       tunnel-test-harness verify-m4-fs-rotation\n       tunnel-test-harness verify-m4-fs-rotation-write\n       tunnel-test-harness verify-m4-fs-consumer-loss\n       tunnel-test-harness verify-m4-fs-data-recovery\n       tunnel-test-harness verify-m4-fs-data-recovery-lost-ack\n       tunnel-test-harness verify-m4-fs-epoch-change\n       tunnel-test-harness verify-m4-fs-process-restart\n       tunnel-test-harness verify-m4-fs-write-restart\n       tunnel-test-harness verify-m4-fs-rename-restart\n       tunnel-test-harness verify-m4-fs-client-e2e\n       tunnel-test-harness verify-m4-fs-adapters-rotation\n       tunnel-test-harness verify-m6-ts-connection-limit\n       tunnel-test-harness verify-m6-ts-fid-ordering\n       tunnel-test-harness verify-m8-acp-real-path\n       tunnel-test-harness verify-m8-acp-cluster\n       tunnel-test-harness redis-restart-{seed|check} --redis-url URL --namespace NAME --receipt-file PATH\n       tunnel-test-harness redis-lane-restart --redis-url URL --namespace NAME --handshake-file PATH\n\nverify, verify-m2, and verify-m7-redis-tls commands require TEST_REDIS_URL and built workspace binaries.\nRuns real Redis, HTTPS, device mTLS WebSocket, CLI and HTTP/3 acceptance checks.\nverify-m2 drives a long-lived public echo WebSocket through accelerated real rotations;\nverify-m2-default repeats the same flow at the 300-second policy.\nverify-m2-faults closes exact control/data/candidate sockets and checks explicit recovery outcomes.\nverify-m7-transport proves bounded peer mTLS/HTTP3 duplex exchange and negative identity cases.\nverify-m7-redis-tls proves the authenticated Redis TLS catalog connection and rejection cases.\nverify-m7-cluster connects three real relay peer listeners through signed membership,\nRedis owner fencing, control/data replacement generations and consumer ingress.\nverify-m7-production exercises the production relay actor, signed Redis directory,\nclient WebSockets and public consumer routing across three relays.\nverify-m7-i08-synthetic-rotation verifies a real CLI and checksummed synthetic Echo records across three same-owner rotations.\nverify-m7-i08-partial-response-rotation drives maximum-size multi-frame synthetic adapter responses\ncontinuously across three same-owner rotations and records what the product actually guarantees for a\npartly delivered response: the received prefix equals the source prefix at every observed consumer byte\ncursor, the reassembled response matches a checksum derived from the source rather than the delivery\npath, no bytes are duplicated, each rotation drains to an exact frame-sequence fence, and the adapter is\nshut down inside a rotation overlap window with a typed post-shutdown outcome.  The resume unit is\nrecorded as frame_sequence because the connector emits a response's frames without yielding and the\nrelay fences on last_emitted, so byte-offset resumption inside a record is not a state the product has.\nverify-m7-i08-recovery-attempts fails every retained-recovery attachment of a real CLI at the opaque\ndevice fanout after the owner attached it: three attempts under one absolute episode deadline end in\nthe typed exhaustion diagnostic, then a second attempt recovers the same session and stream.\nverify-m7-admission exercises public negative admission, route allowlisting,\nforged identity-header rejection and selected-owner failure across three relays.\nverify-m7-i04-fail-closed proves the fail-closed admission, readiness, routing and\nfallback matrix with a request-body sentinel: absent/unknown/inactive/ambiguous and\ncaller-destination targets rejected before any body read or owner selection, a\ncaller-named peer address never reached, an empty body distinguished from a failed\nbody, consumed/unpolled/failed bodies under a real owner process loss with no\nreselection, GET/HEAD/OPTIONS shapes at the lost owner's route typed and never\nreselected, the duplicate service label ambiguous through the stream upgrade too,\none bounded consumer-driven safe retry bridging successor readiness, and the\nexcluded browser route boundary recorded.\nverify-m7-ec041-device-attachment races two real device data attachments through two distinct\nnon-owner ingress relays after a successor owner replaces the complete owner token: a stale\npredecessor ticket and an already-consumed ticket are refused with a transport close and no\nDATA_READY, exactly one concurrent attachment wins, and the losing attachment resets no counter.\nverify-m7-device-revocation proves live Redis device-credential revocation,\nexisting-stream withdrawal, exact no-owner admission, and tenant sibling survival.\nverify-m7-credential-expiry-rotation proves a sixteen-second consumer credential\nexpires inside one exact candidate/old scheduled rotation and refresh challenge\nafter admitted baseline echo, with issuer/audience/subject identity and typed\nterminal checks.\nverify-m7-pressure exercises bounded production resource pressure, cancellation, and recovery.\nverify-m7-lifecycle holds one consumer response path and checks cancellation, sibling survival, and fresh-stream recovery.\nverify-m7-side-effect-late proves owner-side receipt and terminal rejection of one late DATA/FIN pair after a selected peer fault.\nverify-m7-public-abandoned-upgrade proves real owner-local and remote public WebSocket upgrades after admission, no 101 response, exact registration reclamation, capacity rejection, and sibling recovery.\nverify-m7-key-rotation exercises bounded recovery after peer-pin withdrawal during scheduled rotation.\nverify-m7-ec044-peer-frames injects reordered, duplicate and late device frames through a real\nmTLS/HTTP3 ingress-to-owner CompleteDeviceData forward into a live relay actor behind the\nproduction peer ingress handler: the owner's delivered contiguous cursor advances only for\nlegitimately ordered frames, a duplicate adds nothing, and a DATA frame after the terminal FIN\nleaves exactly one stream terminal, a typed INVALID_SEQUENCE close, an owner peer-fault tuple at\nthe forwarded-body stage, and no adapter bytes past the FIN cursor.\nverify-m7-saturated-peer-frames proves the M7-I07/M7-C22 conjunction on one genuinely saturated\nnon-owner-ingress route: the full 64-stream per-device cap is admitted with one 20,000-byte\nin-flight record each and the owner's bounded outbound data channel is held above a quarter of its\nconfigured slots, while a real AUTHORIZATION_INVALIDATED revocation close is delivered on the\ncontrol plane and acted on with the typed GRANT_UNAVAILABLE code and no dispatch, reordered,\nduplicate and post-FIN frames are injected on that same saturated carrier with the delivered\ncontiguous cursor advancing only for legitimate ordering and nothing delivered twice, a planned\npeer HTTP/3 GOAWAY refuses fresh peer streams while a sibling stream admitted before it completes\nits outstanding round trip, and the first stream terminal identity is re-sampled and immutable.\nverify-m7-og02-correlation drives the credential-expiry, trust-expiry, GOAWAY, recovery-attempt,\nlease-expiry, queue-saturation, remote-body-limit, Redis-partition, owner-loss and I04 fail-closed\ngates through the C11 capture scanner and reports per row whether the joined window carries\ncomplete OG-02 correlation and the relay's bounded peer stage/cause tuples. Completeness is\nper row: every row must carry all seven correlation families, and only a row declaring\npeer_fault_required must also carry a typed peer stage/cause tuple.\nlease-expiry, queue-saturation and remote-body-limit gates through the C11 capture scanner and\nreports per row whether the joined window carries complete OG-02 correlation and the relay's\nbounded peer stage/cause tuples; declared-complete rows are enforced.\nverify-m7-peer-readiness exercises authenticated peer path loss and fresh-path readiness recovery.\nverify-e1-33-held-cut-recovery cuts and holds the owner's peer path under a real CLI whose data socket rides a\nnon-owner ingress: released when attempt 2 is reported, the same session and stream recover with one dispatch\nper record, and with the consumer through a non-owner ingress too the lost stream ends explicitly\nand a fresh one carries the next record; held past the 30 s episode, attempts 1, 2 and 3 are made one unattached-candidate window apart\nbefore the published retryable exit.\nverify-e1-33-graceful-departure stops the relay that owns a live session and holds it between its\ndeparture marker and its listener close: nothing is owned, peers still connected, then excused at once.\nverify-e1-33-held-cut-embedded drives the same held cut through tunnel_client::supervisor::run with\nResilience::Unattended in this process: released on attempt 2 the session recovers with no Disconnected event;\nheld past the episode the host sees three attempts and one retryable Disconnected, the supervisor keeps running\nand reconnects by itself to a fresh session once the path returns.\nverify-m7-owner-contention exercises concurrent CLI claims, terminal rejection and fenced successor cleanup.\nverify-m7-chaos cycles owner kill, peer UDP loss, Redis pause and CLI process pause against three relays for a fixed number of rounds, classifies every close/interruption into the closed diagnostics vocabulary, preserves unknown outcomes, and fails on any unclassified interruption or reconnect rate above the documented threshold.\nverify-m7-trust-expiry exercises signed peer-key expiry without a Redis invalidation hint,\npooled-stream closure, unrelated peer survival, and fresh signed-trust recovery.\nverify-m7-resign-stream keeps one consumer stream through a non-owner ingress across single and back-to-back\nsame-key membership re-signs: the admission is re-bound rather than invalidated, no pin set is ever empty and peer\nreadiness recovers within the bound (M7-C80, M7-C83).\nverify-m7-membership-hint-drop drops the process-local invalidation hint entirely and requires\nconvergence from the bounded membership refresh alone: a stream established during the staged\nkey overlap keeps delivering and is torn down only once the old key leaves the verifier, a\nnon-rotated identity's stream is untouched, and the withdrawn key is refused with a typed\nno-dispatch outcome inside the membership refresh bound.\nverify-m3-http-forward-real-path runs http-forward/1 implementation gate 3: a consumer HTTP request through\nnon-owner ingress, the peer HTTP/3 hop, the owner actor and the device WebSocket to an in-process handler, with\none checksummed 16 MiB echo saturated in both directions while a second exchange is cancelled (RESET, handler\ncancelled) and a third answers promptly, per-hop queue high-water bounds, and header credential/address leakage checks.\nverify-m3-http-forward-long-lived runs task row M4-71 over non-owner ingress, the peer HTTP/3 hop and the device WebSocket\nwith the connector's operation_timeout_ms at 2 s: an SSE GET whose events are 3 s apart lasts 33 s, longer than the\nconnector's timeout and the relay's 30 s operation timeout, and must end cleanly and byte-exact with no expired stream;\na POST whose handler never answers and one that answers only after twice the timeout must each fail at the\nconnector's timeout (502 HTTP_STREAM_INTERRUPTED through this ingress, M4-73), the late answer never reaching the consumer.\nverify-m3-http-forward-rotation runs http-forward/1 implementation gate 4: exchanges carried across real scheduled rotations at\nHEAD, inside a record header, inside a BODY payload, between END and FIN, after an early response, during a credit stall and\nthrough a long-lived SSE response; a control CANCEL raced with a RESET queued behind a held freeze; and outcome_unknown without\nretry after lost acknowledgements and owner loss following a synthetic side effect.\nverify-m3-mcp-cloud-client runs M3-03: the official rmcp client through non-owner ingress, the peer hop and the rotating tunnel\nto tunnel-client MCP exports (stdio and Streamable HTTP, mcp-2026-07-28 and mcp-2025-11-25) backed by the synthetic fixture:\ndiscovery and exact invocation, progress and log notifications, cancellation, backend crash, rotation during discovery and\ninvocation, and a byte-exact stream across three rotations with one dispatch.\nverify-m3-mcp-isolation runs M3-04: two distinct authenticated principals of one tenant drive raw MCP HTTP through\nnon-owner ingress and the rotating tunnel to the device's stdio exports and to a Streamable HTTP export backed by one\nshared synthetic server, and a fourth principal authorized only in another tenant drives the same device.  One principal's 2025-11-25 session ID is refused for\nthe other on POST, GET and DELETE with exactly an unknown session's answer, and no notification crosses between them;\nmany concurrent calls with deliberately colliding JSON-RPC IDs and progress tokens, reused across sessions and\nprincipals, are each answered to their own caller with exact results while a genuine duplicate on one session is\nrefused; the Streamable HTTP export, where one backend process and one session table serve every principal, refuses a\nforeign principal's session ID on all three routes, which separates the principal binding from the stdio export's\nper-session child; a consumer authorized in another tenant is refused before dispatch on every route, indistinguishably\nfrom one naming a session that never existed; a third principal's grant is revoked mid-call and mid-session and fails\nclosed with the recorded blast radius; one call spans three completed scheduled rotations exactly once; and a lost acknowledgement and owner process\nloss after a synthetic side effect each give the consumer an explicit unknown outcome with the side effect run once\nand nothing replayed.\nverify-m8-acp-real-path runs ACP over the three-relay production cluster with the device owned by relay-a and the\nconsumer entering at relay-c: an HTTP/2 initialize, the connection GET, a session whose identifier arrives on that\nstream, a session GET carrying no Acp-Session-Id (M8-C05), a prompt answered 202 whose stopReason is read off the\nwire, and permission allow and reject whose outcomes are read from the marker the agent itself wrote, with a\nresponse naming an unoffered option, one answering nothing outstanding and one on the wrong connection each\nrefused.  Membership is re-signed only at case boundaries and at most every 15 s: that is a harness accommodation\nfor M7-C80, not a claim that an ACP connection survives a membership re-sign.  Every not_dispatched refusal is\ncorrelated to an observed rotation freeze and an uncorrelated one fails the run by name (M3-15).\nverify-m8-acp-cluster runs M8 chunk 5: ACP across three relays with the device owned by relay-a and the consumer\nentering at relay-c.  Two sessions on one connection are carried across three completed scheduled device\ndata-socket rotations with a prompt, a permission callback and a pending response spanning each drain: the callback\narrives exactly once, an update arrives before and after, each held turn's side effect is counted once in the\nagent's own append-only ledger, the device holds two sockets at every settled steady state and never more than\nthree, and the device session and owner epoch are unchanged, so these are rotations and not a reconnect.  A\nscheduled rotation and a membership re-sign are different mechanisms and only the second is M7-C80, which is why\nthis is provable at all; membership is not re-signed while the streams are live, and because a peer admission's\ndeadline is never extended the case is bounded to finish inside one membership record rather than escaping that\nlimit.  Two users in two tenants then reuse identical JSON-RPC ids in both types and identical session ids on two\ndevices with two owners, each reply routed to its own caller; another principal of the same tenant, and a\nprincipal of the other tenant, are each refused a live connection id byte-identically to an id that never\nexisted, and a live connection id is inert in the other tenant's context.  A forged tunnel-principal-binding, a\nforged x-agent-tunnel-* header and a forged internal identity header are each refused before a byte reaches the\ndevice.  Both forwarding segments are driven over half their peer credit window at the same time with a live SSE\nstream still served.  A revoked grant withdraws the admitted exchange with execution unknown and dispatches\nnothing afterwards, and peer-key rotation and owner loss each produce an explicit interruption and never a\nfabricated stopReason.  It does not claim per-OS process-tree cleanup, any OS sandbox guarantee, or real-agent\ninteroperability: macOS is the only host and the agent is this repository's own synthetic fixture.\nverify-m4-fs-real-path runs the filesystem endpoint's implementation gate 4 against the production cluster:\nan authenticated HTTPS descriptor read on a read+list grant that carries no host path and no host identity field;\nthe refusal matrix before any 9P byte (403 for an empty grant and for an unsupported host, 401, 404, 405, a 409 on a\nstale grant revision and a 426 on an upgrade offering no agent-tunnel.9p.v1 subprotocol); a real WSS upgrade at the\nowning relay with the subprotocol selected, 9P2000.L and an msize negotiated and a directory qid attached; a forged\nTattach — a non-empty uname, and separately a non-NOFID afid — refused with a 1002 close and no Rattach; a checksummed\nread of a 393,216-byte synthetic file spanning more than four Rread messages; a forty-entry directory paged by opaque\ncookie over more than four pages with every name exactly once; the capability matrix on their own exports, list without\nread (stat succeeds with the real size, opening a file for reading is EPERM) and read without list (reading by name\nsucceeds, stat and enumerating a directory are EPERM); a pipelined Tread and Tflush whose Rflush arrives with no reply\nafter it and a surviving session; a fid-generation collision where a re-bound fid refuses a read against the previous\nbinding and then serves the new one; a relay that does not own the device answering 503 BACKEND_UNAVAILABLE; and every\nmutation refused with the host file unchanged.
 verify-m4-fs-write-path runs the filesystem endpoint's implementation gate 5 against the production
 cluster: a writable grant whose descriptor derives root.readOnly false; a checksummed 393,216-byte
 synthetic file created and written across more than four maximum-size Twrite messages and read back

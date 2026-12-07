@@ -712,6 +712,164 @@ fn relay_beacon(incarnation: &str, node: &str, boot: &str) -> RelayBeacon {
     }
 }
 
+/// E1-33: the graceful-departure marker against real Redis.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn e1_33_relay_departure_marker_is_ttl_bound_and_never_resurrects_its_boot() {
+    let (catalog, _fixture, namespace) = catalog().await;
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("Redis URL");
+    let client = redis::Client::open(url).expect("Redis client");
+    let mut connection = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("Redis connection");
+    let boot = |boot: &str| relay_beacon("m7-incarnation", "node-d", boot);
+    let ttl = std::time::Duration::from_secs(2);
+    let presence = |beacon: Option<&str>, departed: Option<&str>| tunnel_catalog::RelayPresence {
+        beacon: beacon.map(str::to_owned),
+        departed: departed.map(str::to_owned),
+    };
+    assert_eq!(
+        catalog
+            .read_relay_presence("m7-incarnation", "node-d")
+            .await
+            .unwrap(),
+        presence(None, None),
+        "control: nothing before the first write"
+    );
+    catalog
+        .refresh_relay_beacon(&boot("boot-1"), ttl)
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .read_relay_presence("m7-incarnation", "node-d")
+            .await
+            .unwrap(),
+        presence(Some("boot-1"), None)
+    );
+    // Departure: the marker is written and this boot's beacon deleted
+    // in one step.
+    catalog
+        .publish_relay_departure(&boot("boot-1"), ttl)
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .read_relay_presence("m7-incarnation", "node-d")
+            .await
+            .unwrap(),
+        presence(None, Some("boot-1"))
+    );
+    assert_eq!(
+        catalog
+            .read_relay_presence("m7-incarnation", "node-e")
+            .await
+            .unwrap(),
+        presence(None, None),
+        "the marker is scoped to its node"
+    );
+    // A late refresh by the departed boot cannot resurrect its beacon.
+    assert!(matches!(
+        catalog.refresh_relay_beacon(&boot("boot-1"), ttl).await,
+        Err(tunnel_catalog::CatalogError::Conflict(
+            tunnel_catalog::RELAY_DEPARTED
+        ))
+    ));
+    assert_eq!(
+        catalog
+            .read_relay_presence("m7-incarnation", "node-d")
+            .await
+            .unwrap(),
+        presence(None, Some("boot-1"))
+    );
+    // A restart (another boot) clears the marker as it writes its beacon.
+    catalog
+        .refresh_relay_beacon(&boot("boot-2"), ttl)
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .read_relay_presence("m7-incarnation", "node-d")
+            .await
+            .unwrap(),
+        presence(Some("boot-2"), None)
+    );
+    // A departure by a superseded boot leaves the successor's beacon:
+    // the marker is there, and the live beacon wins for every reader.
+    catalog
+        .publish_relay_departure(&boot("boot-1"), ttl)
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .read_relay_presence("m7-incarnation", "node-d")
+            .await
+            .unwrap(),
+        presence(Some("boot-2"), Some("boot-1"))
+    );
+    // A starting relay deletes its node's marker, whatever boot wrote it.
+    assert!(
+        catalog
+            .clear_relay_departure("m7-incarnation", "node-d")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !catalog
+            .clear_relay_departure("m7-incarnation", "node-d")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        catalog
+            .read_relay_presence("m7-incarnation", "node-d")
+            .await
+            .unwrap(),
+        presence(Some("boot-2"), None)
+    );
+    // The marker is never permanent: it lapses by its lifetime alone.
+    catalog
+        .publish_relay_departure(&boot("boot-2"), tunnel_catalog::MIN_RELAY_BEACON_TTL)
+        .await
+        .unwrap();
+    tokio::time::sleep(
+        tunnel_catalog::MIN_RELAY_BEACON_TTL + std::time::Duration::from_millis(150),
+    )
+    .await;
+    assert_eq!(
+        catalog
+            .read_relay_presence("m7-incarnation", "node-d")
+            .await
+            .unwrap(),
+        presence(None, None)
+    );
+    // A lifetime outside the beacon bounds is refused.
+    assert!(
+        catalog
+            .publish_relay_departure(
+                &boot("boot-2"),
+                tunnel_catalog::MAX_RELAY_BEACON_TTL + std::time::Duration::from_millis(1)
+            )
+            .await
+            .is_err()
+    );
+    // The marker sits in the beacon's key family and carries a TTL.
+    catalog
+        .publish_relay_departure(&boot("boot-2"), ttl)
+        .await
+        .unwrap();
+    let key = format!("tunnel-catalog:{namespace}:coord:beacon:m7-incarnation:node-d:departed");
+    let ttl_ms: i64 = connection.pttl(&key).await.expect("marker PTTL");
+    assert!(
+        (1..=2_000).contains(&ttl_ms),
+        "marker TTL, observed {ttl_ms} ms"
+    );
+    let value: String = connection.get(&key).await.expect("marker value");
+    assert_eq!(value, "boot-2", "the marker holds the boot identifier only");
+    catalog.cleanup_fixture_namespace().await.ok();
+}
+
 /// E1-14: the relay liveness beacon is a TTL-bound, incarnation-scoped
 /// coordination key.  A refresh extends it, a successor boot overwrites it,
 /// only the exact boot can delete it, and it lapses by its TTL alone.

@@ -451,6 +451,34 @@ impl Catalog for AuthorizationDelayCatalog {
         self.inner.clear_relay_beacon(beacon).await
     }
 
+    async fn publish_relay_departure(
+        &self,
+        beacon: &tunnel_catalog::RelayBeacon,
+        ttl: Duration,
+    ) -> std::result::Result<(), CatalogError> {
+        self.inner.publish_relay_departure(beacon, ttl).await
+    }
+
+    async fn clear_relay_departure(
+        &self,
+        deployment_incarnation: &str,
+        node_id: &str,
+    ) -> std::result::Result<bool, CatalogError> {
+        self.inner
+            .clear_relay_departure(deployment_incarnation, node_id)
+            .await
+    }
+
+    async fn read_relay_presence(
+        &self,
+        deployment_incarnation: &str,
+        node_id: &str,
+    ) -> std::result::Result<tunnel_catalog::RelayPresence, CatalogError> {
+        self.inner
+            .read_relay_presence(deployment_incarnation, node_id)
+            .await
+    }
+
     async fn resolve_device(
         &self,
         spki_fingerprint: &str,
