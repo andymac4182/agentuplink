@@ -17,6 +17,11 @@ path = "src/entry.rs"
 [dependencies]
 axum = "0.8.9"
 async-trait = "0.1.89"
+# RSA key generation for the OIDC fixture.  Already in the lock file as the
+# backend of `jsonwebtoken` (`aws_lc_rs`), so the fixture signs and the relay
+# verifies with one RSA implementation and the workspace carries no second one
+# (docs/tasks.md M6-C299).
+aws-lc-rs = "1.18"
 bytes = "1"
 http = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
@@ -29,6 +34,8 @@ http-body-util = "0.1"
 hyper = { version = "1.7", features = ["http1", "http2", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jsonwebtoken = { version = "10.3.0", features = ["aws_lc_rs"] }
+# PEM armour for the generated OIDC key; already locked through `rcgen`.
+pem = "3"
 rcgen = "0.13"
 # The M3-03 gate's cloud-side client is the pinned official Rust MCP SDK
 # (docs/mcp.md, "Pinned in code").
@@ -38,7 +45,6 @@ rmcp = { version = "=3.11.0", default-features = false, features = [
 ] }
 rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
 sse-stream = "0.2"
-rsa = { version = "0.9", features = ["pem"] }
 quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2"
