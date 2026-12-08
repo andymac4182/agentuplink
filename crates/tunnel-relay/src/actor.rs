@@ -29023,6 +29023,156 @@ mod stream_identity_tests {
         closed
     }
 
+    /// The recovery PREPARE that waits for a catalog ticket arms the
+    /// candidate window's wake when it is finally sent (task row E1-62,
+    /// item 2).
+    ///
+    /// A cluster owner cannot answer the connector's closure record at once:
+    /// `handle_recovery_closed` asks the catalog for the attachment ticket
+    /// and returns, and `finish_catalog_ticket` queues the PREPARE when the
+    /// ticket arrives.  That is the second place the candidate's window
+    /// starts, and the one every cluster recovery takes; the relay-issued
+    /// path is asserted in the test below.  Without the wake the window's
+    /// end is polled only on the maintenance tick, up to half a second late.
+    #[tokio::test]
+    async fn a_recovery_prepare_sent_with_a_catalog_ticket_arms_the_candidate_wake() {
+        let now_ms = super::monotonic_millis();
+        let (fixture, device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
+        let catalog = MemoryCatalog::new();
+        catalog
+            .seed_fixture(&fixture)
+            .await
+            .expect("seed catalog-recovery fixture");
+        let identity = catalog
+            .resolve_device(&spki, Utc::now())
+            .await
+            .expect("resolve catalog-recovery identity")
+            .expect("catalog-recovery identity present");
+        let key = SessionKey {
+            tenant_id,
+            device_id,
+            session_id: "catalog-recovery-wake".to_owned(),
+            epoch: 1,
+        };
+        let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
+        let owner_id = actor
+            .sessions
+            .get(&key.scope())
+            .map(|session| super::runtime::owner_id(&session.owner))
+            .expect("catalog-recovery owner identity");
+        let initial_attempt = session_attempt(&key, &owner_id, "catalog-recovery-wake", 1);
+        let old_connection_id = initial_attempt.old_connection_id.clone();
+        let config = RotationConfig::new(300_000, 1_000, 2_000).expect("fixture rotation policy");
+        let window_ms =
+            tunnel_protocol::rotation::unattached_recovery_window_ms(config.recovery_timeout_ms);
+        let mut rotation = test_rotation_runtime_with_config(
+            now_ms,
+            initial_attempt,
+            now_ms.saturating_add(30_000),
+            config,
+        );
+        rotation.attempt = None;
+        rotation.old_connection_id = old_connection_id.clone();
+        let (active_tx, _active_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
+        if let Some(session) = actor.sessions.get_mut(&key.scope()) {
+            session.profile = super::RuntimeProfile::M2;
+            session.connection_id = old_connection_id.clone();
+            session.active_carrier = Some(DataCarrier {
+                context: CarrierContext::new(
+                    key.session_id.clone(),
+                    key.epoch,
+                    1,
+                    old_connection_id.clone(),
+                ),
+                tx: active_tx,
+            });
+            session.rotation = Some(rotation);
+        } else {
+            panic!("catalog-recovery session missing");
+        }
+        actor
+            .disconnect_data(CarrierKey {
+                session: key.clone(),
+                generation: 1,
+                connection_id: old_connection_id,
+            })
+            .await;
+
+        // From here the session is a cluster owner's: the closure record is
+        // answered through the catalog, not with a relay-issued ticket.
+        if let Some(session) = actor.sessions.get_mut(&key.scope()) {
+            session.owner_fencing =
+                super::OwnerFencing::fenced_for_test(&session.key, &session.owner);
+        }
+        let closed = connector_recovery_closed(&actor, &key);
+        actor.handle_recovery_closed(&key, closed).await;
+        let recovery_state = |actor: &RelayActor| {
+            let rotation = actor
+                .sessions
+                .get(&key.scope())
+                .and_then(|session| session.rotation.as_ref())
+                .expect("the recovery session is retained");
+            (
+                rotation
+                    .pending_ticket
+                    .as_ref()
+                    .map(|pending| pending.attempt.clone()),
+                rotation
+                    .recovery
+                    .as_ref()
+                    .and_then(|recovery| recovery.prepare_sent_at_ms),
+            )
+        };
+        let (pending_attempt, prepare_sent_at_ms) = recovery_state(&actor);
+        let attempt = pending_attempt.expect("the closure record left a catalog ticket pending");
+        assert_eq!(
+            prepare_sent_at_ms, None,
+            "no PREPARE has been sent while the ticket is pending"
+        );
+        assert!(
+            actor.tickets.is_empty(),
+            "no relay-issued ticket stands in for the catalog's"
+        );
+        // Nothing armed earlier may satisfy the assertion below.
+        actor.deadline_wakes.remove(&key);
+
+        let ticket = AttachmentTicket {
+            ticket: "catalog-recovery-ticket".to_owned(),
+            locator: AttachmentTicketLocator {
+                tenant_id,
+                device_id,
+                digest: "catalog-recovery-digest".to_owned(),
+            },
+            expires_at: Utc::now() + chrono::Duration::seconds(5),
+        };
+        actor
+            .finish_catalog_ticket(&key, &attempt, Ok(ticket))
+            .await;
+
+        let (pending_attempt, prepare_sent_at_ms) = recovery_state(&actor);
+        assert_eq!(pending_attempt, None, "the pending ticket was consumed");
+        assert!(
+            prepare_sent_at_ms.is_some(),
+            "queuing the PREPARE starts the candidate's window"
+        );
+        assert!(
+            actor.tickets.contains_key("catalog-recovery-ticket"),
+            "the catalog ticket is the candidate's"
+        );
+        let armed = actor
+            .deadline_wakes
+            .armed_for(&key)
+            .expect("the catalog-ticket PREPARE arms the candidate window's wake");
+        let until_wake = armed.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            until_wake
+                <= std::time::Duration::from_millis(window_ms) + super::deadline_wake::WAKE_MARGIN
+                && until_wake + std::time::Duration::from_secs(2)
+                    > std::time::Duration::from_millis(window_ms),
+            "the wake is {until_wake:?} away, not the {window_ms} ms window"
+        );
+    }
+
     /// E1-33.  A recovery candidate that never reaches the owner produces no
     /// loss event there, so only a clock can end its attempt.  That clock
     /// used to be the attempt deadline, and it closed the session
@@ -30283,10 +30433,28 @@ mod stream_identity_tests {
     }
 
     /// An admitted session whose scheduled rotation has just been started
-    /// and is `Preparing` with no candidate, its deadline wake armed.
+    /// and is `Preparing` with no candidate, its deadline wake armed.  The
+    /// attempt's overlap deadline is two seconds after the start.
     pub(super) async fn actor_with_a_preparing_rotation(
         session: &str,
         handshake_ms: u64,
+    ) -> (
+        RelayActor,
+        ControlRegistration,
+        SessionKey,
+        mpsc::Receiver<DataOutbound>,
+        std::time::Instant,
+    ) {
+        actor_with_a_preparing_rotation_within(session, handshake_ms, 2_000).await
+    }
+
+    /// [`actor_with_a_preparing_rotation`] with the attempt's overlap window
+    /// chosen by the test: the attempt's absolute deadline, the one the pure
+    /// machine refuses work after, is `overlap_ms` after the start.
+    pub(super) async fn actor_with_a_preparing_rotation_within(
+        session: &str,
+        handshake_ms: u64,
+        overlap_ms: u64,
     ) -> (
         RelayActor,
         ControlRegistration,
@@ -30320,7 +30488,8 @@ mod stream_identity_tests {
             .expect("owner identity");
         let attempt = session_attempt(&key, &owner_id, session, 1);
         let old_connection_id = attempt.old_connection_id.clone();
-        let config = RotationConfig::new(5_000, handshake_ms, 2_000).expect("deadline-wake policy");
+        let config =
+            RotationConfig::new(5_000, handshake_ms, overlap_ms).expect("deadline-wake policy");
         let mut rotation =
             test_rotation_runtime_with_config(now_ms, attempt, now_ms + 60_000, config);
         rotation.attempt = None;
@@ -30444,6 +30613,35 @@ mod stream_identity_tests {
             "the wake published the writer freeze itself"
         );
         assert!(actor.deadline_wakes.is_empty());
+    }
+
+    /// Ending a session takes its deadline wake with it (task row E1-62,
+    /// item 1).  The set is bounded by the sessions only because of that:
+    /// `close_session` is the one place a session leaves the actor, and a
+    /// wake left behind would keep the loop's deadline branch armed for a
+    /// session that no longer exists.  `DeadlineWakes::remove` is proven in
+    /// the test below; this shows the actor calls it.
+    #[tokio::test]
+    async fn closing_a_session_removes_its_deadline_wake() {
+        let (mut actor, _registration, key, _data_rx, _started) =
+            actor_with_a_preparing_rotation("deadline-wake-close", 1_000).await;
+        assert!(
+            actor.deadline_wakes.armed_for(&key).is_some(),
+            "the preparing rotation armed this session's wake"
+        );
+
+        actor.close_session(&key, "ROTATION_PREPARE_QUEUE").await;
+
+        assert!(!actor.sessions.contains_key(&key.scope()));
+        assert_eq!(
+            actor.deadline_wakes.armed_for(&key),
+            None,
+            "the closed session's wake is gone"
+        );
+        assert!(
+            actor.deadline_wakes.is_empty() && actor.deadline_wakes.next_deadline().is_none(),
+            "nothing is left for the loop's deadline branch to sleep on"
+        );
     }
 
     /// The deadline-wake set holds one entry for each session, so it is
