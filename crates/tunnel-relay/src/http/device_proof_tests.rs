@@ -49,7 +49,7 @@ use super::{DeviceKeyProofConfig, IssuedChallenge, MAX_PENDING_DEVICE_PROOFS, Pr
 use crate::{
     actor::RelayHandle,
     config::{RelayLimits, RelayOptions},
-    http::CONTROL_SUBPROTOCOL,
+    http::{CONTROL_SUBPROTOCOL, DATA_SUBPROTOCOL},
 };
 
 const HOSTNAME: &str = "relay.example.test";
@@ -506,6 +506,9 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 struct Relay {
     address: SocketAddr,
+    /// The actor behind the router, for a test that puts a second set of
+    /// device routes in front of the same owner.
+    handle: RelayHandle,
     catalog: Arc<MemoryCatalog>,
     authority: Authority,
     device: Device,
@@ -620,7 +623,7 @@ async fn start_with(key_proof: bool, tls_identity: bool, limits: RelayLimits) ->
         .expect("seed catalog");
     let handle = RelayHandle::spawn(RelayOptions::new(oidc()), catalog.clone());
     let mut router = crate::http::device_router_with_key_proof(
-        handle,
+        handle.clone(),
         None,
         limits,
         None,
@@ -642,6 +645,7 @@ async fn start_with(key_proof: bool, tls_identity: bool, limits: RelayLimits) ->
     });
     Relay {
         address,
+        handle,
         catalog,
         authority,
         device,
@@ -654,7 +658,16 @@ async fn open(
     subprotocol: &str,
     ticket: Option<&str>,
 ) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
-    let mut request = format!("ws://{}{path}", relay.address)
+    open_at(relay.address, path, subprotocol, ticket).await
+}
+
+async fn open_at(
+    address: SocketAddr,
+    path: &str,
+    subprotocol: &str,
+    ticket: Option<&str>,
+) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
+    let mut request = format!("ws://{address}{path}")
         .into_client_request()
         .expect("request");
     request.headers_mut().insert(
@@ -1674,4 +1687,186 @@ async fn the_mtls_profile_still_takes_its_permit_before_the_upgrade() {
     let (status, body) = refused_status(error);
     assert_eq!(status, 429);
     assert!(body.contains("SOCKET_LIMIT"), "{body}");
+}
+
+// ---------------------------------------------------------------------------
+// Task row E1-62, item 3: a data dial refused before the upgrade leaves its
+// attachment ticket unredeemed.
+//
+// The connector redials a rotation candidate answered `429` or `503` with
+// the same ticket, and keeps admitting streams when those redials give up,
+// because no relay can have attached that candidate (`tunnel-client`
+// `candidate_redial::DialFailure::RefusedBeforeUpgrade`, task row E1-34).
+// Both rest on the relay not touching the ticket before it refuses.  The
+// handler only ever sees a bearer ticket, so the session's first attachment
+// ticket stands in for a candidate's here: the refusals below are given
+// before the relay knows which kind it was offered.
+// ---------------------------------------------------------------------------
+
+/// Register an mTLS device and return its control socket and attachment
+/// ticket.
+async fn mtls_registered(relay: &Relay) -> (Socket, String) {
+    let mut control = open(relay, "/v1/tunnel/control", CONTROL_SUBPROTOCOL, None)
+        .await
+        .expect("control upgrade");
+    hello(&mut control, &relay.device).await;
+    let welcome = welcome(&mut control).await;
+    assert!(!welcome.attachment_ticket.is_empty());
+    (control, welcome.attachment_ticket)
+}
+
+/// Nothing but keep-alives reaches the device's control socket for `within`:
+/// in particular no DATA_READY, which is what redeeming the ticket sends.
+async fn nothing_on_control(control: &mut Socket, within: Duration) {
+    let until = tokio::time::Instant::now() + within;
+    loop {
+        match tokio::time::timeout_at(until, control.next()).await {
+            Err(_) => return,
+            Ok(Some(Ok(ClientMessage::Ping(_) | ClientMessage::Pong(_)))) => {}
+            Ok(other) => panic!("the refused dial reached the owner: {other:?}"),
+        }
+    }
+}
+
+/// The relay's DATA_READY for the attached data socket.
+async fn data_ready(control: &mut Socket) {
+    loop {
+        match next(control).await {
+            ClientMessage::Text(text) => match crate::wire::parse_control(text.as_bytes()) {
+                Ok(ControlMessage::DataReady(_)) => return,
+                other => panic!("expected DATA_READY, got {other:?}"),
+            },
+            ClientMessage::Ping(_) | ClientMessage::Pong(_) => {}
+            other => panic!("expected DATA_READY, got {other:?}"),
+        }
+    }
+}
+
+/// `429 SOCKET_LIMIT`: with every device socket permit taken, a data dial is
+/// refused before the upgrade, twice with the same ticket, and nothing
+/// reaches the owner.  When a permit returns, that same ticket attaches.
+#[tokio::test]
+async fn a_data_dial_refused_429_leaves_its_ticket_unredeemed() {
+    let relay = start_with(true, true, one_device()).await;
+    let (mut control, ticket) = mtls_registered(&relay).await;
+    // The relay's second and last device socket permit.
+    let holder = open(&relay, "/v1/tunnel/control", CONTROL_SUBPROTOCOL, None)
+        .await
+        .expect("the second permit");
+
+    for dial in 1..=2 {
+        let error = open(&relay, "/v1/tunnel/data", DATA_SUBPROTOCOL, Some(&ticket))
+            .await
+            .expect_err("a data dial over the socket limit");
+        let (status, body) = refused_status(error);
+        assert_eq!(status, 429, "dial {dial}: {body}");
+        assert!(body.contains("SOCKET_LIMIT"), "dial {dial}: {body}");
+        assert!(body.contains("not_dispatched"), "dial {dial}: {body}");
+    }
+    nothing_on_control(&mut control, Duration::from_millis(300)).await;
+
+    // Capacity returns; the redial carries the ticket the refusals carried.
+    drop(holder);
+    let _data = timeout(BUDGET, async {
+        loop {
+            match open(&relay, "/v1/tunnel/data", DATA_SUBPROTOCOL, Some(&ticket)).await {
+                Ok(data) => break data,
+                Err(error) => {
+                    assert_eq!(refused_status(error).0, 429, "only the limit may refuse");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the device socket permit returned");
+    data_ready(&mut control).await;
+}
+
+/// A peer runtime that is not ready: it has no approved peer keys, which is
+/// one of the three things `PeerRuntime::is_ready` requires.  Nothing is
+/// ever dialled through it.
+fn unready_peer(catalog: Arc<MemoryCatalog>) -> Arc<crate::peer_runtime::PeerRuntime> {
+    use crate::peer_runtime::{PeerRuntime, PeerRuntimeError};
+    use crate::routing::{OwnerRouter, RelayIdentity};
+
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("peer client endpoint");
+    let client = tunnel_transport::PeerClient::new_with_pin_provider(
+        endpoint,
+        tunnel_transport::SharedPeerPins::empty(),
+        tunnel_transport::PeerTransportLimits::default(),
+    )
+    .expect("peer client");
+    let catalog: Arc<dyn Catalog> = catalog;
+    let identity = RelayIdentity::new("e1-62-deployment", "unready-relay", "unready-boot")
+        .expect("relay identity");
+    let router: Arc<OwnerRouter<dyn Catalog>> =
+        Arc::new(OwnerRouter::new(catalog, identity).expect("owner router"));
+    let no_peers = |_node: &str, _boot: &str, _now: chrono::DateTime<Utc>| async {
+        Err(PeerRuntimeError::Membership(
+            "this fixture has no peers".to_owned(),
+        ))
+    };
+    let peer = Arc::new(PeerRuntime::new(
+        client,
+        router,
+        Arc::new(no_peers),
+        "unready-relay",
+        "unready-boot",
+    ));
+    assert!(!peer.is_ready(), "the fixture relay must be unready");
+    peer
+}
+
+/// `503 CLUSTER_UNREADY`: a load balancer hands the data dial to a relay
+/// that is not ready.  It refuses before the upgrade, twice with the same
+/// ticket, and nothing reaches the owner; the same ticket then attaches
+/// through a ready relay.
+///
+/// Both sets of device routes stand in front of one actor, so a ticket the
+/// unready routes redeemed would be spent for the ready ones too.
+#[tokio::test]
+async fn a_data_dial_refused_503_by_an_unready_relay_leaves_its_ticket_unredeemed() {
+    let relay = start_with(true, true, RelayLimits::default()).await;
+    let (mut control, ticket) = mtls_registered(&relay).await;
+
+    let unready = crate::http::device_router_with_peer(
+        relay.handle.clone(),
+        None,
+        RelayLimits::default(),
+        Some(unready_peer(Arc::clone(&relay.catalog))),
+    )
+    .layer(Extension(
+        tunnel_transport::leaf_identity_from_der(relay.device.der.as_ref()).expect("leaf identity"),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let unready_address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        axum::serve(listener, unready.into_make_service())
+            .await
+            .expect("unready device router");
+    });
+
+    for dial in 1..=2 {
+        let error = open_at(
+            unready_address,
+            "/v1/tunnel/data",
+            DATA_SUBPROTOCOL,
+            Some(&ticket),
+        )
+        .await
+        .expect_err("a data dial at an unready relay");
+        let (status, body) = refused_status(error);
+        assert_eq!(status, 503, "dial {dial}: {body}");
+        assert!(body.contains("CLUSTER_UNREADY"), "dial {dial}: {body}");
+        assert!(body.contains("not_dispatched"), "dial {dial}: {body}");
+    }
+    nothing_on_control(&mut control, Duration::from_millis(300)).await;
+
+    // The redial reaches a ready relay with the ticket the refusals carried.
+    let _data = open(&relay, "/v1/tunnel/data", DATA_SUBPROTOCOL, Some(&ticket))
+        .await
+        .expect("the ready relay upgrades the redial");
+    data_ready(&mut control).await;
 }

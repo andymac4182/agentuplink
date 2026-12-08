@@ -11,7 +11,9 @@ use tunnel_protocol::rotation_control::{
     RotateAbort, RotateAborted, RotateCandidateFailed, RotationAttemptIdentity,
 };
 
-use super::stream_identity_tests::{actor_with_a_preparing_rotation, test_recovery_runtime};
+use super::stream_identity_tests::{
+    actor_with_a_preparing_rotation, actor_with_a_preparing_rotation_within, test_recovery_runtime,
+};
 use super::{
     CandidateFailureReports, ControlOutbound, ControlRegistration, RelayActor, SessionKey,
 };
@@ -358,5 +360,94 @@ async fn a_report_for_a_candidate_the_owner_holds_is_ignored() {
             accepted: 0,
             ignored: 1
         }
+    );
+}
+
+/// A report that reaches the owner after the attempt's absolute deadline is
+/// refused by the pure machine, the second fence behind the decision table
+/// (task row E1-63, item 2).
+///
+/// Nothing has polled the deadline yet, so the table still sees the current
+/// attempt `Preparing`, unattached, with no abort sent, and says abort.  The
+/// machine does not: its deadline has passed, and an abort decided now could
+/// not complete inside the attempt.  The report is counted as ignored, no
+/// ROTATE_ABORT is queued for it, the candidate ticket is left for the
+/// deadline to withdraw, and the expiry is recorded as it is for any other
+/// rotation message that arrives late.  The deadline poll then decides the
+/// attempt, exactly as if the report had never been sent.
+///
+/// The rotation clock is the process monotonic clock, so this waits out a
+/// 60 ms overlap window in real time.
+#[tokio::test]
+async fn a_report_after_the_attempts_deadline_is_refused_by_the_machine() {
+    const SHORT_HANDSHAKE_MS: u64 = 30;
+    const OVERLAP_MS: u64 = 60;
+    let (mut actor, mut registration, key, _data_rx, started) =
+        actor_with_a_preparing_rotation_within(
+            "candidate-failed-refused",
+            SHORT_HANDSHAKE_MS,
+            OVERLAP_MS,
+        )
+        .await;
+    actor
+        .sessions
+        .get_mut(&key.scope())
+        .expect("session")
+        .candidate_failure_reports = true;
+    let attempt = attempt_of(&actor, &key).expect("the rotation has an attempt");
+    let tickets = actor.tickets.len();
+    assert!(tickets > 0, "the candidate ticket is outstanding");
+    let deadline_events = actor.rotation_deadline_events.len();
+
+    // Past the attempt's absolute deadline, with no deadline poll in between:
+    // this actor is not running its loop, so no wake and no tick can act.
+    tokio::time::sleep(
+        std::time::Duration::from_millis(OVERLAP_MS + 20).saturating_sub(started.elapsed()),
+    )
+    .await;
+    assert_eq!(
+        phase(&actor, &key),
+        Some(RotationPhase::Preparing),
+        "nothing has decided the attempt before the report"
+    );
+    assert!(queued_aborts(&mut registration).is_empty());
+
+    actor
+        .inbound_control(key.clone(), report(&attempt, "report-after-deadline"))
+        .await;
+
+    assert_eq!(
+        reports(&actor),
+        CandidateFailureReports {
+            accepted: 0,
+            ignored: 1
+        },
+        "the machine refused the abort, so the report changed nothing"
+    );
+    assert!(
+        queued_aborts(&mut registration).is_empty(),
+        "no ROTATE_ABORT is sent for a refused report"
+    );
+    assert_eq!(
+        actor.tickets.len(),
+        tickets,
+        "the candidate ticket is not withdrawn by a refused report"
+    );
+    assert!(
+        actor.sessions.contains_key(&key.scope()),
+        "a refused report does not end the session"
+    );
+    assert_eq!(attempt_of(&actor, &key), Some(attempt));
+    assert_eq!(
+        actor.rotation_deadline_events.len(),
+        deadline_events + 1,
+        "the expired deadline is recorded, as for any late rotation message"
+    );
+
+    // The deadline poll decides the attempt, as it would have without the
+    // report: the overlap deadline has passed, so the session ends typed.
+    assert_eq!(
+        actor.poll_recovery_and_rotation_deadline_at(&key, super::monotonic_millis()),
+        Some("ROTATION_DEADLINE_EXPIRED")
     );
 }
