@@ -596,7 +596,29 @@ while [ "$(date +%s)" -lt "$recovery_deadline" ]; do
   [ "$code" = 200 ] && break
   sleep 0.5
 done
-[ "$code" = 200 ] || fail "device traffic did not recover within 60 s after Redis restart"
+if [ "$code" != 200 ]; then
+  # Say why before failing: without this the job log held only the verdict
+  # (hosted run 47970533684). States, phases, codes and counts only; no
+  # payloads, tokens or key material.
+  echo "recovery diagnostics: last echo code=${code:-none} readyz=$(readyz) device_running=$(kill -0 "$client_pid" 2>/dev/null && echo yes || echo no)" >&2
+  echo "device status, last 8 events (state phase error-code):" >&2
+  tail -8 "$work/connect2.log" 2>/dev/null | python3 -c '
+import json, sys
+for line in sys.stdin:
+    try:
+        event = json.loads(line)
+    except ValueError:
+        print("  (unparsed line)")
+        continue
+    result = event.get("result") or {}
+    error = event.get("error") or {}
+    print("  ", event.get("command"), result.get("state"), result.get("phase"), error.get("code"))
+' >&2 || true
+  echo "relay log, last 15 non-JSON lines:" >&2
+  docker logs "$relay" 2>&1 | grep -v '^{' | tail -15 >&2 || true
+  fail "device traffic did not recover within 60 s after Redis restart"
+fi
+echo "device traffic recovered $(( $(date +%s) - recovery_started )) s after the Redis restart (budget 60 s)"
 [ "$(( $(date +%s) - recovery_started ))" -le 60 ] || fail "recovered traffic exceeded the 60 s budget"
 [ "$(cat "$work/echo.body")" = "$canary$payload" ] || fail "recovered echo payload changed"
 [ "$(readyz)" = '{"status":"ready"}' ] || fail "relay is not ready after recovered traffic"
