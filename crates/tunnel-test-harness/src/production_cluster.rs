@@ -75,6 +75,27 @@ use tunnel_transport::{
 };
 use uuid::Uuid;
 
+/// Every value the connector prints after `recovery_trigger=` in a retained
+/// recovery diagnostic (`RecoveryTriggerClass` in `tunnel-client`): what the
+/// connector saw begin the episode.  `owner_recovery_begin` is the owner's
+/// `RECOVERY_BEGIN` arriving before the connector saw its own data carrier
+/// fail (task row E1-60); a parser that leaves it out discards the diagnostic
+/// of a run that took that order (task row E1-62, item 5).
+pub(super) const RECOVERY_TRIGGERS: [&str; 4] = [
+    "data_reader_closed",
+    "data_writer_closed",
+    "data_writer_failed",
+    "owner_recovery_begin",
+];
+
+/// The allowlisted spelling of a printed recovery trigger, or `None`.
+pub(super) fn known_recovery_trigger(value: &str) -> Option<&'static str> {
+    RECOVERY_TRIGGERS
+        .iter()
+        .copied()
+        .find(|known| *known == value)
+}
+
 mod c11_diagnostics;
 mod concurrent_load;
 #[cfg(test)]

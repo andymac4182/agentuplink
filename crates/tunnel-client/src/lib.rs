@@ -390,6 +390,12 @@ pub struct ConnectionStatus {
     /// [`DEVICE_SOCKET_RECEIVE_TIMEOUT`] (docs/runtime.md, "Receive
     /// deadline").  Apart from every close the peer or the kernel reported.
     pub socket_receive_timeouts: u64,
+    /// Late `DATA_READY` messages this session ignored because each named
+    /// the rotation candidate the current attempt had already closed and
+    /// reported: the relay attached a candidate the connector had given up.
+    /// A count only; the message is neither kept nor logged (task row
+    /// E1-63, item 5; docs/protocol.md, "Scheduled handover").
+    pub late_candidate_readiness_ignored: u64,
     /// Current retained-recovery attempt number, or the last completed
     /// attempt carried with a verified successor reset.  This is bounded by
     /// the protocol's maximum recovery attempts and never contains payloads.
@@ -594,6 +600,7 @@ impl Default for ConnectionStatus {
             queue_bytes: 0,
             rotations_completed: 0,
             socket_receive_timeouts: 0,
+            late_candidate_readiness_ignored: 0,
             recovery_attempt: None,
             recovery_attempt_started_at_ms: None,
             recovery_attempt_deadline_ms: None,

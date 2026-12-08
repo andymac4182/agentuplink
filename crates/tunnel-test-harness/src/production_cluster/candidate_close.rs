@@ -223,6 +223,10 @@ pub struct CandidateCloseEpisodeEvidence {
     pub records_acknowledged: u64,
     pub dispatches: u64,
     pub next_rotation_completed: bool,
+    /// The connector's own count of late `DATA_READY` messages it ignored,
+    /// from its last `connect-status` after the next rotation
+    /// (`late_candidate_readiness_ignored`; task row E1-63, item 5).
+    pub connector_late_readiness_ignored: u64,
     pub owner_sockets_after: u8,
     pub cleanup_joined: bool,
     pub elapsed_ms: u64,
@@ -231,7 +235,7 @@ pub struct CandidateCloseEpisodeEvidence {
 impl CandidateCloseEpisodeEvidence {
     pub fn summary(&self) -> String {
         format!(
-            "scope={} relays={} data_via_non_owner={} candidate_via_non_owner={} handshake_window_ms={} upgrade_answered={} closed_by_relay={} closed_by_fixture={} relay_held_candidate_ms={} candidate_sockets={} reports_before={}/{} reports_after_abort={}/{} reports_final={}/{} close_to_report_ms={} close_to_active_ms={} close_to_deadline_ms={} owner_held_candidate={} ready_withheld_until_reported={} connector_phases={:?} session_unchanged={} generation_unchanged={} cli_running={} stream_survived={} records={} dispatches={} next_rotation_completed={} owner_sockets_after={} cleanup_joined={} elapsed_ms={}",
+            "scope={} relays={} data_via_non_owner={} candidate_via_non_owner={} handshake_window_ms={} upgrade_answered={} closed_by_relay={} closed_by_fixture={} relay_held_candidate_ms={} candidate_sockets={} reports_before={}/{} reports_after_abort={}/{} reports_final={}/{} close_to_report_ms={} close_to_active_ms={} close_to_deadline_ms={} owner_held_candidate={} ready_withheld_until_reported={} connector_phases={:?} session_unchanged={} generation_unchanged={} cli_running={} stream_survived={} records={} dispatches={} next_rotation_completed={} connector_late_readiness_ignored={} owner_sockets_after={} cleanup_joined={} elapsed_ms={}",
             self.scope,
             self.relay_count,
             self.data_route_through_non_owner,
@@ -261,6 +265,7 @@ impl CandidateCloseEpisodeEvidence {
             self.records_acknowledged,
             self.dispatches,
             self.next_rotation_completed,
+            self.connector_late_readiness_ignored,
             self.owner_sockets_after,
             self.cleanup_joined,
             self.elapsed_ms,
@@ -383,6 +388,10 @@ pub fn validate_candidate_close_episode_evidence(
                 evidence.close_to_report_ms <= millis(REPORT_BOUND),
             ),
             (
+                "the connector counted no late DATA_READY: the owner never attached the candidate",
+                evidence.connector_late_readiness_ignored == 0,
+            ),
+            (
                 "the owner never held the candidate",
                 !evidence.owner_held_candidate,
             ),
@@ -400,6 +409,10 @@ pub fn validate_candidate_close_episode_evidence(
             (
                 "the connector reported the close before DATA_READY was delivered",
                 evidence.ready_withheld_until_reported,
+            ),
+            (
+                "the connector counted exactly one ignored late DATA_READY",
+                evidence.connector_late_readiness_ignored == 1,
             ),
         ],
     };
@@ -484,6 +497,31 @@ fn cli_context(process: &ManagedProcess) -> String {
 
 /// The connector must stay up for the whole episode; a published failure or
 /// an exit is the red outcome of both episodes and is reported as such.
+/// `late_candidate_readiness_ignored` of the connector's last
+/// `connect-status` event.  The field is required: a connector that stopped
+/// printing it is refused, not read as zero.
+fn connector_late_readiness_ignored(scope: &str, process: &ManagedProcess) -> Result<u64> {
+    late_readiness_ignored_in(&process.stdout()).ok_or_else(|| {
+        refused(
+            scope,
+            "the connector's last status carries no late_candidate_readiness_ignored count",
+        )
+    })
+}
+
+/// The count in the last `connect-status` line of a CLI's `--json` output.
+fn late_readiness_ignored_in(stdout: &[u8]) -> Option<u64> {
+    stdout
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+        .rfind(|value| {
+            value.get("command").and_then(serde_json::Value::as_str) == Some("connect-status")
+        })?
+        .get("result")?
+        .get("late_candidate_readiness_ignored")?
+        .as_u64()
+}
+
 fn require_cli_running(scope: &str, process: &mut ManagedProcess) -> Result<()> {
     if let Some(failure) = cli_failure(process) {
         return Err(refused(scope, format!("the connector failed: {failure}")));
@@ -1027,6 +1065,7 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<CandidateCloseEpisod
             .iter()
             .any(|stream| stream.stream_id == stream_id && !stream.terminal);
     require_cli_running(scope, process)?;
+    let connector_late_readiness_ignored = connector_late_readiness_ignored(scope, process)?;
 
     Ok(CandidateCloseEpisodeEvidence {
         scope,
@@ -1055,6 +1094,7 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<CandidateCloseEpisod
         records_acknowledged: 3,
         dispatches: dispatches_after.saturating_sub(dispatches_before) + 1,
         next_rotation_completed,
+        connector_late_readiness_ignored,
         owner_sockets_after,
         cleanup_joined: false,
         elapsed_ms: 0,
@@ -1112,4 +1152,26 @@ pub async fn verify() -> Result<CandidateCloseEvidence> {
     };
     validate_candidate_close_evidence(&evidence)?;
     Ok(evidence)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::late_readiness_ignored_in;
+
+    #[test]
+    fn the_late_readiness_count_is_read_from_the_last_status_and_is_required() {
+        let output = concat!(
+            r#"{"schema_version":1,"command":"connect-status","ok":true,"result":{"phase":"preparing","late_candidate_readiness_ignored":0}}"#,
+            "\n",
+            r#"{"schema_version":1,"command":"connect","ok":true,"result":{"state":"ready","late_candidate_readiness_ignored":9}}"#,
+            "\n",
+            r#"{"schema_version":1,"command":"connect-status","ok":true,"result":{"phase":"active","late_candidate_readiness_ignored":1}}"#,
+            "\nnot json\n",
+        );
+        assert_eq!(late_readiness_ignored_in(output.as_bytes()), Some(1));
+        // A connector from before the counter prints no such field: refused.
+        let older = r#"{"schema_version":1,"command":"connect-status","ok":true,"result":{"phase":"active"}}"#;
+        assert_eq!(late_readiness_ignored_in(older.as_bytes()), None);
+        assert_eq!(late_readiness_ignored_in(b""), None);
+    }
 }

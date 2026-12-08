@@ -883,12 +883,7 @@ fn parse_recovery_trigger(message: &str, expected_generation: u64) -> Option<&'s
     if role != Some("active") || generation != Some(expected_generation) {
         return None;
     }
-    match trigger {
-        Some("data_reader_closed") => Some("data_reader_closed"),
-        Some("data_writer_closed") => Some("data_writer_closed"),
-        Some("data_writer_failed") => Some("data_writer_failed"),
-        _ => None,
-    }
+    trigger.and_then(super::known_recovery_trigger)
 }
 
 pub(super) fn parse_failure_since(
@@ -2356,6 +2351,32 @@ mod tests {
             Some("data_writer_failed")
         );
         assert_eq!(parse_recovery_trigger(message, 2), None);
+        for trigger in super::super::RECOVERY_TRIGGERS {
+            assert_eq!(
+                parse_recovery_trigger(
+                    &format!(
+                        "retained recovery failed; recovery_trigger={trigger}; recovery_role=active; recovery_generation=3"
+                    ),
+                    3,
+                ),
+                Some(trigger),
+                "{trigger} is a trigger the connector prints"
+            );
+        }
+        assert_eq!(
+            parse_recovery_trigger(
+                "retained recovery failed; recovery_trigger=owner_recovery_begin; recovery_role=active; recovery_generation=3",
+                3,
+            ),
+            Some("owner_recovery_begin")
+        );
+        assert_eq!(
+            parse_recovery_trigger(
+                "retained recovery failed; recovery_trigger=anything_else; recovery_role=active; recovery_generation=3",
+                3,
+            ),
+            None
+        );
         assert_eq!(
             parse_recovery_trigger(
                 "retained recovery failed; detail=data_writer_failed; recovery_role=active; recovery_generation=3",
