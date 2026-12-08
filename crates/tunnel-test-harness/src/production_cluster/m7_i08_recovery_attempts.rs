@@ -537,10 +537,9 @@ pub fn validate_recovery_episode_evidence(evidence: &RecoveryEpisodeEvidence) ->
                 ),
                 (
                     "failure_trigger",
-                    matches!(
-                        evidence.failure_trigger,
-                        Some("data_reader_closed" | "data_writer_closed" | "data_writer_failed")
-                    ),
+                    evidence
+                        .failure_trigger
+                        .is_some_and(|trigger| super::known_recovery_trigger(trigger).is_some()),
                 ),
                 (
                     "failure_generation",
@@ -689,41 +688,46 @@ fn parse_terminal_failure(
             .get("message")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        let metadata = message.strip_prefix(PREFIX)?;
-        let mut trigger = None;
-        let mut role = None;
-        let mut generation = None;
-        let mut attempt = None;
-        for field in metadata.split("; ") {
-            if let Some(value) = field.strip_prefix("recovery_trigger=") {
-                trigger = match value {
-                    "data_reader_closed" => Some("data_reader_closed"),
-                    "data_writer_closed" => Some("data_writer_closed"),
-                    "data_writer_failed" => Some("data_writer_failed"),
-                    _ => return None,
-                };
-            } else if let Some(value) = field.strip_prefix("recovery_role=") {
-                role = Some(value);
-            } else if let Some(value) = field.strip_prefix("recovery_generation=") {
-                generation = value.parse::<u64>().ok();
-            } else if let Some(value) = field.strip_prefix("recovery_attempt=") {
-                attempt = value.parse::<u64>().ok();
-            } else {
-                return None;
-            }
-        }
-        if role != Some("active") {
-            return None;
-        }
+        let (trigger, generation, attempt) =
+            parse_terminal_failure_metadata(message.strip_prefix(PREFIX)?)?;
         return Some(TerminalFailure {
             code,
             retryable: error.get("retryable").and_then(serde_json::Value::as_bool),
-            trigger: trigger?,
-            generation: generation?,
-            attempt: attempt?,
+            trigger,
+            generation,
+            attempt,
         });
     }
     None
+}
+
+/// The trigger, generation and attempt of a retained-recovery diagnostic's
+/// metadata, which must name the active role and carry no other field.  The
+/// trigger is any value the connector prints: which side saw the carrier
+/// fail first is a race the fixture does not decide (task rows E1-60,
+/// E1-62).
+fn parse_terminal_failure_metadata(metadata: &str) -> Option<(&'static str, u64, u64)> {
+    let mut trigger = None;
+    let mut role = None;
+    let mut generation = None;
+    let mut attempt = None;
+    for field in metadata.split("; ") {
+        if let Some(value) = field.strip_prefix("recovery_trigger=") {
+            trigger = Some(super::known_recovery_trigger(value)?);
+        } else if let Some(value) = field.strip_prefix("recovery_role=") {
+            role = Some(value);
+        } else if let Some(value) = field.strip_prefix("recovery_generation=") {
+            generation = value.parse::<u64>().ok();
+        } else if let Some(value) = field.strip_prefix("recovery_attempt=") {
+            attempt = value.parse::<u64>().ok();
+        } else {
+            return None;
+        }
+    }
+    if role != Some("active") {
+        return None;
+    }
+    Some((trigger?, generation?, attempt?))
 }
 
 /// Bounded, payload-free description of the CLI's last typed diagnostic and
@@ -1961,6 +1965,43 @@ mod tests {
         let mut evidence = exhaustion();
         evidence.attempt_starts_ms = vec![1_000, 1_050, 1_400];
         rejects(evidence, "before its protocol backoff");
+    }
+
+    #[test]
+    fn terminal_failure_metadata_accepts_every_trigger_the_connector_prints() {
+        for trigger in super::super::RECOVERY_TRIGGERS {
+            assert_eq!(
+                super::parse_terminal_failure_metadata(&format!(
+                    "recovery_trigger={trigger}; recovery_role=active; recovery_generation=4; recovery_attempt=3"
+                )),
+                Some((trigger, 4, 3)),
+                "{trigger} is a trigger the connector prints"
+            );
+            let mut evidence = exhaustion();
+            evidence.failure_trigger = Some(trigger);
+            validate_recovery_episode_evidence(&evidence).expect("a printed trigger is credited");
+        }
+        assert_eq!(
+            super::parse_terminal_failure_metadata(
+                "recovery_trigger=owner_recovery_begin; recovery_role=active; recovery_generation=4; recovery_attempt=3"
+            ),
+            Some(("owner_recovery_begin", 4, 3))
+        );
+        for refused in [
+            "recovery_trigger=anything_else; recovery_role=active; recovery_generation=4; recovery_attempt=3",
+            "recovery_trigger=owner_recovery_begin; recovery_role=candidate; recovery_generation=4; recovery_attempt=3",
+            "recovery_trigger=owner_recovery_begin; recovery_role=active; recovery_generation=4",
+            "recovery_trigger=owner_recovery_begin; recovery_role=active; recovery_generation=4; recovery_attempt=3; extra=1",
+        ] {
+            assert_eq!(
+                super::parse_terminal_failure_metadata(refused),
+                None,
+                "{refused}"
+            );
+        }
+        let mut evidence = exhaustion();
+        evidence.failure_trigger = Some("anything_else");
+        rejects(evidence, "failure_trigger");
     }
 
     #[test]

@@ -2048,6 +2048,10 @@ struct M2Actor {
     rotations_completed: u64,
     /// Sockets this session declared dead by the receive deadline.
     socket_receive_timeouts: u64,
+    /// Late DATA_READY messages ignored because they named the rotation
+    /// candidate this attempt had already closed
+    /// (`is_closed_rotation_candidate_ready`; task row E1-63, item 5).
+    late_candidate_readiness_ignored: u64,
     /// The filesystem mutation ledger, summed over completed exchanges.
     ///
     /// Folded in exactly once from the completed report slot at retirement or
@@ -2221,6 +2225,7 @@ async fn run_m2_session(
         rotation_started: Instant::now(),
         rotations_completed: 0,
         socket_receive_timeouts: 0,
+        late_candidate_readiness_ignored: 0,
         fs_counters: crate::FsCounters::default(),
         status,
         cancellation: cancellation.clone(),
@@ -2983,6 +2988,7 @@ impl M2Actor {
             queue_bytes: self.aggregate_retained_bytes(),
             rotations_completed: self.rotations_completed,
             socket_receive_timeouts: self.socket_receive_timeouts,
+            late_candidate_readiness_ignored: self.late_candidate_readiness_ignored,
             fs: self.fs_counters,
             open_refusals_sent: self.open_refusals_sent,
             recovery_attempt,
@@ -8358,9 +8364,16 @@ impl M2Actor {
             // violation; the initial DATA_READY is consumed before the actor
             // starts and a stale readiness must not attach an untracked
             // socket.
-            if self.is_released_recovery_candidate_ready(&ready)
-                || self.is_closed_rotation_candidate_ready(&ready)
-            {
+            if self.is_released_recovery_candidate_ready(&ready) {
+                return Ok(());
+            }
+            if self.is_closed_rotation_candidate_ready(&ready) {
+                // Counted, so that a relay which attached a candidate this
+                // connector had already given up is visible in the status
+                // without a payload or a log line (task row E1-63, item 5).
+                self.late_candidate_readiness_ignored =
+                    self.late_candidate_readiness_ignored.saturating_add(1);
+                self.publish_status();
                 return Ok(());
             }
             return Err(ClientError::Protocol("unexpected DATA_READY".to_owned()));
@@ -10707,6 +10720,7 @@ mod tests {
             rotation_started: Instant::now(),
             rotations_completed: 0,
             socket_receive_timeouts: 0,
+            late_candidate_readiness_ignored: 0,
             fs_counters: crate::FsCounters::default(),
             status,
             cancellation,

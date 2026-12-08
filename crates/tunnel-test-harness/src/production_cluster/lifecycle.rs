@@ -780,10 +780,7 @@ fn classify_recovery_trigger(message: &str) -> Option<String> {
     let (_, metadata) = message.split_once("; recovery_trigger=")?;
     let (trigger, metadata) = metadata.split_once("; recovery_role=")?;
     let (role, generation) = metadata.split_once("; recovery_generation=")?;
-    let trigger = match trigger {
-        "data_writer_failed" | "data_reader_closed" | "data_writer_closed" => trigger,
-        _ => return None,
-    };
+    let trigger = super::known_recovery_trigger(trigger)?;
     let role = match role {
         "active"
         | "candidate"
@@ -2397,6 +2394,22 @@ mod tests {
         assert_eq!(
             classify_recovery_trigger(message).as_deref(),
             Some("data_writer_failed/active/g7")
+        );
+        for trigger in super::super::RECOVERY_TRIGGERS {
+            assert_eq!(
+                classify_recovery_trigger(&format!(
+                    "retained recovery failed: control socket closed during retained recovery; recovery_trigger={trigger}; recovery_role=active; recovery_generation=7"
+                )),
+                Some(format!("{trigger}/active/g7")),
+                "{trigger} is a trigger the connector prints"
+            );
+        }
+        assert_eq!(
+            classify_recovery_trigger(
+                "retained recovery failed: control socket closed during retained recovery; recovery_trigger=owner_recovery_begin; recovery_role=active; recovery_generation=7"
+            )
+            .as_deref(),
+            Some("owner_recovery_begin/active/g7")
         );
         assert_eq!(
             classify_recovery_trigger(

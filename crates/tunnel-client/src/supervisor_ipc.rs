@@ -188,6 +188,11 @@ pub struct SessionStatus {
     /// Added within schema version 1; an older supervisor omits it.
     #[serde(default)]
     pub socket_receive_timeouts: u64,
+    /// Late DATA_READY messages this session ignored for a rotation
+    /// candidate it had already closed.  Added within schema version 1; an
+    /// older supervisor omits it.
+    #[serde(default)]
+    pub late_candidate_readiness_ignored: u64,
     pub streams: usize,
     pub open_journal_entries: usize,
     pub emitted_sequences: u64,
@@ -270,6 +275,7 @@ impl From<&crate::ConnectionStatus> for SessionStatus {
             rotation_id: status.rotation_id.clone(),
             rotations_completed: status.rotations_completed,
             socket_receive_timeouts: status.socket_receive_timeouts,
+            late_candidate_readiness_ignored: status.late_candidate_readiness_ignored,
             streams: status.streams,
             open_journal_entries: status.open_journal_entries,
             emitted_sequences: status.emitted_sequences,

@@ -208,6 +208,10 @@ async fn a_data_ready_that_arrives_after_the_close_was_seen_is_late_not_foreign(
         fixture.control.control(prepare(10_000)).await?;
         the_one_report(fixture, "closed").await?;
         fixture.probe.wait(|state| state.frozen).await?;
+        require!(
+            fixture.status.borrow().late_candidate_readiness_ignored == 0,
+            "late readiness was counted before any arrived"
+        );
         fixture.control.control(ready_for("c240-candidate")).await?;
         fixture.control.barrier(b"e1-41-after-late-ready").await?;
         require!(
@@ -216,6 +220,22 @@ async fn a_data_ready_that_arrives_after_the_close_was_seen_is_late_not_foreign(
                 .as_ref()
                 .is_some_and(|actor| !actor.is_finished()),
             "a late DATA_READY for the closed candidate ended the session"
+        );
+        // The ignored readiness is counted in the published status, once
+        // (task row E1-63, item 5).
+        let counted = timeout(
+            Duration::from_secs(5),
+            fixture
+                .status
+                .wait_for(|status| status.late_candidate_readiness_ignored >= 1),
+        )
+        .await
+        .map_err(|_| "the ignored late DATA_READY was not counted in the status".to_owned())?
+        .map_err(|_| "the status channel closed".to_owned())?
+        .late_candidate_readiness_ignored;
+        require!(
+            counted == 1,
+            "one late DATA_READY was counted {counted} times"
         );
         owner_aborts(fixture).await
     })

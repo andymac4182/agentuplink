@@ -675,6 +675,8 @@ struct Fixture {
     cancellation: CancellationToken,
     readiness: watch::Receiver<Readiness>,
     probe: Arc<Probe>,
+    /// The status the session publishes, as the supervisor reads it.
+    status: watch::Receiver<ConnectionStatus>,
     senders: BTreeMap<u64, StreamState>,
     challenges: BTreeMap<u64, AuthorizationChallenge>,
     natural: Option<Result<(), ClientError>>,
@@ -733,7 +735,7 @@ impl Fixture {
             generation: 1,
         };
         let (readiness_tx, readiness) = watch::channel(Readiness::Ready(session.clone()));
-        let (status, _status_rx) = watch::channel(ConnectionStatus::default());
+        let (status, status_rx) = watch::channel(ConnectionStatus::default());
         let probe = Arc::new(Probe::default());
         let actor = tokio::spawn(PROBE.scope(
             probe.clone(),
@@ -765,6 +767,7 @@ impl Fixture {
             cancellation,
             readiness,
             probe,
+            status: status_rx,
             senders: BTreeMap::new(),
             challenges: BTreeMap::new(),
             natural: None,
