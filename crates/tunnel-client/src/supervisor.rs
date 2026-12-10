@@ -1112,6 +1112,26 @@ const _: () = assert!(
         >= tunnel_protocol::DEVICE_CONTROL_IDLE_TIMEOUT.as_secs() + 5 + 15
 );
 
+/// The most a retry of a stale-lease `OWNER_BUSY` waits before its jitter
+/// (M6-C302).
+///
+/// A stale owner record clears at a known time: when its lease lapses, at
+/// most 30 s after the session ended. The ordinary delay doubles on every
+/// refusal, so by then it is 8 to 16 s or 16 to 32 s and the first attempt
+/// to succeed lands that much later. Measured on the deployment smoke test,
+/// where a Redis restart keeps the relay from releasing the record: device
+/// traffic returned 40 to 52 s after Redis did (six local runs, one hosted
+/// at 44 s, one hosted failure of the 60 s budget), with refusals at about
+/// 2, 5, 12 and 27 s and the reconnect at 49 s in the run that was timed
+/// attempt by attempt. Held at 5 s the wait after the lease lapses is at
+/// most 5 s.
+///
+/// The cost is refusals: a device makes about eight attempts in those 30 s
+/// instead of about five (derived from the delays, not counted), each a TLS
+/// handshake and a refused HELLO. It applies only while `OWNER_BUSY` is
+/// retried at all, which the window and the grace bound to 60 s.
+const OWNER_BUSY_RETRY_CEILING: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How long after this supervisor started an `OWNER_BUSY` refusal is still
 /// read as the lease of a **previous process** for the same device, when
 /// [`SupervisorOptions::owner_busy_startup_grace`] is on. The same length as
@@ -1223,6 +1243,20 @@ impl ReconnectPolicy {
     /// behind one misconfigured endpoint still do not retry together.
     fn delay_at_max(&self, random: u64) -> std::time::Duration {
         Self::equal_jitter(self.max, random)
+    }
+
+    /// The delay before a retry of an `OWNER_BUSY` refusal that is read as a
+    /// stale lease ([`ReconnectClass::OwnerBusy`], inside the window or the
+    /// grace): the ordinary delay, with its ceiling held at
+    /// [`OWNER_BUSY_RETRY_CEILING`]. The jitter is kept -- `[c/2, c]` over
+    /// the held ceiling -- so devices refused by the same relay still do not
+    /// retry together. The first retry is the ordinary one, which keeps an
+    /// unattended host's wider first spread.
+    fn delay_owner_busy(&self, attempt: u32, random: u64) -> std::time::Duration {
+        if attempt <= 1 {
+            return self.delay(attempt, random);
+        }
+        Self::equal_jitter(self.ceiling(attempt).min(OWNER_BUSY_RETRY_CEILING), random)
     }
 
     fn equal_jitter(ceiling: std::time::Duration, random: u64) -> std::time::Duration {
@@ -1425,10 +1459,12 @@ impl ReconnectState {
         }
         ReconnectDecision::Retry {
             attempt: self.failures,
-            delay: if class == ReconnectClass::RetryableAtMax {
-                policy.delay_at_max(random)
-            } else {
-                policy.delay(self.failures, random)
+            delay: match class {
+                ReconnectClass::RetryableAtMax => policy.delay_at_max(random),
+                ReconnectClass::OwnerBusy => policy.delay_owner_busy(self.failures, random),
+                ReconnectClass::Retryable | ReconnectClass::Terminal => {
+                    policy.delay(self.failures, random)
+                }
             },
         }
     }
@@ -3725,6 +3761,66 @@ mod tests {
     /// connector: exit `7` at once, as before. After this process's own
     /// session ended it is that session's lease, retried -- but only inside
     /// the window.
+    #[test]
+    fn a_stale_lease_owner_busy_retry_waits_at_most_its_own_ceiling() {
+        let policy = policy(1_000, 60_000, 0);
+        let lost = tokio::time::Instant::now();
+        // Two runs of the same history, at the two ends of the jitter.
+        for random in [0, u64::MAX] {
+            let mut state = ReconnectState::default();
+            // The session ends; the first retry is the ordinary one.
+            assert_eq!(
+                state.decide(
+                    &policy,
+                    Cause::TransportError,
+                    Some(std::time::Duration::from_secs(5)),
+                    lost,
+                    random
+                ),
+                ReconnectDecision::Retry {
+                    attempt: 1,
+                    delay: policy.delay(1, random)
+                }
+            );
+            // Refusals 2 to 8: the ordinary ceilings are 2, 4, 8, 16, 32, 60
+            // and 60 s; the held one never passes 5 s and keeps its floor.
+            for attempt in 2..=8u32 {
+                let at = lost + std::time::Duration::from_secs(u64::from(attempt) * 4);
+                let ceiling = policy.ceiling(attempt).min(OWNER_BUSY_RETRY_CEILING);
+                let ReconnectDecision::Retry {
+                    attempt: got,
+                    delay,
+                } = state.decide(&policy, Cause::OwnerBusy, None, at, random)
+                else {
+                    panic!("OWNER_BUSY inside the window is retried");
+                };
+                assert_eq!(got, attempt);
+                assert!(
+                    ceiling / 2 <= delay && delay <= ceiling,
+                    "{attempt}: {delay:?}"
+                );
+                if random == 0 {
+                    assert_eq!(delay, ceiling / 2, "{attempt}: jitter floor");
+                }
+            }
+            assert_eq!(
+                policy.ceiling(8).min(OWNER_BUSY_RETRY_CEILING),
+                OWNER_BUSY_RETRY_CEILING
+            );
+            // Any other retryable cause at the same count keeps the ordinary
+            // delay: the ceiling is `OWNER_BUSY`'s alone.
+            let at = lost + std::time::Duration::from_secs(40);
+            assert_eq!(
+                state.decide(&policy, Cause::TransportError, None, at, random),
+                ReconnectDecision::Retry {
+                    attempt: 9,
+                    delay: policy.delay(9, random)
+                }
+            );
+            assert!(policy.delay(9, random) >= std::time::Duration::from_secs(30));
+        }
+    }
+
     #[test]
     fn owner_busy_is_retried_only_within_the_window_after_our_own_session() {
         let policy = policy(1_000, 60_000, 0);
