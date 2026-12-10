@@ -1185,9 +1185,136 @@ impl Drop for OwnerClaimCleanup {
 /// current owner, and a claim request only after a lookup finds that exact
 /// identity.  Never releases a claim another owner now holds.
 async fn release_cleanup_item(catalog: &SharedCatalog, item: &OwnerCleanupItem) {
+    let _settled = try_release_cleanup_item(catalog, item).await;
+}
+
+/// [`release_cleanup_item`], reporting whether the catalog **settled** the
+/// release: it answered, whether or not the record was still this owner's.
+/// `false` is a catalog error or a missed deadline, the cases the cleanup
+/// worker keeps for [`OwnerReleaseRetry`].
+async fn try_release_cleanup_item(catalog: &SharedCatalog, item: &OwnerCleanupItem) -> bool {
     match item {
         OwnerCleanupItem::Token(owner) => release_owner_bounded(catalog, owner).await,
         OwnerCleanupItem::Claim(request) => release_claim_bounded(catalog, request).await,
+    }
+}
+
+/// How often the cleanup worker tries again to release what a failed
+/// catalog left behind ([`OwnerReleaseRetry`]).
+const OWNER_RELEASE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long a failed release is worth retrying: the longest an owner lease
+/// can run from its last renewal.  After that the record has lapsed by
+/// itself, or belongs to a successor the fenced release would not touch.
+const OWNER_RELEASE_RETRY_WINDOW: Duration = crate::config::MAX_OWNER_LEASE;
+
+/// Releases the catalog did not settle, kept by the cleanup worker to try
+/// again (task rows M6-C302 and M6-C40, option (d)).
+///
+/// When the Redis authority is away the relay ends its device sessions
+/// (`AUTHORITY_UNAVAILABLE`) and the release of each owner record fails with
+/// it.  Left there, the record outlives the outage and the same relay
+/// refuses its own device `OWNER_BUSY` until the lease lapses (measured:
+/// device traffic back 26 to 52 s after Redis).  The worker therefore keeps
+/// each such item and offers it again every
+/// [`OWNER_RELEASE_RETRY_INTERVAL`], until the catalog settles it or
+/// [`OWNER_RELEASE_RETRY_WINDOW`] has passed since the first failure.
+///
+/// Why trying again is safe.  The item is the release of a token for a
+/// session this relay has itself ended, so nothing here extends ownership.
+/// The release is fenced on the exact token (and a claim on a lookup of its
+/// exact identity first), so a retry can delete nothing a successor holds,
+/// and repeating one whose first reply was lost is a no-op.  It is a new
+/// attempt of the worker's own, made after the catalog answers again; the
+/// catalog still never replays a failed command (docs/cluster.md).
+///
+/// Bounds.  At most `cap` items (the owner backlog's bound, at least the
+/// queue's); one past that is attempted once and left to lease expiry, as
+/// every failed release was before.  A pass stops at its first failure, so
+/// an outage costs one attempt per interval however many items are kept.
+/// Owned by the one worker task: no lock.
+struct OwnerReleaseRetry {
+    /// First-failure deadline and item, oldest first.
+    items: VecDeque<(tokio::time::Instant, OwnerCleanupItem)>,
+    cap: usize,
+    next_attempt: tokio::time::Instant,
+}
+
+impl OwnerReleaseRetry {
+    fn new(cap: usize) -> Self {
+        Self {
+            items: VecDeque::new(),
+            cap: cap.max(CLEANUP_QUEUE_CAPACITY),
+            next_attempt: tokio::time::Instant::now(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn has_room(&self) -> bool {
+        self.items.len() < self.cap
+    }
+
+    /// Keep an item whose release was not settled at `now`.  `false` when
+    /// there is no room: the caller leaves it to lease expiry.
+    fn keep(&mut self, item: OwnerCleanupItem, now: tokio::time::Instant) -> bool {
+        if !self.has_room() {
+            return false;
+        }
+        if self.items.is_empty() {
+            self.next_attempt = now + OWNER_RELEASE_RETRY_INTERVAL;
+        }
+        self.items
+            .push_back((now + OWNER_RELEASE_RETRY_WINDOW, item));
+        true
+    }
+
+    /// Release an item now, or keep it behind the ones already kept.
+    async fn release_or_keep(&mut self, catalog: &SharedCatalog, item: OwnerCleanupItem) {
+        let now = tokio::time::Instant::now();
+        // While earlier items wait on the catalog, a new one waits behind
+        // them instead of spending its own deadline on the same outage.
+        if !self.is_empty() && self.keep(item.clone(), now) {
+            return;
+        }
+        if !try_release_cleanup_item(catalog, &item).await
+            && !self.keep(item, tokio::time::Instant::now())
+        {
+            tracing::warn!(
+                kept = self.items.len(),
+                "owner cleanup retry list is full; lease expiry remains the fencing fallback"
+            );
+        }
+    }
+
+    /// One pass, oldest first: drop what has outlived its window, release
+    /// until the catalog fails again.
+    async fn attempt(&mut self, catalog: &SharedCatalog) {
+        let mut released = 0_usize;
+        let mut lapsed = 0_usize;
+        while let Some((deadline, item)) = self.items.pop_front() {
+            if tokio::time::Instant::now() >= deadline {
+                lapsed = lapsed.saturating_add(1);
+                continue;
+            }
+            if try_release_cleanup_item(catalog, &item).await {
+                released = released.saturating_add(1);
+            } else {
+                self.items.push_front((deadline, item));
+                break;
+            }
+        }
+        self.next_attempt = tokio::time::Instant::now() + OWNER_RELEASE_RETRY_INTERVAL;
+        if released > 0 || lapsed > 0 {
+            tracing::info!(
+                released,
+                lapsed,
+                kept = self.items.len(),
+                "owner cleanup retried after a failed release"
+            );
+        }
     }
 }
 
@@ -2009,12 +2136,44 @@ impl CleanupWorker {
         let worker_catalog = catalog.clone();
         let worker_backlog = backlog.clone();
         let worker_notify = backlog_notify.clone();
+        let retry_cap = backlog.bound.cap.load(Ordering::Acquire);
         let task = tokio::spawn(async move {
-            while let Some(item) = rx.recv().await {
-                release_cleanup_item(&worker_catalog, &item).await;
+            let mut retry = OwnerReleaseRetry::new(retry_cap);
+            loop {
+                let item = if retry.is_empty() {
+                    rx.recv().await
+                } else if tokio::time::Instant::now() >= retry.next_attempt {
+                    // Checked before the queue so a steady arrival of new
+                    // items cannot starve the retry.
+                    retry.attempt(&worker_catalog).await;
+                    continue;
+                } else {
+                    tokio::select! {
+                        biased;
+                        item = rx.recv() => item,
+                        () = tokio::time::sleep_until(retry.next_attempt) => continue,
+                    }
+                };
+                let Some(item) = item else {
+                    break;
+                };
+                retry.release_or_keep(&worker_catalog, item).await;
+                // The item has left the queue either way: a kept one is the
+                // retry list's, and must not hold relay shutdown open.
                 worker_pending.fetch_sub(1, Ordering::AcqRel);
                 if !worker_backlog.is_empty() {
                     worker_notify.notify_one();
+                }
+            }
+            // The queue is closed (relay shutdown).  One last pass, which
+            // stops at its first failure; the rest is left to lease expiry.
+            if !retry.is_empty() {
+                retry.attempt(&worker_catalog).await;
+                if !retry.is_empty() {
+                    tracing::warn!(
+                        kept = retry.items.len(),
+                        "owner cleanup still waiting on the catalog at relay shutdown; lease expiry remains the fencing fallback"
+                    );
                 }
             }
         });
@@ -2230,9 +2389,9 @@ pub(crate) fn peer_admission_lost(admission: &PeerAdmissionCancellation) -> bool
     admission.is_cancelled() || admission.reason().is_some() || admission.trust_expired()
 }
 
-async fn release_owner_bounded(catalog: &SharedCatalog, owner: &OwnerToken) {
+async fn release_owner_bounded(catalog: &SharedCatalog, owner: &OwnerToken) -> bool {
     match tokio::time::timeout(CLEANUP_OPERATION_TIMEOUT, catalog.release_owner(owner)).await {
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => true,
         Ok(Err(error)) => {
             tracing::warn!(
                 tenant_id = %owner.tenant_id,
@@ -2241,6 +2400,7 @@ async fn release_owner_bounded(catalog: &SharedCatalog, owner: &OwnerToken) {
                 error = %error,
                 "owner cleanup failed; lease expiry remains the fencing fallback"
             );
+            false
         }
         Err(_) => {
             tracing::warn!(
@@ -2250,11 +2410,12 @@ async fn release_owner_bounded(catalog: &SharedCatalog, owner: &OwnerToken) {
                 timeout_ms = CLEANUP_OPERATION_TIMEOUT.as_millis(),
                 "owner cleanup timed out; lease expiry remains the fencing fallback"
             );
+            false
         }
     }
 }
 
-async fn release_claim_bounded(catalog: &SharedCatalog, request: &OwnerClaimRequest) {
+async fn release_claim_bounded(catalog: &SharedCatalog, request: &OwnerClaimRequest) -> bool {
     let current = match tokio::time::timeout(
         CLEANUP_OPERATION_TIMEOUT,
         catalog.current_owner(request.tenant_id, request.device_id, Utc::now()),
@@ -2269,7 +2430,7 @@ async fn release_claim_bounded(catalog: &SharedCatalog, request: &OwnerClaimRequ
                 error = %error,
                 "owner claim cleanup lookup failed; lease expiry remains the fencing fallback"
             );
-            return;
+            return false;
         }
         Err(_) => {
             tracing::warn!(
@@ -2278,11 +2439,11 @@ async fn release_claim_bounded(catalog: &SharedCatalog, request: &OwnerClaimRequ
                 timeout_ms = CLEANUP_OPERATION_TIMEOUT.as_millis(),
                 "owner claim cleanup lookup timed out; lease expiry remains the fencing fallback"
             );
-            return;
+            return false;
         }
     };
     let Some(owner) = current.map(|claim| claim.token) else {
-        return;
+        return true;
     };
     if owner.deployment_incarnation == request.deployment_incarnation
         && owner.tenant_id == request.tenant_id
@@ -2291,8 +2452,9 @@ async fn release_claim_bounded(catalog: &SharedCatalog, request: &OwnerClaimRequ
         && owner.boot_id == request.boot_id
         && owner.session_id == request.session_id
     {
-        release_owner_bounded(catalog, &owner).await;
+        return release_owner_bounded(catalog, &owner).await;
     }
+    true
 }
 
 /// Deliver a result from an actor-owned background task without allowing a

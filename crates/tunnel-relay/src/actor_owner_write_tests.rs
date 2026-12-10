@@ -68,6 +68,9 @@ struct LostReplyCatalog {
     current_owner_calls: AtomicUsize,
     /// An [`OwnerReadMode`] discriminant.
     owner_read: AtomicU8,
+    /// The authority is away for owner releases: each one fails.
+    release_away: AtomicBool,
+    release_calls: AtomicUsize,
 }
 
 impl LostReplyCatalog {
@@ -78,6 +81,8 @@ impl LostReplyCatalog {
             renew_calls: AtomicUsize::new(0),
             current_owner_calls: AtomicUsize::new(0),
             owner_read: AtomicU8::new(OwnerReadMode::Authoritative as u8),
+            release_away: AtomicBool::new(false),
+            release_calls: AtomicUsize::new(0),
         }
     }
 
@@ -195,6 +200,12 @@ impl Catalog for LostReplyCatalog {
     }
 
     async fn release_owner(&self, token: &OwnerToken) -> Result<bool, CatalogError> {
+        self.release_calls.fetch_add(1, Ordering::AcqRel);
+        if self.release_away.load(Ordering::Acquire) {
+            return Err(CatalogError::Database(
+                std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
+            ));
+        }
         self.inner.release_owner(token).await
     }
 
@@ -608,4 +619,181 @@ async fn owner_read_without_the_exact_token_fences_the_session() {
         Some("OWNER_FENCED")
     );
     assert_eq!(fixture.catalog.renew_calls.load(Ordering::Acquire), 1);
+}
+
+// ---- M6-C302 / M6-C40 option (d): a release the authority could not take
+// is tried again by the cleanup worker, fenced and bounded.
+
+/// A seeded catalog with one claimed owner whose lease far outlasts the
+/// test, so a record that is gone was released and not expired.
+async fn claimed_owner(session_id: &str) -> (Arc<LostReplyCatalog>, OwnerClaimRequest, OwnerClaim) {
+    let (fixture, device_id, tenant_id, _tenant_b, _spki, _spki_b) = shared_device_fixture();
+    let catalog = Arc::new(LostReplyCatalog::new());
+    catalog
+        .seed_fixture(&fixture)
+        .await
+        .expect("seed release-retry fixture");
+    let request = OwnerClaimRequest {
+        deployment_incarnation: "test-incarnation".to_owned(),
+        tenant_id,
+        device_id,
+        node_id: "test-node".to_owned(),
+        boot_id: "test-boot".to_owned(),
+        session_id: session_id.to_owned(),
+        lease_expires_at: Utc::now() + ChronoDuration::hours(1),
+    };
+    let claim = catalog.claim_owner(&request).await.expect("claim owner");
+    (catalog, request, claim)
+}
+
+async fn current_session(
+    catalog: &LostReplyCatalog,
+    request: &OwnerClaimRequest,
+) -> Option<String> {
+    catalog
+        .inner
+        .current_owner(request.tenant_id, request.device_id, Utc::now())
+        .await
+        .expect("read the owner")
+        .map(|claim| claim.token.session_id)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_release_the_authority_could_not_take_is_retried_until_it_answers() {
+    let (catalog, request, claim) = claimed_owner("retry-until-answer").await;
+    catalog.release_away.store(true, Ordering::Release);
+    let worker = super::CleanupWorker::spawn(Arc::clone(&catalog) as SharedCatalog);
+    let started = tokio::time::Instant::now();
+    worker.enqueue(claim.token.clone());
+
+    // Away for five seconds: tried again about once a second, never more.
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let while_away = catalog.release_calls.load(Ordering::Acquire);
+    assert!(
+        (5..=7).contains(&while_away),
+        "one attempt and about one retry a second, got {while_away}"
+    );
+    assert_eq!(
+        current_session(&catalog, &request).await.as_deref(),
+        Some("retry-until-answer"),
+        "the record is still there while the authority is away"
+    );
+
+    // Back: released at the next retry, long before the lease would lapse.
+    catalog.release_away.store(false, Ordering::Release);
+    tokio::time::sleep(super::OWNER_RELEASE_RETRY_INTERVAL + Duration::from_millis(100)).await;
+    assert_eq!(current_session(&catalog, &request).await, None);
+    assert!(started.elapsed() < super::OWNER_RELEASE_RETRY_WINDOW / 2);
+
+    // Nothing is left to retry.
+    let settled = catalog.release_calls.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(catalog.release_calls.load(Ordering::Acquire), settled);
+    worker.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_release_is_given_up_once_its_lease_would_have_lapsed() {
+    let (catalog, request, claim) = claimed_owner("retry-window").await;
+    catalog.release_away.store(true, Ordering::Release);
+    let worker = super::CleanupWorker::spawn(Arc::clone(&catalog) as SharedCatalog);
+    worker.enqueue(claim.token.clone());
+
+    tokio::time::sleep(super::OWNER_RELEASE_RETRY_WINDOW + Duration::from_secs(2)).await;
+    let given_up_at = catalog.release_calls.load(Ordering::Acquire);
+    assert!(given_up_at >= 2, "it was retried inside the window");
+
+    // The authority answers only after the window: the item is no longer
+    // offered, so this record (whose test lease is an hour) stays.
+    catalog.release_away.store(false, Ordering::Release);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(catalog.release_calls.load(Ordering::Acquire), given_up_at);
+    assert_eq!(
+        current_session(&catalog, &request).await.as_deref(),
+        Some("retry-window")
+    );
+    worker.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retried_release_never_touches_a_successor() {
+    let (catalog, request, claim) = claimed_owner("retry-predecessor").await;
+    catalog.release_away.store(true, Ordering::Release);
+    let worker = super::CleanupWorker::spawn(Arc::clone(&catalog) as SharedCatalog);
+    worker.enqueue(claim.token.clone());
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    // While the retry is pending the record changes hands: the predecessor's
+    // goes and a successor session claims the device.
+    assert!(
+        catalog
+            .inner
+            .release_owner(&claim.token)
+            .await
+            .expect("release the predecessor")
+    );
+    let successor = OwnerClaimRequest {
+        session_id: "retry-successor".to_owned(),
+        ..request.clone()
+    };
+    catalog
+        .inner
+        .claim_owner(&successor)
+        .await
+        .expect("successor claim");
+
+    let before = catalog.release_calls.load(Ordering::Acquire);
+    catalog.release_away.store(false, Ordering::Release);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        catalog.release_calls.load(Ordering::Acquire) > before,
+        "the retry ran against the answering authority"
+    );
+    assert_eq!(
+        current_session(&catalog, &request).await.as_deref(),
+        Some("retry-successor"),
+        "the retried release is fenced on the predecessor's exact token"
+    );
+    worker.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_guard_whose_lookup_failed_is_retried_too() {
+    let (catalog, request, _claim) = claimed_owner("retry-claim-guard").await;
+    catalog.set_owner_read(OwnerReadMode::Fail);
+    let worker = super::CleanupWorker::spawn(Arc::clone(&catalog) as SharedCatalog);
+    let mut guard = super::OwnerClaimCleanup::new(worker.dispatcher());
+    guard.arm_request(request.clone());
+    drop(guard);
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(
+        current_session(&catalog, &request).await.as_deref(),
+        Some("retry-claim-guard")
+    );
+
+    catalog.set_owner_read(OwnerReadMode::Authoritative);
+    tokio::time::sleep(super::OWNER_RELEASE_RETRY_INTERVAL + Duration::from_millis(100)).await;
+    assert_eq!(current_session(&catalog, &request).await, None);
+    worker.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_release_waiting_on_the_authority_does_not_hold_relay_shutdown() {
+    let (catalog, request, claim) = claimed_owner("retry-shutdown").await;
+    catalog.release_away.store(true, Ordering::Release);
+    let worker = super::CleanupWorker::spawn(Arc::clone(&catalog) as SharedCatalog);
+    worker.enqueue(claim.token.clone());
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+
+    let started = tokio::time::Instant::now();
+    let joined = worker
+        .shutdown_until(started + super::CLEANUP_SHUTDOWN_TIMEOUT)
+        .await;
+    assert!(joined, "the worker ended inside the shutdown deadline");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    // Left to lease expiry, as every failed release was before.
+    assert_eq!(
+        current_session(&catalog, &request).await.as_deref(),
+        Some("retry-shutdown")
+    );
 }
