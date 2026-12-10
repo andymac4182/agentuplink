@@ -924,6 +924,15 @@ impl Electron {
     }
 
     async fn command(&mut self, command: &str) {
+        self.commands(&[command]).await;
+    }
+
+    /// Several commands in one write, so that the main process reads them
+    /// together.  Written one at a time, a command that follows a `stop`
+    /// races the stop itself: the ordered stop takes about 10 ms, the main
+    /// process then exits and closes this connection, and a later write
+    /// fails with a broken pipe (task row E1-67).
+    async fn commands(&mut self, commands: &[&str]) {
         if self.control.is_none() {
             let listener = self.listener.as_ref().expect("the driver is still there");
             let (stream, _) = timeout(STEP, listener.accept())
@@ -938,8 +947,13 @@ impl Electron {
             self.control = Some(stream);
         }
         let control = self.control.as_mut().expect("the connection");
+        let mut text = String::new();
+        for command in commands {
+            text.push_str(command);
+            text.push('\n');
+        }
         control
-            .write_all(format!("{command}\n").as_bytes())
+            .write_all(text.as_bytes())
             .await
             .expect("write the command");
         control.flush().await.expect("flush the command");
@@ -1163,9 +1177,7 @@ async fn scenario(
     // quit on top -- is still one ordered stop.
     match ending {
         Ending::StopCommand => {
-            electron.command("stop").await;
-            electron.command("stop").await;
-            electron.command("quit").await;
+            electron.commands(&["stop", "stop", "quit"]).await;
         }
         Ending::Quit => {
             electron.command("quit").await;
