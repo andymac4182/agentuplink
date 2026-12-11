@@ -7051,41 +7051,55 @@ async fn peer_refresh_loop(
 ) {
     let mut ticker = tokio::time::interval(interval.min(Duration::from_secs(5)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // E1-43, as the relay's own loop: a publication that leaves the installed
+    // route evidence behind signed membership starts the pass at once.
+    let mut changes = membership.changes();
+    let mut changes_open = true;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
-            _ = ticker.tick() => {
-                // Pin publication is driven by verified membership invalidation
-                // above.  Avoid refreshing it here so a focused key-revocation
-                // fixture can hold an explicit withdrawal until restoration;
-                // only a publication that failed closed is retried.
-                if pin_publication_pending.load(std::sync::atomic::Ordering::SeqCst)
-                    && matches!(membership.readiness(), MembershipReadiness::Ready)
-                    && publish_verified_pins(&membership, &pins).is_ok()
+            changed = changes.changed(), if changes_open => {
+                changes_open = changed;
+                if !changed
+                    || !matches!(membership.readiness(), MembershipReadiness::Ready)
+                    || peer.route_evidence_current()
                 {
-                    pin_publication_pending.store(false, std::sync::atomic::Ordering::SeqCst);
-                }
-                if pins.snapshot().is_empty() {
-                    // No approved peer key material is published, so there is
-                    // no trust evidence to admit any peer.
-                    peer.withdraw_peer_trust().await;
                     continue;
                 }
-                if !matches!(membership.readiness(), MembershipReadiness::Ready) {
-                    // Readiness and admission fail closed, but the verified
-                    // route and pin set stays installed so an authenticated
-                    // peer's bounded reachability probe is still answered.
-                    peer.withdraw_peer_readiness().await;
-                    continue;
-                }
-                peer.set_peer_capacity(configured_capacity).await;
-                let targets = required_peer_routes(&membership, &local_node_id);
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    result = peer.refresh_required_routes(targets) => {
-                        if let Err(error) = result {
-                            tracing::warn!(?error, "production peer readiness probe failed");
-                        }
+            }
+            _ = ticker.tick() => {}
+        }
+        {
+            // Pin publication is driven by verified membership invalidation
+            // above.  Avoid refreshing it here so a focused key-revocation
+            // fixture can hold an explicit withdrawal until restoration;
+            // only a publication that failed closed is retried.
+            if pin_publication_pending.load(std::sync::atomic::Ordering::SeqCst)
+                && matches!(membership.readiness(), MembershipReadiness::Ready)
+                && publish_verified_pins(&membership, &pins).is_ok()
+            {
+                pin_publication_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            if pins.snapshot().is_empty() {
+                // No approved peer key material is published, so there is
+                // no trust evidence to admit any peer.
+                peer.withdraw_peer_trust().await;
+                continue;
+            }
+            if !matches!(membership.readiness(), MembershipReadiness::Ready) {
+                // Readiness and admission fail closed, but the verified
+                // route and pin set stays installed so an authenticated
+                // peer's bounded reachability probe is still answered.
+                peer.withdraw_peer_readiness().await;
+                continue;
+            }
+            peer.set_peer_capacity(configured_capacity).await;
+            let targets = required_peer_routes(&membership, &local_node_id);
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                result = peer.refresh_required_routes(targets) => {
+                    if let Err(error) = result {
+                        tracing::warn!(?error, "production peer readiness probe failed");
                     }
                 }
             }

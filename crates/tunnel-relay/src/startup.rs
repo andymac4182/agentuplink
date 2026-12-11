@@ -640,43 +640,62 @@ async fn peer_refresh_loop(
 ) {
     let mut ticker = tokio::time::interval(interval.min(Duration::from_secs(5)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // E1-43: readiness is held false from the moment signed membership stops
+    // matching the installed route evidence, so the pass that installs and
+    // probes the new set runs on that publication and not up to a tick later.
+    let mut changes = membership.changes();
+    let mut changes_open = true;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
-            _ = ticker.tick() => {
-                if let Err(error) = publish_membership_pins(&membership, &pins) {
-                    tracing::warn!(?error, "membership pin refresh failed closed");
-                    let _ = pins.replace(std::iter::empty::<SpkiSha256>());
-                }
-                if let Err(error) = peer.refresh_peer_pins().await {
-                    tracing::warn!(?error, "stale peer pin connection cleanup failed");
-                }
-                if pins.snapshot().is_empty() {
-                    // No current signed peer key material could be published,
-                    // so there is no trust evidence for any peer at all.
-                    peer.withdraw_peer_trust().await;
+            changed = changes.changed(), if changes_open => {
+                changes_open = changed;
+                if !changed
+                    || !matches!(membership.readiness(), MembershipReadiness::Ready)
+                    || peer.route_evidence_current()
+                {
+                    // Nothing a pass would change before the next tick.  A
+                    // pass leaves the evidence current whatever its probes
+                    // find, so one publication starts at most one pass here.
                     continue;
                 }
-                if !matches!(membership.readiness(), MembershipReadiness::Ready) {
-                    // This relay's own cluster prerequisites are unmet, so
-                    // readiness and admission fail closed. The verified route
-                    // and pin set stays installed so an authenticated peer's
-                    // bounded reachability probe is still answered; otherwise
-                    // two relays wait on each other and neither converges.
-                    peer.withdraw_peer_readiness().await;
-                    continue;
-                }
-                // The configured ceiling supplies the global capacity floor;
-                // every successful route probe separately proves an actual
-                // HTTP/3 request slot and response path for that destination.
-                peer.set_peer_capacity(configured_capacity).await;
-                let targets = required_peer_routes(&membership, &local_node_id);
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    result = peer.refresh_required_routes(targets) => {
-                        if result.is_err() {
-                            tracing::warn!("authenticated peer readiness probe failed");
-                        }
+            }
+            _ = ticker.tick() => {}
+        }
+        // One refresh pass.
+        {
+            if let Err(error) = publish_membership_pins(&membership, &pins) {
+                tracing::warn!(?error, "membership pin refresh failed closed");
+                let _ = pins.replace(std::iter::empty::<SpkiSha256>());
+            }
+            if let Err(error) = peer.refresh_peer_pins().await {
+                tracing::warn!(?error, "stale peer pin connection cleanup failed");
+            }
+            if pins.snapshot().is_empty() {
+                // No current signed peer key material could be published,
+                // so there is no trust evidence for any peer at all.
+                peer.withdraw_peer_trust().await;
+                continue;
+            }
+            if !matches!(membership.readiness(), MembershipReadiness::Ready) {
+                // This relay's own cluster prerequisites are unmet, so
+                // readiness and admission fail closed. The verified route
+                // and pin set stays installed so an authenticated peer's
+                // bounded reachability probe is still answered; otherwise
+                // two relays wait on each other and neither converges.
+                peer.withdraw_peer_readiness().await;
+                continue;
+            }
+            // The configured ceiling supplies the global capacity floor;
+            // every successful route probe separately proves an actual
+            // HTTP/3 request slot and response path for that destination.
+            peer.set_peer_capacity(configured_capacity).await;
+            let targets = required_peer_routes(&membership, &local_node_id);
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                result = peer.refresh_required_routes(targets) => {
+                    if result.is_err() {
+                        tracing::warn!("authenticated peer readiness probe failed");
                     }
                 }
             }

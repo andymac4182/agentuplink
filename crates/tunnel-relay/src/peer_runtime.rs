@@ -104,6 +104,10 @@ impl PeerBindingProvider for crate::MembershipRuntime {
         Some(self.readiness())
     }
 
+    fn route_targets(&self) -> Option<Vec<PeerRouteTarget>> {
+        Some(self.verified_peer_route_targets())
+    }
+
     fn binding_for_certificate<'a>(
         &'a self,
         node_id: &'a str,
@@ -244,6 +248,15 @@ pub trait PeerBindingProvider: Send + Sync + 'static {
         None
     }
 
+    /// The peer routes current signed membership approves at this instant,
+    /// this relay's own included, when the provider has signed membership
+    /// (task row E1-43).  [`PeerRuntime::is_ready`] holds readiness false
+    /// while the installed route evidence does not cover them.  `None`, the
+    /// default, leaves readiness to the installed route table alone.
+    fn route_targets(&self) -> Option<Vec<PeerRouteTarget>> {
+        None
+    }
+
     /// Return the cancellation edge for an active membership admission.
     ///
     /// Providers with process-local membership state can override this after
@@ -370,6 +383,11 @@ pub struct PeerUnreadyDiagnostics {
     pub bindings_ready: bool,
     /// The route and capacity table, when this runtime has one.
     pub routes: Option<crate::PeerReadinessSnapshot>,
+    /// Whether the installed route evidence still stands for the route set
+    /// signed membership requires now (task row E1-43).  `false` explains a
+    /// refusal whose route table reads every route reachable: a trust change
+    /// has not been installed and probed yet.
+    pub route_evidence_current: bool,
 }
 
 /// Errors raised while routing or bridging one peer request.
@@ -1260,6 +1278,19 @@ impl PeerRuntime {
     /// capability withdraw and recover together by construction, for
     /// `/readyz` and public admission alike, since both are this one call.
     ///
+    /// Readiness is also held false while the installed route evidence does
+    /// not cover the route set signed membership requires at this instant
+    /// (task row E1-43).  The route table is replaced only by a refresh pass,
+    /// and membership moves on its own task: after a trust change (a peer key
+    /// withdrawn, retired or re-signed, a member added or moved) the table
+    /// alone still read ready until the next pass reset the affected route
+    /// to `Pending`, so `/readyz` answered true and public work was then
+    /// refused.  The rule is the install's own
+    /// (`RequiredRoute::survives`), so readiness is withheld exactly where
+    /// that pass would withdraw it, never for a record that only re-signs
+    /// the same keys or adds one, and the refresh loop runs the pass on the
+    /// publication.  This only ever withdraws readiness.
+    ///
     /// This does not make a relay unready for having no peers: a cluster
     /// relay's published set carries its own key while membership is `Ready`
     /// (startup refuses to serve otherwise), except where the refresh tick
@@ -1271,10 +1302,35 @@ impl PeerRuntime {
     pub fn is_ready(&self) -> bool {
         !self.client.pin_snapshot().is_empty()
             && self.bindings.is_ready()
-            && self
-                .readiness
-                .as_ref()
-                .is_none_or(|readiness| readiness.is_ready())
+            && self.readiness.as_ref().is_none_or(|readiness| {
+                // The cheap read first: the signed route set is derived only
+                // for a relay that would otherwise answer ready.
+                readiness.is_ready()
+                    && self
+                        .required_route_targets()
+                        .is_none_or(|targets| readiness.is_ready_for(&targets))
+            })
+    }
+
+    /// The routes to other relays that current signed membership requires,
+    /// when the binding provider has signed membership.
+    fn required_route_targets(&self) -> Option<Vec<PeerRouteTarget>> {
+        let mut targets = self.bindings.route_targets()?;
+        targets.retain(|target| target.node_id() != self.source.node_id);
+        Some(targets)
+    }
+
+    /// Whether the installed route evidence still stands for the route set
+    /// signed membership requires now (task row E1-43).  `false` means
+    /// [`Self::is_ready`] is being held false until a refresh pass installs
+    /// and probes the current set, so the refresh loop runs that pass at
+    /// once.  Reads only; `true` without peer readiness or signed membership.
+    #[must_use]
+    pub fn route_evidence_current(&self) -> bool {
+        self.readiness.as_ref().is_none_or(|readiness| {
+            self.required_route_targets()
+                .is_none_or(|targets| readiness.evidence_covers(&targets))
+        })
     }
 
     /// The three prerequisites [`Self::is_ready`] combines, read separately
@@ -1289,6 +1345,7 @@ impl PeerRuntime {
                 .readiness
                 .as_ref()
                 .map(|readiness| readiness.snapshot()),
+            route_evidence_current: self.route_evidence_current(),
         }
     }
 

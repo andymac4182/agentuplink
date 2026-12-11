@@ -3266,6 +3266,7 @@ fn cluster_unready_response(state: &HttpState) -> Option<Response> {
                 phase = "cluster_unready_refusal",
                 pins_empty = unready.pins_empty,
                 bindings_ready = unready.bindings_ready,
+                route_evidence_current = unready.route_evidence_current,
                 routes_known = unready.routes.map(|routes| routes.routes_known),
                 required_routes = unready.routes.map(|routes| routes.required_routes),
                 reachable_routes = unready.routes.map(|routes| routes.reachable_routes),

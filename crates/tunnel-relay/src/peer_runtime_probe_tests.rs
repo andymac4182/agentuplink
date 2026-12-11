@@ -72,12 +72,16 @@ impl ProbeMode {
 #[derive(Clone)]
 struct ReadyProvider {
     ready: Arc<AtomicBool>,
+    /// The route set this provider's signed membership approves, when the
+    /// fixture gives it one (task row E1-43).
+    route_targets: Arc<tokio::sync::watch::Sender<Option<Vec<PeerRouteTarget>>>>,
 }
 
 impl Default for ReadyProvider {
     fn default() -> Self {
         Self {
             ready: Arc::new(AtomicBool::new(true)),
+            route_targets: Arc::new(tokio::sync::watch::Sender::new(None)),
         }
     }
 }
@@ -85,6 +89,10 @@ impl Default for ReadyProvider {
 impl ReadyProvider {
     fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::Release);
+    }
+
+    fn set_route_targets(&self, targets: Vec<PeerRouteTarget>) {
+        self.route_targets.send_replace(Some(targets));
     }
 }
 
@@ -104,6 +112,10 @@ impl PeerBindingProvider for ReadyProvider {
 
     fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
+    }
+
+    fn route_targets(&self) -> Option<Vec<PeerRouteTarget>> {
+        self.route_targets.borrow().clone()
     }
 }
 
@@ -282,6 +294,7 @@ struct H3Fixture {
     server_runtime: Arc<PeerRuntime>,
     client_readiness: Arc<PeerReadiness>,
     server_readiness: Arc<PeerReadiness>,
+    client_provider: ReadyProvider,
     server_provider: ReadyProvider,
     server_route: PeerRouteTarget,
     target: PeerRouteTarget,
@@ -410,7 +423,7 @@ impl H3Fixture {
         let server_readiness = readiness(server_route.clone()).await;
         let client_provider = ReadyProvider::default();
         let server_provider = ReadyProvider::default();
-        let client_bindings: Arc<dyn PeerBindingProvider> = Arc::new(client_provider);
+        let client_bindings: Arc<dyn PeerBindingProvider> = Arc::new(client_provider.clone());
         let server_bindings: Arc<dyn PeerBindingProvider> = Arc::new(server_provider.clone());
         let client_router = owner_router(SOURCE_NODE, SOURCE_BOOT);
         let server_router = owner_router(DESTINATION_NODE, DESTINATION_BOOT);
@@ -484,6 +497,7 @@ impl H3Fixture {
             server_runtime,
             client_readiness,
             server_readiness,
+            client_provider,
             server_provider,
             server_route,
             target: PeerRouteTarget::for_test(
@@ -636,6 +650,106 @@ async fn real_h3_probe_accepts_authenticated_empty_eof() {
         "empty authenticated probe failed: {result:?}"
     );
     assert!(fixture.client_readiness.is_ready());
+    fixture.shutdown().await;
+}
+
+/// **E1-43.** After a trust change -- signed membership no longer approves
+/// the key a route was proven with -- the relay must not answer ready from
+/// the evidence its next refresh pass is about to discard.  `/readyz` and
+/// public admission are this one call, so before the fix a load balancer
+/// read ready and the relay refused public work at that pass.
+#[tokio::test]
+async fn readiness_is_withheld_from_a_trust_change_until_the_route_is_proven_again() {
+    let fixture = H3Fixture::new(ProbeMode::Runtime, 2).await;
+    let proven = fixture.target.clone();
+    let local = PeerRouteTarget::for_test(
+        SOURCE_NODE,
+        "127.0.0.1:1",
+        "localhost",
+        vec!["00".repeat(32)],
+    );
+    fixture
+        .client_provider
+        .set_route_targets(vec![local.clone(), proven.clone()]);
+    fixture
+        .client_runtime
+        .refresh_required_routes(vec![proven.clone()])
+        .await
+        .expect("the route is proven");
+    assert!(
+        fixture.client_runtime.is_ready(),
+        "control: ready on a proven route; this relay's own record is not a route"
+    );
+    assert!(fixture.client_runtime.route_evidence_current());
+
+    // A record that only adds a key keeps the proof (M8-C30) and readiness.
+    let other_key = "ab".repeat(32);
+    let mut overlap = proven.approved_spki_sha256().to_vec();
+    overlap.push(other_key.clone());
+    fixture.client_provider.set_route_targets(vec![
+        local.clone(),
+        PeerRouteTarget::for_test(
+            DESTINATION_NODE,
+            proven.peer_endpoint(),
+            proven.server_name(),
+            overlap,
+        ),
+    ]);
+    assert!(
+        fixture.client_runtime.is_ready(),
+        "an added key withdrew readiness"
+    );
+
+    // The trust change: the proven key is withdrawn.  No refresh pass runs.
+    let withdrawn = PeerRouteTarget::for_test(
+        DESTINATION_NODE,
+        proven.peer_endpoint(),
+        proven.server_name(),
+        vec![other_key],
+    );
+    fixture
+        .client_provider
+        .set_route_targets(vec![local.clone(), withdrawn.clone()]);
+    assert!(
+        fixture.client_readiness.is_ready(),
+        "control: the installed route table is untouched and still reads ready"
+    );
+    assert!(
+        !fixture.client_runtime.is_ready(),
+        "E1-43: the relay answered ready on a route proven with a key signed \
+         membership no longer approves; its next refresh pass resets that route \
+         and refuses public work"
+    );
+    assert!(
+        !fixture.client_runtime.route_evidence_current(),
+        "E1-43: nothing told the refresh loop that a pass is due"
+    );
+
+    // The pass the loop then runs installs the new set.  The peer still
+    // presents the withdrawn key, so the route is not proven: the evidence
+    // is current again (one publication, one pass) and readiness stays false.
+    let refresh = fixture
+        .client_runtime
+        .refresh_required_routes(vec![withdrawn])
+        .await;
+    assert!(refresh.is_err(), "a withdrawn key proved the route");
+    assert!(fixture.client_runtime.route_evidence_current());
+    assert!(!fixture.client_runtime.is_ready());
+
+    // Membership approves the served key again; the next pass proves it.
+    fixture
+        .client_provider
+        .set_route_targets(vec![local, proven.clone()]);
+    assert!(
+        !fixture.client_runtime.is_ready(),
+        "ready before the re-approved route was probed"
+    );
+    fixture
+        .client_runtime
+        .refresh_required_routes(vec![proven])
+        .await
+        .expect("the route is proven again");
+    assert!(fixture.client_runtime.is_ready());
     fixture.shutdown().await;
 }
 
