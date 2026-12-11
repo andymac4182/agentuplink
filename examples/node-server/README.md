@@ -86,6 +86,7 @@ The server reads its settings from the environment:
 | Variable | Meaning |
 |---|---|
 | `PORT` | Port to listen on. Default `3000`. |
+| `METRICS_PORT` | Port on `127.0.0.1` the relay's metrics are served on. Default `9464`. |
 | `RELAY_CONFIG` | Path of the relay's TOML file. Default `relay.toml` in the working directory. |
 | `CONSUMER_JWT_KEY` | Path of the RSA private key (PEM) consumer tokens are signed with. |
 | `CONSUMER_JWT_KID` | The key id the JWKS file gives that key (`host-app-1` above). |
@@ -112,7 +113,8 @@ is normal (see `startRelay` in `server.js`).
 
 ```sh
 curl -i localhost:3000/healthz      # 200 as soon as the process listens
-curl -i localhost:3000/readyz       # 503 "starting" until the relay is up, then 200 "ready"
+curl -i localhost:3000/readyz       # 200 "ready"; 503 "starting" before the relay is up, 503 "unready" while the relay says so
+curl -s localhost:9464/metrics      # the relay's Prometheus text, on loopback only
 # With a device connected (examples/electron-app) that exports an echo service:
 curl -i -H 'x-demo-user: alice' --data hello \
   localhost:3000/tunnel/v1/devices/<device UUID>/services/<service UUID>/echo
@@ -128,18 +130,36 @@ curl -i -H 'x-demo-user: alice' --data hello \
 - **Hand over three things:** plain requests under the prefix, the `upgrade`
   event for paths under the prefix, and (only for MCP) the public path
   `/.well-known/oauth-protected-resource/tunnel/...`.
-- **The prefix is written twice:** `PREFIX` in the server and
-  `[embedded].path_prefix` in `relay.toml`. They must be equal.
+- **The prefix is written once,** in `[embedded].path_prefix` of
+  `relay.toml`. The running relay gives it back as `relay.pathPrefix`, and
+  the metadata path as `relay.wellKnownPath`; the sample routes on those.
 - **Device sockets get no login.** `/tunnel/v1/tunnel/control` and
   `/tunnel/v1/tunnel/data` are authenticated by the relay itself. Everything
   else under the prefix is a consumer call: authenticate it your way, then
   replace the caller's credentials with the 60 s token the relay accepts.
-  Edit `req.rawHeaders`, not `req.headers`: the relay is given the raw list.
+  Pass the change to the handler: `relay.handleRequest(req, res, { headers:
+  { authorization: 'Bearer ...' }, removeHeaders: ['cookie'] })`, and the
+  same object as the fourth argument of `handleUpgrade`. Editing
+  `req.headers` has no effect: the relay is given the raw list.
 - **Never forward the user's own cookie or bearer token** to the relay.
 - **Load balancer:** allow WebSocket upgrades without buffering; idle
   timeout above 10 s (the relay pings every device socket every 10 s); health
   check on `/readyz`; a per-source connection limit, because the relay cannot
   see client addresses.
+- **`/readyz` is your state and then the relay's:** `await relay.ready()`
+  is what the relay's own `/readyz` answers. When another instance dies
+  without shutting down, every instance is not ready from a few seconds
+  after the death until that instance's 15 s liveness beacon has lapsed
+  (measured by the gate: from 6 s to 21 s after the kill). Decide for your
+  deployment whether the balancer should take instances out for that long;
+  work the relay refuses meanwhile is an explicit, retryable `503`.
+- **Retry the start on the code, not the message:** only
+  `error.code === 'MEMBERSHIP_NOT_READY'` is worth retrying at once.
+- **Metrics go on a loopback listener of their own** (`relay.metrics()`),
+  never on the public server: the text has no authentication.
+- **Headers your load balancer adds** must be listed in
+  `[embedded].drop_request_headers` if devices export MCP or ACP services;
+  `relay.example.toml` has the usual ones.
 - **Deploys:** send `SIGTERM` and allow the shutdown to finish before
   `SIGKILL`. A relay that is killed leaves its devices owned for up to about
   30 s before another instance can take them.

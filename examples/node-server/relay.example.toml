@@ -133,8 +133,30 @@ require_private_ip = true
 # that name is listed here.  Never taken from a request's Host header.
 relay_hostnames = ["app.example.com"]
 
-# Where your server mounts the relay.  It must equal PREFIX in server.js.
+# Where your server mounts the relay.  Written here only: the sample servers
+# read it back from the running relay (`relay.pathPrefix`).
 path_prefix = "/tunnel"
+
+# Only if devices export MCP servers or ACP agents (the [http_forward] table
+# below).  Those routes refuse a request that carries a header their profile
+# does not list (400 HTTP_INVALID_HEAD, naming the header), so that nothing
+# unlisted, and no forwarded-identity header, can reach a device.  Behind a
+# load balancer every request carries such headers, so list here the ones
+# YOUR infrastructure adds; they are removed before any relay route sees the
+# request.  The ones common load balancers and tracing add:
+# drop_request_headers = [
+#   "x-forwarded-for", "x-forwarded-proto", "x-forwarded-port", "x-forwarded-host",
+#   "forwarded", "via", "x-request-id",
+#   "x-amzn-trace-id",          # AWS ALB
+#   "x-cloud-trace-context",    # Google Cloud load balancing
+#   "cf-ray",                   # Cloudflare
+#   "fly-request-id",           # Fly.io
+#   "traceparent", "tracestate", "baggage",   # W3C trace context
+# ]
+# At most 32 lower-case names, no patterns.  Headers the relay reads or
+# decides on cannot be listed (authorization, cookie, host, origin, any
+# content-*, mcp-*, acp-*, ...): `origin` in particular, so a browser can
+# never call an http-forward route directly.
 
 # Only if devices export MCP servers or ACP agents (docs/http-forwarding.md).
 # [http_forward]

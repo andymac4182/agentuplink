@@ -68,17 +68,11 @@ function authenticate(req) {
   return typeof name === 'string' && Object.hasOwn(users, name) ? users[name] : null
 }
 
-/** Replace the caller's credentials with the relay's, in the raw header list. */
-function withConsumerToken(req, user) {
-  const raw = []
-  for (let index = 0; index + 1 < req.rawHeaders.length; index += 2) {
-    const name = req.rawHeaders[index].toLowerCase()
-    if (name === 'authorization' || name === 'x-stub-user') continue
-    raw.push(req.rawHeaders[index], req.rawHeaders[index + 1])
-  }
-  raw.push('authorization', `Bearer ${mintConsumerToken(user)}`)
-  req.rawHeaders = raw
-}
+/** The caller's credentials out, the relay's token in. */
+const asConsumer = (user) => ({
+  headers: { authorization: `Bearer ${mintConsumerToken(user)}` },
+  removeHeaders: ['x-stub-user'],
+})
 
 const pathOf = (req) => req.url.split('?')[0]
 
@@ -97,7 +91,7 @@ async function startRelay() {
     try {
       return await EmbeddedRelay.start(env('RELAY_CONFIG'))
     } catch (error) {
-      const waiting = /membership bootstrap did not reach ready/.test(String(error.message))
+      const waiting = error.code === 'MEMBERSHIP_NOT_READY'
       if (!waiting || Date.now() > deadline) throw error
       console.log(JSON.stringify({ event: 'waiting_for_membership', instance }))
       await new Promise((resolve) => setTimeout(resolve, 2_000))
@@ -133,9 +127,8 @@ async function main() {
         res.end('log in first\n')
         return
       }
-      withConsumerToken(req, user)
       seen.tunnelRequests += 1
-      relay.handleRequest(req, res).catch(() => res.destroy())
+      relay.handleRequest(req, res, asConsumer(user)).catch(() => res.destroy())
       return
     }
     // RFC 9728 metadata for resources under the prefix lives at the origin
@@ -166,6 +159,7 @@ async function main() {
 
   server.on('upgrade', (req, socket, head) => {
     const route = pathOf(req)
+    let options
     if (DEVICE_SOCKETS.has(route)) {
       // A device socket: the device proves its own key to the relay.
       seen.upgrades.push({ path: route.slice(PREFIX.length), at: Date.now() })
@@ -176,12 +170,12 @@ async function main() {
         socket.end('HTTP/1.1 401 Unauthorized\r\nconnection: close\r\ncontent-length: 0\r\n\r\n')
         return
       }
-      withConsumerToken(req, user)
+      options = asConsumer(user)
     } else {
       socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n')
       return
     }
-    relay.handleUpgrade(req, socket, head).catch(() => socket.destroy())
+    relay.handleUpgrade(req, socket, head, options).catch(() => socket.destroy())
   })
 
   let stopping = false

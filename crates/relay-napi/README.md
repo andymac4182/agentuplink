@@ -26,6 +26,8 @@ async function main() {
 main()
 ```
 
+Also on the running relay: `relay.pathPrefix` and `relay.wellKnownPath` (where it is mounted, from the configuration), `await relay.ready()` (what its `/readyz` answers), `await relay.metrics()` (Prometheus text for a listener of your own), `await relay.reloadPeerKeys()`, and `relay.stopped`. Both handlers take a last argument `{ headers, removeHeaders }` that replaces or removes request headers before the relay sees them, which is how the caller's credentials are swapped for the token the relay accepts. A rejected `start` carries a `code`: `MEMBERSHIP_NOT_READY` (retry), `CATALOG_UNAVAILABLE`, `CONFIG_ERROR` or `START_FAILED`.
+
 Mount the relay before anything that reads request bodies. The configuration file, the load balancer requirements, shutdown and every error the wrapper produces are in the [embedding guide](https://github.com/andymac4182/agentuplink/blob/main/docs/embedding-guide.md) and the [reference](https://github.com/andymac4182/agentuplink/blob/main/docs/embedding.md).
 
 ## Supported platforms
