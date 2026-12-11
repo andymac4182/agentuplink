@@ -2162,6 +2162,33 @@ mod tests {
         );
     }
 
+    /// Task row M6-C277: an emit error that is not backpressure (here the
+    /// data writer has stopped) stays session-fatal, and the retry answers
+    /// both the taken write and the FIN queued behind it with an explicit
+    /// refusal and aborts the stream's HTTP state.
+    #[tokio::test]
+    async fn m6_c277_a_fatal_retry_error_fails_the_write_and_its_fin_explicitly() {
+        let mut retry = refused_retry(1).await;
+        retry.held.clear();
+        retry.receiver.close();
+        let result = retry.actor.retry_http_parked(1).await;
+        assert!(
+            matches!(result, Err(ClientError::Transport { .. })),
+            "a stopped data writer is session-fatal: {result:?}"
+        );
+        assert!(
+            matches!(retry.write_rx.try_recv(), Ok(false)),
+            "the taken write is refused explicitly"
+        );
+        assert!(
+            matches!(retry.finish_rx.try_recv(), Ok(false)),
+            "the FIN queued behind it is refused explicitly"
+        );
+        let http = retry.actor.streams[&1].http.as_ref().unwrap();
+        assert!(!http.awaits_retry());
+        assert_eq!(http.request.reset_reason(), Some(M2_RESET_PROTOCOL));
+    }
+
     #[test]
     fn only_an_exchange_with_both_fins_is_settled_for_authorization() {
         let (http, _, ()) = state();
