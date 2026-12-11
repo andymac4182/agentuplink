@@ -677,7 +677,7 @@ async fn readiness_is_withheld_from_a_trust_change_until_the_route_is_proven_aga
         .await
         .expect("the route is proven");
     assert!(
-        fixture.client_runtime.is_ready(),
+        fixture.client_runtime.reports_ready(),
         "control: ready on a proven route; this relay's own record is not a route"
     );
     assert!(fixture.client_runtime.route_evidence_current());
@@ -696,7 +696,7 @@ async fn readiness_is_withheld_from_a_trust_change_until_the_route_is_proven_aga
         ),
     ]);
     assert!(
-        fixture.client_runtime.is_ready(),
+        fixture.client_runtime.reports_ready(),
         "an added key withdrew readiness"
     );
 
@@ -715,7 +715,7 @@ async fn readiness_is_withheld_from_a_trust_change_until_the_route_is_proven_aga
         "control: the installed route table is untouched and still reads ready"
     );
     assert!(
-        !fixture.client_runtime.is_ready(),
+        !fixture.client_runtime.reports_ready(),
         "E1-43: the relay answered ready on a route proven with a key signed \
          membership no longer approves; its next refresh pass resets that route \
          and refuses public work"
@@ -723,6 +723,15 @@ async fn readiness_is_withheld_from_a_trust_change_until_the_route_is_proven_aga
     assert!(
         !fixture.client_runtime.route_evidence_current(),
         "E1-43: nothing told the refresh loop that a pass is due"
+    );
+    // Admission is not pre-empted: until the pass has run, a request is
+    // judged on its own route, where the withdrawn key is refused
+    // `PEER_UNTRUSTED` at the peer binding (`verify-m7-membership-hint-drop`).
+    // `/readyz` is already unready, so it never says ready while work is
+    // refused.
+    assert!(
+        crate::http::peer_admits_public_work(Some(&fixture.client_runtime)),
+        "the readiness report pre-empted the per-route refusal with CLUSTER_UNREADY"
     );
 
     // The pass the loop then runs installs the new set.  The peer still
@@ -734,14 +743,18 @@ async fn readiness_is_withheld_from_a_trust_change_until_the_route_is_proven_aga
         .await;
     assert!(refresh.is_err(), "a withdrawn key proved the route");
     assert!(fixture.client_runtime.route_evidence_current());
-    assert!(!fixture.client_runtime.is_ready());
+    assert!(!fixture.client_runtime.reports_ready());
+    assert!(
+        !crate::http::peer_admits_public_work(Some(&fixture.client_runtime)),
+        "admission survived a route the pass could not prove"
+    );
 
     // Membership approves the served key again; the next pass proves it.
     fixture
         .client_provider
         .set_route_targets(vec![local, proven.clone()]);
     assert!(
-        !fixture.client_runtime.is_ready(),
+        !fixture.client_runtime.reports_ready(),
         "ready before the re-approved route was probed"
     );
     fixture
@@ -749,7 +762,7 @@ async fn readiness_is_withheld_from_a_trust_change_until_the_route_is_proven_aga
         .refresh_required_routes(vec![proven])
         .await
         .expect("the route is proven again");
-    assert!(fixture.client_runtime.is_ready());
+    assert!(fixture.client_runtime.reports_ready());
     fixture.shutdown().await;
 }
 
@@ -1342,9 +1355,11 @@ async fn e134_device_routes_with_a_peer_install_the_rotation_readiness_reader() 
 /// a withdrawal must fence admission no later than it withdraws readiness,
 /// and a recovery must not report readiness before admission accepts.
 ///
-/// They are one atomic read — `/readyz` is `health::ready_response(
-/// PeerRuntime::is_ready())` and public admission is
-/// `http::peer_admits_public_work`, which is the same call — so this samples
+/// They are one atomic read wherever signed membership has not moved past
+/// the installed routes — `/readyz` is `health::ready_response(
+/// PeerRuntime::reports_ready())`, which is `is_ready` and the E1-43 evidence
+/// check, and public admission is `http::peer_admits_public_work`, which is
+/// `is_ready` — so this samples
 /// both through their production entry points across repeated withdrawals and
 /// restorations, including while a concurrent reader is sampling, and requires
 /// that no observation ever sees one without the other.
@@ -1367,8 +1382,8 @@ async fn peer_readiness_and_admission_never_disagree() {
             let mut samples = 0usize;
             while !stop.is_cancelled() {
                 let admits = crate::http::peer_admits_public_work(Some(&runtime));
-                let readyz =
-                    crate::health::ready_response(runtime.is_ready()).status() == StatusCode::OK;
+                let readyz = crate::health::ready_response(runtime.reports_ready()).status()
+                    == StatusCode::OK;
                 if admits != readyz {
                     disagreements += 1;
                 }
@@ -1387,7 +1402,7 @@ async fn peer_readiness_and_admission_never_disagree() {
             "pass {pass}: admission survived a readiness withdrawal"
         );
         assert_eq!(
-            crate::health::ready_response(runtime.is_ready()).status(),
+            crate::health::ready_response(runtime.reports_ready()).status(),
             StatusCode::SERVICE_UNAVAILABLE,
             "pass {pass}: /readyz stayed ready through a withdrawal"
         );
@@ -1399,7 +1414,8 @@ async fn peer_readiness_and_admission_never_disagree() {
             .refresh_required_routes(vec![fixture.target.clone()])
             .await
             .expect("recovery probe");
-        let readyz = crate::health::ready_response(runtime.is_ready()).status() == StatusCode::OK;
+        let readyz =
+            crate::health::ready_response(runtime.reports_ready()).status() == StatusCode::OK;
         let admits = crate::http::peer_admits_public_work(Some(&runtime));
         assert!(readyz, "pass {pass}: readiness did not recover");
         assert!(

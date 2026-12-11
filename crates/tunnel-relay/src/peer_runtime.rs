@@ -250,7 +250,7 @@ pub trait PeerBindingProvider: Send + Sync + 'static {
 
     /// The peer routes current signed membership approves at this instant,
     /// this relay's own included, when the provider has signed membership
-    /// (task row E1-43).  [`PeerRuntime::is_ready`] holds readiness false
+    /// (task row E1-43).  [`PeerRuntime::reports_ready`] answers unready
     /// while the installed route evidence does not cover them.  `None`, the
     /// default, leaves readiness to the installed route table alone.
     fn route_targets(&self) -> Option<Vec<PeerRouteTarget>> {
@@ -1278,19 +1278,6 @@ impl PeerRuntime {
     /// capability withdraw and recover together by construction, for
     /// `/readyz` and public admission alike, since both are this one call.
     ///
-    /// Readiness is also held false while the installed route evidence does
-    /// not cover the route set signed membership requires at this instant
-    /// (task row E1-43).  The route table is replaced only by a refresh pass,
-    /// and membership moves on its own task: after a trust change (a peer key
-    /// withdrawn, retired or re-signed, a member added or moved) the table
-    /// alone still read ready until the next pass reset the affected route
-    /// to `Pending`, so `/readyz` answered true and public work was then
-    /// refused.  The rule is the install's own
-    /// (`RequiredRoute::survives`), so readiness is withheld exactly where
-    /// that pass would withdraw it, never for a record that only re-signs
-    /// the same keys or adds one, and the refresh loop runs the pass on the
-    /// publication.  This only ever withdraws readiness.
-    ///
     /// This does not make a relay unready for having no peers: a cluster
     /// relay's published set carries its own key while membership is `Ready`
     /// (startup refuses to serve otherwise), except where the refresh tick
@@ -1302,13 +1289,40 @@ impl PeerRuntime {
     pub fn is_ready(&self) -> bool {
         !self.client.pin_snapshot().is_empty()
             && self.bindings.is_ready()
+            && self
+                .readiness
+                .as_ref()
+                .is_none_or(|readiness| readiness.is_ready())
+    }
+
+    /// What `/readyz` and the readiness metric answer: [`Self::is_ready`],
+    /// and the installed route evidence still covers the route set signed
+    /// membership requires at this instant (task row E1-43).
+    ///
+    /// The route table is replaced only by a refresh pass, and membership
+    /// moves on its own task: after a trust change (a peer key withdrawn,
+    /// retired or re-signed, a member added or moved) the table alone still
+    /// read ready until the next pass reset the affected route to `Pending`,
+    /// so `/readyz` answered true and public work was then refused.  The
+    /// rule is the install's own (`RequiredRoute::survives`), so this is
+    /// false exactly where that pass would withdraw readiness, never for a
+    /// record that only re-signs the same keys or adds one, and the refresh
+    /// loop runs the pass on the publication.
+    ///
+    /// Admission deliberately stays on [`Self::is_ready`].  Until the pass
+    /// has run, a request is judged on its own route: one for a peer whose
+    /// proven key was withdrawn is refused `PEER_UNTRUSTED`, `not_dispatched`,
+    /// at the peer binding (the answer `verify-m7-membership-hint-drop` and
+    /// IN-05 require), and one for any other route is served.  So this is
+    /// never true while `is_ready` is false, and the only interval in which
+    /// they differ is the one in which this already answers unready: a
+    /// balancer is told to stop before the relay refuses, not after.
+    #[must_use]
+    pub fn reports_ready(&self) -> bool {
+        self.is_ready()
             && self.readiness.as_ref().is_none_or(|readiness| {
-                // The cheap read first: the signed route set is derived only
-                // for a relay that would otherwise answer ready.
-                readiness.is_ready()
-                    && self
-                        .required_route_targets()
-                        .is_none_or(|targets| readiness.is_ready_for(&targets))
+                self.required_route_targets()
+                    .is_none_or(|targets| readiness.is_ready_for(&targets))
             })
     }
 
@@ -1322,7 +1336,7 @@ impl PeerRuntime {
 
     /// Whether the installed route evidence still stands for the route set
     /// signed membership requires now (task row E1-43).  `false` means
-    /// [`Self::is_ready`] is being held false until a refresh pass installs
+    /// [`Self::reports_ready`] is being held false until a refresh pass installs
     /// and probes the current set, so the refresh loop runs that pass at
     /// once.  Reads only; `true` without peer readiness or signed membership.
     #[must_use]
