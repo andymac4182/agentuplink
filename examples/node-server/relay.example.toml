@@ -1,0 +1,143 @@
+# Relay configuration for a Node server that embeds the relay.
+#
+# Copy it to relay.toml, replace every value, and point RELAY_CONFIG at it.
+# Every value below is a placeholder.  This is the same file format the
+# `tunnel-relay serve` executable reads, with an [embedded] table added and
+# the listener TLS settings left out; docs/embedding.md and docs/cluster.md
+# are the reference.  An unknown key is an error, not ignored.
+#
+# Check an edit without starting anything:
+#   tunnel-relay check-serve-config --config relay.toml
+#
+# Nothing secret is written in this file.  Keys and certificates are named
+# by path.  A relative path is resolved from the working directory of the
+# Node process, not from this file: use absolute paths in production.
+#
+# An embedded relay always runs in cluster mode, even when you run a single
+# instance, so it needs the pieces a cluster needs: Redis over TLS, a private
+# peer listener, and the `tunnel-authority` service (membership publisher and
+# checkpoint authority).  See README.md, "What has to exist first".
+
+# --- Who may call: consumer tokens ------------------------------------------
+
+# The `iss` claim your server puts in the consumer tokens it mints.  Any
+# string you choose; it must equal CONSUMER_JWT_ISSUER exactly.
+oidc_issuer = "https://app.example.com/"
+
+# The accepted `aud` claims.  CONSUMER_JWT_AUDIENCE must be one of them.
+oidc_audience = ["agent-tunnel"]
+
+# A JWKS file holding the PUBLIC half of the RSA key your server signs
+# consumer tokens with, under the key id CONSUMER_JWT_KID.  Read at start.
+# The same file goes on every instance; the private key stays in your server.
+oidc_jwks_path = "/etc/agentuplink/consumer-jwks.json"
+
+# --- Redis: the catalog and the cluster's coordination store -----------------
+
+# Must be rediss:// (TLS).  Every instance of one deployment uses the same
+# Redis and the same namespace.  Put credentials in the URL only if this file
+# is readable by the server's user alone.
+redis_url = "rediss://redis.example.internal:6379/0"
+
+# Prefix of every key this deployment owns.  It must already hold a
+# provisioned catalog (tunnel-relay activate-first-incarnation, then
+# provision-catalog; docs/operator.md).
+redis_namespace = "agent-tunnel"
+
+# The CA Redis's certificate chains to, when it is not a public one.
+# redis_tls_root_ca_path = "/etc/agentuplink/redis-ca.pem"
+# A client certificate for Redis, if yours requires one (both or neither).
+# redis_tls_client_cert_path = "/etc/agentuplink/redis-client.pem"
+# redis_tls_client_key_path = "/etc/agentuplink/redis-client.key"
+
+# --- Devices -----------------------------------------------------------------
+
+# The certificate authority device certificates are issued by.  TLS ends at
+# your load balancer, so no client certificate reaches this process: a device
+# instead signs a challenge with its private key, and the relay checks that
+# the certificate it presents with that signature chains to this CA.
+device_tls_client_ca = "/etc/agentuplink/device-ca.pem"
+
+# --- This instance -----------------------------------------------------------
+
+# This instance's name in the cluster.  Unique per instance, and it must be
+# one of the nodes the membership authority's inventory approves.
+node_id = "relay-a"
+
+# Names the current generation of the catalog in Redis.  The same on every
+# instance; it changes only when an operator runs a recovery
+# (docs/recovery-cli.md).
+deployment_incarnation = "incarnation-1"
+
+# Optional limits, shown with their defaults.
+# max_devices_per_user = 16
+# max_pending_operations_per_owner = 64    # consumer calls in flight per device
+# max_queue_bytes = 4194304                # byte budget of one device session
+# listener_max_connections = 64            # an embedded relay admits twice this
+#                                          # many connections in their HTTP phase
+
+[cluster]
+# The deployment's name.  The same on every instance and in the membership
+# authority's inventory.
+deployment_id = "production"
+
+# The private UDP address other instances reach this one on (HTTP/3 between
+# relays: it joins a device's sockets when they land on different
+# instances).  Never exposed to the internet.
+peer_bind = "10.0.0.11:7443"
+
+# This instance's peer identity: its own certificate and key, issued by the
+# peer CA.  The membership authority's inventory approves this key by its
+# SPKI fingerprint; a certificate alone is not enough.
+peer_tls_cert_chain = "/etc/agentuplink/peer-cert-chain.pem"
+peer_tls_private_key = "/etc/agentuplink/peer-key.pem"
+# The CA peer certificates are issued by.
+peer_tls_client_ca = "/etc/agentuplink/peer-ca.pem"
+
+# The public keys membership records must be signed by: the JSON document
+# `tunnel-authority generate-key --purpose membership` writes.
+membership_signer_trust_path = "/etc/agentuplink/membership-signers.json"
+
+# The `tunnel-authority serve` endpoint, and the CA its TLS certificate
+# chains to.
+checkpoint_authority_endpoint = "https://authority.example.internal:8444/v1/checkpoint"
+checkpoint_authority_trust_path = "/etc/agentuplink/authority-ca.pem"
+# The certificate this instance authenticates to the authority with.  The
+# authority requires one; the peer certificate and key are normally reused.
+checkpoint_authority_client_cert_chain = "/etc/agentuplink/peer-cert-chain.pem"
+checkpoint_authority_client_private_key = "/etc/agentuplink/peer-key.pem"
+
+# A small state file recording the newest membership version this instance
+# has accepted, so a restart can never go back to an older one.  Created
+# once by `tunnel-relay initialize --config relay.toml`; the relay refuses to
+# start without it and never creates it by itself.  Its directory must be
+# owner-only (mode 0700) and must survive restarts.
+membership_version_state_path = "/var/lib/agentuplink/membership-version-state.json"
+
+[cluster.endpoint_policy]
+# What this instance will accept as another instance's peer address, checked
+# on top of the membership record's signature.
+# Host names or IP literals peers may use.  Empty accepts private IP
+# literals only.
+allowed_hosts = []
+# The TLS server names peer certificates may carry.
+allowed_server_names = ["relay.example.internal"]
+# The UDP ports peers may use: every instance's peer_bind port.
+allowed_ports = [7443]
+# Refuse a peer address that is not a private (RFC 1918 or loopback) one.
+require_private_ip = true
+
+[embedded]
+# The public host names devices dial, without a port.  A device's proof of
+# its key is bound to the host name in its `relay_url`, and is refused unless
+# that name is listed here.  Never taken from a request's Host header.
+relay_hostnames = ["app.example.com"]
+
+# Where your server mounts the relay.  It must equal PREFIX in server.js.
+path_prefix = "/tunnel"
+
+# Only if devices export MCP servers or ACP agents (docs/http-forwarding.md).
+# [http_forward]
+# profiles = ["mcp-2026-07-28"]
+# Your public origin, when the Host header your server sees is not it.
+# public_url = "https://app.example.com"
