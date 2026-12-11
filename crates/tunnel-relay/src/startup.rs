@@ -135,6 +135,43 @@ impl ClusterRelay {
     }
 }
 
+/// Bind the private peer listener's UDP socket (task row E1-49).
+///
+/// The socket is bound without address reuse, deliberately.  UDP has no
+/// `TIME_WAIT`: the port of a relay that exited or was killed is free at
+/// once, so a restart needs none.  With `SO_REUSEADDR` or `SO_REUSEPORT` a
+/// second process could bind the same port while the first still runs and
+/// take or split its peers' datagrams, where a refused start is the answer a
+/// duplicated node must get.  What a refusal here means is therefore that
+/// another socket holds the port now, and the error says which of the
+/// relay's sockets was refused: an embedded relay binds no other, and its
+/// host saw only `Address already in use`.  The address is not echoed.
+fn bind_peer_socket(address: std::net::SocketAddr) -> Result<std::net::UdpSocket, StartupError> {
+    std::net::UdpSocket::bind(address).map_err(|error| {
+        format!(
+            "the cluster peer listener could not bind its UDP socket ([cluster].peer_bind): {error}"
+        )
+        .into()
+    })
+}
+
+/// Start the private peer listener's QUIC endpoint on [`bind_peer_socket`]'s
+/// socket; otherwise as `quinn::Endpoint::server`.
+fn bind_peer_endpoint(
+    config: quinn::ServerConfig,
+    address: std::net::SocketAddr,
+) -> Result<quinn::Endpoint, StartupError> {
+    let socket = bind_peer_socket(address)?;
+    let runtime = quinn::default_runtime()
+        .ok_or("no async runtime is available for the cluster peer listener")?;
+    Ok(quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(config),
+        socket,
+        runtime,
+    )?)
+}
+
 /// Build the OIDC verifier from the configured issuer, audience and JWKS
 /// file.
 ///
@@ -294,7 +331,7 @@ pub async fn start_cluster(
         &options.node_id,
     )
     .await?;
-    let peer_server_endpoint = quinn::Endpoint::server(peer_server_config, cluster.peer_bind)?;
+    let peer_server_endpoint = bind_peer_endpoint(peer_server_config, cluster.peer_bind)?;
     let client_bind = std::net::SocketAddr::new(cluster.peer_bind.ip(), 0);
     let mut peer_client_endpoint = quinn::Endpoint::client(client_bind)?;
     peer_client_endpoint.set_default_client_config(peer_client_config);
@@ -792,4 +829,44 @@ pub fn parse_jwks(bytes: &[u8]) -> Result<Vec<ApprovedJwk>, StartupError> {
         return Err("OIDC JWKS contains no approved keys".into());
     }
     Ok(approved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **E1-49.** A peer port another socket holds refuses the start, and
+    /// the refusal names the peer listener and its configuration key beside
+    /// the operating system's reason.  It also pins that the bind takes no
+    /// address reuse: a second bind of a held port must fail, on every
+    /// platform, or two relays could share one peer port.
+    #[test]
+    fn an_occupied_peer_port_is_refused_and_the_error_names_the_peer_listener() {
+        let held = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("a free UDP port");
+        let address = held.local_addr().expect("its address");
+
+        let error = bind_peer_socket(address).expect_err("the held port was bound a second time");
+        let message = error.to_string();
+        assert!(
+            message.contains("cluster peer listener") && message.contains("[cluster].peer_bind"),
+            "E1-49: the refusal does not say which socket was refused: {message}"
+        );
+        let lower = message.to_ascii_lowercase();
+        assert!(
+            lower.contains("address already in use")
+                || lower.contains("os error 48")
+                || lower.contains("os error 98"),
+            "the operating system's reason was lost: {message}"
+        );
+        assert!(
+            !message.contains(&address.port().to_string()),
+            "the address was echoed: {message}"
+        );
+
+        // The port of a socket that is gone is free at once: no reuse option
+        // is needed to restart right after a stop or a kill.
+        drop(held);
+        let rebound = bind_peer_socket(address).expect("the freed port binds at once");
+        assert_eq!(rebound.local_addr().expect("address"), address);
+    }
 }
