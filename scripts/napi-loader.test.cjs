@@ -218,9 +218,11 @@ for (const [name, supported] of Object.entries(PACKAGES)) {
     assert.ok(mismatch.message.includes(packageVersion(name)))
 
     // A library built before the version was exported says nothing: refused.
-    const silent = assemble(name, { [prebuild(HOST)]: stub(name, 'prebuild', { ADDON_VERSION: undefined }) })
-    const glibc = process.platform === 'linux' ? { FAKE_GLIBC: '2.28' } : {}
-    assert.strictEqual(load(name, silent.root, { env: glibc }).code, 'ADDON_VERSION_MISMATCH')
+    // On a platform both packages support, whatever the host is: the relay
+    // has no Windows prebuild, and there this case met UNSUPPORTED_PLATFORM.
+    const silent = assemble(name, { [prebuild('darwin-arm64')]: stub(name, 'prebuild', { ADDON_VERSION: undefined }) })
+    const faked = { FAKE_PLATFORM: 'darwin', FAKE_ARCH: 'arm64' }
+    assert.strictEqual(load(name, silent.root, { env: faked }).code, 'ADDON_VERSION_MISMATCH')
   })
 
   test(`${name}: a library that fails to load is that failure, not a fallback to the prebuild`, () => {
