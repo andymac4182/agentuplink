@@ -51,6 +51,7 @@ use tunnel_cluster::{
 };
 use tunnel_relay::{
     InboundPeerRequest, PeerBindingProvider, PeerIngressHandler, PeerRuntime, PeerRuntimeError,
+    membership_runtime::PeerAdmissionCancellation,
     peer_runtime::{PeerAdmissionCancellationFuture, PeerBindingFuture, PeerIngressHandlerFuture},
     routing::{OwnerRoute, OwnerRouter, RelayIdentity},
 };
@@ -113,6 +114,12 @@ impl BlackholeProvider {
     }
 }
 
+/// The admission context this provider answers with: none, which is the
+/// branch under test.
+fn blackhole_admission_context() -> Option<PeerAdmissionCancellation> {
+    None
+}
+
 impl PeerBindingProvider for BlackholeProvider {
     fn binding<'a>(
         &'a self,
@@ -169,6 +176,7 @@ impl PeerBindingProvider for BlackholeProvider {
             .cloned();
         let expected_spki = spki_sha256.to_owned();
         self.admission_lookups.fetch_add(1, Ordering::SeqCst);
+        let admission_contexts = Arc::clone(&self.admission_contexts);
         Box::pin(async move {
             let binding = binding.ok_or_else(|| {
                 PeerRuntimeError::Membership("missing blackhole binding".to_owned())
@@ -176,7 +184,14 @@ impl PeerBindingProvider for BlackholeProvider {
             if binding.spki_sha256() != expected_spki {
                 return Err(PeerRuntimeError::PeerIdentityMismatch);
             }
-            Ok(None)
+            // Counted from the answer itself (M6-C278 item 5): the case's
+            // no-admission check reads this, so it must follow what the
+            // provider really returns rather than stay zero by construction.
+            let context = blackhole_admission_context();
+            if context.is_some() {
+                admission_contexts.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(context)
         })
     }
 

@@ -337,7 +337,12 @@ where
         head,
         consumer: consumer.clone(),
     });
-    let task = tokio::spawn(run(
+    // The head future keeps `owner`, and with it the head queue's sender, so
+    // the queue closing cannot tell it that `run` is gone.  This token does:
+    // its guard is dropped when the task ends, however it ends.
+    let ended = CancellationToken::new();
+    let run_ended = ended.clone().drop_guard();
+    let exchange = run(
         Arc::clone(&owner),
         ingress.record,
         body,
@@ -346,7 +351,11 @@ where
         profile,
         config,
         from_device,
-    ));
+    );
+    let task = tokio::spawn(async move {
+        let _run_ended = run_ended;
+        exchange.await
+    });
     let handle = ExchangeHandle {
         task,
         consumer: consumer.clone(),
@@ -355,7 +364,13 @@ where
     // that was never polled still cancels the exchange.
     let guard = consumer.drop_guard();
     let head = async move {
-        let outcome = head_rx.recv().await;
+        // Biased towards the queue: an answer sent before the task ended is
+        // still delivered.  Only `run` sends, so none can follow its end.
+        let outcome = tokio::select! {
+            biased;
+            outcome = head_rx.recv() => outcome,
+            () = ended.cancelled() => None,
+        };
         drop(guard.disarm());
         match outcome {
             Some(HeadOutcome::Committed(response)) => response,
