@@ -876,17 +876,33 @@ impl M2Actor {
             let _ = reply.send(false);
             return Ok(());
         }
-        if self.http_write_fits(stream_id, data.len()) {
-            self.emit_payload(stream_id, data).await?;
-            let _ = reply.send(true);
-            return Ok(());
-        }
-        if let Some(http) = self
+        // A write that fits its window can still be refused by the full
+        // carrier and pending-output queues (`QueueLimit`): its unsequenced
+        // rest parks like a write without credit (task row M6-C277).
+        let data = if self.http_write_fits(stream_id, data.len()) {
+            match self.emit_parked_chunks(stream_id, data).await {
+                Ok(None) => {
+                    let _ = reply.send(true);
+                    return Ok(());
+                }
+                Ok(Some(rest)) => rest,
+                Err(error) => {
+                    let _ = reply.send(false);
+                    return Err(error);
+                }
+            }
+        } else {
+            data
+        };
+        match self
             .streams
             .get_mut(&stream_id)
             .and_then(|stream| stream.http.as_mut())
         {
-            http.park_write(data, reply);
+            Some(http) => http.park_write(data, reply),
+            None => {
+                let _ = reply.send(false);
+            }
         }
         self.publish_status();
         Ok(())
@@ -1845,6 +1861,124 @@ mod tests {
         assert_eq!(rest, data[MAX_PAYLOAD_LEN..]);
         assert_eq!(actor.pending_outputs.len(), 1);
         assert_eq!(actor.pending_outputs[0].payload, data[..MAX_PAYLOAD_LEN]);
+    }
+
+    /// Task row M6-C277, the sibling paths: an actor whose carrier has no
+    /// free slot and whose bounded pending-output queue is full of other
+    /// streams' outputs, with HTTP stream 1 open and holding send credit.
+    struct Saturated {
+        actor: M2Actor,
+        receiver: mpsc::Receiver<CarrierCommand>,
+        _control: mpsc::Receiver<crate::QueuedMessage>,
+        /// Every carrier slot; dropping them drains the writer.
+        held: Vec<mpsc::OwnedPermit<CarrierCommand>>,
+    }
+
+    fn saturated() -> Saturated {
+        const CAPACITY: usize = M2_CARRIER_RESERVED_FRAMES + 4;
+        let (mut actor, _key, receiver, control) =
+            super::super::tests::test_actor_with_carrier(CAPACITY);
+        let mut stream = http_stream(Some(state().0));
+        let long = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+            .expect("test deadline");
+        stream.auth.deadline = long;
+        stream.auth.operation_deadline = long;
+        stream
+            .sequence
+            .apply_window_update(Direction::ConnectorToRelay, 65_536)
+            .expect("credit");
+        actor.streams.insert(1, stream);
+        let held = (0..CAPACITY)
+            .map(|_| {
+                actor
+                    .active
+                    .tx
+                    .clone()
+                    .try_reserve_owned()
+                    .expect("a free carrier slot")
+            })
+            .collect::<Vec<_>>();
+        actor.config.limits.max_queue_frames = 4;
+        for _ in 0..4 {
+            actor.pending_outputs.push_back(PendingOutput {
+                stream_id: 2,
+                kind: FrameKind::Ack,
+                payload: Vec::new(),
+                reset_reason: None,
+            });
+        }
+        Saturated {
+            actor,
+            receiver,
+            _control: control,
+            held,
+        }
+    }
+
+    impl Saturated {
+        /// Drain the writer and run the actor tick's flush and retries.
+        async fn drain(&mut self) {
+            self.held.clear();
+            self.actor
+                .flush_pending_outputs()
+                .await
+                .expect("retained outputs flush");
+            self.actor
+                .retry_all_http_parked()
+                .await
+                .expect("the tick retries what is held");
+        }
+
+        /// Stream 1's frames on the carrier as (kind, sequence, payload).
+        fn stream_frames(&mut self) -> Vec<(FrameKind, u64, Vec<u8>)> {
+            let mut frames = Vec::new();
+            while let Ok(command) = self.receiver.try_recv() {
+                if let CarrierCommand::Frame(frame) = command {
+                    let frame = Frame::decode(&frame.bytes).expect("frame decodes");
+                    if frame.stream_id == 1 {
+                        frames.push((frame.kind, frame.sequence, frame.payload));
+                    }
+                }
+            }
+            frames
+        }
+    }
+
+    /// Task row M6-C277: a first write that fits its stream's window but is
+    /// refused by the full carrier and pending-output queues parks, as a
+    /// write without credit does; it does not end the session.
+    #[tokio::test]
+    async fn m6_c277_a_first_write_the_queues_refuse_parks() {
+        let mut saturated = saturated();
+        let data: Vec<u8> = (0..2_000_u32).map(|byte| (byte % 251) as u8).collect();
+        let (write, mut write_rx) = oneshot::channel();
+        let result = saturated
+            .actor
+            .handle_http_request(HttpActorRequest::Write {
+                stream_id: 1,
+                data: data.clone(),
+                reply: write,
+            })
+            .await;
+        assert!(
+            result.is_ok(),
+            "a full output queue is backpressure, not a session fault: {result:?}"
+        );
+        assert_eq!(
+            saturated.actor.streams[&1]
+                .http
+                .as_ref()
+                .unwrap()
+                .parked_len(),
+            Some(2_000)
+        );
+        assert!(
+            write_rx.try_recv().is_err(),
+            "the write is not answered yet"
+        );
+        saturated.drain().await;
+        assert!(matches!(write_rx.try_recv(), Ok(true)));
+        assert_eq!(saturated.stream_frames(), vec![(FrameKind::Data, 1, data)]);
     }
 
     #[test]
