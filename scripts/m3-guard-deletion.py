@@ -2150,12 +2150,12 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
             (
                 CLIENT / "src" / "m2_runtime.rs",
                 "        if self.admission.writes_frozen() {\n"
-                "            return self.defer_pending_output(output);\n"
+                "            return self.defer_pending_output_with(output, reserved_terminal);\n"
                 "        }\n",
                 "        if self.admission.writes_frozen()\n"
                 "            || self.rotation.phase() == RotationPhase::Retiring\n"
                 "        {\n"
-                "            return self.defer_pending_output(output);\n"
+                "            return self.defer_pending_output_with(output, reserved_terminal);\n"
                 "        }\n",
             ),
             (
