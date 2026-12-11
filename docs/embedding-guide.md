@@ -149,7 +149,7 @@ Run the command-line tools on Linux or macOS. Each step names the document that 
 7. **Initialize each instance's local state**, once, in a directory only the server's user can read: `tunnel-relay initialize --config relay.toml`. A second run is refused (`membership state already exists`); that is correct.
 8. **Start your Node instances.**
 
-Run by hand with an `[embedded]` configuration, in exactly this order, on 2026-12-11 (section 12). The repository's gates do not run steps 5 with the command-line tools against an `[embedded]` file: they seed the catalog through a test fixture, and `scripts/m6-provisioning-verify.sh` runs `activate-first-incarnation` and `provision-catalog` with non-embedded files. Whether `tunnel-relay initialize` may also be run before step 5 or 6 was not tried.
+Run by hand with an `[embedded]` configuration, in exactly this order, on 2026-12-11 (section 12). The repository's gates do not run step 5 with the command-line tools against an `[embedded]` file: they seed the catalog through a test fixture, and `scripts/m6-provisioning-verify.sh` runs `activate-first-incarnation` and `provision-catalog` with non-embedded files. Whether `tunnel-relay initialize` may also be run before step 5 or 6 was not tried.
 
 The SHA-256 the inventory wants for a certificate is the digest of its DER-encoded SubjectPublicKeyInfo, lower-case hex:
 
@@ -342,10 +342,10 @@ The sample listens before the relay has started, so that `/healthz` answers at o
 
 | `error.code` | When | What to do |
 |---|---|---|
-| `MEMBERSHIP_NOT_READY` | The relay's cluster membership bootstrap did not reach ready (section 4.5) | Retry after a second or two, with a deadline |
+| `MEMBERSHIP_NOT_READY` | The relay's cluster membership bootstrap did not reach ready (section 4.5). After a restart this passes by itself; the same code also covers causes that do not (the authority unreachable, this node or its key not in the approved inventory, a missing state file), which the reason's `category=` names (section 9) | Retry after a second or two, **with a deadline**; when the deadline passes, exit and read the reason |
 | `CATALOG_UNAVAILABLE` | The Redis catalog connection failed: unreachable, refusing, or the namespace is not activated or provisioned. The reason carries `stage=` and `class=` (section 9) | Not transient in general: exit, fix, restart |
 | `CONFIG_ERROR` | The configuration file cannot be read, is refused, or has no `[embedded]` table | Fix the file; `tunnel-relay check-serve-config` gives the same verdict |
-| `START_FAILED` | Anything else, for example the peer port in use, or a certificate or state file that cannot be read | Read the reason |
+| `START_FAILED` | Anything else, for example the peer port in use | Read the reason |
 
 The codes are derived from the relay's typed error values, not from its text. `CONFIG_ERROR` is tested against the real start, the other three against the relay library's own error values through the wrapper (`crates/relay-napi/test/start-codes.test.js`); `MEMBERSHIP_NOT_READY` from a real cluster is what the samples gate's retry loop depends on, and it did not occur in the runs recorded for this guide.
 
