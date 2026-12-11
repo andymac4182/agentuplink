@@ -1,0 +1,79 @@
+#!/usr/bin/env node
+'use strict'
+// Check an installed @agentuplink addon package the way an application meets
+// it.  Run in a project the tarballs were installed into:
+//
+//   cd <project> && node <repo>/scripts/napi-smoke.cjs <version> relay-napi|client-napi ...
+//
+// For each package named: it is required by name from the project; its
+// exports are exactly the documented ones; it reports <version>; the library
+// the process mapped is the package's own prebuild for this platform and no
+// other; and a call that needs the native code is answered by it.  Prints
+// one `napi smoke ok` line per package, which the caller should require.
+// Used by .github/workflows/napi.yml; Node built-ins only.
+
+const assert = require('node:assert')
+const fs = require('node:fs')
+const { createRequire } = require('node:module')
+const path = require('node:path')
+
+// Resolve from the project in the working directory, not from this file.
+const project = createRequire(path.join(process.cwd(), 'napi-smoke.cjs'))
+
+const EXPORTS = {
+  'relay-napi': ['EmbeddedRelay', 'initLogging', 'version'],
+  'client-napi': ['EVENT_QUEUE_CAPACITY', 'startClient', 'version'],
+}
+
+const canonical = (file) => {
+  const real = fs.realpathSync.native(file)
+  return process.platform === 'win32' ? real.toLowerCase() : real
+}
+
+async function native(name, loaded) {
+  if (name === 'relay-napi') {
+    // The configuration is read by the native relay: a file that is not
+    // there is its rejection, not a JavaScript one.
+    const missing = path.join(process.cwd(), 'no-such-relay.toml')
+    await assert.rejects(loaded.EmbeddedRelay.start(missing), (error) => error instanceof Error && error.message.length > 0)
+  } else {
+    assert.ok(Number.isInteger(loaded.EVENT_QUEUE_CAPACITY) && loaded.EVENT_QUEUE_CAPACITY > 0)
+    // Options that pass the JavaScript checks and are refused by the native
+    // client: the profile is not a profile.
+    const text = { profileToml: 'not = [a profile', certificatePem: 'x', privateKeyPem: 'x', serverCaPem: 'x' }
+    assert.throws(() => loaded.startClient(text), (error) => error.code === 'INVALID_CONFIG' && /TOML/.test(error.message))
+  }
+}
+
+async function main() {
+  const [version, ...names] = process.argv.slice(2)
+  if (!version || names.length === 0 || names.some((name) => !Object.hasOwn(EXPORTS, name))) {
+    process.stderr.write('usage: node napi-smoke.cjs <version> relay-napi|client-napi ...\n')
+    process.exit(2)
+  }
+  const target = `${process.platform}-${process.arch}`
+  for (const name of names) {
+    const loaded = project(`@agentuplink/${name}`)
+    assert.deepStrictEqual(Object.keys(loaded).sort(), EXPORTS[name])
+    assert.strictEqual(loaded.version, version)
+
+    const directory = path.dirname(project.resolve(`@agentuplink/${name}`))
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8')).version, version)
+    // A published package has no library beside index.js: only prebuilds.
+    assert.ok(!fs.existsSync(path.join(directory, `${name}.node`)), 'no library beside index.js')
+    const library = path.join(directory, 'prebuilds', target, `${name}.node`)
+    const mapped = process.report
+      .getReport()
+      .sharedObjects.filter((file) => path.basename(file).toLowerCase() === `${name}.node`)
+      .map(canonical)
+    assert.deepStrictEqual(mapped, [canonical(library)])
+
+    await native(name, loaded)
+    process.stdout.write(`napi smoke ok ${name} ${version} ${target} node ${process.version}\n`)
+  }
+}
+
+main().catch((error) => {
+  process.stderr.write(`${error.stack}\n`)
+  process.exit(1)
+})

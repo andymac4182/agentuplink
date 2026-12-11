@@ -1,0 +1,680 @@
+name: napi packages
+
+# Builds, packs and checks the two npm packages of the embedding libraries,
+# `@agentuplink/relay-napi` and `@agentuplink/client-napi`, and publishes
+# them to npm ONLY for a pushed tag `napi-v<version>`, behind the `npm`
+# environment (a required reviewer approves the job).  See
+# docs/npm-publishing.md.
+#
+#   build   one prebuilt library per supported platform
+#   tools   the loader and pack-tool tests (no build)
+#   pack    both tarballs, from every prebuild, with scripts/napi-pack.cjs
+#   smoke   each tarball installed into an empty project and loaded
+#   samples the sample applications, run from the tarballs
+#   release-checks, publish   tag pushes only
+#
+# `workflow_dispatch` and pull requests run everything except `publish`.
+
+on:
+  push:
+    branches: [main]
+    # GitHub does not evaluate `paths` for a tag push: a `napi-v*` tag
+    # always runs.
+    tags: ['napi-v*']
+    paths:
+      - 'crates/relay-napi/**'
+      - 'crates/client-napi/**'
+      - 'examples/node-server/**'
+      - 'examples/electron-app/**'
+      - 'scripts/napi-*'
+      - 'scripts/napi-test-support/**'
+      - '.github/workflows/napi.yml'
+      - '.cargo/config.toml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+  pull_request:
+    # The same list as for a push.
+    paths:
+      - 'crates/relay-napi/**'
+      - 'crates/client-napi/**'
+      - 'examples/node-server/**'
+      - 'examples/electron-app/**'
+      - 'scripts/napi-*'
+      - 'scripts/napi-test-support/**'
+      - '.github/workflows/napi.yml'
+      - '.cargo/config.toml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: napi-${{ github.ref }}
+  # A release tag's run is never cancelled part-way through a publish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: Build ${{ matrix.prebuild }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - prebuild: darwin-arm64
+            os: macos-15
+            packages: relay-napi client-napi
+            prefix: lib
+            suffix: dylib
+          - prebuild: darwin-x64
+            os: macos-15-intel
+            packages: relay-napi client-napi
+            prefix: lib
+            suffix: dylib
+          # The relay does not run on Windows (docs/tasks.md M6-C83).
+          - prebuild: win32-x64
+            os: windows-2022
+            packages: client-napi
+            prefix: ""
+            suffix: dll
+          # Linux: built inside the manylinux_2_28 image (AlmaLinux 8,
+          # glibc 2.28) so the libraries need nothing newer; see the build
+          # step.  The images are pinned by digest: `latest` as resolved on
+          # 2026-12-11.
+          - prebuild: linux-x64
+            os: ubuntu-24.04
+            packages: relay-napi client-napi
+            prefix: lib
+            suffix: so
+            manylinux: quay.io/pypa/manylinux_2_28_x86_64@sha256:0f9ea13290d1f6b5c77cffbade29e127b0b1905a240afa4d79a18f5276c1a08d
+          - prebuild: linux-arm64
+            os: ubuntu-24.04-arm
+            packages: relay-napi client-napi
+            prefix: lib
+            suffix: so
+            manylinux: quay.io/pypa/manylinux_2_28_aarch64@sha256:dfe4867a17a887bb249f5a293a001e063c4a2a28b063b1a3a6d72f479cada460
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.95.0
+        run: |
+          set -euo pipefail
+          # As release.yml: the arm Linux image may not carry rustup.  If it
+          # is absent, install a pinned rustup-init, checked against a
+          # recorded SHA-256, rather than piping an installer into a shell.
+          if ! command -v rustup > /dev/null; then
+            test "${{ matrix.prebuild }}" = linux-arm64
+            curl --proto '=https' --tlsv1.2 -sSfo rustup-init \
+              https://static.rust-lang.org/rustup/archive/1.29.1/aarch64-unknown-linux-gnu/rustup-init
+            echo "15f6e4ce9f583b929c996c91562bad6d4454f3281de858b02cdfdef615fac433  rustup-init" | sha256sum -c -
+            chmod +x rustup-init
+            ./rustup-init -y --profile minimal --default-toolchain none
+            rm rustup-init
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install 1.95.0 --profile minimal
+      - name: Refuse rustflags from the environment
+        # Any of these REPLACES `.cargo/config.toml`'s rustflags, which would
+        # drop the Windows static C runtime (docs/tasks.md M6-C116).
+        run: |
+          set -euo pipefail
+          for name in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS; do
+            if [[ -n "${!name:-}" ]]; then
+              echo "::error::$name is set; the addons must take rustflags from .cargo/config.toml"
+              exit 1
+            fi
+          done
+      - name: Build (macOS, Windows)
+        if: runner.os != 'Linux'
+        env:
+          # macOS: the release profile strips debug information by default,
+          # which runs Xcode's `strip`; a library stripped that way was
+          # refused by the loader ("mis-aligned LINKEDIT string pool",
+          # docs/embedding.md).  The macOS libraries are not stripped.
+          CARGO_PROFILE_RELEASE_STRIP: ${{ runner.os == 'macOS' && 'none' || 'debuginfo' }}
+        run: |
+          set -euo pipefail
+          packages=()
+          for package in ${{ matrix.packages }}; do packages+=(-p "$package"); done
+          cargo +1.95.0 build --locked --release "${packages[@]}"
+      - name: Build (Linux, against glibc 2.28)
+        if: runner.os == 'Linux'
+        # Why a container and not a cross-linker: the libraries link C code
+        # (aws-lc, ring) compiled at build time, and both that code and the
+        # final link take their symbol versions from the C library they are
+        # built against.  Built on the runner (Ubuntu 24.04, glibc 2.39) the
+        # result may need symbols newer than 2.28 and nothing would say so
+        # until a customer's RHEL 8 refused it.  Built inside manylinux_2_28
+        # every compiler and header is glibc 2.28's, so the floor holds by
+        # construction, with no new build dependency (no cargo-zigbuild, no
+        # sysroot to maintain).  The next step still measures it.
+        #
+        # The runner's own rustup toolchain is mounted into the container
+        # (its binaries are built for glibc 2.17), so the container needs no
+        # Rust install of its own and the toolchain is the one every other
+        # job uses.  It runs as the runner's user so the build output is the
+        # runner's.
+        env:
+          MANYLINUX_IMAGE: ${{ matrix.manylinux }}
+        run: |
+          set -euo pipefail
+          rustup_home=$(realpath "$(rustup show home)")
+          cargo_home=$(realpath "$(dirname "$(dirname "$(command -v cargo)")")")
+          test -x "$cargo_home/bin/cargo"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e RUSTUP_HOME="$rustup_home" \
+            -e CARGO_HOME="$cargo_home" \
+            -e CARGO_INCREMENTAL=0 \
+            -e CARGO_PROFILE_RELEASE_STRIP=debuginfo \
+            -e NAPI_PACKAGES="${{ matrix.packages }}" \
+            -v "$rustup_home:$rustup_home" \
+            -v "$cargo_home:$cargo_home" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" \
+            "$MANYLINUX_IMAGE" \
+            bash -euo pipefail -c '
+              export PATH="$CARGO_HOME/bin:$PATH"
+              # The point of the container: fail if it is not glibc 2.28.
+              ldd --version | head -n 1 | tee /dev/stderr | grep -qE "[^0-9.]2\.28$"
+              packages=()
+              for package in $NAPI_PACKAGES; do packages+=(-p "$package"); done
+              cargo +1.95.0 build --locked --release "${packages[@]}"
+            '
+      - name: Collect the libraries
+        run: |
+          set -euo pipefail
+          mkdir -p prebuild
+          for package in ${{ matrix.packages }}; do
+            built="target/release/${{ matrix.prefix }}${package//-/_}.${{ matrix.suffix }}"
+            test -s "$built"
+            # Node loads a native addon only from a `.node` file name.
+            cp "$built" "prebuild/${package}.node"
+          done
+          ls -l prebuild
+      - name: Check the glibc floor (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          # The newest glibc symbol version a file imports.
+          glibc_need() {
+            { objdump -T "$1" | grep -F '*UND*' | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' || true; } \
+              | sed 's/^GLIBC_//' | sort -uV | tail -n 1
+          }
+          # True when version $1 is not empty and at most 2.28.
+          within_floor() {
+            [[ -n "$1" ]] && [[ "$(printf '%s\n2.28\n' "$1" | sort -V | tail -n 1)" == 2.28 ]]
+          }
+          # The check must be able to fail: a program built on this runner
+          # (glibc 2.39) needs more than 2.28, and a file that is not an
+          # object file needs nothing the check can read.
+          witness=$(glibc_need "$(command -v ls)")
+          if within_floor "$witness"; then
+            echo "::error::the runner's own ls reads as needing glibc '${witness}': the floor check cannot fail"
+            exit 1
+          fi
+          if within_floor "$(glibc_need "$GITHUB_WORKSPACE/Cargo.toml" 2> /dev/null)"; then
+            echo "::error::a text file passed the floor check"
+            exit 1
+          fi
+          echo "floor check witness: $(command -v ls) needs glibc ${witness}"
+          # Only libraries every glibc system with Node has: Node itself
+          # needs each of them.
+          allowed=' libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libgcc_s.so.1 ld-linux-x86-64.so.2 ld-linux-aarch64.so.1 '
+          for library in prebuild/*.node; do
+            need=$(glibc_need "$library")
+            if ! within_floor "$need"; then
+              echo "::error::${library} needs glibc '${need}', above the 2.28 floor"
+              objdump -T "$library" | grep -F '*UND*' | grep -F "GLIBC_${need}" || true
+              exit 1
+            fi
+            needed=$(readelf -d "$library" | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p')
+            test -n "$needed"
+            for name in $needed; do
+              if [[ "$allowed" != *" ${name} "* ]]; then
+                echo "::error::${library} needs ${name}, which is not a library every glibc system has"
+                exit 1
+              fi
+            done
+            echo "napi glibc floor ok: ${library} needs glibc ${need}; libraries: $(echo $needed)"
+          done
+      - name: Upload the prebuild
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: napi-prebuild-${{ matrix.prebuild }}
+          path: prebuild/*.node
+          if-no-files-found: error
+          retention-days: 7
+
+  tools:
+    name: Loader and pack tool tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Node 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+      - name: Run the loader tests
+        run: |
+          set -euo pipefail
+          node --test scripts/napi-loader.test.cjs | tee "$RUNNER_TEMP/napi-loader.log"
+          # Require the cases to have run, not merely nothing to have failed.
+          grep -E "^(ℹ|#) pass [1-9][0-9]*$" "$RUNNER_TEMP/napi-loader.log"
+          grep -E "^(ℹ|#) fail 0$" "$RUNNER_TEMP/napi-loader.log"
+      - name: Run the pack tool tests
+        # Not on Windows: the test lists tarballs with `tar`, and the `tar`
+        # first on a Windows runner's PATH reads `C:\...` as a remote host.
+        # Tarballs are packed on Linux (`pack` below).
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          node --test scripts/napi-pack.test.cjs | tee "$RUNNER_TEMP/napi-pack.log"
+          grep -E "^(ℹ|#) pass [1-9][0-9]*$" "$RUNNER_TEMP/napi-pack.log"
+          grep -E "^(ℹ|#) fail 0$" "$RUNNER_TEMP/napi-pack.log"
+
+  pack:
+    name: Pack both tarballs
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Node 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+      - name: Download every prebuild
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: napi-prebuild-*
+          path: prebuilds
+      - name: Pack
+        run: |
+          set -euo pipefail
+          # Every supported platform, named here: a prebuild that was not
+          # built is a missing file and fails the pack, and the pack tool
+          # itself refuses a tarball that is not exactly what it was given.
+          relay=$(node scripts/napi-pack.cjs --package relay-napi \
+            --prebuild darwin-arm64=prebuilds/napi-prebuild-darwin-arm64/relay-napi.node \
+            --prebuild darwin-x64=prebuilds/napi-prebuild-darwin-x64/relay-napi.node \
+            --prebuild linux-arm64=prebuilds/napi-prebuild-linux-arm64/relay-napi.node \
+            --prebuild linux-x64=prebuilds/napi-prebuild-linux-x64/relay-napi.node \
+            --out dist | tail -n 1)
+          client=$(node scripts/napi-pack.cjs --package client-napi \
+            --prebuild darwin-arm64=prebuilds/napi-prebuild-darwin-arm64/client-napi.node \
+            --prebuild darwin-x64=prebuilds/napi-prebuild-darwin-x64/client-napi.node \
+            --prebuild linux-arm64=prebuilds/napi-prebuild-linux-arm64/client-napi.node \
+            --prebuild linux-x64=prebuilds/napi-prebuild-linux-x64/client-napi.node \
+            --prebuild win32-x64=prebuilds/napi-prebuild-win32-x64/client-napi.node \
+            --out dist | tail -n 1)
+          test -s "$relay"
+          test -s "$client"
+          test "$(find dist -type f | wc -l)" -eq 2
+          (cd dist && sha256sum -- *.tgz | tee SHA256SUMS)
+          {
+            echo '### napi tarballs'
+            echo '```text'
+            cat dist/SHA256SUMS
+            ls -l dist
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Dry-run the publish
+        # What `npm publish` would send, with nothing sent and no credential:
+        # this job has no `id-token` permission and no token.
+        run: |
+          set -euo pipefail
+          for tarball in dist/*.tgz; do
+            npm publish --dry-run --access public "./${tarball}"
+          done
+      - name: Upload the tarballs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: napi-tarballs
+          path: |
+            dist/*.tgz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  smoke:
+    name: Install and load (${{ matrix.prebuild }}, Node ${{ matrix.node }})
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        prebuild: [darwin-arm64, darwin-x64, linux-x64, linux-arm64, win32-x64]
+        # The oldest Node the packages allow, and the one the builds use.
+        node: ["20", "24"]
+        include:
+          - prebuild: darwin-arm64
+            os: macos-15
+            packages: relay-napi client-napi
+          - prebuild: darwin-x64
+            os: macos-15-intel
+            packages: relay-napi client-napi
+          - prebuild: linux-x64
+            os: ubuntu-24.04
+            packages: relay-napi client-napi
+          - prebuild: linux-arm64
+            os: ubuntu-24.04-arm
+            packages: relay-napi client-napi
+          - prebuild: win32-x64
+            os: windows-2022
+            packages: client-napi
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Only for scripts/napi-smoke.cjs: the packages come from the tarballs.
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          path: source
+      - name: Install Node ${{ matrix.node }}
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Download the tarballs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: napi-tarballs
+          path: tarballs
+      - name: Install the tarballs into an empty project and load them
+        run: |
+          set -euo pipefail
+          (cd tarballs && sha256sum -c SHA256SUMS 2> /dev/null || shasum -a 256 -c SHA256SUMS)
+          client=$(ls "$PWD"/tarballs/agentuplink-client-napi-*.tgz)
+          version=${client##*/agentuplink-client-napi-}
+          version=${version%.tgz}
+          test "$(node -p 'process.platform + "-" + process.arch')" = "${{ matrix.prebuild }}"
+          install=()
+          for package in ${{ matrix.packages }}; do
+            install+=("$PWD/tarballs/agentuplink-${package}-${version}.tgz")
+          done
+          smoke="$PWD/source/scripts/napi-smoke.cjs"
+          mkdir "$RUNNER_TEMP/napi-smoke"
+          cd "$RUNNER_TEMP/napi-smoke"
+          npm init -y > /dev/null
+          # No install script may be needed: the library is in the tarball.
+          npm install --ignore-scripts --no-audit --no-fund "${install[@]}"
+          # shellcheck disable=SC2086
+          node "$smoke" "$version" ${{ matrix.packages }} | tee "$RUNNER_TEMP/napi-smoke.log"
+          for package in ${{ matrix.packages }}; do
+            grep -F "napi smoke ok ${package} ${version} ${{ matrix.prebuild }} " "$RUNNER_TEMP/napi-smoke.log"
+          done
+      - name: The relay package refuses to install on Windows
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          relay=$(ls "$PWD"/tarballs/agentuplink-relay-napi-*.tgz)
+          mkdir "$RUNNER_TEMP/napi-relay-windows"
+          cd "$RUNNER_TEMP/napi-relay-windows"
+          npm init -y > /dev/null
+          if npm install --ignore-scripts --no-audit --no-fund "$relay" > install.log 2>&1; then
+            cat install.log
+            echo "::error::@agentuplink/relay-napi installed on Windows; package.json os should refuse it"
+            exit 1
+          fi
+          grep -F EBADPLATFORM install.log
+      - name: The client package refuses to load on musl (Alpine)
+        # A real musl Node, not the loader test's stand-in.  `latest`
+        # 24-alpine as resolved on 2026-12-11, pinned by digest.
+        if: matrix.prebuild == 'linux-x64' && matrix.node == '24'
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/tarballs:/tarballs:ro" \
+            node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4 \
+            sh -euc '
+              mkdir /tmp/app && cd /tmp/app && npm init -y > /dev/null
+              npm install --ignore-scripts --no-audit --no-fund /tarballs/agentuplink-client-napi-*.tgz
+              node -e "
+                let code, message
+                try { require(\"@agentuplink/client-napi\") } catch (error) { ({ code, message } = error) }
+                if (code !== \"UNSUPPORTED_PLATFORM\" || !/glibc 2\\.28 or later is required/.test(message)) {
+                  console.error(\"expected UNSUPPORTED_PLATFORM naming glibc, got\", code, message)
+                  process.exit(1)
+                }
+                console.log(\"napi musl refusal ok:\", message)
+              "
+            ' | tee "$RUNNER_TEMP/napi-musl.log"
+          grep -F "napi musl refusal ok:" "$RUNNER_TEMP/napi-musl.log"
+
+  # The sample applications (examples/node-server, examples/electron-app),
+  # run from the packed tarballs by scripts/napi-samples-verify.sh.
+  samples:
+    name: Sample gates from the tarballs (${{ matrix.os }})
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arguments: both
+          - os: macos-15
+            arguments: both
+          # The relay does not run on Windows: the client sample only.
+          - os: windows-2022
+            arguments: client-only
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Require the sample gates for a release
+        # Until scripts/napi-samples-verify.sh lands the steps below are
+        # skipped, and say so; a release tag is refused without them.
+        if: hashFiles('scripts/napi-samples-verify.sh') == ''
+        run: |
+          set -euo pipefail
+          echo "::warning::scripts/napi-samples-verify.sh is not in this commit: the sample gates did not run"
+          if [[ "$GITHUB_REF" == refs/tags/napi-v* ]]; then
+            echo "::error::a release needs the sample gates"
+            exit 1
+          fi
+      - name: Install Rust 1.95.0
+        if: hashFiles('scripts/napi-samples-verify.sh') != ''
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Install Node 24
+        if: hashFiles('scripts/napi-samples-verify.sh') != ''
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+      - name: Download the tarballs
+        if: hashFiles('scripts/napi-samples-verify.sh') != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: napi-tarballs
+          path: ${{ runner.temp }}/napi-tarballs
+      - name: Let Chromium's sandbox use unprivileged user namespaces
+        if: runner.os == 'Linux' && hashFiles('scripts/napi-samples-verify.sh') != ''
+        run: |
+          set -euo pipefail
+          # As ci.yml's e1-electron: Ubuntu 24.04 restricts them through
+          # AppArmor; an image without the setting has nothing to lift.
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          command -v xvfb-run
+      - name: Run the sample gates
+        if: hashFiles('scripts/napi-samples-verify.sh') != ''
+        run: |
+          set -euo pipefail
+          tarballs="$RUNNER_TEMP/napi-tarballs"
+          relay=$(ls "$tarballs"/agentuplink-relay-napi-*.tgz)
+          client=$(ls "$tarballs"/agentuplink-client-napi-*.tgz)
+          display=""
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            display="xvfb-run -a"
+          fi
+          if [[ "${{ matrix.arguments }}" == client-only ]]; then
+            bash scripts/napi-samples-verify.sh --client-only --client-tarball "$client"
+          else
+            # shellcheck disable=SC2086
+            $display bash scripts/napi-samples-verify.sh --relay-tarball "$relay" --client-tarball "$client"
+          fi
+
+  # Everything a release must satisfy that needs no credential, checked before
+  # anyone is asked to approve: the tag names the version of both packages
+  # and of the Cargo workspace, the tagged commit is on main, the tarballs
+  # are complete, and the `npm` environment really has a required reviewer.
+  # Tag pushes only.
+  release-checks:
+    name: Release checks
+    needs: [tools, pack, smoke, samples]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/napi-v') &&
+      github.repository == 'andymac4182/agentuplink'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install Node 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+      - name: Download the tarballs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: napi-tarballs
+          path: dist
+      - name: Require a reviewer on the npm environment
+        # GitHub creates an environment a job names if it does not exist,
+        # with no protection: `environment: npm` alone would then gate
+        # nothing.  Refuse to go on unless it has a required reviewer.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          reviewers=$(gh api "repos/${GITHUB_REPOSITORY}/environments/npm" \
+            --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length')
+          echo "npm environment: ${reviewers} required reviewer(s)"
+          test "$reviewers" -ge 1
+      - name: Check the tag, the versions and the tarballs agree
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#napi-v}
+          test -n "$version"
+          test "$GITHUB_REF" = "refs/tags/napi-v${version}"
+          # The tagged commit is on main: a tag on any other commit is refused.
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
+          cargo_version=$(node -p 'require("./scripts/napi-pack.cjs").cargoWorkspaceVersion()')
+          test "$cargo_version" = "$version"
+          (cd dist && sha256sum -c SHA256SUMS)
+          for package in relay-napi client-napi; do
+            test "$(node -p "require('./crates/${package}/package.json').version")" = "$version"
+            tarball="dist/agentuplink-${package}-${version}.tgz"
+            test -s "$tarball"
+            packed=$(tar -xzOf "$tarball" package/package.json | node -p '
+              const manifest = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+              manifest.name + "@" + manifest.version')
+            test "$packed" = "@agentuplink/${package}@${version}"
+          done
+          # Every supported platform is in each tarball.
+          test "$(tar -tzf "dist/agentuplink-relay-napi-${version}.tgz" | grep -c '^package/prebuilds/.*/relay-napi\.node$')" -eq 4
+          test "$(tar -tzf "dist/agentuplink-client-napi-${version}.tgz" | grep -c '^package/prebuilds/.*/client-napi\.node$')" -eq 5
+          echo "napi release checks ok: ${version} at ${GITHUB_SHA}"
+
+  # Publishes to npm.  Runs ONLY for a pushed `napi-v*` tag in this
+  # repository, after every other job passed, and waits in the `npm`
+  # environment for a required reviewer.  Authentication is npm trusted
+  # publishing (OIDC): there is no npm token in this repository, and this is
+  # the only job with `id-token: write`.  It checks out nothing: it runs no
+  # code from the repository, only `npm publish` on the two tarballs.
+  publish:
+    name: Publish to npm
+    needs: release-checks
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/napi-v') &&
+      github.repository == 'andymac4182/agentuplink'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # No `registry-url`: it would write an .npmrc that reads a token from
+      # the environment.  The default registry is registry.npmjs.org and the
+      # credential is the job's OIDC identity.
+      - name: Install Node 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+      - name: Download the tarballs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: napi-tarballs
+          path: dist
+      - name: Check npm can publish with a trusted publisher
+        run: |
+          set -euo pipefail
+          # Trusted publishing needs npm 11.5.1 or later (docs.npmjs.com,
+          # read 2026-12-11).  npm is not upgraded here: it is the one the
+          # pinned setup-node action installed with Node 24.
+          npm --version
+          node -e '
+            const [major, minor, patch] = process.argv[1].split(".").map(Number)
+            if (major < 11 || (major === 11 && (minor < 5 || (minor === 5 && patch < 1)))) process.exit(1)
+          ' "$(npm --version)"
+          test "$(npm config get registry)" = "https://registry.npmjs.org/"
+      - name: Publish
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#napi-v}
+          (cd dist && sha256sum -c SHA256SUMS)
+          # A prerelease version does not become `latest`.
+          tag=latest
+          if [[ "$version" == *-* ]]; then tag=next; fi
+          for package in relay-napi client-napi; do
+            # Re-running after one of the two was published publishes the other.
+            if [[ "$(npm view "@agentuplink/${package}@${version}" version 2> /dev/null || true)" == "$version" ]]; then
+              echo "::notice::@agentuplink/${package}@${version} is already published; skipped"
+              continue
+            fi
+            npm publish --provenance --access public --tag "$tag" "./dist/agentuplink-${package}-${version}.tgz"
+          done
