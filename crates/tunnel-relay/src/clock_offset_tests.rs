@@ -330,6 +330,35 @@ async fn readyz_is_not_ready_beyond_the_skew_bound() {
     );
 }
 
+/// The readiness handle a host embedding the relay reads is the `/readyz`
+/// decision itself: it follows the same state through not ready and back.
+#[tokio::test]
+async fn the_readiness_handle_follows_readyz_through_a_clock_fault() {
+    let (local, authority) = clocks();
+    let state = Arc::new(ClockOffsetHealth::new());
+    let checks = crate::health::ReadinessChecks {
+        authority: None,
+        clock: Some(Arc::clone(&state)),
+    };
+    let app: axum::Router = crate::health::router(None, checks.clone());
+    let handle = crate::RelayReadiness::new(None, checks);
+    assert_eq!(readyz_status(&app).await.0, 200);
+    assert!(handle.is_ready());
+    set_lead(&authority, 5_001);
+    step(&state, &authority, &local).await;
+    step(&state, &authority, &local).await;
+    assert_eq!(readyz_status(&app).await.0, 503);
+    assert!(
+        !handle.is_ready(),
+        "the handle read ready while /readyz answered 503"
+    );
+    set_lead(&authority, 4_000);
+    step(&state, &authority, &local).await;
+    step(&state, &authority, &local).await;
+    assert_eq!(readyz_status(&app).await.0, 200);
+    assert!(handle.is_ready());
+}
+
 #[test]
 fn the_phase_transition_table_is_total_and_has_hysteresis() {
     use ClockOffsetPhase::{Measured, Unmeasured};

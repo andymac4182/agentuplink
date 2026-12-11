@@ -410,6 +410,88 @@ async fn plain_requests_reach_the_router_as_a_service() {
     assert_eq!(status("/v1/devices").await, StatusCode::NOT_FOUND);
 }
 
+/// The running relay says where it is mounted and which path family outside
+/// its prefix is its own, so a host need not write either a second time, and
+/// those are the paths its router answers.
+#[tokio::test]
+async fn the_ingress_names_its_prefix_and_its_metadata_path() {
+    let prefixed = start_with(Some(PREFIX), 8, http_forward_options()).await;
+    let ingress_prefixed = ingress(&prefixed);
+    assert_eq!(ingress_prefixed.path_prefix(), "/tunnel");
+    assert_eq!(
+        ingress_prefixed.protected_resource_metadata_path(),
+        "/.well-known/oauth-protected-resource/tunnel"
+    );
+    let rooted = start_with(None, 8, http_forward_options()).await;
+    let ingress_rooted = ingress(&rooted);
+    assert_eq!(ingress_rooted.path_prefix(), "");
+    assert_eq!(
+        ingress_rooted.protected_resource_metadata_path(),
+        "/.well-known/oauth-protected-resource"
+    );
+    // Both are the router's own mount points, not a second copy of them.
+    for ingress in [ingress_prefixed, ingress_rooted] {
+        let status = |path: String| {
+            let router = ingress.router();
+            async move {
+                router
+                    .oneshot(
+                        Request::builder()
+                            .uri(path)
+                            .body(Body::empty())
+                            .expect("request"),
+                    )
+                    .await
+                    .expect("the router is infallible")
+                    .status()
+            }
+        };
+        assert_eq!(
+            status(format!("{}/livez", ingress.path_prefix())).await,
+            StatusCode::OK
+        );
+        // The metadata route is there, under the path the ingress names.
+        let metadata = ingress
+            .router()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "{}/v1/devices/{}/services/{}/http/mcp",
+                        ingress.protected_resource_metadata_path(),
+                        Uuid::new_v4(),
+                        Uuid::new_v4()
+                    ))
+                    .header("host", HOSTNAME)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("the router is infallible");
+        assert_eq!(metadata.status(), StatusCode::OK);
+    }
+}
+
+/// `RunningRelay::readiness` is the decision `/readyz` answers, from the
+/// running relay (`clock_offset_tests` follows the two through a fault).
+#[tokio::test]
+async fn the_readiness_handle_answers_what_readyz_answers() {
+    let fixture = start(Some(PREFIX), 8).await;
+    let readiness = fixture.running.readiness();
+    let status = ingress(&fixture)
+        .router()
+        .oneshot(
+            Request::builder()
+                .uri("/tunnel/readyz")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("the router is infallible")
+        .status();
+    assert_eq!(status, StatusCode::OK);
+    assert!(readiness.is_ready());
+}
+
 /// A relay serving `http-forward` exports, with one service of `profile`, a
 /// grant for it and a consumer token the relay accepts.
 struct ForwardFixture {

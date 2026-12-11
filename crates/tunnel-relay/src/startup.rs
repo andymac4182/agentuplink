@@ -389,11 +389,10 @@ pub async fn start_cluster(
     if !matches!(&membership_readiness, MembershipReadiness::Ready) {
         membership_handle.cancel();
         let shutdown_result = membership_handle.shutdown().await;
-        return Err(membership_bootstrap_error(
+        return Err(membership_bootstrap_refusal(
             &membership_readiness,
             shutdown_result.as_ref().err(),
-        )
-        .into());
+        ));
     }
     if let Err(error) = publish_membership_pins(&membership, &pins) {
         membership_handle.cancel();
@@ -519,6 +518,34 @@ pub async fn start_cluster(
         beacon_task,
         beacon_guard,
     })
+}
+
+/// The start was refused because the cluster membership bootstrap did not
+/// reach ready.  A typed cause, so a caller can tell this refusal from every
+/// other startup failure by downcasting instead of reading the message: it is
+/// the one a restarted relay meets until the membership authority publishes
+/// its next round, and so the one worth retrying.  Its text is
+/// [`membership_bootstrap_error`]'s, unchanged.
+#[derive(Debug)]
+pub struct MembershipBootstrapUnready(String);
+
+impl std::fmt::Display for MembershipBootstrapUnready {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl Error for MembershipBootstrapUnready {}
+
+/// What [`start_cluster`] fails with when the membership bootstrap did not
+/// reach ready: [`membership_bootstrap_error`]'s text as a
+/// [`MembershipBootstrapUnready`].
+#[must_use]
+pub fn membership_bootstrap_refusal(
+    readiness: &MembershipReadiness,
+    shutdown_error: Option<&MembershipRuntimeError>,
+) -> StartupError {
+    MembershipBootstrapUnready(membership_bootstrap_error(readiness, shutdown_error)).into()
 }
 
 /// The fixed-vocabulary diagnostic for a membership bootstrap that did not
@@ -853,6 +880,31 @@ pub fn parse_jwks(bytes: &[u8]) -> Result<Vec<ApprovedJwk>, StartupError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start refused because membership is not ready is a typed cause a
+    /// caller can downcast to (the addon gives it the stable code
+    /// `MEMBERSHIP_NOT_READY`), and its text is the diagnostic unchanged.
+    #[test]
+    fn a_membership_bootstrap_refusal_is_a_typed_cause_with_the_same_text() {
+        let readiness = MembershipReadiness::Unready(MembershipUnreadyReason::CheckpointExpired);
+        let error = membership_bootstrap_refusal(&readiness, None);
+        assert!(
+            error.downcast_ref::<MembershipBootstrapUnready>().is_some(),
+            "the refusal is not a MembershipBootstrapUnready: {error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            membership_bootstrap_error(&readiness, None)
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with("cluster membership bootstrap did not reach ready: readiness=unready")
+        );
+        // Another startup failure is not one.
+        let other: StartupError = "cluster membership contains no approved peer keys".into();
+        assert!(other.downcast_ref::<MembershipBootstrapUnready>().is_none());
+    }
 
     /// **E1-49.** A peer port another socket holds refuses the start, and
     /// the refusal names the peer listener and its configuration key beside

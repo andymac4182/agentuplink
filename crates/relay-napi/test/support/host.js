@@ -25,12 +25,12 @@ async function startHost(serverOptions = {}, hooks = {}) {
   // `hooks.request` / `hooks.upgrade` stand for a host that does something
   // of its own before (or instead of) handing over; `forward()` hands over.
   const server = http.createServer(serverOptions, (req, res) => {
-    const forward = () => track(relay.handleRequest(req, res))
+    const forward = (options) => track(relay.handleRequest(req, res, options))
     if (hooks.request) hooks.request(req, res, forward)
     else forward()
   })
   server.on('upgrade', (req, socket, head) => {
-    const forward = (leftover = head) => track(relay.handleUpgrade(req, socket, leftover))
+    const forward = (leftover = head, options) => track(relay.handleUpgrade(req, socket, leftover, options))
     if (hooks.upgrade) hooks.upgrade(req, socket, head, forward)
     else forward()
   })

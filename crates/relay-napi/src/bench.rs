@@ -163,6 +163,21 @@ async fn headers(headers: axum::http::HeaderMap) -> String {
     format!("[{}]", names.join(","))
 }
 
+/// The request headers the relay's side received, in order, one
+/// `name: value` line each.
+async fn header_pairs(headers: axum::http::HeaderMap) -> String {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "{}: {}\n",
+                name.as_str(),
+                String::from_utf8_lossy(value.as_bytes())
+            )
+        })
+        .collect()
+}
+
 /// The HTTP version the relay's side was given for the request, as its
 /// `Debug` text (`HTTP/1.1`, `HTTP/2.0`).
 async fn version(request: axum::extract::Request) -> String {
@@ -325,6 +340,7 @@ fn router() -> Router {
         .route("/broken", get(broken))
         .route("/status", get(status))
         .route("/headers", get(headers))
+        .route("/header-pairs", get(header_pairs))
         .route("/version", get(version))
         .route("/host", get(host))
         .route("/hop", get(hop))
@@ -348,12 +364,32 @@ pub struct BenchRelay {
     metrics_mode: MetricsMode,
     /// What `reloadPeerKeys` answers: 0 nothing configured, 1 staged.
     rekey: std::sync::atomic::AtomicU8,
+    /// What `ready` answers while the stand-in runs.
+    ready: std::sync::atomic::AtomicBool,
+    /// What `pathPrefix` answers; the stand-in's routes are at the root.
+    path_prefix: String,
+}
+
+/// Reject as `startRelay` rejects for a start that failed with `kind`:
+/// `"membership"` the relay's own typed membership-bootstrap refusal,
+/// `"catalog"` its typed Redis connection refusal, anything else an untyped
+/// startup failure.  The cause is the relay library's own error value and
+/// the code is derived from it by the function `startRelay` uses.
+#[napi]
+pub async fn bench_start_failure(kind: String) -> Result<()> {
+    use tunnel_relay::{MembershipReadiness, redis_connection::RedisConnectionError, startup};
+    let error: startup::StartupError = match kind.as_str() {
+        "membership" => startup::membership_bootstrap_refusal(&MembershipReadiness::Starting, None),
+        "catalog" => RedisConnectionError::CatalogConnection.into(),
+        _ => "the cluster peer listener could not bind its UDP socket".into(),
+    };
+    Err(crate::start_refused(crate::StartCode::of(&error), &error))
 }
 
 /// `max_requests`: plain requests in flight at once before one more is
 /// refused as at the relay's connection limit; unbounded when absent.
 #[napi]
-pub fn start_bench_relay(max_requests: Option<u32>) -> BenchRelay {
+pub fn start_bench_relay(max_requests: Option<u32>, path_prefix: Option<String>) -> BenchRelay {
     let cancel = CancellationToken::new();
     let failure = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
     let life = Life::watch_over(cancel.clone(), {
@@ -369,6 +405,8 @@ pub fn start_bench_relay(max_requests: Option<u32>) -> BenchRelay {
         metrics: metrics_router(metrics_mode.clone()),
         metrics_mode,
         rekey: std::sync::atomic::AtomicU8::new(0),
+        ready: std::sync::atomic::AtomicBool::new(true),
+        path_prefix: path_prefix.unwrap_or_default(),
         router: router(),
         cancel,
         life,
@@ -505,6 +543,29 @@ impl BenchRelay {
             spki_sha256: "0".repeat(64),
             convergence_hold_seconds: 30,
         })
+    }
+
+    /// As `Relay::ready`: the stand-in's readiness, and never ready once
+    /// stopping.
+    #[napi]
+    pub fn ready(&self) -> bool {
+        !self.life.stopping() && self.ready.load(Ordering::Relaxed)
+    }
+
+    /// What the stand-in's readiness is from now on.
+    #[napi]
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::Relaxed);
+    }
+
+    #[napi]
+    pub fn path_prefix(&self) -> String {
+        self.path_prefix.clone()
+    }
+
+    #[napi]
+    pub fn well_known_path(&self) -> String {
+        format!("/.well-known/oauth-protected-resource{}", self.path_prefix)
     }
 
     #[napi]

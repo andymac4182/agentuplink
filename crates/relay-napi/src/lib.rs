@@ -55,7 +55,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use tunnel_relay::{
-    EmbeddedIngress, EmbeddedServeError, ServeConfig, peer_rekey::ConfiguredPeerRekey, startup,
+    EmbeddedIngress, EmbeddedServeError, ServeConfig, peer_rekey::ConfiguredPeerRekey,
+    redis_connection::RedisConnectionError, startup,
 };
 
 /// Bytes the relay may write toward the host before its writes wait for the
@@ -292,6 +293,8 @@ pub struct Relay {
     /// The relay's private metrics router (`GET /metrics` only): what the
     /// executable serves on `metrics_bind`.  Never routed from a request.
     metrics: axum::Router,
+    /// The relay's readiness decision: what its `/readyz` answers.
+    readiness: tunnel_relay::RelayReadiness,
     /// The staging step for the configured successor peer identity: what
     /// the executable runs on `SIGHUP`.
     rekey: ConfiguredPeerRekey,
@@ -342,22 +345,95 @@ pub(crate) async fn scrape_metrics(router: axum::Router) -> Result<String> {
     Ok(text.into_owned())
 }
 
+/// Why `startRelay` rejected, as a stable code.  The rejection's message is
+/// `CODE: reason`; the package's `index.js` puts the code on the error as
+/// `error.code`, so a host decides what to do without reading the reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartCode {
+    /// The configuration file could not be read, or its document was
+    /// refused.  Nothing was started; retrying changes nothing.
+    Config,
+    /// Redis could not be reached, refused the connection, or holds no
+    /// provisioned catalog for the namespace.
+    Catalog,
+    /// The cluster membership bootstrap did not reach ready.  Normal for up
+    /// to one publication round after a restart: retry.
+    MembershipNotReady,
+    /// Anything else: a file the configuration names is missing or refused,
+    /// the peer port is taken, the authority refused this instance.
+    Failed,
+}
+
+impl StartCode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "CONFIG_ERROR",
+            Self::Catalog => "CATALOG_UNAVAILABLE",
+            Self::MembershipNotReady => "MEMBERSHIP_NOT_READY",
+            Self::Failed => "START_FAILED",
+        }
+    }
+
+    /// The code of a failure of `startup::start_embedded`, from its typed
+    /// cause; never from its text.
+    pub(crate) fn of(error: &startup::StartupError) -> Self {
+        if error
+            .downcast_ref::<startup::MembershipBootstrapUnready>()
+            .is_some()
+        {
+            Self::MembershipNotReady
+        } else if matches!(
+            error.downcast_ref::<RedisConnectionError>(),
+            Some(
+                RedisConnectionError::CatalogConnection
+                    | RedisConnectionError::CatalogConnectionStage(_)
+                    | RedisConnectionError::CatalogConnectionFailed { .. }
+            )
+        ) {
+            Self::Catalog
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+/// A `startRelay` rejection: `CODE: reason`.
+pub(crate) fn start_refused(code: StartCode, reason: impl std::fmt::Display) -> Error {
+    failed(format!("{}: {reason}", code.as_str()))
+}
+
 /// Start a cluster relay with no public listener from a `ServeConfig` file
 /// that has an `[embedded]` table.  Paths in the file are resolved from the
-/// process's working directory, as for the executable.
+/// process's working directory, as for the executable.  Rejects with
+/// `CODE: reason` ([`StartCode`]).
 #[napi]
 pub async fn start_relay(config_path: String) -> Result<Relay> {
     let path = PathBuf::from(config_path);
-    let text = std::fs::read_to_string(&path)
-        .map_err(|error| failed(format!("relay configuration {}: {error}", path.display())))?;
-    let config = ServeConfig::parse(&text).map_err(failed)?;
-    let relay = startup::start_embedded(&config).await.map_err(failed)?;
-    let ingress = relay
-        .running
-        .embedded()
-        .cloned()
-        .ok_or_else(|| failed("the relay started without an embedded ingress"))?;
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        start_refused(
+            StartCode::Config,
+            format!("relay configuration {}: {error}", path.display()),
+        )
+    })?;
+    let config =
+        ServeConfig::parse(&text).map_err(|error| start_refused(StartCode::Config, error))?;
+    if config.embedded.is_none() {
+        return Err(start_refused(
+            StartCode::Config,
+            "an embedded start requires the [embedded] table",
+        ));
+    }
+    let relay = startup::start_embedded(&config)
+        .await
+        .map_err(|error| start_refused(StartCode::of(&error), &error))?;
+    let ingress = relay.running.embedded().cloned().ok_or_else(|| {
+        start_refused(
+            StartCode::Failed,
+            "the relay started without an embedded ingress",
+        )
+    })?;
     let metrics = relay.running.metrics_router();
+    let readiness = relay.running.readiness();
     let rekey = match &config.cluster {
         Some(cluster) => ConfiguredPeerRekey::new(cluster, Arc::clone(&relay.rekey)),
         // `[embedded]` requires `[cluster]`; without one nothing is configured.
@@ -370,6 +446,7 @@ pub async fn start_relay(config_path: String) -> Result<Relay> {
         ingress,
         life,
         metrics,
+        readiness,
         rekey,
     })
 }
@@ -481,6 +558,29 @@ impl Relay {
     #[napi]
     pub async fn stopped(&self) -> Stopped {
         self.life.stopped().await
+    }
+
+    /// Whether the relay's own `GET /readyz` would answer `200` now: the
+    /// same decision, read from the same state, with no request made.
+    /// `false` once the relay is stopping or has stopped.
+    #[napi]
+    pub fn ready(&self) -> bool {
+        !self.life.stopping() && self.readiness.is_ready()
+    }
+
+    /// The path prefix the relay's routes are mounted under
+    /// (`[embedded].path_prefix`); empty when it is mounted at the root.
+    #[napi]
+    pub fn path_prefix(&self) -> String {
+        self.ingress.path_prefix().to_owned()
+    }
+
+    /// The path family outside the prefix that is the relay's: its RFC 9728
+    /// protected-resource metadata, `/.well-known/oauth-protected-resource`
+    /// followed by the prefix.
+    #[napi]
+    pub fn well_known_path(&self) -> String {
+        self.ingress.protected_resource_metadata_path()
     }
 
     /// The relay's metrics in the Prometheus text format: what the

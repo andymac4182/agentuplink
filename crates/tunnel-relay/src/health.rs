@@ -35,6 +35,29 @@ pub(crate) struct ReadinessChecks {
     pub(crate) clock: Option<Arc<ClockOffsetHealth>>,
 }
 
+/// A read-only handle on the one readiness decision of a running relay:
+/// exactly what its `GET /readyz` answers and its admission of public work
+/// reads ([`relay_ready`]).  For a host that embeds the relay and reports
+/// readiness on a route of its own without an HTTP round trip through the
+/// relay's router.  Cloning is cheap; reading consults no network.
+#[derive(Clone)]
+pub struct RelayReadiness {
+    peer: Option<Arc<PeerRuntime>>,
+    checks: ReadinessChecks,
+}
+
+impl RelayReadiness {
+    pub(crate) fn new(peer: Option<Arc<PeerRuntime>>, checks: ReadinessChecks) -> Self {
+        Self { peer, checks }
+    }
+
+    /// Whether the relay's `/readyz` would answer `200` at this instant.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        relay_ready(self.peer.as_ref(), &self.checks)
+    }
+}
+
 const LIVE_STATUS: &str = "live";
 const READY_STATUS: &str = "ready";
 const UNREADY_STATUS: &str = "unready";
