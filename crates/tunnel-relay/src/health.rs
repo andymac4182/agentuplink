@@ -96,7 +96,7 @@ where
 /// (single relay, M6-C67) and the clock offset's (M7-C175), each only when
 /// present.
 pub(crate) fn relay_ready(peer: Option<&Arc<PeerRuntime>>, checks: &ReadinessChecks) -> bool {
-    peer.is_none_or(|runtime| runtime.is_ready())
+    peer.is_none_or(|runtime| runtime.reports_ready())
         && checks
             .authority
             .as_ref()

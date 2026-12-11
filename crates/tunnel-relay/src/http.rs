@@ -3298,12 +3298,17 @@ fn cluster_is_ready(state: &HttpState) -> bool {
 /// Whether public work may be admitted, given this relay's optional peer
 /// runtime.
 ///
-/// Public admission and `/readyz` are deliberately the same single call to
-/// [`PeerRuntime::is_ready`], which reads the transport pin set, membership
-/// readiness and the whole peer readiness state. There is therefore no second
-/// admission fence to raise or lower: readiness and admission withdraw
-/// together and recover together, and no observer can see one without the
-/// other. See `peer_readiness_and_admission_never_disagree`.
+/// Public admission is the single call to [`PeerRuntime::is_ready`], which
+/// reads the transport pin set, membership readiness and the whole peer
+/// readiness state, and `/readyz` is that same call with one further
+/// condition ([`PeerRuntime::reports_ready`], task row E1-43): the installed
+/// route evidence must still cover what signed membership requires. There is
+/// therefore no second admission fence to raise or lower: `/readyz` is never
+/// true while admission refuses, the two withdraw and recover together on
+/// every other path, and they differ only between a trust change and the
+/// refresh pass it starts, when `/readyz` is already unready. See
+/// `peer_readiness_and_admission_never_disagree` and
+/// `readiness_is_withheld_from_a_trust_change_until_the_route_is_proven_again`.
 pub(crate) fn peer_admits_public_work(peer: Option<&Arc<PeerRuntime>>) -> bool {
     peer.is_none_or(|peer| peer.is_ready())
 }

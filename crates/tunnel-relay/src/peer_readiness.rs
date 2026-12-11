@@ -1584,7 +1584,8 @@ impl PeerReadiness {
     /// membership moves on its own task; between the two, `is_ready` alone
     /// answers from evidence the next pass is about to discard, so a relay
     /// read ready and then refused public work at that pass.  Both are judged
-    /// against one sample of the table.
+    /// against one sample of the table.  This is what `/readyz` reports;
+    /// admission stays on `is_ready` (see `PeerRuntime::reports_ready`).
     #[must_use]
     pub fn is_ready_for(&self, targets: &[PeerRouteTarget]) -> bool {
         self.admission_sample().is_some_and(|(listener, table)| {
