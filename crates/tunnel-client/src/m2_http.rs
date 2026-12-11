@@ -1088,9 +1088,31 @@ impl M2Actor {
         let Some(reply) = http.defer_finish(reply) else {
             return Ok(());
         };
-        self.http_emit_fin(stream_id).await?;
-        let _ = reply.send(true);
-        Ok(())
+        match self.http_emit_fin(stream_id).await {
+            Ok(()) => {
+                let _ = reply.send(true);
+                Ok(())
+            }
+            // The full queues refused the FIN: hold it for the tick's retry
+            // instead of ending the session (task row M6-C277).
+            Err(ClientError::QueueLimit) => {
+                match self
+                    .streams
+                    .get_mut(&stream_id)
+                    .and_then(|stream| stream.http.as_mut())
+                {
+                    Some(http) => http.hold_finish(reply),
+                    None => {
+                        let _ = reply.send(false);
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let _ = reply.send(false);
+                Err(error)
+            }
+        }
     }
 
     async fn http_reset(
@@ -1979,6 +2001,47 @@ mod tests {
         saturated.drain().await;
         assert!(matches!(write_rx.try_recv(), Ok(true)));
         assert_eq!(saturated.stream_frames(), vec![(FrameKind::Data, 1, data)]);
+    }
+
+    /// Task row M6-C277: a FIN with no write parked ahead of it that the
+    /// full queues refuse is held and sequenced by a later retry; it does
+    /// not end the session, and no write is accepted behind it.
+    #[tokio::test]
+    async fn m6_c277_a_direct_fin_the_queues_refuse_is_held_and_retried() {
+        let mut saturated = saturated();
+        let (finish, mut finish_rx) = oneshot::channel();
+        let result = saturated
+            .actor
+            .handle_http_request(HttpActorRequest::Finish {
+                stream_id: 1,
+                reply: finish,
+            })
+            .await;
+        assert!(
+            result.is_ok(),
+            "a full output queue is backpressure, not a session fault: {result:?}"
+        );
+        assert!(finish_rx.try_recv().is_err(), "the FIN is not answered yet");
+        assert!(!saturated.actor.streams[&1].output.fin());
+        let (write, mut write_rx) = oneshot::channel();
+        saturated
+            .actor
+            .handle_http_request(HttpActorRequest::Write {
+                stream_id: 1,
+                data: vec![7; 10],
+                reply: write,
+            })
+            .await
+            .expect("a write behind a held FIN is refused, not fatal");
+        assert!(matches!(write_rx.try_recv(), Ok(false)));
+        saturated.drain().await;
+        assert!(matches!(finish_rx.try_recv(), Ok(true)));
+        assert_eq!(
+            saturated.stream_frames(),
+            vec![(FrameKind::Fin, 1, Vec::new())]
+        );
+        saturated.drain().await;
+        assert!(saturated.stream_frames().is_empty(), "the FIN is sent once");
     }
 
     #[test]
