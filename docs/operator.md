@@ -1489,6 +1489,9 @@ workflow and its publication gap.
    A refusal names why (`peer rekey refused: ...`) and changes nothing.
    `SIGHUP` on a relay with no `peer_tls_next_*` configured logs that and
    changes nothing. A relay without `[cluster]` does not handle `SIGHUP`.
+   A relay embedded in a Node server installs no signal handler; its host
+   calls `relay.reloadPeerKeys()`, which runs this same step and returns the
+   digest ([embedding.md](embedding.md#rotating-the-peer-key)).
 
 3. Publish the relay's signed record approving **both** keys. After the hold,
    the relay logs `peer identity switched` and new handshakes in both
@@ -1766,6 +1769,12 @@ that names `metrics_bind`** (unknown field), so remove the key before rolling
 back. That includes the Fly image `main-77bfd28`; the image deployed there
 since 2026-09-27, `main-a8f105d`, contains this change
 ([deploy-fly.md](deploy-fly.md)).
+
+**An embedded relay has no metrics listener.** `metrics_bind` beside
+`[embedded]` is refused at load (`[embedded] opens no listener: remove
+metrics_bind; the host process serves the relay's metrics itself`). The host
+scrapes the same router with `relay.metrics()` and serves the text on a
+private route of its own ([embedding.md](embedding.md#metrics)).
 
 The series, all prefixed `tunnel_relay_`: `build_info{version}`, `ready`
 (what `/readyz` answers), and on a relay without `[cluster]`

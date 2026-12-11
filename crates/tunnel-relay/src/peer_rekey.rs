@@ -192,6 +192,117 @@ impl fmt::Display for PeerRekeyError {
 
 impl std::error::Error for PeerRekeyError {}
 
+/// The operator's staging step for a configured successor identity (task
+/// row M8-C46): read `cluster.peer_tls_next_cert_chain` and
+/// `cluster.peer_tls_next_private_key`, validate them against the local peer
+/// CA and stage them.  One implementation for every trigger: the
+/// executable's `SIGHUP` handler and an embedding host's own call.
+///
+/// It only stages.  The staged identity is served once a signed membership
+/// record has approved its SPKI for the convergence hold, exactly as for
+/// [`PeerRekey::stage_pem`]; nothing here approves, publishes or switches.
+#[derive(Clone)]
+pub struct ConfiguredPeerRekey {
+    next: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    rekey: Arc<PeerRekey>,
+}
+
+/// What [`ConfiguredPeerRekey::stage`] staged: public facts only.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StagedPeerKey {
+    /// The staged identity's SPKI SHA-256, the value the membership
+    /// publisher must approve.
+    pub spki_sha256: String,
+    /// How long a signed record must have approved it before it serves.
+    pub convergence_hold: Duration,
+}
+
+/// Why [`ConfiguredPeerRekey::stage`] staged nothing.  The messages name
+/// configuration keys, an I/O error kind or the rekey refusal; never a path
+/// or key material.
+#[derive(Debug)]
+pub enum ConfiguredPeerRekeyError {
+    /// No `cluster.peer_tls_next_*` identity is configured.
+    NotConfigured,
+    /// `cluster.peer_tls_next_cert_chain` could not be read.
+    ReadCertificateChain(std::io::ErrorKind),
+    /// `cluster.peer_tls_next_private_key` could not be read.
+    ReadPrivateKey(std::io::ErrorKind),
+    /// The identity was read and refused.
+    Refused(PeerRekeyError),
+}
+
+impl fmt::Display for ConfiguredPeerRekeyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotConfigured => formatter
+                .write_str("no cluster.peer_tls_next_* identity is configured, nothing staged"),
+            Self::ReadCertificateChain(kind) => write!(
+                formatter,
+                "cannot read cluster.peer_tls_next_cert_chain ({kind})"
+            ),
+            Self::ReadPrivateKey(kind) => write!(
+                formatter,
+                "cannot read cluster.peer_tls_next_private_key ({kind})"
+            ),
+            Self::Refused(error) => fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for ConfiguredPeerRekeyError {}
+
+impl ConfiguredPeerRekey {
+    /// The staging step for `cluster`'s configured successor, if any, on
+    /// `rekey`.
+    #[must_use]
+    pub fn new(cluster: &ClusterConfig, rekey: Arc<PeerRekey>) -> Self {
+        Self::with_paths(
+            cluster
+                .peer_tls_next_cert_chain
+                .clone()
+                .zip(cluster.peer_tls_next_private_key.clone()),
+            rekey,
+        )
+    }
+
+    /// As [`Self::new`], from the successor's certificate chain and private
+    /// key paths themselves.
+    #[must_use]
+    pub fn with_paths(
+        next: Option<(std::path::PathBuf, std::path::PathBuf)>,
+        rekey: Arc<PeerRekey>,
+    ) -> Self {
+        Self { next, rekey }
+    }
+
+    /// Read, validate and stage the configured successor identity.  The
+    /// files are read at each call, never before, and the private key's
+    /// buffer is cleared afterwards.
+    ///
+    /// # Errors
+    /// Nothing is configured, a file cannot be read, or the rekey refused
+    /// the identity (wrong CA, mismatched key, the key already served, a
+    /// rotation in progress).
+    pub async fn stage(&self) -> Result<StagedPeerKey, ConfiguredPeerRekeyError> {
+        let Some((chain_path, key_path)) = &self.next else {
+            return Err(ConfiguredPeerRekeyError::NotConfigured);
+        };
+        let chain = std::fs::read(chain_path)
+            .map_err(|error| ConfiguredPeerRekeyError::ReadCertificateChain(error.kind()))?;
+        let mut key = std::fs::read(key_path)
+            .map_err(|error| ConfiguredPeerRekeyError::ReadPrivateKey(error.kind()))?;
+        let result = self.rekey.stage_pem(&chain, &key).await;
+        key.fill(0);
+        result
+            .map(|spki_sha256| StagedPeerKey {
+                spki_sha256,
+                convergence_hold: self.rekey.config().convergence_hold,
+            })
+            .map_err(ConfiguredPeerRekeyError::Refused)
+    }
+}
+
 impl From<PeerIdentityError> for PeerRekeyError {
     fn from(error: PeerIdentityError) -> Self {
         Self::Identity(error)

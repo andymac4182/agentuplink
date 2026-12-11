@@ -54,7 +54,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
-use tunnel_relay::{EmbeddedIngress, EmbeddedServeError, ServeConfig, startup};
+use tunnel_relay::{
+    EmbeddedIngress, EmbeddedServeError, ServeConfig, peer_rekey::ConfiguredPeerRekey, startup,
+};
 
 /// Bytes the relay may write toward the host before its writes wait for the
 /// host to take them.  Room for three full tunnel frames: at one frame's
@@ -73,6 +75,11 @@ const BODY_QUEUE_CHUNKS: usize = 8;
 /// Response body chunks delivered to the host and not yet acknowledged
 /// before the relay's body stops being read.
 const BODY_WINDOW_CHUNKS: usize = 2;
+
+/// The most bytes of metrics text one `metrics()` call returns.  The relay's
+/// scrape is bounded by its closed label sets and is far below this; a body
+/// over it is refused rather than handed to the host.
+const MAX_METRICS_BYTES: usize = 1024 * 1024;
 
 /// Halves of upgrade streams still held: the relay's end of each stream and
 /// the task delivering to the host.  Zero when every stream is released.
@@ -282,6 +289,57 @@ impl Life {
 pub struct Relay {
     ingress: EmbeddedIngress,
     life: Life,
+    /// The relay's private metrics router (`GET /metrics` only): what the
+    /// executable serves on `metrics_bind`.  Never routed from a request.
+    metrics: axum::Router,
+    /// The staging step for the configured successor peer identity: what
+    /// the executable runs on `SIGHUP`.
+    rekey: ConfiguredPeerRekey,
+}
+
+/// A successor peer identity that was staged: public facts only.
+#[napi(object)]
+pub struct StagedPeerKey {
+    /// The staged identity's SPKI SHA-256, which the membership publisher
+    /// must approve before the relay serves it.
+    pub spki_sha256: String,
+    /// Seconds a signed membership record must have approved it before the
+    /// relay switches to it.
+    pub convergence_hold_seconds: u32,
+}
+
+/// Scrape `router`, the relay's private metrics router, once: the
+/// Prometheus text its `GET /metrics` answers.  The router itself allows
+/// one scrape at a time and bounds its wait for the relay; the text is
+/// bounded here.
+pub(crate) async fn scrape_metrics(router: axum::Router) -> Result<String> {
+    let request = http::Request::builder()
+        .uri("/metrics")
+        .body(Body::empty())
+        .map_err(failed)?;
+    let response = match router.oneshot(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    let status = response.status();
+    let body = http_body_util::Limited::new(response.into_body(), MAX_METRICS_BYTES)
+        .collect()
+        .await
+        .map_err(|_| {
+            failed(format!(
+                "the relay's metrics could not be read within {MAX_METRICS_BYTES} bytes"
+            ))
+        })?
+        .to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    if status != http::StatusCode::OK {
+        // The router's own reason: a fixed phrase, never relay state.
+        return Err(failed(format!(
+            "the relay's metrics are unavailable: {}",
+            text.trim()
+        )));
+    }
+    Ok(text.into_owned())
 }
 
 /// Start a cluster relay with no public listener from a `ServeConfig` file
@@ -299,10 +357,21 @@ pub async fn start_relay(config_path: String) -> Result<Relay> {
         .embedded()
         .cloned()
         .ok_or_else(|| failed("the relay started without an embedded ingress"))?;
+    let metrics = relay.running.metrics_router();
+    let rekey = match &config.cluster {
+        Some(cluster) => ConfiguredPeerRekey::new(cluster, Arc::clone(&relay.rekey)),
+        // `[embedded]` requires `[cluster]`; without one nothing is configured.
+        None => ConfiguredPeerRekey::with_paths(None, Arc::clone(&relay.rekey)),
+    };
     let life = Life::watch_over(relay.shutdown_token(), move || async move {
         relay.shutdown().await.map_err(|error| error.to_string())
     });
-    Ok(Relay { ingress, life })
+    Ok(Relay {
+        ingress,
+        life,
+        metrics,
+        rekey,
+    })
 }
 
 /// The head of a plain request the host received.
@@ -314,6 +383,20 @@ pub struct RequestHead {
     pub target: String,
     /// `[name, value]` pairs in the order received.
     pub headers: Vec<Vec<String>>,
+    /// The HTTP version the host's server received the request in, as Node
+    /// reports it (`req.httpVersion`): `"2.0"`, `"1.1"` or `"1.0"`.  Absent
+    /// or anything else is HTTP/1.1.  The relay's routes read it: the
+    /// `acp-http-v1` profile admits HTTP/2 consumers only.
+    pub http_version: Option<String>,
+}
+
+/// The version of a plain request, from what the host's server reported.
+fn request_version(reported: Option<&str>) -> http::Version {
+    match reported {
+        Some("2.0") => http::Version::HTTP_2,
+        Some("1.0") => http::Version::HTTP_10,
+        _ => http::Version::HTTP_11,
+    }
 }
 
 /// The relay's answer: the response head and, when the relay had it ready
@@ -399,7 +482,46 @@ impl Relay {
     pub async fn stopped(&self) -> Stopped {
         self.life.stopped().await
     }
+
+    /// The relay's metrics in the Prometheus text format: what the
+    /// executable's private `metrics_bind` listener answers `GET /metrics`
+    /// with, from the same counters.  Aggregates and fixed labels only.
+    /// Rejects while another scrape is running, when the relay does not
+    /// answer in time, and once the relay is stopping or has stopped.
+    #[napi]
+    pub async fn metrics(&self) -> Result<String> {
+        if self.life.stopping() {
+            return Err(failed(STOPPED_MESSAGE));
+        }
+        scrape_metrics(self.metrics.clone()).await
+    }
+
+    /// Read the successor peer identity the configuration names
+    /// (`cluster.peer_tls_next_cert_chain` and `_private_key`), validate it
+    /// and stage it: what the executable does on `SIGHUP`.  Staging serves
+    /// nothing; the relay switches once a signed membership record has
+    /// approved the staged key.  Rejects with the reason when nothing was
+    /// staged.
+    #[napi]
+    pub async fn reload_peer_keys(&self) -> Result<StagedPeerKey> {
+        if self.life.stopping() {
+            return Err(failed(STOPPED_MESSAGE));
+        }
+        let staged = self
+            .rekey
+            .stage()
+            .await
+            .map_err(|error| failed(format!("peer rekey refused: {error}")))?;
+        Ok(StagedPeerKey {
+            spki_sha256: staged.spki_sha256,
+            convergence_hold_seconds: u32::try_from(staged.convergence_hold.as_secs())
+                .unwrap_or(u32::MAX),
+        })
+    }
 }
+
+/// What a call that needs a running relay is refused with afterwards.
+pub(crate) const STOPPED_MESSAGE: &str = "the relay is stopping or has stopped";
 
 /// The answer to a request the relay cannot represent.  Its shape is the
 /// relay's flat error body.
@@ -494,7 +616,8 @@ where
     }
     let mut builder = http::Request::builder()
         .method(head.method.as_str())
-        .uri(head.target.as_str());
+        .uri(head.target.as_str())
+        .version(request_version(head.http_version.as_deref()));
     for pair in &head.headers {
         if let [name, value] = pair.as_slice() {
             builder = builder.header(name.as_str(), value.as_str());

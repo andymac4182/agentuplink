@@ -128,6 +128,44 @@ function headerPairs(rawHeaders, keep) {
 }
 
 /**
+ * The headers of a plain request as the relay is given them.  An HTTP/2
+ * request (Node's `http2` compatibility API) lists its pseudo-headers among
+ * `rawHeaders`: they are not header fields and are left out, and its
+ * `:authority` is what `Host` is in HTTP/1.1, so it is passed as `host`
+ * when the request has none.
+ */
+function requestHeaders(rawHeaders) {
+  const pairs = endToEndHeaders(rawHeaders)
+  if (!pairs.some(([name]) => name.startsWith(':'))) return pairs
+  const fields = pairs.filter(([name]) => !name.startsWith(':'))
+  const authority = pairs.find(([name]) => name === ':authority')
+  if (authority && !fields.some(([name]) => name.toLowerCase() === 'host')) fields.unshift(['host', authority[1]])
+  return fields
+}
+
+/**
+ * Write the relay's response head.  Node's HTTP/1 response takes the flat
+ * `[name, value, ...]` list as it is; its HTTP/2 response takes an object,
+ * with a repeated header's values as an array, and refuses the headers
+ * that describe an HTTP/1 connection (the `Connection: close` of an answer
+ * the addon gives itself), which HTTP/2 does not have.
+ */
+function writeHead(res, head, http2) {
+  if (!http2) {
+    res.writeHead(head.status, head.headers.flat())
+    return
+  }
+  const headers = {}
+  for (const [name, value] of head.headers) {
+    if (HOP_BY_HOP.has(name) || name.startsWith('proxy-')) continue
+    if (headers[name] === undefined) headers[name] = value
+    else if (Array.isArray(headers[name])) headers[name].push(value)
+    else headers[name] = [headers[name], value]
+  }
+  res.writeHead(head.status, headers)
+}
+
+/**
  * Report an exception thrown while the relay's bytes were being written to
  * the host's response or socket: a process warning with code
  * `RELAY_DELIVERY_THREW`, the thrown value as its `cause`.  That one
@@ -155,7 +193,9 @@ class EmbeddedRelay {
   /**
    * Forward one plain request to the relay and write its response.
    * `req.originalUrl` (Express) is used when present, so the relay sees the
-   * path prefix it is configured under.
+   * path prefix it is configured under.  The relay is told the HTTP version
+   * your server received the request in (`req.httpVersion`); a request of
+   * Node's `http2` compatibility API is passed as HTTP/2.
    */
   async handleRequest(req, res) {
     // Nobody to answer: the consumer is gone already.
@@ -169,7 +209,8 @@ class EmbeddedRelay {
     const request = this.relay.request({
       method: req.method,
       target: req.originalUrl || req.url,
-      headers: endToEndHeaders(req.rawHeaders),
+      headers: requestHeaders(req.rawHeaders),
+      httpVersion: req.httpVersion,
     })
     let finished = false
     const abort = () => {
@@ -232,7 +273,7 @@ class EmbeddedRelay {
         request.abort().catch(() => {})
         return
       }
-      res.writeHead(head.status, head.headers.flat())
+      writeHead(res, head, req.httpVersionMajor >= 2)
       if (head.ended) {
         // The whole answer is here: head and body leave in one write.
         finished = true
@@ -403,6 +444,33 @@ class EmbeddedRelay {
    */
   shutdown() {
     return this.relay.shutdown()
+  }
+
+  /**
+   * The relay's metrics in the Prometheus text format (version 0.0.4): the
+   * text `tunnel-relay serve` answers `GET /metrics` with on its private
+   * `metrics_bind` listener, from the same counters.  Aggregates and fixed
+   * labels only; at most 1 MiB.  Serve it on a private route of your own:
+   * it has no authentication and must not be public.  One scrape runs at a
+   * time; rejects while another is running, when the relay does not answer
+   * within 2 s, and once the relay is stopping or has stopped.
+   */
+  metrics() {
+    return this.relay.metrics()
+  }
+
+  /**
+   * Stage the successor peer identity the configuration names
+   * (`cluster.peer_tls_next_cert_chain` and `cluster.peer_tls_next_private_key`):
+   * what `tunnel-relay serve` does on `SIGHUP`.  The files are read at the
+   * call.  Staging serves nothing: the relay switches to the staged key once
+   * a signed membership record has approved it for the convergence hold.
+   * Resolves with the staged key's public digest; rejects with the reason
+   * when nothing was staged.  Call it from an operator's trigger (a signal
+   * handler, an administrative command), never from a public route.
+   */
+  reloadPeerKeys() {
+    return this.relay.reloadPeerKeys()
   }
 
   /**

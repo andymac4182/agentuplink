@@ -27,9 +27,23 @@ device_tls_client_ca = "device-ca.pem"   # the authority device key proofs must 
 [embedded]
 relay_hostnames = ["app.example.com"]    # the public names devices dial; signed into every proof
 path_prefix = "/tunnel"                  # optional: where your server mounts the relay
+# Only if you serve MCP or ACP (http-forward): the request headers your load balancer,
+# tracing and framework add.  See "Headers your infrastructure adds" below.
+drop_request_headers = ["x-forwarded-for", "x-forwarded-proto", "x-request-id", "via", "forwarded", "traceparent", "tracestate"]
 ```
 
-`[embedded]` requires `[cluster]`, refuses `device_tls_cert_chain`, `device_tls_private_key` and the `consumer_tls_*` paths, and `tunnel-relay serve` refuses a file that has it. `tunnel-relay check-serve-config` and `tunnel-relay initialize` accept it. `relay_hostnames` comes from configuration and never from a request's `Host` header.
+`[embedded]` requires `[cluster]`, refuses `device_tls_cert_chain`, `device_tls_private_key`, the `consumer_tls_*` paths and `metrics_bind` (an embedded relay opens no listener; see [Metrics](#metrics)), and `tunnel-relay serve` refuses a file that has it. `tunnel-relay check-serve-config` and `tunnel-relay initialize` accept it. `relay_hostnames` comes from configuration and never from a request's `Host` header.
+
+### Headers your infrastructure adds
+
+An `http-forward` route (MCP, ACP, `computer-v1`) refuses a request that carries a header its profile does not list: `400` with `{"error":{"code":"HTTP_INVALID_HEAD","execution":"not_dispatched","header":"<name>"}}`, naming the first such header ([http-forwarding.md](http-forwarding.md), [mcp.md](mcp.md)). That is deliberate: nothing unlisted reaches a device, and a forwarded-identity header (`x-forwarded-*`, `forwarded`, `via`) can never be made to. Behind a load balancer every request has such headers, so **without configuration every MCP or ACP request through an embedded relay is refused that way**.
+
+`drop_request_headers` is the explicit answer: the names listed are removed from every request, plain or upgrade, before any relay route sees it. It is empty by default, and nothing is dropped that is not listed: a header that is neither listed here nor in the profile is still refused `400`, and the body's `header` field tells you which name to add.
+
+- List what **your own** infrastructure adds, and only that: the load balancer's `x-forwarded-for`, `x-forwarded-proto`, `x-forwarded-port`, `x-forwarded-host`, `forwarded`, `via` and its request identifier (`x-request-id`, `x-amzn-trace-id`, `x-cloud-trace-context`, `cf-ray`, `fly-request-id`), W3C trace context (`traceparent`, `tracestate`, `baggage`), and whatever your framework's middleware sets. A dropped header reaches neither the relay nor the device; the relay never used any of them.
+- At most 32 names, each 1 to 64 bytes of lower-case ASCII letters, digits, `-`, `_` or `.`, none repeated. Names only: there are no patterns or prefixes.
+- **Refused at load** (`check-serve-config` and `EmbeddedRelay.start` both say so): `accept`, `authorization`, `connection`, `cookie`, `expect`, `host`, `keep-alive`, `last-event-id`, `origin`, `te`, `trailer`, `transfer-encoding`, `upgrade`, and any `content-*`, `mcp-*`, `acp-*`, `sec-websocket-*`, `proxy-*`, `tunnel-*` or `x-agent-tunnel-*` name. The relay reads these, a profile forwards them, or their refusal is itself a decision configuration must not undo.
+- **Known limit: a browser is still refused.** `origin` cannot be listed. No `http-forward` endpoint is browser-capable ([mcp.md](mcp.md), M3-11), so a request that carries `Origin` is answered `400 HTTP_INVALID_HEAD` with `"header":"origin"` whatever is configured. If your own proxy adds `Origin` to server-to-server requests, remove it there.
 
 ### Limits
 
@@ -57,6 +71,7 @@ process.on('SIGTERM', async () => { server.close(); await relay.shutdown(); proc
 ```
 
 - **Plain HTTP:** the addon is given the method, target, headers and the body as a stream; the relay's router is called as a service and the response is streamed back with backpressure both ways.
+- **The HTTP version is your server's.** The relay is told the version your server received the request in (`req.httpVersion`). A request from Node's `http2` compatibility API (`http2.createServer` or `createSecureServer` with a request handler) is passed as HTTP/2: its pseudo-headers are not passed as headers, `:authority` is given to the relay as `host` when the request has no `Host`, and the answer is written without HTTP/1 connection headers. **ACP needs this:** the `acp-http-v1` profile admits HTTP/2 consumers only ([acp.md](acp.md)), and the version that counts is the one on the connection into Node, not the one the client spoke to your load balancer. A load balancer that speaks HTTP/1.1 to its backends, or a host on `node:http`, gets `501` with `{"error":{"code":"HTTP_UNSUPPORTED_FEATURE","execution":"not_dispatched"}}` for every ACP request; serve ACP from an `http2` server the balancer reaches over HTTP/2 (h2c or TLS). MCP and every other route accept both versions. Tested with a cleartext `node:http2` server against a stand-in relay (`crates/relay-napi/test/http-version.test.js`) and, for the relay's side of it, in `e1_embedded_ingress.rs`; an ACP exchange end to end through an HTTP/2 host is not tested.
 - **The handlers do not reject for anything a client sends.** `handleRequest` and `handleUpgrade` return promises you need not catch: they settle when the exchange is over, whether it completed, the relay refused it, or the client went away. A request the relay's HTTP types cannot represent (a target, method or header that is not valid) is answered `400`, and one with more than 100 headers `431`, with code `BAD_REQUEST` and `Connection: close` by the addon; the relay never sees it. If the relay fails before answering, the client gets `502`; if it fails after the head was sent, the response is destroyed. Only a programming error (calling a handler with something that is not a request) throws.
 - **Hop-by-hop headers stay on their own connection.** On a plain request, `Connection`, `Keep-Alive`, `Transfer-Encoding`, `Upgrade`, `TE`, `Trailer`, every `Proxy-*` header and any header `Connection` nominates are not forwarded to the relay, and the same headers in the relay's answer are not passed to your consumer: your server's connection with its client is its own. An upgrade is different: its request head is passed as received.
 - **Mount the relay before anything that reads request bodies.** `handleRequest` streams the body from the request you pass. If a body parser (`express.json()` and the like) already read it to its end, there is nothing left to stream: the relay is given an **empty body**, not the parsed one, and answers accordingly. A body read only in part reaches the relay without the part already read. A request destroyed before its body ended is not forwarded; its response is destroyed.
@@ -77,6 +92,52 @@ process.on('SIGTERM', async () => { server.close(); await relay.shutdown(); proc
 - **The peer port.** The only socket an embedded relay binds is the UDP peer listener, `[cluster].peer_bind`. It is bound without address reuse on purpose, so a second process with the same configuration is refused instead of sharing the port. UDP has no `TIME_WAIT`: the port is free the moment the previous process is gone, and a restart right after a crash or a kill binds it. If `EmbeddedRelay.start` rejects with `the cluster peer listener could not bind its UDP socket ([cluster].peer_bind): Address already in use`, another socket holds that port now: the previous process has not exited yet (wait for it; never start the replacement of an instance before the old one is gone, they share a node identity), or an unrelated socket was given the port. The second happens when the peer port lies in the operating system's ephemeral range (Linux 32768 to 60999 by default, macOS and Windows 49152 to 65535): while the relay is down the system may hand the port to any outgoing UDP socket on the host, including another relay's own peer client. Choose a peer port below that range. (This is what task row E1-49 was: the local gate takes its peer ports from the ephemeral range and lost one to another process between a kill and the restart.)
 - **Restarts:** `EmbeddedRelay.start` rejects with `cluster membership bootstrap did not reach ready` while membership is not ready. That is normal for up to about 20 s after a restart: a relay keeps the membership version it had accepted fenced and is ready again only when the membership authority publishes its next round ([cluster.md](cluster.md), [authority.md](authority.md)). Retry the start, or let your process manager restart the process; do not route traffic to the instance until it resolves.
 - **Discovery at the origin root:** RFC 9728 fixes the metadata for a resource `/tunnel/v1/…/http/…` at `/.well-known/oauth-protected-resource/tunnel/v1/…/http/…`, which is outside the prefix. The relay answers that path when you hand it over, names the resource with the prefix, and its `401` challenge points there. Hand over only that path; every other root path stays yours. Set `http_forward.public_url` to your public origin when the `Host` header your server sees is not the public one.
+
+### Metrics
+
+An embedded relay opens no metrics listener: `metrics_bind` is `tunnel-relay serve`'s, and a configuration that has it beside `[embedded]` is refused at load. Your server serves the scrape instead:
+
+```js
+// A listener of its own on a private address; never a route of the public server.
+const internal = http.createServer(async (req, res) => {
+  if (req.method !== 'GET' || req.url !== '/metrics') return res.writeHead(404).end()
+  try {
+    const text = await relay.metrics()
+    res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8' }).end(text)
+  } catch {
+    res.writeHead(503, { 'retry-after': '1' }).end()
+  }
+})
+internal.listen(9464, '127.0.0.1')
+```
+
+- `relay.metrics()` resolves with the Prometheus text (format 0.0.4) the executable's private listener answers `GET /metrics` with: the same router, the same counters, the series [operator.md section 5](operator.md#5-metrics-logs-and-audit-retention) lists. Aggregates and fixed labels only: no tenant, device, session, subject, token, path or payload.
+- **It must not be public.** The text has no authentication of its own and describes the deployment (versions, readiness causes, refusal counts). Serve it on a loopback or private address, or behind your own operator authentication, as `metrics_bind` is restricted to for the executable. The relay's public routes never answer it: `/metrics` under the prefix is `404`.
+- One scrape runs at a time. `metrics()` rejects with `the relay's metrics are unavailable: scrape in progress` while another is running, with `... relay snapshot unavailable` when the relay does not answer within 2 s, and with `the relay is stopping or has stopped` afterwards; answer your scraper `503`. The text is refused, not truncated, above 1 MiB; the relay's is bounded by its closed label sets.
+- Each instance reports its own process. There is no cluster-wide scrape: scrape every instance.
+- The addon's own carrying (requests in flight, upgrade streams held, refusals it answered itself) has no series; `CONNECTION_LIMIT` refusals are logged by the addon at `warn` as above.
+
+### Rotating the peer key
+
+A live peer-key rotation is the one [operator.md section 3.4](operator.md) describes: configure `cluster.peer_tls_next_cert_chain` and `cluster.peer_tls_next_private_key`, provision the two files, stage them, then publish the signed membership record that approves both keys. `tunnel-relay serve` stages on `SIGHUP`. An embedded relay installs no signal handler in your process; you trigger the same step:
+
+```js
+process.on('SIGHUP', async () => {
+  try {
+    const { spkiSha256, convergenceHoldSeconds } = await relay.reloadPeerKeys()
+    console.error(`peer identity staged: ${spkiSha256}; serves once approved for ${convergenceHoldSeconds}s`)
+  } catch (error) {
+    console.error(error.message)        // "peer rekey refused: ..."; nothing changed
+  }
+})
+```
+
+- `relay.reloadPeerKeys()` reads the two configured files at the call, validates them as the executable does and stages them. It is the same library step as the executable's handler. It resolves with the successor's public SPKI digest, which is the value the membership publisher must approve.
+- **Staging serves nothing.** The relay switches to the staged key only after a signed membership record has approved it continuously for the convergence hold ([cluster.md](cluster.md)); the method cannot approve a key, and it never writes one anywhere.
+- It rejects, and changes nothing, with `peer rekey refused: no cluster.peer_tls_next_* identity is configured, nothing staged`, `... cannot read cluster.peer_tls_next_cert_chain (<kind>)` (or `_private_key`), the relay's refusal of the identity (wrong CA, another node's certificate, a key that does not match, the key already served, a retired key, `a peer-key rotation is already in progress (phase ...)`), or `the relay is stopping or has stopped`.
+- **Call it from an operator's trigger only** (a signal, an administrative command you authenticate): never from a public route. Anyone who can call it can make the relay read those two files and start a rotation the publisher has to follow.
+- **Known limit: the paths are the ones read at start.** The method reads the `peer_tls_next_*` paths from the configuration the relay started with; it does not re-read the configuration file. After a rotation, a restarted relay serves whatever `peer_tls_cert_chain` names, so move the new files into place before the next restart (operator.md section 3.4, task row M8-C48).
+- Tested in the relay library (`m7_readiness`, `the_configured_successor_is_read_and_staged_on_request_only`) and, for what the wrapper hands back, against a stand-in. A rotation triggered through the addon on a real cluster is not tested; the executable's is (`m8_relay_rekey_process`).
 
 ### Consumer authentication
 

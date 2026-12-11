@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Http2ServerRequest, Http2ServerResponse } from 'node:http2'
 import type { Duplex } from 'node:stream'
 
 /** How a relay stopped. */
@@ -7,6 +8,14 @@ export type Stopped =
   | { reason: 'shutdown'; error?: string }
   /** The relay stopped itself because one of its tasks failed. */
   | { reason: 'failed'; error: string }
+
+/** A successor peer identity that was staged: public facts only. */
+export interface StagedPeerKey {
+  /** The staged identity's SPKI SHA-256, which the membership publisher must approve. */
+  spkiSha256: string
+  /** Seconds a signed membership record must have approved it before the relay switches to it. */
+  convergenceHoldSeconds: number
+}
 
 /**
  * A cluster relay with no public listener, served by this process.
@@ -35,8 +44,13 @@ export class EmbeddedRelay {
    * Call it before anything reads the request body: a body already read to
    * its end is forwarded as empty.  Hop-by-hop headers are not forwarded in
    * either direction.
+   *
+   * The relay is told the HTTP version the request arrived in
+   * (`req.httpVersion`).  A request of Node's `http2` compatibility API is
+   * passed as HTTP/2, which the `acp-http-v1` profile requires: over
+   * HTTP/1.1 an ACP request is answered `501 HTTP_UNSUPPORTED_FEATURE`.
    */
-  handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void>
+  handleRequest(req: IncomingMessage | Http2ServerRequest, res: ServerResponse | Http2ServerResponse): Promise<void>
   /**
    * Hand an `upgrade` event to the relay.  One request is served per socket.
    *
@@ -55,6 +69,31 @@ export class EmbeddedRelay {
    * still in flight when the relay has stopped is cut.
    */
   shutdown(): Promise<void>
+  /**
+   * The relay's metrics in the Prometheus text format (version 0.0.4): what
+   * `tunnel-relay serve` answers `GET /metrics` with on its private
+   * `metrics_bind` listener, from the same counters.  Aggregates and fixed
+   * labels only; at most 1 MiB.
+   *
+   * It has no authentication: serve it on a private route of your own and
+   * never on a public one.  One scrape runs at a time.  Rejects while
+   * another scrape is running, when the relay does not answer within 2 s,
+   * and once the relay is stopping or has stopped.
+   */
+  metrics(): Promise<string>
+  /**
+   * Stage the successor peer identity the configuration names
+   * (`cluster.peer_tls_next_cert_chain`, `cluster.peer_tls_next_private_key`):
+   * what `tunnel-relay serve` does on `SIGHUP`.  The files are read at the
+   * call.  Staging serves nothing: the relay switches once a signed
+   * membership record has approved the staged key for the convergence hold.
+   *
+   * Rejects with the reason when nothing was staged (nothing configured, a
+   * file that cannot be read, an identity that is refused, a rotation
+   * already in progress, a stopped relay).  Call it from an operator's
+   * trigger, never from a public route.
+   */
+  reloadPeerKeys(): Promise<StagedPeerKey>
   /**
    * Resolves when the relay has stopped, for any reason; never rejects.  A
    * relay that stopped itself does not come back: exit and start a new one.

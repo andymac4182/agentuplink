@@ -19,7 +19,7 @@ use tunnel_catalog::{CatalogConnectionFailure, RedisCatalog, SharedCatalog};
 use tunnel_core::RelayConfig;
 use tunnel_relay::{
     MembershipVersionStateIdentity, MembershipVersionStateStore, RelayOptions, ServeConfig,
-    peer_rekey::PeerRekey,
+    peer_rekey::{ConfiguredPeerRekey, ConfiguredPeerRekeyError, PeerRekey},
     recovery::{
         QuiescenceAcknowledgement, RecoverRequest, RecoveryApprovalVersionStore,
         RecoveryFenceIdentity, RecoveryWorkflowConfig,
@@ -467,11 +467,12 @@ fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
     if let Some(embedded) = &config.embedded {
         // An embedded relay has no listener of its own to name.
         println!(
-            "Relay embedded configuration is valid: relay_hostnames={} path_prefix={} cluster=configured recovery={}. \
+            "Relay embedded configuration is valid: relay_hostnames={} path_prefix={} drop_request_headers={} cluster=configured recovery={}. \
              It is for a relay embedded in a host process; `serve` does not run it. \
              This command validated the configuration document only; it opened no socket, contacted no Redis authority, and read no credential material.",
             embedded.relay_hostnames.len(),
             embedded.path_prefix.as_deref().unwrap_or("/"),
+            embedded.drop_request_headers.len(),
             if config.recovery.is_some() {
                 "configured"
             } else {
@@ -1041,8 +1042,7 @@ async fn restart_continuity_loop(catalog: RedisCatalog, interval: Duration) {
 struct RekeyTrigger {
     #[cfg(unix)]
     hangup: tokio::signal::unix::Signal,
-    next: Option<(PathBuf, PathBuf)>,
-    rekey: Arc<PeerRekey>,
+    staging: ConfiguredPeerRekey,
 }
 
 impl RekeyTrigger {
@@ -1050,15 +1050,10 @@ impl RekeyTrigger {
         cluster: &tunnel_relay::ClusterConfig,
         rekey: Arc<PeerRekey>,
     ) -> Result<Self, Box<dyn Error>> {
-        let next = cluster
-            .peer_tls_next_cert_chain
-            .clone()
-            .zip(cluster.peer_tls_next_private_key.clone());
         Ok(Self {
             #[cfg(unix)]
             hangup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?,
-            next,
-            rekey,
+            staging: ConfiguredPeerRekey::new(cluster, rekey),
         })
     }
 
@@ -1074,41 +1069,18 @@ impl RekeyTrigger {
         std::future::pending::<()>().await;
     }
 
-    /// Read, validate and stage the configured successor identity.  Prints
-    /// only public facts: the phase and SPKI digests.
+    /// Read, validate and stage the configured successor identity
+    /// ([`ConfiguredPeerRekey::stage`], which an embedding host calls too).
+    /// Prints only public facts: the phase and SPKI digests.
     async fn stage(&self) {
-        let Some((chain_path, key_path)) = &self.next else {
-            eprintln!(
+        match self.staging.stage().await {
+            Ok(staged) => eprintln!(
+                "tunnel-relay: peer identity staged: staged_spki_sha256={}; it serves once a signed membership record approves it for {}s",
+                staged.spki_sha256,
+                staged.convergence_hold.as_secs()
+            ),
+            Err(ConfiguredPeerRekeyError::NotConfigured) => eprintln!(
                 "tunnel-relay: SIGHUP received; no cluster.peer_tls_next_* identity is configured, nothing staged"
-            );
-            return;
-        };
-        let chain = match fs::read(chain_path) {
-            Ok(chain) => chain,
-            Err(error) => {
-                eprintln!(
-                    "tunnel-relay: peer rekey refused: cannot read cluster.peer_tls_next_cert_chain ({})",
-                    error.kind()
-                );
-                return;
-            }
-        };
-        let mut key = match fs::read(key_path) {
-            Ok(key) => key,
-            Err(error) => {
-                eprintln!(
-                    "tunnel-relay: peer rekey refused: cannot read cluster.peer_tls_next_private_key ({})",
-                    error.kind()
-                );
-                return;
-            }
-        };
-        let result = self.rekey.stage_pem(&chain, &key).await;
-        key.fill(0);
-        match result {
-            Ok(spki) => eprintln!(
-                "tunnel-relay: peer identity staged: staged_spki_sha256={spki}; it serves once a signed membership record approves it for {}s",
-                self.rekey.config().convergence_hold.as_secs()
             ),
             Err(error) => eprintln!("tunnel-relay: peer rekey refused: {error}"),
         }

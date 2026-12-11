@@ -1019,6 +1019,88 @@ mod rekey {
         )
     }
 
+    /// The staging step every trigger shares (the executable's `SIGHUP`
+    /// handler, an embedding host's `reloadPeerKeys()`): it reads the
+    /// configured successor files at the call, stages them, and says why
+    /// when it staged nothing, naming configuration keys and never a path.
+    #[tokio::test(start_paused = true)]
+    async fn the_configured_successor_is_read_and_staged_on_request_only() {
+        use tunnel_relay::peer_rekey::{ConfiguredPeerRekey, ConfiguredPeerRekeyError};
+
+        let pki = Pki::new();
+        let current = pki.peer(NODE_ID);
+        let next = pki.peer(NODE_ID);
+        let other = pki.peer(NODE_ID);
+        let fixture = RuntimeFixture::new_with_local_spki(true, &current.spki);
+        fixture
+            .source
+            .replace(vec![record(&fixture, 1, &[&current.spki], &[])])
+            .await;
+        fixture.runtime.bootstrap().await.expect("ready");
+        let rekey = machine(&fixture, &pki, &current);
+
+        // Nothing configured: nothing staged, and it says so.
+        let unconfigured = ConfiguredPeerRekey::with_paths(None, Arc::clone(&rekey));
+        let error = unconfigured.stage().await.expect_err("nothing to stage");
+        assert!(matches!(error, ConfiguredPeerRekeyError::NotConfigured));
+        assert_eq!(
+            error.to_string(),
+            "no cluster.peer_tls_next_* identity is configured, nothing staged"
+        );
+
+        let directory = std::env::temp_dir().join(format!("e1-rekey-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("directory");
+        let chain_path = directory.join("next-chain.pem");
+        let key_path = directory.join("next-key.pem");
+        let staging = ConfiguredPeerRekey::with_paths(
+            Some((chain_path.clone(), key_path.clone())),
+            Arc::clone(&rekey),
+        );
+
+        // Configured, but the files are not there yet: constructing the
+        // step read nothing, and the refusal names the key, not the path.
+        let error = staging.stage().await.expect_err("no chain file");
+        assert!(matches!(
+            error,
+            ConfiguredPeerRekeyError::ReadCertificateChain(std::io::ErrorKind::NotFound)
+        ));
+        assert!(
+            error
+                .to_string()
+                .starts_with("cannot read cluster.peer_tls_next_cert_chain ("),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("e1-rekey-"), "{error}");
+        std::fs::write(&chain_path, next.chain.as_bytes()).expect("chain");
+        let error = staging.stage().await.expect_err("no key file");
+        assert!(matches!(
+            error,
+            ConfiguredPeerRekeyError::ReadPrivateKey(std::io::ErrorKind::NotFound)
+        ));
+        assert_eq!(rekey.tick().await.phase, PeerRekeyPhase::Stable);
+
+        // A key that does not match the chain is refused by the rekey.
+        std::fs::write(&key_path, other.key.as_bytes()).expect("mismatched key");
+        let error = staging.stage().await.expect_err("mismatched key");
+        assert!(matches!(error, ConfiguredPeerRekeyError::Refused(_)));
+        assert_eq!(rekey.tick().await.phase, PeerRekeyPhase::Stable);
+
+        // The files as provisioned: staged, with the public facts, and not
+        // served until a signed record approves it.
+        std::fs::write(&key_path, next.key.as_bytes()).expect("key");
+        let staged = staging.stage().await.expect("staged");
+        assert_eq!(staged.spki_sha256, next.spki);
+        assert_eq!(staged.convergence_hold, HOLD);
+        let snapshot = rekey.tick().await;
+        assert_eq!(snapshot.phase, PeerRekeyPhase::Staged);
+        assert_eq!(snapshot.serving_spki, current.spki);
+
+        // A second request while one is staged is refused as in progress.
+        let error = staging.stage().await.expect_err("already staged");
+        assert!(matches!(error, ConfiguredPeerRekeyError::Refused(_)));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn m8c45_stage_waits_for_a_continuous_approval_then_switches_and_retires_on_withdrawal() {
         let pki = Pki::new();
