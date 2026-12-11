@@ -19,7 +19,7 @@ The shipped `index.js` loads only the library beside it, so `test/support/addon.
 
 ## Tests
 
-`crates/relay-napi/test/` holds the addon's behaviour tests against the same stand-in relay (early answers, client input that cannot be represented, refusals, a relay that stops, release of the native side, echoed bodies):
+`crates/relay-napi/test/` holds the addon's behaviour tests against the same stand-in relay (early answers, client input that cannot be represented, refusals, a relay that stops, release of the native side, echoed bodies, a request received over HTTP/2, the metrics scrape, the peer-key staging call's answers):
 
 ```sh
 cd crates/relay-napi

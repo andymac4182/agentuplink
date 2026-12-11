@@ -31,8 +31,8 @@ use tokio_util::sync::CancellationToken;
 use tunnel_transport::ListenerTimeouts;
 
 use crate::{
-    Life, Refusal, RelayRequest, RelayStream, RequestHead, Stopped, open_request, open_stream,
-    refused_request, refused_stream,
+    Life, Refusal, RelayRequest, RelayStream, RequestHead, STOPPED_MESSAGE, StagedPeerKey, Stopped,
+    open_request, open_stream, refused_request, refused_stream, scrape_metrics,
 };
 
 /// The largest tunnel frame: what a device data socket carries per message.
@@ -163,6 +163,55 @@ async fn headers(headers: axum::http::HeaderMap) -> String {
     format!("[{}]", names.join(","))
 }
 
+/// The HTTP version the relay's side was given for the request, as its
+/// `Debug` text (`HTTP/1.1`, `HTTP/2.0`).
+async fn version(request: axum::extract::Request) -> String {
+    format!("{:?}", request.version())
+}
+
+/// The request's `host` header as the relay's side received it.
+async fn host(headers: axum::http::HeaderMap) -> String {
+    headers
+        .get("host")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// What the stand-in's metrics router answers a scrape with.
+#[derive(Clone)]
+struct MetricsMode(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+/// Stands for the relay's private metrics router: `GET /metrics` only.
+/// Mode 0 answers a small scrape; 1 answers as a relay with a scrape already
+/// running; 2 answers more text than the addon hands to the host.
+fn metrics_router(mode: MetricsMode) -> Router {
+    Router::new().route(
+        "/metrics",
+        get(move || {
+            let mode = mode.0.load(Ordering::Relaxed);
+            async move {
+                match mode {
+                    0 => Response::builder()
+                        .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
+                        .body(Body::from(
+                            "# TYPE bench_relay_ready gauge\nbench_relay_ready 1\n",
+                        ))
+                        .unwrap_or_default(),
+                    1 => Response::builder()
+                        .status(503)
+                        .body(Body::from("scrape in progress\n"))
+                        .unwrap_or_default(),
+                    _ => Response::new(Body::from_stream(
+                        chunks(2 * 1024 * 1024, SOURCE_CHUNK_BYTES)
+                            .map(Ok::<_, std::convert::Infallible>),
+                    )),
+                }
+            }
+        }),
+    )
+}
+
 /// An answer carrying hop-by-hop headers a relay should never send through
 /// the host, and one end-to-end header.
 async fn hop() -> Response {
@@ -276,6 +325,8 @@ fn router() -> Router {
         .route("/broken", get(broken))
         .route("/status", get(status))
         .route("/headers", get(headers))
+        .route("/version", get(version))
+        .route("/host", get(host))
         .route("/hop", get(hop))
 }
 
@@ -292,6 +343,11 @@ pub struct BenchRelay {
     failure: std::sync::Arc<std::sync::OnceLock<String>>,
     /// Stands for the relay's connection permits, for plain requests.
     requests: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Stands for the relay's private metrics router; never in `router`.
+    metrics: Router,
+    metrics_mode: MetricsMode,
+    /// What `reloadPeerKeys` answers: 0 nothing configured, 1 staged.
+    rekey: std::sync::atomic::AtomicU8,
 }
 
 /// `max_requests`: plain requests in flight at once before one more is
@@ -308,7 +364,11 @@ pub fn start_bench_relay(max_requests: Option<u32>) -> BenchRelay {
             failure.get().cloned().map_or(Ok(()), Err)
         }
     });
+    let metrics_mode = MetricsMode(std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)));
     BenchRelay {
+        metrics: metrics_router(metrics_mode.clone()),
+        metrics_mode,
+        rekey: std::sync::atomic::AtomicU8::new(0),
         router: router(),
         cancel,
         life,
@@ -404,6 +464,52 @@ impl BenchRelay {
     pub fn stop_itself(&self, reason: String) {
         let _ = self.failure.set(reason);
         self.cancel.cancel();
+    }
+
+    /// As `Relay::metrics`, through the same scrape, of the stand-in's
+    /// metrics router.
+    #[napi]
+    pub async fn metrics(&self) -> Result<String> {
+        if self.life.stopping() {
+            return Err(crate::failed(STOPPED_MESSAGE));
+        }
+        scrape_metrics(self.metrics.clone()).await
+    }
+
+    /// What the stand-in's metrics router answers from now on: `"busy"` as
+    /// with a scrape already running, `"oversized"` more text than the
+    /// addon returns, anything else a small scrape.
+    #[napi]
+    pub fn metrics_answer(&self, kind: String) {
+        let mode = match kind.as_str() {
+            "busy" => 1,
+            "oversized" => 2,
+            _ => 0,
+        };
+        self.metrics_mode.0.store(mode, Ordering::Relaxed);
+    }
+
+    /// Stands for `Relay::reload_peer_keys`: the same answers, without a
+    /// peer identity.  `configure_successor` makes the next call stage.
+    #[napi]
+    pub async fn reload_peer_keys(&self) -> Result<StagedPeerKey> {
+        if self.life.stopping() {
+            return Err(crate::failed(STOPPED_MESSAGE));
+        }
+        if self.rekey.load(Ordering::Relaxed) == 0 {
+            return Err(crate::failed(
+                "peer rekey refused: no cluster.peer_tls_next_* identity is configured, nothing staged",
+            ));
+        }
+        Ok(StagedPeerKey {
+            spki_sha256: "0".repeat(64),
+            convergence_hold_seconds: 30,
+        })
+    }
+
+    #[napi]
+    pub fn configure_successor(&self) {
+        self.rekey.store(1, Ordering::Relaxed);
     }
 
     #[napi]
