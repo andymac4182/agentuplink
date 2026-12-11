@@ -347,7 +347,7 @@ The sample listens before the relay has started, so that `/healthz` answers at o
 | `CONFIG_ERROR` | The configuration file cannot be read, is refused, or has no `[embedded]` table | Fix the file; `tunnel-relay check-serve-config` gives the same verdict |
 | `START_FAILED` | Anything else, for example the peer port in use | Read the reason |
 
-The codes are derived from the relay's typed error values, not from its text. `CONFIG_ERROR` is tested against the real start, the other three against the relay library's own error values through the wrapper (`crates/relay-napi/test/start-codes.test.js`); `MEMBERSHIP_NOT_READY` from a real cluster is what the samples gate's retry loop depends on, and it did not occur in the runs recorded for this guide.
+The codes are derived from the relay's typed error values, not from its text. `CONFIG_ERROR` is tested against the real start, the other three against the relay library's own error values through the wrapper (`crates/relay-napi/test/start-codes.test.js`); **A `MEMBERSHIP_NOT_READY` rejection from a real cluster was not observed in any run made for this guide**: the hosts of the samples gate and of the embedded gate (E1-10) retry on it, both gates pass, and neither records whether the refusal occurred.
 
 What the running relay tells you about itself:
 
@@ -543,7 +543,7 @@ A member that is in the inventory and **has never been started** is excused the 
 
 ### 4.5 Restarts, and what the other instances do meanwhile
 
-`EmbeddedRelay.start` rejects with `code` `MEMBERSHIP_NOT_READY` (message `MEMBERSHIP_NOT_READY: cluster membership bootstrap did not reach ready: readiness=... reason=... category=...`) while membership is not ready. A relay keeps the membership version it had already accepted fenced, and the authority publishes a new round every 20 s, so a restarted instance can be refused until the next round. Retry the start as in section 3.4, or let your process manager restart the process. Do not route traffic to the instance until `start` has resolved and `relay.ready()` is `true`. The repository's embedded gate (E1-10) restarts instances and relies on that retry. In the by-hand run of section 12 a restart 17 s after an ordered shutdown started without a refusal, so do not expect the refusal on every restart either.
+`EmbeddedRelay.start` rejects with `code` `MEMBERSHIP_NOT_READY` (message `MEMBERSHIP_NOT_READY: cluster membership bootstrap did not reach ready: readiness=... reason=... category=...`) while membership is not ready. A relay keeps the membership version it had already accepted fenced, and the authority publishes a new round every 20 s, so a restarted instance can be refused until the next round. Retry the start as in section 3.4, or let your process manager restart the process. Do not route traffic to the instance until `start` has resolved and `relay.ready()` is `true`. The repository's embedded gate (E1-10) restarts instances with that retry in its host and does not record whether the refusal occurred. In the by-hand run of section 12 a restart 17 s after an ordered shutdown started without a refusal, so do not expect it on every restart.
 
 What the other instances do while one is away:
 
