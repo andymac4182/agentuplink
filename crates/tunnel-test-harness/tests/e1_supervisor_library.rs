@@ -108,6 +108,7 @@ async fn deploy(hostnames: &[&str]) -> Deployment {
             .expect("key proof configuration"),
             path_prefix: Some(PREFIX.to_owned()),
             max_connections: 64,
+            drop_request_headers: Vec::new(),
         },
     )
     .await

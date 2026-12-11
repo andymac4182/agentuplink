@@ -32,8 +32,9 @@ use tokio_tungstenite::{
 };
 use tower::ServiceExt;
 use tunnel_catalog::{
-    ApprovedJwk, Catalog, CatalogFixture, CredentialRecord, FixtureDevice, MembershipRecord,
-    MembershipRole, MemoryCatalog, OidcConfig, OidcVerifier, TenantRecord, UserRecord,
+    ApprovedJwk, Catalog, CatalogFixture, CredentialRecord, FixtureDevice, GrantSpec,
+    MembershipRecord, MembershipRole, MemoryCatalog, OidcConfig, OidcVerifier, PermissionSet,
+    PrincipalIdentity, ServiceSpec, TenantRecord, UserRecord,
 };
 use tunnel_protocol::{
     ControlMessage, Hello, decode_control,
@@ -212,6 +213,7 @@ async fn start_with(
             device_key_proof,
             path_prefix: path_prefix.map(str::to_owned),
             max_connections,
+            drop_request_headers: Vec::new(),
         },
     )
     .await
@@ -406,6 +408,428 @@ async fn plain_requests_reach_the_router_as_a_service() {
     // Outside the prefix nothing is the relay's.
     assert_eq!(status("/livez").await, StatusCode::NOT_FOUND);
     assert_eq!(status("/v1/devices").await, StatusCode::NOT_FOUND);
+}
+
+/// A relay serving `http-forward` exports, with one service of `profile`, a
+/// grant for it and a consumer token the relay accepts.
+struct ForwardFixture {
+    fixture: Fixture,
+    token: String,
+    /// The export's public path under the prefix, without the export's own
+    /// path (`/mcp`, `/acp`).
+    route: String,
+}
+
+const FORWARD_ISSUER: &str = "https://issuer.example";
+const FORWARD_AUDIENCE: &str = "audience";
+const FORWARD_SUBJECT: &str = "e1-forward-consumer";
+
+#[derive(serde::Serialize)]
+struct ForwardClaims {
+    iss: &'static str,
+    sub: &'static str,
+    aud: &'static str,
+    exp: i64,
+    scope: &'static str,
+}
+
+async fn start_http_forward(profile: &str, drop_request_headers: &[&str]) -> ForwardFixture {
+    let signing = KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("OIDC signing key");
+    let jwk = ApprovedJwk::from_ed25519_der("e1-forward", signing.public_key_raw())
+        .expect("OIDC verification key");
+    let config = OidcConfig::new(FORWARD_ISSUER, [FORWARD_AUDIENCE.to_owned()], vec![jwk])
+        .expect("OIDC config");
+    let verifier = Arc::new(OidcVerifier::new(config).expect("verifier"));
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+    header.kid = Some("e1-forward".to_owned());
+    let token = jsonwebtoken::encode(
+        &header,
+        &ForwardClaims {
+            iss: FORWARD_ISSUER,
+            sub: FORWARD_SUBJECT,
+            aud: FORWARD_AUDIENCE,
+            exp: Utc::now().timestamp() + 60,
+            scope: tunnel_relay::HTTP_FORWARD_OPERATION,
+        },
+        &jsonwebtoken::EncodingKey::from_ed_der(signing.serialized_der()),
+    )
+    .expect("consumer token");
+
+    let (device, device_key_proof) = device_and_proof_config();
+    let service_id = Uuid::new_v4();
+    let now = Utc::now();
+    let catalog = Arc::new(MemoryCatalog::new());
+    catalog
+        .seed_fixture(&CatalogFixture {
+            tenants: vec![TenantRecord {
+                tenant_id: tenant_id(),
+                display_name: "E1 forward tenant".to_owned(),
+                active: true,
+            }],
+            users: vec![UserRecord {
+                user_id: user_id(),
+                display_name: "E1 forward owner".to_owned(),
+            }],
+            identities: vec![PrincipalIdentity {
+                issuer: FORWARD_ISSUER.to_owned(),
+                subject: FORWARD_SUBJECT.to_owned(),
+                user_id: user_id(),
+            }],
+            memberships: vec![MembershipRecord {
+                tenant_id: tenant_id(),
+                user_id: user_id(),
+                role: MembershipRole::Member,
+                active: true,
+            }],
+            devices: vec![FixtureDevice {
+                tenant_id: tenant_id(),
+                device_id: device.device_id,
+                owner_user_id: user_id(),
+                display_name: "E1 forward device".to_owned(),
+                active: true,
+                last_seen_at: Some(now),
+            }],
+            services: vec![ServiceSpec {
+                tenant_id: tenant_id(),
+                device_id: device.device_id,
+                service_id,
+                service_type: tunnel_relay::HTTP_FORWARD_SERVICE_TYPE.to_owned(),
+                display_name: "E1 forward export".to_owned(),
+                capabilities: serde_json::json!({
+                    tunnel_relay::HTTP_FORWARD_PROFILE_CAPABILITY: profile,
+                }),
+                version: 1,
+                active: true,
+            }],
+            grants: vec![GrantSpec {
+                tenant_id: tenant_id(),
+                principal_id: user_id(),
+                device_id: device.device_id,
+                service_id,
+                permissions: PermissionSet {
+                    operations: std::collections::BTreeSet::from([
+                        tunnel_relay::HTTP_FORWARD_OPERATION.to_owned(),
+                    ]),
+                },
+                constraints: serde_json::json!({}),
+                expires_at: Some(now + ChronoDuration::minutes(5)),
+                active: true,
+            }],
+            ..CatalogFixture::default()
+        })
+        .await
+        .expect("seed catalog");
+    let running = Relay::start_embedded(
+        RelayOptions::new(verifier),
+        catalog,
+        None,
+        ListenerSocketOptions {
+            http_forward: Some(
+                HttpForwardServeConfig {
+                    profiles: vec![profile.to_owned()],
+                    request_body_bytes: None,
+                    response_body_bytes: None,
+                    deadline_seconds: None,
+                    public_url: None,
+                }
+                .exports()
+                .expect("a pinned profile"),
+            ),
+            ..ListenerSocketOptions::default()
+        },
+        EmbeddedOptions {
+            device_key_proof,
+            path_prefix: Some(PREFIX.to_owned()),
+            max_connections: 8,
+            drop_request_headers: drop_request_headers
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+        },
+    )
+    .await
+    .expect("embedded relay");
+    let route = format!(
+        "{PREFIX}/v1/devices/{}/services/{service_id}/http",
+        device.device_id
+    );
+    ForwardFixture {
+        fixture: Fixture { running, device },
+        token,
+        route,
+    }
+}
+
+/// One MCP 2026-07-28 request through the embedded router, with `extra`
+/// headers on top of what the profile lists.  The answer's status and its
+/// JSON body.
+async fn mcp_request(
+    forward: &ForwardFixture,
+    extra: &[(&str, &str)],
+) -> (StatusCode, serde_json::Value) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(format!("{}/mcp", forward.route))
+        .header("host", HOSTNAME)
+        .header("authorization", format!("Bearer {}", forward.token))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/list")
+        .header("content-length", "2");
+    for (name, value) in extra {
+        request = request.header(*name, *value);
+    }
+    let response = timeout(
+        BUDGET,
+        ingress(&forward.fixture)
+            .router()
+            .oneshot(request.body(Body::from("{}")).expect("request")),
+    )
+    .await
+    .expect("answered in time")
+    .expect("the router is infallible");
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    let body = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    (status, body)
+}
+
+/// What a TLS-terminating load balancer, a tracing proxy and a host
+/// framework add to a request on its way to the embedded relay.  Synthetic
+/// values.
+const INFRASTRUCTURE_HEADERS: [(&str, &str); 7] = [
+    ("x-forwarded-for", "192.0.2.10"),
+    ("x-forwarded-proto", "https"),
+    ("x-request-id", "5f0c1c2e-0000-4000-8000-000000000001"),
+    ("via", "1.1 balancer"),
+    ("forwarded", "for=192.0.2.10;proto=https"),
+    (
+        "traceparent",
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+    ),
+    ("tracestate", "vendor=synthetic"),
+];
+
+/// The gap: an `http-forward` route refuses any request header its profile
+/// does not list, and a host behind a load balancer cannot avoid the ones
+/// the balancer adds.  Each one alone makes an otherwise admitted MCP
+/// request `400 HTTP_INVALID_HEAD`, named in the body.
+#[tokio::test]
+async fn infrastructure_headers_fail_an_mcp_request_unless_configured_dropped() {
+    let strict = start_http_forward("mcp-2026-07-28", &[]).await;
+    // The same request without them is past the head: no device is attached
+    // here, so the relay's answer is about the device, not the request.
+    let (admitted_status, admitted_body) = mcp_request(&strict, &[]).await;
+    assert_ne!(admitted_status, StatusCode::BAD_REQUEST, "{admitted_body}");
+    assert_ne!(admitted_status, StatusCode::UNAUTHORIZED, "{admitted_body}");
+    assert_ne!(admitted_status, StatusCode::FORBIDDEN, "{admitted_body}");
+    assert_ne!(admitted_status, StatusCode::NOT_FOUND, "{admitted_body}");
+    for (name, value) in INFRASTRUCTURE_HEADERS {
+        let (status, body) = mcp_request(&strict, &[(name, value)]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {body}");
+        assert_eq!(body["error"]["code"], "HTTP_INVALID_HEAD", "{name}: {body}");
+        assert_eq!(body["error"]["header"], name, "{body}");
+    }
+    strict.fixture.running.shutdown().await.expect("shutdown");
+
+    // With every one of them listed, the request with all of them is
+    // answered exactly as the request without any.
+    let names: Vec<&str> = INFRASTRUCTURE_HEADERS
+        .iter()
+        .map(|(name, _)| *name)
+        .collect();
+    let dropping = start_http_forward("mcp-2026-07-28", &names).await;
+    let (status, body) = mcp_request(&dropping, &INFRASTRUCTURE_HEADERS).await;
+    assert_eq!(
+        (status, &body["code"], &body["error"]["code"]),
+        (
+            admitted_status,
+            &admitted_body["code"],
+            &admitted_body["error"]["code"]
+        ),
+        "{body}"
+    );
+    // Only the names listed are dropped: any other unlisted header is still
+    // refused, and so is a browser's `origin`, which cannot be listed.
+    for (name, value) in [
+        ("x-envoy-attempt-count", "1"),
+        ("origin", "https://app.example.test"),
+    ] {
+        let mut headers = INFRASTRUCTURE_HEADERS.to_vec();
+        headers.push((name, value));
+        let (status, body) = mcp_request(&dropping, &headers).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {body}");
+        assert_eq!(body["error"]["header"], name, "{body}");
+    }
+    dropping.fixture.running.shutdown().await.expect("shutdown");
+}
+
+/// The drop list is explicit and narrow: names the relay reads or decides
+/// on are refused before anything starts, and so is a list that is not
+/// bounded lower-case names.
+#[tokio::test]
+async fn a_drop_list_naming_what_the_relay_decides_on_is_refused_at_startup() {
+    let many: Vec<String> = (0..33).map(|index| format!("x-drop-{index}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let long = "x".repeat(65);
+    let refused: Vec<Vec<&str>> = vec![
+        vec!["authorization"],
+        vec!["host"],
+        vec!["cookie"],
+        vec!["origin"],
+        vec!["accept"],
+        vec!["content-type"],
+        vec!["content-length"],
+        vec!["mcp-method"],
+        vec!["mcp-param-x"],
+        vec!["last-event-id"],
+        vec!["tunnel-principal-binding"],
+        vec!["x-agent-tunnel-anything"],
+        vec!["connection"],
+        vec!["upgrade"],
+        vec!["sec-websocket-protocol"],
+        vec!["proxy-authorization"],
+        vec!["X-Forwarded-For"],
+        vec![""],
+        vec!["x forwarded"],
+        vec!["x-forwarded-for:"],
+        vec![long.as_str()],
+        vec!["x-request-id", "x-request-id"],
+        many,
+    ];
+    for names in refused {
+        let (_device, device_key_proof) = device_and_proof_config();
+        let result = Relay::start_embedded(
+            RelayOptions::new(oidc()),
+            Arc::new(MemoryCatalog::new()),
+            None,
+            ListenerSocketOptions::default(),
+            EmbeddedOptions {
+                device_key_proof,
+                path_prefix: None,
+                max_connections: 8,
+                drop_request_headers: names.iter().map(|name| (*name).to_owned()).collect(),
+            },
+        )
+        .await;
+        assert!(result.is_err(), "{names:?} must be refused");
+    }
+}
+
+/// The gap: `acp-http-v1` admits HTTP/2 consumers only, and the request's
+/// version is whatever the host hands in.  A host that builds every plain
+/// request as HTTP/1.1 gets `501 HTTP_UNSUPPORTED_FEATURE` for ACP whatever
+/// its own consumer spoke; the same request marked HTTP/2 is past the head.
+#[tokio::test]
+async fn an_acp_request_is_admitted_only_with_the_http_2_version_the_host_passes() {
+    let forward = start_http_forward("acp-http-v1", &[]).await;
+    let request = |version: axum::http::Version| {
+        let router = ingress(&forward.fixture).router();
+        let request = Request::builder()
+            .method("POST")
+            .version(version)
+            .uri(format!("{}/acp", forward.route))
+            .header("host", HOSTNAME)
+            .header("authorization", format!("Bearer {}", forward.token))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("content-length", "2")
+            .body(Body::from("{}"))
+            .expect("request");
+        async move {
+            let response = timeout(BUDGET, router.oneshot(request))
+                .await
+                .expect("answered in time")
+                .expect("the router is infallible");
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("body");
+            let body: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+            (status, body)
+        }
+    };
+
+    let (status, body) = request(axum::http::Version::HTTP_11).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(body["error"]["code"], "HTTP_UNSUPPORTED_FEATURE", "{body}");
+    assert_eq!(body["error"]["execution"], "not_dispatched", "{body}");
+
+    // Past the head: no device is attached, so the answer is about that.
+    let (status, body) = request(axum::http::Version::HTTP_2).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "DEVICE_OFFLINE", "{body}");
+    forward.fixture.running.shutdown().await.expect("shutdown");
+}
+
+/// An embedded relay has no metrics listener (`metrics_bind` is refused
+/// beside `[embedded]`): the host serves the scrape from
+/// [`RunningRelay::metrics_router`].  It is the executable's private
+/// listener's router, so the same series from the same counters, and it is
+/// not part of the public routes the host forwards.
+#[tokio::test]
+async fn the_host_can_scrape_an_embedded_relays_metrics_off_the_public_routes() {
+    let fixture = start(Some(PREFIX), 8).await;
+    let get = |router: axum::Router, path: &'static str| async move {
+        let response = timeout(
+            BUDGET,
+            router.oneshot(
+                Request::builder()
+                    .uri(path)
+                    .body(Body::empty())
+                    .expect("request"),
+            ),
+        )
+        .await
+        .expect("answered in time")
+        .expect("the router is infallible");
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .map(|value| value.to_str().expect("ASCII").to_owned());
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("a bounded body");
+        (
+            status,
+            content_type,
+            String::from_utf8(body.to_vec()).expect("text"),
+        )
+    };
+
+    let (status, content_type, text) = get(fixture.running.metrics_router(), "/metrics").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        content_type.as_deref(),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    for series in [
+        "tunnel_relay_build_info{",
+        "tunnel_relay_ready ",
+        "tunnel_relay_device_sessions ",
+    ] {
+        assert!(
+            text.lines().any(|line| line.starts_with(series)),
+            "{series} is missing from the scrape:\n{text}"
+        );
+    }
+    // Nothing else is served there.
+    let (status, _, _) = get(fixture.running.metrics_router(), "/").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The routes the host forwards never answer a scrape.
+    let public = ingress(&fixture).router();
+    for path in ["/metrics", "/tunnel/metrics", "/tunnel/v1/metrics"] {
+        let (status, _, text) = get(public.clone(), path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(!text.contains("tunnel_relay_"), "{path}: {text}");
+    }
+    fixture.running.shutdown().await.expect("shutdown");
 }
 
 /// E1-12: RFC 9728 puts the metadata for the resource `{prefix}/v1/...` at
@@ -908,6 +1332,7 @@ async fn invalid_embedded_options_are_refused_before_anything_starts() {
                 device_key_proof,
                 path_prefix: prefix.map(str::to_owned),
                 max_connections,
+                drop_request_headers: Vec::new(),
             },
         )
         .await;
@@ -939,6 +1364,7 @@ async fn a_control_limit_below_the_key_proof_bound_is_refused_at_startup() {
                 device_key_proof,
                 path_prefix: None,
                 max_connections: 8,
+                drop_request_headers: Vec::new(),
             },
         )
         .await

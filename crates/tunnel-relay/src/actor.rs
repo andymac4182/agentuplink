@@ -20081,7 +20081,38 @@ fn validate_embedded_options(embedded: &EmbeddedOptions) -> Result<(), RelayErro
             "embedded path_prefix must be 1..=128 bytes of `/segment` parts using ASCII letters, digits, `.`, `-`, `_` or `~`".to_owned(),
         ));
     }
+    if let Some(refusal) =
+        crate::config::embedded_drop_request_headers_refusal(&embedded.drop_request_headers)
+    {
+        return Err(RelayError::Config(refusal.to_owned()));
+    }
     Ok(())
+}
+
+/// Remove `names` from every request `router` is given
+/// (`embedded.drop_request_headers`).  Only names are read; no value is
+/// inspected or logged.
+fn drop_embedded_request_headers(router: Router, names: &[String]) -> Router {
+    // Validated lower-case tokens; one that is not a header name after all
+    // could match no request header and is left out.
+    let names: Arc<[axum::http::HeaderName]> = names
+        .iter()
+        .filter_map(|name| axum::http::HeaderName::from_bytes(name.as_bytes()).ok())
+        .collect();
+    if names.is_empty() {
+        return router;
+    }
+    router.layer(axum::middleware::map_request(
+        move |mut request: axum::extract::Request| {
+            let names = Arc::clone(&names);
+            async move {
+                for name in names.iter() {
+                    request.headers_mut().remove(name);
+                }
+                request
+            }
+        },
+    ))
 }
 
 /// Supervise one public listener and propagate an unexpected exit to every
@@ -20412,6 +20443,12 @@ pub struct EmbeddedOptions {
     /// Streams in their HTTP phase at once through
     /// [`EmbeddedIngress::serve_io`]; an upgraded socket no longer counts.
     pub max_connections: usize,
+    /// Request headers removed from every request, plain or handed in as a
+    /// stream, before any route sees it: what the host's own infrastructure
+    /// adds (`x-forwarded-for`, `traceparent`).  Empty drops nothing.  The
+    /// names are bounded and checked as `embedded.drop_request_headers` is:
+    /// at most 32 lower-case names, none the relay reads or decides on.
+    pub drop_request_headers: Vec<String>,
 }
 
 /// Payload-free record of a receive cursor that sits above the connector's
@@ -20439,13 +20476,26 @@ impl RunningRelay {
     /// are capped, and each has a request-head and a lifetime deadline
     /// ([`crate::metrics::serve_bounded`]).
     pub fn serve_metrics(&self, listener: TcpListener) -> JoinHandle<Result<(), std::io::Error>> {
-        let router = crate::metrics::router(
+        let router = self.metrics_router();
+        let cancel = self.cancel.child_token();
+        tokio::spawn(crate::metrics::serve_bounded(listener, router, cancel))
+    }
+
+    /// The private metrics router [`Self::serve_metrics`] serves: `GET
+    /// /metrics` only, the same aggregate, payload-free series from the same
+    /// counters.  For a host that embeds the relay, which has no metrics
+    /// listener of the relay's and serves the scrape itself.
+    ///
+    /// It has no authentication and is in none of the relay's public
+    /// routers ([`EmbeddedIngress::router`] answers `/metrics` `404`): the
+    /// caller must keep it off any public surface.  One scrape runs at a
+    /// time; a concurrent one is answered `503`.
+    pub fn metrics_router(&self) -> Router {
+        crate::metrics::router(
             self.handle.clone(),
             self.peer_runtime.clone(),
             self.readiness.clone(),
-        );
-        let cancel = self.cancel.child_token();
-        tokio::spawn(crate::metrics::serve_bounded(listener, router, cancel))
+        )
     }
 
     /// Start the ownership surrender watcher for this relay (task rows
@@ -21010,6 +21060,7 @@ impl Relay {
                     Some(prefix) => embedded_prefixed_router(prefix, merged),
                     None => merged,
                 };
+                let router = drop_embedded_request_headers(router, &embedded.drop_request_headers);
                 // There is no listener to supervise.  These stand in for the
                 // listener tasks so shutdown joins the same shape: each ends
                 // when the relay is cancelled.
