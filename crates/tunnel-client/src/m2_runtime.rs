@@ -4291,6 +4291,7 @@ impl M2Actor {
                 })?;
         }
 
+        self.discard_superseded_rotation_steps();
         let closed = self.close_all_carriers_for_recovery().await?;
         for (connection_id, evidence) in &closed {
             if released_before_begin.contains(connection_id) {
@@ -4374,6 +4375,38 @@ impl M2Actor {
         self.complete_recovery_message(&begin.message_id, Some(&response))?;
         self.publish_status();
         Ok(())
+    }
+
+    /// Recovery supersedes the ordinary rotation it interrupts: that attempt
+    /// never reaches COMMIT, COMPLETE or ABORT, the three places its
+    /// per-attempt runtime state is otherwise released, so it is released
+    /// here (task row M6-C274).  Each item is one the next ordinary rotation
+    /// or the deadline tick would otherwise read as its own:
+    ///
+    /// * a held QUIESCE.  The next rotation's QUIESCE is refused as a
+    ///   "semantic duplicate" of it, or installing that rotation's candidate
+    ///   re-applies it against the wrong attempt.  While it records a fence
+    ///   barrier queued on the carrier that was lost, forget barriers skip
+    ///   the active carrier and STREAM_FORGET never reclaims its stream;
+    /// * a deferred ROTATE_RETIRE.  Recovery closes the old carrier itself
+    ///   and attests it in RECOVERY_CLOSED; the next deadline tick would
+    ///   retry the RETIRE against the recovery attempt and end the session;
+    /// * the attempt's control journal and cached replies.  They are bound
+    ///   to the superseded attempt, so the next rotation's ROTATE_PREPARE is
+    ///   refused with "rotation journal attempt changed".  No tombstone is
+    ///   kept: the owner sends nothing more for an attempt it has replaced
+    ///   with RECOVERY_BEGIN on the same ordered control socket, and a
+    ///   retained tombstone would refuse the next PREPARE until it expired.
+    ///
+    /// A retried RECOVERY_BEGIN passes through here again and finds nothing:
+    /// no ordinary rotation can start inside an episode.
+    fn discard_superseded_rotation_steps(&mut self) {
+        self.clear_quiesce_step();
+        self.pending_retire = None;
+        self.rotation_journal = None;
+        self.rotation_journal_attempt = None;
+        self.rotation_journal_deadline_ms = None;
+        self.rotation_reply_cache.clear();
     }
 
     fn handle_recovery_closed(&mut self, closed: RecoveryClosed) -> Result<(), ClientError> {
@@ -8536,7 +8569,8 @@ impl M2Actor {
         })
     }
 
-    /// COMMIT, COMPLETE and ABORT end the QUIESCE sub-step from any state.
+    /// COMMIT, COMPLETE, ABORT and RECOVERY_BEGIN end the QUIESCE sub-step
+    /// from any state.
     fn clear_quiesce_step(&mut self) {
         // `Clear` is legal from every state.
         let _ = self.quiesce.transition(QuiesceEvent::Clear);
@@ -21879,5 +21913,519 @@ mod tests {
                 .iter()
                 .all(|message| !matches!(message, ControlMessage::RotateDrained(_)))
         );
+    }
+
+    /// A test carrier with no reader or writer task, and its command queue.
+    fn c274_carrier(key: &CarrierKey) -> (Carrier, mpsc::Receiver<CarrierCommand>) {
+        let (tx, receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
+        (
+            Carrier {
+                key: key.clone(),
+                local_addr: None,
+                tx,
+                pending_controls: BTreeMap::new(),
+                reader_cancel: CancellationToken::new(),
+                reader: None,
+                writer: None,
+            },
+            receiver,
+        )
+    }
+
+    /// Task row M6-C274: the owner's RECOVERY_BEGIN for the lost active
+    /// carrier `lost`, handled by the real `handle_recovery_begin`.
+    async fn c274_begin_recovery(actor: &mut M2Actor, lost: &CarrierKey, successor: &CarrierKey) {
+        let remaining_ms = actor.rotation.config().recovery_timeout_ms;
+        actor
+            .handle_recovery_begin(RecoveryBegin {
+                message_id: "c274-recovery-begin".to_owned(),
+                reply_to: String::new(),
+                attempt: RotationAttemptIdentity::new(
+                    "session",
+                    1,
+                    "owner",
+                    "c274-recovery",
+                    lost.generation,
+                    successor.generation,
+                    lost.connection_id.clone(),
+                    successor.connection_id.clone(),
+                ),
+                episode_id: "c274-episode".to_owned(),
+                attempt_no: 1,
+                roster: tunnel_protocol::rotation_control::StreamRoster::new(
+                    "c274-recovery-snapshot",
+                    vec![],
+                ),
+                remaining_ms,
+            })
+            .await
+            .expect("RECOVERY_BEGIN is accepted after the carrier loss");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Recovering);
+    }
+
+    /// Task row M6-C274: activate `successor` for the episode
+    /// [`c274_begin_recovery`] began.  The closure/snapshot/READY handshake
+    /// is recorded as done (as the other recovery activation tests do); the
+    /// activation itself is the real `maybe_finish_recovery`.
+    async fn c274_finish_recovery(
+        actor: &mut M2Actor,
+        successor: &CarrierKey,
+    ) -> mpsc::Receiver<CarrierCommand> {
+        let now = actor.now_ms();
+        actor
+            .rotation
+            .reserve_recovery_socket(now)
+            .expect("the recovery replacement is reserved");
+        actor
+            .recovery
+            .as_mut()
+            .expect("the recovery episode is in flight")
+            .progress = RecoveryProgress::finished_for_test("c274-combined");
+        let (carrier, receiver) = c274_carrier(successor);
+        actor.candidate = Some(carrier);
+        actor
+            .maybe_finish_recovery()
+            .await
+            .expect("recovery activates its replacement");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        assert_eq!(&actor.active.key, successor);
+        assert!(actor.recovery.is_none());
+        receiver
+    }
+
+    /// Task row M6-C274: the owner's ordinary ROTATE_PREPARE for a rotation
+    /// away from the current active carrier, through the real journaled
+    /// `handle_control`, followed by the candidate's installation.  The
+    /// fixture has no relay to dial, so the dial `handle_rotate_prepare`
+    /// started is cancelled and joined and the candidate carrier is put in
+    /// place as `maybe_install_candidate` would leave it; that function's
+    /// trailing `apply_pending_quiesce` is left to the caller.
+    async fn c274_prepare_rotation(
+        actor: &mut M2Actor,
+        label: &str,
+    ) -> (
+        RotationAttemptIdentity,
+        CarrierKey,
+        mpsc::Receiver<CarrierCommand>,
+    ) {
+        let old_key = actor.active.key.clone();
+        let candidate_key =
+            CarrierKey::new(old_key.generation + 1, format!("c274-{label}-candidate"));
+        let attempt = RotationAttemptIdentity::new(
+            "session",
+            1,
+            "owner",
+            format!("c274-{label}-rotation"),
+            old_key.generation,
+            candidate_key.generation,
+            old_key.connection_id.clone(),
+            candidate_key.connection_id.clone(),
+        );
+        actor
+            .handle_control(ControlMessage::RotatePrepare(RotatePrepare {
+                message_id: format!("c274-{label}-prepare"),
+                reply_to: String::new(),
+                attempt: attempt.clone(),
+                attachment_purpose: DataAttachmentPurpose::RotationCandidate,
+                attachment_ticket: format!("c274-{label}-ticket"),
+                reconnect_credential: None,
+                remaining_ms: 5_000,
+            }))
+            .await
+            .expect("ROTATE_PREPARE is accepted");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Preparing);
+        let (_, dial, _) = actor
+            .pending_candidate
+            .take()
+            .expect("ROTATE_PREPARE started a candidate dial")
+            .into_resources();
+        dial.abort();
+        let _ = dial.await;
+        let now = actor.now_ms();
+        actor
+            .rotation
+            .candidate_ready(&attempt, now)
+            .expect("the candidate is ready");
+        let (candidate, candidate_receiver) = c274_carrier(&candidate_key);
+        actor.candidate = Some(candidate);
+        (attempt, candidate_key, candidate_receiver)
+    }
+
+    /// Which of the two arrival orders a fresh rotation's QUIESCE takes
+    /// (`apply_pending_quiesce`: "Control delivery can beat the socket reader
+    /// event").
+    #[derive(Clone, Copy)]
+    enum C274QuiesceOrder {
+        /// The candidate is installed first (`maybe_install_candidate` runs
+        /// `apply_pending_quiesce`), then QUIESCE is read.
+        CandidateInstalledFirst,
+        /// QUIESCE is read before anything re-applies a held one.
+        QuiesceFirst,
+    }
+
+    /// Task row M6-C274: drive one ordinary scheduled rotation from `Active`
+    /// through ROTATE_COMPLETE with the owner's real control messages, and
+    /// return the activated carrier's queue.  `active_receiver` is the
+    /// current active carrier's queue.
+    async fn c274_complete_a_fresh_rotation(
+        actor: &mut M2Actor,
+        active_receiver: mpsc::Receiver<CarrierCommand>,
+        control_receiver: &mut mpsc::Receiver<crate::QueuedMessage>,
+        order: C274QuiesceOrder,
+    ) -> mpsc::Receiver<CarrierCommand> {
+        let mut active_receiver = active_receiver;
+        let _ = drain_control_messages(control_receiver);
+        while active_receiver.try_recv().is_ok() {}
+        let old_key = actor.active.key.clone();
+        let completed_before = actor.rotations_completed;
+        let (attempt, candidate_key, candidate_receiver) =
+            c274_prepare_rotation(actor, "fresh").await;
+        if matches!(order, C274QuiesceOrder::CandidateInstalledFirst) {
+            // `maybe_install_candidate` and every deadline tick run this.
+            actor
+                .apply_pending_quiesce()
+                .expect("installing the fresh candidate applies no stale QUIESCE");
+        }
+
+        let snapshot_id = "c274-fresh-snapshot";
+        actor
+            .handle_control(ControlMessage::RotateQuiesce(RotateQuiesce {
+                message_id: "c274-fresh-quiesce".to_owned(),
+                reply_to: "c274-fresh-prepare".to_owned(),
+                attempt: attempt.clone(),
+                roster: tunnel_protocol::rotation_control::StreamRoster::new(snapshot_id, vec![]),
+                remaining_ms: 5_000,
+            }))
+            .await
+            .expect("the fresh rotation's QUIESCE is accepted");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Quiescing);
+        assert!(
+            matches!(active_receiver.try_recv(), Ok(CarrierCommand::Barrier)),
+            "the fresh rotation's fence barrier is queued on the active carrier"
+        );
+        actor
+            .handle_barrier_complete(&old_key)
+            .expect("the fence barrier drains");
+        let local_frozen = drain_control_messages(control_receiver)
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateFrozen(frozen) => Some(frozen),
+                _ => None,
+            })
+            .expect("ROTATE_FROZEN is sent for the fresh rotation");
+        assert_eq!(local_frozen.attempt, attempt);
+        assert_eq!(local_frozen.reply_to, "c274-fresh-quiesce");
+
+        let peer_fence = FenceSnapshot::new(snapshot_id, vec![]);
+        actor
+            .handle_control(ControlMessage::RotateFrozen(RotateFrozen {
+                message_id: "c274-fresh-peer-frozen".to_owned(),
+                reply_to: local_frozen.message_id.clone(),
+                attempt: attempt.clone(),
+                snapshot: peer_fence.clone(),
+            }))
+            .await
+            .expect("the owner's fence is accepted");
+        let local_drained = drain_control_messages(control_receiver)
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateDrained(drained) => Some(drained),
+                _ => None,
+            })
+            .expect("ROTATE_DRAINED is sent for the fresh rotation");
+        actor
+            .handle_control(ControlMessage::RotateDrained(RotateDrained {
+                message_id: "c274-fresh-peer-drained".to_owned(),
+                reply_to: local_frozen.message_id.clone(),
+                attempt: attempt.clone(),
+                proof: tunnel_protocol::rotation_control::DrainProof::new(
+                    snapshot_id,
+                    local_frozen.snapshot.digest().expect("local fence digest"),
+                    Direction::ConnectorToRelay,
+                    vec![],
+                ),
+            }))
+            .await
+            .expect("the owner's drain proof is accepted");
+        actor
+            .handle_control(ControlMessage::RotateCommit(RotateCommit {
+                message_id: "c274-fresh-commit".to_owned(),
+                reply_to: local_drained.message_id.clone(),
+                attempt: attempt.clone(),
+                snapshot_id: snapshot_id.to_owned(),
+                drain_proofs: vec![
+                    tunnel_protocol::rotation_control::DrainProofRef {
+                        snapshot_id: snapshot_id.to_owned(),
+                        fence_digest: local_frozen.snapshot.digest().expect("local fence digest"),
+                        direction: Direction::ConnectorToRelay,
+                    },
+                    tunnel_protocol::rotation_control::DrainProofRef {
+                        snapshot_id: snapshot_id.to_owned(),
+                        fence_digest: peer_fence.digest().expect("peer fence digest"),
+                        direction: Direction::RelayToConnector,
+                    },
+                ],
+            }))
+            .await
+            .expect("the fresh rotation commits");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Retiring);
+        let committed = drain_control_messages(control_receiver)
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateCommitted(committed) => Some(committed),
+                _ => None,
+            })
+            .expect("ROTATE_COMMITTED is sent for the fresh rotation");
+
+        // The old carrier has no task: dropping its queue lets its close be
+        // joined at once.
+        drop(active_receiver);
+        actor
+            .handle_control(ControlMessage::RotateRetire(RotateRetire {
+                message_id: "c274-fresh-retire".to_owned(),
+                reply_to: committed.message_id.clone(),
+                attempt: attempt.clone(),
+                snapshot_id: snapshot_id.to_owned(),
+            }))
+            .await
+            .expect("the fresh rotation retires the old carrier");
+        let retired = drain_control_messages(control_receiver)
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateRetired(retired) => Some(retired),
+                _ => None,
+            })
+            .expect("ROTATE_RETIRED is sent for the fresh rotation");
+        assert_eq!(retired.closed_connection_id, old_key.connection_id);
+        actor
+            .handle_control(ControlMessage::RotateComplete(RotateComplete {
+                message_id: "c274-fresh-complete".to_owned(),
+                reply_to: retired.message_id.clone(),
+                attempt,
+                snapshot_id: snapshot_id.to_owned(),
+                forced: false,
+                reason: None,
+            }))
+            .await
+            .expect("the fresh rotation completes");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        assert_eq!(actor.active.key, candidate_key);
+        assert_eq!(actor.rotations_completed, completed_before + 1);
+        assert!(actor.retiring.is_none());
+        assert!(actor.candidate.is_none());
+        candidate_receiver
+    }
+
+    /// Task row M6-C274: an actor that read ROTATE_QUIESCE, queued the fence
+    /// barrier on its active carrier, lost that carrier before the barrier
+    /// drained, and then recovered onto a successor.  Returns the actor in
+    /// `Active`, the successor's queue and the control queue.
+    async fn c274_actor_recovered_from_a_loss_in_quiescing() -> (
+        M2Actor,
+        mpsc::Receiver<CarrierCommand>,
+        mpsc::Receiver<crate::QueuedMessage>,
+    ) {
+        let (mut actor, old_key, mut old_receiver, control_receiver) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let (attempt, candidate_key, candidate_receiver) =
+            c274_prepare_rotation(&mut actor, "lost").await;
+
+        actor
+            .handle_control(ControlMessage::RotateQuiesce(RotateQuiesce {
+                message_id: "c274-lost-quiesce".to_owned(),
+                reply_to: "c274-lost-prepare".to_owned(),
+                attempt,
+                roster: tunnel_protocol::rotation_control::StreamRoster::new(
+                    "c274-lost-snapshot",
+                    vec![],
+                ),
+                remaining_ms: 5_000,
+            }))
+            .await
+            .expect("QUIESCE is accepted");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Quiescing);
+        assert!(
+            matches!(old_receiver.try_recv(), Ok(CarrierCommand::Barrier)),
+            "the fence barrier is queued on the active carrier"
+        );
+        assert!(actor.quiesce.barrier_queued());
+
+        // The active carrier is lost before its barrier drains: no
+        // BarrierComplete will ever arrive for it.  Neither carrier has a
+        // task, so dropping the queues lets each close be joined at once.
+        drop(old_receiver);
+        drop(candidate_receiver);
+        actor
+            .mark_carrier_closed(&old_key, true, true)
+            .await
+            .expect("the active carrier's loss is recorded");
+        let successor_key = CarrierKey::new(candidate_key.generation + 1, "c274-successor");
+        c274_begin_recovery(&mut actor, &old_key, &successor_key).await;
+        // The deadline tick runs this throughout the episode.
+        actor
+            .apply_pending_quiesce()
+            .expect("a tick during recovery applies nothing");
+        let successor_receiver = c274_finish_recovery(&mut actor, &successor_key).await;
+        (actor, successor_receiver, control_receiver)
+    }
+
+    /// Task row M6-C274, candidate installed before QUIESCE.  Before the
+    /// fix the QUIESCE of the rotation that recovery superseded was still
+    /// held, so installing the next rotation's candidate re-applied it
+    /// against the new attempt and failed the session.
+    #[tokio::test]
+    async fn c274_a_rotation_after_a_carrier_loss_in_quiescing_completes() {
+        let (mut actor, successor_receiver, mut control_receiver) =
+            c274_actor_recovered_from_a_loss_in_quiescing().await;
+        let _activated = c274_complete_a_fresh_rotation(
+            &mut actor,
+            successor_receiver,
+            &mut control_receiver,
+            C274QuiesceOrder::CandidateInstalledFirst,
+        )
+        .await;
+    }
+
+    /// Task row M6-C274, QUIESCE read first.  Before the fix the held
+    /// QUIESCE made the next rotation's own QUIESCE a "semantic duplicate"
+    /// with a changed message ID.
+    #[tokio::test]
+    async fn c274_a_quiesce_after_a_carrier_loss_in_quiescing_is_not_a_changed_duplicate() {
+        let (mut actor, successor_receiver, mut control_receiver) =
+            c274_actor_recovered_from_a_loss_in_quiescing().await;
+        let _activated = c274_complete_a_fresh_rotation(
+            &mut actor,
+            successor_receiver,
+            &mut control_receiver,
+            C274QuiesceOrder::QuiesceFirst,
+        )
+        .await;
+    }
+
+    /// Task row M6-C274: a fence barrier that was queued on the lost carrier
+    /// must not be remembered against the successor.  Before the fix
+    /// `queue_pending_forget_barriers` skipped the active carrier for as
+    /// long as that barrier was "queued", which after the loss was forever,
+    /// so a STREAM_FORGET in `Active` never got its barrier and never
+    /// reclaimed the stream.
+    #[tokio::test]
+    async fn c274_a_stream_forget_after_a_carrier_loss_in_quiescing_is_not_stalled() {
+        let (mut actor, mut successor_receiver, _control_receiver) =
+            c274_actor_recovered_from_a_loss_in_quiescing().await;
+        while successor_receiver.try_recv().is_ok() {}
+        let (stream, final_state) = test_stream_with_owner_forget_proof(1);
+        actor.streams.insert(1, stream);
+        actor
+            .handle_stream_forget(tunnel_protocol::rotation_control::StreamForget {
+                message_id: "c274-forget".to_owned(),
+                reply_to: String::new(),
+                session_id: "session".to_owned(),
+                epoch: 1,
+                stream_id: 1,
+                operation_id: "operation".to_owned(),
+                direction: Direction::RelayToConnector,
+                final_state,
+            })
+            .expect("STREAM_FORGET is accepted");
+        assert!(
+            matches!(successor_receiver.try_recv(), Ok(CarrierCommand::Barrier)),
+            "the forget barrier is queued on the active carrier"
+        );
+        let active_key = actor.active.key.clone();
+        actor
+            .handle_barrier_complete(&active_key)
+            .expect("the forget barrier drains");
+        assert!(actor.pending_forgets.is_empty());
+        assert!(!actor.streams.contains_key(&1), "the stream is reclaimed");
+    }
+
+    /// Task row M6-C274: the active carrier is lost in `Retiring` while the
+    /// owner's ROTATE_RETIRE is deferred behind ACK debt the old carrier's
+    /// full queue could not take.  Recovery closes the old carrier itself
+    /// and attests it in RECOVERY_CLOSED, so the deferred RETIRE is void.
+    /// Before the fix it was kept, and the next deadline tick retried it
+    /// against the recovery attempt and ended the session.
+    #[tokio::test]
+    async fn c274_a_deferred_retire_does_not_survive_a_carrier_loss_in_retiring() {
+        let (
+            mut actor,
+            attempt,
+            candidate_key,
+            old_closed,
+            old_carrier_task,
+            candidate_receiver,
+            mut control_receiver,
+        ) = retiring_connector_actor().await;
+
+        // The old carrier's queue is full and stream 1 still owes it an ACK.
+        // This test's runtime is single-threaded and nothing below yields
+        // before RETIRE is handled, so the old carrier's task cannot drain
+        // the queue first.
+        {
+            let retiring = actor.retiring.as_mut().expect("old carrier is retiring");
+            while retiring.tx.try_send(CarrierCommand::Barrier).is_ok() {}
+            let mut debt = PendingCarrierControl::default();
+            debt.record_ack(1);
+            retiring.pending_controls.insert(1, debt);
+        }
+        let committed_message_id = actor
+            .phase_ids
+            .local_committed
+            .clone()
+            .expect("ROTATE_COMMITTED was sent");
+        actor
+            .handle_control(ControlMessage::RotateRetire(RotateRetire {
+                message_id: "c274-deferred-retire".to_owned(),
+                reply_to: committed_message_id,
+                attempt,
+                snapshot_id: "snapshot".to_owned(),
+            }))
+            .await
+            .expect("RETIRE is accepted and deferred");
+        assert!(
+            actor.pending_retire.is_some(),
+            "RETIRE waits for the old carrier's ACK debt"
+        );
+        assert!(actor.retiring.is_some());
+
+        // The activated carrier is lost; it has no task, so dropping its
+        // queue lets its close be joined at once.
+        drop(candidate_receiver);
+        actor
+            .mark_carrier_closed(&candidate_key, true, true)
+            .await
+            .expect("the active carrier's loss is recorded");
+        let successor_key = CarrierKey::new(candidate_key.generation + 1, "c274-successor");
+        c274_begin_recovery(&mut actor, &candidate_key, &successor_key).await;
+        assert!(
+            old_closed.load(Ordering::SeqCst),
+            "recovery closes the old carrier"
+        );
+        old_carrier_task.await.expect("old carrier task joins");
+        assert!(actor.retiring.is_none());
+        assert!(
+            actor.rotation_reply_cache.is_empty(),
+            "the superseded attempt's cached replies are released with its journal"
+        );
+
+        // What the deadline tick runs, during the episode and after it.
+        actor
+            .retry_pending_retire()
+            .await
+            .expect("a tick during recovery retries no superseded RETIRE");
+        let successor_receiver = c274_finish_recovery(&mut actor, &successor_key).await;
+        actor
+            .retry_pending_retire()
+            .await
+            .expect("a tick after recovery retries no superseded RETIRE");
+        assert!(actor.pending_retire.is_none());
+
+        let _activated = c274_complete_a_fresh_rotation(
+            &mut actor,
+            successor_receiver,
+            &mut control_receiver,
+            C274QuiesceOrder::CandidateInstalledFirst,
+        )
+        .await;
     }
 }

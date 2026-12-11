@@ -97,7 +97,8 @@ pub(super) enum QuiesceEvent<Q> {
     /// The fence snapshot is being taken; yields the QUIESCE
     /// (`handle_barrier_complete`).
     Applied,
-    /// COMMIT, COMPLETE or ABORT ended the sub-step, whatever it was.
+    /// COMMIT, COMPLETE, ABORT or RECOVERY_BEGIN ended the sub-step,
+    /// whatever it was.
     Clear,
 }
 
