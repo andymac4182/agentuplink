@@ -742,17 +742,22 @@ ROUTE_PROOF_CASES: list[Case] = [
         "a proven route survives a pin addition that keeps its key approved",
         [
             (
+                # The rule moved into `RequiredRoute::survives` (E1-43), which
+                # the install and the `/readyz` evidence read both apply.
                 PEER_READINESS,
-                "                previous.target.same_pins(&target)\n"
-                "                    || previous.proven_spki.as_ref().is_some_and(|proven| {",
-                "                previous.target.same_pins(&target)\n"
-                "                    || false && previous.proven_spki.as_ref().is_some_and(|proven| {",
+                "        self.target.same_pins(target)\n"
+                "            || self.proven_spki.as_ref().is_some_and(|proven| {",
+                "        self.target.same_pins(target)\n"
+                "            || false && self.proven_spki.as_ref().is_some_and(|proven| {",
             )
         ],
         frozenset(
             {
                 "peer_runtime::peer_readiness::tests::"
-                "a_pin_addition_keeps_a_route_proven_with_a_still_approved_key"
+                "a_pin_addition_keeps_a_route_proven_with_a_still_approved_key",
+                # E1-43: the same rule read without an install.
+                "peer_runtime::peer_readiness::tests::"
+                "readiness_is_withheld_where_the_next_install_would_reset_a_route",
             }
         ),
     ),
