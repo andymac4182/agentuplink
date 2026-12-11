@@ -1559,13 +1559,14 @@ struct ExpiryView {
 
 impl PublishedState {
     /// Read this state at `now`, exactly as the owning task's expiry sweep
-    /// would leave it: a passed trust window reads as `CheckpointExpired`
-    /// with no admission, and an admission past its own deadline is not
-    /// counted.  The read never waits for the owning task.
+    /// would leave it: a passed trust window reads as
+    /// [`readiness_after_trust_expiry`] gives (`CheckpointExpired`, unless a
+    /// later pass concluded something about this relay's own record) with no
+    /// admission, and an admission past its own deadline is not counted.
+    /// The read never waits for the owning task.
     fn view_at(&self, now: DateTime<Utc>, monotonic_now: Instant) -> ExpiryView {
         if trust_window_expired(self.evidence, &self.verifier, now, monotonic_now) {
-            let readiness =
-                MembershipReadiness::Unready(MembershipUnreadyReason::CheckpointExpired);
+            let readiness = readiness_after_trust_expiry(&self.readiness);
             return ExpiryView {
                 owner_must_expire: self.readiness != readiness
                     || !self.active_peer_deadlines.is_empty(),
@@ -1600,6 +1601,42 @@ fn trust_window_expired(
             || now >= trust.expires_at
             || verifier.fresh_checkpoint(now).is_err()
     })
+}
+
+/// The readiness a passed trust window leaves behind.
+///
+/// The window belongs to the last `Ready` pass.  `MissingLocalKey` and
+/// `MissingLocalMembership` are installed only by a later pass that verified
+/// a fresh checkpoint and every record and then concluded something about
+/// this relay's own record; that pass already withdrew every admission.  The
+/// older window lapsing afterwards says nothing newer, so it must not replace
+/// that conclusion with `CheckpointExpired`: the ownership surrender
+/// (M7-C181, M7-C182) and the staged-key switch (M8-C65) are read from it and
+/// would otherwise flap until the next pass re-installed it (M6-C276).  The
+/// kept reasons are unready and admit nothing, and the approval read still
+/// checks the retained checkpoint, record and key windows against the clock.
+///
+/// Every other readiness becomes `CheckpointExpired`, as before: `Ready`,
+/// and the reasons a pass installs without fresh verified evidence of this
+/// relay's own record, some of which leave admissions standing.
+fn readiness_after_trust_expiry(current: &MembershipReadiness) -> MembershipReadiness {
+    let reason = match current {
+        MembershipReadiness::Unready(
+            reason @ (MembershipUnreadyReason::MissingLocalKey
+            | MembershipUnreadyReason::MissingLocalMembership),
+        ) => *reason,
+        MembershipReadiness::Starting
+        | MembershipReadiness::Ready
+        | MembershipReadiness::Unready(
+            MembershipUnreadyReason::UnknownAuthority
+            | MembershipUnreadyReason::CheckpointExpired
+            | MembershipUnreadyReason::CatalogUnavailable
+            | MembershipUnreadyReason::MembershipRejected
+            | MembershipUnreadyReason::PersistenceUnavailable
+            | MembershipUnreadyReason::Cancelled,
+        ) => MembershipUnreadyReason::CheckpointExpired,
+    };
+    MembershipReadiness::Unready(reason)
 }
 
 /// The transport's identity installation, type-erased for the owner's
@@ -3654,8 +3691,9 @@ impl RuntimeState {
     }
 
     /// Apply trust expiry to the owned state: a passed trust window makes
-    /// the runtime `CheckpointExpired` and invalidates every admission, and
-    /// otherwise each admission past its own deadline is invalidated.
+    /// the runtime read as [`readiness_after_trust_expiry`] gives and
+    /// invalidates every admission, and otherwise each admission past its
+    /// own deadline is invalidated.
     /// Readers compute the same transition for themselves from the published
     /// deadlines ([`PublishedState::view_at`]); this is where it becomes
     /// state and where its invalidations are produced.
@@ -3665,8 +3703,7 @@ impl RuntimeState {
         monotonic_now: Instant,
     ) -> Vec<Invalidation> {
         if trust_window_expired(self.evidence, &self.verifier, now, monotonic_now) {
-            self.readiness =
-                MembershipReadiness::Unready(MembershipUnreadyReason::CheckpointExpired);
+            self.readiness = readiness_after_trust_expiry(&self.readiness);
             return self.invalidate_active(now, PeerInvalidationReason::TrustExpired);
         }
         let expired = self
@@ -4606,6 +4643,282 @@ mod tests {
                 publisher_outage: false,
             },
         }
+    }
+
+    const EVIDENCE_DEPLOYMENT: &str = "evidence-deployment";
+    const EVIDENCE_INCARNATION: &str = "evidence-incarnation";
+    const EVIDENCE_NODE: &str = "relay-a";
+    const SERVED_SPKI: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SUCCESSOR_SPKI: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// A runtime serving `SERVED_SPKI`, and a copy of its verifier that has
+    /// verified a fresh synthetic checkpoint and this node's record.  The
+    /// record approves `SUCCESSOR_SPKI` only, so a pass over this evidence
+    /// concludes `MissingLocalKey` while the successor is approved.
+    fn evidence_runtime() -> (Arc<MembershipRuntime>, MembershipVerifier) {
+        use tunnel_cluster::membership::{
+            MEMBERSHIP_SCHEMA_VERSION, MembershipCheckpoint, MembershipIssuer, MembershipRecord,
+            RELAY_PEER_ROLE, RelayKey,
+        };
+
+        let (issuer, _private_key) =
+            MembershipIssuer::generate("evidence-publisher").expect("synthetic issuer");
+        let config = MembershipRuntimeConfig::new(
+            EVIDENCE_DEPLOYMENT,
+            EVIDENCE_INCARNATION,
+            EVIDENCE_NODE,
+            "boot-a",
+            PrivateEndpointPolicy::private_ip_only(),
+            Duration::from_secs(60),
+            Duration::from_secs(20),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+        )
+        .expect("evidence runtime config")
+        .with_local_spki_sha256(SERVED_SPKI)
+        .expect("synthetic served SPKI");
+        let runtime = MembershipRuntime::with_source(
+            Arc::new(StaticMembershipSource::new(Vec::new()).expect("empty test source")),
+            Arc::new(TestCheckpointAuthority),
+            config,
+            [TrustedPublisherKey::new(
+                "evidence-publisher",
+                issuer.public_key().expect("issuer public key"),
+            )
+            .expect("evidence publisher")],
+        )
+        .expect("evidence runtime");
+
+        let now = Utc::now();
+        let not_before = now - ChronoDuration::seconds(1);
+        let expires_at = now + ChronoDuration::seconds(30);
+        let checkpoint = issuer
+            .sign_checkpoint_bytes(MembershipCheckpoint {
+                schema_version: MEMBERSHIP_SCHEMA_VERSION,
+                deployment_id: EVIDENCE_DEPLOYMENT.to_owned(),
+                deployment_incarnation: EVIDENCE_INCARNATION.to_owned(),
+                checkpoint_version: 1,
+                nonce: "evidence-nonce-0001".to_owned(),
+                minimum_versions: BTreeMap::from([(EVIDENCE_NODE.to_owned(), 1)]),
+                issued_at: not_before,
+                not_before,
+                expires_at,
+            })
+            .expect("synthetic signed checkpoint");
+        let record = issuer
+            .sign_membership_bytes(MembershipRecord {
+                schema_version: MEMBERSHIP_SCHEMA_VERSION,
+                deployment_id: EVIDENCE_DEPLOYMENT.to_owned(),
+                deployment_incarnation: EVIDENCE_INCARNATION.to_owned(),
+                node_id: EVIDENCE_NODE.to_owned(),
+                record_version: 1,
+                roles: vec![RELAY_PEER_ROLE.to_owned()],
+                peer_endpoint: "10.0.0.1:8443".to_owned(),
+                server_name: "10.0.0.1".to_owned(),
+                keys: vec![RelayKey {
+                    key_id: "relay-key-2".to_owned(),
+                    spki_sha256: SUCCESSOR_SPKI.to_owned(),
+                    not_before,
+                    expires_at,
+                    revoked: false,
+                }],
+                issued_at: not_before,
+                not_before,
+                expires_at,
+            })
+            .expect("synthetic signed membership");
+        let mut verifier = MembershipVerifier::clone(&runtime.published().verifier);
+        verifier
+            .verify_checkpoint(&checkpoint, "evidence-nonce-0001", now)
+            .expect("the synthetic checkpoint verifies");
+        verifier
+            .verify_membership(&record, now)
+            .expect("the synthetic record verifies");
+        (runtime, verifier)
+    }
+
+    fn pass_notes() -> PassNotes {
+        PassNotes {
+            last_persisted: None,
+            local_gap: None,
+            publisher_outage: false,
+        }
+    }
+
+    fn evidence_checkpoint() -> VerifiedCheckpoint {
+        let now = Utc::now();
+        VerifiedCheckpoint {
+            version: 1,
+            expires_at: now + ChronoDuration::seconds(30),
+            verified_at: now,
+        }
+    }
+
+    /// A `Ready` conclusion over `verifier` whose trust window is still open
+    /// on the wall clock and has `deadline` as its monotonic end.
+    fn ready_over(verifier: &MembershipVerifier, deadline: Instant) -> PassOutput {
+        let now = Utc::now();
+        PassOutput {
+            conclusion: PassConclusion::Ready(Box::new(ReadyInstall {
+                verifier: verifier.clone(),
+                checkpoint: evidence_checkpoint(),
+                trust: TrustWindow {
+                    expires_at: now + ChronoDuration::seconds(30),
+                    deadline,
+                },
+                records_received_wall: now,
+                records_received_mono: Instant::now(),
+            })),
+            notes: pass_notes(),
+        }
+    }
+
+    /// What a pass that verified everything and found the served key
+    /// unapproved by this node's own record concludes.
+    fn missing_local_key_over(verifier: &MembershipVerifier) -> PassOutput {
+        PassOutput {
+            conclusion: PassConclusion::Unready(
+                Box::new(UnreadyInstall {
+                    verifier: verifier.clone(),
+                    reason: MembershipUnreadyReason::MissingLocalKey,
+                    checkpoint: evidence_checkpoint(),
+                    invalidation_reason: PeerInvalidationReason::MembershipRevoked,
+                }),
+                MembershipRuntimeError::PeerRejected,
+            ),
+            notes: pass_notes(),
+        }
+    }
+
+    /// M6-C276 (1): the trust window of an earlier `Ready` pass lapsing must
+    /// not replace the `MissingLocalKey` a later pass concluded.  Before the
+    /// fix a read past the window answered `CheckpointExpired`, and once the
+    /// owning task applied it the confirmed own-key surrender and the
+    /// approval of the staged successor both went away until the next pass.
+    #[tokio::test]
+    async fn a_lapsed_trust_window_keeps_the_local_conclusion_of_a_later_pass() {
+        let (runtime, verifier) = evidence_runtime();
+        let mut owner = MembershipOwner::new(&runtime.shared);
+        let window_end = Instant::now() + Duration::from_secs(20);
+        let after_window = window_end + Duration::from_secs(1);
+        let missing_key = MembershipReadiness::Unready(MembershipUnreadyReason::MissingLocalKey);
+        let expired = MembershipReadiness::Unready(MembershipUnreadyReason::CheckpointExpired);
+        let approved = LocalKeyApproval::Approved { record_version: 1 };
+
+        owner.conclude_pass(ready_over(&verifier, window_end));
+        assert_eq!(latched(&runtime), MembershipReadiness::Ready);
+        // Control: the window does lapse, and a `Ready` relay reads expired.
+        assert_eq!(
+            runtime
+                .published()
+                .view_at(Utc::now(), after_window)
+                .readiness,
+            expired
+        );
+
+        for _ in 0..OWN_KEY_SURRENDER_CONFIRMATIONS {
+            owner.conclude_pass(missing_local_key_over(&verifier));
+        }
+        assert_eq!(latched(&runtime), missing_key);
+        assert!(runtime.own_key_surrender_required());
+        assert_eq!(runtime.local_key_approval(SUCCESSOR_SPKI), approved);
+        assert!(
+            runtime.published().evidence.trust().is_some(),
+            "the unready pass dropped the window this test lapses"
+        );
+
+        // A reader past the window still answers what the latest pass found.
+        let view = runtime.published().view_at(Utc::now(), after_window);
+        assert_eq!(
+            view.readiness, missing_key,
+            "a read past the earlier Ready pass's window replaced the later pass's conclusion"
+        );
+        assert_eq!(view.active_peer_count, 0);
+
+        // And so does the owning task once it applies that expiry.
+        let invalidations = owner.state.expire_if_needed(Utc::now(), after_window);
+        owner.publish();
+        dispatch_invalidations(invalidations);
+        assert_eq!(
+            latched(&runtime),
+            missing_key,
+            "the owning task's expiry sweep replaced the later pass's conclusion"
+        );
+        assert!(
+            runtime.own_key_surrender_required(),
+            "the confirmed own-key surrender was withdrawn by a lapsed older window"
+        );
+        assert_eq!(
+            runtime.local_key_approval(SUCCESSOR_SPKI),
+            approved,
+            "the staged successor stopped being approved when an older window lapsed"
+        );
+    }
+
+    /// M6-C276 (1), the other side: a lapsed window still overwrites every
+    /// reason that is not a later pass's conclusion about this relay's own
+    /// record, and still withdraws the admissions such a reason left alone.
+    #[tokio::test]
+    async fn a_lapsed_trust_window_still_expires_every_other_readiness() {
+        let expired = MembershipReadiness::Unready(MembershipUnreadyReason::CheckpointExpired);
+        for kept in [
+            MembershipUnreadyReason::MissingLocalKey,
+            MembershipUnreadyReason::MissingLocalMembership,
+        ] {
+            let kept = MembershipReadiness::Unready(kept);
+            assert_eq!(readiness_after_trust_expiry(&kept), kept);
+        }
+        for current in [
+            MembershipReadiness::Starting,
+            MembershipReadiness::Ready,
+            MembershipReadiness::Unready(MembershipUnreadyReason::UnknownAuthority),
+            MembershipReadiness::Unready(MembershipUnreadyReason::CheckpointExpired),
+            MembershipReadiness::Unready(MembershipUnreadyReason::CatalogUnavailable),
+            MembershipReadiness::Unready(MembershipUnreadyReason::MembershipRejected),
+            MembershipReadiness::Unready(MembershipUnreadyReason::PersistenceUnavailable),
+            MembershipReadiness::Unready(MembershipUnreadyReason::Cancelled),
+        ] {
+            assert_eq!(readiness_after_trust_expiry(&current), expired, "{current:?}");
+        }
+
+        // A failed catalog read after `Ready` leaves the admission standing;
+        // the window lapsing must still end it and read `CheckpointExpired`.
+        let (runtime, verifier) = evidence_runtime();
+        let mut owner = MembershipOwner::new(&runtime.shared);
+        let window_end = Instant::now() + Duration::from_secs(20);
+        let after_window = window_end + Duration::from_secs(1);
+        owner.conclude_pass(ready_over(&verifier, window_end));
+        let (admitted, _) = owner.state.admit_peer(
+            PeerIdentity::new(EVIDENCE_NODE, "boot-b", SUCCESSOR_SPKI),
+            Utc::now(),
+            Instant::now(),
+        );
+        let admission = admitted.expect("the ready runtime admits the approved peer key");
+        owner.conclude_pass(PassOutput {
+            conclusion: PassConclusion::Failed(MembershipRuntimeError::Source(
+                MembershipSourceError::Catalog,
+            )),
+            notes: pass_notes(),
+        });
+        assert_eq!(
+            latched(&runtime),
+            MembershipReadiness::Unready(MembershipUnreadyReason::CatalogUnavailable)
+        );
+        assert!(!admission.is_invalidated());
+
+        assert_eq!(
+            runtime
+                .published()
+                .view_at(Utc::now(), after_window)
+                .readiness,
+            expired
+        );
+        let invalidations = owner.state.expire_if_needed(Utc::now(), after_window);
+        owner.publish();
+        dispatch_invalidations(invalidations);
+        assert_eq!(latched(&runtime), expired);
+        assert!(admission.is_invalidated());
     }
 
     /// A callback that panics on the first admission of a batch must not
