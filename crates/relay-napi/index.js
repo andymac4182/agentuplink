@@ -4,14 +4,100 @@
 // This file is glue between Node's HTTP objects and the addon: it carries
 // bytes and nothing else.  The relay authenticates, authorizes and routes.
 //
-// The addon is `relay-napi.node` beside this file (a `cargo build -p
-// relay-napi` output, renamed) and nothing else: no environment variable or
-// option names another library, so whatever can set the server's environment
-// cannot make it load one.
+// The addon is a library inside this package and nothing else (`loadNative`
+// below): no environment variable or option names another library, so
+// whatever can set the server's environment cannot make it load one.
 
 const path = require('node:path')
 
-const native = require(path.join(__dirname, 'relay-napi.node'))
+// The platforms a published package carries a prebuilt library for, as
+// `${process.platform}-${process.arch}`.  Linux means glibc 2.28 or later.
+const SUPPORTED = ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']
+const MIN_GLIBC = [2, 28]
+
+function loadError(code, message) {
+  const error = new Error(message)
+  error.code = code
+  return error
+}
+
+/** The module at `file`, or undefined when there is no such file. */
+function requireIfPresent(file) {
+  try {
+    return require(file)
+  } catch (error) {
+    // Only absence falls through.  A library that is there and does not
+    // load (a wrong architecture, a missing system library) is that error.
+    if (error && error.code === 'MODULE_NOT_FOUND') return undefined
+    throw error
+  }
+}
+
+/** Why this Linux cannot load the prebuilt library, or null if it can. */
+function glibcFault() {
+  let version
+  try {
+    version = process.report.getReport().header.glibcVersionRuntime
+  } catch {
+    version = undefined
+  }
+  if (typeof version !== 'string') return 'this system does not use glibc (musl, as on Alpine, is not supported)'
+  const [major, minor] = version.split('.').map(Number)
+  if (major > MIN_GLIBC[0] || (major === MIN_GLIBC[0] && minor >= MIN_GLIBC[1])) return null
+  return `this system has glibc ${version}`
+}
+
+/**
+ * Load the native library.  The candidates are two fixed paths inside this
+ * package and nothing else: no environment variable, option, package name or
+ * search path takes part.
+ *
+ * 1. `relay-napi.node` beside this file: a local `cargo build -p relay-napi`
+ *    output, renamed.  A published package never contains it.
+ * 2. `prebuilds/<platform>-<arch>/relay-napi.node`: what a published package
+ *    carries, for the platforms in `SUPPORTED`.
+ *
+ * Throws `UNSUPPORTED_PLATFORM` when there is no library for this platform,
+ * and `ADDON_VERSION_MISMATCH` when the library found was built as another
+ * version than this package's.
+ */
+function loadNative() {
+  const { version } = require(path.join(__dirname, 'package.json'))
+  let native = requireIfPresent(path.join(__dirname, 'relay-napi.node'))
+  if (native === undefined) {
+    const target = `${process.platform}-${process.arch}`
+    const supported = `supported: ${SUPPORTED.join(', ')} (Linux: glibc ${MIN_GLIBC.join('.')} or later)`
+    if (!SUPPORTED.includes(target)) {
+      throw loadError('UNSUPPORTED_PLATFORM', `@agentuplink/relay-napi has no prebuilt library for ${target}; ${supported}`)
+    }
+    if (process.platform === 'linux') {
+      const fault = glibcFault()
+      if (fault !== null) {
+        throw loadError(
+          'UNSUPPORTED_PLATFORM',
+          `@agentuplink/relay-napi: glibc ${MIN_GLIBC.join('.')} or later is required on Linux, and ${fault}; ${supported}`,
+        )
+      }
+    }
+    native = requireIfPresent(path.join(__dirname, 'prebuilds', target, 'relay-napi.node'))
+    if (native === undefined) {
+      throw loadError(
+        'UNSUPPORTED_PLATFORM',
+        `@agentuplink/relay-napi: this installation has no library for ${target} (prebuilds/${target}/relay-napi.node is missing); ${supported}`,
+      )
+    }
+  }
+  if (native.ADDON_VERSION !== version) {
+    const built = typeof native.ADDON_VERSION === 'string' ? native.ADDON_VERSION : 'an unknown version'
+    throw loadError(
+      'ADDON_VERSION_MISMATCH',
+      `@agentuplink/relay-napi ${version} found a native library built as ${built}; reinstall the package, or rebuild the library from the same source`,
+    )
+  }
+  return { native, version }
+}
+
+const { native, version } = loadNative()
 
 // How long an upgraded socket whose stream the relay has ended is given to
 // end its own side before it is destroyed.
@@ -334,4 +420,4 @@ class EmbeddedRelay {
   }
 }
 
-module.exports = { EmbeddedRelay, initLogging: native.initLogging }
+module.exports = { EmbeddedRelay, initLogging: native.initLogging, version }

@@ -104,6 +104,13 @@ fn closed() -> Error {
     failed("the relay handle is closed")
 }
 
+/// The version this library was built as: the Cargo package version.  The
+/// package's `index.js` refuses a library whose version is not its own
+/// `package.json` version (`ADDON_VERSION_MISMATCH`), so a stale local build
+/// or a mixed install is reported at load, not as a missing method later.
+#[napi]
+pub const ADDON_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Send relay logs to stderr as JSON lines, filtered by `RUST_LOG` (default
 /// `info`), exactly as the `tunnel-relay` executable does.  Optional; calling
 /// it twice is harmless.

@@ -137,3 +137,12 @@ export const EVENT_QUEUE_CAPACITY: number
  * value.
  */
 export function startClient(options: ClientOptions, onEvent?: (event: ClientEvent) => void | Promise<void>): Client
+
+/**
+ * This package's version.  The native library's is checked against it when
+ * the package is required: that throws an `Error` with `code`
+ * `ADDON_VERSION_MISMATCH` when they differ, and `UNSUPPORTED_PLATFORM` when
+ * the package has no library for this platform (Linux needs glibc 2.28 or
+ * later).
+ */
+export const version: string
