@@ -68,8 +68,12 @@ fn command(fixture: &Provisioned, name: &str, command: &mut Command) -> Output {
     };
     assert!(
         output.status.success(),
-        "step {name}: exit {:?}; stderr: {}",
+        "step {name}: exit {:?}; stdout: {}; stderr: {}",
         output.status.code(),
+        String::from_utf8_lossy(&output.stdout)
+            .chars()
+            .take(4096)
+            .collect::<String>(),
         String::from_utf8_lossy(&output.stderr)
             .chars()
             .take(4096)
@@ -109,6 +113,22 @@ fn prepare(fixture: &Provisioned, label: &str, canary: &'static str, short: bool
         .replace(&fixture.device.to_string(), &device.to_string())
         .replace(&fixture.service.to_string(), &service.to_string())
         .replace(CANARY, canary);
+    // The supervisor socket defaults to the profile's directory, which under
+    // macOS's per-user temporary directory is longer than a Unix socket
+    // address allows (103 bytes); `disconnect` then exits 2 `CONFIG_ERROR`.
+    // Name a short one directly in the temporary directory (task row E1-68).
+    #[cfg(unix)]
+    let profile = {
+        assert!(
+            !profile.contains("[supervisor]"),
+            "the profile template gained a [supervisor] table; merge the socket path into it"
+        );
+        let socket = env::temp_dir().join(format!("m6c233-{:.8}.sock", device.simple()));
+        format!(
+            "{profile}\n[supervisor]\nipc_path = \"{}\"\n",
+            socket.to_str().expect("socket path")
+        )
+    };
     fs::write(&config, profile).expect("new profile");
     command(
         fixture,
