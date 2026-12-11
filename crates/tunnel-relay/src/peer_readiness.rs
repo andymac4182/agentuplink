@@ -375,6 +375,23 @@ impl RequiredRoute {
         self.excused_by_departure = false;
     }
 
+    /// Whether this route's evidence survives the signed target `target`
+    /// for the same route key: the pin set is unchanged, or the key the last
+    /// successful probe authenticated is still approved (M8-C30).  When it
+    /// does not, installing `target` resets the route to
+    /// [`PeerProbeState::Pending`].  The one rule serves the install
+    /// ([`RouteTable::replace_routes`]) and the read
+    /// ([`RouteTable::evidence_covers`]), so they cannot disagree (E1-43).
+    fn survives(&self, target: &PeerRouteTarget) -> bool {
+        self.target.same_pins(target)
+            || self.proven_spki.as_ref().is_some_and(|proven| {
+                target
+                    .approved_spki_sha256()
+                    .iter()
+                    .any(|pin| pin == proven)
+            })
+    }
+
     /// Whether this route is excused as absent right now.
     fn excused(&self, freshness: Duration) -> bool {
         self.state == PeerProbeState::Absent
@@ -775,15 +792,7 @@ impl RouteTable {
             // any less reachable, and resetting it to `Pending` withdrew
             // public readiness until the next probe pass completed (M8-C30).
             // With no recorded proof, any pin change still resets, as before.
-            let previous = installed.filter(|previous| {
-                previous.target.same_pins(&target)
-                    || previous.proven_spki.as_ref().is_some_and(|proven| {
-                        target
-                            .approved_spki_sha256()
-                            .iter()
-                            .any(|pin| pin == proven)
-                    })
-            });
+            let previous = installed.filter(|previous| previous.survives(&target));
             let route_state = previous.map_or(PeerProbeState::Pending, |previous| previous.state);
             let last_probe = previous.and_then(|previous| previous.last_probe);
             let available_capacity = previous.and_then(|previous| previous.available_capacity);
@@ -817,6 +826,23 @@ impl RouteTable {
         self.routes = next;
         self.routes_known = true;
         self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Whether the installed evidence still stands for every route in
+    /// `targets`, the route set current signed membership requires now
+    /// (task row E1-43).  `false` exactly when installing `targets` would
+    /// leave a route [`PeerProbeState::Pending`]: a route not installed yet,
+    /// or one whose pins changed so that the key its probe proved is no
+    /// longer approved (a withdrawal, a retirement, a re-sign).  A route that
+    /// is installed and no longer required is not judged here; the next
+    /// install drops it.
+    fn evidence_covers(&self, targets: &[PeerRouteTarget]) -> bool {
+        self.routes_known
+            && targets.iter().all(|target| {
+                self.routes
+                    .get(&target.key())
+                    .is_some_and(|installed| installed.survives(target))
+            })
     }
 
     /// Whether every route and capacity prerequisite holds right now.  Probe
@@ -1535,6 +1561,31 @@ impl PeerReadiness {
             listener == PeerListenerState::Bound && table.routes_ready()
         })
     }
+
+    /// [`Self::is_ready`], and the installed evidence still stands for the
+    /// route set signed membership requires at this instant (task row
+    /// E1-43).  The installed set is replaced only by a refresh pass, while
+    /// membership moves on its own task; between the two, `is_ready` alone
+    /// answers from evidence the next pass is about to discard, so a relay
+    /// read ready and then refused public work at that pass.  Both are judged
+    /// against one sample of the table.
+    #[must_use]
+    pub fn is_ready_for(&self, targets: &[PeerRouteTarget]) -> bool {
+        self.admission_sample().is_some_and(|(listener, table)| {
+            listener == PeerListenerState::Bound
+                && table.routes_ready()
+                && table.evidence_covers(targets)
+        })
+    }
+
+    /// Whether the installed evidence still stands for `targets`; see
+    /// [`Self::is_ready_for`].  Says nothing about reachability: it is what
+    /// tells the refresh loop that a pass is due now and not at its next
+    /// tick.
+    #[must_use]
+    pub fn evidence_covers(&self, targets: &[PeerRouteTarget]) -> bool {
+        self.current_table().evidence_covers(targets)
+    }
 }
 
 #[cfg(test)]
@@ -1610,6 +1661,75 @@ mod tests {
             .await
             .expect("replacement route set");
         assert!(!readiness.is_ready(), "the proven key was retired");
+    }
+
+    /// **E1-43.** Readiness judged against the route set signed membership
+    /// requires *now* is false wherever installing that set would reset a
+    /// route to `Pending`, and true wherever it would keep the proof.  The
+    /// table is never touched: no refresh pass has run.
+    #[tokio::test]
+    async fn readiness_is_withheld_where_the_next_install_would_reset_a_route() {
+        let (readiness, old) = ready_with_one_route(true).await;
+        let cases: [(&str, Vec<PeerRouteTarget>, bool); 6] = [
+            ("the installed set", vec![old.clone()], true),
+            (
+                "a key added beside the proven one",
+                vec![target_with_pins("relay-a", &["aa", "bb"])],
+                true,
+            ),
+            (
+                "the proven key withdrawn",
+                vec![target_with_pins("relay-a", &["bb"])],
+                false,
+            ),
+            (
+                "a route not installed yet",
+                vec![old.clone(), target_with_pins("relay-bb", &["cc"])],
+                false,
+            ),
+            (
+                "the same node at another endpoint",
+                vec![PeerRouteTarget {
+                    peer_endpoint: "10.0.0.99:8443".to_owned(),
+                    ..old.clone()
+                }],
+                false,
+            ),
+            ("an installed route no longer required", Vec::new(), true),
+        ];
+        for (case, targets, expected) in cases {
+            assert_eq!(
+                readiness.is_ready_for(&targets),
+                expected,
+                "E1-43: ready against {case}"
+            );
+            assert_eq!(
+                readiness.evidence_covers(&targets),
+                expected,
+                "E1-43: evidence current against {case}"
+            );
+            // The decision is the install's own: installing the set on a
+            // copy of this table leaves it ready exactly when it was covered.
+            let copy = ready_with_one_route(true).await.0;
+            copy.replace_required_routes(targets.clone())
+                .await
+                .expect("route set");
+            let reset = copy
+                .current_table()
+                .routes
+                .values()
+                .any(|route| route.state == PeerProbeState::Pending);
+            assert_eq!(!reset, expected, "E1-43: install of {case}");
+        }
+        assert!(readiness.is_ready(), "the table itself was never changed");
+
+        // Without a recorded proof any pin change resets, as the install does.
+        let (unproven, _) = ready_with_one_route(false).await;
+        assert!(!unproven.is_ready_for(&[target_with_pins("relay-a", &["aa", "bb"])]));
+
+        // Coverage never makes an unready table ready.
+        readiness.mark_route_unreachable(&old).await;
+        assert!(!readiness.is_ready_for(&[old]));
     }
 
     /// Whether any installed route still carries a probe proof. The proof is

@@ -2095,6 +2095,16 @@ impl MembershipRuntime {
             .readiness
     }
 
+    /// Subscribe to this runtime's publications (task row E1-43): every
+    /// installed record set, readiness change and admission change.  The
+    /// peer refresh loop waits on it so a signed route set that no longer
+    /// matches the installed route evidence is installed and probed at once
+    /// and not at the loop's next tick.  It carries no state to the caller.
+    #[must_use]
+    pub fn changes(&self) -> MembershipChanges {
+        MembershipChanges(self.shared.published.subscribe())
+    }
+
     /// Return bounded peer route targets from the current verified signed
     /// directory.  The target contains only the private endpoint, TLS name,
     /// and currently valid public SPKI pins needed for an authenticated
@@ -2349,6 +2359,18 @@ fn local_key_approval_at(
         listed = LocalKeyApproval::OutsideWindow;
     }
     listed
+}
+
+/// A subscription to a [`MembershipRuntime`]'s publications; see
+/// [`MembershipRuntime::changes`].
+pub struct MembershipChanges(watch::Receiver<Arc<PublishedState>>);
+
+impl MembershipChanges {
+    /// Wait for the next publication.  `false` when the runtime is gone and
+    /// nothing will be published again.
+    pub async fn changed(&mut self) -> bool {
+        self.0.changed().await.is_ok()
+    }
 }
 
 fn route_targets_at(verifier: &MembershipVerifier, now: DateTime<Utc>) -> Vec<PeerRouteTarget> {
