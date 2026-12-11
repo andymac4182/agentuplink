@@ -114,6 +114,11 @@ pub(super) struct DeviceHttpState {
     notifier: ResetNotifier,
     /// Response writer: the parked write and the FIN queued behind it.
     writer: WriterState,
+    /// The reason of this exchange's own RESET while the full output queues
+    /// refuse it: at most one per stream, no payload, retried on the actor
+    /// tick until it is sequenced or another RESET ends the stream (task
+    /// row M6-C277).
+    held_reset: Option<u16>,
     parked_high_water: usize,
     receive_window: u64,
     /// This connector's writer freeze, observed by the bridge's clocks.
@@ -226,6 +231,7 @@ impl DeviceHttpState {
             reader: None,
             notifier,
             writer: WriterState::Idle,
+            held_reset: None,
             parked_high_water: 0,
             receive_window,
             freeze,
@@ -410,9 +416,9 @@ impl DeviceHttpState {
         }
     }
 
-    /// A parked write or a held FIN waits for a retry.
+    /// A parked write, a held FIN or a held RESET waits for a retry.
     fn awaits_retry(&self) -> bool {
-        !self.writer.is_idle()
+        !self.writer.is_idle() || self.held_reset.is_some()
     }
 
     /// Publish this connector's writer-freeze state to the exchange task.
@@ -772,6 +778,7 @@ impl M2Actor {
                         "parked_bytes": http.writer.parked_len().unwrap_or(0),
                         "parked_high_water": http.parked_high_water,
                         "finish_after_parked": http.writer.finish_queued(),
+                        "reset_held": http.held_reset.is_some(),
                         "cancel_received": http.cancel_received,
                     }),
                 );
@@ -958,6 +965,30 @@ impl M2Actor {
     /// lost nor sequenced twice, and the FIN stays behind them (task row
     /// M6-C277).  A session-fatal error fails both reply slots explicitly.
     pub(super) async fn retry_http_parked(&mut self, stream_id: u64) -> Result<(), ClientError> {
+        let held_reset = self
+            .streams
+            .get(&stream_id)
+            .and_then(|stream| stream.http.as_ref())
+            .and_then(|http| http.held_reset);
+        if let Some(reason) = held_reset {
+            // The RESET already failed everything the writer held.  It is
+            // dropped as sequenced, or as superseded when another RESET of
+            // this stream was queued meanwhile.
+            return match self.http_emit_reset(stream_id, reason).await {
+                Ok(()) => {
+                    if let Some(http) = self
+                        .streams
+                        .get_mut(&stream_id)
+                        .and_then(|stream| stream.http.as_mut())
+                    {
+                        http.held_reset = None;
+                    }
+                    Ok(())
+                }
+                Err(ClientError::QueueLimit) => Ok(()),
+                Err(error) => Err(error),
+            };
+        }
         let parked = self
             .streams
             .get(&stream_id)
@@ -1058,6 +1089,16 @@ impl M2Actor {
         Ok(())
     }
 
+    async fn http_emit_reset(&mut self, stream_id: u64, reason: u16) -> Result<(), ClientError> {
+        self.emit_or_defer(PendingOutput {
+            stream_id,
+            kind: FrameKind::Reset,
+            payload: Vec::new(),
+            reset_reason: Some(reason),
+        })
+        .await
+    }
+
     async fn http_emit_fin(&mut self, stream_id: u64) -> Result<(), ClientError> {
         self.emit_or_defer(PendingOutput {
             stream_id,
@@ -1085,6 +1126,11 @@ impl M2Actor {
             let _ = reply.send(false);
             return Ok(());
         };
+        if http.held_reset.is_some() {
+            // This exchange's RESET waits for queue room: no FIN precedes it.
+            let _ = reply.send(false);
+            return Ok(());
+        }
         let Some(reply) = http.defer_finish(reply) else {
             return Ok(());
         };
@@ -1128,10 +1174,12 @@ impl M2Actor {
         };
         let operation_id = stream.operation_id.clone();
         let after_fin = stream.input.fin();
+        let mut reset_held = false;
         if let Some(http) = stream.http.as_mut() {
             http.abort(reason, after_fin);
+            reset_held = http.held_reset.is_some();
         }
-        if stream.output.reset() || stream.output.reset_queued() {
+        if stream.output.reset() || stream.output.reset_queued() || reset_held {
             return Ok(());
         }
         // The exchange ends with this RESET: nothing is left to authorize.
@@ -1151,13 +1199,24 @@ impl M2Actor {
             }),
         ));
         self.send_critical_control(status, None)?;
-        self.emit_or_defer(PendingOutput {
-            stream_id,
-            kind: FrameKind::Reset,
-            payload: Vec::new(),
-            reset_reason: Some(reason),
-        })
-        .await
+        match self.http_emit_reset(stream_id, reason).await {
+            // The full carrier and pending-output queues refused the RESET.
+            // Ending the session would end every other stream with it, and
+            // dropping the RESET would leave the owner waiting: it is held
+            // for this stream and retried on the actor tick (task row
+            // M6-C277).
+            Err(ClientError::QueueLimit) => {
+                if let Some(http) = self
+                    .streams
+                    .get_mut(&stream_id)
+                    .and_then(|stream| stream.http.as_mut())
+                {
+                    http.held_reset = Some(reason);
+                }
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     /// An owner control `CANCEL` for an HTTP stream: stop the handler at
@@ -2042,6 +2101,65 @@ mod tests {
         );
         saturated.drain().await;
         assert!(saturated.stream_frames().is_empty(), "the FIN is sent once");
+    }
+
+    /// Task row M6-C277: a handler RESET the full queues refuse is held for
+    /// the stream and sequenced exactly once by a later retry.  It neither
+    /// ends the session nor lets a FIN be sent in its place.
+    #[tokio::test]
+    async fn m6_c277_a_reset_the_queues_refuse_is_held_and_sent_once() {
+        let mut saturated = saturated();
+        let (reset, mut reset_rx) = oneshot::channel();
+        let result = saturated
+            .actor
+            .handle_http_request(HttpActorRequest::Reset {
+                stream_id: 1,
+                reason: reset_reason::ADAPTER_FAILURE,
+                outcome: "failed",
+                code: "upstream_failed",
+                execution: "unknown",
+                reply: reset,
+            })
+            .await;
+        assert!(
+            result.is_ok(),
+            "a full output queue is backpressure, not a session fault: {result:?}"
+        );
+        assert!(matches!(reset_rx.try_recv(), Ok(true)));
+        assert!(!saturated.actor.streams[&1].output.reset());
+        // A FIN asked for while the RESET waits is refused, not sent.
+        let (finish, mut finish_rx) = oneshot::channel();
+        saturated
+            .actor
+            .handle_http_request(HttpActorRequest::Finish {
+                stream_id: 1,
+                reply: finish,
+            })
+            .await
+            .expect("a FIN behind a held RESET is refused, not fatal");
+        assert!(matches!(finish_rx.try_recv(), Ok(false)));
+        // A retry against the still-full queues keeps holding it.
+        saturated
+            .actor
+            .retry_all_http_parked()
+            .await
+            .expect("a still refused RESET stays held");
+        assert!(!saturated.actor.streams[&1].output.reset());
+        saturated.drain().await;
+        assert!(saturated.actor.streams[&1].output.reset());
+        assert_eq!(
+            saturated.stream_frames(),
+            vec![(
+                FrameKind::Reset,
+                1,
+                reset_reason::ADAPTER_FAILURE.to_be_bytes().to_vec()
+            )]
+        );
+        saturated.drain().await;
+        assert!(
+            saturated.stream_frames().is_empty(),
+            "the RESET is sent once"
+        );
     }
 
     #[test]
