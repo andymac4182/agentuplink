@@ -1,26 +1,29 @@
-//! M6-C275: a rotation attempt aborted while its catalog ticket is still
-//! being issued.
+//! M6-C275: a rotation attempt whose catalog ticket is still being issued.
 //!
 //! On a cluster-profile session the attempt is reserved first and its
 //! attachment ticket is issued by the catalog in the background; PREPARE is
-//! published only when that result returns.  The attempt's handshake clock
-//! runs meanwhile, and a connector report can name the attempt, so the
-//! attempt can be `Aborting`, or already back to `Active`, when the result
-//! arrives.  These drive the real handlers on a session whose issue is in
-//! flight and deliver the result late, as the actor loop would.
+//! published only when that result returns.  Until then the connector has
+//! never heard of the attempt, while the attempt's handshake clock already
+//! runs.  An unpublished attempt is therefore retired by the owner alone:
+//! no ROTATE_ABORT (a connector ends the session over one for an attempt it
+//! was never sent; `an_abort_for_an_attempt_never_prepared_is_a_protocol_error`
+//! in tunnel-client), no wait for ROTATE_ABORTED, and the ticket that
+//! returns late is ignored.  These drive the real handlers on a session
+//! whose issue is in flight and deliver the result as the actor loop would.
 
 use chrono::Utc;
 use tokio::sync::mpsc::error::TryRecvError;
 use tunnel_catalog::{AttachmentTicket, AttachmentTicketLocator};
 use tunnel_protocol::ControlMessage;
-use tunnel_protocol::rotation::RotationPhase;
+use tunnel_protocol::rotation::{RecoveryReason, RotationPhase};
 use tunnel_protocol::rotation_control::{
     RotateAbort, RotateAborted, RotateCandidateFailed, RotationAttemptIdentity,
 };
 
 use super::stream_identity_tests::actor_with_a_rotation_due;
 use super::{
-    ControlOutbound, ControlRegistration, OwnerFencing, RelayActor, RotationStart, SessionKey,
+    CandidateFailureReports, ControlOutbound, ControlRegistration, OwnerFencing, RelayActor,
+    RotationStart, SessionKey,
 };
 
 /// Short enough to wait out in real time: the rotation clock is the process
@@ -128,26 +131,18 @@ fn the_abort(messages: Vec<ControlMessage>) -> RotateAbort {
     aborts.remove(0)
 }
 
-/// Let the handshake deadline pass with the ticket still in flight and poll
-/// it as the deadline wake does.  Returns the owner's ROTATE_ABORT.
-async fn abort_at_the_handshake_deadline(
-    actor: &mut RelayActor,
-    registration: &mut ControlRegistration,
-    key: &SessionKey,
-) -> RotateAbort {
+async fn past_the_handshake_deadline() {
     tokio::time::sleep(std::time::Duration::from_millis(HANDSHAKE_MS + 20)).await;
-    assert_eq!(
-        actor.poll_recovery_and_rotation_deadline_at(key, super::monotonic_millis()),
-        None,
-        "the handshake deadline aborts the attempt; it does not end the session"
-    );
-    assert_eq!(phase(actor, key), Some(RotationPhase::Aborting));
-    let messages = queued(registration);
-    assert!(
-        prepares(&messages).is_empty(),
-        "no PREPARE before the ticket"
-    );
-    the_abort(messages)
+}
+
+fn current_attempt(actor: &RelayActor, key: &SessionKey) -> Option<RotationAttemptIdentity> {
+    actor
+        .sessions
+        .get(&key.scope())?
+        .rotation
+        .as_ref()?
+        .attempt
+        .clone()
 }
 
 async fn connector_aborted(actor: &mut RelayActor, key: &SessionKey, abort: &RotateAbort) {
@@ -171,10 +166,10 @@ async fn the_next_rotation_prepares(
     actor: &mut RelayActor,
     registration: &mut ControlRegistration,
     key: &SessionKey,
-    aborted: &RotationAttemptIdentity,
+    ended: &RotationAttemptIdentity,
 ) {
     let next = start_pending(actor, key);
-    assert_ne!(&next, aborted);
+    assert_ne!(&next, ended);
     actor
         .finish_catalog_ticket(key, &next, Ok(ticket(key, "next")))
         .await;
@@ -191,55 +186,253 @@ async fn the_next_rotation_prepares(
     );
 }
 
-/// The reported defect.  The handshake deadline aborts the attempt while
-/// its ticket is being issued and the connector acknowledges the abort, so
-/// the session is `Active` with no attempt when the ticket arrives.  The
-/// result is for an attempt that has ended: the session stays up, nothing is
-/// published for it, and the next rotation prepares.
+/// The handshake deadline passes with the ticket still in flight.  The
+/// attempt is retired by the owner alone: nothing is sent to the connector,
+/// the session is `Active` with no attempt and no reservation, and the
+/// rotation interval starts afresh as after any ended attempt.  The ticket
+/// (or the failure) that returns afterwards is ignored, and the next
+/// rotation reaches its PREPARE.
 ///
-/// Before the fix the reservation survived the abort, the result matched it,
-/// found no attempt deadline and closed the session
-/// `ATTACHMENT_TICKET_EXPIRED`.
+/// Before this rule the owner sent ROTATE_ABORT for the unpublished attempt
+/// and waited in `Aborting` for a ROTATE_ABORTED no connector sends.
 #[tokio::test]
-async fn a_ticket_that_arrives_after_the_deadline_abort_completed_is_ignored() {
-    let (mut actor, mut registration, key) = due("ticket-after-abort").await;
+async fn the_handshake_deadline_retires_an_unpublished_attempt_without_an_abort() {
+    let (mut actor, mut registration, key) = due("unpublished-deadline").await;
     let attempt = start_pending(&mut actor, &key);
-    let abort = abort_at_the_handshake_deadline(&mut actor, &mut registration, &key).await;
-    assert_eq!(abort.attempt, attempt);
-    connector_aborted(&mut actor, &key, &abort).await;
+    past_the_handshake_deadline().await;
+    let before = std::time::Instant::now();
+
+    assert_eq!(
+        actor.poll_recovery_and_rotation_deadline_at(&key, super::monotonic_millis()),
+        None,
+        "retiring an unpublished attempt does not end the session"
+    );
+
+    let sent = queued(&mut registration);
+    assert!(
+        sent.is_empty(),
+        "nothing may be sent for an attempt the connector never heard of: {sent:?}"
+    );
     assert_eq!(phase(&actor, &key), Some(RotationPhase::Active));
-    let _ = queued(&mut registration);
+    assert_eq!(current_attempt(&actor, &key), None);
+    assert_eq!(pending_attempt(&actor, &key), None);
+    assert!(actor.tickets.is_empty());
+    let session = actor.sessions.get(&key.scope()).expect("session");
+    assert!(
+        session.last_rotation >= before,
+        "the rotation interval starts afresh when the attempt is retired"
+    );
+    assert!(
+        session
+            .rotation
+            .as_ref()
+            .is_some_and(|rotation| rotation.tombstones.is_empty()),
+        "an attempt that was never on the wire leaves no tombstone"
+    );
 
     actor
         .finish_catalog_ticket(&key, &attempt, Ok(ticket(&key, "late")))
         .await;
-
+    actor
+        .finish_catalog_ticket(&key, &attempt, Err("late synthetic error".to_owned()))
+        .await;
     assert!(
         actor.sessions.contains_key(&key.scope()),
-        "a late ticket for an aborted attempt must not close the session"
+        "a late ticket result for a retired attempt must not close the session"
     );
-    assert!(
-        prepares(&queued(&mut registration)).is_empty(),
-        "no PREPARE for the aborted attempt"
-    );
+    assert!(queued(&mut registration).is_empty());
     assert!(actor.tickets.is_empty(), "its ticket is not registered");
     assert_eq!(phase(&actor, &key), Some(RotationPhase::Active));
     the_next_rotation_prepares(&mut actor, &mut registration, &key, &attempt).await;
 }
 
-/// The completed abort releases the reservation itself: the next rotation
-/// does not wait for the catalog to answer for the aborted attempt.  That
-/// answer, arriving while the next attempt's own issue is in flight, names
-/// another attempt and changes nothing.
+/// A deadline poll that runs late, past the attempt's absolute (overlap)
+/// deadline, still retires the unpublished attempt: the rule that ends a
+/// session there is about an abort or drain the connector takes part in.
 ///
-/// Before the fix the next rotation was refused for as long as the aborted
-/// attempt's issue was outstanding.
+/// Before this rule the poll returned `ROTATION_DEADLINE_EXPIRED` and the
+/// session was closed.
 #[tokio::test]
-async fn the_next_rotation_does_not_wait_for_the_aborted_attempts_ticket() {
+async fn a_poll_past_the_overlap_deadline_still_retires_an_unpublished_attempt() {
+    let (mut actor, mut registration, key) = due("unpublished-overlap").await;
+    let _attempt = start_pending(&mut actor, &key);
+
+    assert_eq!(
+        actor.poll_recovery_and_rotation_deadline_at(
+            &key,
+            super::monotonic_millis() + OVERLAP_MS + 1
+        ),
+        None,
+        "an unpublished attempt past its overlap deadline does not end the session"
+    );
+
+    assert!(queued(&mut registration).is_empty());
+    assert_eq!(phase(&actor, &key), Some(RotationPhase::Active));
+    assert_eq!(current_attempt(&actor, &key), None);
+    assert_eq!(pending_attempt(&actor, &key), None);
+}
+
+/// An attempt whose PREPARE was queued keeps the coordinated abort: at its
+/// handshake deadline the owner sends the one ROTATE_ABORT and waits in
+/// `Aborting` for the connector, exactly as before.
+#[tokio::test]
+async fn a_published_attempt_keeps_the_bilateral_abort() {
+    let (mut actor, mut registration, key) = due("published-deadline").await;
+    let attempt = start_pending(&mut actor, &key);
+    actor
+        .finish_catalog_ticket(&key, &attempt, Ok(ticket(&key, "issued")))
+        .await;
+    assert_eq!(prepares(&queued(&mut registration)), vec![attempt.clone()]);
+    past_the_handshake_deadline().await;
+
+    assert_eq!(
+        actor.poll_recovery_and_rotation_deadline_at(&key, super::monotonic_millis()),
+        None
+    );
+
+    let abort = the_abort(queued(&mut registration));
+    assert_eq!(abort.attempt, attempt);
+    assert_eq!(phase(&actor, &key), Some(RotationPhase::Aborting));
+    assert_eq!(current_attempt(&actor, &key), Some(attempt));
+    assert!(
+        actor.tickets.is_empty(),
+        "the published candidate ticket is withdrawn with the abort"
+    );
+    connector_aborted(&mut actor, &key, &abort).await;
+    assert_eq!(phase(&actor, &key), Some(RotationPhase::Active));
+}
+
+/// A connector report cannot name an attempt it was never sent.  One that
+/// does is counted and ignored like any other report that does not match an
+/// attempt the connector can know: nothing is aborted, the issue stays in
+/// flight, and its ticket then publishes the PREPARE as usual.
+///
+/// Before this rule the report was accepted on the attempt's identity alone
+/// and the owner sent ROTATE_ABORT for the unpublished attempt.
+#[tokio::test]
+async fn a_report_for_an_unpublished_attempt_is_counted_and_ignored() {
+    let (mut actor, mut registration, key) = due("unpublished-report").await;
+    let attempt = start_pending(&mut actor, &key);
+
+    actor
+        .inbound_control(
+            key.clone(),
+            ControlMessage::RotateCandidateFailed(RotateCandidateFailed {
+                message_id: "report-during-issue".to_owned(),
+                attempt: attempt.clone(),
+                reason: "dial_failed".to_owned(),
+            }),
+        )
+        .await;
+
+    assert!(actor.sessions.contains_key(&key.scope()));
+    let sent = queued(&mut registration);
+    assert!(sent.is_empty(), "no ROTATE_ABORT: {sent:?}");
+    assert_eq!(phase(&actor, &key), Some(RotationPhase::Preparing));
+    assert_eq!(pending_attempt(&actor, &key), Some(attempt.clone()));
+    assert_eq!(
+        actor.snapshot().candidate_failure_reports,
+        CandidateFailureReports {
+            accepted: 0,
+            ignored: 1
+        }
+    );
+
+    actor
+        .finish_catalog_ticket(&key, &attempt, Ok(ticket(&key, "issued")))
+        .await;
+    assert_eq!(prepares(&queued(&mut registration)), vec![attempt]);
+    assert_eq!(phase(&actor, &key), Some(RotationPhase::Preparing));
+}
+
+/// Put the attempt in `Aborting` with its ticket still in flight and the
+/// ROTATE_ABORT queued.  No handler reaches this state any more (the
+/// deadline retires an unpublished attempt and a report for one is
+/// ignored); the three tests below hold the second fence, the one in
+/// `finish_catalog_ticket` and at the abort's completion, against a future
+/// abort cause that does.
+fn force_the_abort(
+    actor: &mut RelayActor,
+    registration: &mut ControlRegistration,
+    key: &SessionKey,
+    attempt: &RotationAttemptIdentity,
+) -> RotateAbort {
+    actor
+        .with_rotation_mut(key, |_session, rotation| {
+            rotation.state.abort(
+                attempt,
+                super::monotonic_millis(),
+                RecoveryReason::CandidateTransportLost,
+            )
+        })
+        .expect("the machine aborts the preparing attempt");
+    actor.emit_rotation_abort(key, "candidate handshake timeout");
+    assert_eq!(phase(actor, key), Some(RotationPhase::Aborting));
+    the_abort(queued(registration))
+}
+
+/// A ticket that returns while an abort of its attempt is completing must
+/// not publish that attempt's PREPARE behind its ROTATE_ABORT, nor register
+/// the ticket; the abort then completes as usual.
+#[tokio::test]
+async fn a_ticket_that_arrives_while_an_abort_completes_publishes_no_prepare() {
+    let (mut actor, mut registration, key) = due("ticket-during-abort").await;
+    let attempt = start_pending(&mut actor, &key);
+    let abort = force_the_abort(&mut actor, &mut registration, &key, &attempt);
+
+    actor
+        .finish_catalog_ticket(&key, &attempt, Ok(ticket(&key, "late")))
+        .await;
+
+    assert!(actor.sessions.contains_key(&key.scope()));
+    assert_eq!(
+        prepares(&queued(&mut registration)),
+        Vec::<RotationAttemptIdentity>::new(),
+        "no PREPARE may follow the attempt's ROTATE_ABORT"
+    );
+    assert!(actor.tickets.is_empty(), "its ticket is not registered");
+    assert_eq!(phase(&actor, &key), Some(RotationPhase::Aborting));
+    assert_eq!(pending_attempt(&actor, &key), None);
+
+    connector_aborted(&mut actor, &key, &abort).await;
+    assert_eq!(phase(&actor, &key), Some(RotationPhase::Active));
+    let _ = queued(&mut registration);
+    the_next_rotation_prepares(&mut actor, &mut registration, &key, &attempt).await;
+}
+
+/// A catalog failure for an attempt that is already aborting is no reason to
+/// end the session: the ticket was not going to be used.
+#[tokio::test]
+async fn a_ticket_failure_that_arrives_while_an_abort_completes_keeps_the_session() {
+    let (mut actor, mut registration, key) = due("ticket-error-during-abort").await;
+    let attempt = start_pending(&mut actor, &key);
+    let abort = force_the_abort(&mut actor, &mut registration, &key, &attempt);
+
+    actor
+        .finish_catalog_ticket(&key, &attempt, Err("late synthetic error".to_owned()))
+        .await;
+
+    assert!(
+        actor.sessions.contains_key(&key.scope()),
+        "a failed issue for an aborting attempt must not close the session"
+    );
+    assert_eq!(phase(&actor, &key), Some(RotationPhase::Aborting));
+    connector_aborted(&mut actor, &key, &abort).await;
+    assert_eq!(phase(&actor, &key), Some(RotationPhase::Active));
+    let _ = queued(&mut registration);
+    the_next_rotation_prepares(&mut actor, &mut registration, &key, &attempt).await;
+}
+
+/// A completed abort releases the reservation itself, so the next rotation
+/// does not wait for the catalog to answer for the aborted attempt; that
+/// answer, arriving during the next attempt's own issue, changes nothing.
+#[tokio::test]
+async fn a_completed_abort_releases_the_reservation() {
     let (mut actor, mut registration, key) = due("rotation-after-abort").await;
     let attempt = start_pending(&mut actor, &key);
-    let abort = abort_at_the_handshake_deadline(&mut actor, &mut registration, &key).await;
+    let abort = force_the_abort(&mut actor, &mut registration, &key, &attempt);
     connector_aborted(&mut actor, &key, &abort).await;
+    assert_eq!(phase(&actor, &key), Some(RotationPhase::Active));
     assert_eq!(
         pending_attempt(&actor, &key),
         None,
@@ -266,109 +459,9 @@ async fn the_next_rotation_does_not_wait_for_the_aborted_attempts_ticket() {
     assert_eq!(actor.tickets.len(), 1);
 }
 
-/// The ticket can also arrive while the abort is still completing: the
-/// ROTATE_ABORT is out and the connector has not answered.  The attempt no
-/// longer admits a candidate, so its PREPARE must not follow its ABORT and
-/// its ticket must not be registered; the abort then completes as usual.
-///
-/// Before the fix the PREPARE for the aborting attempt was queued behind the
-/// ROTATE_ABORT and the ticket the abort had just withdrawn was registered.
-#[tokio::test]
-async fn a_ticket_that_arrives_while_the_deadline_abort_completes_publishes_no_prepare() {
-    let (mut actor, mut registration, key) = due("ticket-during-abort").await;
-    let attempt = start_pending(&mut actor, &key);
-    let abort = abort_at_the_handshake_deadline(&mut actor, &mut registration, &key).await;
-
-    actor
-        .finish_catalog_ticket(&key, &attempt, Ok(ticket(&key, "late")))
-        .await;
-
-    assert!(actor.sessions.contains_key(&key.scope()));
-    assert_eq!(
-        prepares(&queued(&mut registration)),
-        Vec::<RotationAttemptIdentity>::new(),
-        "no PREPARE may follow the attempt's ROTATE_ABORT"
-    );
-    assert!(actor.tickets.is_empty(), "its ticket is not registered");
-    assert_eq!(phase(&actor, &key), Some(RotationPhase::Aborting));
-    assert_eq!(pending_attempt(&actor, &key), None);
-
-    connector_aborted(&mut actor, &key, &abort).await;
-    assert_eq!(phase(&actor, &key), Some(RotationPhase::Active));
-    let _ = queued(&mut registration);
-    the_next_rotation_prepares(&mut actor, &mut registration, &key, &attempt).await;
-}
-
-/// A catalog failure for an attempt that is already aborting is no reason to
-/// end the session: the ticket was not going to be used.
-///
-/// Before the fix it closed the session `ATTACHMENT_TICKET_UNAVAILABLE`.
-#[tokio::test]
-async fn a_ticket_failure_that_arrives_while_the_abort_completes_keeps_the_session() {
-    let (mut actor, mut registration, key) = due("ticket-error-during-abort").await;
-    let attempt = start_pending(&mut actor, &key);
-    let abort = abort_at_the_handshake_deadline(&mut actor, &mut registration, &key).await;
-
-    actor
-        .finish_catalog_ticket(&key, &attempt, Err("late synthetic error".to_owned()))
-        .await;
-
-    assert!(
-        actor.sessions.contains_key(&key.scope()),
-        "a failed issue for an aborting attempt must not close the session"
-    );
-    assert_eq!(phase(&actor, &key), Some(RotationPhase::Aborting));
-    connector_aborted(&mut actor, &key, &abort).await;
-    assert_eq!(phase(&actor, &key), Some(RotationPhase::Active));
-    let _ = queued(&mut registration);
-    the_next_rotation_prepares(&mut actor, &mut registration, &key, &attempt).await;
-}
-
-/// The other abort that can run while the ticket is in flight: a connector
-/// report naming the attempt.  An honest connector cannot name an attempt
-/// whose PREPARE it has not been sent, but the owner accepts a report on the
-/// attempt's identity alone, so the path is reachable and is held to the
-/// same rule.
-///
-/// Before the fix the late ticket published the PREPARE behind the
-/// ROTATE_ABORT, as on the deadline path.
-#[tokio::test]
-async fn a_ticket_that_arrives_after_a_reported_abort_publishes_no_prepare() {
-    let (mut actor, mut registration, key) = due("ticket-after-report").await;
-    let attempt = start_pending(&mut actor, &key);
-    actor
-        .inbound_control(
-            key.clone(),
-            ControlMessage::RotateCandidateFailed(RotateCandidateFailed {
-                message_id: "report-during-issue".to_owned(),
-                attempt: attempt.clone(),
-                reason: "dial_failed".to_owned(),
-            }),
-        )
-        .await;
-    assert_eq!(phase(&actor, &key), Some(RotationPhase::Aborting));
-    let abort = the_abort(queued(&mut registration));
-
-    actor
-        .finish_catalog_ticket(&key, &attempt, Ok(ticket(&key, "late")))
-        .await;
-
-    assert!(actor.sessions.contains_key(&key.scope()));
-    assert_eq!(
-        prepares(&queued(&mut registration)),
-        Vec::<RotationAttemptIdentity>::new(),
-        "no PREPARE may follow the attempt's ROTATE_ABORT"
-    );
-    assert!(actor.tickets.is_empty());
-    connector_aborted(&mut actor, &key, &abort).await;
-    assert_eq!(phase(&actor, &key), Some(RotationPhase::Active));
-    let _ = queued(&mut registration);
-    the_next_rotation_prepares(&mut actor, &mut registration, &key, &attempt).await;
-}
-
 /// A session that ends with the issue in flight takes its reservation with
 /// it: either late result finds no session and does nothing.  This pins
-/// behaviour the fix did not change (it passes without the fix).
+/// behaviour M6-C275 did not change (it passes without the fix).
 #[tokio::test]
 async fn a_ticket_that_arrives_after_the_session_closed_does_nothing() {
     let (mut actor, _registration, key) = due("ticket-after-close").await;

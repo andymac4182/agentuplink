@@ -3887,11 +3887,15 @@ type PendingConsumerRecord = (Vec<u8>, oneshot::Sender<Result<Vec<u8>, EchoOutco
 /// * `attempt_deadline_ms` follows the control journal, which a recovery
 ///   begin or retry replaces only when a journal for the episode deadline
 ///   can be built.
-/// * `pending_ticket` is the catalog issue in flight.  Its result, a
-///   recovery begin or the completion of the attempt's abort clears it.  An
-///   abort that is still completing leaves it in place, and the result that
-///   then returns is discarded by `finish_catalog_ticket` because the
-///   attempt is no longer waiting for a candidate (M6-C275).
+/// * `pending_ticket` is the catalog issue in flight.  While it names the
+///   current `Preparing` attempt, that attempt is unpublished: its
+///   `ROTATE_PREPARE` has not been queued and the connector has never heard
+///   of it.  Its result, a recovery begin or the local retirement of the
+///   unpublished attempt at its handshake deadline clears it
+///   (`retire_unpublished_attempt`: no `ROTATE_ABORT`, no wait for
+///   `ROTATE_ABORTED`).  A result that returns for an attempt that is no
+///   longer waiting for a candidate is discarded by `finish_catalog_ticket`
+///   (M6-C275).
 /// * `candidate`, the bounded temporary third socket, attaches in
 ///   `Preparing` (rotation) or `Recovering` (recovery), is held through
 ///   `Quiescing`, `Draining`, `Committing` and `Aborting`, and leaves by
@@ -13075,12 +13079,90 @@ impl RelayActor {
     /// the production caller, the maintenance tick through
     /// [`Self::poll_recovery_and_rotation_deadline_at`], always passes the
     /// real sample.
+    /// Whether `rotation`'s current attempt is one the connector has never
+    /// been told about: a scheduled attempt still `Preparing` whose catalog
+    /// ticket is being issued, so its `ROTATE_PREPARE` has not been queued.
+    /// (A local-profile attempt queues its PREPARE when it starts, and the
+    /// catalog result clears the reservation in the turn it queues one.)
+    fn rotation_attempt_is_unpublished(rotation: &RotationRuntime) -> bool {
+        rotation.state.phase() == RotationPhase::Preparing
+            && rotation.recovery.is_none()
+            && rotation.candidate.is_none()
+            && rotation.prepare_message_id.is_empty()
+            && rotation.attempt.as_ref().is_some_and(|attempt| {
+                rotation
+                    .pending_ticket
+                    .as_ref()
+                    .is_some_and(|pending| &pending.attempt == attempt)
+            })
+    }
+
+    /// Retire an unpublished attempt locally (M6-C275).
+    ///
+    /// The connector has never heard of the attempt, so it is not aborted:
+    /// no `ROTATE_ABORT` is sent (a connector treats one for an attempt it
+    /// was never sent as a protocol error and ends the session) and no
+    /// `ROTATE_ABORTED` is awaited.  The reservation and the pending ticket
+    /// are released and the session is `Active` again.  The ticket result
+    /// that returns later names an attempt that has ended and is ignored by
+    /// `finish_catalog_ticket`.  No tombstone is kept: no control message
+    /// can name an attempt that was never on the wire.
+    ///
+    /// The next rotation follows the rule of every ended attempt
+    /// (`finish_rotation_abort_if_ready`, COMPLETE): the rotation interval
+    /// starts afresh now.
+    ///
+    /// Returns whether an attempt was retired.  An attempt whose PREPARE was
+    /// queued or sent is left alone and keeps the bilateral exchange.
+    fn retire_unpublished_attempt(
+        session: &mut DeviceSession,
+        rotation: &mut RotationRuntime,
+        now_ms: u64,
+    ) -> bool {
+        if !Self::rotation_attempt_is_unpublished(rotation) {
+            return false;
+        }
+        let Some(attempt) = rotation.attempt.clone() else {
+            return false;
+        };
+        if rotation.state.retire_unpublished(&attempt, now_ms).is_err() {
+            return false;
+        }
+        rotation.pending_ticket = None;
+        rotation.attempt = None;
+        rotation.attempt_deadline_ms = None;
+        rotation.snapshot_id.clear();
+        rotation.prepare_message_id.clear();
+        rotation.last_message_id.clear();
+        rotation.abort.reset();
+        rotation.peer_message_id.clear();
+        Self::clear_phase_message_ids(rotation);
+        rotation.fences.clear();
+        rotation.barrier_rx = None;
+        session.last_rotation = Instant::now();
+        true
+    }
+
     fn poll_rotation_deadline_at(&mut self, key: &SessionKey, now_ms: u64) -> bool {
         let mut send_abort = false;
         let mut expired = false;
         let mut force_retirement = false;
         let mut deadline_event = None;
-        let result = self.with_rotation_mut(key, |_session, rotation| {
+        let mut retired_unpublished = false;
+        let result = self.with_rotation_mut(key, |session, rotation| {
+            // M6-C275: an attempt whose ticket is still being issued has
+            // never been published.  At its handshake deadline (or any later
+            // one) it is retired here, before the deadline rules for an
+            // attempt the connector knows about are consulted.
+            if rotation
+                .state
+                .handshake_deadline_ms()
+                .is_some_and(|handshake_deadline_ms| now_ms >= handshake_deadline_ms)
+                && Self::retire_unpublished_attempt(session, rotation, now_ms)
+            {
+                retired_unpublished = true;
+                return Ok::<(), tunnel_protocol::rotation::RotationError>(());
+            }
             let Some(deadline_ms) = rotation.state.status().deadline_ms else {
                 return Ok::<(), tunnel_protocol::rotation::RotationError>(());
             };
@@ -13110,6 +13192,15 @@ impl RelayActor {
             Ok::<(), tunnel_protocol::rotation::RotationError>(())
         });
         if result.is_err() {
+            return false;
+        }
+        if retired_unpublished {
+            tracing::info!(
+                device_id = %key.device_id,
+                session_id = %key.session_id,
+                epoch = key.epoch,
+                phase = "rotation_unpublished_attempt_retired",
+            );
             return false;
         }
         if force_retirement {
@@ -13257,6 +13348,7 @@ impl RelayActor {
                     recovering: rotation.recovery.is_some(),
                     candidate_attached: rotation.candidate.is_some(),
                     abort_sent: rotation.abort.is_sent(),
+                    prepare_published: !Self::rotation_attempt_is_unpublished(rotation),
                 },
                 &report.attempt,
             );
