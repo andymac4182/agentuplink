@@ -147,6 +147,7 @@ async function shutdown(reason, exitCode) {
   server.close()
   server.closeIdleConnections()
   const started = await starting.catch(() => null)
+  let outcome = 'never_started'
   if (started) {
     try {
       await started.shutdown()
@@ -154,8 +155,9 @@ async function shutdown(reason, exitCode) {
       log('relay_shutdown_failed', { message: String(error.message) })
       exitCode = 1
     }
+    outcome = (await started.stopped).reason
   }
-  log('stopped')
+  log('stopped', { relay: outcome })
   process.exit(exitCode)
 }
 process.on('SIGTERM', () => shutdown('SIGTERM', 0))

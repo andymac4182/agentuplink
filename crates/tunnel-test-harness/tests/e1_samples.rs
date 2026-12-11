@@ -99,6 +99,22 @@ fn example(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// `path` resolved, without the `\\?\` prefix Windows' resolution adds,
+/// which Chromium's switches do not carry.
+fn resolved(path: &Path) -> Gate<PathBuf> {
+    let resolved =
+        fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(
+        match resolved
+            .to_str()
+            .and_then(|text| text.strip_prefix(r"\\?\"))
+        {
+            Some(plain) if cfg!(windows) => PathBuf::from(plain),
+            _ => resolved,
+        },
+    )
+}
+
 fn json_file(path: &Path) -> Gate<Value> {
     let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))
@@ -114,8 +130,7 @@ fn installed_sample(variable: &str, name: &str, sources: &[&str], package: &str)
     let directory = env::var_os(variable).map(PathBuf::from).ok_or(format!(
         "{variable} is required: run scripts/napi-samples-verify.sh"
     ))?;
-    let directory = fs::canonicalize(&directory)
-        .map_err(|error| format!("{variable}={}: {error}", directory.display()))?;
+    let directory = resolved(&directory).map_err(|error| format!("{variable}: {error}"))?;
     for source in sources {
         let installed = fs::read(directory.join(source))
             .map_err(|error| format!("{variable}: {source}: {error}"))?;
@@ -357,21 +372,23 @@ impl Electron {
         })
     }
 
-    /// The next logged line of `kind`; every line read on the way is kept.
+    /// The next logged line of `kind`, within [`STEP`] however many other
+    /// lines arrive meanwhile; every line read on the way is kept.
     async fn wait(&mut self, kind: &str) -> Gate<Value> {
+        let deadline = tokio::time::Instant::now() + STEP;
         loop {
-            let line = timeout(STEP, self.lines.recv())
+            let line = tokio::time::timeout_at(deadline, self.lines.recv())
                 .await
                 .map_err(|_| {
                     format!(
-                        "no `{kind}` line from the Electron sample within {STEP:?}; seen {:?}",
-                        self.seen
+                        "no `{kind}` line from the Electron sample within {STEP:?}; seen {}",
+                        self.seen_tail()
                     )
                 })?
                 .ok_or_else(|| {
                     format!(
-                        "the Electron sample's output ended before `{kind}`; seen {:?}",
-                        self.seen
+                        "the Electron sample's output ended before `{kind}`; seen {}",
+                        self.seen_tail()
                     )
                 })?;
             eprintln!(
@@ -383,6 +400,19 @@ impl Electron {
                 return Ok(line);
             }
         }
+    }
+
+    /// The last lines taken, for a failure message.
+    fn seen_tail(&self) -> String {
+        let lines: Vec<String> = self
+            .seen
+            .iter()
+            .rev()
+            .take(12)
+            .rev()
+            .map(Value::to_string)
+            .collect();
+        lines.join(" | ")
     }
 
     /// Ask the running application to quit the way its README says (a
@@ -580,7 +610,7 @@ async fn electron_sample_alone() -> Gate {
     let application = installed_electron_app()?;
     let deployment = local_relay().await?;
     let work = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let work_path = fs::canonicalize(work.path()).map_err(|error| error.to_string())?;
+    let work_path = resolved(work.path())?;
     let device = &deployment.topology.devices_a[0];
     let profile = client_profile(
         deployment.terminator.port(),

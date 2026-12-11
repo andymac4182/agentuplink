@@ -239,6 +239,7 @@ async function shutdown(reason, exitCode) {
   // A start still in flight is awaited, not abandoned: a relay that came up
   // a moment after the signal is shut down in order like any other.
   const started = await starting.catch(() => null)
+  let outcome = 'never_started'
   if (started) {
     try {
       await started.shutdown()
@@ -247,8 +248,10 @@ async function shutdown(reason, exitCode) {
       log('relay_shutdown_failed', { message: String(error.message) })
       exitCode = 1
     }
+    // How the relay ended, from the relay: 'shutdown' after an ordered one.
+    outcome = (await started.stopped).reason
   }
-  log('stopped')
+  log('stopped', { relay: outcome })
   process.exit(exitCode)
 }
 process.on('SIGTERM', () => shutdown('SIGTERM', 0))

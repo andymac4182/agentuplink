@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use super::{
     CANARY, Electron, Gate, PANIC_MARKER, PREFIX, STEP, client_profile, fail,
-    installed_electron_app, installed_sample, require,
+    installed_electron_app, installed_sample, require, resolved,
 };
 
 #[path = "../common/m7_deployment.rs"]
@@ -632,8 +632,8 @@ impl Deployment {
         ))
     }
 
-    /// `SIGTERM` to `server`: it must log `stopped` after the relay's own
-    /// shutdown succeeded, and exit 0.
+    /// `SIGTERM` to `server`: it must log `stopped` with the reason the relay
+    /// itself gave for ending (`shutdown`), no failed shutdown, and exit 0.
     async fn stop_server(&mut self, index: usize) -> Gate {
         let server = &mut self.servers[index];
         let pid = server.process.id().ok_or("the server's process id")?;
@@ -644,7 +644,8 @@ impl Deployment {
         let stdout = String::from_utf8_lossy(&server.process.stdout()).into_owned();
         require(
             status.success()
-                && stdout.contains("\"event\":\"stopped\"")
+                // What `relay.stopped` resolved with, as the sample logs it.
+                && stdout.contains("\"event\":\"stopped\",\"relay\":\"shutdown\"")
                 && !stdout.contains("\"event\":\"relay_shutdown_failed\""),
             format!(
                 "{} did not shut down in order: {status}: {}",
@@ -703,11 +704,13 @@ async fn scenario(deployment: &mut Deployment, electron_app: &Path) -> Gate {
             format!("{}: its own route answered {status}", server.script),
         )?;
         let (status, body) = request(server.port, "POST", &echo, None, b"anonymous").await?;
+        // The host's own refusal, by its body: the relay never saw the call.
         require(
             status == 401 && body == b"log in first\n",
             format!(
-                "{}: an anonymous caller was answered {status}",
-                server.script
+                "{}: an anonymous caller was answered {status} {:?}, not the host's own 401",
+                server.script,
+                String::from_utf8_lossy(&body)
             ),
         )?;
         // Logged in, but no device yet: the relay answers, and not with an
@@ -724,7 +727,7 @@ async fn scenario(deployment: &mut Deployment, electron_app: &Path) -> Gate {
 
     let device = deployment.topology.devices_a[0].clone();
     let work = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let work_path = fs::canonicalize(work.path()).map_err(|error| error.to_string())?;
+    let work_path = resolved(work.path())?;
     let profile = client_profile(
         deployment.terminator_port,
         &device,
