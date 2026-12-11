@@ -1,6 +1,6 @@
 # Embedding the relay in Node and the client in Electron
 
-Status: implemented on `embed-node-electron`; see task rows E1-01 to E1-11 in [tasks.md](tasks.md) for what is verified and by which gate. Nothing here changes the standalone `tunnel-relay` and `tunnel-client` executables or the mTLS device listener.
+Status: implemented and merged to `main`; the E1 task rows in [tasks.md](tasks.md) say what is verified and by which gate, and which rows are open. This document is the **reference** for the two addons' behaviour. For the path from nothing to a working deployment (prerequisites, a complete configuration, cluster setup, load balancer, Electron packaging and signing, troubleshooting, known limits) read the [integration guide](embedding-guide.md). Nothing here changes the standalone `tunnel-relay` and `tunnel-client` executables or the mTLS device listener.
 
 Two native addons, built with napi-rs, carry the existing Rust code into a host process. They hold no protocol logic.
 
@@ -62,7 +62,7 @@ process.on('SIGTERM', async () => { server.close(); await relay.shutdown(); proc
 - **Mount the relay before anything that reads request bodies.** `handleRequest` streams the body from the request you pass. If a body parser (`express.json()` and the like) already read it to its end, there is nothing left to stream: the relay is given an **empty body**, not the parsed one, and answers accordingly. A body read only in part reaches the relay without the part already read. A request destroyed before its body ended is not forwarded; its response is destroyed.
 - **`Expect: 100-continue` is answered by Node, not by the relay.** Node's HTTP server sends `100 Continue` itself before your request handler runs, so a client that waits for it starts its upload before the relay has seen the request; the relay's early refusal (`401`, `413`) then arrives as an early answer, below. To decide first, handle the server's `checkContinue` event yourself: answer there, or call `res.writeContinue()` and then `relay.handleRequest(req, res)`.
 - **Early answers:** the relay may answer before it has read the request body (`401`, `413`). The answer is written whole, the rest of the body is read and discarded so the client's connection is not reset under it, and the relay's side is cancelled only when the client's request or response fails or closes.
-- **Refused requests and upgrades:** a plain request or an upgrade over `[embedded].max_connections` is answered `503` with `Retry-After: 1` and the relay listener's `CONNECTION_LIMIT` body; a refused upgrade also carries `Connection: close` and its socket is closed. The addon logs it at `warn`, at most one line a second with the number refused since the last line.
+- **Refused requests and upgrades:** a plain request or an upgrade over the HTTP-phase bound (twice `listener_max_connections`; there is no `[embedded]` key for it) is answered `503` with `Retry-After: 1` and the relay listener's `CONNECTION_LIMIT` body; a refused upgrade also carries `Connection: close` and its socket is closed. The addon logs it at `warn`, at most one line a second with the number refused since the last line.
 - **A stopped relay:** `relay.stopped` is a promise that resolves, and never rejects, when the relay has stopped: `{ reason: 'shutdown' }` after your `shutdown()` (with `error` if that failed), or `{ reason: 'failed', error }` when the relay stopped itself because one of its tasks failed (the reason is also logged at `error`). A relay that stopped itself does not come back: take the instance out of rotation and exit so your process manager starts a new one. A relay that was never shut down is still running, and a pending `relay.stopped` keeps the process alive like any other pending work; after `shutdown()` has resolved, nothing of the addon does. From the moment it is stopping, plain requests and upgrades are answered `503` with code `RELAY_STOPPED` and `Retry-After: 1` without reaching the relay. What is still in flight when the relay has finished stopping ends with it: a request the relay had not answered is answered that `503`; a response still streaming is cut (the consumer's connection closes without the body's end, so it is not mistaken for a complete response); an upgraded socket is sent whatever the relay last wrote and is closed. Until then the relay's own ordered shutdown is what closes sessions and answers requests.
 - **Codes the embedding layer produces.** Two error codes in the relay's flat error shape come from the addon, not from the relay, and appear only in an embedded deployment: `BAD_REQUEST` (`400`, a plain request that cannot be represented; `431`, one with more than 100 headers) and `RELAY_STOPPED` (`503`, a plain request or an upgrade once the relay is stopping or has stopped). The `CONNECTION_LIMIT` body of a refused upgrade is the relay listener's own text, written by the addon. Every other code is the relay's.
 - **Known limit: header bytes outside ASCII on plain requests.** Header values cross between Node and the addon as JavaScript strings, so they are not carried byte for byte. A request header value with bytes `0x80`-`0xFF` (obs-text) reaches the relay re-encoded as UTF-8; a response header value that is not ASCII is re-encoded on the way out, and one Node cannot write is answered `502`. ASCII header values, which is everything the relay's own API uses, are unaffected, and upgraded sockets carry the request head as received.
@@ -80,7 +80,7 @@ process.on('SIGTERM', async () => { server.close(); await relay.shutdown(); proc
 
 The relay is not changed. Your server authenticates the user however it already does, then signs a short-lived (about 60 s) **RS256** token the relay's ordinary OIDC verifier accepts, and replaces the caller's credentials with it before forwarding:
 
-- claims: `iss`, `aud`, `sub`, `iat`, `exp`, the `scope` for what this user may do (`echo:invoke`, for example; a token without the route's scope is refused `403`), and `tenant_id` where you scope by tenant, matching the relay's `oidc_issuer` / `oidc_audience` and the catalog's user binding;
+- claims: `iss`, `aud`, `sub`, `iat`, `exp`, the `scope` for what this user may do (`echo:invoke`, for example; a token without the route's scope is refused `403`), matching the relay's `oidc_issuer` / `oidc_audience` and the catalog's user binding. The relay requires `iss`, `aud`, `sub` and `exp`, honours `nbf` and `scope`, and reads no other claim: `iat` is ignored, and so is a `tenant_id` claim, because the tenant comes from the catalog user found by (`iss`, `sub`);
 - the public key goes in the JWKS file `oidc_jwks_path` names on every instance; the private key stays in your server;
 - never forward the user's own cookie or bearer token to the relay.
 
@@ -131,7 +131,7 @@ The first two rows differ because nobody attends an embedded device: an untruste
 - **Unpack the native files.** In electron-builder set `asarUnpack` for `**/*.node` and for the `tunnel-deadman` executable; an executable cannot be spawned from inside an asar archive. The package needs no other change to be loaded from a packaged application: Electron redirects `client-napi.node` beside `index.js` to `app.asar.unpacked` (checked by the packaged cases of the gate below). Do unpack it: left inside the archive it still loads, but not from that file: Electron maps a copy it extracts somewhere else. Set `TUNNEL_DEADMAN_BIN` to the unpacked path (`process.resourcesPath/app.asar.unpacked/...`) before starting the client, so supervised child processes are still ended if the application dies.
 - The client supervisor is the library's (`tunnel_client::supervisor::run`), the same loop the CLI runs. A key proof the relay refused on its merits (`DEVICE_PROOF_REJECTED`) or a revoked device ends it with a terminal `CREDENTIAL_ERROR`; network loss, a relay restart, an owner failure and every other close during the key proof (a proof that did not arrive in time, for example) are retried with bounded backoff.
 - Computer-control (CUA) exports are never enabled through the addon.
-- **The addon loads only its own binary:** `client-napi.node` beside the package's `index.js`. No environment variable or option names another library.
+- **The addon loads only its own binary**, from inside its own package directory: `client-napi.node` beside the package's `index.js` (a local build), or else `prebuilds/<platform>-<arch>/client-napi.node` (a published package). No environment variable or option names another library. See [Building and loading](#building-and-loading).
 
 ### Lifecycle
 
@@ -231,12 +231,20 @@ What differs by platform:
 - **Windows runs an embedded relay in the test process.** `tunnel-relay` is not supported on Windows (task row M6-C83) and its own tests are excluded there; the gate uses only the embedded relay with the memory catalog, which touches none of the file stores that failed on Windows. It has run there in the two passing hosted runs in the table above. If it does not start, the Windows job fails at `deploy()`, before Electron.
 - The harness library (`tunnel-test-harness`) is otherwise Unix-only; on Windows it now compiles its fixture subset (PKI, OIDC issuer, catalog topology, the addon package layout, the asar writer) and nothing else.
 
-## Building
+## Building and loading
+
+Each package's `index.js` loads one library, by absolute path inside its own package directory, and no other: no environment variable, option or `NODE_PATH` entry names a library. It tries, in order:
+
+1. `<name>.node` beside `index.js` (`relay-napi.node`, `client-napi.node`): a local build. A published package does not contain this file.
+2. `prebuilds/<platform>-<arch>/<name>.node`, for the running `process.platform` and `process.arch`: what a published package ships, one directory per supported platform.
+
+With neither present `require()` throws an error with `code` `UNSUPPORTED_PLATFORM` (also on Linux without glibc); a library whose built-in version is not the package's throws `ADDON_VERSION_MISMATCH`. The supported platforms, the install path and the tarballs are in the [integration guide](embedding-guide.md#2-install) and [npm-publishing.md](npm-publishing.md).
+
+A local build:
 
 ```sh
 cargo build --release -p relay-napi -p client-napi
-# then rename the library to <name>.node beside the package's index.js.  Each package
-# loads that file and no other: no environment variable or option names a library.
+# then copy the library to <name>.node beside the package's index.js:
 #   target/release/librelay_napi.{so,dylib}  -> crates/relay-napi/relay-napi.node
 #   target/release/libclient_napi.{so,dylib} -> crates/client-napi/client-napi.node
 ```
