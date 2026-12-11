@@ -1,12 +1,14 @@
 //! Laying out an addon's npm package for a test, the way an installed
 //! application finds it.
 //!
-//! The published `@agentuplink/client-napi` and `@agentuplink/relay-napi`
-//! each load exactly one native library: `<name>.node` beside the package's
-//! `index.js`.  No environment variable can name another (a packaged, signed
-//! application or a server must not load whatever library its environment
-//! points at), so a test cannot point a package at a build output either.
-//! It assembles the package instead.
+//! `@agentuplink/client-napi` and `@agentuplink/relay-napi` each load a
+//! native library from inside their own package directory only: `<name>.node`
+//! beside the package's `index.js` (a local build, which is what this lays
+//! out), or else the prebuild a published package carries.  No environment
+//! variable can name another (a packaged, signed application or a server
+//! must not load whatever library its environment points at), so a test
+//! cannot point a package at a build output either.  It assembles the
+//! package instead.
 
 use std::{
     fs, io,

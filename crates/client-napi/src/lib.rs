@@ -128,6 +128,13 @@ const JS_QUEUE_EVENTS: usize = 32;
 #[napi]
 pub const EVENT_QUEUE_CAPACITY: u32 = (INBOX_EVENTS + BACKLOG_EVENTS + JS_QUEUE_EVENTS) as u32;
 
+/// The version this library was built as: the Cargo package version.  The
+/// package's `index.js` refuses a library whose version is not its own
+/// `package.json` version (`ADDON_VERSION_MISMATCH`), so a stale local build
+/// or a mixed install is reported at load, not as a missing method later.
+#[napi]
+pub const ADDON_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// The last things JavaScript is handed, which no queue may drop: the final
 /// `stopped` event and the end marker.
 const TAIL_EVENTS: usize = 2;

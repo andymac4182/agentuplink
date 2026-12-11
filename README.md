@@ -95,6 +95,7 @@ restoration of arbitrary backups.
 | [M2 verification](docs/m2-verification.md) | Rotation implementation status and required recovery/real-socket evidence |
 | [Task tracker](docs/tasks.md) | Stable milestone task IDs, owners, status, acceptance scope, and evidence |
 | [Embedding in Node and Electron](docs/embedding.md) | The relay as a native addon inside a Node web server behind a TLS-terminating load balancer, the client inside an Electron app, key proof in protocol |
+| [Publishing the embedding libraries to npm](docs/npm-publishing.md) | The two npm packages, the one-time npm and GitHub setup, cutting a release, dry runs, taking a version back |
 | [Relay cluster](docs/cluster.md) | HTTP/3 peers, mTLS, Redis key distribution, ownership, recovery |
 | [Filesystem API](docs/filesystem-api.md) | Endpoint, authentication, capabilities, paths, byte/operation semantics |
 | [SDK adapter contracts](docs/filesystem-adapters.md) | Files SDK, Mastra, AI SDK, just-bash, compatibility gaps and implementation slices |

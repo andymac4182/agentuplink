@@ -128,10 +128,10 @@ The first two rows differ because nobody attends an embedded device: an untruste
 
 - **Credentials stay in memory.** Pass the PEM text (from the OS credential store, for example); the profile's credential paths are required by the format and are not read. No profile lock or supervisor socket is used, so run one client per device.
 - **Run it in a `utilityProcess`**, not the main process: `utilityProcess.fork(path.join(__dirname, 'tunnel-worker.js'))`, and exchange events over its message port. The client then cannot stall the UI, and a fault in it cannot take the application down.
-- **Unpack the native files.** In electron-builder set `asarUnpack` for `**/*.node` and for the `tunnel-deadman` executable; an executable cannot be spawned from inside an asar archive. The package needs no other change to be loaded from a packaged application: Electron redirects `client-napi.node` beside `index.js` to `app.asar.unpacked` (checked by the packaged cases of the gate below). Do unpack it: left inside the archive it still loads, but not from that file: Electron maps a copy it extracts somewhere else. Set `TUNNEL_DEADMAN_BIN` to the unpacked path (`process.resourcesPath/app.asar.unpacked/...`) before starting the client, so supervised child processes are still ended if the application dies.
+- **Unpack the native files.** In electron-builder set `asarUnpack` for `**/*.node` and for the `tunnel-deadman` executable; an executable cannot be spawned from inside an asar archive. The package needs no other change to be loaded from a packaged application: Electron redirects the package's `client-napi.node` to `app.asar.unpacked` (checked by the packaged cases of the gate below, with the library beside `index.js`; an installed package has it under `prebuilds/<platform>-<arch>/`, which the same `**/*.node` pattern unpacks). Do unpack it: left inside the archive it still loads, but not from that file: Electron maps a copy it extracts somewhere else. Set `TUNNEL_DEADMAN_BIN` to the unpacked path (`process.resourcesPath/app.asar.unpacked/...`) before starting the client, so supervised child processes are still ended if the application dies.
 - The client supervisor is the library's (`tunnel_client::supervisor::run`), the same loop the CLI runs. A key proof the relay refused on its merits (`DEVICE_PROOF_REJECTED`) or a revoked device ends it with a terminal `CREDENTIAL_ERROR`; network loss, a relay restart, an owner failure and every other close during the key proof (a proof that did not arrive in time, for example) are retried with bounded backoff.
 - Computer-control (CUA) exports are never enabled through the addon.
-- **The addon loads only its own binary:** `client-napi.node` beside the package's `index.js`. No environment variable or option names another library.
+- **The addon loads only its own binary:** a library inside the package's own directory ([Building](#building) lists the two fixed paths). No environment variable or option names another library.
 
 ### Lifecycle
 
@@ -233,13 +233,33 @@ What differs by platform:
 
 ## Building
 
+The published npm packages carry a prebuilt library for each supported platform, so an application that installs them builds nothing: [npm-publishing.md](npm-publishing.md) covers how they are packed and released.
+
+| Package | Prebuilt for (`process.platform`-`process.arch`) |
+|---|---|
+| `@agentuplink/relay-napi` | `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64` |
+| `@agentuplink/client-napi` | the same four, and `win32-x64` |
+
+Linux means glibc 2.28 or later (RHEL 8, Debian 10, Ubuntu 20.04, Amazon Linux 2023 and newer). musl (Alpine) and Windows on arm64 are not supported, and the relay does not run on Windows at all (task row M6-C83).
+
+**How a package finds its library.** `index.js` tries two fixed paths inside its own directory, in this order, and nothing else: no environment variable, option, package name or module search path takes part.
+
+1. `<name>.node` beside `index.js`: a local build, renamed (below). A published package never contains it.
+2. `prebuilds/<platform>-<arch>/<name>.node`: what a published package carries.
+
+Requiring a package throws an `Error` with a `code` when that fails: `UNSUPPORTED_PLATFORM` when there is no library for the platform (on Linux also when the C library is not glibc, or is older than 2.28; checked before anything is loaded), and `ADDON_VERSION_MISMATCH` when the library found was built as another version than the package's `package.json` (each library reports its Cargo version; a stale local build or a mixed install is refused at load). Both packages export their `version`. A library that is present and fails to load is reported as that failure; the second path is not tried in its place.
+
+To build from source instead:
+
 ```sh
 cargo build --release -p relay-napi -p client-napi
-# then rename the library to <name>.node beside the package's index.js.  Each package
-# loads that file and no other: no environment variable or option names a library.
+# then rename the library to <name>.node beside the package's index.js:
 #   target/release/librelay_napi.{so,dylib}  -> crates/relay-napi/relay-napi.node
 #   target/release/libclient_napi.{so,dylib} -> crates/client-napi/client-napi.node
+#   target/release/client_napi.dll           -> crates/client-napi/client-napi.node   (Windows)
 ```
+
+To pack a tarball as the release workflow does (`npm install <tarball>` then works in any project): `node scripts/napi-pack.cjs --package client-napi --prebuild darwin-arm64=target/release/libclient_napi.dylib --out dist`.
 
 Do not strip the macOS libraries with Xcode's `strip` (Cargo does this when a profile sets `strip`, or `debug = 0` on the dev profile): on the toolchain used for local verification the stripped library was refused by the loader ("mis-aligned LINKEDIT string pool"). Build with `strip = "none"`.
 

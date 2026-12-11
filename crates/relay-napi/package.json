@@ -1,11 +1,39 @@
 {
   "name": "@agentuplink/relay-napi",
   "version": "0.1.0",
-  "private": true,
   "description": "Embed the agentuplink relay in an existing Node web server",
   "license": "MIT",
   "main": "index.js",
   "types": "index.d.ts",
-  "files": ["index.js", "index.d.ts", "relay-napi.node"],
-  "engines": { "node": ">=20" }
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "README.md",
+    "LICENSE",
+    "prebuilds/*/relay-napi.node"
+  ],
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/andymac4182/agentuplink.git",
+    "directory": "crates/relay-napi"
+  },
+  "homepage": "https://github.com/andymac4182/agentuplink/tree/main/crates/relay-napi#readme",
+  "bugs": {
+    "url": "https://github.com/andymac4182/agentuplink/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
 }

@@ -11,8 +11,12 @@ export type Stopped =
 /**
  * A cluster relay with no public listener, served by this process.
  *
- * The addon is the `relay-napi.node` file beside `index.js`; nothing else
- * (no environment variable, no option) names a library to load.
+ * The native library is a file inside this package (the prebuilt one for
+ * this platform); nothing else (no environment variable, no option) names a
+ * library to load.  Requiring the package throws an `Error` with `code`
+ * `UNSUPPORTED_PLATFORM` when it has no library for this platform (Linux
+ * needs glibc 2.28 or later), and `ADDON_VERSION_MISMATCH` when the library
+ * found was built as another version than the package's.
  */
 export class EmbeddedRelay {
   /** Start from a relay ServeConfig file that has an `[embedded]` table. */
@@ -60,3 +64,6 @@ export class EmbeddedRelay {
 
 /** Relay logs to stderr as JSON lines, filtered by `RUST_LOG`. */
 export function initLogging(): void
+
+/** This package's version; the native library's is checked against it at load. */
+export const version: string

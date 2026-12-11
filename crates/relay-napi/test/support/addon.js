@@ -2,11 +2,12 @@
 // Test-only: assembles the package the way an installation has it and loads
 // that.  It is not listed in package.json `files`, so it does not ship.
 //
-// The shipped `index.js` loads only `relay-napi.node` beside itself.  A test
-// has a `cargo build` output somewhere else, so this copies `index.js` and
-// `package.json` into a temporary `node_modules/@agentuplink/relay-napi` and
-// puts the library named by RELAY_NAPI_TEST_BINARY beside them.  Only this
-// file reads that variable.
+// The shipped `index.js` loads only a library inside its own package, first
+// `relay-napi.node` beside itself.  A test has a `cargo build` output
+// somewhere else, so this copies `index.js` and `package.json` into a
+// temporary `node_modules/@agentuplink/relay-napi` and puts the library
+// named by RELAY_NAPI_TEST_BINARY beside them.  Only this file reads that
+// variable.
 
 const fs = require('node:fs')
 const os = require('node:os')
