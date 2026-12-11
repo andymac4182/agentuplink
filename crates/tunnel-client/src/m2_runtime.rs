@@ -4858,24 +4858,38 @@ impl M2Actor {
         }
     }
 
-    /// Retry the one deferred OPEN after the writer has made room. The
-    /// operation and first authorization deadlines are retained in the
-    /// pending item, so retries cannot extend either bounded lifetime.
+    /// Retry the deferred OPENs after the writer has made room, in receive
+    /// order, until one cannot be answered. The operation and first
+    /// authorization deadlines are retained in each pending item, so retries
+    /// cannot extend either bounded lifetime.
+    ///
+    /// Every queued OPEN that can be answered now is answered in this one
+    /// call (task row M6-C142). One per call drained a burst at one OPEN per
+    /// inbound control message or per 100 ms deadline tick, about ten a
+    /// second while the read gate held control reads. The drain stops, with
+    /// order kept, at the first OPEN whose response pair the control writer
+    /// refuses (it stays the head, `pending_open`), and as soon as the
+    /// critical spill holds anything: a queued OPEN is answered only behind
+    /// every spilled response, and a refusal this drain spills is such a
+    /// response. Each admission runs the whole of `try_admit_open`, so the
+    /// stream limits and the writer's bound hold for every OPEN, and the
+    /// queue itself never holds more than the live stream limit.
     fn flush_pending_open(&mut self) -> Result<(), ClientError> {
-        if self.pending_open.is_none() && self.pending_critical_controls.is_empty() {
-            self.pending_open = self.pending_open_queue.pop_front();
-        }
-        let Some(pending) = self.pending_open.take() else {
-            return Ok(());
-        };
-        let mut pending = pending;
-        match self.try_admit_open(&mut pending) {
-            Ok(()) => Ok(()),
-            Err(ClientError::QueueLimit) => {
-                self.pending_open = Some(pending);
-                Ok(())
+        loop {
+            if self.pending_open.is_none() && self.pending_critical_controls.is_empty() {
+                self.pending_open = self.pending_open_queue.pop_front();
             }
-            Err(error) => Err(error),
+            let Some(mut pending) = self.pending_open.take() else {
+                return Ok(());
+            };
+            match self.try_admit_open(&mut pending) {
+                Ok(()) => {}
+                Err(ClientError::QueueLimit) => {
+                    self.pending_open = Some(pending);
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
 
@@ -11282,8 +11296,13 @@ mod tests {
         actor
             .flush_pending_open()
             .expect("head OPEN should admit after its pair has room");
-        assert!(actor.pending_open.is_none());
-        assert_eq!(actor.pending_open_queue.len(), 1);
+        // The same flush goes on to the next queued OPEN (M6-C142); the
+        // writer has one slot left, so it becomes the head and waits.
+        assert_eq!(
+            actor.pending_open.as_ref().map(|open| open.open.stream_id),
+            Some(10)
+        );
+        assert!(actor.pending_open_queue.is_empty());
         assert_eq!(actor.streams.len(), 9);
         assert_eq!(
             actor
@@ -17239,6 +17258,231 @@ mod tests {
         )));
     }
 
+    /// Task row M6-C142: an actor whose control writer (16 slots) is full,
+    /// with OPEN 9 deferred at the head and OPENs `10..=last` queued behind
+    /// it in receive order.
+    async fn m6c142_queued_opens(
+        last: u64,
+        max_streams: Option<usize>,
+    ) -> (
+        M2Actor,
+        mpsc::Receiver<CarrierCommand>,
+        mpsc::Receiver<crate::QueuedMessage>,
+    ) {
+        let (mut actor, _active_key, carrier_receiver, control_receiver) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+        if let Some(max_streams) = max_streams {
+            actor.config.limits.max_streams = max_streams;
+        }
+        fill_control_queue_before_open(&mut actor)
+            .await
+            .expect("initial OPEN burst should be admitted");
+        for stream_id in 9..=last {
+            actor
+                .handle_control(ControlMessage::Open(test_open(stream_id)))
+                .await
+                .expect("an OPEN below the live limit is deferred or queued");
+        }
+        assert_eq!(
+            actor.pending_open.as_ref().map(|open| open.open.stream_id),
+            Some(9)
+        );
+        assert_eq!(
+            actor
+                .pending_open_queue
+                .iter()
+                .map(|open| open.open.stream_id)
+                .collect::<Vec<_>>(),
+            (10..=last).collect::<Vec<_>>()
+        );
+        assert!(actor.pending_critical_controls.is_empty());
+        assert_eq!(control_receiver.len(), 15);
+        (actor, carrier_receiver, control_receiver)
+    }
+
+    fn m6c142_opened(messages: &[ControlMessage]) -> Vec<u64> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                ControlMessage::Opened(opened) => Some(opened.stream_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Task row M6-C142: one flush admits every queued OPEN the writer has
+    /// room for, in receive order.  Before the fix it admitted the head only,
+    /// and the rest waited one inbound control message or one 100 ms tick
+    /// each.
+    #[tokio::test]
+    async fn m6c142_one_flush_admits_every_queued_open_the_writer_has_room_for() {
+        let (mut actor, _carrier, mut control_receiver) = m6c142_queued_opens(14, None).await;
+        drain_control_messages(&mut control_receiver);
+        actor
+            .flush_pending_open()
+            .expect("a drained writer admits the queued OPENs");
+        assert!(actor.pending_open.is_none());
+        assert_eq!(
+            actor.pending_open_queue.len(),
+            0,
+            "one flush must admit every queued OPEN the writer has room for"
+        );
+        for stream_id in 9..=14 {
+            assert!(actor.streams.contains_key(&stream_id));
+        }
+        let messages = drain_control_messages(&mut control_receiver);
+        assert_eq!(messages.len(), 12, "one OPENED and one challenge each");
+        assert_eq!(m6c142_opened(&messages), (9..=14).collect::<Vec<_>>());
+        for (index, pair) in messages.chunks(2).enumerate() {
+            let stream_id = 9 + index as u64;
+            assert!(matches!(
+                pair,
+                [
+                    ControlMessage::Opened(opened),
+                    ControlMessage::AuthorizationChallenge(challenge),
+                ] if opened.stream_id == stream_id && challenge.stream_id == stream_id
+            ));
+        }
+    }
+
+    /// Task row M6-C142: the drain stops at the first OPEN the control
+    /// writer cannot take a response pair for.  That OPEN stays the head,
+    /// those behind it stay queued in order, the writer never holds more
+    /// than its bound, and the next flush continues from the same OPEN.
+    #[tokio::test]
+    async fn m6c142_a_head_the_writer_refuses_blocks_the_opens_behind_it() {
+        let (mut actor, _carrier, mut control_receiver) = m6c142_queued_opens(19, None).await;
+        drain_control_messages(&mut control_receiver);
+        actor
+            .flush_pending_open()
+            .expect("a drained writer admits the OPENs it has room for");
+        // Sixteen slots take eight response pairs: OPENs 9..=16.
+        assert_eq!(control_receiver.len(), 16, "the writer holds its bound");
+        assert_eq!(
+            actor.pending_open.as_ref().map(|open| open.open.stream_id),
+            Some(17),
+            "the first OPEN the writer refused stays the head"
+        );
+        assert_eq!(
+            actor
+                .pending_open_queue
+                .iter()
+                .map(|open| open.open.stream_id)
+                .collect::<Vec<_>>(),
+            vec![18, 19],
+            "the OPENs behind a refused head are neither admitted nor reordered"
+        );
+        for stream_id in 17..=19 {
+            assert!(!actor.streams.contains_key(&stream_id));
+        }
+        // A flush against the still-full writer changes nothing.
+        actor
+            .flush_pending_open()
+            .expect("a full writer is back-pressure");
+        assert_eq!(control_receiver.len(), 16);
+        assert_eq!(actor.pending_open_queue.len(), 2);
+        let mut messages = drain_control_messages(&mut control_receiver);
+        actor
+            .flush_pending_open()
+            .expect("the rest is admitted once the writer drains");
+        messages.extend(drain_control_messages(&mut control_receiver));
+        assert!(actor.pending_open.is_none() && actor.pending_open_queue.is_empty());
+        assert_eq!(m6c142_opened(&messages), (9..=19).collect::<Vec<_>>());
+    }
+
+    /// Task row M6-C142: draining the queue keeps the live stream limit.  The
+    /// limit is reached part way through the drain, so the OPENs past it are
+    /// refused, not admitted, in the same flush.
+    #[tokio::test]
+    async fn m6c142_a_drain_never_admits_past_the_live_stream_limit() {
+        let (mut actor, _carrier, mut control_receiver) = m6c142_queued_opens(12, Some(12)).await;
+        // Two more streams became live while the OPENs waited.
+        actor.streams.insert(100, test_stream());
+        actor.streams.insert(101, test_stream());
+        assert_eq!(actor.active_stream_count(), 10);
+        drain_control_messages(&mut control_receiver);
+        actor
+            .flush_pending_open()
+            .expect("the drain answers every queued OPEN");
+        assert!(actor.pending_open.is_none() && actor.pending_open_queue.is_empty());
+        assert_eq!(
+            actor.active_stream_count(),
+            12,
+            "the drain stops admitting at the live limit"
+        );
+        assert!(actor.streams.contains_key(&9) && actor.streams.contains_key(&10));
+        assert!(!actor.streams.contains_key(&11) && !actor.streams.contains_key(&12));
+        let messages = drain_control_messages(&mut control_receiver);
+        assert_eq!(m6c142_opened(&messages), vec![9, 10]);
+        let refused: Vec<u64> = messages
+            .iter()
+            .filter_map(|message| match message {
+                ControlMessage::Rejected(rejected) => {
+                    assert_eq!(rejected.code, "RESOURCE_EXHAUSTED");
+                    Some(rejected.stream_id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refused, vec![11, 12]);
+    }
+
+    /// Task row M6-C142: a refusal the drain has to spill ends the drain.
+    /// The OPENs behind it are answered only after the spilled response, so
+    /// one flush adds at most one frame to the critical spill however many
+    /// OPENs are queued.
+    #[tokio::test]
+    async fn m6c142_a_spilled_refusal_ends_the_drain() {
+        let (mut actor, _carrier, mut control_receiver) = m6c142_queued_opens(12, Some(12)).await;
+        actor.streams.insert(100, test_stream());
+        actor.streams.insert(101, test_stream());
+        // Room for exactly the two response pairs of OPENs 9 and 10.
+        let mut messages = Vec::new();
+        for _ in 0..3 {
+            let item = control_receiver.try_recv().expect("a queued response");
+            if let Message::Text(text) = &item.message {
+                messages.push(decode_control(text.as_bytes()).expect("control decodes"));
+            }
+        }
+        actor
+            .flush_pending_open()
+            .expect("a refusal with no writer room is spilled, not fatal");
+        assert_eq!(control_receiver.len(), 16);
+        assert_eq!(actor.active_stream_count(), 12);
+        assert_eq!(
+            actor.pending_critical_controls.len(),
+            1,
+            "the refusal of OPEN 11 waits in the spill"
+        );
+        assert!(actor.pending_open.is_none());
+        assert_eq!(
+            actor
+                .pending_open_queue
+                .iter()
+                .map(|open| open.open.stream_id)
+                .collect::<Vec<_>>(),
+            vec![12],
+            "the OPEN behind a spilled refusal waits for it"
+        );
+        // Once the writer drains, the spilled refusal leaves first.
+        for _ in 0..4 {
+            messages.extend(drain_control_messages(&mut control_receiver));
+            actor.flush_pending_open().expect("flush");
+            actor.flush_pending_critical_controls().expect("spill");
+        }
+        messages.extend(drain_control_messages(&mut control_receiver));
+        assert!(actor.pending_open_queue.is_empty());
+        assert!(actor.pending_critical_controls.is_empty());
+        let refused: Vec<u64> = messages
+            .iter()
+            .filter_map(|message| match message {
+                ControlMessage::Rejected(rejected) => Some(rejected.stream_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refused, vec![11, 12]);
+    }
+
     /// M6-C75 and E1-28: a relay WebSocket Ping on the control socket takes
     /// nothing from the actor.  The WebSocket layer answers it, so it has no
     /// slot in the control queue, no place in the critical spill and no
@@ -17399,9 +17643,16 @@ mod tests {
         actor
             .flush_pending_open()
             .expect("the retained head should admit after its pair has room");
-        assert!(actor.pending_open.is_none());
-        assert_eq!(actor.pending_open_queue.len(), 2);
+        // The same flush goes on to the next queued OPEN (M6-C142); the
+        // writer has one slot left, so it becomes the head and waits.
+        assert_eq!(
+            actor.pending_open.as_ref().map(|open| open.open.stream_id),
+            Some(10)
+        );
+        assert_eq!(actor.pending_open_queue.len(), 1);
+        assert_eq!(actor.pending_open_queue[0].open.stream_id, 11);
         assert!(actor.streams.contains_key(&9));
+        assert!(!actor.streams.contains_key(&10));
     }
 
     #[tokio::test]
@@ -18067,8 +18318,9 @@ mod tests {
             test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
 
         // Leave one response slot available: the first OPEN needs an atomic
-        // two-message pair and therefore becomes the pending head. A second
-        // message ID for the same stream/operation is retained behind it.
+        // two-message pair and therefore becomes the pending head. An
+        // independent OPEN and then a second message ID for the first
+        // stream/operation are retained behind it.
         for nonce in 0..15 {
             actor
                 .handle_control(ControlMessage::Ping(Ping::new(
@@ -18089,17 +18341,17 @@ mod tests {
             .expect("the first OPEN should wait for its atomic pair");
         assert!(actor.pending_open.is_some());
 
+        let other = test_open(2);
+        actor
+            .handle_control(ControlMessage::Open(other.clone()))
+            .await
+            .expect("an independent OPEN should queue behind the head");
         let mut queued = first.clone();
         queued.message_id = "pending-forget-queued".to_owned();
         actor
             .handle_control(ControlMessage::Open(queued))
             .await
             .expect("the correlated second OPEN should retain FIFO order");
-        let other = test_open(2);
-        actor
-            .handle_control(ControlMessage::Open(other.clone()))
-            .await
-            .expect("an independent OPEN should remain after the correlated one");
         let tail = test_open(3);
         actor
             .handle_control(ControlMessage::Open(tail.clone()))
@@ -18107,17 +18359,25 @@ mod tests {
             .expect("a later independent OPEN should retain its FIFO position");
         assert_eq!(actor.pending_open_queue.len(), 3);
 
-        let other_deadline = actor.pending_open_queue[1].operation_deadline;
-        for _ in 0..15 {
-            control_receiver
-                .try_recv()
-                .expect("the queued PONG burst should drain");
-        }
+        let other_deadline = actor.pending_open_queue[0].operation_deadline;
+        // Room for exactly the first OPEN's pair.  One flush answers every
+        // queued OPEN the writer has room for (M6-C142), so the independent
+        // OPEN becomes the head and waits, with the correlated one behind it.
+        control_receiver
+            .try_recv()
+            .expect("one queued PONG should drain");
         actor
             .flush_pending_open()
-            .expect("the first OPEN should admit after the writer drains");
+            .expect("the first OPEN should admit after the writer makes room");
         assert!(actor.streams.contains_key(&first.stream_id));
-        assert_eq!(actor.pending_open_queue.len(), 3);
+        assert_eq!(
+            actor
+                .pending_open
+                .as_ref()
+                .map(|open| open.open.message_id.clone()),
+            Some(other.message_id.clone())
+        );
+        assert_eq!(actor.pending_open_queue.len(), 2);
 
         let (sequence, final_state) = test_owner_forget_sequence(first.stream_id);
         {
@@ -18155,24 +18415,36 @@ mod tests {
             .expect("the carrier barrier should complete FORGET");
         assert!(!actor.streams.contains_key(&first.stream_id));
 
-        assert_eq!(actor.pending_open_queue.len(), 2);
+        let head = actor
+            .pending_open
+            .as_ref()
+            .expect("the independent OPEN is still the head");
+        assert_eq!(head.open.message_id, other.message_id);
         assert_eq!(
-            actor.pending_open_queue[0].open.message_id,
-            other.message_id
-        );
-        assert_eq!(actor.pending_open_queue[1].open.message_id, tail.message_id);
-        assert_eq!(
-            actor.pending_open_queue[0].operation_deadline.monotonic, other_deadline.monotonic,
+            head.operation_deadline.monotonic, other_deadline.monotonic,
             "purging the matching OPEN must not extend the next operation deadline"
         );
+        assert_eq!(actor.pending_open_queue.len(), 1);
+        assert_eq!(actor.pending_open_queue[0].open.message_id, tail.message_id);
 
+        for _ in 0..2 {
+            control_receiver
+                .try_recv()
+                .expect("a queued response should drain");
+        }
         actor
             .flush_pending_open()
             .expect("the next independent OPEN should retain FIFO order");
         assert!(actor.streams.contains_key(&other.stream_id));
-        assert!(actor.pending_open.is_none());
-        assert_eq!(actor.pending_open_queue.len(), 1);
-        assert_eq!(actor.pending_open_queue[0].open.message_id, tail.message_id);
+        assert_eq!(
+            actor
+                .pending_open
+                .as_ref()
+                .map(|open| open.open.message_id.clone()),
+            Some(tail.message_id.clone())
+        );
+        assert!(actor.pending_open_queue.is_empty());
+        assert!(!actor.streams.contains_key(&tail.stream_id));
     }
 
     #[tokio::test]
