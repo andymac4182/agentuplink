@@ -490,7 +490,12 @@ jobs:
           - os: macos-15
             arguments: both
           # The relay does not run on Windows: the client sample only.
-          - os: windows-2022
+          # windows-2025, not the build job's windows-2022: this job compiles
+          # the test harness in the dev profile, and on the windows-2022
+          # image aws-lc-sys's build then stopped at "NASM command not
+          # found" (run 48779384997).  ci.yml's Electron job compiles the same
+          # harness on the 2025 image without it.
+          - os: windows-2025
             arguments: client-only
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
