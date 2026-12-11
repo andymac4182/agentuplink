@@ -794,7 +794,28 @@ mod owner_fencing_tests {
 
 #[cfg(test)]
 mod ticket_phase_tests {
-    use super::{IllegalTicketTransition, TicketEvent, TicketPhase};
+    use super::{IllegalTicketTransition, TicketEvent, TicketKind, TicketPhase};
+    use tunnel_protocol::rotation_control::DataAttachmentPurpose;
+
+    /// Task row M6-C278 item 7: an initial ticket has no attachment purpose
+    /// and is not a candidate of either kind; a candidate carries exactly the
+    /// purpose it was issued for.  The initial ticket used to hold
+    /// `RotationCandidate` as a placeholder, so the first assertion is the
+    /// one that fails if the placeholder comes back.
+    #[test]
+    fn an_initial_ticket_carries_no_attachment_purpose() {
+        assert_eq!(TicketKind::Initial.candidate_purpose(), None);
+        let recovery = DataAttachmentPurpose::Recovery {
+            episode_id: "episode".to_owned(),
+            attempt_no: 1,
+            closure_digest: "digest".to_owned(),
+        };
+        for purpose in [DataAttachmentPurpose::RotationCandidate, recovery] {
+            let kind = TicketKind::Candidate(purpose.clone());
+            assert_eq!(kind.candidate_purpose(), Some(&purpose));
+            assert_ne!(kind, TicketKind::Initial);
+        }
+    }
 
     #[test]
     fn a_ticket_is_consumed_once_at_a_time_and_only_a_consuming_ticket_rolls_back() {
@@ -3339,8 +3360,10 @@ struct Ticket {
     /// Changed only by [`Ticket::transition`].
     phase: TicketPhase,
     owner: OwnerToken,
+    /// Which data socket the ticket admits and, for a candidate, the
+    /// protocol purpose it was issued for.  Relay memory only: neither the
+    /// catalog record nor any wire message is built from it.
     kind: TicketKind,
-    attachment_purpose: DataAttachmentPurpose,
     /// The catalog purpose is kept separately from the protocol enum because
     /// initial attachment is not a rotation purpose.  It is part of the
     /// authoritative consume binding and never appears in diagnostics.
@@ -3388,12 +3411,29 @@ impl TicketPhase {
 }
 
 /// Which data socket a ticket admits.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+///
+/// The protocol's [`DataAttachmentPurpose`] names only replacement sockets,
+/// so it lives in the candidate variant: an initial ticket has no purpose to
+/// carry, where it used to hold `RotationCandidate` as a placeholder that
+/// every reader had to skip by checking the kind first (task row M6-C278
+/// item 7).
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum TicketKind {
     /// A session's first data socket.
     Initial,
-    /// A replacement data socket for a rotation or recovery attempt.
-    Candidate,
+    /// A replacement data socket for a rotation or recovery attempt, with
+    /// the purpose sent in its `ROTATE_PREPARE` or `RECOVERY_BEGIN`.
+    Candidate(DataAttachmentPurpose),
+}
+
+impl TicketKind {
+    /// The purpose of a candidate ticket; an initial ticket has none.
+    fn candidate_purpose(&self) -> Option<&DataAttachmentPurpose> {
+        match self {
+            Self::Initial => None,
+            Self::Candidate(purpose) => Some(purpose),
+        }
+    }
 }
 
 /// Who holds the authoritative copy of a ticket.
@@ -3418,7 +3458,7 @@ impl Ticket {
     }
 
     fn is_candidate(&self) -> bool {
-        self.kind == TicketKind::Candidate
+        self.kind.candidate_purpose().is_some()
     }
 
     fn is_catalog_backed(&self) -> bool {
@@ -6975,7 +7015,6 @@ impl RelayActor {
                 phase: TicketPhase::Issued,
                 owner: claim.token.clone(),
                 kind: TicketKind::Initial,
-                attachment_purpose: DataAttachmentPurpose::RotationCandidate,
                 catalog_purpose: catalog_ticket
                     .as_ref()
                     .map(|_| INITIAL_ATTACHMENT_PURPOSE.to_owned())
@@ -7469,16 +7508,14 @@ impl RelayActor {
         }
         let result = self.attach_data_verified(spki, ticket.clone(), device_identity, owner_result);
         let should_start_recovery = result.is_ok()
-            && ticket.is_candidate()
             && matches!(
-                &ticket.attachment_purpose,
-                DataAttachmentPurpose::Recovery { .. }
+                ticket.kind.candidate_purpose(),
+                Some(DataAttachmentPurpose::Recovery { .. })
             );
         let should_quiesce = result.is_ok()
-            && ticket.is_candidate()
             && matches!(
-                &ticket.attachment_purpose,
-                DataAttachmentPurpose::RotationCandidate
+                ticket.kind.candidate_purpose(),
+                Some(DataAttachmentPurpose::RotationCandidate)
             );
         if result.is_ok() {
             self.remove_ticket_if_matches(&ticket);
@@ -7587,7 +7624,7 @@ impl RelayActor {
             connection_id: ticket.connection_id.clone(),
         };
         let context = carrier.context();
-        if ticket.is_candidate() {
+        if let Some(purpose) = ticket.kind.candidate_purpose() {
             let Some(rotation) = session.rotation.as_mut() else {
                 return Err(RelayError::Conflict("rotation candidate is not expected"));
             };
@@ -7600,7 +7637,7 @@ impl RelayActor {
             {
                 return Err(RelayError::Unauthorized);
             }
-            match &ticket.attachment_purpose {
+            match purpose {
                 DataAttachmentPurpose::RotationCandidate => {
                     if rotation
                         .state
@@ -7658,8 +7695,8 @@ impl RelayActor {
                 tx: data_tx.clone(),
             });
             if matches!(
-                &ticket.attachment_purpose,
-                DataAttachmentPurpose::Recovery { .. }
+                ticket.kind.candidate_purpose(),
+                Some(DataAttachmentPurpose::Recovery { .. })
             ) && let Some(recovery) = rotation.recovery.as_mut()
             {
                 // The ticket's digest matched the agreed closure above, so
@@ -10803,8 +10840,7 @@ impl RelayActor {
                 expires_at: Instant::now() + wire::TICKET_TTL,
                 phase: TicketPhase::Issued,
                 owner,
-                kind: TicketKind::Candidate,
-                attachment_purpose: DataAttachmentPurpose::RotationCandidate,
+                kind: TicketKind::Candidate(DataAttachmentPurpose::RotationCandidate),
                 catalog_purpose: String::new(),
                 binding_digest: String::new(),
                 locator_digest: String::new(),
@@ -10938,8 +10974,7 @@ impl RelayActor {
             expires_at: Instant::now() + expires_in,
             phase: TicketPhase::Issued,
             owner,
-            kind: TicketKind::Candidate,
-            attachment_purpose: pending.purpose.clone(),
+            kind: TicketKind::Candidate(pending.purpose.clone()),
             catalog_purpose: pending.catalog_purpose.clone(),
             binding_digest: pending.binding_digest.clone(),
             locator_digest: ticket.locator.digest,
@@ -13670,12 +13705,11 @@ impl RelayActor {
                 expires_at: Instant::now() + wire::TICKET_TTL,
                 phase: TicketPhase::Issued,
                 owner,
-                kind: TicketKind::Candidate,
-                attachment_purpose: DataAttachmentPurpose::Recovery {
+                kind: TicketKind::Candidate(DataAttachmentPurpose::Recovery {
                     episode_id: episode_id.clone(),
                     attempt_no,
                     closure_digest: combined_digest.clone(),
-                },
+                }),
                 catalog_purpose: String::new(),
                 binding_digest: String::new(),
                 locator_digest: String::new(),
@@ -19387,7 +19421,6 @@ impl RelayActor {
                 && pending.generation == ticket.generation
                 && pending.connection_id == ticket.connection_id
                 && pending.kind == ticket.kind
-                && pending.attachment_purpose == ticket.attachment_purpose
                 && pending.is_consuming()
                 && pending.expires_at == ticket.expires_at
                 && pending.expires_at_wall == ticket.expires_at_wall
