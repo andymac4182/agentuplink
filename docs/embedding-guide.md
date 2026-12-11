@@ -550,7 +550,7 @@ What the other instances do while one is away:
 | How the instance stopped | The others |
 |---|---|
 | `relay.shutdown()` completed | Measured in this repository: excused about 5.6 s after the stop; they may be unready for part of that time (task row E1-39). |
-| Killed, crashed, or the host exited without `shutdown()` | **Unready** (`503 CLUSTER_UNREADY`, nothing dispatched) from when their probe of it fails until its liveness beacon (15 s, refreshed every 5 s) has lapsed and been confirmed. Measured by the samples gate on 2026-12-11: unready 6 s after the kill, ready again 21 s after it. The upper bound with the defaults, read from the constants and not measured, is about 35 s. |
+| Killed, crashed, or the host exited without `shutdown()` | **Unready** (`503 CLUSTER_UNREADY`, nothing dispatched) from when their probe of it fails until its liveness beacon (15 s, refreshed every 5 s) has lapsed and been confirmed. Measured by the samples gate on 2026-12-11, two runs: unready 6 s after the kill, ready again 21 s and 16 s after it. The upper bound with the defaults, read from the constants and not measured, is about 35 s. |
 | Running but unreachable from its peers (a partition, a blocked UDP path) | Unready for as long as it lasts. A live instance is never excused. |
 
 So a rolling deploy must call `relay.shutdown()` and wait for it, one instance at a time. A request for a device whose owner has just been killed is answered `503 PEER_UNAVAILABLE`; the device reconnects by itself and is owned by a surviving instance.

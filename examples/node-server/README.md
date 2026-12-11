@@ -150,7 +150,7 @@ curl -i -H 'x-demo-user: alice' --data hello \
   is what the relay's own `/readyz` answers. When another instance dies
   without shutting down, every instance is not ready from a few seconds
   after the death until that instance's 15 s liveness beacon has lapsed
-  (measured by the gate: from 6 s to 21 s after the kill). Decide for your
+  (measured by the gate on two runs: from 6 s after the kill until 16 s and 21 s after it). Decide for your
   deployment whether the balancer should take instances out for that long;
   work the relay refuses meanwhile is an explicit, retryable `503`.
 - **Retry the start on the code, not the message:** only

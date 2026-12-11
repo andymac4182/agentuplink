@@ -148,7 +148,7 @@ if [ "$client_only" -eq 0 ]; then
   (cd "$root" && "$cargo" build --locked -p tunnel-relay -p tunnel-authority) >&2
   test_name="cluster::the_samples_run_from_their_installed_packages"
   marker="e1-samples: ok cluster"
-  ran="server.js and server-express.js embedding relay-napi as a two-instance cluster, the Electron sample ready through both and answering an echo through each, ordered stops"
+  ran="server.js and server-express.js embedding relay-napi as two instances of a three-instance cluster, the Electron sample ready through both and answering an echo through each, /readyz following the relay through a killed instance, metrics on loopback only, ordered stops"
 else
   test_name="the_electron_sample_runs_from_its_installed_package"
   marker="e1-samples: ok client-only"

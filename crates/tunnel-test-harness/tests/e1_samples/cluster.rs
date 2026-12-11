@@ -58,9 +58,9 @@ const PROCESS_BOUND: Duration = Duration::from_secs(15);
 const READY_BOUND: Duration = Duration::from_secs(90);
 /// After an instance is killed the others stop being ready once their probe
 /// of it fails, and are ready again once its liveness beacon (15 s) has
-/// lapsed and been confirmed.  Measured on the run that added this check
-/// (macOS arm64, 2026-12-11): not ready 6 s after the kill, ready again
-/// 21 s after it.  They must be seen not ready within the first bound and
+/// lapsed and been confirmed.  Measured on two runs when this check was
+/// added (macOS arm64, 2026-12-11): not ready 6 s after the kill, ready
+/// again 21 s and 16 s after it.  They must be seen not ready within the first bound and
 /// ready again within the second.
 const UNREADY_BOUND: Duration = Duration::from_secs(30);
 const RECOVERY_BOUND: Duration = Duration::from_secs(90);
