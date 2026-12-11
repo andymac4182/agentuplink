@@ -4879,7 +4879,11 @@ mod tests {
             MembershipReadiness::Unready(MembershipUnreadyReason::PersistenceUnavailable),
             MembershipReadiness::Unready(MembershipUnreadyReason::Cancelled),
         ] {
-            assert_eq!(readiness_after_trust_expiry(&current), expired, "{current:?}");
+            assert_eq!(
+                readiness_after_trust_expiry(&current),
+                expired,
+                "{current:?}"
+            );
         }
 
         // A failed catalog read after `Ready` leaves the admission standing;
