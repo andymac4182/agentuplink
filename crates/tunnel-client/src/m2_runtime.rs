@@ -4293,6 +4293,7 @@ impl M2Actor {
 
         self.discard_superseded_rotation_steps();
         let closed = self.close_all_carriers_for_recovery().await?;
+        self.retarget_pending_forgets_to_live_carriers();
         for (connection_id, evidence) in &closed {
             if released_before_begin.contains(connection_id) {
                 continue;
@@ -6729,6 +6730,42 @@ impl M2Actor {
             }
         }
         Ok(())
+    }
+
+    /// Drop from every pending FORGET the carriers this actor no longer
+    /// owns, after a carrier loss or a recovery closure (task row M6-C274).
+    ///
+    /// A forget barrier exists to prove that a carrier's writer queue holds
+    /// nothing more for the stream.  A carrier whose close was joined has no
+    /// queue, so the barrier owed on it is satisfied by the close, and no
+    /// BarrierComplete will ever arrive for it.  Kept, a barrier already
+    /// queued there held the FORGET (and, as a pre-QUIESCE forget, every
+    /// later rotation's QUIESCE) for the rest of the session, and one not
+    /// yet queued ended the session from the next deadline tick with
+    /// "carrier disappeared before barrier completion".
+    ///
+    /// Reclamation still follows a barrier (protocol.md: "nothing before the
+    /// barriers that already authorize compaction"): a FORGET left with no
+    /// carrier is owed one on the active carrier.  While that is the
+    /// recovery stand-in the FORGET names none and waits, since nothing is
+    /// reclaimed in `Recovering`; recovery activation calls this again and
+    /// the successor becomes its carrier.
+    fn retarget_pending_forgets_to_live_carriers(&mut self) {
+        let active = (!is_recovery_placeholder(&self.active.key)).then(|| self.active.key.clone());
+        let live = active
+            .iter()
+            .chain(self.candidate.as_ref().map(|carrier| &carrier.key))
+            .chain(self.retiring.as_ref().map(|carrier| &carrier.key))
+            .cloned()
+            .collect::<Vec<_>>();
+        for pending in self.pending_forgets.values_mut() {
+            pending.carriers.retain(|key| live.contains(key));
+            if pending.carriers.is_empty()
+                && let Some(active) = active.as_ref()
+            {
+                pending.carriers.push(active.clone());
+            }
+        }
     }
 
     fn complete_pending_stream_forgets(&mut self, key: &CarrierKey) -> Result<(), ClientError> {
@@ -9739,6 +9776,9 @@ impl M2Actor {
             ));
         }
         let old = self.install_recovery_successor(candidate)?;
+        // Before any reclamation below: a FORGET left with no carrier by the
+        // recovery closures is now owed a barrier on the successor.
+        self.retarget_pending_forgets_to_live_carriers();
         if old.reader.is_some() || old.writer.is_some() {
             let evidence = close_carrier(old).await;
             if !evidence.is_complete() {
@@ -10313,6 +10353,7 @@ impl M2Actor {
             }
             self.closed_for_recovery
                 .insert(evidence.connection_id.clone(), evidence);
+            self.retarget_pending_forgets_to_live_carriers();
             // Nothing can serve a new stream once the active carrier is gone:
             // it has been replaced by a placeholder until recovery.  Refuse
             // admission in every phase, not only `Active` -- since M7-C97 the
@@ -22427,5 +22468,147 @@ mod tests {
             C274QuiesceOrder::CandidateInstalledFirst,
         )
         .await;
+    }
+
+    /// Task row M6-C274 follow-up: an actor in `Active` holding stream 1 and
+    /// its owner-proven STREAM_FORGET, whose only carrier is then lost.
+    /// `barrier_queued` chooses whether the forget's drain barrier reached
+    /// the lost carrier's queue or was still waiting for room in it.
+    /// `connector_saw_the_loss` chooses whether this connector observed the
+    /// carrier close before the owner's RECOVERY_BEGIN, or the owner knew
+    /// first (E1-60) and RECOVERY_BEGIN itself closes the carrier, whose
+    /// reader and writer tasks are then joined by that close.
+    async fn c274_actor_with_a_forget_owed_on_a_lost_carrier(
+        barrier_queued: bool,
+        connector_saw_the_loss: bool,
+    ) -> (M2Actor, CarrierKey, mpsc::Receiver<crate::QueuedMessage>) {
+        let (mut actor, old_key, mut old_receiver, control_receiver) = test_actor_with_carrier(1);
+        if !barrier_queued {
+            // The one-frame queue is full when the FORGET arrives.
+            actor
+                .active
+                .tx
+                .try_send(CarrierCommand::Barrier)
+                .expect("the queue has one slot");
+        }
+        let (stream, final_state) = test_stream_with_owner_forget_proof(1);
+        actor.streams.insert(1, stream);
+        actor
+            .handle_stream_forget(tunnel_protocol::rotation_control::StreamForget {
+                message_id: "c274-owed-forget".to_owned(),
+                reply_to: String::new(),
+                session_id: "session".to_owned(),
+                epoch: 1,
+                stream_id: 1,
+                operation_id: "operation".to_owned(),
+                direction: Direction::RelayToConnector,
+                final_state,
+            })
+            .expect("STREAM_FORGET is accepted");
+        let pending = actor
+            .pending_forgets
+            .get(&1)
+            .expect("the FORGET is pending");
+        assert_eq!(pending.carriers, vec![old_key.clone()]);
+        assert_eq!(pending.barriers.queued(&old_key), barrier_queued);
+        assert!(matches!(
+            old_receiver.try_recv(),
+            Ok(CarrierCommand::Barrier)
+        ));
+
+        if !connector_saw_the_loss {
+            // The carrier is still attached here.  Its writer never reaches
+            // the barrier; it ends only when RECOVERY_BEGIN closes it.
+            let reader_cancel = actor.active.reader_cancel.clone();
+            actor.active.reader = Some(tokio::spawn(async move {
+                reader_cancel.cancelled().await;
+            }));
+            actor.active.writer = Some(tokio::spawn(async move {
+                while let Some(command) = old_receiver.recv().await {
+                    if let CarrierCommand::Close(reply) = command {
+                        let _ = reply.send(());
+                        break;
+                    }
+                }
+            }));
+            return (actor, old_key, control_receiver);
+        }
+        // The carrier is lost with the barrier undrained.  It has no task,
+        // so dropping its queue lets its close be joined at once.
+        drop(old_receiver);
+        actor
+            .mark_carrier_closed(&old_key, true, true)
+            .await
+            .expect("the active carrier's loss is recorded");
+        // What the deadline tick runs before RECOVERY_BEGIN.  The closed
+        // carrier's queue is gone, so there is nothing to barrier there and
+        // nothing to fail on.
+        actor
+            .retry_pending_forget_barriers()
+            .expect("a tick after the loss does not fail on the closed carrier");
+        (actor, old_key, control_receiver)
+    }
+
+    /// Task row M6-C274 follow-up: recover, then require the FORGET to be
+    /// completed by a barrier on the successor, the only carrier left.
+    async fn c274_recover_and_reclaim_the_forgotten_stream(
+        mut actor: M2Actor,
+        old_key: CarrierKey,
+    ) {
+        let successor_key = CarrierKey::new(old_key.generation + 1, "c274-successor");
+        c274_begin_recovery(&mut actor, &old_key, &successor_key).await;
+        // What the deadline tick runs during the episode.
+        actor
+            .retry_pending_forget_barriers()
+            .expect("a tick during recovery does not fail on the closed carrier");
+        assert!(
+            actor.pending_forgets.contains_key(&1),
+            "nothing is reclaimed while no carrier is active"
+        );
+        let mut successor_receiver = c274_finish_recovery(&mut actor, &successor_key).await;
+        while successor_receiver.try_recv().is_ok() {}
+        assert!(
+            actor.pending_forgets.contains_key(&1),
+            "reclamation still waits for a barrier on the successor"
+        );
+        actor
+            .retry_pending_forget_barriers()
+            .expect("a tick after recovery queues the barrier on the successor");
+        assert!(
+            matches!(successor_receiver.try_recv(), Ok(CarrierCommand::Barrier)),
+            "the forget barrier is queued on the successor carrier"
+        );
+        actor
+            .handle_barrier_complete(&successor_key)
+            .expect("the successor's barrier drains");
+        assert!(actor.pending_forgets.is_empty());
+        assert!(!actor.streams.contains_key(&1), "the stream is reclaimed");
+    }
+
+    /// Task row M6-C274 follow-up.  A FORGET whose barrier was queued on the
+    /// carrier that was then lost waited for that carrier's BarrierComplete
+    /// for ever: the stream was never reclaimed, and as a pre-QUIESCE forget
+    /// it also kept every later rotation's QUIESCE from being applied.
+    #[tokio::test]
+    async fn c274_a_forget_barrier_queued_on_a_lost_carrier_moves_to_the_successor() {
+        for connector_saw_the_loss in [true, false] {
+            let (actor, old_key, _control_receiver) =
+                c274_actor_with_a_forget_owed_on_a_lost_carrier(true, connector_saw_the_loss).await;
+            c274_recover_and_reclaim_the_forgotten_stream(actor, old_key).await;
+        }
+    }
+
+    /// Task row M6-C274 follow-up.  A FORGET whose barrier had not been
+    /// queued yet (the carrier's queue was full) was retried by the next
+    /// deadline tick against a carrier that no longer existed, and ended the
+    /// session with "carrier disappeared before barrier completion".
+    #[tokio::test]
+    async fn c274_a_forget_barrier_not_yet_queued_on_a_lost_carrier_does_not_end_the_session() {
+        for connector_saw_the_loss in [true, false] {
+            let (actor, old_key, _control_receiver) =
+                c274_actor_with_a_forget_owed_on_a_lost_carrier(false, connector_saw_the_loss)
+                    .await;
+            c274_recover_and_reclaim_the_forgotten_stream(actor, old_key).await;
+        }
     }
 }
