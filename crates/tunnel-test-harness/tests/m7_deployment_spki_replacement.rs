@@ -2564,7 +2564,11 @@ fn replacement_canary_response(status: u16, body: &[u8]) -> Result<bool> {
     if status == 503
         && let Ok(wire) = &wire
         && wire.execution == "not_dispatched"
-        && matches!(wire.code.as_str(), "CLUSTER_UNREADY" | "PEER_UNTRUSTED")
+        // M6-C147: `DEVICE_OFFLINE` while the device has no live owner yet.
+        && matches!(
+            wire.code.as_str(),
+            "CLUSTER_UNREADY" | "PEER_UNTRUSTED" | "DEVICE_OFFLINE"
+        )
     {
         return Ok(false);
     }
@@ -2583,7 +2587,7 @@ fn replacement_canary_requires_exact_bytes_and_never_retries_auth_or_ambiguous_r
     *altered.last_mut().unwrap() ^= 1;
     assert!(replacement_canary_response(200, &altered).is_err());
     assert!(replacement_canary_response(200, CANARY.as_bytes()).is_err());
-    for code in ["CLUSTER_UNREADY", "PEER_UNTRUSTED"] {
+    for code in ["CLUSTER_UNREADY", "PEER_UNTRUSTED", "DEVICE_OFFLINE"] {
         let body = serde_json::json!({"code": code, "execution": "not_dispatched"});
         let bytes = serde_json::to_vec(&body).unwrap();
         assert!(!replacement_canary_response(503, &bytes).unwrap());

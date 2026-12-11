@@ -5554,6 +5554,19 @@ fn failure_outcome(code: &'static str, execution: &'static str) -> Response {
 }
 
 fn peer_failure_response(error: PeerRuntimeError) -> Response {
+    // M6-C147: the authoritative owner lookup found no live owner for the
+    // device, which in a cluster is what "the device has no session" looks
+    // like from an ingress.  Every caller of this mapper has already
+    // authenticated the consumer, resolved the service and checked the grant
+    // (the owner lookup is keyed by the grant's tenant), so the answer is the
+    // single relay's for the same state: `503 DEVICE_OFFLINE`,
+    // `not_dispatched`.  It tells an authorized caller nothing the echo route
+    // does not, and an unauthorized one never reaches it.  Only this routing
+    // failure is "offline"; a catalog failure or an owner record this relay
+    // will not trust keeps its code below.
+    if is_no_live_owner(&error) {
+        return failure_outcome("DEVICE_OFFLINE", "not_dispatched");
+    }
     // E1-34: `PEER_UNTRUSTED` covers three different failures, and the
     // response cannot say which.  The variant name only: the errors carry text.
     let untrusted_cause = match &error {
@@ -7091,6 +7104,69 @@ mod tests {
         );
         assert_eq!(cause.as_str(), "peer_absent");
         assert!(!cause.is_owner_decision());
+    }
+
+    /// Task row M6-C147: of the routing failures, only "no live owner" is the
+    /// device being offline, and it answers exactly what a single relay
+    /// answers for a device with no session.  Every other routing failure
+    /// keeps `PEER_UNTRUSTED`.
+    #[tokio::test]
+    async fn only_no_live_owner_among_routing_failures_is_device_offline() {
+        async fn parts(response: super::Response) -> (StatusCode, bool, serde_json::Value) {
+            let status = response.status();
+            let retry_after = response.headers().contains_key(header::RETRY_AFTER);
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .expect("bounded body");
+            (
+                status,
+                retry_after,
+                serde_json::from_slice(&body).expect("JSON body"),
+            )
+        }
+        let scope = OwnerScope::new(Uuid::from_u128(1), Uuid::from_u128(2));
+        let offline = parts(peer_failure_response(PeerRuntimeError::Routing(
+            OwnerRoutingError::NoLiveOwner(scope),
+        )))
+        .await;
+        assert_eq!(offline.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(offline.2["code"], "DEVICE_OFFLINE", "{}", offline.2);
+        assert_eq!(offline.2["execution"], "not_dispatched", "{}", offline.2);
+        // Byte-for-byte the single relay's answer for a device with no
+        // session, on the echo route and on a stream route.
+        let single = parts(super::failure_outcome("DEVICE_OFFLINE", "not_dispatched")).await;
+        assert_eq!(offline, single);
+        let stream = parts(local_consumer_admission_response(
+            "stream",
+            RelayError::DeviceOffline,
+        ))
+        .await;
+        assert_eq!(offline, stream);
+
+        for other in [
+            OwnerRoutingError::Catalog(CatalogError::InvalidInput("catalog unavailable")),
+            OwnerRoutingError::OwnerScopeMismatch,
+            OwnerRoutingError::OwnerIncarnationMismatch,
+            OwnerRoutingError::MalformedOwner,
+            OwnerRoutingError::DestinationTrustExpired,
+            OwnerRoutingError::DestinationMismatch,
+        ] {
+            let label = format!("{other:?}");
+            let answer = parts(peer_failure_response(PeerRuntimeError::Routing(other))).await;
+            assert_eq!(answer.0, StatusCode::SERVICE_UNAVAILABLE, "{label}");
+            assert_eq!(answer.2["code"], "PEER_UNTRUSTED", "{label}: {}", answer.2);
+            assert_eq!(answer.2["execution"], "not_dispatched", "{label}");
+        }
+        for untrusted in [
+            PeerRuntimeError::PeerIdentityMismatch,
+            PeerRuntimeError::Membership("membership not ready".to_owned()),
+        ] {
+            let answer = parts(peer_failure_response(untrusted)).await;
+            assert_eq!(answer.2["code"], "PEER_UNTRUSTED", "{}", answer.2);
+        }
+        let expired = parts(peer_failure_response(PeerRuntimeError::MembershipExpired)).await;
+        assert_eq!(expired.2["code"], "PEER_UNAVAILABLE", "{}", expired.2);
+        assert_eq!(expired.2["execution"], "unknown", "{}", expired.2);
     }
 
     #[tokio::test]

@@ -390,6 +390,8 @@ async fn session_loss_during_the_hold_releases_with_the_fault_refusal() {
     fixture.quiesce();
     let mut receiver = fixture.open();
     assert_waiting(&mut receiver, "held");
+    let mut echo = fixture.echo(b"held-echo").await;
+    echo_waiting(&mut echo, "held");
 
     let key = fixture.key.clone();
     fixture
@@ -399,12 +401,21 @@ async fn session_loss_during_the_hold_releases_with_the_fault_refusal() {
     assert!(
         matches!(
             refused(&mut receiver, "session loss"),
-            RelayError::OwnerNotReady
+            RelayError::DeviceOffline
         ),
-        "a held OPEN was never dispatched, so session loss answers not_dispatched"
+        "M6-C147: the device has no session left, so a held stream OPEN is \
+         answered as ordinary admission answers an offline device, as a held \
+         echo is"
     );
+    match echo.try_recv() {
+        Ok(EchoOutcome::Failure { code, execution }) => {
+            assert_eq!(code, "DEVICE_OFFLINE");
+            assert_eq!(execution, "not_dispatched");
+        }
+        other => panic!("expected the held echo's offline refusal, got {other:?}"),
+    }
     let hold = fixture.actor.freeze_hold.snapshot();
-    assert_eq!(hold.released_on_session_loss, 1);
+    assert_eq!(hold.released_on_session_loss, 2);
     assert_partition(hold);
 }
 
@@ -417,10 +428,10 @@ async fn relay_shutdown_during_the_hold_releases_every_held_open() {
 
     fixture.actor.close_all().await;
     for (label, receiver) in [("first", &mut first), ("second", &mut second)] {
-        assert!(matches!(
-            refused(receiver, label),
-            RelayError::OwnerNotReady
-        ));
+        assert!(
+            matches!(refused(receiver, label), RelayError::DeviceOffline),
+            "M6-C147: {label}: shutdown closed every session first"
+        );
     }
     let hold = fixture.actor.freeze_hold.snapshot();
     assert_eq!(hold.released_on_session_loss, 2);
@@ -585,7 +596,9 @@ async fn a_successor_session_never_inherits_a_held_open() {
             refused(&mut receiver, "successor"),
             RelayError::OwnerNotReady
         ),
-        "a held OPEN belongs to its session and is refused, not admitted on the successor"
+        "a held OPEN belongs to its session and is refused, not admitted on the successor; \
+         the device is connected, so the refusal stays the retryable owner-not-ready one \
+         and not DEVICE_OFFLINE (M6-C147)"
     );
     assert_eq!(fixture.opens_sent(), 0);
     let hold = fixture.hold();

@@ -1490,7 +1490,8 @@ fn is_selected_owner_failure(failure: &AdmissionFailure) -> bool {
     failure.status == 503
         && matches!(
             failure.code,
-            Some("PEER_UNAVAILABLE") | Some("PEER_UNTRUSTED")
+            // M6-C147: `DEVICE_OFFLINE` once the lost owner's claim is gone.
+            Some("PEER_UNAVAILABLE") | Some("PEER_UNTRUSTED") | Some("DEVICE_OFFLINE")
         )
         && matches!(failure.execution, Some("not_dispatched") | Some("unknown"))
 }
@@ -1951,6 +1952,7 @@ fn known_failure_code(value: &str) -> Option<&'static str> {
         "UNAUTHORIZED" => Some("UNAUTHORIZED"),
         "PEER_UNAVAILABLE" => Some("PEER_UNAVAILABLE"),
         "PEER_UNTRUSTED" => Some("PEER_UNTRUSTED"),
+        "DEVICE_OFFLINE" => Some("DEVICE_OFFLINE"),
         "SUBPROTOCOL_REQUIRED" => Some("SUBPROTOCOL_REQUIRED"),
         _ => None,
     }

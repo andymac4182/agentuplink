@@ -63,7 +63,13 @@ const TRUST_CROSSING_FAULT_CAUSE: &str = "identity_mismatch";
 
 /// Typed owner-loss / unreadiness codes that carry `not_dispatched` at the
 /// ingress when the peer route to the owner is unavailable.
-const NOT_DISPATCHED_CODES: [&str; 3] = ["CLUSTER_UNREADY", "PEER_UNAVAILABLE", "PEER_UNTRUSTED"];
+const NOT_DISPATCHED_CODES: [&str; 4] = [
+    "CLUSTER_UNREADY",
+    "PEER_UNAVAILABLE",
+    "PEER_UNTRUSTED",
+    // M6-C147: no live owner between the old owner's release and the new claim.
+    "DEVICE_OFFLINE",
+];
 
 /// Payload-free evidence for the cross-relay handover / peer-grace race.
 #[derive(Clone, Debug, Eq, PartialEq)]

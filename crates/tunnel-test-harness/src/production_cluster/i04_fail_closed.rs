@@ -724,7 +724,8 @@ fn require_selected_owner_failure(outcome: &SentinelOutcome) -> Result<()> {
     let typed = outcome.status == 503
         && matches!(
             outcome.code,
-            Some("PEER_UNAVAILABLE") | Some("PEER_UNTRUSTED")
+            // M6-C147: `DEVICE_OFFLINE` once the lost owner's claim is gone.
+            Some("PEER_UNAVAILABLE") | Some("PEER_UNTRUSTED") | Some("DEVICE_OFFLINE")
         )
         && matches!(outcome.execution, Some("not_dispatched"))
         && !outcome.transport_failed;
@@ -755,6 +756,7 @@ fn known_failure_code(value: &str) -> Option<&'static str> {
         "CLUSTER_UNREADY" => Some("CLUSTER_UNREADY"),
         "PEER_UNAVAILABLE" => Some("PEER_UNAVAILABLE"),
         "PEER_UNTRUSTED" => Some("PEER_UNTRUSTED"),
+        "DEVICE_OFFLINE" => Some("DEVICE_OFFLINE"),
         "STREAM_LIMIT" => Some("STREAM_LIMIT"),
         "REVERSE_CHANNEL_UNAVAILABLE" => Some("REVERSE_CHANNEL_UNAVAILABLE"),
         "REVERSE_CHANNEL_INTERRUPTED" => Some("REVERSE_CHANNEL_INTERRUPTED"),

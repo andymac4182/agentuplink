@@ -653,3 +653,330 @@ async fn m6c144_forwarded_echo_stream_to_an_owner_without_the_device_is_retryabl
     assert_eq!(body["retryable"], true, "{body}");
     relays.shutdown().await;
 }
+
+// ---- M6-C147: no live owner is the device being offline --------------------
+
+const STRANGER: &str = "peer-refusal-stranger";
+
+fn stranger_id() -> Uuid {
+    Uuid::from_u128(0x2200_0000_0000_0000_0000_0000_0000_00c7)
+}
+
+/// One answer as a caller sees it: status, `Retry-After` presence and body.
+type Answer = (u16, bool, serde_json::Value);
+
+impl TwoRelays {
+    /// A second tenant member with no grant on the device.
+    async fn seed_a_member_without_a_grant(&self) {
+        let mut stranger = super::super::catalog_fixture(Utc::now());
+        stranger.tenants.clear();
+        stranger.devices.clear();
+        stranger.credentials.clear();
+        stranger.services.clear();
+        stranger.grants.clear();
+        stranger.users = vec![UserRecord {
+            user_id: stranger_id(),
+            display_name: "peer refusal stranger".to_owned(),
+        }];
+        stranger.identities = vec![PrincipalIdentity {
+            issuer: ISSUER.to_owned(),
+            subject: STRANGER.to_owned(),
+            user_id: stranger_id(),
+        }];
+        stranger.memberships = vec![CatalogMembershipRecord {
+            tenant_id: tenant_id(),
+            user_id: stranger_id(),
+            role: tunnel_catalog::MembershipRole::Member,
+            active: true,
+        }];
+        self.fixture
+            .catalog
+            .seed_fixture(&stranger)
+            .await
+            .expect("seed the member without a grant");
+    }
+
+    fn token_for(&self, subject: &str) -> String {
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some("cleanup".to_owned());
+        encode(
+            &header,
+            &Claims {
+                iss: ISSUER.to_owned(),
+                sub: subject.to_owned(),
+                aud: AUDIENCE.to_owned(),
+                exp: usize::try_from(Utc::now().timestamp() + 120).expect("exp"),
+                scope: format!(
+                    "{} {}",
+                    crate::ECHO_OPERATION,
+                    crate::HTTP_FORWARD_OPERATION
+                ),
+            },
+            &self.fixture.consumer_signer,
+        )
+        .expect("OIDC token")
+    }
+
+    /// End the owner's device session and wait until its owner claim is
+    /// released: the device then has no live owner anywhere in the cluster.
+    async fn take_the_device_offline(&mut self) {
+        assert!(
+            self.fixture
+                .handle
+                .disconnect_control(self.key.clone())
+                .await
+        );
+        timeout(BUDGET, async {
+            loop {
+                let snapshot = self
+                    .fixture
+                    .handle
+                    .snapshot()
+                    .await
+                    .expect("owner snapshot");
+                let released = self
+                    .fixture
+                    .catalog
+                    .current_owner(tenant_id(), device_id(), Utc::now())
+                    .await
+                    .expect("read the owner claim")
+                    .is_none();
+                if find_session(&snapshot, device_id()).is_none() && released {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the owner's device session ends and its claim is released");
+    }
+
+    async fn raw(&self, request: String) -> Answer {
+        let mut socket = TcpStream::connect(self.address).await.expect("connect");
+        socket
+            .write_all(request.as_bytes())
+            .await
+            .expect("write request");
+        let mut response = Vec::new();
+        timeout(BUDGET, socket.read_to_end(&mut response))
+            .await
+            .expect("answered in time")
+            .expect("read response");
+        let response = String::from_utf8(response).expect("UTF-8 response");
+        let (head, body) = response.split_once("\r\n\r\n").expect("head and body");
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("status");
+        (
+            status,
+            head.to_ascii_lowercase().contains("\r\nretry-after:"),
+            serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!({"raw": body})),
+        )
+    }
+
+    async fn echo_answer(&self, device: Uuid, service: Uuid, token: &str) -> Answer {
+        let body = "m6c147";
+        self.raw(format!(
+            "POST /v1/devices/{device}/services/{service}/echo HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Connection: close\r\nAuthorization: Bearer {token}\r\n\
+             Content-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        ))
+        .await
+    }
+
+    async fn forward_answer(&self, device: Uuid, service: Uuid, token: &str) -> Answer {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        self.raw(format!(
+            "POST /v1/devices/{device}/services/{service}/http/mcp HTTP/1.1\r\n\
+             Host: 127.0.0.1\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n\
+             Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+             MCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        ))
+        .await
+    }
+
+    /// The echo-stream upgrade's refusal; panics if the upgrade is accepted.
+    async fn stream_answer(&self, device: Uuid, service: Uuid, token: &str) -> Answer {
+        let mut request = format!(
+            "ws://{}/v1/devices/{device}/services/{service}/stream",
+            self.address
+        )
+        .into_client_request()
+        .expect("client request");
+        let headers = request.headers_mut();
+        headers.insert(
+            "Authorization",
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("header"),
+        );
+        headers.insert(
+            "Sec-WebSocket-Protocol",
+            HeaderValue::from_str(ECHO_STREAM_SUBPROTOCOL).expect("header"),
+        );
+        let socket = TcpStream::connect(self.address).await.expect("connect");
+        let refused = timeout(BUDGET, tokio_tungstenite::client_async(request, socket))
+            .await
+            .expect("answered in time")
+            .expect_err("the upgrade must be refused, not accepted");
+        let tokio_tungstenite::tungstenite::Error::Http(response) = refused else {
+            panic!("expected an HTTP refusal, got {refused:?}");
+        };
+        (
+            response.status().as_u16(),
+            response.headers().contains_key("retry-after"),
+            response
+                .body()
+                .as_deref()
+                .and_then(|body| serde_json::from_slice(body).ok())
+                .unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// What callers who are not authorized for the device's services see, on
+    /// every route: an unknown device, an invented service on the real
+    /// device, and a tenant member with no grant asking for the real services.
+    async fn unauthorized_answers(&self) -> Vec<(&'static str, Answer)> {
+        let unknown_device = Uuid::from_u128(0x3300_0000_0000_0000_0000_0000_0000_0c47);
+        let invented = Uuid::from_u128(0x4400_0000_0000_0000_0000_0000_0000_0c47);
+        let granted = self.token.clone();
+        let stranger = self.token_for(STRANGER);
+        vec![
+            (
+                "echo, unknown device",
+                self.echo_answer(unknown_device, service_id(), &granted)
+                    .await,
+            ),
+            (
+                "http-forward, unknown device",
+                self.forward_answer(unknown_device, http_service_id(), &granted)
+                    .await,
+            ),
+            (
+                "stream, unknown device",
+                self.stream_answer(unknown_device, service_id(), &granted)
+                    .await,
+            ),
+            (
+                "echo, invented service",
+                self.echo_answer(device_id(), invented, &granted).await,
+            ),
+            (
+                "http-forward, invented service",
+                self.forward_answer(device_id(), invented, &granted).await,
+            ),
+            (
+                "stream, invented service",
+                self.stream_answer(device_id(), invented, &granted).await,
+            ),
+            (
+                "echo, no grant",
+                self.echo_answer(device_id(), service_id(), &stranger).await,
+            ),
+            (
+                "http-forward, no grant",
+                self.forward_answer(device_id(), http_service_id(), &stranger)
+                    .await,
+            ),
+            (
+                "stream, no grant",
+                self.stream_answer(device_id(), service_id(), &stranger)
+                    .await,
+            ),
+            (
+                "http-forward, no grant, invented service",
+                self.forward_answer(device_id(), invented, &stranger).await,
+            ),
+        ]
+    }
+}
+
+/// Task row M6-C147: at a cluster ingress, an authorized caller whose device
+/// has no live owner gets `503 DEVICE_OFFLINE` `not_dispatched` on the unary
+/// echo, the echo stream and `http-forward/1` -- the single relay's answer
+/// for a device with no session -- not `503 PEER_UNTRUSTED`.
+#[tokio::test]
+async fn m6c147_a_device_with_no_live_owner_is_device_offline_on_every_ingress_route() {
+    let mut relays = TwoRelays::start("m6c147-offline").await;
+    relays.take_the_device_offline().await;
+    let token = relays.token.clone();
+    let answers = [
+        (
+            "echo",
+            relays.echo_answer(device_id(), service_id(), &token).await,
+        ),
+        (
+            "http-forward",
+            relays
+                .forward_answer(device_id(), http_service_id(), &token)
+                .await,
+        ),
+        (
+            "stream",
+            relays
+                .stream_answer(device_id(), service_id(), &token)
+                .await,
+        ),
+    ];
+    for (route, (status, retry_after, body)) in &answers {
+        assert_eq!(*status, 503, "{route}: {body}");
+        assert_eq!(body["code"], "DEVICE_OFFLINE", "{route}: {body}");
+        assert_eq!(body["execution"], "not_dispatched", "{route}: {body}");
+        assert!(
+            !retry_after,
+            "{route}: the single relay's answer has no hint"
+        );
+    }
+    assert_eq!(answers[0].1, answers[1].1, "echo and http-forward agree");
+    assert_eq!(answers[0].1, answers[2].1, "echo and stream agree");
+    relays.shutdown().await;
+}
+
+/// Task row M6-C147, the oracle check: the offline answer is reached only
+/// after authorization.  A caller that is not authorized -- unknown device,
+/// invented service, or a tenant member with no grant -- gets the same answer
+/// whether the device is online or has no live owner, and that answer is
+/// never `DEVICE_OFFLINE`.
+#[tokio::test]
+async fn m6c147_an_unauthorized_caller_cannot_tell_an_offline_device_from_an_online_one() {
+    let mut relays = TwoRelays::start("m6c147-oracle").await;
+    relays.seed_a_member_without_a_grant().await;
+    let online = relays.unauthorized_answers().await;
+    relays.take_the_device_offline().await;
+    let offline = relays.unauthorized_answers().await;
+    // The authorized caller does see the device go offline, so the
+    // comparison above was made across a real state change.
+    let token = relays.token.clone();
+    let authorized = relays.echo_answer(device_id(), service_id(), &token).await;
+    assert_eq!(authorized.2["code"], "DEVICE_OFFLINE", "{}", authorized.2);
+
+    assert_eq!(online.len(), offline.len());
+    for ((label, before), (_, after)) in online.iter().zip(&offline) {
+        assert_eq!(
+            before, after,
+            "{label}: the answer must not depend on liveness"
+        );
+        assert!(
+            matches!(before.0, 403 | 404),
+            "{label}: an unauthorized caller is refused as such: {before:?}"
+        );
+        assert_ne!(before.2["code"], "DEVICE_OFFLINE", "{label}: {before:?}");
+        assert_ne!(before.2["code"], "PEER_UNTRUSTED", "{label}: {before:?}");
+    }
+    // A member without a grant cannot tell the real service from an
+    // invented one either.
+    let by_label = |label: &str| {
+        offline
+            .iter()
+            .find(|(name, _)| *name == label)
+            .map(|(_, answer)| answer.clone())
+            .expect("labelled answer")
+    };
+    assert_eq!(
+        by_label("http-forward, no grant"),
+        by_label("http-forward, no grant, invented service")
+    );
+    relays.shutdown().await;
+}
