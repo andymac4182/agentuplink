@@ -108,6 +108,15 @@ restoration of arbitrary backups.
 | [Design decisions](docs/decisions.md) | Initial choices and decisions still to validate |
 | [Sources](docs/sources.md) | Research provenance and immutable upstream references |
 
+## Embedding in Node and Electron
+
+The relay and the device client are also packaged as native Node addons: `@agentuplink/relay-napi` runs the relay inside your own Node web server behind a TLS-terminating load balancer, and `@agentuplink/client-napi` runs the device client inside an Electron application.
+
+- [Integration guide](docs/embedding-guide.md): from nothing to a working deployment, including prerequisites, configuration, cluster mode, load balancer requirements, Electron packaging and signing, troubleshooting and known limits.
+- [Reference](docs/embedding.md): handler, lifecycle and event behaviour, and the verification gates.
+- Samples: [`examples/node-server`](examples/node-server/) and [`examples/electron-app`](examples/electron-app/).
+- [Building and publishing the npm packages](docs/npm-publishing.md).
+
 ## Download a release
 
 A tester does not need to build anything. Each successful `main` CI run
