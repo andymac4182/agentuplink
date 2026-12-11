@@ -841,8 +841,12 @@ impl M2Actor {
         Ok(())
     }
 
-    /// The room one HTTP chunk has now.
-    fn http_write_room(&self, stream_id: u64, len: usize) -> Option<WriteRoom> {
+    /// The room one HTTP chunk has now.  `parked` says the chunk is this
+    /// stream's parked write: its bytes are already charged to the session
+    /// budget (`DeviceHttpState::retained_bytes`), so the retry asks only
+    /// whether the budget still holds, not for the same bytes a second time
+    /// (task row M6-C277).
+    fn http_write_room(&self, stream_id: u64, len: usize, parked: bool) -> Option<WriteRoom> {
         let stream = self.streams.get(&stream_id)?;
         let direction = stream.sequence.direction(Direction::ConnectorToRelay);
         let limits = direction.limits();
@@ -855,12 +859,14 @@ impl M2Actor {
             max_replay_bytes: limits.max_replay_bytes,
             replay_frames: direction.replay_len(),
             max_replay_frames: limits.max_replay_frames,
-            retained_capacity: self.ensure_bulk_retained_capacity(len).is_ok(),
+            retained_capacity: self
+                .ensure_bulk_retained_capacity(if parked { 0 } else { len })
+                .is_ok(),
         })
     }
 
-    fn http_write_fits(&self, stream_id: u64, len: usize) -> bool {
-        self.http_write_room(stream_id, len)
+    fn http_write_fits(&self, stream_id: u64, len: usize, parked: bool) -> bool {
+        self.http_write_room(stream_id, len, parked)
             .is_some_and(|room| room.fits(len))
     }
 
@@ -886,7 +892,7 @@ impl M2Actor {
         // A write that fits its window can still be refused by the full
         // carrier and pending-output queues (`QueueLimit`): its unsequenced
         // rest parks like a write without credit (task row M6-C277).
-        let data = if self.http_write_fits(stream_id, data.len()) {
+        let data = if self.http_write_fits(stream_id, data.len(), false) {
             match self.emit_parked_chunks(stream_id, data).await {
                 Ok(None) => {
                     let _ = reply.send(true);
@@ -995,7 +1001,7 @@ impl M2Actor {
             .and_then(|stream| stream.http.as_ref())
             .and_then(DeviceHttpState::parked_len);
         if let Some(len) = parked {
-            if !self.http_write_fits(stream_id, len) {
+            if !self.http_write_fits(stream_id, len, true) {
                 return Ok(());
             }
             let Some((data, reply)) = self
@@ -1767,7 +1773,10 @@ mod tests {
             .sequence
             .apply_window_update(Direction::ConnectorToRelay, 65_536)
             .expect("credit");
-        assert!(actor.http_write_fits(1, 2_000), "only the queues refuse it");
+        assert!(
+            actor.http_write_fits(1, 2_000, true),
+            "only the queues refuse it"
+        );
         RefusedRetry {
             actor,
             receiver,
@@ -2187,6 +2196,53 @@ mod tests {
         let http = retry.actor.streams[&1].http.as_ref().unwrap();
         assert!(!http.awaits_retry());
         assert_eq!(http.request.reset_reason(), Some(M2_RESET_PROTOCOL));
+    }
+
+    /// Task row M6-C277: a parked write is already charged to the session
+    /// budget, so its retry must not charge it a second time.  With a bulk
+    /// budget of 3,600 bytes a parked 2,000-byte write counted twice never
+    /// fits, although the same write arriving fresh would.
+    #[tokio::test]
+    async fn m6_c277_a_parked_write_is_not_charged_twice_at_its_retry() {
+        let (mut actor, _key, mut receiver, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.config.limits.max_queue_bytes = 4_800;
+        assert_eq!(critical_reserved_bytes(4_800), 1_200);
+        actor.streams.insert(1, http_stream(Some(state().0)));
+        let data: Vec<u8> = (0..2_000_u32).map(|byte| (byte % 251) as u8).collect();
+        let (write, mut write_rx) = oneshot::channel();
+        actor
+            .handle_http_request(HttpActorRequest::Write {
+                stream_id: 1,
+                data: data.clone(),
+                reply: write,
+            })
+            .await
+            .expect("a write without credit parks");
+        assert_eq!(
+            actor.streams[&1].http.as_ref().unwrap().parked_len(),
+            Some(2_000)
+        );
+        actor
+            .streams
+            .get_mut(&1)
+            .unwrap()
+            .sequence
+            .apply_window_update(Direction::ConnectorToRelay, 65_536)
+            .expect("credit");
+        actor.retry_http_parked(1).await.expect("the retry runs");
+        assert!(
+            matches!(write_rx.try_recv(), Ok(true)),
+            "the parked write fits the budget it is already charged to"
+        );
+        let Ok(CarrierCommand::Frame(frame)) = receiver.try_recv() else {
+            panic!("the write is on the carrier");
+        };
+        let frame = Frame::decode(&frame.bytes).expect("frame decodes");
+        assert_eq!(
+            (frame.kind, frame.sequence, frame.payload),
+            (FrameKind::Data, 1, data)
+        );
     }
 
     #[test]
