@@ -4298,7 +4298,6 @@ impl M2Actor {
 
         self.discard_superseded_rotation_steps();
         let closed = self.close_all_carriers_for_recovery().await?;
-        self.retarget_pending_forgets_to_live_carriers();
         for (connection_id, evidence) in &closed {
             if released_before_begin.contains(connection_id) {
                 continue;
@@ -6690,6 +6689,11 @@ impl M2Actor {
     /// need, on every carrier that has room.  A carrier without room is
     /// skipped and retried from the deadline tick.
     fn queue_pending_forget_barriers(&mut self, stream_ids: Vec<u64>) -> Result<(), ClientError> {
+        if self.retarget_pending_forgets_to_live_carriers() {
+            // A close may have satisfied the last barrier a FORGET waited
+            // for; no BarrierComplete will say so.
+            self.complete_ready_stream_forgets()?;
+        }
         for stream_id in stream_ids {
             let carriers = self
                 .pending_forgets
@@ -6738,7 +6742,7 @@ impl M2Actor {
     }
 
     /// Drop from every pending FORGET the carriers this actor no longer
-    /// owns, after a carrier loss or a recovery closure (task row M6-C274).
+    /// owns (task row M6-C274), and say whether any FORGET changed.
     ///
     /// A forget barrier exists to prove that a carrier's writer queue holds
     /// nothing more for the stream.  A carrier whose close was joined has no
@@ -6749,13 +6753,20 @@ impl M2Actor {
     /// yet queued ended the session from the next deadline tick with
     /// "carrier disappeared before barrier completion".
     ///
+    /// Carriers are closed in many places: a lost active carrier, recovery,
+    /// ROTATE_RETIRE, the forced retirement at the overlap deadline, a lost
+    /// candidate, ROTATE_ABORT.  None of them calls this.  It runs instead
+    /// where the carrier list is read, in `queue_pending_forget_barriers`
+    /// (every deadline tick) and `complete_pending_stream_forgets_matching`
+    /// (every barrier completion, and ROTATE_COMPLETE, ROTATE_ABORTED and
+    /// recovery activation), so a new close site cannot miss it.
+    ///
     /// Reclamation still follows a barrier (protocol.md: "nothing before the
     /// barriers that already authorize compaction"): a FORGET left with no
     /// carrier is owed one on the active carrier.  While that is the
-    /// recovery stand-in the FORGET names none and waits, since nothing is
-    /// reclaimed in `Recovering`; recovery activation calls this again and
-    /// the successor becomes its carrier.
-    fn retarget_pending_forgets_to_live_carriers(&mut self) {
+    /// recovery stand-in the FORGET names none and is not reclaimable; once
+    /// recovery activates, the successor becomes its carrier.
+    fn retarget_pending_forgets_to_live_carriers(&mut self) -> bool {
         let active = (!is_recovery_placeholder(&self.active.key)).then(|| self.active.key.clone());
         let live = active
             .iter()
@@ -6763,14 +6774,19 @@ impl M2Actor {
             .chain(self.retiring.as_ref().map(|carrier| &carrier.key))
             .cloned()
             .collect::<Vec<_>>();
+        let mut changed = false;
         for pending in self.pending_forgets.values_mut() {
+            let before = pending.carriers.len();
             pending.carriers.retain(|key| live.contains(key));
             if pending.carriers.is_empty()
                 && let Some(active) = active.as_ref()
             {
                 pending.carriers.push(active.clone());
+                changed = true;
             }
+            changed |= pending.carriers.len() != before;
         }
+        changed
     }
 
     fn complete_pending_stream_forgets(&mut self, key: &CarrierKey) -> Result<(), ClientError> {
@@ -6785,13 +6801,16 @@ impl M2Actor {
         &mut self,
         key: Option<&CarrierKey>,
     ) -> Result<(), ClientError> {
+        self.retarget_pending_forgets_to_live_carriers();
         self.refresh_pending_forget_proofs()?;
         let phase = self.rotation.phase();
         let ready = self
             .pending_forgets
             .iter()
             .filter_map(|(&stream_id, pending)| {
-                (key.is_none_or(|key| pending.carriers.contains(key))
+                // No carrier at all: the active one is the recovery stand-in.
+                (!pending.carriers.is_empty()
+                    && key.is_none_or(|key| pending.carriers.contains(key))
                     && key.is_none_or(|key| pending.barriers.queued(key))
                     && key.is_none_or(|key| pending.barriers.completed(key))
                     && pending
@@ -9781,9 +9800,6 @@ impl M2Actor {
             ));
         }
         let old = self.install_recovery_successor(candidate)?;
-        // Before any reclamation below: a FORGET left with no carrier by the
-        // recovery closures is now owed a barrier on the successor.
-        self.retarget_pending_forgets_to_live_carriers();
         if old.reader.is_some() || old.writer.is_some() {
             let evidence = close_carrier(old).await;
             if !evidence.is_complete() {
@@ -10358,7 +10374,6 @@ impl M2Actor {
             }
             self.closed_for_recovery
                 .insert(evidence.connection_id.clone(), evidence);
-            self.retarget_pending_forgets_to_live_carriers();
             // Nothing can serve a new stream once the active carrier is gone:
             // it has been replaced by a placeholder until recovery.  Refuse
             // admission in every phase, not only `Active` -- since M7-C97 the
@@ -22683,5 +22698,158 @@ mod tests {
             C274QuiesceOrder::CandidateInstalledFirst,
         )
         .await;
+    }
+
+    /// Task row M6-C274 follow-up: stream `stream_id` and its owner-proven
+    /// STREAM_FORGET, received now.
+    fn c274_receive_a_forget(actor: &mut M2Actor, stream_id: u64) {
+        let (stream, final_state) = test_stream_with_owner_forget_proof(stream_id);
+        actor.streams.insert(stream_id, stream);
+        actor
+            .handle_stream_forget(tunnel_protocol::rotation_control::StreamForget {
+                message_id: format!("c274-forget-{stream_id}"),
+                reply_to: String::new(),
+                session_id: "session".to_owned(),
+                epoch: 1,
+                stream_id,
+                operation_id: "operation".to_owned(),
+                direction: Direction::RelayToConnector,
+                final_state,
+            })
+            .expect("STREAM_FORGET is accepted");
+    }
+
+    /// Task row M6-C274 follow-up, the overlap-deadline close site
+    /// (`force_close_retiring_carrier`).  A FORGET received in `Retiring`
+    /// names the old carrier; its barrier there never drains, and the forced
+    /// completion closes that carrier.  The FORGET waited for the closed
+    /// carrier's BarrierComplete for the rest of the session.
+    #[tokio::test]
+    async fn c274_a_forget_owed_on_a_force_closed_retiring_carrier_is_not_stalled() {
+        let (
+            mut actor,
+            attempt,
+            candidate_key,
+            old_closed,
+            old_carrier_task,
+            _candidate_receiver,
+            _control_receiver,
+        ) = retiring_connector_actor().await;
+        let old_key = actor.retiring.as_ref().expect("old carrier").key.clone();
+        c274_receive_a_forget(&mut actor, 2);
+        let pending = actor
+            .pending_forgets
+            .get(&2)
+            .expect("the FORGET is pending");
+        assert!(pending.barriers.queued(&old_key) && pending.barriers.queued(&candidate_key));
+        actor
+            .handle_barrier_complete(&candidate_key)
+            .expect("the active carrier's barrier drains");
+        assert!(actor.pending_forgets.contains_key(&2));
+
+        cross_overlap_deadline_and_grace(&mut actor);
+        actor
+            .handle_rotate_complete(RotateComplete {
+                message_id: "c274-forced-complete".to_owned(),
+                reply_to: String::new(),
+                attempt,
+                snapshot_id: "snapshot".to_owned(),
+                forced: true,
+                reason: Some("connector_retirement_missing".to_owned()),
+            })
+            .await
+            .expect("the forced completion is absorbed");
+        assert!(old_closed.load(Ordering::SeqCst));
+        old_carrier_task.await.expect("old carrier task joins");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        assert!(
+            actor.pending_forgets.is_empty() && !actor.streams.contains_key(&2),
+            "the barrier owed on the force-closed carrier is satisfied by its close"
+        );
+    }
+
+    /// Task row M6-C274 follow-up, the two candidate close sites of an
+    /// aborted rotation: the candidate's own close seen first
+    /// (`mark_carrier_closed`), or the owner's ROTATE_ABORT closing it
+    /// (`close_candidate_resources`).  A FORGET received in `Preparing`
+    /// names the installed candidate; before the fix it waited for the
+    /// closed candidate's BarrierComplete for the rest of the session and,
+    /// as a pre-QUIESCE forget, held back every later rotation's QUIESCE.
+    #[tokio::test]
+    async fn c274_a_forget_owed_on_an_aborted_candidate_is_not_stalled() {
+        for connector_saw_the_close in [true, false] {
+            let (mut actor, active_key, mut active_receiver, mut control_receiver) =
+                test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+            let (attempt, candidate_key, candidate_receiver) =
+                c274_prepare_rotation(&mut actor, "aborted").await;
+            c274_receive_a_forget(&mut actor, 2);
+            let pending = actor
+                .pending_forgets
+                .get(&2)
+                .expect("the FORGET is pending");
+            assert!(
+                pending.barriers.queued(&active_key) && pending.barriers.queued(&candidate_key)
+            );
+            assert!(matches!(
+                active_receiver.try_recv(),
+                Ok(CarrierCommand::Barrier)
+            ));
+            actor
+                .handle_barrier_complete(&active_key)
+                .expect("the active carrier's barrier drains");
+            assert!(actor.pending_forgets.contains_key(&2));
+
+            // The candidate has no task: dropping its queue lets its close
+            // be joined at once.
+            drop(candidate_receiver);
+            if connector_saw_the_close {
+                actor
+                    .mark_carrier_closed(&candidate_key, true, true)
+                    .await
+                    .expect("the candidate close is held for the owner's ABORT");
+            }
+            let _ = drain_control_messages(&mut control_receiver);
+            actor
+                .handle_control(ControlMessage::RotateAbort(RotateAbort {
+                    message_id: "c274-abort".to_owned(),
+                    reply_to: String::new(),
+                    attempt: attempt.clone(),
+                    reason: "candidate transport lost".to_owned(),
+                    remaining_ms: 5_000,
+                }))
+                .await
+                .expect("the owner's ABORT is accepted");
+            assert!(actor.candidate.is_none());
+            // What the deadline tick runs while the abort is settling.
+            actor
+                .retry_pending_forget_barriers()
+                .expect("a tick does not fail on the closed candidate");
+            let aborted = drain_control_messages(&mut control_receiver)
+                .into_iter()
+                .find_map(|message| match message {
+                    ControlMessage::RotateAborted(aborted) => Some(aborted),
+                    _ => None,
+                })
+                .expect("ROTATE_ABORTED is sent to the owner");
+            actor
+                .handle_control(ControlMessage::RotateAborted(RotateAborted {
+                    message_id: "c274-aborted-final".to_owned(),
+                    reply_to: aborted.message_id,
+                    attempt: attempt.clone(),
+                    reason: aborted.reason,
+                    closed_connection_id: attempt.new_connection_id.clone(),
+                }))
+                .await
+                .expect("the owner's final ABORTED completes the abort");
+            assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+            actor
+                .retry_pending_forget_barriers()
+                .expect("a tick after the abort does not fail on the closed candidate");
+            assert!(
+                actor.pending_forgets.is_empty() && !actor.streams.contains_key(&2),
+                "the barrier owed on the closed candidate is satisfied by its close \
+                 (connector_saw_the_close={connector_saw_the_close})"
+            );
+        }
     }
 }
