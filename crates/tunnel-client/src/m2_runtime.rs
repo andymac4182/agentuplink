@@ -4165,7 +4165,12 @@ impl M2Actor {
         // A completed episode is retained as a bounded tombstone.  An exact
         // retransmission gets the cached closure record; a mutation of that
         // episode/attempt is stale and cannot start another teardown.  A
-        // different episode may begin only after the active carrier is back.
+        // different episode may begin only after that episode's successor
+        // was activated, which is when its record moved here; it may begin
+        // inside an ordinary rotation the successor has since started, and
+        // then supersedes that attempt below (task row M6-C274: requiring
+        // `Active` here ended the session on a second carrier loss that fell
+        // inside a rotation).
         if let Some(completed) = self.completed_recovery.as_ref() {
             if begin.episode_id == completed.begin.episode_id {
                 if begin == completed.begin {
@@ -4181,7 +4186,7 @@ impl M2Actor {
                     "RECOVERY_BEGIN changed a completed recovery episode".to_owned(),
                 ));
             }
-            if self.rotation.phase() != RotationPhase::Active {
+            if self.rotation.phase() == RotationPhase::Recovering {
                 return Err(ClientError::Protocol(
                     "RECOVERY_BEGIN changed while a recovery episode is active".to_owned(),
                 ));
@@ -21976,25 +21981,35 @@ mod tests {
     /// Task row M6-C274: the owner's RECOVERY_BEGIN for the lost active
     /// carrier `lost`, handled by the real `handle_recovery_begin`.
     async fn c274_begin_recovery(actor: &mut M2Actor, lost: &CarrierKey, successor: &CarrierKey) {
+        c274_begin_recovery_episode(actor, lost, successor, "c274").await;
+    }
+
+    /// [`c274_begin_recovery`] for the episode named by `label`.
+    async fn c274_begin_recovery_episode(
+        actor: &mut M2Actor,
+        lost: &CarrierKey,
+        successor: &CarrierKey,
+        label: &str,
+    ) {
         let remaining_ms = actor.rotation.config().recovery_timeout_ms;
         actor
             .handle_recovery_begin(RecoveryBegin {
-                message_id: "c274-recovery-begin".to_owned(),
+                message_id: format!("{label}-recovery-begin"),
                 reply_to: String::new(),
                 attempt: RotationAttemptIdentity::new(
                     "session",
                     1,
                     "owner",
-                    "c274-recovery",
+                    format!("{label}-recovery"),
                     lost.generation,
                     successor.generation,
                     lost.connection_id.clone(),
                     successor.connection_id.clone(),
                 ),
-                episode_id: "c274-episode".to_owned(),
+                episode_id: format!("{label}-episode"),
                 attempt_no: 1,
                 roster: tunnel_protocol::rotation_control::StreamRoster::new(
-                    "c274-recovery-snapshot",
+                    format!("{label}-recovery-snapshot"),
                     vec![],
                 ),
                 remaining_ms,
@@ -22610,5 +22625,63 @@ mod tests {
                     .await;
             c274_recover_and_reclaim_the_forgotten_stream(actor, old_key).await;
         }
+    }
+
+    /// Task row M6-C274, found by the real-socket gate: a second recovery
+    /// episode in one session that begins inside an ordinary rotation.  The
+    /// first episode's completed record is still retained, and
+    /// `handle_recovery_begin` refused any new episode unless the rotation
+    /// phase was `Active`, so the session ended with "RECOVERY_BEGIN changed
+    /// while a recovery episode is active" although no episode was active.
+    #[tokio::test]
+    async fn c274_a_second_recovery_episode_may_begin_inside_a_rotation() {
+        let (mut actor, mut successor_receiver, mut control_receiver) =
+            c274_actor_recovered_from_a_loss_in_quiescing().await;
+        assert!(
+            actor.completed_recovery.is_some(),
+            "the first episode's record is retained"
+        );
+        let first_successor = actor.active.key.clone();
+        let (attempt, candidate_key, candidate_receiver) =
+            c274_prepare_rotation(&mut actor, "second-loss").await;
+        actor
+            .handle_control(ControlMessage::RotateQuiesce(RotateQuiesce {
+                message_id: "c274-second-loss-quiesce".to_owned(),
+                reply_to: "c274-second-loss-prepare".to_owned(),
+                attempt,
+                roster: tunnel_protocol::rotation_control::StreamRoster::new(
+                    "c274-second-loss-snapshot",
+                    vec![],
+                ),
+                remaining_ms: 5_000,
+            }))
+            .await
+            .expect("QUIESCE is accepted");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Quiescing);
+        while successor_receiver.try_recv().is_ok() {}
+        drop(successor_receiver);
+        drop(candidate_receiver);
+        actor
+            .mark_carrier_closed(&first_successor, true, true)
+            .await
+            .expect("the active carrier's loss is recorded");
+
+        let second_successor =
+            CarrierKey::new(candidate_key.generation + 1, "c274-second-successor");
+        c274_begin_recovery_episode(
+            &mut actor,
+            &first_successor,
+            &second_successor,
+            "c274-second",
+        )
+        .await;
+        let second_receiver = c274_finish_recovery(&mut actor, &second_successor).await;
+        let _activated = c274_complete_a_fresh_rotation(
+            &mut actor,
+            second_receiver,
+            &mut control_receiver,
+            C274QuiesceOrder::CandidateInstalledFirst,
+        )
+        .await;
     }
 }

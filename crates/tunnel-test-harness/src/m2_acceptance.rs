@@ -1316,10 +1316,11 @@ pub struct M2FaultEvidence {
 }
 
 /// The fault stages, in the order `run_fault_sequence` runs them.
-pub const M2_FAULT_STAGES: [&str; 7] = [
+pub const M2_FAULT_STAGES: [&str; 8] = [
     "data_loss_replay",
     "candidate_abort",
     "candidate_dial_failure",
+    "quiescing_data_loss",
     "control_loss",
     "cancellation",
     "revocation",
@@ -1329,8 +1330,8 @@ pub const M2_FAULT_STAGES: [&str; 7] = [
 /// Refuse fault evidence that does not show every stage having run.
 pub fn require_m2_fault_evidence(evidence: &M2FaultEvidence) -> Result<()> {
     if evidence.stages != M2_FAULT_STAGES
-        || evidence.faults_injected != 6
-        || evidence.sessions_recovered != 3
+        || evidence.faults_injected != 7
+        || evidence.sessions_recovered != 4
         || evidence.sessions_ended != 3
         || evidence.consumer_rejections != 4
     {
@@ -1514,6 +1515,36 @@ async fn run_fault_sequence(context: FaultScenario<'_>) -> Result<M2FaultEvidenc
         ));
     }
     evidence.stages.push("candidate_dial_failure");
+    evidence.faults_injected += 1;
+    evidence.sessions_recovered += 1;
+
+    // Old-data loss inside a rotation (task row M6-C274): the active data
+    // carrier is closed while the owner is pinned in `quiescing`, recovery
+    // supersedes that attempt, and the next scheduled rotation must then
+    // complete on the same session.
+    let after_quiescing_loss = run_quiescing_data_loss_gate(QuiescingDataLossGate {
+        harness,
+        handle,
+        stream,
+        proxy,
+        device_id,
+        session_id,
+        epoch: gap_epoch,
+        stream_id,
+        canary,
+        rotation_wait: plan.clean_rotation_wait(),
+    })
+    .await
+    .map_err(|error| stage_error("quiescing-data-loss", error))?;
+    if after_quiescing_loss.relay.session_id != initial.relay.session_id
+        || after_quiescing_loss.relay.epoch != initial.relay.epoch
+        || after_quiescing_loss.stream.operation_id != initial.stream.operation_id
+    {
+        return Err(HarnessError::Process(
+            "M2 quiescing data loss changed the logical session".to_owned(),
+        ));
+    }
+    evidence.stages.push("quiescing_data_loss");
     evidence.faults_injected += 1;
     evidence.sessions_recovered += 1;
 
@@ -2100,6 +2131,282 @@ async fn run_candidate_dial_failure_gate(
         )),
         outcome => outcome,
     }
+}
+
+/// How long the owner may stay in `preparing` after the connector-to-relay
+/// control path is paused before this rotation is given up as not pinned.
+/// The owner's handshake deadline in the fault plan is one second; a
+/// candidate that has not attached well inside it is not this gate's case.
+const QUIESCING_PIN_BUDGET: Duration = Duration::from_millis(500);
+
+/// How long the owner has to report `recovering` after the active data
+/// carrier is closed under it.
+const QUIESCING_LOSS_RECOVERY_START: Duration = Duration::from_secs(5);
+
+struct QuiescingDataLossGate<'a> {
+    harness: &'a RunningHarness,
+    handle: &'a ConnectionHandle,
+    stream: &'a mut ConsumerStream,
+    proxy: &'a ProxyHandle,
+    device_id: Uuid,
+    session_id: &'a str,
+    epoch: u64,
+    stream_id: u64,
+    canary: &'a [u8],
+    rotation_wait: Duration,
+}
+
+/// Both endpoints `active` on one generation with no candidate and nothing
+/// left to replay.
+fn settled_active_generation(
+    snapshot: &StreamSnapshot,
+    session_id: &str,
+    epoch: u64,
+) -> Option<u64> {
+    let generation = snapshot.relay.active_generation;
+    (snapshot.client.session_id.as_deref() == Some(session_id)
+        && snapshot.client.epoch == Some(epoch)
+        && snapshot.client.phase == "active"
+        && snapshot.client.active_generation == Some(generation)
+        && snapshot.client.candidate_generation.is_none()
+        && snapshot.relay.session_id == session_id
+        && snapshot.relay.epoch == epoch
+        && snapshot.relay.phase == "active"
+        && snapshot.relay.candidate_generation.is_none()
+        && snapshot.relay.sockets <= 2
+        && snapshot.relay.replay_frames == 0
+        && snapshot.relay.replay_bytes == 0
+        && snapshot.client.replay_frames == 0
+        && snapshot.client.replay_bytes == 0)
+        .then_some(generation)
+}
+
+/// Task row M6-C274: the active data carrier is lost while a rotation is in
+/// `quiescing`, and the next scheduled rotation still completes.
+///
+/// A rotation passes through `quiescing` in milliseconds, so the phase is
+/// pinned the way the held-freeze stage pins it: once the owner reports
+/// `preparing` or `quiescing`, the connector-to-relay control path is paused,
+/// which withholds the connector's `ROTATE_FROZEN` and leaves the owner in
+/// `quiescing` until its overlap deadline.  The gate waits until the
+/// connector reports `quiescing` too, so it has applied `ROTATE_QUIESCE` and
+/// holds that attempt's rotation state.  The active data
+/// carrier is closed at the proxy, the owner is seen to enter `recovering`,
+/// and the control path is resumed, so the withheld `ROTATE_FROZEN` reaches
+/// the owner after it has superseded the attempt.
+///
+/// A rotation the pause did not catch in `quiescing` is resumed untouched
+/// and the next one is tried; that is a skip, not a failure.  The gate then
+/// requires, on the same session, epoch and stream: recovery onto a new
+/// carrier and a greater generation, a record round trip, the next scheduled
+/// rotation completing to a greater generation again, and another round
+/// trip.  Before the fix the connector refused that rotation's
+/// `ROTATE_PREPARE` ("rotation journal attempt changed") and the session
+/// ended.
+async fn run_quiescing_data_loss_gate(
+    context: QuiescingDataLossGate<'_>,
+) -> Result<StreamSnapshot> {
+    let QuiescingDataLossGate {
+        harness,
+        handle,
+        stream,
+        proxy,
+        device_id,
+        session_id,
+        epoch,
+        stream_id,
+        canary,
+        rotation_wait,
+    } = context;
+    let sample = |budget: Duration| {
+        wait_for_stream_snapshot(
+            harness,
+            handle,
+            device_id,
+            session_id,
+            Some(stream_id),
+            budget,
+        )
+    };
+    let gate_started = Instant::now();
+    let mut skipped = 0_u32;
+    let (lost_generation, lost_connection_id, client_phase_at_loss) = loop {
+        if gate_started.elapsed() >= rotation_wait {
+            return Err(HarnessError::Timeout(format!(
+                "M2 no rotation was pinned in quiescing within {rotation_wait:?} ({skipped} skipped)"
+            )));
+        }
+        // Start from a settled session so the carriers mapped below are the
+        // ones the next rotation starts from.
+        let settled = sample(SNAPSHOT_POLL).await?;
+        let Some(generation) = settled_active_generation(&settled, session_id, epoch) else {
+            sleep(HELD_FREEZE_WATCH_POLL).await;
+            continue;
+        };
+        let (Ok(control), Ok(active)) = (
+            wait_for_connection_for_addr(
+                proxy,
+                settled.client.control_local_addr,
+                "control",
+                Duration::ZERO,
+            )
+            .await,
+            wait_for_connection_for_addr(
+                proxy,
+                settled.client.active_local_addr,
+                "quiescing-loss active data carrier",
+                Duration::ZERO,
+            )
+            .await,
+        ) else {
+            sleep(HELD_FREEZE_WATCH_POLL).await;
+            continue;
+        };
+        // Watch, without touching the path, until this generation's rotation
+        // begins.
+        let begun = loop {
+            let sampled = sample(SNAPSHOT_POLL).await?;
+            if sampled.relay.active_generation != generation {
+                break false;
+            }
+            match sampled.relay.phase.as_str() {
+                "preparing" | "quiescing" => break true,
+                "active" if gate_started.elapsed() < rotation_wait => {
+                    sleep(HELD_FREEZE_WATCH_POLL).await;
+                }
+                _ => break false,
+            }
+        };
+        if !begun {
+            skipped += 1;
+            continue;
+        }
+        proxy
+            .pause(Direction::ClientToTarget, control)
+            .await
+            .map_err(|error| HarnessError::Proxy(format!("pausing the control path: {error}")))?;
+        let pin_deadline = Instant::now() + QUIESCING_PIN_BUDGET;
+        let outcome = async {
+            let pinned = loop {
+                let sampled = sample(SNAPSHOT_POLL).await?;
+                let same_rotation = sampled.relay.active_generation == generation;
+                match sampled.relay.phase.as_str() {
+                    // Both ends: the connector has applied ROTATE_QUIESCE.
+                    "quiescing" if same_rotation && sampled.client.phase == "quiescing" => {
+                        break sampled;
+                    }
+                    "preparing" | "quiescing"
+                        if same_rotation && Instant::now() < pin_deadline =>
+                    {
+                        sleep(HELD_FREEZE_WATCH_POLL).await;
+                    }
+                    // The connector's FROZEN crossed before the pause, or the
+                    // candidate was slow: not this gate's phase.
+                    _ => return Ok(None),
+                }
+            };
+            proxy.close(active).await.map_err(|error| {
+                HarnessError::Proxy(format!("closing the active data carrier: {error}"))
+            })?;
+            // The owner must supersede the attempt with a recovery episode
+            // while the connector's FROZEN is still withheld.
+            let recovery_deadline = Instant::now() + QUIESCING_LOSS_RECOVERY_START;
+            loop {
+                let sampled = sample(SNAPSHOT_POLL).await?;
+                if sampled.relay.phase == "recovering" {
+                    break;
+                }
+                if sampled.relay.phase != "quiescing" || Instant::now() >= recovery_deadline {
+                    return Err(HarnessError::Process(format!(
+                        "M2 owner did not enter recovery after the active data carrier was closed in quiescing: relay_phase={} client_phase={}",
+                        sampled.relay.phase, sampled.client.phase
+                    )));
+                }
+                sleep(HELD_FREEZE_WATCH_POLL).await;
+            }
+            Ok(Some((
+                generation,
+                pinned.relay.active_connection_id,
+                pinned.client.phase,
+            )))
+        }
+        .await;
+        let resumed = proxy
+            .resume(Direction::ClientToTarget, control)
+            .await
+            .map_err(|error| HarnessError::Proxy(format!("resuming the control path: {error}")));
+        match (outcome, resumed) {
+            (Err(error), _) | (Ok(_), Err(error)) => return Err(error),
+            (Ok(Some(lost)), Ok(())) => break lost,
+            (Ok(None), Ok(())) => skipped += 1,
+        }
+    };
+
+    // Recovery: the same session and stream on a new carrier and a greater
+    // generation.
+    let recovery_started = Instant::now();
+    let recovered = loop {
+        let sampled = sample(SNAPSHOT_POLL).await;
+        match sampled {
+            Ok(sampled)
+                if settled_active_generation(&sampled, session_id, epoch)
+                    .is_some_and(|generation| generation > lost_generation)
+                    && sampled.relay.active_connection_id != lost_connection_id =>
+            {
+                break sampled;
+            }
+            Ok(_) | Err(HarnessError::Timeout(_)) => {}
+            Err(error) => return Err(error),
+        }
+        if recovery_started.elapsed() >= Duration::from_secs(30) {
+            return Err(HarnessError::Timeout(
+                "M2 session did not recover from the data loss in quiescing".to_owned(),
+            ));
+        }
+        sleep(SNAPSHOT_POLL).await;
+    };
+    let recovery_ms = recovery_started.elapsed().as_millis();
+    let payload = record_payload(106);
+    stream.send_record(&payload).await?;
+    let response = stream.receive_response().await?;
+    stream.validate_response(&response, canary, &payload)?;
+
+    // The next scheduled rotation, on the same session.
+    let recovered_generation = recovered.relay.active_generation;
+    let rotation_started = Instant::now();
+    let rotated = loop {
+        let sampled = sample(SNAPSHOT_POLL).await;
+        match sampled {
+            Ok(sampled)
+                if settled_active_generation(&sampled, session_id, epoch)
+                    .is_some_and(|generation| generation > recovered_generation) =>
+            {
+                break sampled;
+            }
+            Ok(_) | Err(HarnessError::Timeout(_)) => {}
+            Err(error) => {
+                return Err(HarnessError::Process(format!(
+                    "M2 session ended before the rotation after a data loss in quiescing completed: {error}; readiness={}",
+                    redacted_readiness(&handle.readiness().borrow())
+                )));
+            }
+        }
+        if rotation_started.elapsed() >= rotation_wait {
+            return Err(HarnessError::Timeout(format!(
+                "M2 no rotation completed within {rotation_wait:?} of recovering from a data loss in quiescing"
+            )));
+        }
+        sleep(SNAPSHOT_POLL).await;
+    };
+    let payload = record_payload(107);
+    stream.send_record(&payload).await?;
+    let response = stream.receive_response().await?;
+    stream.validate_response(&response, canary, &payload)?;
+    println!(
+        "M2 data loss in quiescing recovered and the next rotation completed: skipped_rotations={skipped} client_phase_at_loss={client_phase_at_loss} lost_generation={lost_generation} recovered_generation={recovered_generation} rotated_generation={} recovery_ms={recovery_ms}",
+        rotated.relay.active_generation,
+    );
+    Ok(rotated)
 }
 
 fn is_candidate_precommit_phase(phase: &str) -> bool {
