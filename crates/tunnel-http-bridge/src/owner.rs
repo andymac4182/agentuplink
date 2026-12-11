@@ -364,12 +364,16 @@ where
     // that was never polled still cancels the exchange.
     let guard = consumer.drop_guard();
     let head = async move {
-        // Biased towards the queue: an answer sent before the task ended is
-        // still delivered.  Only `run` sends, so none can follow its end.
+        // Only `run` sends, so no answer can follow its end; but one sent
+        // just before it can arrive between this future's two checks in a
+        // single poll (the queue found empty, then the task found ended), so
+        // the end is not the answer until the queue has been read once more.
+        // Seen as an SSE response answered `502` JSON, 3 times in 320 runs
+        // of the streaming tests under load, and once on a hosted runner.
         let outcome = tokio::select! {
             biased;
             outcome = head_rx.recv() => outcome,
-            () = ended.cancelled() => None,
+            () = ended.cancelled() => head_rx.try_recv().ok(),
         };
         drop(guard.disarm());
         match outcome {
