@@ -1382,10 +1382,8 @@ impl PeerRuntime {
     /// admission must fail closed as well.
     pub async fn withdraw_peer_trust(&self) {
         if let Some(readiness) = &self.readiness {
-            readiness.clear_available_capacity().await;
-            let _ = readiness
-                .replace_required_routes(std::iter::empty::<PeerRouteTarget>())
-                .await;
+            // One step: cancelled anywhere, neither half is left behind.
+            readiness.withdraw_trust().await;
         }
     }
 
