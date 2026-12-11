@@ -165,6 +165,93 @@ function writeHead(res, head, http2) {
   res.writeHead(head.status, headers)
 }
 
+// A header field name (RFC 9110 token).
+const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+// What a header value may not hold: it would end the line it is written on.
+const LINE_BREAK = /[\r\n\0]/
+
+function invalidOptions(message) {
+  const error = new TypeError(message)
+  error.code = 'INVALID_OPTIONS'
+  return error
+}
+
+/**
+ * The header changes a handler's `options` ask for, checked: the lower-case
+ * names to remove and the `[name, value]` pairs to add, or null for none.
+ * Every refusal names the key and its fault and never a value: the header a
+ * host sets here is a credential.
+ */
+function headerEdits(options) {
+  if (options === undefined) return null
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw invalidOptions('options must be an object, or omitted')
+  }
+  for (const key of Object.keys(options)) {
+    if (key !== 'headers' && key !== 'removeHeaders') throw invalidOptions('options has an unknown key; known: headers, removeHeaders')
+  }
+  const remove = new Set()
+  const add = []
+  const named = (name, where) => {
+    if (typeof name !== 'string' || !TOKEN.test(name)) throw invalidOptions(`${where} must name header fields (RFC 9110 tokens)`)
+    return name.toLowerCase()
+  }
+  const { headers, removeHeaders } = options
+  if (removeHeaders !== undefined) {
+    if (!Array.isArray(removeHeaders)) throw invalidOptions('options.removeHeaders must be an array of header names, or omitted')
+    for (const name of removeHeaders) remove.add(named(name, 'options.removeHeaders'))
+  }
+  if (headers !== undefined) {
+    if (headers === null || typeof headers !== 'object' || Array.isArray(headers)) {
+      throw invalidOptions('options.headers must be an object of header names and values, or omitted')
+    }
+    for (const [name, value] of Object.entries(headers)) {
+      const lower = named(name, 'options.headers')
+      const values = Array.isArray(value) ? value : [value]
+      for (const one of values) {
+        if (typeof one !== 'string' || LINE_BREAK.test(one)) {
+          throw invalidOptions(`options.headers.${lower} must be a string, or an array of strings, without line breaks`)
+        }
+        add.push([name, one])
+      }
+      // Setting a header replaces what the request carried under that name.
+      remove.add(lower)
+    }
+  }
+  return remove.size === 0 ? null : { remove, add }
+}
+
+/**
+ * `rawHeaders` (Node's flat `[name, value, ...]` list) with `edits` applied:
+ * every header whose name is removed or set, in any case, is left out, and
+ * the headers set are appended.  The request's own list is not changed.
+ */
+function editedHeaders(rawHeaders, edits) {
+  if (edits === null) return rawHeaders
+  const edited = []
+  for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
+    if (!edits.remove.has(rawHeaders[index].toLowerCase())) edited.push(rawHeaders[index], rawHeaders[index + 1])
+  }
+  for (const [name, value] of edits.add) edited.push(name, value)
+  return edited
+}
+
+// The codes `EmbeddedRelay.start` rejects with (`error.code`).
+const START_CODES = new Set(['CONFIG_ERROR', 'CATALOG_UNAVAILABLE', 'MEMBERSHIP_NOT_READY', 'START_FAILED'])
+
+/**
+ * Give a rejection of the native start its `code`.  The native message is
+ * `CODE: reason`; anything else (it should not happen) is `START_FAILED`.
+ */
+function startError(error) {
+  const message = error instanceof Error ? error.message : String(error)
+  const separator = message.indexOf(': ')
+  const code = separator === -1 ? '' : message.slice(0, separator)
+  const coded = error instanceof Error ? error : new Error(message)
+  coded.code = START_CODES.has(code) ? code : 'START_FAILED'
+  return coded
+}
+
 /**
  * Report an exception thrown while the relay's bytes were being written to
  * the host's response or socket: a process warning with code
@@ -181,13 +268,62 @@ function reportDeliveryError(thrown) {
 }
 
 class EmbeddedRelay {
-  /** @param {string} configPath a relay ServeConfig file with an [embedded] table */
+  /**
+   * Start a relay from a ServeConfig file with an `[embedded]` table.
+   * Rejects with an Error whose `code` says what to do and whose message is
+   * `CODE: reason`:
+   *
+   *   MEMBERSHIP_NOT_READY  cluster membership is not ready.  Normal for up
+   *                         to about 20 s after a restart: retry.
+   *   CATALOG_UNAVAILABLE   Redis could not be reached, refused the
+   *                         connection, or holds no provisioned catalog.
+   *   CONFIG_ERROR          the file could not be read or its document was
+   *                         refused.  Retrying changes nothing.
+   *   START_FAILED          anything else (a file the configuration names,
+   *                         the peer port, the authority's refusal).
+   *
+   * @param {string} configPath
+   */
   static async start(configPath) {
-    return new EmbeddedRelay(await native.startRelay(configPath))
+    try {
+      return new EmbeddedRelay(await native.startRelay(configPath))
+    } catch (error) {
+      throw startError(error)
+    }
   }
 
   constructor(relay) {
     this.relay = relay
+  }
+
+  /**
+   * The path prefix the relay is mounted under: `[embedded].path_prefix` of
+   * the configuration it started from, `''` when there is none.  It never
+   * ends with `/`.  Route `pathPrefix` itself and everything under
+   * `pathPrefix + '/'` to the handlers.
+   */
+  get pathPrefix() {
+    return this.relay.pathPrefix()
+  }
+
+  /**
+   * The one path family outside the prefix that is the relay's: the RFC 9728
+   * protected-resource metadata of its http-forward (MCP, ACP) resources,
+   * `/.well-known/oauth-protected-resource` followed by the prefix.  Route
+   * everything under `wellKnownPath + '/'` to `handleRequest`, without your
+   * authentication: it is public metadata.
+   */
+  get wellKnownPath() {
+    return this.relay.wellKnownPath()
+  }
+
+  /**
+   * Whether the relay's own `GET <prefix>/readyz` would answer 200 now: the
+   * same decision read from the same state, with no request made.  Resolves
+   * false once the relay is stopping or has stopped; never rejects.
+   */
+  async ready() {
+    return this.relay.ready()
   }
 
   /**
@@ -196,8 +332,20 @@ class EmbeddedRelay {
    * path prefix it is configured under.  The relay is told the HTTP version
    * your server received the request in (`req.httpVersion`); a request of
    * Node's `http2` compatibility API is passed as HTTP/2.
+   *
+   * `options` changes the headers the relay is given, and nothing else:
+   * `removeHeaders` names headers to leave out, `headers` sets headers
+   * (replacing what the request carried under those names), both matched
+   * without regard to case.  It is how the caller's own credentials are
+   * replaced by the consumer token: `{ headers: { authorization: 'Bearer
+   * ...' }, removeHeaders: ['cookie'] }`.  `req` is not modified.  Options
+   * that are not valid throw a TypeError with code `INVALID_OPTIONS`.
    */
-  async handleRequest(req, res) {
+  handleRequest(req, res, options) {
+    return this.#request(req, res, headerEdits(options))
+  }
+
+  async #request(req, res, edits) {
     // Nobody to answer: the consumer is gone already.
     if (res.destroyed) return
     // A request destroyed before its body ended can never be completed.
@@ -209,7 +357,7 @@ class EmbeddedRelay {
     const request = this.relay.request({
       method: req.method,
       target: req.originalUrl || req.url,
-      headers: requestHeaders(req.rawHeaders),
+      headers: requestHeaders(editedHeaders(req.rawHeaders, edits)),
       httpVersion: req.httpVersion,
     })
     let finished = false
@@ -327,8 +475,12 @@ class EmbeddedRelay {
    * Hand an upgrade to the relay: for `server.on('upgrade', ...)`.
    * The request head is written to the relay as received, then the socket's
    * bytes go both ways.  Resolves when the socket is finished.
+   *
+   * `options` is as for `handleRequest`: the header changes are made in the
+   * request head written to the relay.
    */
-  handleUpgrade(req, socket, head) {
+  handleUpgrade(req, socket, head, options) {
+    const edits = headerEdits(options)
     return new Promise((resolve) => {
       let stream
       let done = false
@@ -418,7 +570,7 @@ class EmbeddedRelay {
         }, stopSending)
       }
       let lines = `${req.method} ${req.originalUrl || req.url} HTTP/1.1\r\n`
-      for (const [name, value] of headerPairs(req.rawHeaders, () => true)) lines += `${name}: ${value}\r\n`
+      for (const [name, value] of headerPairs(editedHeaders(req.rawHeaders, edits), () => true)) lines += `${name}: ${value}\r\n`
       forward(Buffer.from(lines + '\r\n', 'latin1'))
       if (head && head.length) forward(head)
       socket.on('error', () => {})

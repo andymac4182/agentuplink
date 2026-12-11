@@ -53,9 +53,17 @@ What it does:
    - starts the real `tunnel-authority serve` and a TLS forwarder in front of
      Redis (the relay requires `rediss://`);
    - starts `node server.js` and `node server-express.js` from the copy, each
-     embedding a relay, as two instances of one cluster;
+     embedding a relay, as two instances of one cluster, and a third instance
+     (`server.js` again) whose only part is to be killed later;
    - waits for each server's `/healthz` and `/readyz`, checks its own route,
      and checks that the tunnel answers `401` without the sample's login;
+   - requires each server's `/readyz` (which reads `relay.ready()`) to agree
+     with the relay's own `/tunnel/readyz` and with the `tunnel_relay_ready`
+     series of the scrape;
+   - scrapes each server's loopback metrics listener and requires the relay's
+     Prometheus text there, `404` for `/metrics` and `/tunnel/metrics` on the
+     public listener, and (when the machine has another address) no listener
+     on it;
    - starts the Electron sample from the copy; a TLS terminator in the test
      stands for the load balancer and sends the device's two sockets to the
      two servers, one each;
@@ -64,6 +72,8 @@ What it does:
      for a token the sample minted without the route's scope;
    - quits the Electron sample with a second launch and `--quit`, and
      requires the ordered stop (`stopped`, the worker and Electron exiting 0);
+   - kills the third instance and requires both servers to report `unready`
+     together with their relays, then `ready` again;
    - sends `SIGTERM` to both servers and requires `stopped` with the relay's
      own reason `shutdown`, and exit 0;
    - fails if anything printed a native panic (`panicked at`).

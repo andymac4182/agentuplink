@@ -43,14 +43,28 @@ use common::{
     wait_for_exit,
 };
 
-/// The two sample servers, one relay instance each.
+/// The two sample servers behind the load balancer, one relay instance each.
 const SERVERS: [&str; 2] = ["server.js", "server-express.js"];
+/// Every instance of the deployment: the two above, and a third (`server.js`
+/// again, behind no balancer) whose only part is to be killed, which is what
+/// makes the other two not ready for a while.
+const INSTANCES: [&str; 3] = [SERVERS[0], SERVERS[1], "server.js"];
+/// The instance that is killed.
+const BYSTANDER: usize = 2;
 const INCARNATION: &str = "e1-samples-incarnation-a";
 const PROCESS_BOUND: Duration = Duration::from_secs(15);
 /// A restarted relay waits for the authority's next membership round (20 s);
 /// a first start is quicker, and this bounds either.
 const READY_BOUND: Duration = Duration::from_secs(90);
-const SCENARIO_BOUND: Duration = Duration::from_secs(300);
+/// After an instance is killed the others stop being ready once their probe
+/// of it fails, and are ready again once its liveness beacon (15 s) has
+/// lapsed and been confirmed.  Measured on two runs when this check was
+/// added (macOS arm64, 2026-12-11): not ready 6 s after the kill, ready
+/// again 21 s and 16 s after it.  They must be seen not ready within the first bound and
+/// ready again within the second.
+const UNREADY_BOUND: Duration = Duration::from_secs(30);
+const RECOVERY_BOUND: Duration = Duration::from_secs(90);
+const SCENARIO_BOUND: Duration = Duration::from_secs(420);
 
 /// A built executable beside the test executable's `deps` directory.
 fn built(name: &str) -> Gate<PathBuf> {
@@ -93,6 +107,8 @@ async fn run(binary: &Path, args: &[String]) -> Gate {
 struct Server {
     script: &'static str,
     port: u16,
+    /// The loopback port the sample serves the relay's metrics on.
+    metrics_port: u16,
     process: ManagedProcess,
 }
 
@@ -176,8 +192,12 @@ async fn deploy(
     let deployment = format!("e1-samples-{suffix}");
     let mut cluster =
         ClusterFixture::with_deployment(&pki, &deployment, INCARNATION).map_err(text)?;
-    // Two instances: one per sample server.
-    cluster.nodes.truncate(SERVERS.len());
+    // One instance per sample server, and the bystander.
+    cluster.nodes.truncate(INSTANCES.len());
+    require(
+        cluster.nodes.len() == INSTANCES.len(),
+        "the cluster fixture has fewer nodes than the gate starts",
+    )?;
     let ports = cluster
         .nodes
         .iter()
@@ -396,12 +416,14 @@ async fn deploy(
         )
         .await?;
         let port = free_tcp_addr().port();
+        let metrics_port = free_tcp_addr().port();
         // The sample, as its README starts it: the script in its installed
         // directory, configured by the documented environment variables.
         let spec = ProcessSpec::new(&node)
-            .arg(node_server.join(SERVERS[index]).display().to_string())
+            .arg(node_server.join(INSTANCES[index]).display().to_string())
             .current_dir(node_server)
             .env("PORT", port.to_string())
+            .env("METRICS_PORT", metrics_port.to_string())
             .env("RELAY_CONFIG", config.display().to_string())
             .env("CONSUMER_JWT_KEY", jwt_key_path.display().to_string())
             .env("CONSUMER_JWT_KID", jwt_kid)
@@ -413,7 +435,7 @@ async fn deploy(
                 "RUST_LOG",
                 env::var("E1_HOST_LOG").unwrap_or_else(|_| "info".to_owned()),
             );
-        servers.push((SERVERS[index], port, spec));
+        servers.push((INSTANCES[index], port, metrics_port, spec));
     }
 
     let authority = ManagedProcess::spawn(
@@ -453,12 +475,16 @@ async fn deploy(
         sleep(Duration::from_millis(50)).await;
     }
     let mut ports = [0_u16; 2];
-    for (index, (script, port, spec)) in servers.into_iter().enumerate() {
-        ports[index] = port;
+    for (index, (script, port, metrics_port, spec)) in servers.into_iter().enumerate() {
+        // Only the two sample servers are behind the load balancer.
+        if let Some(balanced) = ports.get_mut(index) {
+            *balanced = port;
+        }
         deployment.servers.push(Server {
             script,
             port,
-            process: ManagedProcess::spawn(format!("e1-samples-{script}"), spec)
+            metrics_port,
+            process: ManagedProcess::spawn(format!("e1-samples-{index}-{script}"), spec)
                 .await
                 .map_err(text)?,
         });
@@ -573,7 +599,9 @@ impl Deployment {
                         );
                         return Ok(());
                     }
-                    (503, b"starting\n") => {}
+                    // Not started yet, or started and (briefly, until its
+                    // first pass over the other instances) not ready.
+                    (503, b"starting\n" | b"unready\n") => {}
                     _ => {
                         return fail(format!(
                             "{} /readyz: {status} {:?}",
@@ -630,6 +658,222 @@ impl Deployment {
             "no echo through {} within {STEP:?}: {last}",
             server.script
         ))
+    }
+
+    /// The sample's `/readyz` is its own state and then the relay's own
+    /// readiness (`relay.ready()`): whenever it settles on an answer, the
+    /// relay's own `<prefix>/readyz`, asked through the sample's login, and
+    /// the `tunnel_relay_ready` series of the sample's metrics listener say
+    /// the same.  Waits until the sample says `want` (`ready` or `unready`)
+    /// with the relay agreeing; a reading that changed while the three were
+    /// taken is taken again.
+    async fn wait_readiness(&self, index: usize, want: &str, bound: Duration) -> Gate<Duration> {
+        let server = &self.servers[index];
+        let started = Instant::now();
+        let mut last = String::new();
+        while started.elapsed() < bound {
+            let before = request(server.port, "GET", "/readyz", None, b"").await?;
+            let relay = request(
+                server.port,
+                "GET",
+                &format!("{PREFIX}/readyz"),
+                Some("alice"),
+                b"",
+            )
+            .await?;
+            let metrics = request(server.metrics_port, "GET", "/metrics", None, b"").await?;
+            let after = request(server.port, "GET", "/readyz", None, b"").await?;
+            let said = String::from_utf8_lossy(&before.1).trim().to_owned();
+            last = format!(
+                "sample {} {said:?}, relay {} {:?}",
+                before.0,
+                relay.0,
+                String::from_utf8_lossy(&relay.1)
+            );
+            if before == after && said == want {
+                let (status, body, series) = if want == "ready" {
+                    (200, r#"{"status":"ready"}"#, "\ntunnel_relay_ready 1\n")
+                } else {
+                    (503, r#"{"status":"unready"}"#, "\ntunnel_relay_ready 0\n")
+                };
+                require(
+                    before.0 == status,
+                    format!(
+                        "{}: /readyz said {said:?} with status {}",
+                        server.script, before.0
+                    ),
+                )?;
+                require(
+                    relay.0 == status && relay.1 == body.as_bytes(),
+                    format!(
+                        "{}: /readyz said {said:?} while the relay's own {PREFIX}/readyz answered {} {:?}",
+                        server.script,
+                        relay.0,
+                        String::from_utf8_lossy(&relay.1)
+                    ),
+                )?;
+                require(
+                    metrics.0 == 200 && String::from_utf8_lossy(&metrics.1).contains(series),
+                    format!(
+                        "{}: /readyz said {said:?} while the scrape ({}) did not carry {series:?}",
+                        server.script, metrics.0
+                    ),
+                )?;
+                return Ok(started.elapsed());
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        fail(format!(
+            "{} did not report {want:?} within {bound:?}; last: {last}",
+            server.script
+        ))
+    }
+
+    /// The relay's metrics are on the sample's loopback listener, as
+    /// Prometheus text, and nowhere on its public one.
+    async fn metrics_are_private(&self, index: usize) -> Gate {
+        let server = &self.servers[index];
+        let scrape = async {
+            let stream = TcpStream::connect(("127.0.0.1", server.metrics_port))
+                .await
+                .map_err(|error| format!("connect: {error}"))?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(|error| error.to_string())?;
+            let connection = tokio::spawn(connection);
+            let request = Request::builder()
+                .uri("/metrics")
+                .header("host", "localhost")
+                .body(Full::new(Bytes::new()))
+                .map_err(|error| error.to_string())?;
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|error| format!("request: {error}"))?;
+            let status = response.status().as_u16();
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let body = Limited::new(response.into_body(), 1 << 20)
+                .collect()
+                .await
+                .map_err(|error| format!("body: {error}"))?
+                .to_bytes();
+            connection.abort();
+            Ok::<_, String>((
+                status,
+                content_type,
+                String::from_utf8_lossy(&body).into_owned(),
+            ))
+        };
+        let (status, content_type, text) = timeout(Duration::from_secs(20), scrape)
+            .await
+            .map_err(|_| format!("{}: the scrape was not answered", server.script))??;
+        require(
+            status == 200
+                && content_type == "text/plain; version=0.0.4; charset=utf-8"
+                && text.contains("# TYPE tunnel_relay_build_info gauge\n")
+                && text.contains("# TYPE tunnel_relay_ready gauge\n"),
+            format!(
+                "{}: the metrics listener answered {status} {content_type:?}, {} bytes, not the relay's Prometheus text",
+                server.script,
+                text.len()
+            ),
+        )?;
+        // Anything else on that listener is nothing.
+        let (status, _) = request(server.metrics_port, "GET", "/", None, b"").await?;
+        require(
+            status == 404,
+            format!(
+                "{}: the metrics listener answered / with {status}",
+                server.script
+            ),
+        )?;
+        // The public listener has no such route: not its own, and not the
+        // relay's under the prefix.
+        for (path, user) in [
+            ("/metrics".to_owned(), None),
+            (format!("{PREFIX}/metrics"), Some("alice")),
+        ] {
+            let (status, body) = request(server.port, "GET", &path, user, b"").await?;
+            require(
+                status == 404 && !String::from_utf8_lossy(&body).contains("tunnel_relay_"),
+                format!(
+                    "{}: the public listener answered {path} with {status}",
+                    server.script
+                ),
+            )?;
+        }
+        // Loopback only: the same port on another address of this machine
+        // (when it has one) accepts nothing.
+        let outward = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|socket| {
+                socket.connect("192.0.2.1:9")?;
+                socket.local_addr()
+            })
+            .map(|address| address.ip())
+            .ok()
+            .filter(|address| !address.is_loopback() && !address.is_unspecified());
+        match outward {
+            Some(address) => {
+                let reached = timeout(
+                    Duration::from_secs(3),
+                    TcpStream::connect((address, server.metrics_port)),
+                )
+                .await;
+                require(
+                    !matches!(reached, Ok(Ok(_))),
+                    format!(
+                        "{}: the metrics listener accepted a connection on a non-loopback address",
+                        server.script
+                    ),
+                )?;
+                eprintln!(
+                    "e1-samples: {} metrics are on loopback only (a non-loopback address refused the port)",
+                    server.script
+                );
+            }
+            None => eprintln!(
+                "e1-samples: {} metrics: this machine has no non-loopback address; the loopback-only bind was NOT checked",
+                server.script
+            ),
+        }
+        Ok(())
+    }
+
+    /// Kill the bystander instance (no shutdown, as a crash): the two sample
+    /// servers must each report not ready, with their relays, and then ready
+    /// again once the dead instance is excused.
+    async fn readiness_follows_a_killed_instance(&mut self) -> Gate {
+        let pid = self.servers[BYSTANDER]
+            .process
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .and_then(rustix::process::Pid::from_raw)
+            .ok_or("the bystander's process id")?;
+        rustix::process::kill_process(pid, rustix::process::Signal::KILL)
+            .map_err(|error| format!("kill the bystander: {error}"))?;
+        let killed = Instant::now();
+        let (first, second) = tokio::join!(
+            self.wait_readiness(0, "unready", UNREADY_BOUND),
+            self.wait_readiness(1, "unready", UNREADY_BOUND)
+        );
+        let unready = [first?, second?];
+        let (first, second) = tokio::join!(
+            self.wait_readiness(0, "ready", RECOVERY_BOUND),
+            self.wait_readiness(1, "ready", RECOVERY_BOUND)
+        );
+        first?;
+        second?;
+        eprintln!(
+            "e1-samples: after an instance was killed both servers reported unready (after {unready:?}) with their relays, and ready again {:?} after the kill",
+            killed.elapsed()
+        );
+        Ok(())
     }
 
     /// `SIGTERM` to `server`: it must log `stopped` with the reason the relay
@@ -691,11 +935,20 @@ impl Deployment {
 }
 
 async fn scenario(deployment: &mut Deployment, electron_app: &Path) -> Gate {
-    for index in 0..SERVERS.len() {
+    for index in 0..INSTANCES.len() {
         deployment.wait_ready(index).await?;
     }
+    for index in 0..SERVERS.len() {
+        // Ready means what the relay means by it, and its metrics are served
+        // where the sample says and nowhere public.
+        deployment
+            .wait_readiness(index, "ready", READY_BOUND)
+            .await?;
+        deployment.metrics_are_private(index).await?;
+    }
+    eprintln!("e1-samples: both servers' /readyz agree with their relays; metrics are private");
     let echo = deployment.echo_path();
-    for server in &deployment.servers {
+    for server in &deployment.servers[..SERVERS.len()] {
         // The host application is still an application: its own route
         // answers, and the tunnel is closed to a caller it has not logged in.
         let (status, body) = request(server.port, "GET", "/", None, b"").await?;
@@ -778,6 +1031,7 @@ async fn scenario(deployment: &mut Deployment, electron_app: &Path) -> Gate {
     )?;
 
     electron.quit_in_order().await?;
+    deployment.readiness_follows_a_killed_instance().await?;
     for index in 0..SERVERS.len() {
         deployment.stop_server(index).await?;
     }

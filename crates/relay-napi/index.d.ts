@@ -17,6 +17,28 @@ export interface StagedPeerKey {
   convergenceHoldSeconds: number
 }
 
+/** What `EmbeddedRelay.start` rejects with: an `Error` carrying one of these as `code`. */
+export type StartErrorCode =
+  /** Cluster membership is not ready. Normal for up to about 20 s after a restart: retry. */
+  | 'MEMBERSHIP_NOT_READY'
+  /** Redis could not be reached, refused the connection, or holds no provisioned catalog for the namespace. */
+  | 'CATALOG_UNAVAILABLE'
+  /** The configuration file could not be read, or its document was refused. Retrying changes nothing. */
+  | 'CONFIG_ERROR'
+  /** Anything else: a file the configuration names, the peer port, the authority's refusal. */
+  | 'START_FAILED'
+
+/** Changes to the headers the relay is given for one request or upgrade. */
+export interface ForwardOptions {
+  /**
+   * Headers to set. Each replaces every header the request carried under
+   * that name, whatever its case; an array sets the header once per value.
+   */
+  headers?: Record<string, string | readonly string[]>
+  /** Names of headers to leave out, matched without regard to case. */
+  removeHeaders?: readonly string[]
+}
+
 /**
  * A cluster relay with no public listener, served by this process.
  *
@@ -28,8 +50,39 @@ export interface StagedPeerKey {
  * found was built as another version than the package's.
  */
 export class EmbeddedRelay {
-  /** Start from a relay ServeConfig file that has an `[embedded]` table. */
+  /**
+   * Start from a relay ServeConfig file that has an `[embedded]` table.
+   *
+   * Rejects with an `Error` whose `code` is a {@link StartErrorCode} and
+   * whose message is `CODE: reason`. Decide on the code, not the message:
+   * `MEMBERSHIP_NOT_READY` is the refusal every restart meets until the
+   * membership authority's next round and is retried; the others are not
+   * cured by retrying at once.
+   */
   static start(configPath: string): Promise<EmbeddedRelay>
+  /**
+   * The path prefix the relay is mounted under: `[embedded].path_prefix` of
+   * the configuration it started from, or `''` when it has none. It never
+   * ends with `/`. Hand `pathPrefix` and everything under `pathPrefix + '/'`
+   * to the handlers.
+   */
+  readonly pathPrefix: string
+  /**
+   * The one path family outside the prefix that is the relay's: the RFC 9728
+   * protected-resource metadata of its http-forward (MCP, ACP) resources,
+   * `/.well-known/oauth-protected-resource` followed by `pathPrefix`. Hand
+   * everything under `wellKnownPath + '/'` to `handleRequest` without your
+   * own authentication; it is public metadata.
+   */
+  readonly wellKnownPath: string
+  /**
+   * Whether the relay's own `GET <prefix>/readyz` would answer `200` now:
+   * the same decision, read from the same state, without a request. For a
+   * health route of your own that also reflects your server's state.
+   * Resolves `false` once the relay is stopping or has stopped; never
+   * rejects.
+   */
+  ready(): Promise<boolean>
   /**
    * Forward one plain request to the relay and write its response.
    *
@@ -49,8 +102,21 @@ export class EmbeddedRelay {
    * (`req.httpVersion`).  A request of Node's `http2` compatibility API is
    * passed as HTTP/2, which the `acp-http-v1` profile requires: over
    * HTTP/1.1 an ACP request is answered `501 HTTP_UNSUPPORTED_FEATURE`.
+   *
+   * `options` changes the headers the relay is given and nothing else; `req`
+   * is not modified. Use it to replace the caller's own credentials with the
+   * consumer token: `{ headers: { authorization: 'Bearer ...' },
+   * removeHeaders: ['cookie'] }`. (Edits to `req.headers` are not seen: the
+   * relay is given `req.rawHeaders`.) Options that are not valid (an unknown
+   * key, a name that is not a header name, a value that is not a string or
+   * holds a line break) throw a `TypeError` with `code` `INVALID_OPTIONS`
+   * before anything is forwarded; the message never includes a value.
    */
-  handleRequest(req: IncomingMessage | Http2ServerRequest, res: ServerResponse | Http2ServerResponse): Promise<void>
+  handleRequest(
+    req: IncomingMessage | Http2ServerRequest,
+    res: ServerResponse | Http2ServerResponse,
+    options?: ForwardOptions,
+  ): Promise<void>
   /**
    * Hand an `upgrade` event to the relay.  One request is served per socket.
    *
@@ -59,8 +125,11 @@ export class EmbeddedRelay {
    * limit, or to a relay that is stopping or has stopped, is answered 503
    * with `Retry-After` and closed.  When the relay ends the stream the
    * socket is closed too, after at most a 2 s grace for a silent peer.
+   *
+   * `options` is as for `handleRequest`: the changes are made in the request
+   * head the relay is given.
    */
-  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void>
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, options?: ForwardOptions): Promise<void>
   /**
    * Shut the relay down in order.  Safe to call more than once and after the
    * relay stopped: every call gets the same answer.  Rejects if the shutdown

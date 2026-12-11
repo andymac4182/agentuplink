@@ -543,7 +543,7 @@ jobs:
           fi
           command -v xvfb-run
       - name: Start Redis for the relay sample
-        # The relay sample runs a real two-instance cluster, which needs a
+        # The relay sample runs a real three-instance cluster, which needs a
         # Redis; the gate puts its own TLS forwarder in front of it.  A
         # matrix job cannot have a per-OS service container, and macOS
         # runners have no Docker, so each OS starts one its own way.

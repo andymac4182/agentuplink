@@ -18,6 +18,10 @@
 //!   control and data sockets land on different instances.  The Electron
 //!   sample's client must reach `ready` through them and answer an echo
 //!   asked of each server as a logged-in user of the host application.
+//!   Each server's `/readyz` must say what its relay's own `/readyz` and
+//!   its `tunnel_relay_ready` series say, ready and (after a third instance
+//!   is killed) not ready; the relay's metrics must be on the server's
+//!   loopback listener and `404` on its public one.
 //! * [`the_electron_sample_runs_from_its_installed_package`] (every
 //!   platform): the Electron sample alone, against an embedded relay in this
 //!   process with the memory catalog, for Windows, where the relay addon
@@ -534,6 +538,7 @@ async fn local_relay() -> Gate<LocalRelay> {
             .map_err(|error| error.to_string())?,
             path_prefix: Some(PREFIX.to_owned()),
             max_connections: 64,
+            drop_request_headers: Vec::new(),
         },
     )
     .await
@@ -664,8 +669,9 @@ async fn the_electron_sample_runs_from_its_installed_package() {
 }
 
 /// `examples/node-server/relay.example.toml` is an embedded relay
-/// configuration the relay's own parser accepts, mounted where the sample
-/// servers mount it.
+/// configuration the relay's own parser accepts, mounted where the gate
+/// expects it, and the sample servers take the prefix from the running relay
+/// instead of writing it a second time.
 #[test]
 fn the_example_relay_configuration_is_a_valid_embedded_configuration() {
     let text = fs::read_to_string(example("node-server").join("relay.example.toml"))
@@ -678,12 +684,73 @@ fn the_example_relay_configuration_is_a_valid_embedded_configuration() {
         "an embedded relay is a cluster relay"
     );
     for server in ["server.js", "server-express.js"] {
-        let source = fs::read_to_string(example("node-server").join(server)).expect(server);
+        // The code, without its comments (which may name the prefix).
+        let source: String = fs::read_to_string(example("node-server").join(server))
+            .expect(server)
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .map(|line| format!("{line}\n"))
+            .collect();
         assert!(
-            source.contains(&format!("const PREFIX = '{PREFIX}'")),
-            "{server} mounts the relay under the example configuration's path_prefix"
+            source.contains("relay.pathPrefix") && source.contains("relay.wellKnownPath"),
+            "{server} reads the prefix and the metadata path from the running relay"
+        );
+        assert!(
+            !source.contains(&format!("'{PREFIX}'"))
+                && !source.contains(&format!("'{PREFIX}/"))
+                && !source.contains(&format!("`{PREFIX}/")),
+            "{server} writes the path prefix a second time"
+        );
+        assert!(
+            source.contains("error.code !== 'MEMBERSHIP_NOT_READY'")
+                && !source.contains("did not reach ready"),
+            "{server} decides its start retry on the code, not the message"
+        );
+        assert!(
+            !source.contains("req.rawHeaders"),
+            "{server} replaces credentials through the handlers' options"
         );
     }
+}
+
+/// The header drop list the example shows commented out is one the relay
+/// accepts as written: uncommented, the file still parses and lists the
+/// names.
+#[test]
+fn the_example_drop_list_is_accepted_when_uncommented() {
+    let text = fs::read_to_string(example("node-server").join("relay.example.toml"))
+        .expect("relay.example.toml");
+    let start = text
+        .find("# drop_request_headers = [")
+        .expect("the commented example");
+    let end = start + text[start..].find("\n# ]\n").expect("its last line") + "\n# ]\n".len();
+    let uncommented: String = text[start..end]
+        .lines()
+        .map(|line| format!("{}\n", line.strip_prefix("# ").expect("a commented line")))
+        .collect();
+    let edited = format!("{}{uncommented}{}", &text[..start], &text[end..]);
+    let config = tunnel_relay::ServeConfig::parse(&edited)
+        .expect("the relay accepts the example's drop list");
+    let names = config.embedded.expect("[embedded]").drop_request_headers;
+    for name in [
+        "x-forwarded-for",
+        "forwarded",
+        "via",
+        "x-request-id",
+        "traceparent",
+    ] {
+        assert!(
+            names.iter().any(|listed| listed == name),
+            "{name} is listed"
+        );
+    }
+    // What the example says can never be listed is refused.
+    let with_origin = edited.replace("\"x-forwarded-for\",", "\"x-forwarded-for\", \"origin\",");
+    assert_ne!(with_origin, edited);
+    let refusal = tunnel_relay::ServeConfig::parse(&with_origin)
+        .expect_err("origin in the drop list must be refused")
+        .to_string();
+    assert!(refusal.contains("drop_request_headers"), "{refusal}");
 }
 
 /// `examples/electron-app/client.example.toml` is a profile the client

@@ -20434,6 +20434,9 @@ pub struct RunningRelay {
 #[derive(Clone)]
 pub struct EmbeddedIngress {
     router: Router,
+    /// The configured path prefix; empty when the relay is mounted at the
+    /// root.
+    path_prefix: Arc<str>,
     cancel: CancellationToken,
     connections: Arc<tokio::sync::Semaphore>,
     timeouts: tunnel_transport::ListenerTimeouts,
@@ -20480,6 +20483,29 @@ impl EmbeddedRequest {
 }
 
 impl EmbeddedIngress {
+    /// The path prefix every route of [`Self::router`] is mounted under
+    /// (`embedded.path_prefix`), for example `/tunnel`; empty when the relay
+    /// is mounted at the root.  It never ends with `/`, so
+    /// `{path_prefix}/v1/...` is a route either way.
+    #[must_use]
+    pub fn path_prefix(&self) -> &str {
+        &self.path_prefix
+    }
+
+    /// The one path family this relay answers outside its prefix: the RFC
+    /// 9728 protected-resource metadata of its `http-forward` resources,
+    /// `/.well-known/oauth-protected-resource{path_prefix}`.  The host hands
+    /// requests under `{this}/` to the relay without its own authentication;
+    /// the metadata is public.
+    #[must_use]
+    pub fn protected_resource_metadata_path(&self) -> String {
+        format!(
+            "{}{}",
+            crate::http::forward::authorization::PROTECTED_RESOURCE_WELL_KNOWN,
+            self.path_prefix
+        )
+    }
+
     /// The relay's consumer and device routes, under the configured path
     /// prefix when there is one.  Cloning is cheap.
     ///
@@ -20667,6 +20693,14 @@ impl RunningRelay {
     #[must_use]
     pub fn embedded(&self) -> Option<&EmbeddedIngress> {
         self.embedded.as_ref()
+    }
+
+    /// A handle on this relay's readiness: what its `GET /readyz` answers,
+    /// read from the same state by the same function.  It stays valid, and
+    /// keeps answering, for as long as it is held.
+    #[must_use]
+    pub fn readiness(&self) -> crate::RelayReadiness {
+        crate::RelayReadiness::new(self.peer_runtime.clone(), self.readiness.clone())
     }
 
     /// Serve the private metrics listener (task row M6-C24) on `listener`
@@ -21277,6 +21311,7 @@ impl Relay {
                 });
                 let ingress = EmbeddedIngress {
                     router,
+                    path_prefix: Arc::from(embedded.path_prefix.as_deref().unwrap_or_default()),
                     cancel: cancel.clone(),
                     connections: Arc::new(tokio::sync::Semaphore::new(embedded.max_connections)),
                     timeouts: tunnel_transport::ListenerTimeouts::default(),
