@@ -1,0 +1,54 @@
+# Client profile for the Electron sample.
+#
+# Copy it to client.toml in the application's configuration directory (see
+# README.md) and replace every value.  It is the profile format the
+# `tunnel-client` executable reads; docs/runtime.md is the reference.  An
+# unknown key is an error, not ignored.  Nothing secret is written here.
+
+# This device's id in the relay's catalog (a UUID there).  It must be the
+# device the certificate in device-cert.pem was issued for.
+device_id = "00000000-0000-4000-8000-000000000001"
+
+# Where the device connects: wss://, your server's PUBLIC host name, the
+# path your server mounts the relay under, then /v1/tunnel/control.  The
+# host name must be listed in `[embedded].relay_hostnames` on the server:
+# the device's proof of its key is bound to it.
+relay_url = "wss://app.example.com/tunnel/v1/tunnel/control"
+
+# Required by the file format, and NOT read by an embedded client: the
+# application passes the PEM text itself (main.js, `readClientOptions`).
+# Leave the three lines as they are.
+client_cert = "unused-device-cert.pem"
+private_key = "unused-device-key.pem"
+server_ca = "unused-server-ca.pem"
+
+[connection]
+# "key-proof": the device proves its private key inside the protocol, after
+# the WebSocket upgrade.  Required whenever TLS ends before the relay (a
+# load balancer in front of your Node server), because a TLS client
+# certificate cannot get through one.  The default, "mtls", only works
+# against the relay's own listener.
+device_auth = "key-proof"
+
+# An HTTP CONNECT proxy to reach the relay through.  It is used only when
+# named here: no environment variable or system setting is read, and proxy
+# authentication is not supported.
+# proxy = "http://proxy.corp.example:3128"
+
+[reconnect]
+# After a lost connection the client retries by itself, waiting longer each
+# time: at most initial_delay_ms before the first retry, doubling up to
+# max_delay_ms, with jitter.  These are the defaults.
+initial_delay_ms = 1000
+max_delay_ms = 60000
+# Consecutive failed attempts after which the client gives up for good;
+# 0 means never, which is what an unattended device wants.
+max_attempts = 0
+
+# What this device offers.  One table per service, named by the service's id
+# in the relay's catalog.  `echo` answers a consumer's bytes with the canary
+# in front: enough to prove the whole path.  docs/runtime.md lists the real
+# export types (filesystem, MCP and ACP over http-forward).
+[exports.00000000-0000-4000-8000-000000000002]
+type = "echo"
+device_canary = "hello-from-the-device:"

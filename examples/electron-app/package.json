@@ -1,0 +1,17 @@
+{
+  "name": "agentuplink-example-electron-app",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Example: an Electron application that runs the agentuplink client in a utility process",
+  "license": "MIT",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "dependencies": {
+    "@agentuplink/client-napi": "0.1.0"
+  },
+  "devDependencies": {
+    "electron": "45.6.1"
+  }
+}
