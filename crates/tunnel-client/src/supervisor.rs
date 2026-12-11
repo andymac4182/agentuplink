@@ -1500,12 +1500,11 @@ enum SupervisorPhase {
     },
     /// Waiting `delay_ms` before retry `attempt`.
     Backoff { attempt: u32, delay_ms: u64 },
-    /// The supervisor is exiting. It keeps reporting the attempt, and the
-    /// delay of a backoff it interrupted, exactly as they stood.
-    ShuttingDown {
-        attempt: Option<u32>,
-        retry_delay_ms: Option<u64>,
-    },
+    /// The supervisor is exiting. It keeps reporting the attempt as it
+    /// stood. The delay of a backoff it interrupted is not kept: nothing
+    /// waits it any more, and `retry_delay_ms` is documented as reported
+    /// only while the state is `backoff` (M6-C278 item 6).
+    ShuttingDown { attempt: Option<u32> },
 }
 
 /// What moves the supervisor from one phase to the next.
@@ -1553,18 +1552,18 @@ impl SupervisorPhase {
             | Self::Ready { retry, .. }
             | Self::SessionStopping { retry, .. } => *retry,
             Self::Backoff { attempt, .. } => Some(*attempt),
-            Self::ShuttingDown { attempt, .. } => *attempt,
+            Self::ShuttingDown { attempt } => *attempt,
         }
     }
 
     fn retry_delay_ms(&self) -> Option<u64> {
         match self {
             Self::Backoff { delay_ms, .. } => Some(*delay_ms),
-            Self::ShuttingDown { retry_delay_ms, .. } => *retry_delay_ms,
             Self::Starting
             | Self::Connecting { .. }
             | Self::Ready { .. }
-            | Self::SessionStopping { .. } => None,
+            | Self::SessionStopping { .. }
+            | Self::ShuttingDown { .. } => None,
         }
     }
 
@@ -1633,7 +1632,6 @@ impl SupervisorPhase {
                 SupervisorEvent::Shutdown,
             ) => Ok(Self::ShuttingDown {
                 attempt: phase.attempt(),
-                retry_delay_ms: phase.retry_delay_ms(),
             }),
             (_, event) => Err(IllegalSupervisorTransition { from, event }),
         }
@@ -2816,10 +2814,7 @@ mod tests {
                 attempt: 4,
                 delay_ms: 250,
             },
-            SupervisorPhase::ShuttingDown {
-                attempt: Some(4),
-                retry_delay_ms: Some(250),
-            },
+            SupervisorPhase::ShuttingDown { attempt: Some(4) },
         ]
     }
 
@@ -2880,25 +2875,16 @@ mod tests {
                 delay_ms: 500,
             }),
             (SupervisorPhase::Starting, SupervisorEvent::Shutdown) => {
-                Some(SupervisorPhase::ShuttingDown {
-                    attempt: None,
-                    retry_delay_ms: None,
-                })
+                Some(SupervisorPhase::ShuttingDown { attempt: None })
             }
             (
                 SupervisorPhase::Connecting { .. }
                 | SupervisorPhase::Ready { .. }
                 | SupervisorPhase::SessionStopping { .. },
                 SupervisorEvent::Shutdown,
-            ) => Some(SupervisorPhase::ShuttingDown {
-                attempt: Some(3),
-                retry_delay_ms: None,
-            }),
+            ) => Some(SupervisorPhase::ShuttingDown { attempt: Some(3) }),
             (SupervisorPhase::Backoff { .. }, SupervisorEvent::Shutdown) => {
-                Some(SupervisorPhase::ShuttingDown {
-                    attempt: Some(4),
-                    retry_delay_ms: Some(250),
-                })
+                Some(SupervisorPhase::ShuttingDown { attempt: Some(4) })
             }
             _ => None,
         };
@@ -2954,13 +2940,18 @@ mod tests {
             }
             SupervisorEvent::Shutdown => {
                 status.state = "stopping".to_owned();
+                // The one deliberate departure from the hand-set fields,
+                // which left an interrupted backoff's delay in place
+                // (M6-C278 item 6).
+                status.retry_delay_ms = None;
                 status.session = None;
             }
         }
     }
 
     /// Every path the supervisor loop can take publishes, after each step,
-    /// exactly the bytes the hand-set fields used to.
+    /// exactly the bytes the hand-set fields used to, except that a shutdown
+    /// clears the retry delay.
     #[test]
     fn supervisor_phase_publishes_the_same_status_bytes_as_before() {
         use SupervisorEvent::{
@@ -3038,6 +3029,45 @@ mod tests {
         }
     }
 
+    /// M6-C278 item 6: `retry_delay_ms` is reported only while the state is
+    /// `backoff`.  A stop during a backoff ends the wait, so the stopping
+    /// supervisor reports no delay; it still reports the attempt.
+    #[test]
+    fn a_stop_during_backoff_reports_no_retry_delay() {
+        let stopped = SupervisorPhase::Backoff {
+            attempt: 4,
+            delay_ms: 250,
+        }
+        .on_event(SupervisorEvent::Shutdown)
+        .expect("a backoff accepts shutdown");
+        let mut status = crate::supervisor_ipc::SupervisorStatus::default();
+        stopped.project(&mut status);
+        assert_eq!(status.state, "stopping");
+        assert_eq!(status.attempt, Some(4));
+        assert_eq!(status.retry_delay_ms, None);
+    }
+
+    /// The delay is reported in `backoff` and in no other state, whichever
+    /// phase and event produced it.
+    #[test]
+    fn retry_delay_is_reported_only_in_backoff() {
+        let mut phases = every_supervisor_phase();
+        for phase in every_supervisor_phase() {
+            for event in every_supervisor_event() {
+                phases.extend(phase.clone().on_event(event));
+            }
+        }
+        for phase in phases {
+            let mut status = crate::supervisor_ipc::SupervisorStatus::default();
+            phase.project(&mut status);
+            assert_eq!(
+                status.retry_delay_ms.is_some(),
+                status.state == "backoff",
+                "{phase:?}"
+            );
+        }
+    }
+
     /// The phase fields of the status answer, pinned as literal JSON.
     #[test]
     fn supervisor_phase_status_json_is_pinned() {
@@ -3063,7 +3093,7 @@ mod tests {
             r#"{"state":"ready","attempt":3,"retry_delay_ms":null,"session":"active"}"#,
             r#"{"state":"stopping","attempt":3,"retry_delay_ms":null,"session":"active"}"#,
             r#"{"state":"backoff","attempt":4,"retry_delay_ms":250,"session":null}"#,
-            r#"{"state":"stopping","attempt":4,"retry_delay_ms":250,"session":null}"#,
+            r#"{"state":"stopping","attempt":4,"retry_delay_ms":null,"session":null}"#,
         ];
         for (phase, pinned) in every_supervisor_phase().iter().zip(pinned) {
             assert_eq!(published(phase), pinned, "{phase:?}");
