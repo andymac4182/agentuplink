@@ -1,11 +1,40 @@
 {
   "name": "@agentuplink/client-napi",
   "version": "0.1.0",
-  "private": true,
   "description": "Run the agentuplink client inside a Node or Electron application",
   "license": "MIT",
   "main": "index.js",
   "types": "index.d.ts",
-  "files": ["index.js", "index.d.ts", "client-napi.node"],
-  "engines": { "node": ">=20" }
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "README.md",
+    "LICENSE",
+    "prebuilds/*/client-napi.node"
+  ],
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/andymac4182/agentuplink.git",
+    "directory": "crates/client-napi"
+  },
+  "homepage": "https://github.com/andymac4182/agentuplink/tree/main/crates/client-napi#readme",
+  "bugs": {
+    "url": "https://github.com/andymac4182/agentuplink/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
 }
