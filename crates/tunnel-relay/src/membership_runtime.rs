@@ -3217,6 +3217,13 @@ impl MembershipOwner {
         let Some(shared) = self.shared.upgrade() else {
             return SwitchAnswer::NotApproved(LocalKeyApproval::NotReady);
         };
+        // Apply trust expiry before the readiness is read.  The sweep
+        // otherwise runs only when a reader has observed the expiry, so a
+        // `Ready` whose window had passed could still be latched here and
+        // approve the switch; the approval's own checks are on the wall
+        // clock alone and do not see a passed monotonic deadline (M6-C276).
+        // Expiry only ever withdraws: it cannot make this check pass.
+        self.expire();
         let approval = local_key_approval_at(
             &self.state.readiness,
             &self.state.verifier,
@@ -5129,6 +5136,72 @@ mod tests {
         let mut control = MembershipOwner::new(&control_runtime.shared);
         control.conclude_pass(ready_conclusion(&control));
         assert_eq!(latched(&control_runtime), MembershipReadiness::Ready);
+    }
+
+    /// M6-C276 (4): the identity switch applies trust expiry before it reads
+    /// the readiness it approves from.  A `Ready` whose trust window has
+    /// passed on the monotonic clock, which no reader has observed yet, must
+    /// not approve a switch.
+    #[tokio::test]
+    async fn an_identity_switch_applies_trust_expiry_before_it_reads_readiness() {
+        fn switch(owner: &mut MembershipOwner) -> (SwitchAnswer, bool) {
+            let installed = Arc::new(AtomicBool::new(false));
+            let install: InstallIdentity = {
+                let installed = Arc::clone(&installed);
+                Box::new(move || {
+                    installed.store(true, Ordering::Release);
+                    true
+                })
+            };
+            let answer = owner.switch_local_serving_spki(SUCCESSOR_SPKI.to_owned(), install);
+            (answer, installed.load(Ordering::Acquire))
+        }
+
+        // Control: inside the window the same evidence approves the switch.
+        let (runtime, verifier) = evidence_runtime();
+        let mut owner = MembershipOwner::new(&runtime.shared);
+        owner.conclude_pass(ready_over(
+            &verifier,
+            Instant::now() + Duration::from_secs(20),
+        ));
+        let (answer, installed) = switch(&mut owner);
+        assert!(matches!(answer, SwitchAnswer::Installed));
+        assert!(installed);
+        assert_eq!(
+            runtime.local_serving_spki().as_deref(),
+            Some(SUCCESSOR_SPKI)
+        );
+
+        // The window has passed on the monotonic clock only: every
+        // wall-clock check the approval makes still passes.
+        let (runtime, verifier) = evidence_runtime();
+        let mut owner = MembershipOwner::new(&runtime.shared);
+        owner.conclude_pass(ready_over(&verifier, Instant::now()));
+        assert_eq!(latched(&runtime), MembershipReadiness::Ready);
+        let (answer, installed) = switch(&mut owner);
+        assert!(
+            matches!(
+                answer,
+                SwitchAnswer::NotApproved(LocalKeyApproval::NotReady)
+            ),
+            "the switch was approved from a Ready whose trust window had passed"
+        );
+        assert!(!installed, "the identity was installed after trust expired");
+        assert_eq!(runtime.local_serving_spki().as_deref(), Some(SERVED_SPKI));
+        assert_eq!(
+            latched(&runtime),
+            MembershipReadiness::Unready(MembershipUnreadyReason::CheckpointExpired)
+        );
+
+        // M8-C65 is unchanged: a later pass's `MissingLocalKey` still
+        // approves the successor after that older window has passed.
+        let (runtime, verifier) = evidence_runtime();
+        let mut owner = MembershipOwner::new(&runtime.shared);
+        owner.conclude_pass(ready_over(&verifier, Instant::now()));
+        owner.conclude_pass(missing_local_key_over(&verifier));
+        let (answer, installed) = switch(&mut owner);
+        assert!(matches!(answer, SwitchAnswer::Installed));
+        assert!(installed);
     }
 
     /// M6-C276 (2): a pass that persisted a fence and then failed before it
