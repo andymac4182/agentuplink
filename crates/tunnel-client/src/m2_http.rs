@@ -390,6 +390,31 @@ impl DeviceHttpState {
         }
     }
 
+    /// Put back a taken write the output queues refused, ahead of the FIN
+    /// still queued behind it.  Only legal right after `take_parked`.
+    fn repark_write(&mut self, data: Vec<u8>, reply: oneshot::Sender<bool>) {
+        if let Err(WriterEvent::Repark((_, reply))) =
+            self.writer.transition(WriterEvent::Repark((data, reply)))
+        {
+            let _ = reply.send(false);
+        }
+    }
+
+    /// Hold again a taken FIN the output queues refused.  Only legal right
+    /// after `take_deferred_finish`.
+    fn hold_finish(&mut self, reply: oneshot::Sender<bool>) {
+        if let Err(WriterEvent::HoldFinish(reply)) =
+            self.writer.transition(WriterEvent::HoldFinish(reply))
+        {
+            let _ = reply.send(false);
+        }
+    }
+
+    /// A parked write or a held FIN waits for a retry.
+    fn awaits_retry(&self) -> bool {
+        !self.writer.is_idle()
+    }
+
     /// Publish this connector's writer-freeze state to the exchange task.
     pub(super) fn publish_freeze(&self, frozen: bool) {
         self.freeze.set(frozen);
@@ -867,43 +892,138 @@ impl M2Actor {
         Ok(())
     }
 
+    /// Sequence (or retain for the carrier) one taken write, chunk by chunk.
+    ///
+    /// `Ok(None)`: every byte is sequenced or retained in order.
+    /// `Ok(Some(rest))`: the carrier and the bounded pending-output queue
+    /// both refused a chunk (`QueueLimit`); nothing was sequenced or retained
+    /// for `rest`, which the caller parks again.  That refusal is
+    /// backpressure, like the credit that parked the write.  Every other
+    /// error (sequence exhaustion, a stale or stopped data carrier) is
+    /// session-fatal exactly as before.
+    async fn emit_parked_chunks(
+        &mut self,
+        stream_id: u64,
+        data: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, ClientError> {
+        let mut offset = 0;
+        while offset < data.len() {
+            let end = data.len().min(offset.saturating_add(MAX_PAYLOAD_LEN));
+            let chunk = data.get(offset..end).unwrap_or_default().to_vec();
+            match self
+                .emit_or_defer(PendingOutput {
+                    stream_id,
+                    kind: FrameKind::Data,
+                    payload: chunk,
+                    reset_reason: None,
+                })
+                .await
+            {
+                Ok(()) => offset = end,
+                Err(ClientError::QueueLimit) => {
+                    return Ok(Some(if offset == 0 {
+                        data
+                    } else {
+                        data.get(offset..).unwrap_or_default().to_vec()
+                    }));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
     /// Retry a parked write (and a FIN waiting behind it) after credit, ACK
     /// or a writer thaw may have made room.
+    ///
+    /// The write and the FIN are taken out of the writer state to be
+    /// emitted.  If the output queues refuse either (`QueueLimit`), it goes
+    /// back where it was and the next retry finds it: the bytes are neither
+    /// lost nor sequenced twice, and the FIN stays behind them (task row
+    /// M6-C277).  A session-fatal error fails both reply slots explicitly.
     pub(super) async fn retry_http_parked(&mut self, stream_id: u64) -> Result<(), ClientError> {
-        let Some(len) = self
+        let parked = self
             .streams
             .get(&stream_id)
             .and_then(|stream| stream.http.as_ref())
-            .and_then(DeviceHttpState::parked_len)
-        else {
-            return Ok(());
-        };
-        if !self.http_write_fits(stream_id, len) {
-            return Ok(());
+            .and_then(DeviceHttpState::parked_len);
+        if let Some(len) = parked {
+            if !self.http_write_fits(stream_id, len) {
+                return Ok(());
+            }
+            let Some((data, reply)) = self
+                .streams
+                .get_mut(&stream_id)
+                .and_then(|stream| stream.http.as_mut())
+                .and_then(DeviceHttpState::take_parked)
+            else {
+                return Ok(());
+            };
+            match self.emit_parked_chunks(stream_id, data).await {
+                Ok(None) => {
+                    let _ = reply.send(true);
+                }
+                Ok(Some(rest)) => {
+                    match self
+                        .streams
+                        .get_mut(&stream_id)
+                        .and_then(|stream| stream.http.as_mut())
+                    {
+                        Some(http) => http.repark_write(rest, reply),
+                        None => {
+                            let _ = reply.send(false);
+                        }
+                    }
+                    self.publish_status();
+                    return Ok(());
+                }
+                Err(error) => {
+                    let _ = reply.send(false);
+                    if let Some(stream) = self.streams.get_mut(&stream_id) {
+                        let after_fin = stream.input.fin();
+                        if let Some(http) = stream.http.as_mut() {
+                            http.abort(M2_RESET_PROTOCOL, after_fin);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
         }
-        let Some((data, reply)) = self
+        let Some(reply) = self
             .streams
             .get_mut(&stream_id)
             .and_then(|stream| stream.http.as_mut())
-            .and_then(DeviceHttpState::take_parked)
+            .and_then(DeviceHttpState::take_deferred_finish)
         else {
             return Ok(());
         };
-        self.emit_payload(stream_id, data).await?;
-        let _ = reply.send(true);
-        let finish = self
-            .streams
-            .get_mut(&stream_id)
-            .and_then(|stream| stream.http.as_mut())
-            .and_then(DeviceHttpState::take_deferred_finish);
-        if let Some(reply) = finish {
-            self.http_emit_fin(stream_id).await?;
-            let _ = reply.send(true);
+        match self.http_emit_fin(stream_id).await {
+            Ok(()) => {
+                let _ = reply.send(true);
+                Ok(())
+            }
+            Err(ClientError::QueueLimit) => {
+                match self
+                    .streams
+                    .get_mut(&stream_id)
+                    .and_then(|stream| stream.http.as_mut())
+                {
+                    Some(http) => http.hold_finish(reply),
+                    None => {
+                        let _ = reply.send(false);
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let _ = reply.send(false);
+                Err(error)
+            }
         }
-        Ok(())
     }
 
-    /// Retry every parked HTTP write; called from the actor tick.
+    /// Retry every parked HTTP write and held FIN; called from the actor
+    /// tick.
     pub(super) async fn retry_all_http_parked(&mut self) -> Result<(), ClientError> {
         let parked = self
             .streams
@@ -912,7 +1032,7 @@ impl M2Actor {
                 stream
                     .http
                     .as_ref()
-                    .is_some_and(|http| http.parked_len().is_some())
+                    .is_some_and(DeviceHttpState::awaits_retry)
             })
             .map(|(stream_id, _)| *stream_id)
             .collect::<Vec<_>>();
@@ -1471,6 +1591,260 @@ mod tests {
             assert!(outcome.invalidated, "fin_first={fin_first}");
             assert_eq!(outcome.withheld, 0, "fin_first={fin_first}");
         }
+    }
+
+    /// Task row M6-C277: an actor whose carrier refuses bulk frames (only
+    /// its reserved slots are free) and whose bounded pending-output queue
+    /// has `free_pending` slots left, with HTTP stream 1 holding `parked`
+    /// (a write refused for lack of send credit) and a FIN queued behind it.
+    struct RefusedRetry {
+        actor: M2Actor,
+        receiver: mpsc::Receiver<CarrierCommand>,
+        /// Reserved carrier slots; dropping them drains the writer.
+        held: Vec<mpsc::OwnedPermit<CarrierCommand>>,
+        write_rx: oneshot::Receiver<bool>,
+        finish_rx: oneshot::Receiver<bool>,
+        parked: Vec<u8>,
+    }
+
+    async fn refused_retry(free_pending: usize) -> RefusedRetry {
+        const CAPACITY: usize = M2_CARRIER_RESERVED_FRAMES + 4;
+        let (mut actor, _key, receiver, _control) =
+            super::super::tests::test_actor_with_carrier(CAPACITY);
+        let mut stream = http_stream(Some(state().0));
+        let long = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+            .expect("test deadline");
+        stream.auth.deadline = long;
+        stream.auth.operation_deadline = long;
+        actor.streams.insert(1, stream);
+        // 1,024 bytes of send credit: a 2,000-byte write parks for credit.
+        let parked: Vec<u8> = (0..2_000_u32).map(|byte| (byte % 251) as u8).collect();
+        let (write, mut write_rx) = oneshot::channel();
+        actor
+            .handle_http_request(HttpActorRequest::Write {
+                stream_id: 1,
+                data: parked.clone(),
+                reply: write,
+            })
+            .await
+            .expect("a write without credit parks");
+        let (finish, mut finish_rx) = oneshot::channel();
+        actor
+            .handle_http_request(HttpActorRequest::Finish {
+                stream_id: 1,
+                reply: finish,
+            })
+            .await
+            .expect("the FIN queues behind the parked write");
+        assert!(write_rx.try_recv().is_err() && finish_rx.try_recv().is_err());
+        assert_eq!(
+            actor.streams[&1].http.as_ref().unwrap().parked_len(),
+            Some(2_000)
+        );
+        // The writer has only its reserved slots left, and other streams'
+        // retained outputs leave `free_pending` pending-output slots.
+        let held = (0..CAPACITY - M2_CARRIER_RESERVED_FRAMES)
+            .map(|_| {
+                actor
+                    .active
+                    .tx
+                    .clone()
+                    .try_reserve_owned()
+                    .expect("a free carrier slot")
+            })
+            .collect::<Vec<_>>();
+        actor.config.limits.max_queue_frames = 4;
+        for _ in 0..4 - free_pending {
+            actor.pending_outputs.push_back(PendingOutput {
+                stream_id: 2,
+                kind: FrameKind::Ack,
+                payload: Vec::new(),
+                reset_reason: None,
+            });
+        }
+        // Credit arrives: the parked write now fits its stream's window.
+        actor
+            .streams
+            .get_mut(&1)
+            .unwrap()
+            .sequence
+            .apply_window_update(Direction::ConnectorToRelay, 65_536)
+            .expect("credit");
+        assert!(actor.http_write_fits(1, 2_000), "only the queues refuse it");
+        RefusedRetry {
+            actor,
+            receiver,
+            held,
+            write_rx,
+            finish_rx,
+            parked,
+        }
+    }
+
+    /// Drain the writer, run the actor tick's retries, and return stream 1's
+    /// sequenced frames as (kind, sequence, payload).
+    async fn drained_stream_frames(mut retry: RefusedRetry) -> Vec<(FrameKind, u64, Vec<u8>)> {
+        retry.held.clear();
+        retry
+            .actor
+            .flush_pending_outputs()
+            .await
+            .expect("retained outputs flush");
+        retry
+            .actor
+            .retry_all_http_parked()
+            .await
+            .expect("the tick retries what is held");
+        assert!(
+            matches!(retry.write_rx.try_recv(), Ok(true)),
+            "the parked write completes"
+        );
+        assert!(
+            matches!(retry.finish_rx.try_recv(), Ok(true)),
+            "the held FIN is released"
+        );
+        assert!(retry.actor.streams[&1].output.fin());
+        assert!(
+            !retry.actor.streams[&1]
+                .http
+                .as_ref()
+                .unwrap()
+                .awaits_retry()
+        );
+        let mut frames = Vec::new();
+        while let Ok(command) = retry.receiver.try_recv() {
+            if let CarrierCommand::Frame(frame) = command {
+                let frame = Frame::decode(&frame.bytes).expect("frame decodes");
+                if frame.stream_id == 1 {
+                    frames.push((frame.kind, frame.sequence, frame.payload));
+                }
+            }
+        }
+        frames
+    }
+
+    /// Task row M6-C277.  The retry takes the parked write out of its slot;
+    /// the carrier and the pending-output queue then both refuse it.  The
+    /// write must go back, the FIN must stay behind it, the session must
+    /// survive, and once the writer drains the bytes are sequenced exactly
+    /// once, ahead of the FIN.
+    #[tokio::test]
+    async fn m6_c277_a_refused_retry_reparks_the_write_ahead_of_its_fin() {
+        let mut retry = refused_retry(0).await;
+        for attempt in 0..2 {
+            let result = retry.actor.retry_http_parked(1).await;
+            assert!(
+                result.is_ok(),
+                "attempt {attempt}: a full output queue is backpressure, not a session fault: {result:?}"
+            );
+            let http = retry.actor.streams[&1].http.as_ref().unwrap();
+            assert_eq!(
+                http.parked_len(),
+                Some(2_000),
+                "attempt {attempt}: the refused write is parked again"
+            );
+            assert!(
+                http.writer.finish_queued(),
+                "attempt {attempt}: the FIN stays queued behind it"
+            );
+            assert!(
+                retry.write_rx.try_recv().is_err() && retry.finish_rx.try_recv().is_err(),
+                "attempt {attempt}: neither reply is answered or dropped"
+            );
+            assert!(!has_pending_output_for_stream(
+                &retry.actor.pending_outputs,
+                1
+            ));
+        }
+        assert_eq!(
+            retry.actor.streams[&1]
+                .sequence
+                .direction(Direction::ConnectorToRelay)
+                .last_emitted(),
+            0,
+            "nothing was sequenced for the refused write"
+        );
+        let parked = retry.parked.clone();
+        let frames = drained_stream_frames(retry).await;
+        assert_eq!(
+            frames,
+            vec![
+                (FrameKind::Data, 1, parked),
+                (FrameKind::Fin, 2, Vec::new())
+            ]
+        );
+    }
+
+    /// Task row M6-C277, the FIN half.  The retried write takes the last
+    /// pending-output slot, so the FIN taken after it is refused.  It must be
+    /// held again, not dropped, and follow the bytes once there is room.
+    #[tokio::test]
+    async fn m6_c277_a_fin_refused_behind_a_retried_write_is_held_and_follows_it() {
+        let mut retry = refused_retry(1).await;
+        let result = retry.actor.retry_http_parked(1).await;
+        assert!(
+            result.is_ok(),
+            "a full output queue is backpressure, not a session fault: {result:?}"
+        );
+        assert!(
+            matches!(retry.write_rx.try_recv(), Ok(true)),
+            "the write is retained for the carrier in order"
+        );
+        let http = retry.actor.streams[&1].http.as_ref().unwrap();
+        assert_eq!(http.parked_len(), None);
+        assert!(http.writer.finish_queued(), "the refused FIN is held again");
+        assert!(
+            retry.finish_rx.try_recv().is_err(),
+            "the FIN reply is neither answered nor dropped"
+        );
+        assert!(!retry.actor.streams[&1].output.fin());
+        let parked = retry.parked.clone();
+        let frames = drained_stream_frames_after_write(retry).await;
+        assert_eq!(
+            frames,
+            vec![
+                (FrameKind::Data, 1, parked),
+                (FrameKind::Fin, 2, Vec::new())
+            ]
+        );
+    }
+
+    /// As [`drained_stream_frames`], for a write already answered.
+    async fn drained_stream_frames_after_write(
+        mut retry: RefusedRetry,
+    ) -> Vec<(FrameKind, u64, Vec<u8>)> {
+        let (answered, receiver) = oneshot::channel();
+        answered.send(true).expect("receiver held");
+        retry.write_rx = receiver;
+        drained_stream_frames(retry).await
+    }
+
+    /// Task row M6-C277: a write longer than one frame whose later chunk is
+    /// refused parks only the unsequenced rest, so no byte is sent twice.
+    #[tokio::test]
+    async fn m6_c277_a_partly_retained_write_reparks_only_its_rest() {
+        let (mut actor, _key, _receiver, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_RESERVED_FRAMES);
+        actor.streams.insert(1, http_stream(Some(state().0)));
+        actor
+            .streams
+            .get_mut(&1)
+            .unwrap()
+            .sequence
+            .apply_window_update(Direction::ConnectorToRelay, 1 << 20)
+            .expect("credit");
+        actor.config.limits.max_queue_frames = 1;
+        let data: Vec<u8> = (0..MAX_PAYLOAD_LEN as u32 + 10)
+            .map(|byte| (byte % 251) as u8)
+            .collect();
+        let rest = actor
+            .emit_parked_chunks(1, data.clone())
+            .await
+            .expect("a refused chunk is not an error")
+            .expect("the second chunk is refused");
+        assert_eq!(rest, data[MAX_PAYLOAD_LEN..]);
+        assert_eq!(actor.pending_outputs.len(), 1);
+        assert_eq!(actor.pending_outputs[0].payload, data[..MAX_PAYLOAD_LEN]);
     }
 
     #[test]

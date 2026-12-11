@@ -169,6 +169,13 @@ pub(super) enum WriterEvent {
     TakeParked,
     /// The taken write was emitted: take the FIN queued behind it.
     TakeFinish,
+    /// The taken write (or its unsequenced rest) was refused by the full
+    /// output queues: park it again, ahead of a FIN still queued behind it
+    /// (task row M6-C277).
+    Repark(ParkedWrite),
+    /// The taken FIN was refused by the full output queues: hold it again
+    /// until a retry sequences it (task row M6-C277).
+    HoldFinish(oneshot::Sender<bool>),
     /// The stream was reset: give up everything held.
     Abort,
 }
@@ -207,6 +214,13 @@ impl WriterState {
             }
             (Self::FinishPending(finish), WriterEvent::TakeFinish) => {
                 (Self::Idle, WriterEffect::Finish(finish))
+            }
+            (Self::Idle, WriterEvent::Repark(write)) => (Self::Parked(write), WriterEffect::None),
+            (Self::FinishPending(finish), WriterEvent::Repark(write)) => {
+                (Self::ParkedFinishQueued(write, finish), WriterEffect::None)
+            }
+            (Self::Idle, WriterEvent::HoldFinish(finish)) => {
+                (Self::FinishPending(finish), WriterEffect::None)
             }
             (from, WriterEvent::Abort) => {
                 let (write, finish) = match from {
@@ -370,21 +384,27 @@ mod tests {
         }
     }
 
-    /// 0 park, 1 queue finish, 2 take parked, 3 take finish, 4 abort.
+    /// 0 park, 1 queue finish, 2 take parked, 3 take finish, 4 abort,
+    /// 5 repark, 6 hold finish.
     fn event(kind: u8) -> WriterEvent {
         match kind {
             0 => WriterEvent::Park(write(5).0),
             1 => WriterEvent::QueueFinish(oneshot::channel().0),
             2 => WriterEvent::TakeParked,
             3 => WriterEvent::TakeFinish,
-            _ => WriterEvent::Abort,
+            4 => WriterEvent::Abort,
+            5 => WriterEvent::Repark(write(5).0),
+            _ => WriterEvent::HoldFinish(oneshot::channel().0),
         }
     }
 
     #[test]
     fn writer_transition_table_is_exact() {
         // (from, event) -> to; every pair not listed is refused.
-        let legal: [(u8, u8, u8); 10] = [
+        let legal: [(u8, u8, u8); 13] = [
+            (0, 5, 1),
+            (3, 5, 2),
+            (0, 6, 3),
             (0, 0, 1),
             (1, 1, 2),
             (2, 1, 2),
@@ -397,7 +417,7 @@ mod tests {
             (3, 4, 0),
         ];
         for from in 0..4 {
-            for event_kind in 0..5 {
+            for event_kind in 0..7 {
                 let mut state = writer(from);
                 let result = state.transition(event(event_kind));
                 match legal.iter().find(|(legal_from, legal_event, _)| {
