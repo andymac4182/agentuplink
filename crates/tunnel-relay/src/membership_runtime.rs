@@ -1538,6 +1538,9 @@ struct PublishedState {
     readiness: MembershipReadiness,
     generation: u64,
     evidence: VerifiedEvidence,
+    /// The version fences in force: the verifier's, raised to whatever the
+    /// durable store already holds beyond them (M6-C276).
+    version_fences: MembershipVersionState,
     /// The monotonic deadline of every active admission.
     active_peer_deadlines: Vec<Instant>,
     own_key_missing_passes: u32,
@@ -1637,6 +1640,26 @@ fn readiness_after_trust_expiry(current: &MembershipReadiness) -> MembershipRead
         ) => MembershipUnreadyReason::CheckpointExpired,
     };
     MembershipReadiness::Unready(reason)
+}
+
+/// The verifier's version fences, each raised to the durable store's where
+/// the store holds a higher one.  Never lower than either.
+fn fences_in_force(
+    mut fences: MembershipVersionState,
+    persisted: Option<&MembershipVersionState>,
+) -> MembershipVersionState {
+    let Some(persisted) = persisted else {
+        return fences;
+    };
+    fences.checkpoint_version = fences.checkpoint_version.max(persisted.checkpoint_version);
+    for (node_id, version) in &persisted.node_versions {
+        let fence = fences
+            .node_versions
+            .entry(node_id.clone())
+            .or_insert(*version);
+        *fence = (*fence).max(*version);
+    }
+    fences
 }
 
 /// The transport's identity installation, type-erased for the owner's
@@ -1860,6 +1883,7 @@ impl MembershipRuntime {
         // task, so the two never disagree.
         let initial = PublishedState {
             owner: MembershipOwnerState::Live,
+            version_fences: verifier.version_state(),
             verifier: Arc::new(verifier),
             readiness: MembershipReadiness::Starting,
             generation: 0,
@@ -2172,7 +2196,7 @@ impl MembershipRuntime {
     /// persistence.  Restoring these fences never accepts record bytes.
     #[must_use]
     pub fn version_state(&self) -> MembershipVersionState {
-        self.published().verifier.version_state()
+        self.published().version_fences.clone()
     }
 
     pub async fn restore_version_state(
@@ -3220,29 +3244,57 @@ impl MembershipOwner {
 
     fn on_stage(&mut self, output: StageOutput) {
         match output {
-            StageOutput::Fetched(shared, Ok(fetched)) => {
-                // The candidate is a copy of the live verifier as it is when
-                // the checkpoint arrives.
-                let candidate = MembershipVerifier::clone(&self.state.verifier);
-                let last_persisted = self.state.last_persisted_version_state.clone();
-                if let Some(pass) = self.pass.as_mut() {
-                    pass.stage = PassStage::Verifying(Box::pin(shared.verify_stage(
-                        fetched,
-                        candidate,
-                        last_persisted,
-                    )));
+            StageOutput::Fetched(shared, Ok(fetched)) => match self.candidate_verifier() {
+                Ok(candidate) => {
+                    let last_persisted = self.state.last_persisted_version_state.clone();
+                    if let Some(pass) = self.pass.as_mut() {
+                        pass.stage = PassStage::Verifying(Box::pin(shared.verify_stage(
+                            fetched,
+                            candidate,
+                            last_persisted,
+                        )));
+                    }
                 }
-            }
-            StageOutput::Fetched(_, Err(error)) => self.conclude_pass(PassOutput {
-                conclusion: PassConclusion::Failed(error),
-                notes: PassNotes {
-                    last_persisted: self.state.last_persisted_version_state.clone(),
-                    local_gap: None,
-                    publisher_outage: false,
-                },
-            }),
+                // The durable fences could not be applied to the candidate:
+                // nothing is verified below them, so the pass fails closed.
+                Err(error) => self.fail_pass(MembershipRuntimeError::Membership(error)),
+            },
+            StageOutput::Fetched(_, Err(error)) => self.fail_pass(error),
             StageOutput::Concluded(output) => self.conclude_pass(output),
         }
+    }
+
+    /// The verifier a pass verifies against: a copy of the live verifier as
+    /// it is when the checkpoint arrives, with every fence raised to what the
+    /// durable store already holds.
+    ///
+    /// The two differ after a pass that wrote a fence and then failed before
+    /// it had a candidate to install -- a catalog read failure or a later
+    /// failed write, after the checkpoint fence was persisted (M6-C276).
+    /// That pass's verifier is dropped, and the live one keeps the evidence
+    /// its admissions rest on, so it is not replaced.  Verifying the next
+    /// pass against it alone would accept a checkpoint or record at or below
+    /// a version the store has already fenced -- which a restarted process,
+    /// starting from the store, refuses -- and report a lower one as a failed
+    /// write.  Raising a fence here never lowers one and accepts no bytes.
+    fn candidate_verifier(&self) -> Result<MembershipVerifier, MembershipError> {
+        let mut candidate = MembershipVerifier::clone(&self.state.verifier);
+        if let Some(persisted) = self.state.last_persisted_version_state.clone() {
+            candidate.restore_version_state(persisted)?;
+        }
+        Ok(candidate)
+    }
+
+    /// Conclude the pass in flight as failed before it had a candidate.
+    fn fail_pass(&mut self, error: MembershipRuntimeError) {
+        self.conclude_pass(PassOutput {
+            conclusion: PassConclusion::Failed(error),
+            notes: PassNotes {
+                last_persisted: self.state.last_persisted_version_state.clone(),
+                local_gap: None,
+                publisher_outage: false,
+            },
+        });
     }
 
     /// Install what the pass concluded, count it, publish, dispatch its
@@ -3393,6 +3445,10 @@ impl RuntimeState {
             readiness: self.readiness.clone(),
             generation: self.generation,
             evidence: self.evidence,
+            version_fences: fences_in_force(
+                self.verifier.version_state(),
+                self.last_persisted_version_state.as_ref(),
+            ),
             active_peer_deadlines: self
                 .active_peers
                 .values()
@@ -5073,6 +5129,63 @@ mod tests {
         let mut control = MembershipOwner::new(&control_runtime.shared);
         control.conclude_pass(ready_conclusion(&control));
         assert_eq!(latched(&control_runtime), MembershipReadiness::Ready);
+    }
+
+    /// M6-C276 (2): a pass that persisted a fence and then failed before it
+    /// had a candidate leaves the live verifier below the durable store.  The
+    /// fences in force, and the verifier the next pass verifies against, must
+    /// not be below the store.
+    #[tokio::test]
+    async fn a_failed_pass_never_leaves_the_fences_below_the_durable_store() {
+        let runtime = dispatcher_test_runtime();
+        let mut owner = MembershipOwner::new(&runtime.shared);
+        assert_eq!(runtime.version_state().checkpoint_version, None);
+
+        let mut persisted = runtime.version_state();
+        persisted.checkpoint_version = Some(7);
+        persisted.node_versions.insert("relay-b".to_owned(), 4);
+        owner.conclude_pass(PassOutput {
+            conclusion: PassConclusion::Failed(MembershipRuntimeError::Source(
+                MembershipSourceError::Catalog,
+            )),
+            notes: PassNotes {
+                last_persisted: Some(persisted.clone()),
+                local_gap: None,
+                publisher_outage: false,
+            },
+        });
+        assert_eq!(
+            latched(&runtime),
+            MembershipReadiness::Unready(MembershipUnreadyReason::CatalogUnavailable)
+        );
+        assert_eq!(
+            runtime.version_state(),
+            persisted,
+            "the fences in force are below what the failed pass persisted"
+        );
+        assert_eq!(
+            owner
+                .candidate_verifier()
+                .expect("the durable fences apply")
+                .version_state(),
+            persisted,
+            "the next pass would verify below what the failed pass persisted"
+        );
+        // The live verifier keeps its evidence: only the fences move.
+        assert_eq!(
+            owner.state.verifier.version_state().checkpoint_version,
+            None
+        );
+
+        // A fence is the higher of the two, in both directions.
+        let mut higher = persisted.clone();
+        higher.checkpoint_version = Some(9);
+        higher.node_versions.insert("relay-b".to_owned(), 2);
+        higher.node_versions.insert("relay-c".to_owned(), 1);
+        let merged = fences_in_force(higher, Some(&persisted));
+        assert_eq!(merged.checkpoint_version, Some(9));
+        assert_eq!(merged.node_versions.get("relay-b"), Some(&4));
+        assert_eq!(merged.node_versions.get("relay-c"), Some(&1));
     }
 
     /// A fence restored while a pass is in flight is applied after the pass
