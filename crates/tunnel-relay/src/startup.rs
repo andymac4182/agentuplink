@@ -28,6 +28,7 @@ use crate::{
     MembershipUnreadyReason, MembershipVersionStateIdentity, MembershipVersionStateStore,
     PeerListenerConfig, PeerListenerState, PeerReadiness, PeerRouteTarget, PeerRuntime,
     RelayBeaconTiming, RelayLiveness, RelayOptions, RunningRelay, ServeConfig,
+    membership_runtime::PeerInvalidationCallback,
     peer_rekey::{PeerRekey, PeerRekeyConfig},
     redis_connection::{self, RedisConnectionError, RedisConnectionStage, RedisTlsMaterialPaths},
     routing::{OwnerRouter, RelayIdentity},
@@ -378,15 +379,8 @@ pub async fn start_cluster(
     // stream handles same-pin record/deadline changes.  Do not clear the
     // entire readiness route set for one peer: unrelated owner routes remain
     // usable and every new request still performs its exact binding check.
-    let pin_membership = Arc::clone(&membership);
-    let pin_updates = pins.clone();
     membership
-        .set_invalidation_callback(Some(Arc::new(move |_identity, _reason| {
-            if let Err(error) = publish_membership_pins(&pin_membership, &pin_updates) {
-                tracing::warn!(?error, "membership pin publication failed closed");
-                let _ = pin_updates.replace(std::iter::empty::<SpkiSha256>());
-            }
-        })))
+        .set_invalidation_callback(Some(membership_pin_callback(&membership, pins.clone())))
         .await;
     let peer_listener = PeerListenerConfig {
         endpoint: peer_server_endpoint,
@@ -546,6 +540,32 @@ fn membership_shutdown_code(error: &MembershipRuntimeError) -> &'static str {
         MembershipRuntimeError::Cancelled => "cancelled",
         MembershipRuntimeError::Join => "join",
     }
+}
+
+/// The invalidation callback that republishes the pin set from `membership`.
+///
+/// It holds the runtime weakly.  The runtime's owning task keeps the callback
+/// for as long as any runtime handle exists, so a callback holding the
+/// runtime strongly kept that handle -- and with it the owning task, its
+/// command channel and the durable version store with its lock -- alive
+/// after every other handle was dropped (M6-C276).  A callback that outlives
+/// the runtime has no membership left to publish from and withdraws every
+/// pin, which is the fail-closed answer.
+fn membership_pin_callback(
+    membership: &Arc<MembershipRuntime>,
+    pins: SharedPeerPins,
+) -> PeerInvalidationCallback {
+    let membership = Arc::downgrade(membership);
+    Arc::new(move |_identity, _reason| {
+        let published = match membership.upgrade() {
+            Some(membership) => publish_membership_pins(&membership, &pins),
+            None => Err("membership runtime is gone".into()),
+        };
+        if let Err(error) = published {
+            tracing::warn!(?error, "membership pin publication failed closed");
+            let _ = pins.replace(std::iter::empty::<SpkiSha256>());
+        }
+    })
 }
 
 /// Reconcile the transport's dynamic pins from verifier-filtered current
@@ -792,4 +812,91 @@ pub fn parse_jwks(bytes: &[u8]) -> Result<Vec<ApprovedJwk>, StartupError> {
         return Err("OIDC JWKS contains no approved keys".into());
     }
     Ok(approved)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Weak;
+
+    use tunnel_cluster::membership::PrivateEndpointPolicy;
+
+    use super::*;
+    use crate::membership_runtime::{
+        CheckpointAuthority, CheckpointAuthorityError, CheckpointRequest, CheckpointResponse,
+        MembershipFuture, PeerIdentity, PeerInvalidationReason, StaticMembershipSource,
+    };
+
+    struct RefusingAuthority;
+
+    impl CheckpointAuthority for RefusingAuthority {
+        fn fetch_checkpoint<'a>(
+            &'a self,
+            _request: CheckpointRequest,
+        ) -> MembershipFuture<'a, Result<CheckpointResponse, CheckpointAuthorityError>> {
+            Box::pin(async { Err(CheckpointAuthorityError::Cancelled) })
+        }
+    }
+
+    fn synthetic_runtime() -> Arc<MembershipRuntime> {
+        let config = MembershipRuntimeConfig::new(
+            "callback-deployment",
+            "callback-incarnation",
+            "relay-a",
+            "boot-a",
+            PrivateEndpointPolicy::private_ip_only(),
+            Duration::from_secs(60),
+            Duration::from_secs(20),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+        )
+        .expect("synthetic runtime config");
+        MembershipRuntime::with_source(
+            Arc::new(StaticMembershipSource::new(Vec::new()).expect("empty source")),
+            Arc::new(RefusingAuthority),
+            config,
+            [TrustedPublisherKey::new("callback-publisher", [0x11; 32]).expect("publisher")],
+        )
+        .expect("synthetic runtime")
+    }
+
+    /// M6-C276 (3): the pin callback is held by the runtime's owning task for
+    /// as long as a runtime handle exists, so it must not be one itself.
+    #[tokio::test]
+    async fn the_pin_callback_does_not_keep_the_membership_runtime_alive() {
+        let runtime = synthetic_runtime();
+        let observer: Weak<MembershipRuntime> = Arc::downgrade(&runtime);
+        // The only copy of the callback is the one the owning task holds.
+        runtime
+            .set_invalidation_callback(Some(membership_pin_callback(
+                &runtime,
+                SharedPeerPins::empty(),
+            )))
+            .await;
+        // Control: the runtime is alive while this test holds it.
+        assert!(observer.upgrade().is_some());
+
+        drop(runtime);
+        assert!(
+            observer.upgrade().is_none(),
+            "the installed pin callback kept the membership runtime alive after its last handle was dropped"
+        );
+    }
+
+    /// A callback that outlives its runtime withdraws every pin.
+    #[tokio::test]
+    async fn the_pin_callback_withdraws_every_pin_once_the_runtime_is_gone() {
+        let runtime = synthetic_runtime();
+        let pins = SharedPeerPins::empty();
+        let callback = membership_pin_callback(&runtime, pins.clone());
+        drop(runtime);
+        pins.replace([SpkiSha256::from_bytes([0x22; 32])])
+            .expect("one synthetic pin");
+        assert!(!pins.snapshot().is_empty());
+        callback(
+            PeerIdentity::new("relay-b", "boot-b", "synthetic-spki"),
+            PeerInvalidationReason::MembershipChanged,
+        );
+        assert!(pins.snapshot().is_empty());
+    }
 }
