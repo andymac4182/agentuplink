@@ -3887,9 +3887,15 @@ type PendingConsumerRecord = (Vec<u8>, oneshot::Sender<Result<Vec<u8>, EchoOutco
 /// * `attempt_deadline_ms` follows the control journal, which a recovery
 ///   begin or retry replaces only when a journal for the episode deadline
 ///   can be built.
-/// * `pending_ticket` is the catalog issue in flight.  Its result or a
-///   recovery begin clears it; an abort does not, so it can outlive the
-///   attempt it was reserved for, and no rotation starts while it lasts.
+/// * `pending_ticket` is the catalog issue in flight.  While it names the
+///   current `Preparing` attempt, that attempt is unpublished: its
+///   `ROTATE_PREPARE` has not been queued and the connector has never heard
+///   of it.  Its result, a recovery begin or the local retirement of the
+///   unpublished attempt at its handshake deadline clears it
+///   (`retire_unpublished_attempt`: no `ROTATE_ABORT`, no wait for
+///   `ROTATE_ABORTED`).  A result that returns for an attempt that is no
+///   longer waiting for a candidate is discarded by `finish_catalog_ticket`
+///   (M6-C275).
 /// * `candidate`, the bounded temporary third socket, attaches in
 ///   `Preparing` (rotation) or `Recovering` (recovery), is held through
 ///   `Quiescing`, `Draining`, `Committing` and `Aborting`, and leaves by
@@ -10834,11 +10840,52 @@ impl RelayActor {
             .filter(|pending| &pending.attempt == attempt)
             .cloned()
         else {
-            // A recovery transition clears the pending catalog operation. A
-            // late result belongs to that canceled attempt and must not
-            // close or mutate the fresh recovery episode.
+            // A recovery transition or a completed abort clears the pending
+            // catalog operation. A late result belongs to that canceled
+            // attempt and must not close or mutate the fresh recovery
+            // episode or the session that returned to `Active`.
+            tracing::debug!(
+                device_id = %key.device_id,
+                session_id = %key.session_id,
+                epoch = key.epoch,
+                stage = "rotation_ticket_result_ignored",
+                cause = "attempt_ended",
+            );
             return;
         };
+        // M6-C275: the attempt can be aborted (handshake deadline, connector
+        // report) while its ticket is still being issued.  The reservation is
+        // then for an attempt that no longer admits a candidate: publishing
+        // its PREPARE after the ROTATE_ABORT, or closing the session over a
+        // ticket nobody will redeem, would both be wrong.  The issued catalog
+        // record is never published and lapses at its own expiry.
+        let awaited_phase = match pending.purpose {
+            DataAttachmentPurpose::Recovery { .. } => RotationPhase::Recovering,
+            _ => RotationPhase::Preparing,
+        };
+        let awaited = self
+            .session_for(key)
+            .and_then(|session| session.rotation.as_ref())
+            .is_some_and(|rotation| {
+                rotation.attempt.as_ref() == Some(attempt)
+                    && rotation.state.phase() == awaited_phase
+            });
+        if !awaited {
+            if let Some(rotation) = self
+                .session_mut(key)
+                .and_then(|session| session.rotation.as_mut())
+            {
+                rotation.pending_ticket = None;
+            }
+            tracing::debug!(
+                device_id = %key.device_id,
+                session_id = %key.session_id,
+                epoch = key.epoch,
+                stage = "rotation_ticket_result_ignored",
+                cause = "attempt_not_preparing",
+            );
+            return;
+        }
         let ticket = match result {
             Ok(ticket) => ticket,
             Err(_) => {
@@ -13032,12 +13079,90 @@ impl RelayActor {
     /// the production caller, the maintenance tick through
     /// [`Self::poll_recovery_and_rotation_deadline_at`], always passes the
     /// real sample.
+    /// Whether `rotation`'s current attempt is one the connector has never
+    /// been told about: a scheduled attempt still `Preparing` whose catalog
+    /// ticket is being issued, so its `ROTATE_PREPARE` has not been queued.
+    /// (A local-profile attempt queues its PREPARE when it starts, and the
+    /// catalog result clears the reservation in the turn it queues one.)
+    fn rotation_attempt_is_unpublished(rotation: &RotationRuntime) -> bool {
+        rotation.state.phase() == RotationPhase::Preparing
+            && rotation.recovery.is_none()
+            && rotation.candidate.is_none()
+            && rotation.prepare_message_id.is_empty()
+            && rotation.attempt.as_ref().is_some_and(|attempt| {
+                rotation
+                    .pending_ticket
+                    .as_ref()
+                    .is_some_and(|pending| &pending.attempt == attempt)
+            })
+    }
+
+    /// Retire an unpublished attempt locally (M6-C275).
+    ///
+    /// The connector has never heard of the attempt, so it is not aborted:
+    /// no `ROTATE_ABORT` is sent (a connector treats one for an attempt it
+    /// was never sent as a protocol error and ends the session) and no
+    /// `ROTATE_ABORTED` is awaited.  The reservation and the pending ticket
+    /// are released and the session is `Active` again.  The ticket result
+    /// that returns later names an attempt that has ended and is ignored by
+    /// `finish_catalog_ticket`.  No tombstone is kept: no control message
+    /// can name an attempt that was never on the wire.
+    ///
+    /// The next rotation follows the rule of every ended attempt
+    /// (`finish_rotation_abort_if_ready`, COMPLETE): the rotation interval
+    /// starts afresh now.
+    ///
+    /// Returns whether an attempt was retired.  An attempt whose PREPARE was
+    /// queued or sent is left alone and keeps the bilateral exchange.
+    fn retire_unpublished_attempt(
+        session: &mut DeviceSession,
+        rotation: &mut RotationRuntime,
+        now_ms: u64,
+    ) -> bool {
+        if !Self::rotation_attempt_is_unpublished(rotation) {
+            return false;
+        }
+        let Some(attempt) = rotation.attempt.clone() else {
+            return false;
+        };
+        if rotation.state.retire_unpublished(&attempt, now_ms).is_err() {
+            return false;
+        }
+        rotation.pending_ticket = None;
+        rotation.attempt = None;
+        rotation.attempt_deadline_ms = None;
+        rotation.snapshot_id.clear();
+        rotation.prepare_message_id.clear();
+        rotation.last_message_id.clear();
+        rotation.abort.reset();
+        rotation.peer_message_id.clear();
+        Self::clear_phase_message_ids(rotation);
+        rotation.fences.clear();
+        rotation.barrier_rx = None;
+        session.last_rotation = Instant::now();
+        true
+    }
+
     fn poll_rotation_deadline_at(&mut self, key: &SessionKey, now_ms: u64) -> bool {
         let mut send_abort = false;
         let mut expired = false;
         let mut force_retirement = false;
         let mut deadline_event = None;
-        let result = self.with_rotation_mut(key, |_session, rotation| {
+        let mut retired_unpublished = false;
+        let result = self.with_rotation_mut(key, |session, rotation| {
+            // M6-C275: an attempt whose ticket is still being issued has
+            // never been published.  At its handshake deadline (or any later
+            // one) it is retired here, before the deadline rules for an
+            // attempt the connector knows about are consulted.
+            if rotation
+                .state
+                .handshake_deadline_ms()
+                .is_some_and(|handshake_deadline_ms| now_ms >= handshake_deadline_ms)
+                && Self::retire_unpublished_attempt(session, rotation, now_ms)
+            {
+                retired_unpublished = true;
+                return Ok::<(), tunnel_protocol::rotation::RotationError>(());
+            }
             let Some(deadline_ms) = rotation.state.status().deadline_ms else {
                 return Ok::<(), tunnel_protocol::rotation::RotationError>(());
             };
@@ -13067,6 +13192,15 @@ impl RelayActor {
             Ok::<(), tunnel_protocol::rotation::RotationError>(())
         });
         if result.is_err() {
+            return false;
+        }
+        if retired_unpublished {
+            tracing::info!(
+                device_id = %key.device_id,
+                session_id = %key.session_id,
+                epoch = key.epoch,
+                phase = "rotation_unpublished_attempt_retired",
+            );
             return false;
         }
         if force_retirement {
@@ -13214,6 +13348,7 @@ impl RelayActor {
                     recovering: rotation.recovery.is_some(),
                     candidate_attached: rotation.candidate.is_some(),
                     abort_sent: rotation.abort.is_sent(),
+                    prepare_published: !Self::rotation_attempt_is_unpublished(rotation),
                 },
                 &report.attempt,
             );
@@ -13385,6 +13520,10 @@ impl RelayActor {
             rotation.candidate = None;
             rotation.attempt = None;
             rotation.attempt_deadline_ms = None;
+            // A catalog ticket still being issued for the aborted attempt
+            // must not outlive it: no rotation starts while one is pending,
+            // and its late result is ignored (M6-C275).
+            rotation.pending_ticket = None;
             rotation.snapshot_id.clear();
             rotation.prepare_message_id.clear();
             rotation.last_message_id = response.message_id().to_owned();
@@ -30610,10 +30749,10 @@ mod stream_identity_tests {
         actor_with_a_preparing_rotation_within(session, handshake_ms, 2_000).await
     }
 
-    /// [`actor_with_a_preparing_rotation`] with the attempt's overlap window
-    /// chosen by the test: the attempt's absolute deadline, the one the pure
-    /// machine refuses work after, is `overlap_ms` after the start.
-    pub(super) async fn actor_with_a_preparing_rotation_within(
+    /// A session whose rotation is due and not yet started, on the policy
+    /// `actor_with_a_preparing_rotation_within` describes.  The caller
+    /// starts the rotation, so it can choose the local or the catalog path.
+    pub(super) async fn actor_with_a_rotation_due(
         session: &str,
         handshake_ms: u64,
         overlap_ms: u64,
@@ -30622,7 +30761,6 @@ mod stream_identity_tests {
         ControlRegistration,
         SessionKey,
         mpsc::Receiver<DataOutbound>,
-        std::time::Instant,
     ) {
         let now_ms = super::monotonic_millis();
         let (fixture, device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
@@ -30660,6 +30798,25 @@ mod stream_identity_tests {
         let budget = QueueBudget::new(actor.options.limits.max_queue_bytes);
         let data_rx =
             install_rotation_due_session(&mut actor, &key, rotation, &old_connection_id, budget);
+        (actor, registration, key, data_rx)
+    }
+
+    /// [`actor_with_a_preparing_rotation`] with the attempt's overlap window
+    /// chosen by the test: the attempt's absolute deadline, the one the pure
+    /// machine refuses work after, is `overlap_ms` after the start.
+    pub(super) async fn actor_with_a_preparing_rotation_within(
+        session: &str,
+        handshake_ms: u64,
+        overlap_ms: u64,
+    ) -> (
+        RelayActor,
+        ControlRegistration,
+        SessionKey,
+        mpsc::Receiver<DataOutbound>,
+        std::time::Instant,
+    ) {
+        let (mut actor, registration, key, data_rx) =
+            actor_with_a_rotation_due(session, handshake_ms, overlap_ms).await;
 
         // Started as the policy timer starts it, without the rest of a
         // maintenance tick (whose identity recheck has no catalog here).
@@ -31715,6 +31872,10 @@ mod rotation_freeze_tests;
 #[cfg(test)]
 #[path = "actor_candidate_failure_tests.rs"]
 mod candidate_failure_tests;
+
+#[cfg(test)]
+#[path = "actor_ticket_abort_tests.rs"]
+mod ticket_abort_tests;
 
 #[cfg(test)]
 #[path = "actor_late_frame_tests.rs"]

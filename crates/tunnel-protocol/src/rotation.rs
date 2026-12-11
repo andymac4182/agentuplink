@@ -1327,6 +1327,42 @@ impl RotationState {
         Ok(())
     }
 
+    /// Retire a `Preparing` attempt that was never published to the peer.
+    ///
+    /// The coordinator reserves an attempt before it can send
+    /// `ROTATE_PREPARE` (its attachment ticket is issued first).  Until that
+    /// message is queued the peer has never heard of the attempt and holds
+    /// no candidate for it, so there is nothing to abort bilaterally: no
+    /// `ROTATE_ABORT` is sent and no closure evidence is recorded for either
+    /// side.  The reservation is simply released.  The generation and the
+    /// connection identifier stay consumed, exactly as after an abort.
+    ///
+    /// Only the caller knows whether `ROTATE_PREPARE` left; it must not call
+    /// this for an attempt whose `ROTATE_PREPARE` was queued or sent.  The
+    /// machine refuses what it can see: any phase but `Preparing`, another
+    /// attempt, and an attempt whose candidate is already ready.  No deadline
+    /// is checked, because no peer state depends on this attempt.
+    pub fn retire_unpublished(
+        &mut self,
+        identity: &RotationAttemptIdentity,
+        now_ms: RotationTime,
+    ) -> Result<(), RotationError> {
+        self.observe_time(now_ms)?;
+        self.ensure_attempt(identity, RotationPhase::Preparing)?;
+        let attempt = self.attempt.as_ref().expect("phase checked above");
+        if attempt.progress.candidate_ready() {
+            return Err(RotationError::AttemptMismatch);
+        }
+        let new_connection_id = attempt.identity.new_connection_id.clone();
+        self.allocated_connections.remove(&new_connection_id);
+        self.attempt = None;
+        self.phase = RotationPhase::Active;
+        self.recovery_episode_deadline = None;
+        self.recovery_attempts = 0;
+        self.assert_socket_bound();
+        Ok(())
+    }
+
     /// Record one side's candidate close evidence during a known abort.  Both
     /// sides must release the candidate before old writers resume.
     pub fn candidate_closed(
@@ -2702,6 +2738,65 @@ mod tests {
             machine.prepare(identity, 5),
             Err(RotationError::GenerationNotMonotonic { .. })
         ));
+    }
+
+    /// M6-C275: an attempt the peer never heard of is released without the
+    /// bilateral abort.  Its generation and connection identifier stay
+    /// consumed, and the machine prepares again at once.
+    #[test]
+    fn an_unpublished_attempt_is_retired_without_the_bilateral_abort() {
+        let mut machine = state();
+        let identity = attempt(4);
+        machine.prepare(identity.clone(), 0).expect("prepare");
+        assert!(matches!(
+            machine.retire_unpublished(&attempt(5), 1),
+            Err(RotationError::AttemptMismatch)
+        ));
+        // Past both of its deadlines: nothing at the peer depends on it.
+        machine
+            .retire_unpublished(&identity, 1_000_000)
+            .expect("retire the unpublished attempt");
+        assert_eq!(machine.phase(), RotationPhase::Active);
+        let status = machine.status();
+        assert!(status.attempt.is_none());
+        assert_eq!(status.socket_count, 2, "control and the old data socket");
+        assert_eq!(machine.generation_high_watermark(), 4);
+        assert!(matches!(
+            machine.prepare(identity.clone(), 1_000_001),
+            Err(RotationError::GenerationNotMonotonic { .. })
+        ));
+        machine
+            .prepare(attempt(5), 1_000_002)
+            .expect("the next attempt prepares");
+        assert!(matches!(
+            machine.retire_unpublished(&identity, 1_000_003),
+            Err(RotationError::AttemptMismatch)
+        ));
+    }
+
+    /// Only a `Preparing` attempt with no ready candidate can be retired
+    /// this way; everything later keeps the coordinated abort.
+    #[test]
+    fn a_ready_or_aborting_attempt_is_not_retired_as_unpublished() {
+        let mut ready = state();
+        let identity = attempt(4);
+        ready.prepare(identity.clone(), 0).expect("prepare");
+        ready
+            .candidate_ready(&identity, 1)
+            .expect("candidate ready");
+        assert!(ready.retire_unpublished(&identity, 2).is_err());
+        assert_eq!(ready.phase(), RotationPhase::Preparing);
+
+        let mut aborting = state();
+        aborting.prepare(identity.clone(), 0).expect("prepare");
+        aborting
+            .abort(&identity, 1, RecoveryReason::CandidateTransportLost)
+            .expect("abort");
+        assert!(matches!(
+            aborting.retire_unpublished(&identity, 2),
+            Err(RotationError::InvalidPhase { .. })
+        ));
+        assert_eq!(aborting.phase(), RotationPhase::Aborting);
     }
 
     #[test]

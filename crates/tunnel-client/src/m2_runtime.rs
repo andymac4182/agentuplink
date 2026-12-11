@@ -21135,6 +21135,54 @@ mod tests {
         assert_eq!(aborted.closed_connection_id, candidate_key.connection_id);
     }
 
+    /// Task row M6-C275: a `ROTATE_ABORT` for an attempt this connector was
+    /// never sent a `ROTATE_PREPARE` for is a protocol error.  The rotation
+    /// journal refuses it before `handle_rotate_abort` runs, because it binds
+    /// no attempt this connector holds, and `handle_control` returns the error
+    /// to its caller.  An owner must therefore not send one for an attempt it
+    /// has not published.
+    #[tokio::test]
+    async fn an_abort_for_an_attempt_never_prepared_is_a_protocol_error() {
+        let (mut actor, active_key, _active_receiver, mut control_receiver) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        let unpublished = RotationAttemptIdentity::new(
+            "session",
+            1,
+            "owner",
+            "rotation-never-prepared",
+            active_key.generation,
+            active_key.generation + 1,
+            active_key.connection_id.clone(),
+            "candidate-never-prepared",
+        );
+        let refused = actor
+            .handle_control(ControlMessage::RotateAbort(RotateAbort {
+                message_id: "abort".to_owned(),
+                reply_to: String::new(),
+                attempt: unpublished,
+                reason: "candidate handshake timeout".to_owned(),
+                remaining_ms: 5_000,
+            }))
+            .await
+            .expect_err("an ABORT for an unknown attempt must not be accepted");
+        assert!(
+            matches!(
+                &refused,
+                ClientError::Protocol(detail)
+                    if detail == "rotation message does not bind the active attempt"
+            ),
+            "{refused}"
+        );
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        assert!(
+            drain_control_messages(&mut control_receiver)
+                .iter()
+                .all(|message| !matches!(message, ControlMessage::RotateAborted(_))),
+            "no ROTATE_ABORTED answers it"
+        );
+    }
+
     /// Task row M2-07, review: a crossed QUIESCE never replaces the owner's
     /// decision.  If ROTATE_ABORT never arrives, the overlap deadline moves
     /// the attempt to `Recovering` and the session fails with the bounded,
