@@ -61,7 +61,13 @@
 //! on Unix, Electron's process group is empty.  A Windows process has no
 //! process group, so there the third part does not exist and the first two
 //! stand alone; the listing comes from `ps` on Unix and from
-//! `Get-CimInstance Win32_Process` on Windows.  On failure the run is ended
+//! `Get-CimInstance Win32_Process` on Windows.  A Windows parent link is
+//! followed only to a child created no earlier than that parent: Windows
+//! leaves a dead parent's id in an orphan's row and reuses the id, so an
+//! older orphan of something else (a compiler's telemetry process, once, in
+//! the hosted job) would otherwise be taken for Electron's.  The listing's
+//! parser and the descendant computation have their own cases at the end of
+//! this file, which need no Electron and are not ignored.  On failure the run is ended
 //! by a kill of the process group on Unix, and on Windows by
 //! `taskkill /T /F` on the main process and then on whatever still carries
 //! the user-data directory.
@@ -353,48 +359,90 @@ impl Deployment {
 struct Listed {
     pid: u32,
     parent: u32,
+    /// When the process was created, where the listing says: on Windows the
+    /// `Win32_Process.CreationDate` as a file time (100 ns ticks).  `None`
+    /// on Unix, whose listing does not carry it (see [`may_be_parent`]).
+    created: Option<u64>,
     command: String,
 }
 
-/// `pid parent command-line`, one process a line.
+/// What a listing's lines carry between the parent id and the command line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListingColumns {
+    /// `pid parent command-line`: `ps` on Unix.
+    PidParentCommand,
+    /// `pid parent created command-line`, `created` a file time or `-`
+    /// where Windows gives none: [`WINDOWS_PROCESS_LIST`].
+    PidParentCreatedCommand,
+}
+
+/// `pid parent created command-line`, one process a line.  `created` is the
+/// creation time as a file time, or `-` for the few system processes that
+/// have none.
 #[cfg(windows)]
-const WINDOWS_PROCESS_LIST: &str = "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, $_.CommandLine }";
+const WINDOWS_PROCESS_LIST: &str = "Get-CimInstance Win32_Process | ForEach-Object { $created = if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { '-' }; '{0} {1} {2} {3}' -f $_.ProcessId, $_.ParentProcessId, $created, $_.CommandLine }";
+
+/// The rows of a listing's text.  A line that does not begin with two
+/// process ids is not a row.
+fn parse_listing(text: &str, columns: ListingColumns) -> Vec<Listed> {
+    fn word(rest: &str) -> (&str, &str) {
+        let rest = rest.trim_start();
+        rest.split_once(char::is_whitespace).unwrap_or((rest, ""))
+    }
+    text.lines()
+        .filter_map(|line| {
+            let (pid, rest) = word(line);
+            let (parent, rest) = word(rest);
+            let (created, command) = match columns {
+                ListingColumns::PidParentCommand => (None, rest),
+                ListingColumns::PidParentCreatedCommand => {
+                    let (created, rest) = word(rest);
+                    // A word that is no time leaves the row in the table,
+                    // without one: a row is never dropped for its time.
+                    (created.parse().ok(), rest)
+                }
+            };
+            Some(Listed {
+                pid: pid.parse().ok()?,
+                parent: parent.parse().ok()?,
+                created,
+                command: command.trim().to_owned(),
+            })
+        })
+        .collect()
+}
 
 /// Every process, or `None` when the listing could not be made.
 fn try_process_table() -> Option<Vec<Listed>> {
     #[cfg(unix)]
-    let output = std::process::Command::new("ps")
-        .args(["-axww", "-o", "pid=,ppid=,command="])
-        .output();
+    let (output, columns) = (
+        std::process::Command::new("ps")
+            .args(["-axww", "-o", "pid=,ppid=,command="])
+            .output(),
+        ListingColumns::PidParentCommand,
+    );
     #[cfg(windows)]
-    let output = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            WINDOWS_PROCESS_LIST,
-        ])
-        .output();
+    let (output, columns) = (
+        std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                WINDOWS_PROCESS_LIST,
+            ])
+            .output(),
+        ListingColumns::PidParentCreatedCommand,
+    );
     let output = output.ok().filter(|output| output.status.success())?;
-    let table = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let (pid, rest) = line.trim().split_once(char::is_whitespace)?;
-            let rest = rest.trim_start();
-            let (parent, command) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-            Some(Listed {
-                pid: pid.parse().ok()?,
-                parent: parent.parse().ok()?,
-                command: command.trim().to_owned(),
-            })
-        })
-        .collect();
-    Some(table)
+    Some(parse_listing(
+        &String::from_utf8_lossy(&output.stdout),
+        columns,
+    ))
 }
 
 /// Every process.  The listing must name this very process, with its
-/// command line: an empty or truncated listing would make every "nothing is
-/// left" below pass over nothing.
+/// command line (and on Windows its creation time): an empty or truncated
+/// listing would make every "nothing is left" below pass over nothing.
 fn process_table() -> Vec<Listed> {
     let table = try_process_table().expect("the process listing");
     let own = std::process::id();
@@ -404,6 +452,15 @@ fn process_table() -> Vec<Listed> {
             .any(|listed| listed.pid == own && !listed.command.is_empty()),
         "the process listing does not name this test process ({own}); {} rows",
         table.len()
+    );
+    // Likewise the creation times the descendant check orders parent and
+    // child by: a Windows listing without them would follow every link.
+    #[cfg(windows)]
+    assert!(
+        table
+            .iter()
+            .any(|listed| listed.pid == own && listed.created.is_some()),
+        "the process listing gives this test process ({own}) no creation time"
     );
     table
 }
@@ -427,14 +484,44 @@ fn processes_naming(table: &[Listed], marker: &str) -> Vec<Listed> {
         .collect()
 }
 
-/// `root`'s descendants in `table`, by parent links.
+/// Whether a process created at `child` can be the child of the process
+/// listed with the id its parent link names, created at `parent`.
+///
+/// A parent link is only an id.  Windows keeps a dead parent's id in its
+/// orphaned child's row and gives the id to a later process, so the link of
+/// a long-lived orphan can name a process that did not exist when the
+/// orphan was started.  A child cannot be older than its parent: such a
+/// link is not followed.  Where either time is unknown the link is
+/// followed, which errs towards calling a process a descendant.  That is
+/// every link on Unix, where the listing carries no times and needs none:
+/// an orphan is given a living parent (`init` or a subreaper) at once, so a
+/// parent link never names a process that has gone.
+fn may_be_parent(parent: Option<u64>, child: Option<u64>) -> bool {
+    match (parent, child) {
+        (Some(parent), Some(child)) => parent <= child,
+        _ => true,
+    }
+}
+
+/// `root`'s descendants in `table`: the rows reached from `root`'s by
+/// parent links a child of that parent could have ([`may_be_parent`]).
 fn descendants(table: &[Listed], root: u32) -> Vec<Listed> {
+    let created = |pid: u32| {
+        table
+            .iter()
+            .find(|listed| listed.pid == pid)
+            .and_then(|listed| listed.created)
+    };
     let mut found: Vec<Listed> = Vec::new();
-    let mut parents = vec![root];
-    while let Some(parent) = parents.pop() {
+    let mut parents = vec![(root, created(root))];
+    while let Some((parent, parent_created)) = parents.pop() {
         for listed in table {
-            if listed.parent == parent && listed.pid != root && !found.contains(listed) {
-                parents.push(listed.pid);
+            if listed.parent == parent
+                && listed.pid != root
+                && may_be_parent(parent_created, listed.created)
+                && !found.contains(listed)
+            {
+                parents.push((listed.pid, listed.created));
                 found.push(listed.clone());
             }
         }
@@ -1507,4 +1594,130 @@ async fn a_dead_driver_leaves_no_application() {
     drop(electron);
     outcome.unwrap_or_else(|_| panic!("the scenario did not finish within {SCENARIO_BOUND:?}"));
     deployment.running.shutdown().await.expect("relay shutdown");
+}
+
+// The listing and the descendant computation are functions of text and of a
+// table, so these run on every platform, without Electron and not ignored.
+
+fn row(pid: u32, parent: u32, created: Option<u64>, command: &str) -> Listed {
+    Listed {
+        pid,
+        parent,
+        created,
+        command: command.to_owned(),
+    }
+}
+
+fn pids(mut rows: Vec<Listed>) -> Vec<u32> {
+    rows.sort_by_key(|listed| listed.pid);
+    rows.into_iter().map(|listed| listed.pid).collect()
+}
+
+/// The hosted Windows failure: a compiler telemetry process outlived the
+/// build step that started it, and the Electron utility process was then
+/// given that dead parent's id.
+#[test]
+fn an_orphan_older_than_the_process_now_holding_its_parents_id_is_not_a_descendant() {
+    let table = [
+        row(4, 0, None, ""),
+        row(7252, 5896, Some(2_000), "electron.exe packaged"),
+        row(5048, 7252, Some(2_010), "electron.exe --type=utility"),
+        row(6100, 7252, Some(2_005), "electron.exe --type=gpu-process"),
+        row(8732, 5048, Some(1_000), "VCTIP.EXE"),
+        // What the orphan started is older than the utility process too.
+        row(8800, 8732, Some(1_001), "conhost.exe"),
+    ];
+    assert_eq!(pids(descendants(&table, 7252)), [5048, 6100]);
+}
+
+#[test]
+fn a_chain_of_processes_each_no_older_than_its_parent_is_found_whole() {
+    let table = [
+        row(100, 1, Some(50), "electron"),
+        row(200, 100, Some(60), "utility"),
+        row(300, 200, Some(60), "started in the same tick as its parent"),
+        row(400, 300, Some(75), "great-grandchild"),
+        row(500, 1, Some(70), "another tree"),
+        row(600, 500, Some(80), "another tree's child"),
+    ];
+    assert_eq!(pids(descendants(&table, 100)), [200, 300, 400]);
+    assert_eq!(pids(descendants(&table, 500)), [600]);
+}
+
+/// A link is dropped only on evidence.  Without a time on either side
+/// (every Unix row; a Windows system process; a root the table does not
+/// list) it is followed, so a missing time can add a process to the check
+/// and never take one out.
+#[test]
+fn a_link_without_both_creation_times_is_followed() {
+    let unix = [
+        row(100, 1, None, "electron"),
+        row(200, 100, None, "utility"),
+        row(300, 200, None, "helper"),
+    ];
+    assert_eq!(pids(descendants(&unix, 100)), [200, 300]);
+
+    let mixed = [
+        row(100, 1, None, "electron"),
+        row(200, 100, Some(10), "child of a parent without a time"),
+        row(300, 200, None, "child without a time"),
+        row(400, 300, Some(5), "child of a parent without a time"),
+    ];
+    assert_eq!(pids(descendants(&mixed, 100)), [200, 300, 400]);
+
+    let unlisted_root = [row(200, 100, Some(10), "utility")];
+    assert_eq!(pids(descendants(&unlisted_root, 100)), [200]);
+}
+
+#[test]
+fn a_table_whose_links_loop_ends_and_never_lists_the_root() {
+    let table = [
+        row(100, 300, Some(10), "root"),
+        row(200, 100, Some(10), "child"),
+        row(
+            300,
+            200,
+            Some(10),
+            "grandchild, and the root's listed parent",
+        ),
+    ];
+    assert_eq!(pids(descendants(&table, 100)), [200, 300]);
+}
+
+#[test]
+fn a_windows_listing_carries_each_creation_time() {
+    let text = "0 0 - \r\n\
+                4 0 134099999990000000 \r\n\
+                7252 5896 134100000000000000 \"C:\\a b\\electron.exe\" --user-data-dir=C:\\t\r\n\
+                not a row\r\n\
+                8732 5048 yesterday VCTIP.EXE\r\n\
+                8733 5048\r\n";
+    assert_eq!(
+        parse_listing(text, ListingColumns::PidParentCreatedCommand),
+        [
+            row(0, 0, None, ""),
+            row(4, 0, Some(134_099_999_990_000_000), ""),
+            row(
+                7252,
+                5896,
+                Some(134_100_000_000_000_000),
+                "\"C:\\a b\\electron.exe\" --user-data-dir=C:\\t"
+            ),
+            row(8732, 5048, None, "VCTIP.EXE"),
+            row(8733, 5048, None, ""),
+        ]
+    );
+}
+
+#[test]
+fn a_unix_listing_carries_no_creation_time() {
+    let text = "    1     0 /sbin/launchd\n  812     1 /usr/bin/electron --type=utility 7 x\n  900   812\n";
+    assert_eq!(
+        parse_listing(text, ListingColumns::PidParentCommand),
+        [
+            row(1, 0, None, "/sbin/launchd"),
+            row(812, 1, None, "/usr/bin/electron --type=utility 7 x"),
+            row(900, 812, None, ""),
+        ]
+    );
 }
