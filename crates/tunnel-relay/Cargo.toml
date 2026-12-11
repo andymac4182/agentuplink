@@ -23,7 +23,6 @@ jsonwebtoken = { version = "10.3.0", features = ["aws_lc_rs"] }
 libc = "0.2"
 quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rustls-pemfile = "2"
 serde_json = "1.0"
 sha2 = "0.10"
 tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

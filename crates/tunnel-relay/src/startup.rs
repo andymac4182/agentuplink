@@ -705,7 +705,7 @@ async fn peer_refresh_loop(
 
 fn first_certificate_spki(certificate_pem: &[u8]) -> Result<SpkiSha256, StartupError> {
     let mut reader = Cursor::new(certificate_pem);
-    let certificate = rustls_pemfile::certs(&mut reader)
+    let certificate = tunnel_transport::pem::certs(&mut reader)
         .next()
         .ok_or("peer certificate chain is empty")??;
     Ok(spki_sha256_from_der(certificate.as_ref())?)

@@ -1154,6 +1154,22 @@ impl PeerReadiness {
         let _ = self.fold().await;
     }
 
+    /// Withdraw capacity evidence and every approved peer in one step, for
+    /// when no signed peer key material could be published at all.
+    ///
+    /// Both withdrawals take effect before this first awaits, so a caller
+    /// cancelled at any point leaves neither half behind.  Issued as two
+    /// calls ([`Self::clear_available_capacity`], then an empty
+    /// [`Self::replace_required_routes`]), a cancellation between them left
+    /// capacity cleared with the route and pin set still installed, so
+    /// authenticated probes were still admitted without trust evidence
+    /// (task row M6-C278 item 13).
+    pub async fn withdraw_trust(&self) {
+        self.shared.withdrawals.capacity_clears.fetch_add(1, SeqCst);
+        self.shared.withdrawals.trust.fetch_add(1, SeqCst);
+        let _ = self.fold().await;
+    }
+
     /// Replace the required route set from current verified membership.
     /// Existing successful state is retained only when the endpoint, server
     /// name, and approved pin set are unchanged.  An explicitly empty set is
@@ -2211,6 +2227,34 @@ mod tests {
                 .expect("fresh probe")
         );
         assert!(readiness.is_ready());
+    }
+
+    /// Task row M6-C278 item 13: the combined trust withdrawal is one step.
+    /// Cancelled at its first await, it has already withdrawn both the
+    /// capacity evidence and the approved route and pin set.
+    #[tokio::test]
+    async fn a_cancelled_trust_withdrawal_leaves_neither_half_behind() {
+        let (readiness, _) = ready_with_one_route(true).await;
+        assert!(readiness.accepts_probe("relay-a", "aa"));
+        let queued = fill_owner_queue!(readiness);
+        drop({
+            let mut withdraw = Box::pin(readiness.withdraw_trust());
+            assert!(futures_util::poll!(withdraw.as_mut()).is_pending());
+            withdraw
+        });
+        assert!(!readiness.is_ready(), "capacity withdrawal was lost");
+        assert!(
+            !readiness.accepts_probe("relay-a", "aa"),
+            "a cancelled trust withdrawal left the route and pin set installed"
+        );
+        for change in queued {
+            change.await;
+        }
+        assert!(!readiness.is_ready());
+        assert!(!readiness.accepts_probe("relay-a", "aa"));
+        let snapshot = readiness.snapshot();
+        assert_eq!(snapshot.required_routes, 0);
+        assert_eq!(snapshot.available_capacity, None);
     }
 
     /// Every other withdrawal survives the same cancellation: capacity,

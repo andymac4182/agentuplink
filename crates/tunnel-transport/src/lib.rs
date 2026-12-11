@@ -13,6 +13,7 @@ pub mod log_limit;
 mod peer;
 mod peer_identity;
 mod peer_probe;
+pub mod pem;
 mod server;
 mod tls;
 

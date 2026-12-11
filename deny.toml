@@ -48,13 +48,12 @@ feature-depth = 1
 # One of those two, RUSTSEC-2023-0071 (`rsa`, Marvin attack), is no longer
 # ignored: `rsa` left the lock file when the test harness's OIDC fixture moved
 # its key generation to AWS-LC (docs/tasks.md M6-C299).
+#
+# The other, RUSTSEC-2025-0134 (`rustls-pemfile`, unmaintained), is no longer
+# ignored either: the crate left the lock file when PEM reading moved to
+# `rustls-pki-types` in `tunnel_transport::pem` (docs/tasks.md M6-C100).
 unused-ignored-advisory = "deny"
 ignore = [
-    # Unmaintained, not a vulnerability.  The replacement is
-    # `rustls_pki_types::pem::PemObject`; migrating touches the TLS
-    # credential loaders in tunnel-transport, tunnel-client and tunnel-relay,
-    # so it is its own tracked row rather than a lockfile edit.
-    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained with no advisory against its code; migration to rustls-pki-types PemObject is docs/tasks.md M6-C100" },
     # Unmaintained, not a vulnerability, and no safe upgrade exists.  chrono
     # is not a direct choice that a lockfile edit can undo: it is used by the
     # workspace's own timestamp handling and arrives again through `schemars`

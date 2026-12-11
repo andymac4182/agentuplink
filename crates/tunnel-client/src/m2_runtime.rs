@@ -4165,7 +4165,12 @@ impl M2Actor {
         // A completed episode is retained as a bounded tombstone.  An exact
         // retransmission gets the cached closure record; a mutation of that
         // episode/attempt is stale and cannot start another teardown.  A
-        // different episode may begin only after the active carrier is back.
+        // different episode may begin only after that episode's successor
+        // was activated, which is when its record moved here; it may begin
+        // inside an ordinary rotation the successor has since started, and
+        // then supersedes that attempt below (task row M6-C274: requiring
+        // `Active` here ended the session on a second carrier loss that fell
+        // inside a rotation).
         if let Some(completed) = self.completed_recovery.as_ref() {
             if begin.episode_id == completed.begin.episode_id {
                 if begin == completed.begin {
@@ -4181,7 +4186,7 @@ impl M2Actor {
                     "RECOVERY_BEGIN changed a completed recovery episode".to_owned(),
                 ));
             }
-            if self.rotation.phase() != RotationPhase::Active {
+            if self.rotation.phase() == RotationPhase::Recovering {
                 return Err(ClientError::Protocol(
                     "RECOVERY_BEGIN changed while a recovery episode is active".to_owned(),
                 ));
@@ -4291,6 +4296,7 @@ impl M2Actor {
                 })?;
         }
 
+        self.discard_superseded_rotation_steps();
         let closed = self.close_all_carriers_for_recovery().await?;
         for (connection_id, evidence) in &closed {
             if released_before_begin.contains(connection_id) {
@@ -4374,6 +4380,38 @@ impl M2Actor {
         self.complete_recovery_message(&begin.message_id, Some(&response))?;
         self.publish_status();
         Ok(())
+    }
+
+    /// Recovery supersedes the ordinary rotation it interrupts: that attempt
+    /// never reaches COMMIT, COMPLETE or ABORT, the three places its
+    /// per-attempt runtime state is otherwise released, so it is released
+    /// here (task row M6-C274).  Each item is one the next ordinary rotation
+    /// or the deadline tick would otherwise read as its own:
+    ///
+    /// * a held QUIESCE.  The next rotation's QUIESCE is refused as a
+    ///   "semantic duplicate" of it, or installing that rotation's candidate
+    ///   re-applies it against the wrong attempt.  While it records a fence
+    ///   barrier queued on the carrier that was lost, forget barriers skip
+    ///   the active carrier and STREAM_FORGET never reclaims its stream;
+    /// * a deferred ROTATE_RETIRE.  Recovery closes the old carrier itself
+    ///   and attests it in RECOVERY_CLOSED; the next deadline tick would
+    ///   retry the RETIRE against the recovery attempt and end the session;
+    /// * the attempt's control journal and cached replies.  They are bound
+    ///   to the superseded attempt, so the next rotation's ROTATE_PREPARE is
+    ///   refused with "rotation journal attempt changed".  No tombstone is
+    ///   kept: the owner sends nothing more for an attempt it has replaced
+    ///   with RECOVERY_BEGIN on the same ordered control socket, and a
+    ///   retained tombstone would refuse the next PREPARE until it expired.
+    ///
+    /// A retried RECOVERY_BEGIN passes through here again and finds nothing:
+    /// no ordinary rotation can start inside an episode.
+    fn discard_superseded_rotation_steps(&mut self) {
+        self.clear_quiesce_step();
+        self.pending_retire = None;
+        self.rotation_journal = None;
+        self.rotation_journal_attempt = None;
+        self.rotation_journal_deadline_ms = None;
+        self.rotation_reply_cache.clear();
     }
 
     fn handle_recovery_closed(&mut self, closed: RecoveryClosed) -> Result<(), ClientError> {
@@ -4820,24 +4858,38 @@ impl M2Actor {
         }
     }
 
-    /// Retry the one deferred OPEN after the writer has made room. The
-    /// operation and first authorization deadlines are retained in the
-    /// pending item, so retries cannot extend either bounded lifetime.
+    /// Retry the deferred OPENs after the writer has made room, in receive
+    /// order, until one cannot be answered. The operation and first
+    /// authorization deadlines are retained in each pending item, so retries
+    /// cannot extend either bounded lifetime.
+    ///
+    /// Every queued OPEN that can be answered now is answered in this one
+    /// call (task row M6-C142). One per call drained a burst at one OPEN per
+    /// inbound control message or per 100 ms deadline tick, about ten a
+    /// second while the read gate held control reads. The drain stops, with
+    /// order kept, at the first OPEN whose response pair the control writer
+    /// refuses (it stays the head, `pending_open`), and as soon as the
+    /// critical spill holds anything: a queued OPEN is answered only behind
+    /// every spilled response, and a refusal this drain spills is such a
+    /// response. Each admission runs the whole of `try_admit_open`, so the
+    /// stream limits and the writer's bound hold for every OPEN, and the
+    /// queue itself never holds more than the live stream limit.
     fn flush_pending_open(&mut self) -> Result<(), ClientError> {
-        if self.pending_open.is_none() && self.pending_critical_controls.is_empty() {
-            self.pending_open = self.pending_open_queue.pop_front();
-        }
-        let Some(pending) = self.pending_open.take() else {
-            return Ok(());
-        };
-        let mut pending = pending;
-        match self.try_admit_open(&mut pending) {
-            Ok(()) => Ok(()),
-            Err(ClientError::QueueLimit) => {
-                self.pending_open = Some(pending);
-                Ok(())
+        loop {
+            if self.pending_open.is_none() && self.pending_critical_controls.is_empty() {
+                self.pending_open = self.pending_open_queue.pop_front();
             }
-            Err(error) => Err(error),
+            let Some(mut pending) = self.pending_open.take() else {
+                return Ok(());
+            };
+            match self.try_admit_open(&mut pending) {
+                Ok(()) => {}
+                Err(ClientError::QueueLimit) => {
+                    self.pending_open = Some(pending);
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
 
@@ -5845,7 +5897,7 @@ impl M2Actor {
         } else {
             (FrameKind::Fin, None)
         };
-        self.emit_or_defer(PendingOutput {
+        self.emit_terminal(PendingOutput {
             stream_id,
             kind,
             payload: Vec::new(),
@@ -5957,7 +6009,7 @@ impl M2Actor {
                 // sends for its own reason; a live exchange task reaches the
                 // same handling through `http_reset`.
                 self.end_authorization_at_own_reset(cancel.stream_id);
-                self.emit_or_defer(PendingOutput {
+                self.emit_terminal(PendingOutput {
                     stream_id: cancel.stream_id,
                     kind: FrameKind::Reset,
                     payload: Vec::new(),
@@ -5985,7 +6037,7 @@ impl M2Actor {
                 stream.pending.clear();
                 stream.pending_bytes = 0;
             }
-            self.emit_or_defer(PendingOutput {
+            self.emit_terminal(PendingOutput {
                 stream_id: cancel.stream_id,
                 kind: FrameKind::Reset,
                 payload: Vec::new(),
@@ -6651,6 +6703,11 @@ impl M2Actor {
     /// need, on every carrier that has room.  A carrier without room is
     /// skipped and retried from the deadline tick.
     fn queue_pending_forget_barriers(&mut self, stream_ids: Vec<u64>) -> Result<(), ClientError> {
+        if self.retarget_pending_forgets_to_live_carriers() {
+            // A close may have satisfied the last barrier a FORGET waited
+            // for; no BarrierComplete will say so.
+            self.complete_ready_stream_forgets()?;
+        }
         for stream_id in stream_ids {
             let carriers = self
                 .pending_forgets
@@ -6698,6 +6755,54 @@ impl M2Actor {
         Ok(())
     }
 
+    /// Drop from every pending FORGET the carriers this actor no longer
+    /// owns (task row M6-C274), and say whether any FORGET changed.
+    ///
+    /// A forget barrier exists to prove that a carrier's writer queue holds
+    /// nothing more for the stream.  A carrier whose close was joined has no
+    /// queue, so the barrier owed on it is satisfied by the close, and no
+    /// BarrierComplete will ever arrive for it.  Kept, a barrier already
+    /// queued there held the FORGET (and, as a pre-QUIESCE forget, every
+    /// later rotation's QUIESCE) for the rest of the session, and one not
+    /// yet queued ended the session from the next deadline tick with
+    /// "carrier disappeared before barrier completion".
+    ///
+    /// Carriers are closed in many places: a lost active carrier, recovery,
+    /// ROTATE_RETIRE, the forced retirement at the overlap deadline, a lost
+    /// candidate, ROTATE_ABORT.  None of them calls this.  It runs instead
+    /// where the carrier list is read, in `queue_pending_forget_barriers`
+    /// (every deadline tick) and `complete_pending_stream_forgets_matching`
+    /// (every barrier completion, and ROTATE_COMPLETE, ROTATE_ABORTED and
+    /// recovery activation), so a new close site cannot miss it.
+    ///
+    /// Reclamation still follows a barrier (protocol.md: "nothing before the
+    /// barriers that already authorize compaction"): a FORGET left with no
+    /// carrier is owed one on the active carrier.  While that is the
+    /// recovery stand-in the FORGET names none and is not reclaimable; once
+    /// recovery activates, the successor becomes its carrier.
+    fn retarget_pending_forgets_to_live_carriers(&mut self) -> bool {
+        let active = (!is_recovery_placeholder(&self.active.key)).then(|| self.active.key.clone());
+        let live = active
+            .iter()
+            .chain(self.candidate.as_ref().map(|carrier| &carrier.key))
+            .chain(self.retiring.as_ref().map(|carrier| &carrier.key))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut changed = false;
+        for pending in self.pending_forgets.values_mut() {
+            let before = pending.carriers.len();
+            pending.carriers.retain(|key| live.contains(key));
+            if pending.carriers.is_empty()
+                && let Some(active) = active.as_ref()
+            {
+                pending.carriers.push(active.clone());
+                changed = true;
+            }
+            changed |= pending.carriers.len() != before;
+        }
+        changed
+    }
+
     fn complete_pending_stream_forgets(&mut self, key: &CarrierKey) -> Result<(), ClientError> {
         self.complete_pending_stream_forgets_matching(Some(key))
     }
@@ -6710,13 +6815,16 @@ impl M2Actor {
         &mut self,
         key: Option<&CarrierKey>,
     ) -> Result<(), ClientError> {
+        self.retarget_pending_forgets_to_live_carriers();
         self.refresh_pending_forget_proofs()?;
         let phase = self.rotation.phase();
         let ready = self
             .pending_forgets
             .iter()
             .filter_map(|(&stream_id, pending)| {
-                (key.is_none_or(|key| pending.carriers.contains(key))
+                // No carrier at all: the active one is the recovery stand-in.
+                (!pending.carriers.is_empty()
+                    && key.is_none_or(|key| pending.carriers.contains(key))
                     && key.is_none_or(|key| pending.barriers.queued(key))
                     && key.is_none_or(|key| pending.barriers.completed(key))
                     && pending
@@ -7262,7 +7370,7 @@ impl M2Actor {
             !stream.output.reset() && !stream.output.fin()
         });
         if should_emit {
-            self.emit_or_defer(PendingOutput {
+            self.emit_terminal(PendingOutput {
                 stream_id,
                 kind: FrameKind::Reset,
                 payload: Vec::new(),
@@ -7808,7 +7916,7 @@ impl M2Actor {
             }
             self.end_authorization_at_own_reset(stream_id);
             return self
-                .emit_or_defer(PendingOutput {
+                .emit_terminal(PendingOutput {
                     stream_id,
                     kind: FrameKind::Reset,
                     payload: Vec::new(),
@@ -7893,7 +8001,7 @@ impl M2Actor {
         if incomplete_record {
             self.end_authorization_at_own_reset(stream_id);
             return self
-                .emit_or_defer(PendingOutput {
+                .emit_terminal(PendingOutput {
                     stream_id,
                     kind: FrameKind::Reset,
                     payload: Vec::new(),
@@ -7901,7 +8009,7 @@ impl M2Actor {
                 })
                 .await;
         }
-        self.emit_or_defer(PendingOutput {
+        self.emit_terminal(PendingOutput {
             stream_id,
             kind: FrameKind::Fin,
             payload: Vec::new(),
@@ -7936,7 +8044,36 @@ impl M2Actor {
         Ok(())
     }
 
+    /// Sequence an output now or retain it in the bounded pending-output
+    /// queue.  A full queue refuses it with `QueueLimit`, which the device
+    /// HTTP handler turns into a parked write or a held terminal (task row
+    /// M6-C277).  Every other FIN and RESET goes through
+    /// [`Self::emit_terminal`].
     async fn emit_or_defer(&mut self, output: PendingOutput) -> Result<(), ClientError> {
+        self.emit_or_defer_with(output, false).await
+    }
+
+    /// Sequence a stream's FIN or RESET now or retain it, in order behind
+    /// that stream's retained output, without ever refusing it for queue
+    /// room (task row M6-C303).
+    ///
+    /// A terminal the full pending-output queue refused used to come back as
+    /// `QueueLimit` to the actor loop and end the device session: one
+    /// stream's authorization expiry, record-limit RESET, mirrored peer RESET
+    /// or CANCEL, arriving while the data writer was behind, took every
+    /// other stream with it.  Dropping it instead would leave the owner
+    /// waiting for a terminal that never comes.  It takes the stream's
+    /// reserved terminal slot (see [`Self::defer_pending_output_with`]).
+    async fn emit_terminal(&mut self, output: PendingOutput) -> Result<(), ClientError> {
+        debug_assert!(matches!(output.kind, FrameKind::Fin | FrameKind::Reset));
+        self.emit_or_defer_with(output, true).await
+    }
+
+    async fn emit_or_defer_with(
+        &mut self,
+        output: PendingOutput,
+        reserved_terminal: bool,
+    ) -> Result<(), ClientError> {
         if self
             .pending_forgets
             .get(&output.stream_id)
@@ -7974,14 +8111,16 @@ impl M2Actor {
         // otherwise a newly available carrier slot could let FIN/RESET or a
         // later DATA overtake the retained prefix.
         if has_pending_output_for_stream(&self.pending_outputs, output.stream_id) {
-            return self.defer_pending_output(output);
+            return self.defer_pending_output_with(output, reserved_terminal);
         }
         if self.admission.writes_frozen() {
-            return self.defer_pending_output(output);
+            return self.defer_pending_output_with(output, reserved_terminal);
         }
         match self.emit_output_now(&output) {
             Ok(()) => Ok(()),
-            Err(ClientError::QueueLimit) => self.defer_pending_output(output),
+            Err(ClientError::QueueLimit) => {
+                self.defer_pending_output_with(output, reserved_terminal)
+            }
             Err(error) => {
                 if is_reset && let Some(stream) = self.streams.get_mut(&output.stream_id) {
                     let _ = stream.output.transition(OutputEvent::ResetUnqueued);
@@ -7991,7 +8130,38 @@ impl M2Actor {
         }
     }
 
-    fn defer_pending_output(&mut self, output: PendingOutput) -> Result<(), ClientError> {
+    /// Retain an output for the carrier.  The queue holds at most
+    /// `max_queue_frames` outputs and its bytes draw on the session budget;
+    /// past either bound the output is refused with `QueueLimit`.
+    ///
+    /// With `reserved_terminal`, a FIN or RESET is never refused (task row
+    /// M6-C303).  Each stream has one reserved slot for its FIN and one for
+    /// its RESET beyond the frame bound, so the queue holds at most
+    /// `max_queue_frames` plus two terminals for each stream in the retained
+    /// table (`retained_stream_limit(max_streams)`); a terminal carries no
+    /// payload, so the byte bound is untouched.  A second terminal of a kind
+    /// the stream already has queued is the same frame and is not queued
+    /// twice.  The terminal joins the back of the queue, behind every output
+    /// its stream has retained, and leaves through the ordinary flush.
+    fn defer_pending_output_with(
+        &mut self,
+        output: PendingOutput,
+        reserved_terminal: bool,
+    ) -> Result<(), ClientError> {
+        if reserved_terminal
+            && matches!(output.kind, FrameKind::Fin | FrameKind::Reset)
+            && output.payload.is_empty()
+        {
+            if !self
+                .pending_outputs
+                .iter()
+                .any(|queued| queued.stream_id == output.stream_id && queued.kind == output.kind)
+            {
+                self.pending_outputs.push_back(output);
+                self.publish_status();
+            }
+            return Ok(());
+        }
         if self.pending_outputs.len() >= self.config.limits.max_queue_frames.max(1) {
             if output.kind == FrameKind::Reset
                 && let Some(stream) = self.streams.get_mut(&output.stream_id)
@@ -8536,7 +8706,8 @@ impl M2Actor {
         })
     }
 
-    /// COMMIT, COMPLETE and ABORT end the QUIESCE sub-step from any state.
+    /// COMMIT, COMPLETE, ABORT and RECOVERY_BEGIN end the QUIESCE sub-step
+    /// from any state.
     fn clear_quiesce_step(&mut self) {
         // `Clear` is legal from every state.
         let _ = self.quiesce.transition(QuiesceEvent::Clear);
@@ -9837,7 +10008,7 @@ impl M2Actor {
             stream.pending.clear();
             stream.pending_bytes = 0;
         }
-        self.emit_or_defer(PendingOutput {
+        self.emit_terminal(PendingOutput {
             stream_id,
             kind: FrameKind::Reset,
             payload: Vec::new(),
@@ -11187,8 +11358,13 @@ mod tests {
         actor
             .flush_pending_open()
             .expect("head OPEN should admit after its pair has room");
-        assert!(actor.pending_open.is_none());
-        assert_eq!(actor.pending_open_queue.len(), 1);
+        // The same flush goes on to the next queued OPEN (M6-C142); the
+        // writer has one slot left, so it becomes the head and waits.
+        assert_eq!(
+            actor.pending_open.as_ref().map(|open| open.open.stream_id),
+            Some(10)
+        );
+        assert!(actor.pending_open_queue.is_empty());
         assert_eq!(actor.streams.len(), 9);
         assert_eq!(
             actor
@@ -17144,6 +17320,553 @@ mod tests {
         )));
     }
 
+    /// Task row M6-C142: an actor whose control writer (16 slots) is full,
+    /// with OPEN 9 deferred at the head and OPENs `10..=last` queued behind
+    /// it in receive order.
+    async fn m6c142_queued_opens(
+        last: u64,
+        max_streams: Option<usize>,
+    ) -> (
+        M2Actor,
+        mpsc::Receiver<CarrierCommand>,
+        mpsc::Receiver<crate::QueuedMessage>,
+    ) {
+        let (mut actor, _active_key, carrier_receiver, control_receiver) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+        if let Some(max_streams) = max_streams {
+            actor.config.limits.max_streams = max_streams;
+        }
+        fill_control_queue_before_open(&mut actor)
+            .await
+            .expect("initial OPEN burst should be admitted");
+        for stream_id in 9..=last {
+            actor
+                .handle_control(ControlMessage::Open(test_open(stream_id)))
+                .await
+                .expect("an OPEN below the live limit is deferred or queued");
+        }
+        assert_eq!(
+            actor.pending_open.as_ref().map(|open| open.open.stream_id),
+            Some(9)
+        );
+        assert_eq!(
+            actor
+                .pending_open_queue
+                .iter()
+                .map(|open| open.open.stream_id)
+                .collect::<Vec<_>>(),
+            (10..=last).collect::<Vec<_>>()
+        );
+        assert!(actor.pending_critical_controls.is_empty());
+        assert_eq!(control_receiver.len(), 15);
+        (actor, carrier_receiver, control_receiver)
+    }
+
+    fn m6c142_opened(messages: &[ControlMessage]) -> Vec<u64> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                ControlMessage::Opened(opened) => Some(opened.stream_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Task row M6-C142: one flush admits every queued OPEN the writer has
+    /// room for, in receive order.  Before the fix it admitted the head only,
+    /// and the rest waited one inbound control message or one 100 ms tick
+    /// each.
+    #[tokio::test]
+    async fn m6c142_one_flush_admits_every_queued_open_the_writer_has_room_for() {
+        let (mut actor, _carrier, mut control_receiver) = m6c142_queued_opens(14, None).await;
+        drain_control_messages(&mut control_receiver);
+        actor
+            .flush_pending_open()
+            .expect("a drained writer admits the queued OPENs");
+        assert!(actor.pending_open.is_none());
+        assert_eq!(
+            actor.pending_open_queue.len(),
+            0,
+            "one flush must admit every queued OPEN the writer has room for"
+        );
+        for stream_id in 9..=14 {
+            assert!(actor.streams.contains_key(&stream_id));
+        }
+        let messages = drain_control_messages(&mut control_receiver);
+        assert_eq!(messages.len(), 12, "one OPENED and one challenge each");
+        assert_eq!(m6c142_opened(&messages), (9..=14).collect::<Vec<_>>());
+        for (index, pair) in messages.chunks(2).enumerate() {
+            let stream_id = 9 + index as u64;
+            assert!(matches!(
+                pair,
+                [
+                    ControlMessage::Opened(opened),
+                    ControlMessage::AuthorizationChallenge(challenge),
+                ] if opened.stream_id == stream_id && challenge.stream_id == stream_id
+            ));
+        }
+    }
+
+    /// Task row M6-C142: the drain stops at the first OPEN the control
+    /// writer cannot take a response pair for.  That OPEN stays the head,
+    /// those behind it stay queued in order, the writer never holds more
+    /// than its bound, and the next flush continues from the same OPEN.
+    #[tokio::test]
+    async fn m6c142_a_head_the_writer_refuses_blocks_the_opens_behind_it() {
+        let (mut actor, _carrier, mut control_receiver) = m6c142_queued_opens(19, None).await;
+        drain_control_messages(&mut control_receiver);
+        actor
+            .flush_pending_open()
+            .expect("a drained writer admits the OPENs it has room for");
+        // Sixteen slots take eight response pairs: OPENs 9..=16.
+        assert_eq!(control_receiver.len(), 16, "the writer holds its bound");
+        assert_eq!(
+            actor.pending_open.as_ref().map(|open| open.open.stream_id),
+            Some(17),
+            "the first OPEN the writer refused stays the head"
+        );
+        assert_eq!(
+            actor
+                .pending_open_queue
+                .iter()
+                .map(|open| open.open.stream_id)
+                .collect::<Vec<_>>(),
+            vec![18, 19],
+            "the OPENs behind a refused head are neither admitted nor reordered"
+        );
+        for stream_id in 17..=19 {
+            assert!(!actor.streams.contains_key(&stream_id));
+        }
+        // A flush against the still-full writer changes nothing.
+        actor
+            .flush_pending_open()
+            .expect("a full writer is back-pressure");
+        assert_eq!(control_receiver.len(), 16);
+        assert_eq!(actor.pending_open_queue.len(), 2);
+        let mut messages = drain_control_messages(&mut control_receiver);
+        actor
+            .flush_pending_open()
+            .expect("the rest is admitted once the writer drains");
+        messages.extend(drain_control_messages(&mut control_receiver));
+        assert!(actor.pending_open.is_none() && actor.pending_open_queue.is_empty());
+        assert_eq!(m6c142_opened(&messages), (9..=19).collect::<Vec<_>>());
+    }
+
+    /// Task row M6-C142: draining the queue keeps the live stream limit.  The
+    /// limit is reached part way through the drain, so the OPENs past it are
+    /// refused, not admitted, in the same flush.
+    #[tokio::test]
+    async fn m6c142_a_drain_never_admits_past_the_live_stream_limit() {
+        let (mut actor, _carrier, mut control_receiver) = m6c142_queued_opens(12, Some(12)).await;
+        // Two more streams became live while the OPENs waited.
+        actor.streams.insert(100, test_stream());
+        actor.streams.insert(101, test_stream());
+        assert_eq!(actor.active_stream_count(), 10);
+        drain_control_messages(&mut control_receiver);
+        actor
+            .flush_pending_open()
+            .expect("the drain answers every queued OPEN");
+        assert!(actor.pending_open.is_none() && actor.pending_open_queue.is_empty());
+        assert_eq!(
+            actor.active_stream_count(),
+            12,
+            "the drain stops admitting at the live limit"
+        );
+        assert!(actor.streams.contains_key(&9) && actor.streams.contains_key(&10));
+        assert!(!actor.streams.contains_key(&11) && !actor.streams.contains_key(&12));
+        let messages = drain_control_messages(&mut control_receiver);
+        assert_eq!(m6c142_opened(&messages), vec![9, 10]);
+        let refused: Vec<u64> = messages
+            .iter()
+            .filter_map(|message| match message {
+                ControlMessage::Rejected(rejected) => {
+                    assert_eq!(rejected.code, "RESOURCE_EXHAUSTED");
+                    Some(rejected.stream_id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refused, vec![11, 12]);
+    }
+
+    /// Task row M6-C142: a refusal the drain has to spill ends the drain.
+    /// The OPENs behind it are answered only after the spilled response, so
+    /// one flush adds at most one frame to the critical spill however many
+    /// OPENs are queued.
+    #[tokio::test]
+    async fn m6c142_a_spilled_refusal_ends_the_drain() {
+        let (mut actor, _carrier, mut control_receiver) = m6c142_queued_opens(12, Some(12)).await;
+        actor.streams.insert(100, test_stream());
+        actor.streams.insert(101, test_stream());
+        // Room for exactly the two response pairs of OPENs 9 and 10.
+        let mut messages = Vec::new();
+        for _ in 0..3 {
+            let item = control_receiver.try_recv().expect("a queued response");
+            if let Message::Text(text) = &item.message {
+                messages.push(decode_control(text.as_bytes()).expect("control decodes"));
+            }
+        }
+        actor
+            .flush_pending_open()
+            .expect("a refusal with no writer room is spilled, not fatal");
+        assert_eq!(control_receiver.len(), 16);
+        assert_eq!(actor.active_stream_count(), 12);
+        assert_eq!(
+            actor.pending_critical_controls.len(),
+            1,
+            "the refusal of OPEN 11 waits in the spill"
+        );
+        assert!(actor.pending_open.is_none());
+        assert_eq!(
+            actor
+                .pending_open_queue
+                .iter()
+                .map(|open| open.open.stream_id)
+                .collect::<Vec<_>>(),
+            vec![12],
+            "the OPEN behind a spilled refusal waits for it"
+        );
+        // Once the writer drains, the spilled refusal leaves first.
+        for _ in 0..4 {
+            messages.extend(drain_control_messages(&mut control_receiver));
+            actor.flush_pending_open().expect("flush");
+            actor.flush_pending_critical_controls().expect("spill");
+        }
+        messages.extend(drain_control_messages(&mut control_receiver));
+        assert!(actor.pending_open_queue.is_empty());
+        assert!(actor.pending_critical_controls.is_empty());
+        let refused: Vec<u64> = messages
+            .iter()
+            .filter_map(|message| match message {
+                ControlMessage::Rejected(rejected) => Some(rejected.stream_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refused, vec![11, 12]);
+    }
+
+    /// Task row M6-C303: an actor whose data carrier has no free slot and
+    /// whose bounded pending-output queue (four frames) is full of another
+    /// stream's outputs, with confirmed record streams `1..=streams`.
+    struct C303Saturated {
+        actor: M2Actor,
+        receiver: mpsc::Receiver<CarrierCommand>,
+        _control: mpsc::Receiver<crate::QueuedMessage>,
+        /// Every carrier slot; dropping them drains the writer.
+        held: Vec<mpsc::OwnedPermit<CarrierCommand>>,
+    }
+
+    const C303_QUEUE_FRAMES: usize = 4;
+
+    fn c303_saturated(streams: u64) -> C303Saturated {
+        const CAPACITY: usize = M2_CARRIER_RESERVED_FRAMES + 4;
+        let (mut actor, _key, receiver, control) = test_actor_with_carrier(CAPACITY);
+        let long = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+            .expect("test deadline");
+        for stream_id in 1..=streams {
+            let mut stream = test_stream();
+            stream.sequence = StreamState::new(stream_id, 1024).expect("test sequence");
+            stream.auth.deadline = long;
+            stream.auth.operation_deadline = long;
+            stream
+                .auth
+                .transition(AuthEvent::Confirm)
+                .expect("a first confirmation");
+            actor.streams.insert(stream_id, stream);
+        }
+        let held = (0..CAPACITY)
+            .map(|_| {
+                actor
+                    .active
+                    .tx
+                    .clone()
+                    .try_reserve_owned()
+                    .expect("a free carrier slot")
+            })
+            .collect::<Vec<_>>();
+        actor.config.limits.max_queue_frames = C303_QUEUE_FRAMES;
+        for _ in 0..C303_QUEUE_FRAMES {
+            actor.pending_outputs.push_back(PendingOutput {
+                stream_id: 900,
+                kind: FrameKind::Ack,
+                payload: Vec::new(),
+                reset_reason: None,
+            });
+        }
+        C303Saturated {
+            actor,
+            receiver,
+            _control: control,
+            held,
+        }
+    }
+
+    impl C303Saturated {
+        /// Drain the writer, flush as the actor tick does, and return each
+        /// sequenced frame as (stream, kind, sequence, payload).
+        async fn drain(&mut self) -> Vec<(u64, FrameKind, u64, Vec<u8>)> {
+            self.held.clear();
+            self.actor
+                .flush_pending_outputs()
+                .await
+                .expect("retained outputs flush");
+            let mut frames = Vec::new();
+            while let Ok(command) = self.receiver.try_recv() {
+                if let CarrierCommand::Frame(frame) = command {
+                    let frame = Frame::decode(&frame.bytes).expect("frame decodes");
+                    frames.push((frame.stream_id, frame.kind, frame.sequence, frame.payload));
+                }
+            }
+            frames
+        }
+    }
+
+    /// Every emitter outside the device HTTP handler that hands a stream
+    /// terminal to the pending-output queue (task row M6-C303).
+    #[derive(Debug, Clone, Copy)]
+    enum C303Emitter {
+        AuthorizationExpiry,
+        AuthorizationInvalidated,
+        RecordLimit,
+        FinInsideARecord,
+        Fin,
+        PeerReset,
+        Cancel,
+        ClosedDuringRefresh,
+    }
+
+    impl C303Emitter {
+        const ALL: [Self; 8] = [
+            Self::AuthorizationExpiry,
+            Self::AuthorizationInvalidated,
+            Self::RecordLimit,
+            Self::FinInsideARecord,
+            Self::Fin,
+            Self::PeerReset,
+            Self::Cancel,
+            Self::ClosedDuringRefresh,
+        ];
+
+        async fn emit(self, actor: &mut M2Actor) -> Result<(), ClientError> {
+            match self {
+                Self::AuthorizationExpiry => actor.expire_stream(1).await,
+                Self::AuthorizationInvalidated => {
+                    actor
+                        .handle_authorization_invalidated(AuthorizationInvalidated::new(
+                            "invalidated",
+                            "session",
+                            1,
+                            1,
+                            "challenge",
+                            1,
+                            "authorization changed",
+                        ))
+                        .await
+                }
+                Self::RecordLimit => {
+                    let oversized = (M2_MAX_RECORD_BYTES as u32 + 1).to_be_bytes().to_vec();
+                    actor.dispatch_stream_records(1, oversized).await
+                }
+                Self::FinInsideARecord => {
+                    actor
+                        .streams
+                        .get_mut(&1)
+                        .expect("stream")
+                        .record_buffer
+                        .push(0);
+                    actor.dispatch_fin(1).await
+                }
+                Self::Fin => actor.dispatch_fin(1).await,
+                Self::PeerReset => actor.handle_peer_reset(1).await,
+                Self::Cancel => {
+                    actor
+                        .handle_cancel(Cancel::new("cancel", "session", 1, 1, "operation"))
+                        .await
+                }
+                Self::ClosedDuringRefresh => actor.finish_stream_closed_during_refresh(1).await,
+            }
+        }
+
+        fn terminal(self) -> (FrameKind, Vec<u8>) {
+            let reset = |reason: u16| (FrameKind::Reset, reason.to_be_bytes().to_vec());
+            match self {
+                Self::AuthorizationExpiry => {
+                    reset(tunnel_protocol::reset_reason::AUTHORIZATION_STALE)
+                }
+                Self::AuthorizationInvalidated => reset(M2_RESET_AUTH_EXPIRED),
+                Self::RecordLimit | Self::FinInsideARecord => reset(M2_RESET_RECORD_LIMIT),
+                Self::PeerReset | Self::Cancel => reset(M2_RESET_PROTOCOL),
+                Self::Fin | Self::ClosedDuringRefresh => (FrameKind::Fin, Vec::new()),
+            }
+        }
+    }
+
+    /// Task row M6-C303.  Each emitter's terminal, handed over while the
+    /// carrier and the pending-output queue are both full, used to come back
+    /// to the actor loop as `QueueLimit` and end the whole device session.
+    /// It must be retained for its stream instead, and sequenced exactly
+    /// once when the writer drains.
+    #[tokio::test]
+    async fn m6c303_a_terminal_the_full_queues_refuse_never_ends_the_session() {
+        for emitter in C303Emitter::ALL {
+            let mut saturated = c303_saturated(1);
+            let result = emitter.emit(&mut saturated.actor).await;
+            assert!(
+                result.is_ok(),
+                "{emitter:?}: one stream's terminal must not end the session: {result:?}"
+            );
+            let (kind, payload) = emitter.terminal();
+            assert_eq!(
+                saturated.actor.pending_outputs.len(),
+                C303_QUEUE_FRAMES + 1,
+                "{emitter:?}: the terminal takes its stream's reserved slot"
+            );
+            let last = saturated
+                .actor
+                .pending_outputs
+                .back()
+                .expect("the terminal is retained");
+            assert_eq!((last.stream_id, last.kind), (1, kind), "{emitter:?}");
+            assert_eq!(
+                saturated.actor.streams[&1]
+                    .sequence
+                    .direction(Direction::ConnectorToRelay)
+                    .last_emitted(),
+                0,
+                "{emitter:?}: nothing is sequenced before the writer has room"
+            );
+            // The same event again queues nothing more.
+            let _ = emitter.emit(&mut saturated.actor).await;
+            assert_eq!(
+                saturated.actor.pending_outputs.len(),
+                C303_QUEUE_FRAMES + 1,
+                "{emitter:?}: a repeat is not queued twice"
+            );
+            let frames = saturated.drain().await;
+            assert_eq!(
+                frames,
+                vec![(1, kind, 1, payload)],
+                "{emitter:?}: the terminal is sequenced exactly once"
+            );
+            assert!(saturated.actor.pending_outputs.is_empty(), "{emitter:?}");
+            assert!(saturated.actor.streams[&1].terminal(), "{emitter:?}");
+        }
+    }
+
+    /// Task row M6-C303: the reserved terminal slots are bounded.  Every
+    /// stream may hold one FIN and one RESET beyond the frame bound and no
+    /// more, however often its terminals are emitted, and bulk output is
+    /// still refused at the frame bound.
+    #[tokio::test]
+    async fn m6c303_reserved_terminals_are_bounded_by_the_stream_table() {
+        const STREAMS: u64 = 6;
+        let mut saturated = c303_saturated(STREAMS);
+        for _ in 0..3 {
+            for stream_id in 1..=STREAMS {
+                saturated
+                    .actor
+                    .emit_terminal(PendingOutput {
+                        stream_id,
+                        kind: FrameKind::Fin,
+                        payload: Vec::new(),
+                        reset_reason: None,
+                    })
+                    .await
+                    .expect("a FIN is retained");
+                saturated
+                    .actor
+                    .invalidate_stream(stream_id, M2_RESET_AUTH_EXPIRED)
+                    .await
+                    .expect("a RESET is retained");
+            }
+        }
+        assert_eq!(
+            saturated.actor.pending_outputs.len(),
+            C303_QUEUE_FRAMES + 2 * STREAMS as usize,
+            "one FIN and one RESET for each stream, beyond the frame bound"
+        );
+        assert!(
+            saturated.actor.pending_outputs.len()
+                <= C303_QUEUE_FRAMES
+                    + 2 * retained_stream_limit(saturated.actor.config.limits.max_streams)
+        );
+        assert_eq!(
+            saturated.actor.pending_output_bytes, 0,
+            "a terminal retains no payload"
+        );
+        // Bulk output, and a terminal that did not ask for its reserved
+        // slot (the device HTTP handler's, which holds it itself), are still
+        // refused at the frame bound.
+        for kind in [FrameKind::Data, FrameKind::Fin] {
+            let refused = saturated
+                .actor
+                .emit_or_defer(PendingOutput {
+                    stream_id: 1,
+                    kind,
+                    payload: if kind == FrameKind::Data {
+                        vec![7; 16]
+                    } else {
+                        Vec::new()
+                    },
+                    reset_reason: None,
+                })
+                .await;
+            assert!(
+                matches!(refused, Err(ClientError::QueueLimit)),
+                "{kind:?}: {refused:?}"
+            );
+        }
+        // In order: each stream's FIN leaves first, and the RESET queued
+        // behind it is dropped because the stream is then terminal.
+        let frames = saturated.drain().await;
+        assert_eq!(
+            frames,
+            (1..=STREAMS)
+                .map(|stream_id| (stream_id, FrameKind::Fin, 1, Vec::new()))
+                .collect::<Vec<_>>()
+        );
+        assert!(saturated.actor.pending_outputs.is_empty());
+    }
+
+    /// Task row M6-C303, the case left session-fatal on purpose.  A critical
+    /// control reply that finds the critical spill at its bound still
+    /// returns `QueueLimit` and ends the session: the spill is full only
+    /// when the control writer has taken nothing while the actor already
+    /// stopped reading control (`control_read_ready`), so the control
+    /// channel itself is not making progress, and a reply dropped or held
+    /// outside the bound would leave the owner waiting on a session that
+    /// cannot answer it.  Each spilled reply also carries a 5 s deadline
+    /// that ends the session the same way.
+    #[tokio::test]
+    async fn m6c303_a_control_reply_past_the_critical_spill_bound_ends_the_session() {
+        let (mut actor, _active_key, _carrier_receiver, _control_receiver) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+        let deadline = actor
+            .critical_control_deadline()
+            .expect("critical deadline should be representable");
+        let frame = Message::Text("x".into());
+        let limit = actor.pending_critical_control_frame_limit();
+        for filled in 0..limit {
+            assert_eq!(
+                actor.control_read_ready(),
+                filled + M2_PENDING_CRITICAL_CONTROL_FRAMES <= limit,
+                "the actor stops reading control before the spill can fill"
+            );
+            actor
+                .defer_critical_control(frame.clone(), deadline)
+                .expect("a frame within the bound fits the spill");
+        }
+        assert!(!actor.control_read_ready());
+        let result = actor
+            .handle_control(ControlMessage::Ping(Ping::new("ping", "session", 1, 1)))
+            .await;
+        assert!(
+            matches!(result, Err(ClientError::QueueLimit)),
+            "a control reply past the spill's bound fails closed: {result:?}"
+        );
+        assert_eq!(actor.pending_critical_controls.len(), limit);
+    }
+
     /// M6-C75 and E1-28: a relay WebSocket Ping on the control socket takes
     /// nothing from the actor.  The WebSocket layer answers it, so it has no
     /// slot in the control queue, no place in the critical spill and no
@@ -17304,9 +18027,16 @@ mod tests {
         actor
             .flush_pending_open()
             .expect("the retained head should admit after its pair has room");
-        assert!(actor.pending_open.is_none());
-        assert_eq!(actor.pending_open_queue.len(), 2);
+        // The same flush goes on to the next queued OPEN (M6-C142); the
+        // writer has one slot left, so it becomes the head and waits.
+        assert_eq!(
+            actor.pending_open.as_ref().map(|open| open.open.stream_id),
+            Some(10)
+        );
+        assert_eq!(actor.pending_open_queue.len(), 1);
+        assert_eq!(actor.pending_open_queue[0].open.stream_id, 11);
         assert!(actor.streams.contains_key(&9));
+        assert!(!actor.streams.contains_key(&10));
     }
 
     #[tokio::test]
@@ -17972,8 +18702,9 @@ mod tests {
             test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
 
         // Leave one response slot available: the first OPEN needs an atomic
-        // two-message pair and therefore becomes the pending head. A second
-        // message ID for the same stream/operation is retained behind it.
+        // two-message pair and therefore becomes the pending head. An
+        // independent OPEN and then a second message ID for the first
+        // stream/operation are retained behind it.
         for nonce in 0..15 {
             actor
                 .handle_control(ControlMessage::Ping(Ping::new(
@@ -17994,17 +18725,17 @@ mod tests {
             .expect("the first OPEN should wait for its atomic pair");
         assert!(actor.pending_open.is_some());
 
+        let other = test_open(2);
+        actor
+            .handle_control(ControlMessage::Open(other.clone()))
+            .await
+            .expect("an independent OPEN should queue behind the head");
         let mut queued = first.clone();
         queued.message_id = "pending-forget-queued".to_owned();
         actor
             .handle_control(ControlMessage::Open(queued))
             .await
             .expect("the correlated second OPEN should retain FIFO order");
-        let other = test_open(2);
-        actor
-            .handle_control(ControlMessage::Open(other.clone()))
-            .await
-            .expect("an independent OPEN should remain after the correlated one");
         let tail = test_open(3);
         actor
             .handle_control(ControlMessage::Open(tail.clone()))
@@ -18012,17 +18743,25 @@ mod tests {
             .expect("a later independent OPEN should retain its FIFO position");
         assert_eq!(actor.pending_open_queue.len(), 3);
 
-        let other_deadline = actor.pending_open_queue[1].operation_deadline;
-        for _ in 0..15 {
-            control_receiver
-                .try_recv()
-                .expect("the queued PONG burst should drain");
-        }
+        let other_deadline = actor.pending_open_queue[0].operation_deadline;
+        // Room for exactly the first OPEN's pair.  One flush answers every
+        // queued OPEN the writer has room for (M6-C142), so the independent
+        // OPEN becomes the head and waits, with the correlated one behind it.
+        control_receiver
+            .try_recv()
+            .expect("one queued PONG should drain");
         actor
             .flush_pending_open()
-            .expect("the first OPEN should admit after the writer drains");
+            .expect("the first OPEN should admit after the writer makes room");
         assert!(actor.streams.contains_key(&first.stream_id));
-        assert_eq!(actor.pending_open_queue.len(), 3);
+        assert_eq!(
+            actor
+                .pending_open
+                .as_ref()
+                .map(|open| open.open.message_id.clone()),
+            Some(other.message_id.clone())
+        );
+        assert_eq!(actor.pending_open_queue.len(), 2);
 
         let (sequence, final_state) = test_owner_forget_sequence(first.stream_id);
         {
@@ -18060,24 +18799,36 @@ mod tests {
             .expect("the carrier barrier should complete FORGET");
         assert!(!actor.streams.contains_key(&first.stream_id));
 
-        assert_eq!(actor.pending_open_queue.len(), 2);
+        let head = actor
+            .pending_open
+            .as_ref()
+            .expect("the independent OPEN is still the head");
+        assert_eq!(head.open.message_id, other.message_id);
         assert_eq!(
-            actor.pending_open_queue[0].open.message_id,
-            other.message_id
-        );
-        assert_eq!(actor.pending_open_queue[1].open.message_id, tail.message_id);
-        assert_eq!(
-            actor.pending_open_queue[0].operation_deadline.monotonic, other_deadline.monotonic,
+            head.operation_deadline.monotonic, other_deadline.monotonic,
             "purging the matching OPEN must not extend the next operation deadline"
         );
+        assert_eq!(actor.pending_open_queue.len(), 1);
+        assert_eq!(actor.pending_open_queue[0].open.message_id, tail.message_id);
 
+        for _ in 0..2 {
+            control_receiver
+                .try_recv()
+                .expect("a queued response should drain");
+        }
         actor
             .flush_pending_open()
             .expect("the next independent OPEN should retain FIFO order");
         assert!(actor.streams.contains_key(&other.stream_id));
-        assert!(actor.pending_open.is_none());
-        assert_eq!(actor.pending_open_queue.len(), 1);
-        assert_eq!(actor.pending_open_queue[0].open.message_id, tail.message_id);
+        assert_eq!(
+            actor
+                .pending_open
+                .as_ref()
+                .map(|open| open.open.message_id.clone()),
+            Some(tail.message_id.clone())
+        );
+        assert!(actor.pending_open_queue.is_empty());
+        assert!(!actor.streams.contains_key(&tail.stream_id));
     }
 
     #[tokio::test]
@@ -21135,6 +21886,54 @@ mod tests {
         assert_eq!(aborted.closed_connection_id, candidate_key.connection_id);
     }
 
+    /// Task row M6-C275: a `ROTATE_ABORT` for an attempt this connector was
+    /// never sent a `ROTATE_PREPARE` for is a protocol error.  The rotation
+    /// journal refuses it before `handle_rotate_abort` runs, because it binds
+    /// no attempt this connector holds, and `handle_control` returns the error
+    /// to its caller.  An owner must therefore not send one for an attempt it
+    /// has not published.
+    #[tokio::test]
+    async fn an_abort_for_an_attempt_never_prepared_is_a_protocol_error() {
+        let (mut actor, active_key, _active_receiver, mut control_receiver) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        let unpublished = RotationAttemptIdentity::new(
+            "session",
+            1,
+            "owner",
+            "rotation-never-prepared",
+            active_key.generation,
+            active_key.generation + 1,
+            active_key.connection_id.clone(),
+            "candidate-never-prepared",
+        );
+        let refused = actor
+            .handle_control(ControlMessage::RotateAbort(RotateAbort {
+                message_id: "abort".to_owned(),
+                reply_to: String::new(),
+                attempt: unpublished,
+                reason: "candidate handshake timeout".to_owned(),
+                remaining_ms: 5_000,
+            }))
+            .await
+            .expect_err("an ABORT for an unknown attempt must not be accepted");
+        assert!(
+            matches!(
+                &refused,
+                ClientError::Protocol(detail)
+                    if detail == "rotation message does not bind the active attempt"
+            ),
+            "{refused}"
+        );
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        assert!(
+            drain_control_messages(&mut control_receiver)
+                .iter()
+                .all(|message| !matches!(message, ControlMessage::RotateAborted(_))),
+            "no ROTATE_ABORTED answers it"
+        );
+    }
+
     /// Task row M2-07, review: a crossed QUIESCE never replaces the owner's
     /// decision.  If ROTATE_ABORT never arrives, the overlap deadline moves
     /// the attempt to `Recovering` and the session fails with the bounded,
@@ -21879,5 +22678,882 @@ mod tests {
                 .iter()
                 .all(|message| !matches!(message, ControlMessage::RotateDrained(_)))
         );
+    }
+
+    /// A test carrier with no reader or writer task, and its command queue.
+    fn c274_carrier(key: &CarrierKey) -> (Carrier, mpsc::Receiver<CarrierCommand>) {
+        let (tx, receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
+        (
+            Carrier {
+                key: key.clone(),
+                local_addr: None,
+                tx,
+                pending_controls: BTreeMap::new(),
+                reader_cancel: CancellationToken::new(),
+                reader: None,
+                writer: None,
+            },
+            receiver,
+        )
+    }
+
+    /// Task row M6-C274: the owner's RECOVERY_BEGIN for the lost active
+    /// carrier `lost`, handled by the real `handle_recovery_begin`.
+    async fn c274_begin_recovery(actor: &mut M2Actor, lost: &CarrierKey, successor: &CarrierKey) {
+        c274_begin_recovery_episode(actor, lost, successor, "c274").await;
+    }
+
+    /// [`c274_begin_recovery`] for the episode named by `label`.
+    async fn c274_begin_recovery_episode(
+        actor: &mut M2Actor,
+        lost: &CarrierKey,
+        successor: &CarrierKey,
+        label: &str,
+    ) {
+        let remaining_ms = actor.rotation.config().recovery_timeout_ms;
+        actor
+            .handle_recovery_begin(RecoveryBegin {
+                message_id: format!("{label}-recovery-begin"),
+                reply_to: String::new(),
+                attempt: RotationAttemptIdentity::new(
+                    "session",
+                    1,
+                    "owner",
+                    format!("{label}-recovery"),
+                    lost.generation,
+                    successor.generation,
+                    lost.connection_id.clone(),
+                    successor.connection_id.clone(),
+                ),
+                episode_id: format!("{label}-episode"),
+                attempt_no: 1,
+                roster: tunnel_protocol::rotation_control::StreamRoster::new(
+                    format!("{label}-recovery-snapshot"),
+                    vec![],
+                ),
+                remaining_ms,
+            })
+            .await
+            .expect("RECOVERY_BEGIN is accepted after the carrier loss");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Recovering);
+    }
+
+    /// Task row M6-C274: activate `successor` for the episode
+    /// [`c274_begin_recovery`] began.  The closure/snapshot/READY handshake
+    /// is recorded as done (as the other recovery activation tests do); the
+    /// activation itself is the real `maybe_finish_recovery`.
+    async fn c274_finish_recovery(
+        actor: &mut M2Actor,
+        successor: &CarrierKey,
+    ) -> mpsc::Receiver<CarrierCommand> {
+        let now = actor.now_ms();
+        actor
+            .rotation
+            .reserve_recovery_socket(now)
+            .expect("the recovery replacement is reserved");
+        actor
+            .recovery
+            .as_mut()
+            .expect("the recovery episode is in flight")
+            .progress = RecoveryProgress::finished_for_test("c274-combined");
+        let (carrier, receiver) = c274_carrier(successor);
+        actor.candidate = Some(carrier);
+        actor
+            .maybe_finish_recovery()
+            .await
+            .expect("recovery activates its replacement");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        assert_eq!(&actor.active.key, successor);
+        assert!(actor.recovery.is_none());
+        receiver
+    }
+
+    /// Task row M6-C274: the owner's ordinary ROTATE_PREPARE for a rotation
+    /// away from the current active carrier, through the real journaled
+    /// `handle_control`, followed by the candidate's installation.  The
+    /// fixture has no relay to dial, so the dial `handle_rotate_prepare`
+    /// started is cancelled and joined and the candidate carrier is put in
+    /// place as `maybe_install_candidate` would leave it; that function's
+    /// trailing `apply_pending_quiesce` is left to the caller.
+    async fn c274_prepare_rotation(
+        actor: &mut M2Actor,
+        label: &str,
+    ) -> (
+        RotationAttemptIdentity,
+        CarrierKey,
+        mpsc::Receiver<CarrierCommand>,
+    ) {
+        let old_key = actor.active.key.clone();
+        let candidate_key =
+            CarrierKey::new(old_key.generation + 1, format!("c274-{label}-candidate"));
+        let attempt = RotationAttemptIdentity::new(
+            "session",
+            1,
+            "owner",
+            format!("c274-{label}-rotation"),
+            old_key.generation,
+            candidate_key.generation,
+            old_key.connection_id.clone(),
+            candidate_key.connection_id.clone(),
+        );
+        actor
+            .handle_control(ControlMessage::RotatePrepare(RotatePrepare {
+                message_id: format!("c274-{label}-prepare"),
+                reply_to: String::new(),
+                attempt: attempt.clone(),
+                attachment_purpose: DataAttachmentPurpose::RotationCandidate,
+                attachment_ticket: format!("c274-{label}-ticket"),
+                reconnect_credential: None,
+                remaining_ms: 5_000,
+            }))
+            .await
+            .expect("ROTATE_PREPARE is accepted");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Preparing);
+        let (_, dial, _) = actor
+            .pending_candidate
+            .take()
+            .expect("ROTATE_PREPARE started a candidate dial")
+            .into_resources();
+        dial.abort();
+        let _ = dial.await;
+        let now = actor.now_ms();
+        actor
+            .rotation
+            .candidate_ready(&attempt, now)
+            .expect("the candidate is ready");
+        let (candidate, candidate_receiver) = c274_carrier(&candidate_key);
+        actor.candidate = Some(candidate);
+        (attempt, candidate_key, candidate_receiver)
+    }
+
+    /// Which of the two arrival orders a fresh rotation's QUIESCE takes
+    /// (`apply_pending_quiesce`: "Control delivery can beat the socket reader
+    /// event").
+    #[derive(Clone, Copy)]
+    enum C274QuiesceOrder {
+        /// The candidate is installed first (`maybe_install_candidate` runs
+        /// `apply_pending_quiesce`), then QUIESCE is read.
+        CandidateInstalledFirst,
+        /// QUIESCE is read before anything re-applies a held one.
+        QuiesceFirst,
+    }
+
+    /// Task row M6-C274: drive one ordinary scheduled rotation from `Active`
+    /// through ROTATE_COMPLETE with the owner's real control messages, and
+    /// return the activated carrier's queue.  `active_receiver` is the
+    /// current active carrier's queue.
+    async fn c274_complete_a_fresh_rotation(
+        actor: &mut M2Actor,
+        active_receiver: mpsc::Receiver<CarrierCommand>,
+        control_receiver: &mut mpsc::Receiver<crate::QueuedMessage>,
+        order: C274QuiesceOrder,
+    ) -> mpsc::Receiver<CarrierCommand> {
+        let mut active_receiver = active_receiver;
+        let _ = drain_control_messages(control_receiver);
+        while active_receiver.try_recv().is_ok() {}
+        let old_key = actor.active.key.clone();
+        let completed_before = actor.rotations_completed;
+        let (attempt, candidate_key, candidate_receiver) =
+            c274_prepare_rotation(actor, "fresh").await;
+        if matches!(order, C274QuiesceOrder::CandidateInstalledFirst) {
+            // `maybe_install_candidate` and every deadline tick run this.
+            actor
+                .apply_pending_quiesce()
+                .expect("installing the fresh candidate applies no stale QUIESCE");
+        }
+
+        let snapshot_id = "c274-fresh-snapshot";
+        actor
+            .handle_control(ControlMessage::RotateQuiesce(RotateQuiesce {
+                message_id: "c274-fresh-quiesce".to_owned(),
+                reply_to: "c274-fresh-prepare".to_owned(),
+                attempt: attempt.clone(),
+                roster: tunnel_protocol::rotation_control::StreamRoster::new(snapshot_id, vec![]),
+                remaining_ms: 5_000,
+            }))
+            .await
+            .expect("the fresh rotation's QUIESCE is accepted");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Quiescing);
+        assert!(
+            matches!(active_receiver.try_recv(), Ok(CarrierCommand::Barrier)),
+            "the fresh rotation's fence barrier is queued on the active carrier"
+        );
+        actor
+            .handle_barrier_complete(&old_key)
+            .expect("the fence barrier drains");
+        let local_frozen = drain_control_messages(control_receiver)
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateFrozen(frozen) => Some(frozen),
+                _ => None,
+            })
+            .expect("ROTATE_FROZEN is sent for the fresh rotation");
+        assert_eq!(local_frozen.attempt, attempt);
+        assert_eq!(local_frozen.reply_to, "c274-fresh-quiesce");
+
+        let peer_fence = FenceSnapshot::new(snapshot_id, vec![]);
+        actor
+            .handle_control(ControlMessage::RotateFrozen(RotateFrozen {
+                message_id: "c274-fresh-peer-frozen".to_owned(),
+                reply_to: local_frozen.message_id.clone(),
+                attempt: attempt.clone(),
+                snapshot: peer_fence.clone(),
+            }))
+            .await
+            .expect("the owner's fence is accepted");
+        let local_drained = drain_control_messages(control_receiver)
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateDrained(drained) => Some(drained),
+                _ => None,
+            })
+            .expect("ROTATE_DRAINED is sent for the fresh rotation");
+        actor
+            .handle_control(ControlMessage::RotateDrained(RotateDrained {
+                message_id: "c274-fresh-peer-drained".to_owned(),
+                reply_to: local_frozen.message_id.clone(),
+                attempt: attempt.clone(),
+                proof: tunnel_protocol::rotation_control::DrainProof::new(
+                    snapshot_id,
+                    local_frozen.snapshot.digest().expect("local fence digest"),
+                    Direction::ConnectorToRelay,
+                    vec![],
+                ),
+            }))
+            .await
+            .expect("the owner's drain proof is accepted");
+        actor
+            .handle_control(ControlMessage::RotateCommit(RotateCommit {
+                message_id: "c274-fresh-commit".to_owned(),
+                reply_to: local_drained.message_id.clone(),
+                attempt: attempt.clone(),
+                snapshot_id: snapshot_id.to_owned(),
+                drain_proofs: vec![
+                    tunnel_protocol::rotation_control::DrainProofRef {
+                        snapshot_id: snapshot_id.to_owned(),
+                        fence_digest: local_frozen.snapshot.digest().expect("local fence digest"),
+                        direction: Direction::ConnectorToRelay,
+                    },
+                    tunnel_protocol::rotation_control::DrainProofRef {
+                        snapshot_id: snapshot_id.to_owned(),
+                        fence_digest: peer_fence.digest().expect("peer fence digest"),
+                        direction: Direction::RelayToConnector,
+                    },
+                ],
+            }))
+            .await
+            .expect("the fresh rotation commits");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Retiring);
+        let committed = drain_control_messages(control_receiver)
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateCommitted(committed) => Some(committed),
+                _ => None,
+            })
+            .expect("ROTATE_COMMITTED is sent for the fresh rotation");
+
+        // The old carrier has no task: dropping its queue lets its close be
+        // joined at once.
+        drop(active_receiver);
+        actor
+            .handle_control(ControlMessage::RotateRetire(RotateRetire {
+                message_id: "c274-fresh-retire".to_owned(),
+                reply_to: committed.message_id.clone(),
+                attempt: attempt.clone(),
+                snapshot_id: snapshot_id.to_owned(),
+            }))
+            .await
+            .expect("the fresh rotation retires the old carrier");
+        let retired = drain_control_messages(control_receiver)
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateRetired(retired) => Some(retired),
+                _ => None,
+            })
+            .expect("ROTATE_RETIRED is sent for the fresh rotation");
+        assert_eq!(retired.closed_connection_id, old_key.connection_id);
+        actor
+            .handle_control(ControlMessage::RotateComplete(RotateComplete {
+                message_id: "c274-fresh-complete".to_owned(),
+                reply_to: retired.message_id.clone(),
+                attempt,
+                snapshot_id: snapshot_id.to_owned(),
+                forced: false,
+                reason: None,
+            }))
+            .await
+            .expect("the fresh rotation completes");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        assert_eq!(actor.active.key, candidate_key);
+        assert_eq!(actor.rotations_completed, completed_before + 1);
+        assert!(actor.retiring.is_none());
+        assert!(actor.candidate.is_none());
+        candidate_receiver
+    }
+
+    /// Task row M6-C274: an actor that read ROTATE_QUIESCE, queued the fence
+    /// barrier on its active carrier, lost that carrier before the barrier
+    /// drained, and then recovered onto a successor.  Returns the actor in
+    /// `Active`, the successor's queue and the control queue.
+    async fn c274_actor_recovered_from_a_loss_in_quiescing() -> (
+        M2Actor,
+        mpsc::Receiver<CarrierCommand>,
+        mpsc::Receiver<crate::QueuedMessage>,
+    ) {
+        let (mut actor, old_key, mut old_receiver, control_receiver) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let (attempt, candidate_key, candidate_receiver) =
+            c274_prepare_rotation(&mut actor, "lost").await;
+
+        actor
+            .handle_control(ControlMessage::RotateQuiesce(RotateQuiesce {
+                message_id: "c274-lost-quiesce".to_owned(),
+                reply_to: "c274-lost-prepare".to_owned(),
+                attempt,
+                roster: tunnel_protocol::rotation_control::StreamRoster::new(
+                    "c274-lost-snapshot",
+                    vec![],
+                ),
+                remaining_ms: 5_000,
+            }))
+            .await
+            .expect("QUIESCE is accepted");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Quiescing);
+        assert!(
+            matches!(old_receiver.try_recv(), Ok(CarrierCommand::Barrier)),
+            "the fence barrier is queued on the active carrier"
+        );
+        assert!(actor.quiesce.barrier_queued());
+
+        // The active carrier is lost before its barrier drains: no
+        // BarrierComplete will ever arrive for it.  Neither carrier has a
+        // task, so dropping the queues lets each close be joined at once.
+        drop(old_receiver);
+        drop(candidate_receiver);
+        actor
+            .mark_carrier_closed(&old_key, true, true)
+            .await
+            .expect("the active carrier's loss is recorded");
+        let successor_key = CarrierKey::new(candidate_key.generation + 1, "c274-successor");
+        c274_begin_recovery(&mut actor, &old_key, &successor_key).await;
+        // The deadline tick runs this throughout the episode.
+        actor
+            .apply_pending_quiesce()
+            .expect("a tick during recovery applies nothing");
+        let successor_receiver = c274_finish_recovery(&mut actor, &successor_key).await;
+        (actor, successor_receiver, control_receiver)
+    }
+
+    /// Task row M6-C274, candidate installed before QUIESCE.  Before the
+    /// fix the QUIESCE of the rotation that recovery superseded was still
+    /// held, so installing the next rotation's candidate re-applied it
+    /// against the new attempt and failed the session.
+    #[tokio::test]
+    async fn c274_a_rotation_after_a_carrier_loss_in_quiescing_completes() {
+        let (mut actor, successor_receiver, mut control_receiver) =
+            c274_actor_recovered_from_a_loss_in_quiescing().await;
+        let _activated = c274_complete_a_fresh_rotation(
+            &mut actor,
+            successor_receiver,
+            &mut control_receiver,
+            C274QuiesceOrder::CandidateInstalledFirst,
+        )
+        .await;
+    }
+
+    /// Task row M6-C274, QUIESCE read first.  Before the fix the held
+    /// QUIESCE made the next rotation's own QUIESCE a "semantic duplicate"
+    /// with a changed message ID.
+    #[tokio::test]
+    async fn c274_a_quiesce_after_a_carrier_loss_in_quiescing_is_not_a_changed_duplicate() {
+        let (mut actor, successor_receiver, mut control_receiver) =
+            c274_actor_recovered_from_a_loss_in_quiescing().await;
+        let _activated = c274_complete_a_fresh_rotation(
+            &mut actor,
+            successor_receiver,
+            &mut control_receiver,
+            C274QuiesceOrder::QuiesceFirst,
+        )
+        .await;
+    }
+
+    /// Task row M6-C274: a fence barrier that was queued on the lost carrier
+    /// must not be remembered against the successor.  Before the fix
+    /// `queue_pending_forget_barriers` skipped the active carrier for as
+    /// long as that barrier was "queued", which after the loss was forever,
+    /// so a STREAM_FORGET in `Active` never got its barrier and never
+    /// reclaimed the stream.
+    #[tokio::test]
+    async fn c274_a_stream_forget_after_a_carrier_loss_in_quiescing_is_not_stalled() {
+        let (mut actor, mut successor_receiver, _control_receiver) =
+            c274_actor_recovered_from_a_loss_in_quiescing().await;
+        while successor_receiver.try_recv().is_ok() {}
+        let (stream, final_state) = test_stream_with_owner_forget_proof(1);
+        actor.streams.insert(1, stream);
+        actor
+            .handle_stream_forget(tunnel_protocol::rotation_control::StreamForget {
+                message_id: "c274-forget".to_owned(),
+                reply_to: String::new(),
+                session_id: "session".to_owned(),
+                epoch: 1,
+                stream_id: 1,
+                operation_id: "operation".to_owned(),
+                direction: Direction::RelayToConnector,
+                final_state,
+            })
+            .expect("STREAM_FORGET is accepted");
+        assert!(
+            matches!(successor_receiver.try_recv(), Ok(CarrierCommand::Barrier)),
+            "the forget barrier is queued on the active carrier"
+        );
+        let active_key = actor.active.key.clone();
+        actor
+            .handle_barrier_complete(&active_key)
+            .expect("the forget barrier drains");
+        assert!(actor.pending_forgets.is_empty());
+        assert!(!actor.streams.contains_key(&1), "the stream is reclaimed");
+    }
+
+    /// Task row M6-C274: the active carrier is lost in `Retiring` while the
+    /// owner's ROTATE_RETIRE is deferred behind ACK debt the old carrier's
+    /// full queue could not take.  Recovery closes the old carrier itself
+    /// and attests it in RECOVERY_CLOSED, so the deferred RETIRE is void.
+    /// Before the fix it was kept, and the next deadline tick retried it
+    /// against the recovery attempt and ended the session.
+    #[tokio::test]
+    async fn c274_a_deferred_retire_does_not_survive_a_carrier_loss_in_retiring() {
+        let (
+            mut actor,
+            attempt,
+            candidate_key,
+            old_closed,
+            old_carrier_task,
+            candidate_receiver,
+            mut control_receiver,
+        ) = retiring_connector_actor().await;
+
+        // The old carrier's queue is full and stream 1 still owes it an ACK.
+        // This test's runtime is single-threaded and nothing below yields
+        // before RETIRE is handled, so the old carrier's task cannot drain
+        // the queue first.
+        {
+            let retiring = actor.retiring.as_mut().expect("old carrier is retiring");
+            while retiring.tx.try_send(CarrierCommand::Barrier).is_ok() {}
+            let mut debt = PendingCarrierControl::default();
+            debt.record_ack(1);
+            retiring.pending_controls.insert(1, debt);
+        }
+        let committed_message_id = actor
+            .phase_ids
+            .local_committed
+            .clone()
+            .expect("ROTATE_COMMITTED was sent");
+        actor
+            .handle_control(ControlMessage::RotateRetire(RotateRetire {
+                message_id: "c274-deferred-retire".to_owned(),
+                reply_to: committed_message_id,
+                attempt,
+                snapshot_id: "snapshot".to_owned(),
+            }))
+            .await
+            .expect("RETIRE is accepted and deferred");
+        assert!(
+            actor.pending_retire.is_some(),
+            "RETIRE waits for the old carrier's ACK debt"
+        );
+        assert!(actor.retiring.is_some());
+
+        // The activated carrier is lost; it has no task, so dropping its
+        // queue lets its close be joined at once.
+        drop(candidate_receiver);
+        actor
+            .mark_carrier_closed(&candidate_key, true, true)
+            .await
+            .expect("the active carrier's loss is recorded");
+        let successor_key = CarrierKey::new(candidate_key.generation + 1, "c274-successor");
+        c274_begin_recovery(&mut actor, &candidate_key, &successor_key).await;
+        assert!(
+            old_closed.load(Ordering::SeqCst),
+            "recovery closes the old carrier"
+        );
+        old_carrier_task.await.expect("old carrier task joins");
+        assert!(actor.retiring.is_none());
+        assert!(
+            actor.rotation_reply_cache.is_empty(),
+            "the superseded attempt's cached replies are released with its journal"
+        );
+
+        // What the deadline tick runs, during the episode and after it.
+        actor
+            .retry_pending_retire()
+            .await
+            .expect("a tick during recovery retries no superseded RETIRE");
+        let successor_receiver = c274_finish_recovery(&mut actor, &successor_key).await;
+        actor
+            .retry_pending_retire()
+            .await
+            .expect("a tick after recovery retries no superseded RETIRE");
+        assert!(actor.pending_retire.is_none());
+
+        let _activated = c274_complete_a_fresh_rotation(
+            &mut actor,
+            successor_receiver,
+            &mut control_receiver,
+            C274QuiesceOrder::CandidateInstalledFirst,
+        )
+        .await;
+    }
+
+    /// Task row M6-C274 follow-up: an actor in `Active` holding stream 1 and
+    /// its owner-proven STREAM_FORGET, whose only carrier is then lost.
+    /// `barrier_queued` chooses whether the forget's drain barrier reached
+    /// the lost carrier's queue or was still waiting for room in it.
+    /// `connector_saw_the_loss` chooses whether this connector observed the
+    /// carrier close before the owner's RECOVERY_BEGIN, or the owner knew
+    /// first (E1-60) and RECOVERY_BEGIN itself closes the carrier, whose
+    /// reader and writer tasks are then joined by that close.
+    async fn c274_actor_with_a_forget_owed_on_a_lost_carrier(
+        barrier_queued: bool,
+        connector_saw_the_loss: bool,
+    ) -> (M2Actor, CarrierKey, mpsc::Receiver<crate::QueuedMessage>) {
+        let (mut actor, old_key, mut old_receiver, control_receiver) = test_actor_with_carrier(1);
+        if !barrier_queued {
+            // The one-frame queue is full when the FORGET arrives.
+            actor
+                .active
+                .tx
+                .try_send(CarrierCommand::Barrier)
+                .expect("the queue has one slot");
+        }
+        let (stream, final_state) = test_stream_with_owner_forget_proof(1);
+        actor.streams.insert(1, stream);
+        actor
+            .handle_stream_forget(tunnel_protocol::rotation_control::StreamForget {
+                message_id: "c274-owed-forget".to_owned(),
+                reply_to: String::new(),
+                session_id: "session".to_owned(),
+                epoch: 1,
+                stream_id: 1,
+                operation_id: "operation".to_owned(),
+                direction: Direction::RelayToConnector,
+                final_state,
+            })
+            .expect("STREAM_FORGET is accepted");
+        let pending = actor
+            .pending_forgets
+            .get(&1)
+            .expect("the FORGET is pending");
+        assert_eq!(pending.carriers, vec![old_key.clone()]);
+        assert_eq!(pending.barriers.queued(&old_key), barrier_queued);
+        assert!(matches!(
+            old_receiver.try_recv(),
+            Ok(CarrierCommand::Barrier)
+        ));
+
+        if !connector_saw_the_loss {
+            // The carrier is still attached here.  Its writer never reaches
+            // the barrier; it ends only when RECOVERY_BEGIN closes it.
+            let reader_cancel = actor.active.reader_cancel.clone();
+            actor.active.reader = Some(tokio::spawn(async move {
+                reader_cancel.cancelled().await;
+            }));
+            actor.active.writer = Some(tokio::spawn(async move {
+                while let Some(command) = old_receiver.recv().await {
+                    if let CarrierCommand::Close(reply) = command {
+                        let _ = reply.send(());
+                        break;
+                    }
+                }
+            }));
+            return (actor, old_key, control_receiver);
+        }
+        // The carrier is lost with the barrier undrained.  It has no task,
+        // so dropping its queue lets its close be joined at once.
+        drop(old_receiver);
+        actor
+            .mark_carrier_closed(&old_key, true, true)
+            .await
+            .expect("the active carrier's loss is recorded");
+        // What the deadline tick runs before RECOVERY_BEGIN.  The closed
+        // carrier's queue is gone, so there is nothing to barrier there and
+        // nothing to fail on.
+        actor
+            .retry_pending_forget_barriers()
+            .expect("a tick after the loss does not fail on the closed carrier");
+        (actor, old_key, control_receiver)
+    }
+
+    /// Task row M6-C274 follow-up: recover, then require the FORGET to be
+    /// completed by a barrier on the successor, the only carrier left.
+    async fn c274_recover_and_reclaim_the_forgotten_stream(
+        mut actor: M2Actor,
+        old_key: CarrierKey,
+    ) {
+        let successor_key = CarrierKey::new(old_key.generation + 1, "c274-successor");
+        c274_begin_recovery(&mut actor, &old_key, &successor_key).await;
+        // What the deadline tick runs during the episode.
+        actor
+            .retry_pending_forget_barriers()
+            .expect("a tick during recovery does not fail on the closed carrier");
+        assert!(
+            actor.pending_forgets.contains_key(&1),
+            "nothing is reclaimed while no carrier is active"
+        );
+        let mut successor_receiver = c274_finish_recovery(&mut actor, &successor_key).await;
+        while successor_receiver.try_recv().is_ok() {}
+        assert!(
+            actor.pending_forgets.contains_key(&1),
+            "reclamation still waits for a barrier on the successor"
+        );
+        actor
+            .retry_pending_forget_barriers()
+            .expect("a tick after recovery queues the barrier on the successor");
+        assert!(
+            matches!(successor_receiver.try_recv(), Ok(CarrierCommand::Barrier)),
+            "the forget barrier is queued on the successor carrier"
+        );
+        actor
+            .handle_barrier_complete(&successor_key)
+            .expect("the successor's barrier drains");
+        assert!(actor.pending_forgets.is_empty());
+        assert!(!actor.streams.contains_key(&1), "the stream is reclaimed");
+    }
+
+    /// Task row M6-C274 follow-up.  A FORGET whose barrier was queued on the
+    /// carrier that was then lost waited for that carrier's BarrierComplete
+    /// for ever: the stream was never reclaimed, and as a pre-QUIESCE forget
+    /// it also kept every later rotation's QUIESCE from being applied.
+    #[tokio::test]
+    async fn c274_a_forget_barrier_queued_on_a_lost_carrier_moves_to_the_successor() {
+        for connector_saw_the_loss in [true, false] {
+            let (actor, old_key, _control_receiver) =
+                c274_actor_with_a_forget_owed_on_a_lost_carrier(true, connector_saw_the_loss).await;
+            c274_recover_and_reclaim_the_forgotten_stream(actor, old_key).await;
+        }
+    }
+
+    /// Task row M6-C274 follow-up.  A FORGET whose barrier had not been
+    /// queued yet (the carrier's queue was full) was retried by the next
+    /// deadline tick against a carrier that no longer existed, and ended the
+    /// session with "carrier disappeared before barrier completion".
+    #[tokio::test]
+    async fn c274_a_forget_barrier_not_yet_queued_on_a_lost_carrier_does_not_end_the_session() {
+        for connector_saw_the_loss in [true, false] {
+            let (actor, old_key, _control_receiver) =
+                c274_actor_with_a_forget_owed_on_a_lost_carrier(false, connector_saw_the_loss)
+                    .await;
+            c274_recover_and_reclaim_the_forgotten_stream(actor, old_key).await;
+        }
+    }
+
+    /// Task row M6-C274, found by the real-socket gate: a second recovery
+    /// episode in one session that begins inside an ordinary rotation.  The
+    /// first episode's completed record is still retained, and
+    /// `handle_recovery_begin` refused any new episode unless the rotation
+    /// phase was `Active`, so the session ended with "RECOVERY_BEGIN changed
+    /// while a recovery episode is active" although no episode was active.
+    #[tokio::test]
+    async fn c274_a_second_recovery_episode_may_begin_inside_a_rotation() {
+        let (mut actor, mut successor_receiver, mut control_receiver) =
+            c274_actor_recovered_from_a_loss_in_quiescing().await;
+        assert!(
+            actor.completed_recovery.is_some(),
+            "the first episode's record is retained"
+        );
+        let first_successor = actor.active.key.clone();
+        let (attempt, candidate_key, candidate_receiver) =
+            c274_prepare_rotation(&mut actor, "second-loss").await;
+        actor
+            .handle_control(ControlMessage::RotateQuiesce(RotateQuiesce {
+                message_id: "c274-second-loss-quiesce".to_owned(),
+                reply_to: "c274-second-loss-prepare".to_owned(),
+                attempt,
+                roster: tunnel_protocol::rotation_control::StreamRoster::new(
+                    "c274-second-loss-snapshot",
+                    vec![],
+                ),
+                remaining_ms: 5_000,
+            }))
+            .await
+            .expect("QUIESCE is accepted");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Quiescing);
+        while successor_receiver.try_recv().is_ok() {}
+        drop(successor_receiver);
+        drop(candidate_receiver);
+        actor
+            .mark_carrier_closed(&first_successor, true, true)
+            .await
+            .expect("the active carrier's loss is recorded");
+
+        let second_successor =
+            CarrierKey::new(candidate_key.generation + 1, "c274-second-successor");
+        c274_begin_recovery_episode(
+            &mut actor,
+            &first_successor,
+            &second_successor,
+            "c274-second",
+        )
+        .await;
+        let second_receiver = c274_finish_recovery(&mut actor, &second_successor).await;
+        let _activated = c274_complete_a_fresh_rotation(
+            &mut actor,
+            second_receiver,
+            &mut control_receiver,
+            C274QuiesceOrder::CandidateInstalledFirst,
+        )
+        .await;
+    }
+
+    /// Task row M6-C274 follow-up: stream `stream_id` and its owner-proven
+    /// STREAM_FORGET, received now.
+    fn c274_receive_a_forget(actor: &mut M2Actor, stream_id: u64) {
+        let (stream, final_state) = test_stream_with_owner_forget_proof(stream_id);
+        actor.streams.insert(stream_id, stream);
+        actor
+            .handle_stream_forget(tunnel_protocol::rotation_control::StreamForget {
+                message_id: format!("c274-forget-{stream_id}"),
+                reply_to: String::new(),
+                session_id: "session".to_owned(),
+                epoch: 1,
+                stream_id,
+                operation_id: "operation".to_owned(),
+                direction: Direction::RelayToConnector,
+                final_state,
+            })
+            .expect("STREAM_FORGET is accepted");
+    }
+
+    /// Task row M6-C274 follow-up, the overlap-deadline close site
+    /// (`force_close_retiring_carrier`).  A FORGET received in `Retiring`
+    /// names the old carrier; its barrier there never drains, and the forced
+    /// completion closes that carrier.  The FORGET waited for the closed
+    /// carrier's BarrierComplete for the rest of the session.
+    #[tokio::test]
+    async fn c274_a_forget_owed_on_a_force_closed_retiring_carrier_is_not_stalled() {
+        let (
+            mut actor,
+            attempt,
+            candidate_key,
+            old_closed,
+            old_carrier_task,
+            _candidate_receiver,
+            _control_receiver,
+        ) = retiring_connector_actor().await;
+        let old_key = actor.retiring.as_ref().expect("old carrier").key.clone();
+        c274_receive_a_forget(&mut actor, 2);
+        let pending = actor
+            .pending_forgets
+            .get(&2)
+            .expect("the FORGET is pending");
+        assert!(pending.barriers.queued(&old_key) && pending.barriers.queued(&candidate_key));
+        actor
+            .handle_barrier_complete(&candidate_key)
+            .expect("the active carrier's barrier drains");
+        assert!(actor.pending_forgets.contains_key(&2));
+
+        cross_overlap_deadline_and_grace(&mut actor);
+        actor
+            .handle_rotate_complete(RotateComplete {
+                message_id: "c274-forced-complete".to_owned(),
+                reply_to: String::new(),
+                attempt,
+                snapshot_id: "snapshot".to_owned(),
+                forced: true,
+                reason: Some("connector_retirement_missing".to_owned()),
+            })
+            .await
+            .expect("the forced completion is absorbed");
+        assert!(old_closed.load(Ordering::SeqCst));
+        old_carrier_task.await.expect("old carrier task joins");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        assert!(
+            actor.pending_forgets.is_empty() && !actor.streams.contains_key(&2),
+            "the barrier owed on the force-closed carrier is satisfied by its close"
+        );
+    }
+
+    /// Task row M6-C274 follow-up, the two candidate close sites of an
+    /// aborted rotation: the candidate's own close seen first
+    /// (`mark_carrier_closed`), or the owner's ROTATE_ABORT closing it
+    /// (`close_candidate_resources`).  A FORGET received in `Preparing`
+    /// names the installed candidate; before the fix it waited for the
+    /// closed candidate's BarrierComplete for the rest of the session and,
+    /// as a pre-QUIESCE forget, held back every later rotation's QUIESCE.
+    #[tokio::test]
+    async fn c274_a_forget_owed_on_an_aborted_candidate_is_not_stalled() {
+        for connector_saw_the_close in [true, false] {
+            let (mut actor, active_key, mut active_receiver, mut control_receiver) =
+                test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+            let (attempt, candidate_key, candidate_receiver) =
+                c274_prepare_rotation(&mut actor, "aborted").await;
+            c274_receive_a_forget(&mut actor, 2);
+            let pending = actor
+                .pending_forgets
+                .get(&2)
+                .expect("the FORGET is pending");
+            assert!(
+                pending.barriers.queued(&active_key) && pending.barriers.queued(&candidate_key)
+            );
+            assert!(matches!(
+                active_receiver.try_recv(),
+                Ok(CarrierCommand::Barrier)
+            ));
+            actor
+                .handle_barrier_complete(&active_key)
+                .expect("the active carrier's barrier drains");
+            assert!(actor.pending_forgets.contains_key(&2));
+
+            // The candidate has no task: dropping its queue lets its close
+            // be joined at once.
+            drop(candidate_receiver);
+            if connector_saw_the_close {
+                actor
+                    .mark_carrier_closed(&candidate_key, true, true)
+                    .await
+                    .expect("the candidate close is held for the owner's ABORT");
+            }
+            let _ = drain_control_messages(&mut control_receiver);
+            actor
+                .handle_control(ControlMessage::RotateAbort(RotateAbort {
+                    message_id: "c274-abort".to_owned(),
+                    reply_to: String::new(),
+                    attempt: attempt.clone(),
+                    reason: "candidate transport lost".to_owned(),
+                    remaining_ms: 5_000,
+                }))
+                .await
+                .expect("the owner's ABORT is accepted");
+            assert!(actor.candidate.is_none());
+            // What the deadline tick runs while the abort is settling.
+            actor
+                .retry_pending_forget_barriers()
+                .expect("a tick does not fail on the closed candidate");
+            let aborted = drain_control_messages(&mut control_receiver)
+                .into_iter()
+                .find_map(|message| match message {
+                    ControlMessage::RotateAborted(aborted) => Some(aborted),
+                    _ => None,
+                })
+                .expect("ROTATE_ABORTED is sent to the owner");
+            actor
+                .handle_control(ControlMessage::RotateAborted(RotateAborted {
+                    message_id: "c274-aborted-final".to_owned(),
+                    reply_to: aborted.message_id,
+                    attempt: attempt.clone(),
+                    reason: aborted.reason,
+                    closed_connection_id: attempt.new_connection_id.clone(),
+                }))
+                .await
+                .expect("the owner's final ABORTED completes the abort");
+            assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+            actor
+                .retry_pending_forget_barriers()
+                .expect("a tick after the abort does not fail on the closed candidate");
+            assert!(
+                actor.pending_forgets.is_empty() && !actor.streams.contains_key(&2),
+                "the barrier owed on the closed candidate is satisfied by its close \
+                 (connector_saw_the_close={connector_saw_the_close})"
+            );
+        }
     }
 }

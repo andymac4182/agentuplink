@@ -4305,7 +4305,7 @@ async fn read_checkpoint_body(
 
 fn parse_root_certificates(pem: &[u8]) -> Result<RootCertStore, CheckpointAuthorityError> {
     let mut reader = std::io::BufReader::new(pem);
-    let certificates = rustls_pemfile::certs(&mut reader)
+    let certificates = tunnel_transport::pem::certs(&mut reader)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| CheckpointAuthorityError::InvalidTrustBundle)?;
     let mut roots = RootCertStore::empty();

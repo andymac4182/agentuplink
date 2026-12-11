@@ -455,7 +455,7 @@ async fn consumer_post(
 /// A TLS client configuration trusting only the synthetic server CA.
 fn consumer_tls(server_ca_pem: &str) -> Result<rustls::ClientConfig, String> {
     let mut roots = rustls::RootCertStore::empty();
-    for certificate in rustls_pemfile::certs(&mut server_ca_pem.as_bytes()) {
+    for certificate in tunnel_transport::pem::certs(&mut server_ca_pem.as_bytes()) {
         roots
             .add(certificate.map_err(|error| error.to_string())?)
             .map_err(|error| error.to_string())?;

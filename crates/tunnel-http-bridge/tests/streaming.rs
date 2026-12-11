@@ -1414,3 +1414,54 @@ fn the_response_head_bound_is_finite_and_capped_by_the_deadline() {
         Some(Duration::from_secs(2))
     );
 }
+
+/// A request body whose first poll panics, ending the exchange task before
+/// it answers the consumer's head.
+struct PanickingBody;
+
+impl Body for PanickingBody {
+    type Data = Bytes;
+    type Error = TestError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<BodyFrame<Bytes>, TestError>>> {
+        panic!("synthetic request body panic");
+    }
+}
+
+/// M6-C278 item 1.  An exchange task that ends without answering the head
+/// (here its request body panics) must not leave the consumer waiting: the
+/// pending head resolves to a gateway failure.  The head future used to keep
+/// the head sender alive through its own `Arc<Owner>`, so the queue never
+/// closed and the head never resolved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exchange_task_that_ends_unanswered_still_resolves_the_head() {
+    let Link {
+        to_device,
+        device_rx: _device_rx,
+        to_owner: _to_owner,
+        owner_rx,
+        ..
+    } = link(STREAM_CREDIT);
+    let (handle, head) = tunnel_http_bridge::begin_paused(
+        request(
+            "POST",
+            "/echo",
+            &[("content-type", "application/octet-stream")],
+            PanickingBody,
+        ),
+        profile(),
+        BridgeConfig::default(),
+        to_device,
+        owner_rx,
+        tunnel_http_bridge::PauseSignal::never(),
+    );
+    let response = tokio::time::timeout(Duration::from_secs(5), head)
+        .await
+        .expect("the head resolves once the exchange task is gone");
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let report = within(handle.report()).await;
+    assert_eq!(report.error, Some(HttpErrorCode::StreamInterrupted));
+}

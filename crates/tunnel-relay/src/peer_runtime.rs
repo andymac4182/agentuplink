@@ -686,9 +686,11 @@ impl fmt::Display for PeerOpenDiagnosticStage {
     }
 }
 
-/// The stage a [`PeerOpenDiagnostic`] stores itself.  The transport reports
-/// its own checkout, lock and dispatch stages through its progress cell, so
-/// the stored stage only says that the attempt is inside the transport.
+/// The stage a [`PeerOpenDiagnostic`] stores itself.  During an open the
+/// transport reports its own checkout, lock and dispatch stages through its
+/// progress cell, so the stored stage only says that the attempt is inside
+/// the transport.  A lock or dispatch stage marked from outside is stored
+/// as itself.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RuntimeOpenStage {
     Validation,
@@ -701,12 +703,16 @@ enum RuntimeOpenStage {
     Body,
     Lease,
     Owner,
+    /// Marked from outside the transport open; see [`PeerOpenDiagnostic::mark`].
+    SenderLock,
+    /// Marked from outside the transport open; see [`PeerOpenDiagnostic::mark`].
+    H3Dispatch,
 }
 
 impl RuntimeOpenStage {
     /// Every stored stage, for the conversion tests.
     #[cfg(test)]
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 11] = [
         Self::Validation,
         Self::PoolConnect,
         Self::Transport,
@@ -716,17 +722,19 @@ impl RuntimeOpenStage {
         Self::Body,
         Self::Lease,
         Self::Owner,
+        Self::SenderLock,
+        Self::H3Dispatch,
     ];
 
-    /// The stored stage for a reported stage.  The two stages only the
-    /// transport reaches (`SenderLock`, `H3Dispatch`) are never stored by
-    /// this runtime; reported from outside they read back as `Validation`,
-    /// as they always have.
+    /// The stored stage for a reported stage.  The two stages the transport
+    /// reports during an open (`SenderLock`, `H3Dispatch`) are never stored
+    /// by this runtime's own open path; reported from outside they are
+    /// stored, and read back, as themselves.
     const fn of(stage: PeerOpenDiagnosticStage) -> Self {
         match stage {
-            PeerOpenDiagnosticStage::Validation
-            | PeerOpenDiagnosticStage::SenderLock
-            | PeerOpenDiagnosticStage::H3Dispatch => Self::Validation,
+            PeerOpenDiagnosticStage::Validation => Self::Validation,
+            PeerOpenDiagnosticStage::SenderLock => Self::SenderLock,
+            PeerOpenDiagnosticStage::H3Dispatch => Self::H3Dispatch,
             PeerOpenDiagnosticStage::PoolConnect => Self::PoolConnect,
             PeerOpenDiagnosticStage::StreamPermitCheckout => Self::Transport,
             PeerOpenDiagnosticStage::EnvelopeSend => Self::EnvelopeSend,
@@ -750,6 +758,8 @@ impl RuntimeOpenStage {
             Self::Body => 6,
             Self::Lease => 7,
             Self::Owner => 8,
+            Self::SenderLock => 9,
+            Self::H3Dispatch => 10,
         }
     }
 
@@ -765,6 +775,8 @@ impl RuntimeOpenStage {
             6 => Self::Body,
             7 => Self::Lease,
             8 => Self::Owner,
+            9 => Self::SenderLock,
+            10 => Self::H3Dispatch,
             _ => Self::Validation,
         }
     }
@@ -810,6 +822,8 @@ impl PeerOpenDiagnostic {
             RuntimeOpenStage::Body => PeerOpenDiagnosticStage::Body,
             RuntimeOpenStage::Lease => PeerOpenDiagnosticStage::Lease,
             RuntimeOpenStage::Owner => PeerOpenDiagnosticStage::Owner,
+            RuntimeOpenStage::SenderLock => PeerOpenDiagnosticStage::SenderLock,
+            RuntimeOpenStage::H3Dispatch => PeerOpenDiagnosticStage::H3Dispatch,
         }
     }
 
@@ -1439,10 +1453,8 @@ impl PeerRuntime {
     /// admission must fail closed as well.
     pub async fn withdraw_peer_trust(&self) {
         if let Some(readiness) = &self.readiness {
-            readiness.clear_available_capacity().await;
-            let _ = readiness
-                .replace_required_routes(std::iter::empty::<PeerRouteTarget>())
-                .await;
+            // One step: cancelled anywhere, neither half is left behind.
+            readiness.withdraw_trust().await;
         }
     }
 
@@ -3546,18 +3558,12 @@ mod tests {
             RuntimeOpenStage::decode(u8::MAX),
             RuntimeOpenStage::Validation
         );
-        // Every reported stage reads back as itself, except the stages only
-        // the transport reaches.
+        // M6-C278 item 4: every reported stage reads back as itself,
+        // including the two the transport normally reports.
         for stage in PeerOpenDiagnosticStage::ALL {
             let diagnostic = PeerOpenDiagnostic::new();
             diagnostic.mark(stage);
-            let expected = match stage {
-                PeerOpenDiagnosticStage::SenderLock | PeerOpenDiagnosticStage::H3Dispatch => {
-                    PeerOpenDiagnosticStage::Validation
-                }
-                stage => stage,
-            };
-            assert_eq!(diagnostic.stage(), expected, "{stage}");
+            assert_eq!(diagnostic.stage(), stage, "{stage}");
         }
     }
 

@@ -355,7 +355,7 @@ async fn consumer_post(
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), String> {
     let mut roots = rustls::RootCertStore::empty();
-    for certificate in rustls_pemfile::certs(&mut server_ca_pem.as_bytes()) {
+    for certificate in tunnel_transport::pem::certs(&mut server_ca_pem.as_bytes()) {
         roots
             .add(certificate.map_err(|error| error.to_string())?)
             .map_err(|error| error.to_string())?;

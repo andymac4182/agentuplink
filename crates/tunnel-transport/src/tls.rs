@@ -887,7 +887,7 @@ pub(crate) fn parse_certificates(
     description: &'static str,
 ) -> Result<Vec<CertificateDer<'static>>, TlsConfigError> {
     let mut reader = Cursor::new(pem);
-    let certificates = rustls_pemfile::certs(&mut reader)
+    let certificates = crate::pem::certs(&mut reader)
         .collect::<Result<Vec<_>, _>>()
         .map_err(TlsConfigError::Pem)?;
     if certificates.is_empty() {
@@ -898,7 +898,7 @@ pub(crate) fn parse_certificates(
 
 pub(crate) fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, TlsConfigError> {
     let mut reader = Cursor::new(pem);
-    rustls_pemfile::private_key(&mut reader)
+    crate::pem::private_key(&mut reader)
         .map_err(TlsConfigError::Pem)?
         .ok_or(TlsConfigError::MissingPrivateKey)
 }

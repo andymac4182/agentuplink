@@ -10,7 +10,6 @@ use crate::config::{CredentialConfig, RuntimeConfig};
 use rcgen::{CertificateParams, DnType, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
-use rustls_pemfile::{certs, private_key};
 use std::{
     error::Error,
     fmt,
@@ -23,7 +22,10 @@ use std::{
     fs::OpenOptions,
     io::{Read, Write},
 };
-use tunnel_transport::{CertificateRole, TlsIdentityError, leaf_identity_from_der};
+use tunnel_transport::{
+    CertificateRole, TlsIdentityError, leaf_identity_from_der,
+    pem::{certs, private_key},
+};
 
 /// Result of creating a local key and CSR.
 #[derive(Clone, Debug, Eq, PartialEq)]
