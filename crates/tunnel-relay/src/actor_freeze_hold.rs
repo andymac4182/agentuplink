@@ -43,7 +43,8 @@
 //! | attempt entered recovery | owner-not-ready fault refusal | `RESOURCE_EXHAUSTED`, the echo's existing freeze answer |
 //! | freeze outlasted the bound | `ROTATION_FREEZE` | `ROTATION_FREEZE` |
 //! | consumer went away | dropped; nothing reached the device | dropped |
-//! | session ended or replaced, or relay shutdown | owner-not-ready fault refusal | `DEVICE_OFFLINE` |
+//! | session ended, or relay shutdown | `DEVICE_OFFLINE` (task row M6-C147) | `DEVICE_OFFLINE` |
+//! | session replaced by a successor | owner-not-ready fault refusal | `DEVICE_OFFLINE` |
 //!
 //! Every refusal above is `not_dispatched`. When a cap is already full a new
 //! request is refused with `ROTATION_FREEZE` at once. That refusal and the
@@ -175,8 +176,15 @@ pub(super) struct HeldOpen {
 enum HoldRefusal {
     /// The freeze outlasted the bound, or the hold was full.
     RotationFreeze,
-    /// The device session ended or was replaced.
-    SessionLost,
+    /// The device session ended and the device has no session at this
+    /// relay, or the relay is shutting down.  The stream answer is the one
+    /// ordinary admission gives a device with no session (`DeviceOffline`,
+    /// task rows M6-C144 and M6-C147).
+    SessionEnded,
+    /// The device session was replaced by a successor, which never inherits
+    /// a held request.  The device is connected, so a stream keeps the
+    /// retryable owner-not-ready refusal rather than being told it is offline.
+    SessionReplaced,
     /// The consumer's grant was revoked while it was held (M3-16).
     Revoked,
 }
@@ -195,7 +203,8 @@ impl HeldOpen {
             HeldKind::Stream { response, .. } => {
                 let _ = response.send(Err(match refusal {
                     HoldRefusal::RotationFreeze => RelayError::RotationFreeze,
-                    HoldRefusal::SessionLost => RelayError::OwnerNotReady,
+                    HoldRefusal::SessionEnded => RelayError::DeviceOffline,
+                    HoldRefusal::SessionReplaced => RelayError::OwnerNotReady,
                     HoldRefusal::Revoked => RelayError::Forbidden,
                 }));
             }
@@ -203,7 +212,9 @@ impl HeldOpen {
                 let _ = request.response.send(EchoOutcome::Failure {
                     code: match refusal {
                         HoldRefusal::RotationFreeze => ROTATION_FREEZE_ECHO_CODE,
-                        HoldRefusal::SessionLost => "DEVICE_OFFLINE",
+                        HoldRefusal::SessionEnded | HoldRefusal::SessionReplaced => {
+                            "DEVICE_OFFLINE"
+                        }
                         HoldRefusal::Revoked => "AUTHORIZATION_REVOKED",
                     },
                     execution: "not_dispatched",
@@ -417,11 +428,18 @@ impl RelayActor {
                 None => {
                     // The device session ended (or was replaced) while the
                     // request was held. Nothing reached the device, so the
-                    // answer is the existing `not_dispatched` fault refusal;
-                    // a successor session never inherits a held request.
+                    // answer is a `not_dispatched` refusal; a successor
+                    // session never inherits a held request.  With no session
+                    // left the device is offline (M6-C147); with a successor
+                    // it is connected and the request may simply be retried.
+                    let refusal = if self.sessions.contains_key(scope) {
+                        HoldRefusal::SessionReplaced
+                    } else {
+                        HoldRefusal::SessionEnded
+                    };
                     self.freeze_hold.record_wait(&held, now);
                     self.freeze_hold.counters.released_on_session_loss += 1;
-                    held.refuse(HoldRefusal::SessionLost);
+                    held.refuse(refusal);
                 }
                 Some(session) if attempt_frozen(session) => {
                     if now >= held.deadline {
@@ -509,7 +527,7 @@ impl RelayActor {
                 }
                 self.freeze_hold.record_wait(&held, now);
                 self.freeze_hold.counters.released_on_session_loss += 1;
-                held.refuse(HoldRefusal::SessionLost);
+                held.refuse(HoldRefusal::SessionEnded);
             }
         }
     }

@@ -1615,6 +1615,7 @@ fn classify_status_failure(status: u16, body: Option<&[u8]>) -> ProbeResult {
             code: match code.as_deref() {
                 Some("CLUSTER_UNREADY") => "CLUSTER_UNREADY",
                 Some("PEER_UNTRUSTED") => "PEER_UNTRUSTED",
+                Some("DEVICE_OFFLINE") => "DEVICE_OFFLINE",
                 Some("PEER_UNAVAILABLE") => "PEER_UNAVAILABLE",
                 Some("STREAM_LIMIT") => "STREAM_LIMIT",
                 Some("RESOURCE_EXHAUSTED") => "RESOURCE_EXHAUSTED",

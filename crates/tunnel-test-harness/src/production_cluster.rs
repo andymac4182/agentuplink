@@ -7592,7 +7592,9 @@ fn is_explicit_no_owner_response(status: u16, body: Option<&[u8]>) -> bool {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
-    value.get("code").and_then(serde_json::Value::as_str) == Some("PEER_UNTRUSTED")
+    // M6-C147: an authorized caller whose device has no live owner is told
+    // the device is offline, as on a single relay.
+    value.get("code").and_then(serde_json::Value::as_str) == Some("DEVICE_OFFLINE")
         && value.get("execution").and_then(serde_json::Value::as_str) == Some("not_dispatched")
 }
 
@@ -7630,7 +7632,11 @@ fn is_peer_recovery_response(status: u16, body: Option<&[u8]>) -> bool {
     let execution = value.get("execution").and_then(serde_json::Value::as_str);
     matches!(
         code,
-        Some("CLUSTER_UNREADY") | Some("PEER_UNTRUSTED") | Some("PEER_UNAVAILABLE")
+        Some("CLUSTER_UNREADY")
+            | Some("PEER_UNTRUSTED")
+            | Some("PEER_UNAVAILABLE")
+            // M6-C147: no live owner yet, while the device reconnects.
+            | Some("DEVICE_OFFLINE")
     ) && execution == Some("not_dispatched")
 }
 
@@ -7646,6 +7652,7 @@ fn redacted_admission_failure(body: Option<&[u8]>) -> String {
         Some("CLUSTER_UNREADY") => "CLUSTER_UNREADY",
         Some("PEER_UNAVAILABLE") => "PEER_UNAVAILABLE",
         Some("PEER_UNTRUSTED") => "PEER_UNTRUSTED",
+        Some("DEVICE_OFFLINE") => "DEVICE_OFFLINE",
         Some("UNAUTHORIZED") => "UNAUTHORIZED",
         Some("FORBIDDEN") => "FORBIDDEN",
         _ => "<other>",
@@ -8757,8 +8764,13 @@ mod tests {
 
     #[test]
     fn owner_death_classifier_requires_explicit_not_dispatched_peer_error() {
-        let no_owner = br#"{"code":"PEER_UNTRUSTED","execution":"not_dispatched"}"#;
+        let no_owner = br#"{"code":"DEVICE_OFFLINE","execution":"not_dispatched"}"#;
         assert!(is_explicit_no_owner_response(503, Some(no_owner)));
+        // M6-C147: the pre-change answer for no live owner is no longer it.
+        assert!(!is_explicit_no_owner_response(
+            503,
+            Some(br#"{"code":"PEER_UNTRUSTED","execution":"not_dispatched"}"#)
+        ));
         assert!(!is_explicit_no_owner_response(503, None));
         assert!(!is_explicit_no_owner_response(
             503,

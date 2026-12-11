@@ -82,7 +82,8 @@ pub(crate) struct DeviceRevocationProbe<'a> {
 /// The standalone fixture deliberately selects relay C as the ingress while
 /// tenant B's owner is relay B. After revocation this reaches the remote
 /// `NoLiveOwner` mapping, whose exact public response is
-/// `PEER_UNTRUSTED`/`not_dispatched` without retry metadata.
+/// `DEVICE_OFFLINE`/`not_dispatched` without retry metadata (task row
+/// M6-C147; it was `PEER_UNTRUSTED` before).
 pub(crate) async fn verify(
     mut probe: DeviceRevocationProbe<'_>,
 ) -> Result<DeviceRevocationEvidence> {
@@ -513,7 +514,7 @@ fn exact_no_owner_response(status: u16, body: Option<&[u8]>) -> bool {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
-    if value.get("code").and_then(serde_json::Value::as_str) != Some("PEER_UNTRUSTED")
+    if value.get("code").and_then(serde_json::Value::as_str) != Some("DEVICE_OFFLINE")
         || value.get("execution").and_then(serde_json::Value::as_str) != Some("not_dispatched")
     {
         return false;

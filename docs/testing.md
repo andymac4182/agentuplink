@@ -104,7 +104,8 @@ while `/readyz` is unready) from a held cut of the surviving ingress's path
 to the owner relay while that relay runs, restored before the owner relay is
 stopped. Until E1-33 it took the split from the unready window after the
 owner relay's orderly stop; that stop is now announced and need not produce
-one. After the stop the gate requires the explicit no-owner answer, every
+one. After the stop the gate requires the explicit no-owner answer
+(`503 DEVICE_OFFLINE`, `not_dispatched`, since M6-C147; `PEER_UNTRUSTED` before), every
 survivor excusing the stopped relay by its departure within the bound, and
 `/readyz` ready; it prints how many unready observations followed the stop.
 
@@ -730,7 +731,8 @@ replacement session. Its owner token and active generation must remain
 unchanged across the exchange, and the device must stop cleanly before the
 unsigned-record phase begins. The new attach, canary and stop sequence shares
 one 20-second deadline inside the existing 150-second gate deadline. A request
-may be retried only after `503 CLUSTER_UNREADY` or `503 PEER_UNTRUSTED` explicitly
+may be retried only after `503 CLUSTER_UNREADY`, `503 PEER_UNTRUSTED` or (M6-C147,
+while the device has no live owner) `503 DEVICE_OFFLINE` explicitly
 reports `not_dispatched`. Authentication refusals, other statuses/codes,
 untyped errors, transport failures, ambiguous execution and changed response
 bytes fail immediately. Evidence reports replacement boot/session/epoch,

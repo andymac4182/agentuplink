@@ -38,9 +38,11 @@ const CANARY: &[u8] = b"m7-ec023-canary";
 /// ingress after the owner disappeared.  The fixture never accepts a silent
 /// success or a non-503 status; the acceptable execution certainty per seam is
 /// decided by `classify_typed_rejection`.
-const OWNER_LOSS_CODES: [&str; 4] = [
+const OWNER_LOSS_CODES: [&str; 5] = [
     "PEER_UNAVAILABLE",
     "PEER_UNTRUSTED",
+    // M6-C147: no live owner after the dead owner's claim is gone.
+    "DEVICE_OFFLINE",
     "OWNER_CHANGED",
     "OWNER_EXPIRED",
 ];
