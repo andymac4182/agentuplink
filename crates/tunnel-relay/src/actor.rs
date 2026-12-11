@@ -3887,9 +3887,11 @@ type PendingConsumerRecord = (Vec<u8>, oneshot::Sender<Result<Vec<u8>, EchoOutco
 /// * `attempt_deadline_ms` follows the control journal, which a recovery
 ///   begin or retry replaces only when a journal for the episode deadline
 ///   can be built.
-/// * `pending_ticket` is the catalog issue in flight.  Its result or a
-///   recovery begin clears it; an abort does not, so it can outlive the
-///   attempt it was reserved for, and no rotation starts while it lasts.
+/// * `pending_ticket` is the catalog issue in flight.  Its result, a
+///   recovery begin or the completion of the attempt's abort clears it.  An
+///   abort that is still completing leaves it in place, and the result that
+///   then returns is discarded by `finish_catalog_ticket` because the
+///   attempt is no longer waiting for a candidate (M6-C275).
 /// * `candidate`, the bounded temporary third socket, attaches in
 ///   `Preparing` (rotation) or `Recovering` (recovery), is held through
 ///   `Quiescing`, `Draining`, `Committing` and `Aborting`, and leaves by
@@ -10834,11 +10836,52 @@ impl RelayActor {
             .filter(|pending| &pending.attempt == attempt)
             .cloned()
         else {
-            // A recovery transition clears the pending catalog operation. A
-            // late result belongs to that canceled attempt and must not
-            // close or mutate the fresh recovery episode.
+            // A recovery transition or a completed abort clears the pending
+            // catalog operation. A late result belongs to that canceled
+            // attempt and must not close or mutate the fresh recovery
+            // episode or the session that returned to `Active`.
+            tracing::debug!(
+                device_id = %key.device_id,
+                session_id = %key.session_id,
+                epoch = key.epoch,
+                stage = "rotation_ticket_result_ignored",
+                cause = "attempt_ended",
+            );
             return;
         };
+        // M6-C275: the attempt can be aborted (handshake deadline, connector
+        // report) while its ticket is still being issued.  The reservation is
+        // then for an attempt that no longer admits a candidate: publishing
+        // its PREPARE after the ROTATE_ABORT, or closing the session over a
+        // ticket nobody will redeem, would both be wrong.  The issued catalog
+        // record is never published and lapses at its own expiry.
+        let awaited_phase = match pending.purpose {
+            DataAttachmentPurpose::Recovery { .. } => RotationPhase::Recovering,
+            _ => RotationPhase::Preparing,
+        };
+        let awaited = self
+            .session_for(key)
+            .and_then(|session| session.rotation.as_ref())
+            .is_some_and(|rotation| {
+                rotation.attempt.as_ref() == Some(attempt)
+                    && rotation.state.phase() == awaited_phase
+            });
+        if !awaited {
+            if let Some(rotation) = self
+                .session_mut(key)
+                .and_then(|session| session.rotation.as_mut())
+            {
+                rotation.pending_ticket = None;
+            }
+            tracing::debug!(
+                device_id = %key.device_id,
+                session_id = %key.session_id,
+                epoch = key.epoch,
+                stage = "rotation_ticket_result_ignored",
+                cause = "attempt_not_preparing",
+            );
+            return;
+        }
         let ticket = match result {
             Ok(ticket) => ticket,
             Err(_) => {
@@ -13385,6 +13428,10 @@ impl RelayActor {
             rotation.candidate = None;
             rotation.attempt = None;
             rotation.attempt_deadline_ms = None;
+            // A catalog ticket still being issued for the aborted attempt
+            // must not outlive it: no rotation starts while one is pending,
+            // and its late result is ignored (M6-C275).
+            rotation.pending_ticket = None;
             rotation.snapshot_id.clear();
             rotation.prepare_message_id.clear();
             rotation.last_message_id = response.message_id().to_owned();
@@ -30610,10 +30657,10 @@ mod stream_identity_tests {
         actor_with_a_preparing_rotation_within(session, handshake_ms, 2_000).await
     }
 
-    /// [`actor_with_a_preparing_rotation`] with the attempt's overlap window
-    /// chosen by the test: the attempt's absolute deadline, the one the pure
-    /// machine refuses work after, is `overlap_ms` after the start.
-    pub(super) async fn actor_with_a_preparing_rotation_within(
+    /// A session whose rotation is due and not yet started, on the policy
+    /// `actor_with_a_preparing_rotation_within` describes.  The caller
+    /// starts the rotation, so it can choose the local or the catalog path.
+    pub(super) async fn actor_with_a_rotation_due(
         session: &str,
         handshake_ms: u64,
         overlap_ms: u64,
@@ -30622,7 +30669,6 @@ mod stream_identity_tests {
         ControlRegistration,
         SessionKey,
         mpsc::Receiver<DataOutbound>,
-        std::time::Instant,
     ) {
         let now_ms = super::monotonic_millis();
         let (fixture, device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
@@ -30660,6 +30706,25 @@ mod stream_identity_tests {
         let budget = QueueBudget::new(actor.options.limits.max_queue_bytes);
         let data_rx =
             install_rotation_due_session(&mut actor, &key, rotation, &old_connection_id, budget);
+        (actor, registration, key, data_rx)
+    }
+
+    /// [`actor_with_a_preparing_rotation`] with the attempt's overlap window
+    /// chosen by the test: the attempt's absolute deadline, the one the pure
+    /// machine refuses work after, is `overlap_ms` after the start.
+    pub(super) async fn actor_with_a_preparing_rotation_within(
+        session: &str,
+        handshake_ms: u64,
+        overlap_ms: u64,
+    ) -> (
+        RelayActor,
+        ControlRegistration,
+        SessionKey,
+        mpsc::Receiver<DataOutbound>,
+        std::time::Instant,
+    ) {
+        let (mut actor, registration, key, data_rx) =
+            actor_with_a_rotation_due(session, handshake_ms, overlap_ms).await;
 
         // Started as the policy timer starts it, without the rest of a
         // maintenance tick (whose identity recheck has no catalog here).
@@ -31715,6 +31780,10 @@ mod rotation_freeze_tests;
 #[cfg(test)]
 #[path = "actor_candidate_failure_tests.rs"]
 mod candidate_failure_tests;
+
+#[cfg(test)]
+#[path = "actor_ticket_abort_tests.rs"]
+mod ticket_abort_tests;
 
 #[cfg(test)]
 #[path = "actor_late_frame_tests.rs"]
