@@ -36,6 +36,25 @@ connector changed not to send the report. The pass line now reads
 `faults_injected=6 sessions_recovered=3`. Hosted CI had not run it when this
 was written.
 
+**Fault stage added on 2026-12-11 (task row M6-C274).** An eighth stage,
+`quiescing_data_loss`, pins a scheduled rotation in `quiescing` at both ends
+by pausing the connector-to-relay control path (withholding the connector's
+`ROTATE_FROZEN`), closes the active data carrier at the proxy, resumes the
+control path once the owner reports `recovering`, and then requires on the
+same session, epoch and stream: recovery onto a new carrier, a record round
+trip, the next scheduled rotation completing to a greater generation, and
+another round trip. A rotation the pause does not catch in `quiescing` is
+skipped and the next one tried. It passed locally on macOS arm64 three times
+in a row (`skipped_rotations=0` each time) and failed, as intended, with the
+connector changed not to release the superseded attempt's state at
+`RECOVERY_BEGIN`: the next rotation's `ROTATE_PREPARE` was refused with
+`rotation journal attempt changed`. Its first run also failed, before the
+connector accepted a second recovery episode that begins inside a rotation,
+with `RECOVERY_BEGIN changed while a recovery episode is active`. The pass
+line now reads `faults_injected=7 sessions_recovered=4`. A loss in `retiring`
+with a deferred `ROTATE_RETIRE` is covered only at actor level. Hosted CI had
+not run the stage when this was written.
+
 The default run used the final runtime. A subsequent harness-only cleanup
 adjustment accepts terminal socket errors when a peer Close frame was already
 observed; the updated accelerated and fault suites passed separately. It does
