@@ -97,6 +97,13 @@ impl TestCheckpointAuthority {
         }
     }
 
+    /// Issue `version` next: an authority that answers at or below a version
+    /// it has already issued.
+    fn reissue_from(&self, version: u64) {
+        self.next_checkpoint_version
+            .store(version, Ordering::Release);
+    }
+
     async fn set_checkpoint_lifetime(&self, lifetime: ChronoDuration) {
         self.checkpoint_lifetime.send_replace(lifetime);
     }
@@ -136,6 +143,7 @@ struct TestMembershipSource {
     /// every read samples the latest one.
     records: Arc<watch::Sender<Vec<CatalogMembershipRecord>>>,
     make_state_insecure_on_read: Arc<AtomicBool>,
+    fail_reads: Arc<AtomicBool>,
     // Read only by the Unix-only permission fault below.
     #[cfg_attr(not(unix), allow(dead_code))]
     state_path: PathBuf,
@@ -146,12 +154,17 @@ impl TestMembershipSource {
         Self {
             records: Arc::new(watch::Sender::new(Vec::new())),
             make_state_insecure_on_read: Arc::new(AtomicBool::new(false)),
+            fail_reads: Arc::new(AtomicBool::new(false)),
             state_path,
         }
     }
 
     async fn replace(&self, records: Vec<CatalogMembershipRecord>) {
         self.records.send_replace(records);
+    }
+
+    fn set_fail_reads(&self, fail: bool) {
+        self.fail_reads.store(fail, Ordering::Release);
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -166,6 +179,9 @@ impl MembershipRecordSource for TestMembershipSource {
         &'a self,
     ) -> MembershipFuture<'a, Result<Vec<CatalogMembershipRecord>, MembershipSourceError>> {
         Box::pin(async move {
+            if self.fail_reads.load(Ordering::Acquire) {
+                return Err(MembershipSourceError::Catalog);
+            }
             let records = self.records.borrow().clone();
             if self
                 .make_state_insecure_on_read
@@ -513,4 +529,90 @@ async fn restart_restores_fences_and_rejects_a_lower_membership_version() {
         restarted.readiness(),
         MembershipReadiness::Unready(MembershipUnreadyReason::MembershipRejected)
     );
+}
+
+/// M6-C276 (2): a catalog read that fails after the checkpoint fence was
+/// persisted drops that pass's verifier, so the live verifier's fence stays
+/// below the durable one. The next pass must still be fenced at the durable
+/// version, exactly as a restarted process would be: a lower checkpoint is a
+/// rollback (not a failed write) and an equal one is a conflict (not `Ready`).
+#[tokio::test]
+async fn a_catalog_failure_after_the_persisted_fence_keeps_later_passes_fenced_at_it() {
+    let directory = TestDirectory::new();
+    let store = open_store(&directory);
+    let (issuer, _trusted) = issuer_and_trusted_key();
+    let authority = Arc::new(TestCheckpointAuthority::new(Arc::clone(&issuer)));
+    let source = TestMembershipSource::new(directory.state_path());
+    source.replace(vec![record(&issuer, 1)]).await;
+    let runtime = build_runtime(&source, &authority, &issuer, Arc::clone(&store), BOOT_ID);
+    runtime.bootstrap().await.expect("initial bootstrap");
+    let admission = runtime
+        .admit_peer(MembershipPeerIdentity::new(NODE_ID, BOOT_ID, SPKI_SHA256))
+        .await
+        .expect("ready runtime admits peer");
+
+    // Checkpoints 2 and 3 are verified and persisted; the catalog read fails.
+    source.set_fail_reads(true);
+    for _ in 0..2 {
+        let error = runtime
+            .reconcile_once()
+            .await
+            .expect_err("a failed catalog read fails the pass");
+        assert!(matches!(
+            error,
+            MembershipRuntimeError::Source(MembershipSourceError::Catalog)
+        ));
+    }
+    source.set_fail_reads(false);
+    assert_eq!(
+        store.load().expect("durable state").checkpoint_version,
+        Some(3)
+    );
+    // The transient keeps the admission, as before.
+    assert!(!admission.is_invalidated());
+    assert_eq!(
+        runtime.version_state().checkpoint_version,
+        Some(3),
+        "the fences in force are below the durable store"
+    );
+
+    authority.reissue_from(2);
+    let error = runtime
+        .reconcile_once()
+        .await
+        .expect_err("a checkpoint below the durable fence is refused");
+    assert!(
+        matches!(
+            error,
+            MembershipRuntimeError::Membership(MembershipError::CheckpointVersionRollback {
+                highest: 3,
+                received: 2,
+            })
+        ),
+        "a checkpoint below the durable fence was not refused as a rollback: {error:?}"
+    );
+
+    // Checkpoint 3 again, under a new nonce and so with different bytes.
+    let error = runtime
+        .reconcile_once()
+        .await
+        .expect_err("a checkpoint at the durable fence is refused");
+    assert!(
+        matches!(
+            error,
+            MembershipRuntimeError::Membership(MembershipError::CheckpointEqualVersionConflict {
+                version: 3,
+            })
+        ),
+        "a checkpoint at the durable fence was not refused as a conflict: {error:?}"
+    );
+    assert_eq!(
+        store.load().expect("durable state").checkpoint_version,
+        Some(3)
+    );
+
+    // A checkpoint above the fence is accepted, so nothing is stuck.
+    let snapshot = runtime.reconcile_once().await.expect("checkpoint 4");
+    assert_eq!(snapshot.readiness, MembershipReadiness::Ready);
+    assert_eq!(snapshot.checkpoint_version, Some(4));
 }
