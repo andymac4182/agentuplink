@@ -507,7 +507,7 @@ pub(crate) fn device_credential(
 ) -> Result<DeviceCredential, ProvisioningError> {
     let pem = read_bounded(certificate_path, "device.certificate")
         .map_err(ProvisioningError::Certificate)?;
-    let leaf = rustls_pemfile::certs(&mut pem.as_slice())
+    let leaf = tunnel_transport::pem::certs(&mut pem.as_slice())
         .next()
         .ok_or_else(|| ProvisioningError::Certificate("no PEM certificate found".into()))?
         .map_err(|_| ProvisioningError::Certificate("malformed PEM certificate".into()))?;

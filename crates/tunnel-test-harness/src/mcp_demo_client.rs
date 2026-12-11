@@ -132,7 +132,7 @@ fn split_url(url: &str) -> Result<Target> {
 fn tls_connector(ca: &Path) -> Result<TlsConnector> {
     let pem = std::fs::read(ca).map_err(HarnessError::Io)?;
     let mut roots = rustls::RootCertStore::empty();
-    for certificate in rustls_pemfile::certs(&mut pem.as_slice()) {
+    for certificate in tunnel_transport::pem::certs(&mut pem.as_slice()) {
         let certificate: CertificateDer<'static> = certificate.map_err(HarnessError::Io)?;
         roots
             .add(certificate)

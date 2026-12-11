@@ -146,10 +146,10 @@ fn server_identity(
     Vec<rustls::pki_types::CertificateDer<'static>>,
     rustls::pki_types::PrivateKeyDer<'static>,
 ) {
-    let certificates = rustls_pemfile::certs(&mut pki.server_chain_pem.as_bytes())
+    let certificates = tunnel_transport::pem::certs(&mut pki.server_chain_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .expect("parse relay chain");
-    let key = rustls_pemfile::private_key(&mut pki.server_key_pem.as_bytes())
+    let key = tunnel_transport::pem::private_key(&mut pki.server_key_pem.as_bytes())
         .expect("parse relay key")
         .expect("relay key present");
     (certificates, key)
@@ -173,7 +173,7 @@ fn server_without_client_auth(pki: &Pki) -> Arc<rustls::ServerConfig> {
 fn server_requiring_devices_of(pki: &Pki, device_issuer: &Pki) -> Arc<rustls::ServerConfig> {
     let (certificates, key) = server_identity(pki);
     let mut roots = rustls::RootCertStore::empty();
-    for certificate in rustls_pemfile::certs(&mut device_issuer.ca_pem.as_bytes()) {
+    for certificate in tunnel_transport::pem::certs(&mut device_issuer.ca_pem.as_bytes()) {
         roots
             .add(certificate.expect("parse device issuer"))
             .expect("add device issuer");

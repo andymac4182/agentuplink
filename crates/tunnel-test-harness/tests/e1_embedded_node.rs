@@ -1556,13 +1556,13 @@ fn sign_proof(
     }
     .to_bytes();
     let key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut device.certificate.private_key_pem.as_bytes())
+        tunnel_transport::pem::private_key(&mut device.certificate.private_key_pem.as_bytes())
             .map_err(|error| error.to_string())?
             .ok_or("device key")?;
     let (scheme, signature) =
         sign_key_proof(key, &transcript).map_err(|error| error.to_string())?;
     let chain: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut device.certificate.certificate_pem.as_bytes())
+        tunnel_transport::pem::certs(&mut device.certificate.certificate_pem.as_bytes())
             .collect::<Result<_, _>>()
             .map_err(|error| error.to_string())?;
     let chain: Vec<&[u8]> = chain.iter().map(AsRef::as_ref).collect();
