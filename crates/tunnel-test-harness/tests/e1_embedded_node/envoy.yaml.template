@@ -2,13 +2,30 @@
 #
 # It terminates TLS (no client certificate is requested, and none could reach
 # a host), balances every request and WebSocket upgrade round-robin across
-# the three hosts, and closes any stream that is silent for @IDLE_SECONDS@
-# seconds.  `--concurrency 1` makes the round-robin order one sequence.
+# the hosts that pass its health check, and closes any stream that is silent
+# for @IDLE_SECONDS@ seconds.  `--concurrency 1` makes the round-robin order
+# one sequence.
+#
+# Panic mode is off (`healthy_panic_threshold` 0).  By default Envoy balances
+# over every host, healthy or not, once fewer than half pass the health
+# check: that is the state with two of three hosts drained, and the state
+# for about a second after the hosts start (Envoy is started first).  It
+# keeps a separate round-robin position for that mode, so where a connection
+# landed depended on how many earlier ones fell inside that second.  With it
+# off, a host that fails its health check receives no balanced connection,
+# and with none healthy the answer is 503.  `update_merge_window` 0 applies a
+# health change at once, not up to a second later.
+#
+# The administration listener is read by the harness for Envoy's own view of
+# the hosts (health flags, counters); it is published on loopback only.
 #
 # A request carrying `x-e1-instance: <n>` is pinned to host n, so the harness
 # can ask one particular instance; device sockets never carry it.
 #
 # Placeholders are filled by the harness.  Certificates are generated per run.
+admin:
+  address:
+    socket_address: { address: 0.0.0.0, port_value: 9901 }
 static_resources:
   listeners:
     - name: public
@@ -81,6 +98,9 @@ static_resources:
       type: STRICT_DNS
       connect_timeout: 1s
       lb_policy: ROUND_ROBIN
+      common_lb_config:
+        healthy_panic_threshold: { value: 0 }
+        update_merge_window: 0s
       health_checks:
         - timeout: 1s
           interval: 0.5s

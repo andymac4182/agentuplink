@@ -3,7 +3,8 @@
 //! What runs, all real processes on this host:
 //!
 //! * **Envoy** (a container) terminates TLS and balances every request and
-//!   WebSocket upgrade round-robin across three hosts.  It asks for no client
+//!   WebSocket upgrade round-robin across the hosts that pass its health
+//!   check, and only those (its panic mode is off).  It asks for no client
 //!   certificate and closes any stream silent for [`LB_IDLE_SECONDS`].
 //! * three **Node hosts** (`e1_embedded_node/host.js`): an ordinary web
 //!   application with its own routes and a stub login, each embedding the
@@ -25,7 +26,8 @@
 //! stderr (the relay's own log, `info` unless `E1_HOST_LOG` says otherwise),
 //! the device's events and stderr, the authority's streams, Envoy's access
 //! log (one line a stream: request path, response flags, duration
-//! and byte counts) and this gate's own record of scheduling stalls and load
+//! and byte counts), Envoy's own view of the three hosts and its balancing
+//! counters, and this gate's own record of scheduling stalls and load
 //! average.  Hosts stopped or killed earlier in the scenario are kept too.
 //! `E1_EVIDENCE_DIR` names the parent directory; the default is the system
 //! temporary directory.  Lines carrying a per-run secret, a key, a bearer
@@ -95,6 +97,21 @@ const LB_IDLE_SECONDS: u64 = 15;
 const IDLE_OBSERVATION: Duration = Duration::from_secs(50);
 /// The device's data-socket rotation interval for this run.
 const ROTATION_SECONDS: u64 = 100;
+/// How many consecutive balanced answers show which hosts Envoy balances
+/// over: two rounds of a three-host round-robin.
+const BALANCED_PROOF: usize = 6;
+/// How long Envoy may take to act on a host's changed health check answer.
+/// It checks every 0.5 s and one answer decides.
+const BALANCER_BOUND: Duration = Duration::from_secs(20);
+/// The counters of the balanced cluster quoted in a failure.
+const BALANCER_STATS: [&str; 6] = [
+    "membership_total",
+    "membership_healthy",
+    "lb_healthy_panic",
+    "upstream_cx_total",
+    "upstream_cx_connect_fail",
+    "upstream_rq_total",
+];
 const ENVOY_IMAGE: &str = "envoyproxy/envoy:v1.33.0";
 const PREFIX: &str = "/tunnel";
 const CANARY: &str = "e1-10-device-canary:";
@@ -209,6 +226,9 @@ struct Deployment {
     _files: FixtureFiles,
     pki: FixturePki,
     lb_port: u16,
+    /// Envoy's administration listener, published on loopback: read for the
+    /// balancer's own view of the hosts, never for traffic.
+    admin_port: u16,
     envoy: String,
     hosts: Vec<Host>,
     authority: Option<ManagedProcess>,
@@ -585,6 +605,146 @@ impl Deployment {
             .map_err(|_| format!("{method} {path} through Envoy: deadline"))?
     }
 
+    /// One request Envoy balances itself (no pin): the status, and the host
+    /// that answered when it was one of the three.
+    async fn balanced(&self) -> Gate<(u16, Option<usize>)> {
+        let (status, body) = self.request("GET", "/app/hello", None, None, b"").await?;
+        let instance = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|value| value["instance"].as_str()?.parse::<usize>().ok());
+        Ok((status, instance))
+    }
+
+    /// Wait until Envoy balances over exactly the hosts in `expected`:
+    /// [`BALANCED_PROOF`] consecutive balanced requests all answered 200,
+    /// by those hosts, every one of them, and no other.
+    ///
+    /// This reads the data path itself, the worker's view that the next
+    /// device socket will be balanced by; the administration listener's
+    /// health figures are the main thread's and can run ahead of it.  A
+    /// round-robin over more hosts than `expected` cannot answer that many
+    /// requests in a row from `expected` alone.
+    async fn wait_balanced_over(&self, expected: &[usize], bound: Duration, what: &str) -> Gate {
+        let deadline = Instant::now() + bound;
+        let mut recent: Vec<String> = Vec::new();
+        let mut run: Vec<usize> = Vec::new();
+        loop {
+            match self.balanced().await {
+                Ok((200, Some(instance))) if expected.contains(&instance) => {
+                    run.push(instance);
+                    recent.push(instance.to_string());
+                }
+                Ok((status, instance)) => {
+                    run.clear();
+                    recent.push(match instance {
+                        Some(instance) => format!("{instance}:{status}"),
+                        None => status.to_string(),
+                    });
+                }
+                Err(error) => {
+                    run.clear();
+                    recent.push(format!("error({error})"));
+                }
+            }
+            if run.len() >= BALANCED_PROOF
+                && expected
+                    .iter()
+                    .all(|instance| run[run.len() - BALANCED_PROOF..].contains(instance))
+            {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                let from = recent.len().saturating_sub(4 * BALANCED_PROOF);
+                return fail(format!(
+                    "{what}: Envoy did not balance over exactly hosts {expected:?} within {bound:?}; the last balanced answers (host, or host:status) were [{}]; Envoy: {}",
+                    recent[from..].join(" "),
+                    self.balancer_stats().await
+                ));
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// One GET to Envoy's administration listener.
+    async fn envoy_admin(&self, path: &str) -> Gate<Vec<u8>> {
+        let exchange = async {
+            let stream = TcpStream::connect(("127.0.0.1", self.admin_port))
+                .await
+                .map_err(|error| format!("connect to Envoy's administration listener: {error}"))?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(|error| error.to_string())?;
+            let connection = tokio::spawn(connection);
+            let request = Request::builder()
+                .method("GET")
+                .uri(path)
+                .header("host", "localhost")
+                .body(Full::new(Bytes::new()))
+                .map_err(|error| error.to_string())?;
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|error| format!("Envoy administration request: {error}"))?;
+            let status = response.status().as_u16();
+            let body = Limited::new(response.into_body(), 1 << 20)
+                .collect()
+                .await
+                .map_err(|error| format!("Envoy administration body: {error}"))?
+                .to_bytes()
+                .to_vec();
+            connection.abort();
+            require(
+                status == 200,
+                format!("Envoy administration {path}: {status}"),
+            )?;
+            Ok(body)
+        };
+        timeout(Duration::from_secs(10), exchange)
+            .await
+            .map_err(|_| format!("Envoy administration {path}: deadline"))?
+    }
+
+    /// The balanced cluster's counters named in [`BALANCER_STATS`], as
+    /// Envoy's main thread reports them: `name=value`, in that order.
+    async fn balancer_counters(&self) -> Gate<Vec<(&'static str, u64)>> {
+        let body = self.envoy_admin("/stats?filter=cluster.hosts.").await?;
+        let text = String::from_utf8_lossy(&body);
+        let mut counters = Vec::new();
+        for name in BALANCER_STATS {
+            let value = text
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("cluster.hosts.{name}: ")))
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .ok_or(format!("Envoy reported no cluster.hosts.{name}"))?;
+            counters.push((name, value));
+        }
+        Ok(counters)
+    }
+
+    /// [`Self::balancer_counters`] for a failure message; never an error.
+    async fn balancer_stats(&self) -> String {
+        match self.balancer_counters().await {
+            Ok(counters) => counters
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(error) => format!("statistics unread ({error})"),
+        }
+    }
+
+    /// How many balanced picks Envoy has made in panic mode, where it sends
+    /// to hosts that fail their health check.
+    async fn panic_picks(&self) -> Gate<u64> {
+        self.balancer_counters()
+            .await?
+            .into_iter()
+            .find(|(name, _)| *name == "lb_healthy_panic")
+            .map(|(_, value)| value)
+            .ok_or_else(|| "Envoy reported no panic counter".to_owned())
+    }
+
     /// The embedded relay's own `/readyz` status on host `instance`.
     async fn relay_ready(&self, instance: usize) -> Gate<u16> {
         let (status, _body) = self
@@ -839,6 +999,18 @@ impl Deployment {
                 b"docker logs did not answer\n".to_vec(),
                 Cut::Neither,
             )),
+        }
+        // Envoy's own view of the balanced hosts (health flags and
+        // per-host connection counters) and its counters.
+        for (name, path) in [
+            ("envoy-admin-clusters.txt", "/clusters"),
+            ("envoy-admin-stats.txt", "/stats?filter=cluster.hosts."),
+        ] {
+            let body = match self.envoy_admin(path).await {
+                Ok(body) => body,
+                Err(error) => format!("unread: {error}\n").into_bytes(),
+            };
+            streams.push((name.to_owned(), body, Cut::Neither));
         }
         if let Some(pressure) = self.pressure.take() {
             streams.push((
@@ -1403,6 +1575,7 @@ async fn deploy(
     write("envoy/envoy.yaml", envoy_config.as_bytes())?;
     let envoy_dir = lb_cert.parent().ok_or("envoy directory")?.to_owned();
     let lb_port = free_tcp_addr().port();
+    let admin_port = free_tcp_addr().port();
     let envoy = format!("e1-envoy-{suffix}");
     docker(&[
         "run",
@@ -1411,6 +1584,8 @@ async fn deploy(
         &envoy,
         "-p",
         &format!("127.0.0.1:{lb_port}:8443"),
+        "-p",
+        &format!("127.0.0.1:{admin_port}:9901"),
         "--add-host",
         "host.docker.internal:host-gateway",
         "-e",
@@ -1469,6 +1644,7 @@ async fn deploy(
         _files: files,
         pki,
         lb_port,
+        admin_port,
         envoy,
         hosts,
         authority: None,
@@ -1495,6 +1671,46 @@ async fn deploy(
     );
     let _ = upstream_url;
     Ok(deployment)
+}
+
+/// The device's rotation attempts in `events`, for a failure message: the
+/// distinct rotation identifiers its status events named with the phases
+/// each went through, and every event that is not a status, in order.
+/// Identifiers, phases and types only.
+fn rotation_summary(events: &[Value]) -> String {
+    let mut attempts: Vec<(String, Vec<String>)> = Vec::new();
+    let mut others: Vec<String> = Vec::new();
+    for event in events {
+        if event["type"] != json!("status") {
+            others.push(event["type"].as_str().unwrap_or("?").to_owned());
+            continue;
+        }
+        let Some(rotation) = event["rotationId"].as_str() else {
+            continue;
+        };
+        let phase = event["phase"].as_str().unwrap_or("?").to_owned();
+        let attempt = match attempts.iter().position(|(id, _)| id == rotation) {
+            Some(index) => &mut attempts[index],
+            None => {
+                attempts.push((rotation.to_owned(), Vec::new()));
+                let last = attempts.len() - 1;
+                &mut attempts[last]
+            }
+        };
+        if attempt.1.last() != Some(&phase) {
+            attempt.1.push(phase);
+        }
+    }
+    let attempts_text = attempts
+        .iter()
+        .map(|(id, phases)| format!("{id} [{}]", phases.join(">")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{} rotation attempt(s): {attempts_text}; other device events: [{}]",
+        attempts.len(),
+        others.join(" ")
+    )
 }
 
 /// Open a device control socket through Envoy under the key-proof profile
@@ -1735,6 +1951,13 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
     for index in 0..3 {
         deployment.wait_host(index).await?;
     }
+    // Envoy was started before the hosts, so its first health checks failed.
+    // Nothing balanced is asked of it until it balances over all three:
+    // where the device's sockets land below is then the round-robin over
+    // three healthy hosts, not whatever Envoy does while it knows of none.
+    deployment
+        .wait_balanced_over(&[0, 1, 2], STEP, "before the first balanced request")
+        .await?;
     eprintln!("e1: three hosts serving behind Envoy");
 
     // The host application is still an application: its own route answers,
@@ -1907,8 +2130,12 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
     // Case 3: the data socket rotates, and the replacement lands on the
     // third host -- neither the control socket's nor the first data socket's.
     // Round-robin does not promise that; draining the two hosts already in
-    // use does.  They fail the balancer's health check, so the next balanced
-    // connection -- the rotation's data socket -- can only reach the third.
+    // use does.  They fail the balancer's health check, Envoy's panic mode
+    // is off (`healthy_panic_threshold` 0 in the template: with one host of
+    // three healthy it would otherwise balance over all three again), and
+    // the gate waits until Envoy is seen to balance over the third alone.
+    // The next balanced connection -- the rotation's data socket -- can then
+    // only reach the third.
     let third = (0..3)
         .find(|index| *index != control_host && *index != data_host)
         .ok_or("third host")?;
@@ -1918,6 +2145,9 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
             .await?;
         require(status == 200, "drain a host")?;
     }
+    deployment
+        .wait_balanced_over(&[third], BALANCER_BOUND, "case 3, two hosts drained")
+        .await?;
     let rotation_sockets = deployment.seen_all().await?;
     let (_, rotated) = deployment
         .wait_device_event(
@@ -1934,26 +2164,38 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
         )
         .await?;
     let rotated_on = delta(&rotation_sockets, &deployment.seen_all().await?);
+    // What a failure below has to say to be attributable: how many rotation
+    // attempts the device made and what else it reported, the sockets each
+    // host gained, and Envoy's own counters.
+    let rotation_events: Vec<Value> = deployment.device_events().split_off(ready_index + 1);
+    let observed = format!(
+        "{}; new sockets by host {rotated_on:?} (control {control_host}, data {data_host}, third {third}); Envoy: {}",
+        rotation_summary(&rotation_events),
+        deployment.balancer_stats().await
+    );
     let new_data_host = rotated_on
         .iter()
         .position(|seen| seen.data == 1)
         .ok_or(format!(
-            "no host carried the rotated data socket: {rotated_on:?}"
+            "no host carried exactly one rotated data socket: {observed}"
         ))?;
     require(
         rotated_on.iter().map(|seen| seen.data).sum::<usize>() == 1
             && rotated_on.iter().all(|seen| seen.control == 0),
-        format!("rotation opened other sockets: {rotated_on:?}"),
-    )?;
-    require(
-        new_data_host != control_host && new_data_host != data_host,
-        format!(
-            "the rotated data socket landed on host {new_data_host}, not the third (control {control_host}, data {data_host})"
-        ),
+        format!("rotation opened other sockets: {observed}"),
     )?;
     require(
         new_data_host == third,
-        "the rotated socket missed the third host",
+        format!(
+            "the rotated data socket landed on host {new_data_host}, not the third: {observed}"
+        ),
+    )?;
+    // The premise of the placement: Envoy never balanced in panic mode,
+    // where a host failing its health check still receives connections.
+    let panic_picks = deployment.panic_picks().await?;
+    require(
+        panic_picks == 0,
+        format!("Envoy balanced {panic_picks} request(s) in panic mode: {observed}"),
     )?;
     for busy in [control_host, data_host] {
         let (status, _) = deployment
@@ -2617,6 +2859,35 @@ fn a_tail_cut_mid_line_or_mid_pem_block_withholds_what_the_cut_hid() {
     assert_eq!(text, "kept\n[line withheld]\n");
     assert_eq!(withheld, 1);
     assert_eq!(scrub_head(b"kept\n", &[]), ("kept\n".to_owned(), 0));
+}
+
+/// A case-3 failure names every rotation attempt the device made, with its
+/// phases, and what else the device reported: one attempt and a second one
+/// after a retired first are told apart.
+#[test]
+fn a_rotation_failure_names_each_attempt_and_the_other_events() {
+    let status = |rotation: Option<&str>, phase: &str| json!({"type": "status", "phase": phase, "rotationId": rotation, "generation": 1});
+    let one = [
+        status(None, "active"),
+        status(Some("rot-a"), "preparing"),
+        status(Some("rot-a"), "preparing"),
+        status(Some("rot-a"), "quiescing"),
+        status(None, "active"),
+    ];
+    assert_eq!(
+        rotation_summary(&one),
+        "1 rotation attempt(s): rot-a [preparing>quiescing]; other device events: []"
+    );
+    let two = [
+        status(Some("rot-a"), "preparing"),
+        json!({"type": "event_loop_late", "ms": 700}),
+        status(Some("rot-b"), "preparing"),
+        status(Some("rot-b"), "draining"),
+    ];
+    assert_eq!(
+        rotation_summary(&two),
+        "2 rotation attempt(s): rot-a [preparing], rot-b [preparing>draining]; other device events: [event_loop_late]"
+    );
 }
 
 /// E1-29 (third review, 3).  Two cuts the scrub could not see.  A tail that
