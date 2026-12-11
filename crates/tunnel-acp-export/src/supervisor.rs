@@ -492,7 +492,25 @@ impl Owner {
                 }
             }
             Command::SendFailed { id } => {
+                // The request never reached the agent, so no response will
+                // resolve it: undo the registration here, or its entry stays
+                // pending in the bounded callback table for the rest of the
+                // connection and a prompt keeps its session's slot.
+                let now = self.now();
+                let resolved = self.callbacks.resolve(
+                    &self.host_scope,
+                    &id,
+                    Outcome::Failed("not_sent".to_owned()),
+                    now,
+                );
+                if let Ok(resolution) = resolved
+                    && resolution.kind == PendingKind::Prompt
+                    && let Some(session) = resolution.session.as_deref()
+                {
+                    let _ = self.connection.end_prompt(session);
+                }
                 let waiter = self.waiters.remove(&id);
+                self.publish();
                 if let Some(waiter) = waiter {
                     let _ = waiter.send(Err(SupervisorError::ChildGone));
                 }
@@ -1196,6 +1214,17 @@ impl Supervisor {
     /// The id is allocated by the owner, in the order commands reach it. The
     /// line is written by a task of its own so that a full stdin queue cannot
     /// hold the caller.
+    ///
+    /// **Wire order is not id order.** Two requests dispatched concurrently
+    /// are written by two tasks, so the agent can receive id 2 before id 1.
+    /// Nothing here depends on that order: a response is matched to its
+    /// waiter by id alone, and the callers that issue requests one after
+    /// another (`initialize`, `session/new`) await each response before the
+    /// next request. For the same reason this returns before the line is
+    /// queued: a line the caller writes straight afterwards, such as a
+    /// `session/cancel`, is not ordered after it. Guaranteeing either order
+    /// would mean the owner, or the caller, waiting on the child's stdin
+    /// queue, which is what the task is there to avoid.
     async fn dispatch(
         &self,
         method: &'static str,
@@ -1666,5 +1695,101 @@ mod tests {
         assert!(owner.waiters.is_empty());
         assert_eq!(owner.callbacks.pending_in(&owner.host_scope), 0);
         assert_eq!(snapshots.borrow().resolutions, 2);
+    }
+
+    /// Task row M6-C278 item 8: a request whose line could not be written is
+    /// undone whole. Its waiter learns `ChildGone`, its callback-table entry
+    /// is resolved rather than left pending, and a prompt gives its session's
+    /// slot back.
+    #[test]
+    fn a_request_whose_write_failed_leaves_nothing_pending() {
+        let (mut owner, snapshots) = owner();
+        ready_session(&mut owner, "s1");
+        let Dispatched {
+            id,
+            reply: mut ticket,
+            ..
+        } = prompt(&mut owner, "s1")
+            .try_recv()
+            .expect("replied")
+            .expect("admitted");
+        assert_eq!(owner.callbacks.pending_in(&owner.host_scope), 1);
+
+        owner.handle(Command::SendFailed { id: id.clone() });
+
+        assert_eq!(
+            ticket.try_recv().expect("the waiter is told"),
+            Err(SupervisorError::ChildGone)
+        );
+        assert!(owner.waiters.is_empty());
+        assert_eq!(
+            owner.callbacks.pending_in(&owner.host_scope),
+            0,
+            "a failed write left its callback-table entry pending"
+        );
+        assert_eq!(owner.callbacks.resolutions(), 1);
+        let published = *snapshots.borrow();
+        assert_eq!(
+            (published.pending_host_to_agent, published.resolutions),
+            (0, 1)
+        );
+
+        // A second report of the same failure changes nothing.
+        owner.handle(Command::SendFailed { id });
+        assert_eq!(owner.callbacks.resolutions(), 1);
+
+        // The prompt slot is free again.
+        let next = prompt(&mut owner, "s1")
+            .try_recv()
+            .expect("replied")
+            .expect("the failed prompt gave its slot back");
+        assert_eq!(next.id, RequestId::Number(2));
+    }
+
+    /// Task row M6-C278 item 8: ids are allocated in the order commands
+    /// reach the owner, but each line is written by a task of its own, so
+    /// concurrent requests can reach the agent in any order and be answered
+    /// in any order. Nothing depends on that order: a response is matched to
+    /// its request by id alone.
+    #[test]
+    fn responses_are_matched_by_id_whatever_order_they_arrive_in() {
+        let (mut owner, _snapshots) = owner();
+        ready_session(&mut owner, "s1");
+        let (reply, mut answer) = oneshot::channel();
+        owner.handle(Command::OpenSession {
+            session: "s2".to_owned(),
+            reply,
+        });
+        answer.try_recv().expect("replied").expect("opened");
+        let (reply, mut answer) = oneshot::channel();
+        owner.handle(Command::SubscriberReady {
+            session: "s2".to_owned(),
+            reply,
+        });
+        answer.try_recv().expect("replied").expect("subscriber");
+
+        let mut tickets = Vec::new();
+        for (session, expected) in [("s1", 1), ("s2", 2)] {
+            let dispatched = prompt(&mut owner, session)
+                .try_recv()
+                .expect("replied")
+                .expect("admitted");
+            assert_eq!(dispatched.id, RequestId::Number(expected));
+            tickets.push(dispatched.reply);
+        }
+        // The later id is answered first, as if its line had gone out first.
+        for id in [2_i64, 1] {
+            let (reply, _answer) = oneshot::channel();
+            owner.handle(Command::Response {
+                id: RequestId::Number(id),
+                result: Some(json!({"stopReason": format!("answer-{id}")})),
+                reply,
+            });
+        }
+        for (ticket, expected) in tickets.iter_mut().zip(["answer-1", "answer-2"]) {
+            let value = ticket.try_recv().expect("delivered").expect("a result");
+            assert_eq!(value["stopReason"], expected);
+        }
+        assert!(owner.waiters.is_empty());
     }
 }

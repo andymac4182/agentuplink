@@ -794,7 +794,28 @@ mod owner_fencing_tests {
 
 #[cfg(test)]
 mod ticket_phase_tests {
-    use super::{IllegalTicketTransition, TicketEvent, TicketPhase};
+    use super::{IllegalTicketTransition, TicketEvent, TicketKind, TicketPhase};
+    use tunnel_protocol::rotation_control::DataAttachmentPurpose;
+
+    /// Task row M6-C278 item 7: an initial ticket has no attachment purpose
+    /// and is not a candidate of either kind; a candidate carries exactly the
+    /// purpose it was issued for.  The initial ticket used to hold
+    /// `RotationCandidate` as a placeholder, so the first assertion is the
+    /// one that fails if the placeholder comes back.
+    #[test]
+    fn an_initial_ticket_carries_no_attachment_purpose() {
+        assert_eq!(TicketKind::Initial.candidate_purpose(), None);
+        let recovery = DataAttachmentPurpose::Recovery {
+            episode_id: "episode".to_owned(),
+            attempt_no: 1,
+            closure_digest: "digest".to_owned(),
+        };
+        for purpose in [DataAttachmentPurpose::RotationCandidate, recovery] {
+            let kind = TicketKind::Candidate(purpose.clone());
+            assert_eq!(kind.candidate_purpose(), Some(&purpose));
+            assert_ne!(kind, TicketKind::Initial);
+        }
+    }
 
     #[test]
     fn a_ticket_is_consumed_once_at_a_time_and_only_a_consuming_ticket_rolls_back() {
@@ -1365,6 +1386,8 @@ impl ParkedClaim {
 /// within the same shutdown deadline, task row M6-C179),
 /// or, once the actor has ended, by [`StrandedClaimRelease`], which releases
 /// it directly against the catalog.  Dropping a handoff never drops its guard.
+/// A registry dropped with guards still parked drops each as the guard it
+/// stands for (see its `Drop`).
 /// Bounded by the registrations the actor admitted (`max_devices`).
 ///
 /// The registry has exactly one owner at a time: the actor while it runs,
@@ -1454,6 +1477,27 @@ impl ClaimHandoffs {
     #[cfg(test)]
     fn parked(&self) -> usize {
         self.guards.len()
+    }
+}
+
+/// A registry dropped with guards still parked: nobody took them, and
+/// nobody now can (task row M6-C278 item 12).  Each one is dropped as the
+/// guard it stands for, so an armed item goes to its cleanup dispatcher: the
+/// cleanup worker releases it, and tries again through its
+/// [`OwnerReleaseRetry`] while the catalog is away; with the worker gone it
+/// is kept in the owner backlog if anything still drains that, and otherwise
+/// refused and counted.  Before this the armed item was dropped silently and
+/// the claim stayed fenced until its lease expired.
+///
+/// The running relay does not reach this with anything parked: the actor
+/// bequeaths its registry to its supervisor, and `close_all`, `release` and
+/// the supervisor's own drop all take every guard out first.
+impl Drop for ClaimHandoffs {
+    fn drop(&mut self) {
+        for (_, parked) in self.guards.drain() {
+            drop(parked.into_guard());
+        }
+        self.publish_parked();
     }
 }
 
@@ -1758,9 +1802,15 @@ impl OwnerBacklogDrain {
 
 /// The owner-cleanup state only the running actor touches: the parked claim
 /// guards and the draining half of the owner backlog.
+///
+/// Field order is drop order.  The backlog's draining half goes first, so a
+/// claim still parked when this state is dropped with nobody to inherit it
+/// (see `impl Drop for ClaimHandoffs`) is never kept in a backlog that is
+/// dropped a moment later: with no cleanup worker either, it is refused and
+/// counted (task row M6-C278 item 12).
 struct ActorCleanupState {
-    claims: ClaimHandoffs,
     backlog: OwnerBacklogDrain,
+    claims: ClaimHandoffs,
 }
 
 /// Holds the actor's [`ActorCleanupState`] and, when the actor is dropped --
@@ -3310,8 +3360,10 @@ struct Ticket {
     /// Changed only by [`Ticket::transition`].
     phase: TicketPhase,
     owner: OwnerToken,
+    /// Which data socket the ticket admits and, for a candidate, the
+    /// protocol purpose it was issued for.  Relay memory only: neither the
+    /// catalog record nor any wire message is built from it.
     kind: TicketKind,
-    attachment_purpose: DataAttachmentPurpose,
     /// The catalog purpose is kept separately from the protocol enum because
     /// initial attachment is not a rotation purpose.  It is part of the
     /// authoritative consume binding and never appears in diagnostics.
@@ -3359,12 +3411,29 @@ impl TicketPhase {
 }
 
 /// Which data socket a ticket admits.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+///
+/// The protocol's [`DataAttachmentPurpose`] names only replacement sockets,
+/// so it lives in the candidate variant: an initial ticket has no purpose to
+/// carry, where it used to hold `RotationCandidate` as a placeholder that
+/// every reader had to skip by checking the kind first (task row M6-C278
+/// item 7).
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum TicketKind {
     /// A session's first data socket.
     Initial,
-    /// A replacement data socket for a rotation or recovery attempt.
-    Candidate,
+    /// A replacement data socket for a rotation or recovery attempt, with
+    /// the purpose sent in its `ROTATE_PREPARE` or `RECOVERY_BEGIN`.
+    Candidate(DataAttachmentPurpose),
+}
+
+impl TicketKind {
+    /// The purpose of a candidate ticket; an initial ticket has none.
+    fn candidate_purpose(&self) -> Option<&DataAttachmentPurpose> {
+        match self {
+            Self::Initial => None,
+            Self::Candidate(purpose) => Some(purpose),
+        }
+    }
 }
 
 /// Who holds the authoritative copy of a ticket.
@@ -3389,7 +3458,7 @@ impl Ticket {
     }
 
     fn is_candidate(&self) -> bool {
-        self.kind == TicketKind::Candidate
+        self.kind.candidate_purpose().is_some()
     }
 
     fn is_catalog_backed(&self) -> bool {
@@ -6952,7 +7021,6 @@ impl RelayActor {
                 phase: TicketPhase::Issued,
                 owner: claim.token.clone(),
                 kind: TicketKind::Initial,
-                attachment_purpose: DataAttachmentPurpose::RotationCandidate,
                 catalog_purpose: catalog_ticket
                     .as_ref()
                     .map(|_| INITIAL_ATTACHMENT_PURPOSE.to_owned())
@@ -7446,16 +7514,14 @@ impl RelayActor {
         }
         let result = self.attach_data_verified(spki, ticket.clone(), device_identity, owner_result);
         let should_start_recovery = result.is_ok()
-            && ticket.is_candidate()
             && matches!(
-                &ticket.attachment_purpose,
-                DataAttachmentPurpose::Recovery { .. }
+                ticket.kind.candidate_purpose(),
+                Some(DataAttachmentPurpose::Recovery { .. })
             );
         let should_quiesce = result.is_ok()
-            && ticket.is_candidate()
             && matches!(
-                &ticket.attachment_purpose,
-                DataAttachmentPurpose::RotationCandidate
+                ticket.kind.candidate_purpose(),
+                Some(DataAttachmentPurpose::RotationCandidate)
             );
         if result.is_ok() {
             self.remove_ticket_if_matches(&ticket);
@@ -7564,7 +7630,7 @@ impl RelayActor {
             connection_id: ticket.connection_id.clone(),
         };
         let context = carrier.context();
-        if ticket.is_candidate() {
+        if let Some(purpose) = ticket.kind.candidate_purpose() {
             let Some(rotation) = session.rotation.as_mut() else {
                 return Err(RelayError::Conflict("rotation candidate is not expected"));
             };
@@ -7577,7 +7643,7 @@ impl RelayActor {
             {
                 return Err(RelayError::Unauthorized);
             }
-            match &ticket.attachment_purpose {
+            match purpose {
                 DataAttachmentPurpose::RotationCandidate => {
                     if rotation
                         .state
@@ -7635,8 +7701,8 @@ impl RelayActor {
                 tx: data_tx.clone(),
             });
             if matches!(
-                &ticket.attachment_purpose,
-                DataAttachmentPurpose::Recovery { .. }
+                ticket.kind.candidate_purpose(),
+                Some(DataAttachmentPurpose::Recovery { .. })
             ) && let Some(recovery) = rotation.recovery.as_mut()
             {
                 // The ticket's digest matched the agreed closure above, so
@@ -10780,8 +10846,7 @@ impl RelayActor {
                 expires_at: Instant::now() + wire::TICKET_TTL,
                 phase: TicketPhase::Issued,
                 owner,
-                kind: TicketKind::Candidate,
-                attachment_purpose: DataAttachmentPurpose::RotationCandidate,
+                kind: TicketKind::Candidate(DataAttachmentPurpose::RotationCandidate),
                 catalog_purpose: String::new(),
                 binding_digest: String::new(),
                 locator_digest: String::new(),
@@ -10956,8 +11021,7 @@ impl RelayActor {
             expires_at: Instant::now() + expires_in,
             phase: TicketPhase::Issued,
             owner,
-            kind: TicketKind::Candidate,
-            attachment_purpose: pending.purpose.clone(),
+            kind: TicketKind::Candidate(pending.purpose.clone()),
             catalog_purpose: pending.catalog_purpose.clone(),
             binding_digest: pending.binding_digest.clone(),
             locator_digest: ticket.locator.digest,
@@ -13780,12 +13844,11 @@ impl RelayActor {
                 expires_at: Instant::now() + wire::TICKET_TTL,
                 phase: TicketPhase::Issued,
                 owner,
-                kind: TicketKind::Candidate,
-                attachment_purpose: DataAttachmentPurpose::Recovery {
+                kind: TicketKind::Candidate(DataAttachmentPurpose::Recovery {
                     episode_id: episode_id.clone(),
                     attempt_no,
                     closure_digest: combined_digest.clone(),
-                },
+                }),
                 catalog_purpose: String::new(),
                 binding_digest: String::new(),
                 locator_digest: String::new(),
@@ -19497,7 +19560,6 @@ impl RelayActor {
                 && pending.generation == ticket.generation
                 && pending.connection_id == ticket.connection_id
                 && pending.kind == ticket.kind
-                && pending.attachment_purpose == ticket.attachment_purpose
                 && pending.is_consuming()
                 && pending.expires_at == ticket.expires_at
                 && pending.expires_at_wall == ticket.expires_at_wall
@@ -32831,6 +32893,82 @@ mod cleanup_tests {
             "an aborted supervisor left the backlog open"
         );
         assert_eq!(current_owner(&catalog).await, None);
+    }
+
+    /// **Task row M6-C278 item 12.** A registry dropped with a guard still
+    /// parked hands the guard's armed item to its cleanup dispatcher, as
+    /// dropping the guard itself does; an unarmed guard queues nothing.  With
+    /// a live cleanup worker the owner is released (and retried by the
+    /// worker's `OwnerReleaseRetry` if the catalog is away).
+    #[tokio::test]
+    async fn a_registry_dropped_undrained_hands_its_armed_claims_to_the_cleanup_worker() {
+        let catalog = seeded_cleanup_catalog().await;
+        let owner = catalog
+            .claim_owner(&owner_request("parked"))
+            .await
+            .expect("parked owner")
+            .token;
+        let worker = CleanupWorker::spawn(Arc::new(catalog.clone()));
+        let dispatcher = worker.dispatcher();
+        let mut claims = super::ClaimHandoffs::default();
+        let mut armed = claims.deposit(Some(super::OwnerClaimCleanup::new(dispatcher.clone())));
+        armed.arm_token(owner);
+        let _unarmed = claims.deposit(Some(super::OwnerClaimCleanup::new(dispatcher.clone())));
+        assert_eq!(claims.parked(), 2);
+        drop(claims);
+        assert_eq!(
+            dispatcher.pending.load(Ordering::Acquire),
+            1,
+            "exactly the armed claim of a registry dropped undrained is queued for release"
+        );
+        drop(dispatcher);
+        worker.shutdown().await;
+        assert_eq!(
+            current_owner(&catalog).await,
+            None,
+            "a claim parked in a registry dropped undrained was left to lease expiry"
+        );
+    }
+
+    /// **Task row M6-C278 item 12.** With the cleanup worker already gone
+    /// and the backlog's draining half dropped with the same state, nothing
+    /// can release the claim: it is refused and counted, never kept in a
+    /// backlog nobody drains.
+    #[tokio::test]
+    async fn cleanup_state_dropped_with_no_worker_counts_its_parked_claim_as_refused() {
+        let catalog = seeded_cleanup_catalog().await;
+        let owner = catalog
+            .claim_owner(&owner_request("parked"))
+            .await
+            .expect("parked owner")
+            .token;
+        let (backlog, drain) = super::OwnerBacklog::new(usize::MAX);
+        let (tx, rx) = mpsc::channel(CLEANUP_QUEUE_CAPACITY);
+        drop(rx);
+        let dispatcher = CleanupDispatcher::for_test(
+            tx,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            backlog.clone(),
+        );
+        let mut state = super::ActorCleanupState {
+            backlog: drain,
+            claims: super::ClaimHandoffs::default(),
+        };
+        let mut armed = state
+            .claims
+            .deposit(Some(super::OwnerClaimCleanup::new(dispatcher.clone())));
+        armed.arm_token(owner.clone());
+        drop(state);
+        assert_eq!(
+            (
+                dispatcher.refused_count.load(Ordering::Acquire),
+                dispatcher.pending.load(Ordering::Acquire),
+            ),
+            (1, 0),
+            "a claim nothing can release must be counted as refused"
+        );
+        assert_eq!(current_owner(&catalog).await, Some(owner));
     }
 
     /// **Red first (task row M6-C189 (1)).** Once the supervisor's drain has

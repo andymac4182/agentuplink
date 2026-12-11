@@ -118,19 +118,15 @@ struct BarrierCore {
     hits: AtomicU64,
     reached: tokio::sync::Notify,
     release: tokio::sync::Notify,
-    /// Whether a release also wakes `wait_reached`, so a fixture waiting for
-    /// a hit that will never come observes the release instead.
-    release_wakes_reached: bool,
 }
 
 impl BarrierCore {
-    fn new(release_wakes_reached: bool) -> Self {
+    fn new() -> Self {
         Self {
             phase: AtomicU8::new(BarrierPhase::Idle as u8),
             hits: AtomicU64::new(0),
             reached: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
-            release_wakes_reached,
         }
     }
 
@@ -164,9 +160,11 @@ impl BarrierCore {
     /// the handler.
     fn release(&self) {
         if self.apply(BarrierEvent::Release).is_ok() {
-            if self.release_wakes_reached {
-                self.reached.notify_waiters();
-            }
+            // A release also ends `wait_reached`: a fixture waiting for a hit
+            // that will now never come observes the release instead, whether
+            // the release landed before its first check, between its checks,
+            // or while it was parked.
+            self.reached.notify_waiters();
             self.release.notify_waiters();
         }
     }
@@ -179,21 +177,28 @@ impl BarrierCore {
         self.phase() == BarrierPhase::Held
     }
 
+    /// Returns once the seam was hit or the barrier was released, whichever
+    /// comes first.  The caller tells the two apart with `hit_count`.
     async fn wait_reached(&self) {
         loop {
-            if self.hit_count() != 0 || self.phase() == BarrierPhase::Released {
+            if self.reached_or_released() {
                 return;
             }
             let notified = self.reached.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.hit_count() != 0
-                || (self.release_wakes_reached && self.phase() == BarrierPhase::Released)
-            {
+            // The same condition, now that the waiter is registered: a hit
+            // or a release since the first check is seen here, and a later
+            // one wakes the registered waiter.
+            if self.reached_or_released() {
                 return;
             }
             notified.await;
         }
+    }
+
+    fn reached_or_released(&self) -> bool {
+        self.hit_count() != 0 || self.phase() == BarrierPhase::Released
     }
 
     /// Count the hit and tell the fixture the seam was reached.
@@ -246,7 +251,7 @@ pub struct ConsumerUpgradeBarrier {
 impl Default for ConsumerUpgradeBarrier {
     fn default() -> Self {
         Self {
-            state: Arc::new(BarrierCore::new(false)),
+            state: Arc::new(BarrierCore::new()),
         }
     }
 }
@@ -314,7 +319,7 @@ pub struct ControlAttachBarrier {
 impl Default for ControlAttachBarrier {
     fn default() -> Self {
         Self {
-            state: Arc::new(BarrierCore::new(false)),
+            state: Arc::new(BarrierCore::new()),
         }
     }
 }
@@ -428,7 +433,7 @@ impl Default for PeerAdmissionBarrier {
     fn default() -> Self {
         Self {
             state: Arc::new(PeerAdmissionBarrierState {
-                core: BarrierCore::new(true),
+                core: BarrierCore::new(),
                 expected: OnceLock::new(),
                 observed: OnceLock::new(),
             }),
@@ -6402,6 +6407,39 @@ mod tests {
         assert!(!barrier.is_held());
     }
 
+    /// M6-C278 item 3: a release with no hit ends `wait_reached` on the
+    /// consumer and control barriers wherever the waiter is, not only when
+    /// the release came before the waiter's first check.  The waiter here is
+    /// already registered and parked when the release lands, which is the
+    /// same missing wake as a release between its two checks.
+    #[tokio::test]
+    async fn a_release_without_a_hit_ends_a_parked_wait_reached() {
+        let consumer = ConsumerUpgradeBarrier::default();
+        assert!(consumer.arm());
+        let control = ControlAttachBarrier::default();
+        assert!(control.arm());
+        let waiters = tokio::spawn({
+            let consumer = consumer.clone();
+            let control = control.clone();
+            async move {
+                tokio::join!(consumer.wait_reached(), control.wait_reached());
+            }
+        });
+        // Current-thread runtime: the waiters run to their parked await.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiters.is_finished());
+        consumer.release();
+        control.release();
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiters)
+            .await
+            .expect("a release without a hit must end a parked wait_reached")
+            .expect("waiter task");
+        assert_eq!(consumer.hit_count(), 0);
+        assert_eq!(control.hit_count(), 0);
+    }
+
     /// An unarmed barrier holds nothing at all, so the seam cannot change
     /// relay behaviour before a fixture arms it.
     #[tokio::test]
@@ -6552,7 +6590,7 @@ mod tests {
             assert_eq!(BarrierPhase::from_u8(phase as u8), phase);
             // The shared cell applies exactly the table and reports the
             // phase that refused an event without changing it.
-            let core = BarrierCore::new(false);
+            let core = BarrierCore::new();
             core.phase.store(phase as u8, Ordering::Release);
             assert_eq!(core.apply(event), next.ok_or(phase), "{phase:?} {event:?}");
             assert_eq!(core.phase(), next.unwrap_or(phase));
