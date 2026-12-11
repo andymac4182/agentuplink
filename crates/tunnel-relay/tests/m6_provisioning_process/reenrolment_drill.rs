@@ -123,7 +123,18 @@ fn prepare(fixture: &Provisioned, label: &str, canary: &'static str, short: bool
             !profile.contains("[supervisor]"),
             "the profile template gained a [supervisor] table; merge the socket path into it"
         );
-        let socket = env::temp_dir().join(format!("m6c233-{:.8}.sock", device.simple()));
+        // In a directory of its own, owner-only: the client refuses a socket
+        // whose directory is not the user's (`/tmp` on Linux is root's), which
+        // is what the first version of this met on hosted Linux.
+        let socket_dir = env::temp_dir().join(format!("m6c233-{:.8}", device.simple()));
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&socket_dir)
+                .expect("supervisor socket directory");
+        }
+        let socket = socket_dir.join("s.sock");
         format!(
             "{profile}\n[supervisor]\nipc_path = \"{}\"\n",
             socket.to_str().expect("socket path")
