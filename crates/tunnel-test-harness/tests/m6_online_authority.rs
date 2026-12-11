@@ -536,12 +536,26 @@ impl Fixture {
         &self,
         client: &HttpsCheckpointAuthority,
     ) -> GateResult<Option<SignedMembershipCheckpoint>> {
+        self.checkpoint_or_refusal(client).await.map(Result::ok)
+    }
+
+    /// A verified checkpoint, or the status (503 or 429) the authority
+    /// refused the request with. Anything else fails the gate.
+    async fn checkpoint_or_refusal(
+        &self,
+        client: &HttpsCheckpointAuthority,
+    ) -> GateResult<Result<SignedMembershipCheckpoint, u16>> {
         let request = self.request()?;
         let nonce = request.nonce.clone();
         let bytes = match client.fetch_checkpoint(request).await {
             Ok(bytes) => bytes,
-            Err(CheckpointAuthorityError::HttpStatus(503 | 429)) => return Ok(None),
-            Err(_) => return Err("checkpoint transport or unexpected HTTP refusal"),
+            Err(CheckpointAuthorityError::HttpStatus(status @ (503 | 429))) => {
+                return Ok(Err(status));
+            }
+            Err(error) => {
+                eprintln!("online authority: checkpoint request failed: {error:?}");
+                return Err("checkpoint transport or unexpected HTTP refusal");
+            }
         };
         let endpoints = PrivateEndpointPolicy::allowlisted(
             ["127.0.0.1"],
@@ -556,7 +570,7 @@ impl Fixture {
             .verify_checkpoint(bytes.as_bytes(), &nonce, Utc::now())
             .map_err(|_| "service checkpoint failed existing verifier")?;
         serde_json::from_slice(bytes.as_bytes())
-            .map(Some)
+            .map(Ok)
             .map_err(|_| "signed checkpoint shape")
     }
 
@@ -574,6 +588,64 @@ impl Fixture {
         })
         .await
         .map_err(|_| "publication did not become usable before bound")?
+    }
+
+    /// Print what distinguishes the causes of a refusal the outage probe did
+    /// not expect: whether the refusal persists, whether the authority then
+    /// exits (its fail-closed persistence latch ends the process at the next
+    /// publication tick, at most 20 s later), its durable counters, and the
+    /// end of its stderr, which carries phase names only.
+    async fn outage_refusal_evidence(&mut self, client: &HttpsCheckpointAuthority) {
+        const STDERR_TAIL: usize = 2048;
+        let mut follow_ups = Vec::new();
+        for _ in 0..3 {
+            sleep(Duration::from_millis(250)).await;
+            follow_ups.push(match self.checkpoint_or_refusal(client).await {
+                Ok(Ok(_)) => "served".to_owned(),
+                Ok(Err(status)) => status.to_string(),
+                Err(error) => error.to_owned(),
+            });
+        }
+        let counters = self.state().map_or_else(
+            |error| error.to_owned(),
+            |state| {
+                format!(
+                    "membership_high_water={} checkpoint_high_water={}",
+                    state["membership_high_water"], state["checkpoint_high_water"]
+                )
+            },
+        );
+        let Some(process) = self.authority.as_mut() else {
+            eprintln!(
+                "online authority: follow_ups={follow_ups:?} {counters}; no owned authority process"
+            );
+            return;
+        };
+        let still_refused = follow_ups.iter().all(|outcome| outcome != "served");
+        let exit = timeout(
+            if still_refused {
+                Duration::from_secs(22)
+            } else {
+                Duration::ZERO
+            },
+            async {
+                loop {
+                    match process.try_wait() {
+                        Ok(Some(status)) => return format!("exited({status})"),
+                        Ok(None) => sleep(Duration::from_millis(100)).await,
+                        Err(_) => return "unknown".to_owned(),
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|_| "running".to_owned());
+        let stderr = process.stderr();
+        let tail = String::from_utf8_lossy(&stderr[stderr.len().saturating_sub(STDERR_TAIL)..])
+            .into_owned();
+        eprintln!(
+            "online authority: follow_ups={follow_ups:?} {counters}; authority process {exit}; stderr tail:\n{tail}"
+        );
     }
 
     fn state(&self) -> GateResult<Value> {
@@ -1312,25 +1384,22 @@ async fn run_scenario(
     // expiry, despite repeated successful durable reservations and requests.
     publication_permission(admin, username, false).await?;
     let outage_started = Instant::now();
-    let mut observed_success = false;
-    timeout(Duration::from_secs(62), async {
+    let mut successes = 0_u32;
+    // The refusal that ended the probe: its status and how much of the
+    // confirmed window was left when it arrived.
+    let (status, remaining) = timeout(Duration::from_secs(62), async {
         loop {
-            match fixture.checkpoint(&client).await? {
-                Some(response) => {
+            match fixture.checkpoint_or_refusal(&client).await? {
+                Ok(response) => {
                     require(
                         response.expires_at == recovered.expires_at
                             && response.minimum_versions == recovered.minimum_versions,
                         "outage checkpoint extended old publication",
                     )?;
-                    observed_success = true;
+                    successes += 1;
                 }
-                None => {
-                    require(
-                        observed_success
-                            && recovered.expires_at - Utc::now() <= chrono::Duration::seconds(8),
-                        "outage refused before the bounded confirmed window",
-                    )?;
-                    return Ok::<(), &'static str>(());
+                Err(status) => {
+                    return Ok::<_, &'static str>((status, recovered.expires_at - Utc::now()));
                 }
             }
             sleep(Duration::from_millis(250)).await;
@@ -1338,6 +1407,23 @@ async fn run_scenario(
     })
     .await
     .map_err(|_| "checkpoint outlived the fixed signed publication window")??;
+    let served_first = successes > 0;
+    let inside_window = remaining <= chrono::Duration::seconds(8);
+    if !(served_first && inside_window) {
+        // The gate's fixed message cannot say which half failed or what the
+        // authority was doing, and a hosted run cannot be asked afterwards.
+        // Gathered outside the probe's deadline so it is never cut short.
+        eprintln!(
+            "online authority: outage refusal outside the bounded window: served_first={served_first} inside_window={inside_window} status={status} successes_before={successes} outage_elapsed_ms={} confirmed_remaining_ms={} allowed_remaining_ms=8000",
+            outage_started.elapsed().as_millis(),
+            remaining.num_milliseconds(),
+        );
+        fixture.outage_refusal_evidence(&client).await;
+    }
+    require(
+        served_first && inside_window,
+        "outage refused before the bounded confirmed window",
+    )?;
     require(
         fixture.state()?["membership_high_water"]
             .as_u64()
