@@ -80,59 +80,123 @@ pub fn run(config: Config) -> Result<()> {
         coordinator,
     });
     let result = runtime.block_on(async {
-        let listener = TcpListener::bind(config.bind).await.map_err(|_| "cannot bind private authority listener")?;
+        let listener = TcpListener::bind(config.bind)
+            .await
+            .map_err(|_| "cannot bind private authority listener")?;
         let acceptor = TlsAcceptor::from(tls);
         let connections = Arc::new(Semaphore::new(CONNECTION_LIMIT));
-        let mut tasks = JoinSet::new();
-        let mut publisher = PublisherTask::Running(tokio::spawn(publish_loop(Arc::clone(&application), redis_url, redis_tls, expected_run)));
-        let stop = shutdown_signal();
-        tokio::pin!(stop);
+        let publisher = tokio::spawn(publish_loop(
+            Arc::clone(&application),
+            redis_url,
+            redis_tls,
+            expected_run,
+        ));
         eprintln!("authority_started: readiness=pending_publication");
-        let outcome = loop {
-            tokio::select! {
-                _ = &mut stop => break Ok(()),
-                result = publisher.completion() => break result,
-                Some(result) = tasks.join_next() => {
-                    if result.is_err() { break Err("authority connection task failed"); }
-                }
-                accepted = listener.accept() => {
-                    let (socket, _) = accepted.map_err(|_| "authority accept failed")?;
-                    let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else { continue; };
-                    let acceptor = acceptor.clone();
-                    let application = Arc::clone(&application);
-                    tasks.spawn(async move {
-                        let _permit = permit;
-                        let accepted = tokio::time::timeout(REQUEST_BUDGET, acceptor.accept(socket)).await;
-                        let Ok(Ok(tls)) = accepted else { return; };
-                        let identity = tls.get_ref().1.peer_certificates().and_then(|chain| chain.first())
-                            .and_then(|leaf| leaf_identity_from_der(leaf.as_ref()).ok());
-                        let authorized = identity.as_ref().filter(|identity| matches!(identity.role(), CertificateRole::Peer { .. }))
-                            .filter(|identity| application.inventory.permits_client(identity.role_id(), &identity.spki_sha256().to_hex()));
-                        let node_permit = authorized.and_then(|identity| application.node_permits.get(identity.role_id()))
-                            .map(|permit| Arc::clone(permit).try_acquire_owned());
-                        let (authorization, _node_permit) = match node_permit {
-                            None => (StatusCode::FORBIDDEN, None),
-                            Some(Err(_)) => (StatusCode::TOO_MANY_REQUESTS, None),
-                            Some(Ok(permit)) => (StatusCode::OK, Some(permit)),
-                        };
-                        let service = service_fn(move |request| handle(Arc::clone(&application), authorization, request));
-                        let mut builder = http1::Builder::new();
-                        builder.keep_alive(false).max_headers(16).max_buf_size(8192);
-                        let _ = tokio::time::timeout(REQUEST_BUDGET,
-                            builder.serve_connection(TokioIo::new(tls), service)).await;
-                    });
-                }
-            }
-        };
-        publisher.stop().await;
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-        outcome
+        let listener = &listener;
+        supervise(
+            shutdown_signal(),
+            publisher,
+            move || listener.accept(),
+            move |(socket, _)| {
+                let permit = Arc::clone(&connections).try_acquire_owned().ok()?;
+                Some(serve_connection(
+                    permit,
+                    acceptor.clone(),
+                    Arc::clone(&application),
+                    socket,
+                ))
+            },
+        )
+        .await
     });
     // A stuck fsync is not cancellable. Its timeout already latched fatal;
     // bound runtime shutdown rather than waiting forever on a blocking worker.
     runtime.shutdown_timeout(Duration::from_secs(2));
     result
+}
+
+/// Run the accept loop until a stop request, the publisher ending, a failed
+/// connection task or a failed accept.  Every exit, whatever its cause,
+/// aborts and reaps the publisher and the connection tasks before returning.
+///
+/// `connection` returns `None` for a socket refused at the connection limit.
+async fn supervise<S, A, C>(
+    stop: impl Future<Output = ()>,
+    publisher: tokio::task::JoinHandle<Result<()>>,
+    mut accept: impl FnMut() -> A,
+    mut connection: impl FnMut(S) -> Option<C>,
+) -> Result<()>
+where
+    A: Future<Output = std::io::Result<S>>,
+    C: Future<Output = ()> + Send + 'static,
+{
+    let mut tasks = JoinSet::new();
+    let mut publisher = PublisherTask::Running(publisher);
+    tokio::pin!(stop);
+    let outcome = loop {
+        tokio::select! {
+            _ = &mut stop => break Ok(()),
+            result = publisher.completion() => break result,
+            Some(result) = tasks.join_next() => {
+                if result.is_err() { break Err("authority connection task failed"); }
+            }
+            accepted = accept() => {
+                let Ok(socket) = accepted else { break Err("authority accept failed"); };
+                if let Some(connection) = connection(socket) {
+                    tasks.spawn(connection);
+                }
+            }
+        }
+    };
+    publisher.stop().await;
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    outcome
+}
+
+/// Serve one accepted socket: TLS, client authorization, one request.
+async fn serve_connection(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    acceptor: TlsAcceptor,
+    application: Arc<Application>,
+    socket: tokio::net::TcpStream,
+) {
+    let _permit = permit;
+    let accepted = tokio::time::timeout(REQUEST_BUDGET, acceptor.accept(socket)).await;
+    let Ok(Ok(tls)) = accepted else {
+        return;
+    };
+    let identity = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .and_then(|leaf| leaf_identity_from_der(leaf.as_ref()).ok());
+    let authorized = identity
+        .as_ref()
+        .filter(|identity| matches!(identity.role(), CertificateRole::Peer { .. }))
+        .filter(|identity| {
+            application
+                .inventory
+                .permits_client(identity.role_id(), &identity.spki_sha256().to_hex())
+        });
+    let node_permit = authorized
+        .and_then(|identity| application.node_permits.get(identity.role_id()))
+        .map(|permit| Arc::clone(permit).try_acquire_owned());
+    let (authorization, _node_permit) = match node_permit {
+        None => (StatusCode::FORBIDDEN, None),
+        Some(Err(_)) => (StatusCode::TOO_MANY_REQUESTS, None),
+        Some(Ok(permit)) => (StatusCode::OK, Some(permit)),
+    };
+    let service =
+        service_fn(move |request| handle(Arc::clone(&application), authorization, request));
+    let mut builder = http1::Builder::new();
+    builder.keep_alive(false).max_headers(16).max_buf_size(8192);
+    let _ = tokio::time::timeout(
+        REQUEST_BUDGET,
+        builder.serve_connection(TokioIo::new(tls), service),
+    )
+    .await;
 }
 
 /// The publisher task as the accept loop sees it.
@@ -385,4 +449,53 @@ async fn shutdown_signal() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    /// Pending forever; `held` is dropped only when the task itself is.
+    async fn hold<T>(held: T) {
+        let _held = held;
+        std::future::pending::<()>().await;
+    }
+
+    /// M6-C278 item 2.  A failed accept ends the loop like every other exit:
+    /// the publisher and the open connection tasks are aborted and reaped
+    /// before it returns.  It used to return from inside the loop, leaving
+    /// the publisher detached and the connections unreaped.
+    #[tokio::test]
+    async fn a_failed_accept_aborts_and_reaps_the_publisher_and_connections() {
+        let (publisher_alive, mut publisher_gone) = oneshot::channel::<()>();
+        let (connection_alive, mut connection_gone) = oneshot::channel::<()>();
+        let publisher = tokio::spawn(async move {
+            hold(publisher_alive).await;
+            Ok(())
+        });
+        let mut accepts = vec![
+            Err(std::io::Error::other("synthetic accept failure")),
+            Ok(()),
+        ];
+        let mut connection_alive = Some(connection_alive);
+        let outcome = supervise(
+            std::future::pending(),
+            publisher,
+            || std::future::ready(accepts.pop().expect("the loop stops at the failure")),
+            |()| connection_alive.take().map(hold),
+        )
+        .await;
+        assert_eq!(outcome, Err("authority accept failed"));
+        assert_eq!(
+            publisher_gone.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed),
+            "the publisher task was reaped before the loop returned"
+        );
+        assert_eq!(
+            connection_gone.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed),
+            "the connection task was reaped before the loop returned"
+        );
+    }
 }
