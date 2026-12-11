@@ -5897,7 +5897,7 @@ impl M2Actor {
         } else {
             (FrameKind::Fin, None)
         };
-        self.emit_or_defer(PendingOutput {
+        self.emit_terminal(PendingOutput {
             stream_id,
             kind,
             payload: Vec::new(),
@@ -6009,7 +6009,7 @@ impl M2Actor {
                 // sends for its own reason; a live exchange task reaches the
                 // same handling through `http_reset`.
                 self.end_authorization_at_own_reset(cancel.stream_id);
-                self.emit_or_defer(PendingOutput {
+                self.emit_terminal(PendingOutput {
                     stream_id: cancel.stream_id,
                     kind: FrameKind::Reset,
                     payload: Vec::new(),
@@ -6037,7 +6037,7 @@ impl M2Actor {
                 stream.pending.clear();
                 stream.pending_bytes = 0;
             }
-            self.emit_or_defer(PendingOutput {
+            self.emit_terminal(PendingOutput {
                 stream_id: cancel.stream_id,
                 kind: FrameKind::Reset,
                 payload: Vec::new(),
@@ -7370,7 +7370,7 @@ impl M2Actor {
             !stream.output.reset() && !stream.output.fin()
         });
         if should_emit {
-            self.emit_or_defer(PendingOutput {
+            self.emit_terminal(PendingOutput {
                 stream_id,
                 kind: FrameKind::Reset,
                 payload: Vec::new(),
@@ -7916,7 +7916,7 @@ impl M2Actor {
             }
             self.end_authorization_at_own_reset(stream_id);
             return self
-                .emit_or_defer(PendingOutput {
+                .emit_terminal(PendingOutput {
                     stream_id,
                     kind: FrameKind::Reset,
                     payload: Vec::new(),
@@ -8001,7 +8001,7 @@ impl M2Actor {
         if incomplete_record {
             self.end_authorization_at_own_reset(stream_id);
             return self
-                .emit_or_defer(PendingOutput {
+                .emit_terminal(PendingOutput {
                     stream_id,
                     kind: FrameKind::Reset,
                     payload: Vec::new(),
@@ -8009,7 +8009,7 @@ impl M2Actor {
                 })
                 .await;
         }
-        self.emit_or_defer(PendingOutput {
+        self.emit_terminal(PendingOutput {
             stream_id,
             kind: FrameKind::Fin,
             payload: Vec::new(),
@@ -8044,7 +8044,36 @@ impl M2Actor {
         Ok(())
     }
 
+    /// Sequence an output now or retain it in the bounded pending-output
+    /// queue.  A full queue refuses it with `QueueLimit`, which the device
+    /// HTTP handler turns into a parked write or a held terminal (task row
+    /// M6-C277).  Every other FIN and RESET goes through
+    /// [`Self::emit_terminal`].
     async fn emit_or_defer(&mut self, output: PendingOutput) -> Result<(), ClientError> {
+        self.emit_or_defer_with(output, false).await
+    }
+
+    /// Sequence a stream's FIN or RESET now or retain it, in order behind
+    /// that stream's retained output, without ever refusing it for queue
+    /// room (task row M6-C303).
+    ///
+    /// A terminal the full pending-output queue refused used to come back as
+    /// `QueueLimit` to the actor loop and end the device session: one
+    /// stream's authorization expiry, record-limit RESET, mirrored peer RESET
+    /// or CANCEL, arriving while the data writer was behind, took every
+    /// other stream with it.  Dropping it instead would leave the owner
+    /// waiting for a terminal that never comes.  It takes the stream's
+    /// reserved terminal slot (see [`Self::defer_pending_output_with`]).
+    async fn emit_terminal(&mut self, output: PendingOutput) -> Result<(), ClientError> {
+        debug_assert!(matches!(output.kind, FrameKind::Fin | FrameKind::Reset));
+        self.emit_or_defer_with(output, true).await
+    }
+
+    async fn emit_or_defer_with(
+        &mut self,
+        output: PendingOutput,
+        reserved_terminal: bool,
+    ) -> Result<(), ClientError> {
         if self
             .pending_forgets
             .get(&output.stream_id)
@@ -8082,14 +8111,16 @@ impl M2Actor {
         // otherwise a newly available carrier slot could let FIN/RESET or a
         // later DATA overtake the retained prefix.
         if has_pending_output_for_stream(&self.pending_outputs, output.stream_id) {
-            return self.defer_pending_output(output);
+            return self.defer_pending_output_with(output, reserved_terminal);
         }
         if self.admission.writes_frozen() {
-            return self.defer_pending_output(output);
+            return self.defer_pending_output_with(output, reserved_terminal);
         }
         match self.emit_output_now(&output) {
             Ok(()) => Ok(()),
-            Err(ClientError::QueueLimit) => self.defer_pending_output(output),
+            Err(ClientError::QueueLimit) => {
+                self.defer_pending_output_with(output, reserved_terminal)
+            }
             Err(error) => {
                 if is_reset && let Some(stream) = self.streams.get_mut(&output.stream_id) {
                     let _ = stream.output.transition(OutputEvent::ResetUnqueued);
@@ -8099,7 +8130,38 @@ impl M2Actor {
         }
     }
 
-    fn defer_pending_output(&mut self, output: PendingOutput) -> Result<(), ClientError> {
+    /// Retain an output for the carrier.  The queue holds at most
+    /// `max_queue_frames` outputs and its bytes draw on the session budget;
+    /// past either bound the output is refused with `QueueLimit`.
+    ///
+    /// With `reserved_terminal`, a FIN or RESET is never refused (task row
+    /// M6-C303).  Each stream has one reserved slot for its FIN and one for
+    /// its RESET beyond the frame bound, so the queue holds at most
+    /// `max_queue_frames` plus two terminals for each stream in the retained
+    /// table (`retained_stream_limit(max_streams)`); a terminal carries no
+    /// payload, so the byte bound is untouched.  A second terminal of a kind
+    /// the stream already has queued is the same frame and is not queued
+    /// twice.  The terminal joins the back of the queue, behind every output
+    /// its stream has retained, and leaves through the ordinary flush.
+    fn defer_pending_output_with(
+        &mut self,
+        output: PendingOutput,
+        reserved_terminal: bool,
+    ) -> Result<(), ClientError> {
+        if reserved_terminal
+            && matches!(output.kind, FrameKind::Fin | FrameKind::Reset)
+            && output.payload.is_empty()
+        {
+            if !self
+                .pending_outputs
+                .iter()
+                .any(|queued| queued.stream_id == output.stream_id && queued.kind == output.kind)
+            {
+                self.pending_outputs.push_back(output);
+                self.publish_status();
+            }
+            return Ok(());
+        }
         if self.pending_outputs.len() >= self.config.limits.max_queue_frames.max(1) {
             if output.kind == FrameKind::Reset
                 && let Some(stream) = self.streams.get_mut(&output.stream_id)
@@ -9946,7 +10008,7 @@ impl M2Actor {
             stream.pending.clear();
             stream.pending_bytes = 0;
         }
-        self.emit_or_defer(PendingOutput {
+        self.emit_terminal(PendingOutput {
             stream_id,
             kind: FrameKind::Reset,
             payload: Vec::new(),
@@ -17481,6 +17543,328 @@ mod tests {
             })
             .collect();
         assert_eq!(refused, vec![11, 12]);
+    }
+
+    /// Task row M6-C303: an actor whose data carrier has no free slot and
+    /// whose bounded pending-output queue (four frames) is full of another
+    /// stream's outputs, with confirmed record streams `1..=streams`.
+    struct C303Saturated {
+        actor: M2Actor,
+        receiver: mpsc::Receiver<CarrierCommand>,
+        _control: mpsc::Receiver<crate::QueuedMessage>,
+        /// Every carrier slot; dropping them drains the writer.
+        held: Vec<mpsc::OwnedPermit<CarrierCommand>>,
+    }
+
+    const C303_QUEUE_FRAMES: usize = 4;
+
+    fn c303_saturated(streams: u64) -> C303Saturated {
+        const CAPACITY: usize = M2_CARRIER_RESERVED_FRAMES + 4;
+        let (mut actor, _key, receiver, control) = test_actor_with_carrier(CAPACITY);
+        let long = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+            .expect("test deadline");
+        for stream_id in 1..=streams {
+            let mut stream = test_stream();
+            stream.sequence = StreamState::new(stream_id, 1024).expect("test sequence");
+            stream.auth.deadline = long;
+            stream.auth.operation_deadline = long;
+            stream
+                .auth
+                .transition(AuthEvent::Confirm)
+                .expect("a first confirmation");
+            actor.streams.insert(stream_id, stream);
+        }
+        let held = (0..CAPACITY)
+            .map(|_| {
+                actor
+                    .active
+                    .tx
+                    .clone()
+                    .try_reserve_owned()
+                    .expect("a free carrier slot")
+            })
+            .collect::<Vec<_>>();
+        actor.config.limits.max_queue_frames = C303_QUEUE_FRAMES;
+        for _ in 0..C303_QUEUE_FRAMES {
+            actor.pending_outputs.push_back(PendingOutput {
+                stream_id: 900,
+                kind: FrameKind::Ack,
+                payload: Vec::new(),
+                reset_reason: None,
+            });
+        }
+        C303Saturated {
+            actor,
+            receiver,
+            _control: control,
+            held,
+        }
+    }
+
+    impl C303Saturated {
+        /// Drain the writer, flush as the actor tick does, and return each
+        /// sequenced frame as (stream, kind, sequence, payload).
+        async fn drain(&mut self) -> Vec<(u64, FrameKind, u64, Vec<u8>)> {
+            self.held.clear();
+            self.actor
+                .flush_pending_outputs()
+                .await
+                .expect("retained outputs flush");
+            let mut frames = Vec::new();
+            while let Ok(command) = self.receiver.try_recv() {
+                if let CarrierCommand::Frame(frame) = command {
+                    let frame = Frame::decode(&frame.bytes).expect("frame decodes");
+                    frames.push((frame.stream_id, frame.kind, frame.sequence, frame.payload));
+                }
+            }
+            frames
+        }
+    }
+
+    /// Every emitter outside the device HTTP handler that hands a stream
+    /// terminal to the pending-output queue (task row M6-C303).
+    #[derive(Debug, Clone, Copy)]
+    enum C303Emitter {
+        AuthorizationExpiry,
+        AuthorizationInvalidated,
+        RecordLimit,
+        FinInsideARecord,
+        Fin,
+        PeerReset,
+        Cancel,
+        ClosedDuringRefresh,
+    }
+
+    impl C303Emitter {
+        const ALL: [Self; 8] = [
+            Self::AuthorizationExpiry,
+            Self::AuthorizationInvalidated,
+            Self::RecordLimit,
+            Self::FinInsideARecord,
+            Self::Fin,
+            Self::PeerReset,
+            Self::Cancel,
+            Self::ClosedDuringRefresh,
+        ];
+
+        async fn emit(self, actor: &mut M2Actor) -> Result<(), ClientError> {
+            match self {
+                Self::AuthorizationExpiry => actor.expire_stream(1).await,
+                Self::AuthorizationInvalidated => {
+                    actor
+                        .handle_authorization_invalidated(AuthorizationInvalidated::new(
+                            "invalidated",
+                            "session",
+                            1,
+                            1,
+                            "challenge",
+                            1,
+                            "authorization changed",
+                        ))
+                        .await
+                }
+                Self::RecordLimit => {
+                    let oversized = (M2_MAX_RECORD_BYTES as u32 + 1).to_be_bytes().to_vec();
+                    actor.dispatch_stream_records(1, oversized).await
+                }
+                Self::FinInsideARecord => {
+                    actor
+                        .streams
+                        .get_mut(&1)
+                        .expect("stream")
+                        .record_buffer
+                        .push(0);
+                    actor.dispatch_fin(1).await
+                }
+                Self::Fin => actor.dispatch_fin(1).await,
+                Self::PeerReset => actor.handle_peer_reset(1).await,
+                Self::Cancel => {
+                    actor
+                        .handle_cancel(Cancel::new("cancel", "session", 1, 1, "operation"))
+                        .await
+                }
+                Self::ClosedDuringRefresh => actor.finish_stream_closed_during_refresh(1).await,
+            }
+        }
+
+        fn terminal(self) -> (FrameKind, Vec<u8>) {
+            let reset = |reason: u16| (FrameKind::Reset, reason.to_be_bytes().to_vec());
+            match self {
+                Self::AuthorizationExpiry => {
+                    reset(tunnel_protocol::reset_reason::AUTHORIZATION_STALE)
+                }
+                Self::AuthorizationInvalidated => reset(M2_RESET_AUTH_EXPIRED),
+                Self::RecordLimit | Self::FinInsideARecord => reset(M2_RESET_RECORD_LIMIT),
+                Self::PeerReset | Self::Cancel => reset(M2_RESET_PROTOCOL),
+                Self::Fin | Self::ClosedDuringRefresh => (FrameKind::Fin, Vec::new()),
+            }
+        }
+    }
+
+    /// Task row M6-C303.  Each emitter's terminal, handed over while the
+    /// carrier and the pending-output queue are both full, used to come back
+    /// to the actor loop as `QueueLimit` and end the whole device session.
+    /// It must be retained for its stream instead, and sequenced exactly
+    /// once when the writer drains.
+    #[tokio::test]
+    async fn m6c303_a_terminal_the_full_queues_refuse_never_ends_the_session() {
+        for emitter in C303Emitter::ALL {
+            let mut saturated = c303_saturated(1);
+            let result = emitter.emit(&mut saturated.actor).await;
+            assert!(
+                result.is_ok(),
+                "{emitter:?}: one stream's terminal must not end the session: {result:?}"
+            );
+            let (kind, payload) = emitter.terminal();
+            assert_eq!(
+                saturated.actor.pending_outputs.len(),
+                C303_QUEUE_FRAMES + 1,
+                "{emitter:?}: the terminal takes its stream's reserved slot"
+            );
+            let last = saturated
+                .actor
+                .pending_outputs
+                .back()
+                .expect("the terminal is retained");
+            assert_eq!((last.stream_id, last.kind), (1, kind), "{emitter:?}");
+            assert_eq!(
+                saturated.actor.streams[&1]
+                    .sequence
+                    .direction(Direction::ConnectorToRelay)
+                    .last_emitted(),
+                0,
+                "{emitter:?}: nothing is sequenced before the writer has room"
+            );
+            // The same event again queues nothing more.
+            let _ = emitter.emit(&mut saturated.actor).await;
+            assert_eq!(
+                saturated.actor.pending_outputs.len(),
+                C303_QUEUE_FRAMES + 1,
+                "{emitter:?}: a repeat is not queued twice"
+            );
+            let frames = saturated.drain().await;
+            assert_eq!(
+                frames,
+                vec![(1, kind, 1, payload)],
+                "{emitter:?}: the terminal is sequenced exactly once"
+            );
+            assert!(saturated.actor.pending_outputs.is_empty(), "{emitter:?}");
+            assert!(saturated.actor.streams[&1].terminal(), "{emitter:?}");
+        }
+    }
+
+    /// Task row M6-C303: the reserved terminal slots are bounded.  Every
+    /// stream may hold one FIN and one RESET beyond the frame bound and no
+    /// more, however often its terminals are emitted, and bulk output is
+    /// still refused at the frame bound.
+    #[tokio::test]
+    async fn m6c303_reserved_terminals_are_bounded_by_the_stream_table() {
+        const STREAMS: u64 = 6;
+        let mut saturated = c303_saturated(STREAMS);
+        for _ in 0..3 {
+            for stream_id in 1..=STREAMS {
+                saturated
+                    .actor
+                    .emit_terminal(PendingOutput {
+                        stream_id,
+                        kind: FrameKind::Fin,
+                        payload: Vec::new(),
+                        reset_reason: None,
+                    })
+                    .await
+                    .expect("a FIN is retained");
+                saturated
+                    .actor
+                    .invalidate_stream(stream_id, M2_RESET_AUTH_EXPIRED)
+                    .await
+                    .expect("a RESET is retained");
+            }
+        }
+        assert_eq!(
+            saturated.actor.pending_outputs.len(),
+            C303_QUEUE_FRAMES + 2 * STREAMS as usize,
+            "one FIN and one RESET for each stream, beyond the frame bound"
+        );
+        assert!(
+            saturated.actor.pending_outputs.len()
+                <= C303_QUEUE_FRAMES
+                    + 2 * retained_stream_limit(saturated.actor.config.limits.max_streams)
+        );
+        assert_eq!(
+            saturated.actor.pending_output_bytes, 0,
+            "a terminal retains no payload"
+        );
+        // Bulk output, and a terminal that did not ask for its reserved
+        // slot (the device HTTP handler's, which holds it itself), are still
+        // refused at the frame bound.
+        for kind in [FrameKind::Data, FrameKind::Fin] {
+            let refused = saturated
+                .actor
+                .emit_or_defer(PendingOutput {
+                    stream_id: 1,
+                    kind,
+                    payload: if kind == FrameKind::Data {
+                        vec![7; 16]
+                    } else {
+                        Vec::new()
+                    },
+                    reset_reason: None,
+                })
+                .await;
+            assert!(
+                matches!(refused, Err(ClientError::QueueLimit)),
+                "{kind:?}: {refused:?}"
+            );
+        }
+        // In order: each stream's FIN leaves first, and the RESET queued
+        // behind it is dropped because the stream is then terminal.
+        let frames = saturated.drain().await;
+        assert_eq!(
+            frames,
+            (1..=STREAMS)
+                .map(|stream_id| (stream_id, FrameKind::Fin, 1, Vec::new()))
+                .collect::<Vec<_>>()
+        );
+        assert!(saturated.actor.pending_outputs.is_empty());
+    }
+
+    /// Task row M6-C303, the case left session-fatal on purpose.  A critical
+    /// control reply that finds the critical spill at its bound still
+    /// returns `QueueLimit` and ends the session: the spill is full only
+    /// when the control writer has taken nothing while the actor already
+    /// stopped reading control (`control_read_ready`), so the control
+    /// channel itself is not making progress, and a reply dropped or held
+    /// outside the bound would leave the owner waiting on a session that
+    /// cannot answer it.  Each spilled reply also carries a 5 s deadline
+    /// that ends the session the same way.
+    #[tokio::test]
+    async fn m6c303_a_control_reply_past_the_critical_spill_bound_ends_the_session() {
+        let (mut actor, _active_key, _carrier_receiver, _control_receiver) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+        let deadline = actor
+            .critical_control_deadline()
+            .expect("critical deadline should be representable");
+        let frame = Message::Text("x".into());
+        let limit = actor.pending_critical_control_frame_limit();
+        for filled in 0..limit {
+            assert_eq!(
+                actor.control_read_ready(),
+                filled + M2_PENDING_CRITICAL_CONTROL_FRAMES <= limit,
+                "the actor stops reading control before the spill can fill"
+            );
+            actor
+                .defer_critical_control(frame.clone(), deadline)
+                .expect("a frame within the bound fits the spill");
+        }
+        assert!(!actor.control_read_ready());
+        let result = actor
+            .handle_control(ControlMessage::Ping(Ping::new("ping", "session", 1, 1)))
+            .await;
+        assert!(
+            matches!(result, Err(ClientError::QueueLimit)),
+            "a control reply past the spill's bound fails closed: {result:?}"
+        );
+        assert_eq!(actor.pending_critical_controls.len(), limit);
     }
 
     /// M6-C75 and E1-28: a relay WebSocket Ping on the control socket takes

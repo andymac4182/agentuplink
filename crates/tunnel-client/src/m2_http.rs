@@ -119,6 +119,10 @@ pub(super) struct DeviceHttpState {
     /// tick until it is sequenced or another RESET ends the stream (task
     /// row M6-C277).
     held_reset: Option<u16>,
+    /// The encoded `RESULT_STATUS` of a held RESET that the critical-control
+    /// spill had no room for: at most one per stream, sent before the RESET
+    /// is retried (task row M6-C303).
+    held_status: Option<Message>,
     parked_high_water: usize,
     receive_window: u64,
     /// This connector's writer freeze, observed by the bridge's clocks.
@@ -232,6 +236,7 @@ impl DeviceHttpState {
             notifier,
             writer: WriterState::Idle,
             held_reset: None,
+            held_status: None,
             parked_high_water: 0,
             receive_window,
             freeze,
@@ -779,6 +784,7 @@ impl M2Actor {
                         "parked_high_water": http.parked_high_water,
                         "finish_after_parked": http.writer.finish_queued(),
                         "reset_held": http.held_reset.is_some(),
+                        "status_held": http.held_status.is_some(),
                         "cancel_received": http.cancel_received,
                     }),
                 );
@@ -977,6 +983,13 @@ impl M2Actor {
             .and_then(|stream| stream.http.as_ref())
             .and_then(|http| http.held_reset);
         if let Some(reason) = held_reset {
+            // Its RESULT_STATUS goes first, on control.  It waits while the
+            // critical spill has no room beyond its fixed allowance, and is
+            // dropped when another RESET of this stream was queued meanwhile:
+            // that RESET, not this one, is the stream's outcome.
+            if !self.http_send_held_status(stream_id)? {
+                return Ok(());
+            }
             // The RESET already failed everything the writer held.  It is
             // dropped as sequenced, or as superseded when another RESET of
             // this stream was queued meanwhile.
@@ -1095,6 +1108,59 @@ impl M2Actor {
         Ok(())
     }
 
+    /// Whether the exchange's own `RESULT_STATUS` may take a place in the
+    /// critical-control spill now.
+    ///
+    /// The spill's fixed allowance belongs to the replies the control
+    /// channel itself owes (PONG, rotation and recovery replies), and the
+    /// actor stops reading control while less than that allowance is free
+    /// (`control_read_ready`, task row M6-C120).  A handler's RESET is not
+    /// read from control, so that gate does not hold it back: up to one
+    /// status per live exchange could fill the allowance and the next
+    /// critical reply, or the status itself, would end the session with
+    /// `QueueLimit` (task row M6-C303).  A status therefore waits, with its
+    /// RESET, while the gate is closed.
+    fn http_status_has_spill_room(&self) -> bool {
+        self.control_read_ready()
+    }
+
+    /// Send the `RESULT_STATUS` held with this stream's held RESET, if any.
+    /// `Ok(true)`: nothing is left to send before the RESET.  `Ok(false)`:
+    /// the status still waits for spill room, so the RESET waits too.
+    fn http_send_held_status(&mut self, stream_id: u64) -> Result<bool, ClientError> {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return Ok(true);
+        };
+        let superseded = stream.output.reset() || stream.output.reset_queued();
+        let Some(http) = stream.http.as_mut() else {
+            return Ok(true);
+        };
+        if superseded {
+            http.held_status = None;
+            return Ok(true);
+        }
+        let Some(status) = http.held_status.clone() else {
+            return Ok(true);
+        };
+        if !self.http_status_has_spill_room() {
+            return Ok(false);
+        }
+        match self.send_critical_message(status, None) {
+            Ok(()) => {
+                if let Some(http) = self
+                    .streams
+                    .get_mut(&stream_id)
+                    .and_then(|stream| stream.http.as_mut())
+                {
+                    http.held_status = None;
+                }
+                Ok(true)
+            }
+            Err(ClientError::QueueLimit) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn http_emit_reset(&mut self, stream_id: u64, reason: u16) -> Result<(), ClientError> {
         self.emit_or_defer(PendingOutput {
             stream_id,
@@ -1204,7 +1270,33 @@ impl M2Actor {
                 execution: execution.to_owned(),
             }),
         ));
-        self.send_critical_control(status, None)?;
+        // A full critical spill must not end the session for one exchange's
+        // status, and the status must not take the spill's fixed allowance:
+        // it is held with its RESET, one of each per stream, and both are
+        // retried in order on the actor tick (task row M6-C303).  The stall
+        // is bounded: every spilled control carries a 5 s deadline, and one
+        // that expires ends the session as a transport failure.
+        let status = Self::encode_control_message(&status)?;
+        let sent = if self.http_status_has_spill_room() {
+            match self.send_critical_message(status.clone(), None) {
+                Ok(()) => true,
+                Err(ClientError::QueueLimit) => false,
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        if !sent {
+            if let Some(http) = self
+                .streams
+                .get_mut(&stream_id)
+                .and_then(|stream| stream.http.as_mut())
+            {
+                http.held_reset = Some(reason);
+                http.held_status = Some(status);
+            }
+            return Ok(());
+        }
         match self.http_emit_reset(stream_id, reason).await {
             // The full carrier and pending-output queues refused the RESET.
             // Ending the session would end every other stream with it, and
@@ -2169,6 +2261,218 @@ mod tests {
             saturated.stream_frames().is_empty(),
             "the RESET is sent once"
         );
+    }
+
+    /// Task row M6-C303: an actor with a free data carrier and HTTP stream
+    /// 1, whose critical-control spill holds `spilled` one-byte frames.
+    fn spilled_actor(
+        spilled: usize,
+    ) -> (
+        M2Actor,
+        mpsc::Receiver<CarrierCommand>,
+        mpsc::Receiver<crate::QueuedMessage>,
+    ) {
+        let (mut actor, _key, receiver, control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut stream = http_stream(Some(state().0));
+        let long = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+            .expect("test deadline");
+        stream.auth.deadline = long;
+        stream.auth.operation_deadline = long;
+        actor.streams.insert(1, stream);
+        let deadline = actor.critical_control_deadline().expect("deadline");
+        for _ in 0..spilled {
+            actor
+                .defer_critical_control(Message::Text("x".into()), deadline)
+                .expect("a frame within the bound fits the spill");
+        }
+        (actor, receiver, control)
+    }
+
+    async fn handler_reset(actor: &mut M2Actor) -> Result<(), ClientError> {
+        let (reset, mut reset_rx) = oneshot::channel();
+        let result = actor
+            .handle_http_request(HttpActorRequest::Reset {
+                stream_id: 1,
+                reason: reset_reason::ADAPTER_FAILURE,
+                outcome: "failed",
+                code: "upstream_failed",
+                execution: "unknown",
+                reply: reset,
+            })
+            .await;
+        if result.is_ok() {
+            assert!(matches!(reset_rx.try_recv(), Ok(true)));
+        }
+        result
+    }
+
+    /// Let the control writer take the whole spill, as the actor tick does,
+    /// and return the decoded control messages that are not spill filler.
+    fn drain_spill(
+        actor: &mut M2Actor,
+        control: &mut mpsc::Receiver<crate::QueuedMessage>,
+    ) -> Vec<ControlMessage> {
+        let mut messages = Vec::new();
+        loop {
+            while let Ok(item) = control.try_recv() {
+                if let Message::Text(text) = &item.message
+                    && let Ok(message) = decode_control(text.as_bytes())
+                {
+                    messages.push(message);
+                }
+            }
+            if actor.pending_critical_controls.is_empty() {
+                return messages;
+            }
+            actor
+                .flush_pending_critical_controls()
+                .expect("the spill drains");
+        }
+    }
+
+    fn reset_frames(receiver: &mut mpsc::Receiver<CarrierCommand>) -> Vec<(u64, Vec<u8>)> {
+        let mut frames = Vec::new();
+        while let Ok(command) = receiver.try_recv() {
+            if let CarrierCommand::Frame(frame) = command {
+                let frame = Frame::decode(&frame.bytes).expect("frame decodes");
+                if frame.stream_id == 1 && frame.kind == FrameKind::Reset {
+                    frames.push((frame.sequence, frame.payload));
+                }
+            }
+        }
+        frames
+    }
+
+    /// Task row M6-C303: a handler RESET whose RESULT_STATUS finds the
+    /// critical spill full used to return `QueueLimit` to the actor loop and
+    /// end the session.  The status is held with its RESET, and once the
+    /// control writer drains both leave exactly once, status first.
+    #[tokio::test]
+    async fn m6_c303_a_reset_status_the_full_spill_refuses_is_held_with_its_reset() {
+        let (mut actor, mut receiver, mut control) = spilled_actor(0);
+        let limit = actor.pending_critical_control_frame_limit();
+        let deadline = actor.critical_control_deadline().expect("deadline");
+        for _ in 0..limit {
+            actor
+                .defer_critical_control(Message::Text("x".into()), deadline)
+                .expect("a frame within the bound fits the spill");
+        }
+        let result = handler_reset(&mut actor).await;
+        assert!(
+            result.is_ok(),
+            "one exchange's status must not end the session: {result:?}"
+        );
+        assert_eq!(actor.pending_critical_controls.len(), limit);
+        let http = actor.streams[&1].http.as_ref().unwrap();
+        assert_eq!(http.held_reset, Some(reset_reason::ADAPTER_FAILURE));
+        assert!(
+            http.held_status.is_some(),
+            "the status waits with its RESET"
+        );
+        assert!(!actor.streams[&1].output.reset_queued());
+        assert!(reset_frames(&mut receiver).is_empty(), "no RESET yet");
+        // A retry against the still-full spill keeps holding both, and a
+        // second RESET of the same exchange adds nothing.
+        actor.retry_all_http_parked().await.expect("still held");
+        handler_reset(&mut actor)
+            .await
+            .expect("a repeated handler RESET is absorbed");
+        assert_eq!(actor.pending_critical_controls.len(), limit);
+        assert!(reset_frames(&mut receiver).is_empty());
+
+        let mut messages = drain_spill(&mut actor, &mut control);
+        assert!(messages.is_empty(), "the status was not in the spill");
+        actor
+            .retry_all_http_parked()
+            .await
+            .expect("the tick retries what is held");
+        messages.extend(drain_spill(&mut actor, &mut control));
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [ControlMessage::ResultStatus(status)] if status.stream_id == 1
+            ),
+            "exactly one RESULT_STATUS: {messages:?}"
+        );
+        assert_eq!(
+            reset_frames(&mut receiver),
+            vec![(1, reset_reason::ADAPTER_FAILURE.to_be_bytes().to_vec())]
+        );
+        let http = actor.streams[&1].http.as_ref().unwrap();
+        assert!(http.held_reset.is_none() && http.held_status.is_none());
+        actor
+            .retry_all_http_parked()
+            .await
+            .expect("nothing is left");
+        assert!(drain_spill(&mut actor, &mut control).is_empty());
+        assert!(reset_frames(&mut receiver).is_empty());
+    }
+
+    /// Task row M6-C303: a handler's status does not take the spill's fixed
+    /// allowance.  With the read gate closed and three frames free, the
+    /// status is held, so the control replies the allowance exists for still
+    /// fit; before the fix each exchange's status took one of them.
+    #[tokio::test]
+    async fn m6_c303_a_reset_status_does_not_take_the_fixed_critical_allowance() {
+        let (mut actor, mut receiver, _control) = spilled_actor(0);
+        let limit = actor.pending_critical_control_frame_limit();
+        let spilled = limit - (M2_PENDING_CRITICAL_CONTROL_FRAMES - 1);
+        let deadline = actor.critical_control_deadline().expect("deadline");
+        for _ in 0..spilled {
+            actor
+                .defer_critical_control(Message::Text("x".into()), deadline)
+                .expect("a frame within the bound fits the spill");
+        }
+        assert!(!actor.control_read_ready(), "the read gate is closed");
+        handler_reset(&mut actor)
+            .await
+            .expect("the RESET is accepted");
+        assert_eq!(
+            actor.pending_critical_controls.len(),
+            spilled,
+            "the status must wait rather than take the fixed allowance"
+        );
+        assert!(
+            actor.streams[&1]
+                .http
+                .as_ref()
+                .unwrap()
+                .held_status
+                .is_some()
+        );
+        assert!(reset_frames(&mut receiver).is_empty());
+        for _ in 0..M2_PENDING_CRITICAL_CONTROL_FRAMES - 1 {
+            actor
+                .defer_critical_control(Message::Text("x".into()), deadline)
+                .expect("the fixed allowance is still free for control replies");
+        }
+    }
+
+    /// Task row M6-C303: with room in the spill beyond the fixed allowance
+    /// the status is sent at once, as before, and the RESET follows.
+    #[tokio::test]
+    async fn m6_c303_a_reset_status_with_spill_room_is_sent_at_once() {
+        let (mut actor, mut receiver, mut control) = spilled_actor(1);
+        handler_reset(&mut actor).await.expect("the RESET is sent");
+        assert_eq!(actor.pending_critical_controls.len(), 2);
+        assert!(
+            actor.streams[&1]
+                .http
+                .as_ref()
+                .unwrap()
+                .held_status
+                .is_none()
+        );
+        assert_eq!(
+            reset_frames(&mut receiver),
+            vec![(1, reset_reason::ADAPTER_FAILURE.to_be_bytes().to_vec())]
+        );
+        let messages = drain_spill(&mut actor, &mut control);
+        assert!(matches!(
+            messages.as_slice(),
+            [ControlMessage::ResultStatus(status)] if status.stream_id == 1
+        ));
     }
 
     /// Task row M6-C277: an emit error that is not backpressure (here the
