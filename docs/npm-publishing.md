@@ -16,7 +16,7 @@ index.js  index.d.ts  package.json  README.md  LICENSE
 prebuilds/<platform>-<arch>/<name>.node
 ```
 
-How a package finds its library, and the errors it throws when it cannot, are in [embedding.md](embedding.md#building).
+How a package finds its library, and the errors it throws when it cannot, are in [embedding.md](embedding.md#building-and-loading).
 
 ## What exists
 
@@ -171,7 +171,7 @@ If the second publish fails after the first succeeded, fix the cause and re-run 
 ## What the workflow builds, and what is not covered
 
 - **Linux** libraries are built inside the `manylinux_2_28` image (AlmaLinux 8, glibc 2.28), pinned by digest, with the runner's Rust toolchain mounted in. The job then reads the imported symbol versions (`objdump -T`) and the `NEEDED` list (`readelf -d`) and fails above glibc 2.28 or on any library outside glibc's own and `libgcc_s`. The check first proves it can fail, on the runner's own `ls`.
-- **macOS** libraries are built unstripped (`CARGO_PROFILE_RELEASE_STRIP=none`; [embedding.md](embedding.md#building) has the reason). They are not code-signed or notarised; an application that ships them signs them with its own identity.
+- **macOS** libraries are built unstripped (`CARGO_PROFILE_RELEASE_STRIP=none`; [embedding.md](embedding.md#building-and-loading) has the reason). They are not code-signed or notarised; an application that ships them signs them with its own identity.
 - **Windows** has the client only, linked with the static C runtime (`.cargo/config.toml`). It is not Authenticode-signed.
 - The `smoke` job installs both tarballs into an empty project with `--ignore-scripts` on each of the five platforms, under Node 20 and Node 24, and requires `scripts/napi-smoke.cjs` to pass. On Windows it also requires `npm install` of the relay package to be refused (`EBADPLATFORM`), and on Linux x64 it requires a real musl Node (Alpine) to get `UNSUPPORTED_PLATFORM`.
 
