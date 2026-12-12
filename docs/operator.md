@@ -639,6 +639,24 @@ starting it too early costs nothing and you run `provision-catalog` next
 (M6-C34). A `tunnel-relay` built before M6-C34 does not refuse; do not start
 one of those until `provision-catalog` has succeeded, because provisioning
 refuses a namespace holding any key other than the incarnation binding.
+
+**With a membership authority (cluster mode), both commands come before the
+authority first serves** (task row E1-76). `tunnel-authority serve` writes its
+membership records into the same namespace as soon as it starts; after that
+`activate-first-incarnation` is refused (`namespace is not empty; first
+activation requires an empty namespace`) and `provision-catalog` is refused
+(`namespace holds records other than its active incarnation`). The order is:
+`tunnel-relay initialize`, `activate-first-incarnation`, `provision-catalog`,
+then `tunnel-authority initialize-membership` and `serve`, then the relays.
+`tunnel-authority check-config` fails until `initialize-membership` has run.
+The order is not relaxed: an empty namespace is how first activation knows it
+is not overwriting a deployment. Found by running it by hand on 2026-12-11;
+whether `tunnel-relay initialize` may also run after activation was not tried.
+
+**One tenant per namespace.** `provision-catalog` creates the namespace's one
+tenant and there is no command that adds another to a live deployment; the
+day-2 commands (section 2.5) add users, devices, services and grants to that
+tenant. A second tenant needs its own namespace and relay deployment today.
 **Shape-only:** both write Redis, which `--check docs` does not have.
 `--check docs-redis` runs them with this bundle's binaries against a
 disposable Redis ("How this guide is tested"), and

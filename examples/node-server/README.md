@@ -157,9 +157,10 @@ curl -i -H 'x-demo-user: alice' --data hello \
   `error.code === 'MEMBERSHIP_NOT_READY'` is worth retrying at once.
 - **Metrics go on a loopback listener of their own** (`relay.metrics()`),
   never on the public server: the text has no authentication.
-- **Headers your load balancer adds** must be listed in
-  `[embedded].drop_request_headers` if devices export MCP or ACP services;
-  `relay.example.toml` has the usual ones.
+- **Headers your load balancer adds** are dropped by a built-in list when
+  `[embedded].drop_request_headers` is absent; if devices export MCP or ACP
+  services and your provider adds its own (`x-amzn-trace-id`, `cf-ray`),
+  uncomment the full list in `relay.example.toml`.
 - **Deploys:** send `SIGTERM` and allow the shutdown to finish before
   `SIGKILL`. A relay that is killed leaves its devices owned for up to about
   30 s before another instance can take them.

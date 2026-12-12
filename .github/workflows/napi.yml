@@ -48,6 +48,15 @@ on:
       - 'Cargo.toml'
       - 'rust-toolchain.toml'
   workflow_dispatch:
+  # Weekly, on main.  The path lists above leave out the core crates the
+  # addons are built from (`crates/**` would add this whole workflow to
+  # nearly every push); ci.yml builds and loads both addons and runs the
+  # Electron and embedded gates on every push, so what a core change can
+  # break unseen here is only the packaging: prebuild, pack, install from
+  # the tarball, and the samples.  This run bounds how long that can stay
+  # unseen, and a `napi-v*` tag always runs everything before publishing.
+  schedule:
+    - cron: '23 16 * * 0'
 
 permissions:
   contents: read

@@ -119,7 +119,7 @@ Do not publish a placeholder version by hand under the real version number: npm 
 
    Before 1.0, a breaking change to the API or to the configuration bumps the minor version; anything else bumps the patch.
 
-2. **Wait for `napi packages` to pass on that commit** on `main` (it runs when the addons, the samples, the pack tool, the workflow, `Cargo.toml` or `Cargo.lock` change; otherwise start it with `workflow_dispatch`).
+2. **Wait for `napi packages` to pass on that commit** on `main` (it runs when the addons, the samples, the pack tool, the workflow, `Cargo.toml` or `Cargo.lock` change; otherwise start it with `workflow_dispatch`; it also runs weekly on `main`, Sundays 16:23 UTC, because a change to the core crates alone does not start it).
 
 3. **Tag the commit and push the tag.** The tag is `napi-v` followed by the version, nothing else:
 

@@ -834,13 +834,43 @@ pub struct EmbeddedConfig {
     pub path_prefix: Option<String>,
     /// Request headers the host's own infrastructure adds (a load balancer's
     /// `x-forwarded-for`, a tracing `traceparent`), removed from every
-    /// request before the relay's router sees it.  Empty by default: an
-    /// `http-forward` route refuses a request header its profile does not
-    /// list (`400 HTTP_INVALID_HEAD`), and only a name written here is
-    /// dropped instead.  At most 32 lower-case names; a name the relay reads
-    /// or decides on itself is refused at load.
-    #[serde(default)]
+    /// request before the relay's router sees it.  An `http-forward` route
+    /// refuses a request header its profile does not list
+    /// (`400 HTTP_INVALID_HEAD`), and only a name in this list is dropped
+    /// instead.  **Absent, the list is
+    /// [`DEFAULT_EMBEDDED_DROP_REQUEST_HEADERS`]**, the names proxies and
+    /// tracing commonly add, so that an embedded relay behind a load
+    /// balancer serves MCP and ACP without configuration; a list written
+    /// here replaces it, and `[]` drops nothing.  At most 32 lower-case
+    /// names; a name the relay reads or decides on itself is refused at
+    /// load.
+    #[serde(default = "default_embedded_drop_request_headers")]
     pub drop_request_headers: Vec<String>,
+}
+
+/// What `embedded.drop_request_headers` is when the key is absent (task row
+/// E1-72): hop and tracing headers that load balancers add to every
+/// request.  None of them is read by the relay or listed by an
+/// `http-forward` profile, so without this each would refuse the request;
+/// dropping one can only keep it from a device.
+pub const DEFAULT_EMBEDDED_DROP_REQUEST_HEADERS: [&str; 10] = [
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-host",
+    "forwarded",
+    "via",
+    "x-request-id",
+    "traceparent",
+    "tracestate",
+    "baggage",
+];
+
+fn default_embedded_drop_request_headers() -> Vec<String> {
+    DEFAULT_EMBEDDED_DROP_REQUEST_HEADERS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect()
 }
 
 /// The most names `embedded.drop_request_headers` may list.
@@ -2068,8 +2098,9 @@ consumer_tls_private_key = "consumer-key.pem"
         assert!(error.to_string().contains("remove metrics_bind"), "{error}");
     }
 
-    /// `embedded.drop_request_headers`: empty by default, bounded lower-case
-    /// names, and never a header the relay reads or decides on.
+    /// `embedded.drop_request_headers`: the built-in list when absent, nothing
+    /// when written empty, bounded lower-case names, and never a header the
+    /// relay reads or decides on.
     #[test]
     fn embedded_drop_request_headers_are_explicit_bounded_and_narrow() {
         let parse = |list: &str| {
@@ -2080,12 +2111,27 @@ consumer_tls_private_key = "consumer-key.pem"
         let default =
             ServeConfig::parse(&embedded_toml("relay_hostnames = [\"relay.example.test\"]"))
                 .expect("without the key");
+        let default = default.embedded.expect("table").drop_request_headers;
+        assert_eq!(default, DEFAULT_EMBEDDED_DROP_REQUEST_HEADERS);
+        // The built-in list is itself a list the relay accepts.
+        assert_eq!(embedded_drop_request_headers_refusal(&default), None);
+        // Written empty, nothing is dropped; a written list replaces the
+        // built-in one.
         assert!(
-            default
+            parse("")
+                .expect("an empty list")
                 .embedded
                 .expect("table")
                 .drop_request_headers
                 .is_empty()
+        );
+        assert_eq!(
+            parse("\"x-request-id\"")
+                .expect("one name")
+                .embedded
+                .expect("table")
+                .drop_request_headers,
+            ["x-request-id"]
         );
         let accepted = parse(
             "\"x-forwarded-for\", \"x-forwarded-proto\", \"x-request-id\", \"via\", \"forwarded\", \"traceparent\", \"tracestate\"",

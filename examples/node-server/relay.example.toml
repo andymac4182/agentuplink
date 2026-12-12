@@ -141,9 +141,11 @@ path_prefix = "/tunnel"
 # below).  Those routes refuse a request that carries a header their profile
 # does not list (400 HTTP_INVALID_HEAD, naming the header), so that nothing
 # unlisted, and no forwarded-identity header, can reach a device.  Behind a
-# load balancer every request carries such headers, so list here the ones
-# YOUR infrastructure adds; they are removed before any relay route sees the
-# request.  The ones common load balancers and tracing add:
+# load balancer every request carries such headers.  The names in this list
+# are removed before any relay route sees the request.  With the key absent,
+# as here, the relay uses a built-in list: the x-forwarded-* four, forwarded,
+# via, x-request-id, traceparent, tracestate and baggage.  A list you write
+# REPLACES it, so to add your provider's own header uncomment all of this:
 # drop_request_headers = [
 #   "x-forwarded-for", "x-forwarded-proto", "x-forwarded-port", "x-forwarded-host",
 #   "forwarded", "via", "x-request-id",
