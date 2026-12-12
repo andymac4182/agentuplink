@@ -1087,3 +1087,509 @@ async fn e1_relay_beacon_is_incarnation_scoped_and_errors_are_not_absence() {
     );
     cleanup(&catalog).await;
 }
+
+// ---------------------------------------------------------------------------
+// Task row M6-C40: the node boot fence (docs/cluster.md, "Node boot fence").
+// ---------------------------------------------------------------------------
+
+const FENCE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn boot_claim(fixture: &CatalogFixture, node: &str, boot: &str) -> OwnerClaimRequest {
+    OwnerClaimRequest {
+        deployment_incarnation: "m7-incarnation".into(),
+        tenant_id: fixture.devices[0].tenant_id,
+        device_id: fixture.devices[0].device_id,
+        node_id: node.into(),
+        boot_id: boot.into(),
+        session_id: format!("session-{}", Uuid::new_v4().simple()),
+        lease_expires_at: Utc::now() + Duration::seconds(20),
+    }
+}
+
+fn is_node_fenced<T: std::fmt::Debug>(result: &Result<T, tunnel_catalog::CatalogError>) -> bool {
+    matches!(result, Err(error) if error.is_node_fenced())
+}
+
+async fn raw_connection() -> redis::aio::MultiplexedConnection {
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("Redis URL");
+    redis::Client::open(url)
+        .expect("Redis client")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("Redis connection")
+}
+
+async fn current(catalog: &RedisCatalog, fixture: &CatalogFixture) -> Option<OwnerClaim> {
+    catalog
+        .current_owner(
+            fixture.devices[0].tenant_id,
+            fixture.devices[0].device_id,
+            Utc::now(),
+        )
+        .await
+        .expect("current owner")
+}
+
+/// A live record is taken over in exactly one case: it was written by an
+/// earlier boot of the claimant's node, in the claimant's incarnation, and
+/// the node fence names the claimant.  Every neighbouring case keeps its
+/// refusal and leaves the record as it was.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn m6c40_only_the_fence_holder_reclaims_and_only_its_own_nodes_earlier_boot() {
+    let (catalog, fixture, namespace) = catalog().await;
+    let first = catalog
+        .claim_owner(&boot_claim(&fixture, "node-a", "boot-1"))
+        .await
+        .expect("boot-1 claims with no fence in place");
+
+    // Fence absent: a later boot of the same node is refused as before.
+    assert!(
+        matches!(
+            catalog
+                .claim_owner(&boot_claim(&fixture, "node-a", "boot-2"))
+                .await,
+            Err(tunnel_catalog::CatalogError::OwnerBusy)
+        ),
+        "without a fence a later boot must wait out the lease"
+    );
+
+    // Another node, holding its own node's fence: never reclaimable.
+    catalog
+        .establish_node_fence(
+            &relay_beacon("m7-incarnation", "node-b", "boot-9"),
+            FENCE_TTL,
+        )
+        .await
+        .expect("node-b fence");
+    assert!(
+        matches!(
+            catalog
+                .claim_owner(&boot_claim(&fixture, "node-b", "boot-9"))
+                .await,
+            Err(tunnel_catalog::CatalogError::OwnerBusy)
+        ),
+        "a record of another node is never reclaimable"
+    );
+
+    // The record's own boot, holding the fence, with another session: busy.
+    catalog
+        .establish_node_fence(
+            &relay_beacon("m7-incarnation", "node-a", "boot-1"),
+            FENCE_TTL,
+        )
+        .await
+        .expect("boot-1 fence");
+    assert!(
+        matches!(
+            catalog
+                .claim_owner(&boot_claim(&fixture, "node-a", "boot-1"))
+                .await,
+            Err(tunnel_catalog::CatalogError::OwnerBusy)
+        ),
+        "the same boot never reclaims its own live record"
+    );
+
+    // The fence names a third boot: the claimant is itself fenced.
+    catalog
+        .establish_node_fence(
+            &relay_beacon("m7-incarnation", "node-a", "boot-3"),
+            FENCE_TTL,
+        )
+        .await
+        .expect("boot-3 fence");
+    assert!(
+        is_node_fenced(
+            &catalog
+                .claim_owner(&boot_claim(&fixture, "node-a", "boot-2"))
+                .await
+        ),
+        "a claimant the fence does not name is refused as fenced"
+    );
+    assert_eq!(
+        current(&catalog, &fixture).await.map(|claim| claim.token),
+        Some(first.token.clone()),
+        "no refused claim may have changed the record"
+    );
+
+    // A record that names another incarnation is not reclaimable either.
+    // The owner key is incarnation-scoped, so only a hand-edited record can
+    // say so; the script must still compare the field.
+    let owner_key = format!(
+        "tunnel-catalog:{namespace}:coord:owner:m7-incarnation:{}:{}",
+        fixture.devices[0].tenant_id, fixture.devices[0].device_id
+    );
+    let mut raw = raw_connection().await;
+    let exists: bool = raw.exists(&owner_key).await.expect("owner key lookup");
+    assert!(exists, "the test must be editing the real owner record");
+    let _: () = raw
+        .hset(&owner_key, "deployment_incarnation", "older-incarnation")
+        .await
+        .expect("edit incarnation field");
+    assert!(
+        matches!(
+            catalog
+                .claim_owner(&boot_claim(&fixture, "node-a", "boot-3"))
+                .await,
+            Err(tunnel_catalog::CatalogError::OwnerBusy)
+        ),
+        "a record of another incarnation is never reclaimable"
+    );
+    let _: () = raw
+        .hset(&owner_key, "deployment_incarnation", "m7-incarnation")
+        .await
+        .expect("restore incarnation field");
+
+    // The exact case: the fence holder takes over its node's earlier boot.
+    let reclaimed = catalog
+        .claim_owner(&boot_claim(&fixture, "node-a", "boot-3"))
+        .await
+        .expect("the fence holder reclaims its predecessor's live record");
+    assert_eq!(reclaimed.token.boot_id, "boot-3");
+    assert_eq!(
+        reclaimed.token.epoch,
+        first.token.epoch + 1,
+        "a reclaim is a fresh claim with the next epoch"
+    );
+    assert_eq!(
+        current(&catalog, &fixture).await.map(|claim| claim.token),
+        Some(reclaimed.token.clone())
+    );
+
+    // The reclaimed record cannot be renewed or released by its old boot.
+    assert!(is_node_fenced(
+        &catalog
+            .renew_owner(&first.token, Utc::now() + Duration::seconds(20))
+            .await
+    ));
+    assert!(is_node_fenced(&catalog.release_owner(&first.token).await));
+    assert_eq!(
+        current(&catalog, &fixture).await.map(|claim| claim.token),
+        Some(reclaimed.token.clone()),
+        "the successor's record survives its predecessor's writes"
+    );
+    assert!(
+        catalog
+            .renew_owner(&reclaimed.token, Utc::now() + Duration::seconds(20))
+            .await
+            .expect("the fence holder renews"),
+    );
+    assert!(
+        catalog
+            .release_owner(&reclaimed.token)
+            .await
+            .expect("the fence holder releases")
+    );
+    cleanup(&catalog).await;
+}
+
+/// From the fence swap on, the earlier boot writes no owner record at all,
+/// whether or not its successor has claimed anything yet, and it can never
+/// take the fence back by refreshing.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn m6c40_a_fenced_boot_cannot_renew_release_claim_or_retake_the_fence() {
+    let (catalog, fixture, namespace) = catalog().await;
+    let boot_1 = relay_beacon("m7-incarnation", "node-a", "boot-1");
+    let boot_2 = relay_beacon("m7-incarnation", "node-a", "boot-2");
+    catalog
+        .establish_node_fence(&boot_1, FENCE_TTL)
+        .await
+        .expect("boot-1 fence");
+    let first = catalog
+        .claim_owner(&boot_claim(&fixture, "node-a", "boot-1"))
+        .await
+        .expect("boot-1 claims");
+    assert_eq!(
+        catalog
+            .refresh_node_fence(&boot_1, FENCE_TTL)
+            .await
+            .expect("holder refresh"),
+        tunnel_catalog::NodeFenceState::Held
+    );
+    assert!(
+        catalog
+            .renew_owner(&first.token, Utc::now() + Duration::seconds(20))
+            .await
+            .expect("the holder renews")
+    );
+    let before = current(&catalog, &fixture).await.expect("live owner");
+
+    catalog
+        .establish_node_fence(&boot_2, FENCE_TTL)
+        .await
+        .expect("boot-2 takes the fence");
+
+    assert!(is_node_fenced(
+        &catalog
+            .renew_owner(&first.token, Utc::now() + Duration::seconds(25))
+            .await
+    ));
+    assert!(is_node_fenced(&catalog.release_owner(&first.token).await));
+    assert!(is_node_fenced(
+        &catalog
+            .claim_owner(&boot_claim(&fixture, "node-a", "boot-1"))
+            .await
+    ));
+    assert_eq!(
+        current(&catalog, &fixture).await,
+        Some(before),
+        "a fenced boot's refused writes leave the record and its lease untouched"
+    );
+    assert_eq!(
+        catalog
+            .refresh_node_fence(&boot_1, FENCE_TTL)
+            .await
+            .expect("fenced refresh"),
+        tunnel_catalog::NodeFenceState::Fenced
+    );
+    let fence_key = format!("tunnel-catalog:{namespace}:coord:fence:m7-incarnation:node-a");
+    let mut raw = raw_connection().await;
+    let value: Option<String> = raw.get(&fence_key).await.expect("fence value");
+    assert_eq!(
+        value.as_deref(),
+        Some("boot-2"),
+        "a fenced boot's refresh must not rewrite the fence"
+    );
+    let ttl_ms: i64 = raw.pttl(&fence_key).await.expect("fence ttl");
+    assert!(
+        ttl_ms > 0 && ttl_ms <= 60_000,
+        "the fence always carries a TTL: {ttl_ms}"
+    );
+    assert_eq!(
+        catalog
+            .refresh_node_fence(&boot_2, FENCE_TTL)
+            .await
+            .expect("holder refresh"),
+        tunnel_catalog::NodeFenceState::Held
+    );
+
+    // A fenced boot is not the node's process any more: it writes no
+    // liveness beacon and announces no departure; the holder does both.
+    let beacon_ttl = std::time::Duration::from_secs(15);
+    assert!(is_node_fenced(
+        &catalog.refresh_relay_beacon(&boot_1, beacon_ttl).await
+    ));
+    assert!(is_node_fenced(
+        &catalog.publish_relay_departure(&boot_1, beacon_ttl).await
+    ));
+    let presence = catalog
+        .read_relay_presence("m7-incarnation", "node-a")
+        .await
+        .expect("presence");
+    assert_eq!((presence.beacon, presence.departed), (None, None));
+    catalog
+        .refresh_relay_beacon(&boot_2, beacon_ttl)
+        .await
+        .expect("the holder's beacon");
+    catalog
+        .publish_relay_departure(&boot_2, beacon_ttl)
+        .await
+        .expect("the holder's departure");
+
+    // A fence is scoped to its incarnation, like every coordination key.
+    assert!(matches!(
+        catalog
+            .establish_node_fence(
+                &relay_beacon("other-incarnation", "node-a", "boot-7"),
+                FENCE_TTL
+            )
+            .await,
+        Err(tunnel_catalog::CatalogError::Conflict(_))
+    ));
+    cleanup(&catalog).await;
+}
+
+/// A fence that lapsed refuses nothing and is restored by the next refresh
+/// of a boot that was never told it is fenced.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn m6c40_a_lapsed_fence_refuses_nothing_and_is_restored_by_a_refresh() {
+    let (catalog, fixture, namespace) = catalog().await;
+    let boot_1 = relay_beacon("m7-incarnation", "node-a", "boot-1");
+    catalog
+        .establish_node_fence(
+            &relay_beacon("m7-incarnation", "node-a", "boot-2"),
+            tunnel_catalog::MIN_NODE_FENCE_TTL,
+        )
+        .await
+        .expect("short fence");
+    assert!(is_node_fenced(
+        &catalog
+            .claim_owner(&boot_claim(&fixture, "node-a", "boot-1"))
+            .await
+    ));
+    tokio::time::sleep(tunnel_catalog::MIN_NODE_FENCE_TTL + std::time::Duration::from_millis(200))
+        .await;
+    let claim = catalog
+        .claim_owner(&boot_claim(&fixture, "node-a", "boot-1"))
+        .await
+        .expect("an absent fence refuses nothing");
+    assert_eq!(
+        catalog
+            .refresh_node_fence(&boot_1, FENCE_TTL)
+            .await
+            .expect("refresh"),
+        tunnel_catalog::NodeFenceState::Held
+    );
+    let fence_key = format!("tunnel-catalog:{namespace}:coord:fence:m7-incarnation:node-a");
+    let mut raw = raw_connection().await;
+    let value: Option<String> = raw.get(&fence_key).await.expect("fence value");
+    assert_eq!(value.as_deref(), Some("boot-1"));
+    assert!(
+        catalog
+            .release_owner(&claim.token)
+            .await
+            .expect("holder release")
+    );
+    for ttl in [
+        tunnel_catalog::MIN_NODE_FENCE_TTL - std::time::Duration::from_millis(1),
+        tunnel_catalog::MAX_NODE_FENCE_TTL + std::time::Duration::from_millis(1),
+    ] {
+        assert!(matches!(
+            catalog.establish_node_fence(&boot_1, ttl).await,
+            Err(tunnel_catalog::CatalogError::InvalidInput(_))
+        ));
+    }
+    cleanup(&catalog).await;
+}
+
+/// The fence swap, the successor's claim and the predecessor's renewal and
+/// release race on separate connections.  Whatever order the authority runs
+/// them in, there is one owner record, the predecessor's writes stop at the
+/// swap, and a successful reclaim is never undone or extended by it.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn m6c40_the_fence_swap_is_atomic_with_a_concurrent_claim_renew_and_release() {
+    let (catalog, fixture, namespace) = catalog().await;
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("Redis URL");
+    let successor = RedisCatalog::connect_for_recovery(&url, &namespace, "m7-incarnation")
+        .await
+        .expect("second handle");
+    let swapper = RedisCatalog::connect_for_recovery(&url, &namespace, "m7-incarnation")
+        .await
+        .expect("third handle");
+    let mut reclaimed_rounds = 0_u32;
+    let mut refused_rounds = 0_u32;
+    // Each operation starts after its own small, round-dependent delay, so
+    // the rounds cover the claim landing on either side of the swap; the
+    // test fails if it did not see both.
+    let stagger = |round: u32, slot: u32| {
+        std::time::Duration::from_micros(u64::from((round / 4_u32.pow(slot)) % 4) * 250)
+    };
+    for round in 0..128_u32 {
+        let old_boot = format!("boot-{round}-old");
+        let new_boot = format!("boot-{round}-new");
+        let old = relay_beacon("m7-incarnation", "node-a", &old_boot);
+        let new = relay_beacon("m7-incarnation", "node-a", &new_boot);
+        catalog
+            .establish_node_fence(&old, FENCE_TTL)
+            .await
+            .expect("old fence");
+        let first = catalog
+            .claim_owner(&boot_claim(&fixture, "node-a", &old_boot))
+            .await
+            .expect("old boot claims");
+        let new_request = boot_claim(&fixture, "node-a", &new_boot);
+        let release_first = round % 2 == 1;
+        let (swap, claimed, renewed, released) = tokio::join!(
+            async {
+                tokio::time::sleep(stagger(round, 0)).await;
+                swapper.establish_node_fence(&new, FENCE_TTL).await
+            },
+            async {
+                tokio::time::sleep(stagger(round, 1)).await;
+                successor.claim_owner(&new_request).await
+            },
+            async {
+                tokio::time::sleep(stagger(round, 2)).await;
+                catalog
+                    .renew_owner(&first.token, Utc::now() + Duration::seconds(20))
+                    .await
+            },
+            async {
+                if release_first {
+                    Some(catalog.release_owner(&first.token).await)
+                } else {
+                    None
+                }
+            },
+        );
+        swap.expect("fence swap");
+        let owner = current(&catalog, &fixture).await.map(|claim| claim.token);
+        match &claimed {
+            Ok(claim) => {
+                reclaimed_rounds += 1;
+                assert_eq!(claim.token.boot_id, new_boot);
+                assert_eq!(
+                    owner.as_ref(),
+                    Some(&claim.token),
+                    "round {round}: a claim that succeeded is the one owner, \
+                     whatever the old boot's renew ({renewed:?}) and release ({released:?}) did"
+                );
+            }
+            // The claim ran before the swap, while the fence still named the
+            // old boot: the claimant itself was the fenced one then.  The
+            // record is the old boot's, unless its own release ran first.
+            Err(error) if error.is_node_fenced() => {
+                refused_rounds += 1;
+                assert!(
+                    owner.as_ref() == Some(&first.token) || owner.is_none(),
+                    "round {round}: a refused claim must not have replaced the record"
+                );
+            }
+            Err(error) => panic!("round {round}: unexpected claim result {error:?}"),
+        }
+        // After the swap the old boot can do nothing, in every round.
+        assert!(
+            is_node_fenced(
+                &catalog
+                    .renew_owner(&first.token, Utc::now() + Duration::seconds(20))
+                    .await
+            ),
+            "round {round}: the old boot renewed after the fence swap"
+        );
+        assert!(
+            is_node_fenced(&catalog.release_owner(&first.token).await),
+            "round {round}: the old boot released after the fence swap"
+        );
+        assert_eq!(
+            current(&catalog, &fixture).await.map(|claim| claim.token),
+            owner,
+            "round {round}: the old boot's refused writes changed the record"
+        );
+        // The successor always ends as the owner: by reclaim if the old
+        // record is still live, by an ordinary claim if it was released.
+        let settled = successor
+            .claim_owner(&boot_claim(&fixture, "node-a", &new_boot))
+            .await;
+        match (&claimed, settled) {
+            // Its own live record under another session: busy, unchanged.
+            (Ok(_), Err(tunnel_catalog::CatalogError::OwnerBusy)) => {}
+            (Err(_), Ok(claim)) => assert_eq!(claim.token.boot_id, new_boot),
+            (claimed, settled) => {
+                panic!("round {round}: unexpected settle {claimed:?} then {settled:?}")
+            }
+        }
+        let last = current(&catalog, &fixture)
+            .await
+            .expect("the successor owns the device")
+            .token;
+        assert_eq!(last.boot_id, new_boot);
+        assert!(
+            successor
+                .release_owner(&last)
+                .await
+                .expect("successor release")
+        );
+    }
+    assert!(
+        reclaimed_rounds > 0 && refused_rounds > 0,
+        "the race must have landed the claim on both sides of the swap: \
+         reclaimed={reclaimed_rounds} refused_before_swap={refused_rounds}"
+    );
+    println!(
+        "m6c40-fence-race ok rounds=128 reclaimed={reclaimed_rounds} refused_before_swap={refused_rounds}"
+    );
+    cleanup(&catalog).await;
+}

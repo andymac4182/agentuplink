@@ -69,6 +69,25 @@ struct State {
     relay_beacons: HashMap<(String, String), (String, std::time::Instant)>,
     /// Graceful-departure markers, keyed and bounded as the beacons are.
     relay_departures: HashMap<(String, String), (String, std::time::Instant)>,
+    /// Node boot fences (task row M6-C40), keyed and bounded as the beacons
+    /// are: the one boot of the node that may write an owner record.
+    node_fences: HashMap<(String, String), (String, std::time::Instant)>,
+}
+
+/// The live fence of `(incarnation, node)`, as the Redis owner scripts read
+/// it: a lapsed fence is absent.
+fn live_node_fence<'a>(state: &'a State, incarnation: &str, node_id: &str) -> Option<&'a str> {
+    state
+        .node_fences
+        .get(&(incarnation.to_owned(), node_id.to_owned()))
+        .filter(|(_, lapses)| *lapses > std::time::Instant::now())
+        .map(|(boot_id, _)| boot_id.as_str())
+}
+
+/// Whether an owner write by `boot_id` is refused: its node fence exists and
+/// names another boot.
+fn node_fenced(state: &State, incarnation: &str, node_id: &str, boot_id: &str) -> bool {
+    live_node_fence(state, incarnation, node_id).is_some_and(|fence| fence != boot_id)
 }
 
 #[derive(Clone)]
@@ -762,6 +781,14 @@ impl Catalog for MemoryCatalog {
         }
         let request = request.clone();
         self.with_state(move |state| {
+            if node_fenced(
+                state,
+                &request.deployment_incarnation,
+                &request.node_id,
+                &request.boot_id,
+            ) {
+                return Err(CatalogError::Conflict(crate::NODE_FENCED));
+            }
             if !state
                 .devices
                 .get(&(request.tenant_id, request.device_id))
@@ -782,7 +809,18 @@ impl Catalog for MemoryCatalog {
                     mark_seen(state, key, now);
                     return Ok(claim);
                 }
-                return Err(CatalogError::OwnerBusy);
+                // As in Redis (M6-C40): only an earlier boot of the
+                // claimant's own node, and only while the fence names the
+                // claimant.
+                let reclaimable = current.token.deployment_incarnation
+                    == request.deployment_incarnation
+                    && current.token.node_id == request.node_id
+                    && current.token.boot_id != request.boot_id
+                    && live_node_fence(state, &request.deployment_incarnation, &request.node_id)
+                        == Some(request.boot_id.as_str());
+                if !reclaimable {
+                    return Err(CatalogError::OwnerBusy);
+                }
             }
             let previous_epoch = state.owner_epochs.get(&key).copied().unwrap_or(0);
             let epoch = previous_epoch
@@ -819,6 +857,14 @@ impl Catalog for MemoryCatalog {
         }
         let token = token.clone();
         self.with_state(move |state| {
+            if node_fenced(
+                state,
+                &token.deployment_incarnation,
+                &token.node_id,
+                &token.boot_id,
+            ) {
+                return Err(CatalogError::Conflict(crate::NODE_FENCED));
+            }
             if !state
                 .devices
                 .get(&(token.tenant_id, token.device_id))
@@ -842,6 +888,14 @@ impl Catalog for MemoryCatalog {
     async fn release_owner(&self, token: &OwnerToken) -> Result<bool, CatalogError> {
         let token = token.clone();
         self.with_state(move |state| {
+            if node_fenced(
+                state,
+                &token.deployment_incarnation,
+                &token.node_id,
+                &token.boot_id,
+            ) {
+                return Err(CatalogError::Conflict(crate::NODE_FENCED));
+            }
             let key = (token.tenant_id, token.device_id);
             // As in Redis, an owner past its lease cannot release (M7-C114).
             let now = Utc::now();
@@ -972,6 +1026,50 @@ impl Catalog for MemoryCatalog {
             .await
     }
 
+    async fn establish_node_fence(
+        &self,
+        boot: &crate::RelayBeacon,
+        ttl: std::time::Duration,
+    ) -> Result<(), CatalogError> {
+        cluster::validate_node_fence(boot, ttl)?;
+        let boot = boot.clone();
+        self.with_state(move |state| {
+            let now = std::time::Instant::now();
+            state.node_fences.retain(|_, (_, lapses)| *lapses > now);
+            state.node_fences.insert(
+                (boot.deployment_incarnation, boot.node_id),
+                (boot.boot_id, now + ttl),
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    async fn refresh_node_fence(
+        &self,
+        boot: &crate::RelayBeacon,
+        ttl: std::time::Duration,
+    ) -> Result<crate::NodeFenceState, CatalogError> {
+        cluster::validate_node_fence(boot, ttl)?;
+        let boot = boot.clone();
+        self.with_state(move |state| {
+            if node_fenced(
+                state,
+                &boot.deployment_incarnation,
+                &boot.node_id,
+                &boot.boot_id,
+            ) {
+                return Ok(crate::NodeFenceState::Fenced);
+            }
+            state.node_fences.insert(
+                (boot.deployment_incarnation, boot.node_id),
+                (boot.boot_id, std::time::Instant::now() + ttl),
+            );
+            Ok(crate::NodeFenceState::Held)
+        })
+        .await
+    }
+
     async fn refresh_relay_beacon(
         &self,
         beacon: &crate::RelayBeacon,
@@ -980,6 +1078,15 @@ impl Catalog for MemoryCatalog {
         cluster::validate_relay_beacon(beacon, ttl)?;
         let beacon = beacon.clone();
         self.with_state(move |state| {
+            // As in Redis (M6-C40): a fenced boot writes no beacon.
+            if node_fenced(
+                state,
+                &beacon.deployment_incarnation,
+                &beacon.node_id,
+                &beacon.boot_id,
+            ) {
+                return Err(CatalogError::Conflict(crate::NODE_FENCED));
+            }
             let now = std::time::Instant::now();
             state.relay_beacons.retain(|_, (_, lapses)| *lapses > now);
             state
@@ -1045,6 +1152,15 @@ impl Catalog for MemoryCatalog {
         cluster::validate_relay_beacon(beacon, ttl)?;
         let beacon = beacon.clone();
         self.with_state(move |state| {
+            // As in Redis (M6-C40): a fenced boot announces nothing.
+            if node_fenced(
+                state,
+                &beacon.deployment_incarnation,
+                &beacon.node_id,
+                &beacon.boot_id,
+            ) {
+                return Err(CatalogError::Conflict(crate::NODE_FENCED));
+            }
             let key = (beacon.deployment_incarnation, beacon.node_id);
             let now = std::time::Instant::now();
             if state

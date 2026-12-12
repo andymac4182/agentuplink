@@ -2439,9 +2439,22 @@ pub(crate) fn peer_admission_lost(admission: &PeerAdmissionCancellation) -> bool
     admission.is_cancelled() || admission.reason().is_some() || admission.trust_expired()
 }
 
-async fn release_owner_bounded(catalog: &SharedCatalog, owner: &OwnerToken) -> bool {
+pub(crate) async fn release_owner_bounded(catalog: &SharedCatalog, owner: &OwnerToken) -> bool {
     match tokio::time::timeout(CLEANUP_OPERATION_TIMEOUT, catalog.release_owner(owner)).await {
         Ok(Ok(_)) => true,
+        // M6-C40: the catalog answered, and the answer is final.  A fenced
+        // boot releases nothing; the newer process of its node takes the
+        // record over.  Settled, so it is never retried.
+        Ok(Err(error)) if error.is_node_fenced() => {
+            tracing::debug!(
+                tenant_id = %owner.tenant_id,
+                device_id = %owner.device_id,
+                epoch = owner.epoch,
+                phase = "node_fenced_release_refused",
+                "owner release refused: a newer process of this node holds the node boot fence"
+            );
+            true
+        }
         Ok(Err(error)) => {
             tracing::warn!(
                 tenant_id = %owner.tenant_id,
@@ -4632,6 +4645,9 @@ pub struct RelayHandle {
     /// (task row E1-34).  A watch and not a command, so installing it
     /// cannot be refused by a full command queue.
     candidate_attach_readiness: watch::Sender<Option<CandidateAttachReadiness>>,
+    /// This process's view of its node's boot fence (task row M6-C40),
+    /// shared with the actor.
+    node_fence: Arc<crate::node_fence::NodeFence>,
     /// `None` only on a test handle with no task behind it.
     actor_task: Option<SupervisedTask>,
     maintenance_task: Option<SupervisedTask>,
@@ -4736,7 +4752,28 @@ impl RelayHandle {
 }
 
 impl RelayHandle {
+    /// This process's view of its node's boot fence (task row M6-C40).
+    #[must_use]
+    pub fn node_fence(&self) -> Arc<crate::node_fence::NodeFence> {
+        Arc::clone(&self.node_fence)
+    }
+
     pub(crate) fn spawn(options: RelayOptions, catalog: SharedCatalog) -> Self {
+        let node_fence = crate::node_fence::NodeFence::new(
+            &options.deployment_incarnation,
+            &options.node_id,
+            &options.boot_id,
+        );
+        Self::spawn_with_node_fence(options, catalog, node_fence)
+    }
+
+    /// [`Self::spawn`] with the fence state the caller already took the
+    /// node's fence with (task row M6-C40).
+    pub(crate) fn spawn_with_node_fence(
+        options: RelayOptions,
+        catalog: SharedCatalog,
+        node_fence: Arc<crate::node_fence::NodeFence>,
+    ) -> Self {
         let capacity = options.limits.max_queue_messages.max(32);
         let (tx, rx) = mpsc::channel(capacity);
         let (terminal_cleanup_tx, terminal_cleanup_rx) =
@@ -4793,6 +4830,7 @@ impl RelayHandle {
             background_failure: background_failure.clone(),
             owner_release_complete: owner_release_complete.clone(),
             candidate_attach_readiness: watch::channel(None).0,
+            node_fence: node_fence.clone(),
             actor_task: None,
             maintenance_task: None,
             #[cfg(test)]
@@ -4843,6 +4881,7 @@ impl RelayHandle {
             freeze_hold: freeze_hold::FreezeHold::default(),
             deadline_wakes: deadline_wake::DeadlineWakes::default(),
             candidate_attach_readiness: handle.candidate_attach_readiness.clone(),
+            node_fence,
             scheduled_rotations_deferred: 0,
             candidate_failure_reports: CandidateFailureReports::default(),
             #[cfg(test)]
@@ -5956,6 +5995,10 @@ struct RelayActor {
     /// E1-34: whether this relay's own device data route admits a rotation
     /// candidate.  `None` (no peer runtime) is always ready.
     candidate_attach_readiness: watch::Sender<Option<CandidateAttachReadiness>>,
+    /// This process's view of its node's boot fence (task row M6-C40).  Once
+    /// fenced, the actor ends every session, refuses registrations and never
+    /// claims or renews again.
+    node_fence: Arc<crate::node_fence::NodeFence>,
     /// E1-34: sessions whose due scheduled rotation the policy timer held
     /// back at least once, counted once for each such episode.
     scheduled_rotations_deferred: u64,
@@ -6190,7 +6233,13 @@ impl RelayActor {
                 hello,
                 response,
             } => {
-                self.begin_register_control(identity, hello, response);
+                if self.refuse_registration_when_node_fenced() {
+                    let _ = response.send(Err(RelayError::Catalog(
+                        crate::node_fence::NODE_FENCED_REFUSAL.to_owned(),
+                    )));
+                } else {
+                    self.begin_register_control(identity, hello, response);
+                }
             }
             Command::RegisterResolved {
                 device_id,
@@ -6223,7 +6272,13 @@ impl RelayActor {
                 hello,
                 response,
             } => {
-                self.begin_register_forwarded_control(device, spki, hello, response);
+                if self.refuse_registration_when_node_fenced() {
+                    let _ = response.send(Err(RelayError::Catalog(
+                        crate::node_fence::NODE_FENCED_REFUSAL.to_owned(),
+                    )));
+                } else {
+                    self.begin_register_forwarded_control(device, spki, hello, response);
+                }
             }
             Command::AttachData {
                 identity,
@@ -6463,6 +6518,48 @@ impl RelayActor {
         }
     }
 
+    /// M6-C40: whether a device registration is refused because a newer
+    /// process of this node holds the node's boot fence.
+    fn refuse_registration_when_node_fenced(&self) -> bool {
+        let fenced = self.node_fence.is_fenced();
+        if fenced {
+            tracing::debug!(
+                phase = "node_fenced_refusal",
+                "device registration refused: this relay process is fenced"
+            );
+        }
+        fenced
+    }
+
+    /// M6-C40: a fenced relay owns nothing.  End every session with
+    /// [`crate::node_fence::NODE_FENCED`]; `close_session` removes it, so
+    /// its lease is never renewed again.  The queued release of its owner
+    /// record is refused by the catalog like every other owner write of a
+    /// fenced boot, and the newer process takes the record over.
+    async fn close_sessions_when_node_fenced(&mut self) {
+        if !self.node_fence.is_fenced() {
+            return;
+        }
+        let keys: Vec<_> = self
+            .sessions
+            .values()
+            .filter(|session| !session.closed)
+            .map(|session| session.key.clone())
+            .collect();
+        for key in &keys {
+            self.close_session(key, crate::node_fence::NODE_FENCED)
+                .await;
+        }
+        if !keys.is_empty() {
+            tracing::warn!(
+                sessions = keys.len(),
+                reason = crate::node_fence::NODE_FENCED,
+                phase = "node_fenced_sessions_closed",
+                "relay ended its device sessions: a newer process of this node holds the node boot fence"
+            );
+        }
+    }
+
     fn begin_register_control(
         &mut self,
         identity: TlsIdentity,
@@ -6538,6 +6635,7 @@ impl RelayActor {
         let data_connection_id = wire::random_token();
         let cluster_profile = options.cluster.is_some();
         let cancel = self.options.shutdown.clone();
+        let node_fence = Arc::clone(&self.node_fence);
         // Parked before the task exists, so a task aborted mid-claim with the
         // actor leaves its armed guard where the actor's end finds it (task
         // row M6-C178).
@@ -6584,6 +6682,19 @@ impl RelayActor {
                     Err(CatalogError::OwnerBusy) => {
                         owner_cleanup.disarm();
                         return Err(RegisterControlFailure::OwnerBusy);
+                    }
+                    // M6-C40: a definite refusal, so nothing was claimed and
+                    // there is nothing to release.
+                    Err(error)
+                        if node_fence.observe_refusal(
+                            &error,
+                            crate::node_fence::NodeFenceEvidence::Claim,
+                        ) =>
+                    {
+                        owner_cleanup.disarm();
+                        return Err(RegisterControlFailure::Relay(RelayError::Catalog(
+                            crate::node_fence::NODE_FENCED_REFUSAL.to_owned(),
+                        )));
                     }
                     Err(error) => {
                         return Err(RegisterControlFailure::RelayAfterOwnerClaim(
@@ -6706,6 +6817,7 @@ impl RelayActor {
         let data_connection_id = wire::random_token();
         let cluster_profile = options.cluster.is_some();
         let cancel = self.options.shutdown.clone();
+        let node_fence = Arc::clone(&self.node_fence);
         // Parked before the task exists, so a task aborted mid-claim with the
         // actor leaves its armed guard where the actor's end finds it (task
         // row M6-C178).
@@ -6739,6 +6851,19 @@ impl RelayActor {
                     Err(CatalogError::OwnerBusy) => {
                         owner_cleanup.disarm();
                         return Err(RegisterControlFailure::OwnerBusy);
+                    }
+                    // M6-C40: a definite refusal, so nothing was claimed and
+                    // there is nothing to release.
+                    Err(error)
+                        if node_fence.observe_refusal(
+                            &error,
+                            crate::node_fence::NodeFenceEvidence::Claim,
+                        ) =>
+                    {
+                        owner_cleanup.disarm();
+                        return Err(RegisterControlFailure::Relay(RelayError::Catalog(
+                            crate::node_fence::NODE_FENCED_REFUSAL.to_owned(),
+                        )));
                     }
                     Err(error) => {
                         return Err(RegisterControlFailure::RelayAfterOwnerClaim(
@@ -17857,6 +17982,7 @@ impl RelayActor {
     }
 
     async fn tick(&mut self) {
+        self.close_sessions_when_node_fenced().await;
         let now = Instant::now();
         let keys: Vec<_> = self
             .sessions
@@ -18117,6 +18243,7 @@ impl RelayActor {
             let catalog = self.catalog.clone();
             let command_tx = self.command_tx.clone();
             let cancel = self.options.shutdown.clone();
+            let node_fence = Arc::clone(&self.node_fence);
             self.spawn_background(async move {
                 if candidate.owner_write_unknown {
                     // Never replay the renewal whose reply was lost; read
@@ -18152,6 +18279,19 @@ impl RelayActor {
                         catalog
                             .renew_owner(&candidate.owner, lease_expires_at)
                             .await
+                            // M6-C40: a fenced boot's renewal is a definite
+                            // refusal; the session is no longer this
+                            // relay's to keep.
+                            .or_else(|error| {
+                                if node_fence.observe_refusal(
+                                    &error,
+                                    crate::node_fence::NodeFenceEvidence::Renew,
+                                ) {
+                                    Ok(false)
+                                } else {
+                                    Err(error)
+                                }
+                            })
                             .map_err(|error| {
                                 MaintenanceAuthorityFailure::from_catalog(
                                     MaintenanceAuthorityOperation::RenewOwner,
@@ -18316,6 +18456,7 @@ impl RelayActor {
     ) {
         let mut close_reason = None;
         let mut authority_failure = None;
+        let node_fenced = self.node_fence.is_fenced();
         if let Some(session) = self.sessions.get_mut(&key.scope()) {
             if session.key != key {
                 return;
@@ -18339,6 +18480,9 @@ impl RelayActor {
             if let Some(renewed) = renewed {
                 match renewed {
                     Ok(true) => session.last_lease_renewal = Instant::now(),
+                    Ok(false) if node_fenced => {
+                        close_reason = Some(crate::node_fence::NODE_FENCED);
+                    }
                     Ok(false) => close_reason = Some("OWNER_FENCED"),
                     Err(error)
                         if error.category == MaintenanceAuthorityCategory::OutcomeUnknown =>
@@ -20942,6 +21086,14 @@ pub struct ListenerSocketOptions {
     /// sets it for every relay, with or without `[cluster]`.  Library callers
     /// default to `false`.
     pub clock_offset_health: bool,
+    /// Task row M6-C40: take the node's boot fence before the relay serves
+    /// anything, keep it refreshed, and answer `/readyz` not ready once a
+    /// newer process of the node holds it ([`crate::node_fence`]).
+    /// `ServeConfig` sets it for every relay, with or without `[cluster]`.
+    /// Library callers default to `false`: such a relay never writes a
+    /// fence, never reclaims a live owner record, and is still refused its
+    /// owner writes if another process of its node set one.
+    pub node_boot_fence: bool,
 }
 
 impl Relay {
@@ -21118,7 +21270,22 @@ impl Relay {
                     .map(|exports| exports.with_mount_prefix(prefix));
             }
         }
-        let handle = RelayHandle::spawn(options.clone(), catalog.clone());
+        // M6-C40: take the node's boot fence before the actor exists, so
+        // nothing this process could claim precedes it.  A relay that cannot
+        // take it does not start.
+        let node_fence = crate::node_fence::NodeFence::new(
+            &options.deployment_incarnation,
+            &options.node_id,
+            &options.boot_id,
+        );
+        if listener_options.node_boot_fence {
+            node_fence
+                .establish(&catalog)
+                .await
+                .map_err(|error| RelayError::Catalog(error.to_string()))?;
+        }
+        let handle =
+            RelayHandle::spawn_with_node_fence(options.clone(), catalog.clone(), node_fence);
         let cancel = options.shutdown.clone();
         let unspecified = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
         let (consumer_addr, device_addr) = match &listeners {
@@ -21225,7 +21392,20 @@ impl Relay {
         let clock = listener_options.clock_offset_health.then(|| {
             crate::clock_offset::ClockOffsetHealth::spawn(catalog.clone(), cancel.child_token())
         });
-        let readiness = crate::health::ReadinessChecks { authority, clock };
+        let node_fence = listener_options.node_boot_fence.then(|| {
+            let fence = handle.node_fence();
+            fence.spawn_refresh(
+                catalog.clone(),
+                crate::node_fence::NODE_FENCE_REFRESH,
+                cancel.child_token(),
+            );
+            fence
+        });
+        let readiness = crate::health::ReadinessChecks {
+            authority,
+            clock,
+            node_fence,
+        };
         let consumer_router = http::consumer_router_with_peer_and_barriers(
             handle.clone(),
             catalog.clone(),
@@ -22323,6 +22503,7 @@ mod stream_identity_tests {
             freeze_hold: super::freeze_hold::FreezeHold::default(),
             deadline_wakes: super::deadline_wake::DeadlineWakes::default(),
             candidate_attach_readiness: tokio::sync::watch::channel(None).0,
+            node_fence: crate::node_fence::NodeFence::new("test", "test", "test"),
             preparing_scan_sessions: 0,
             scheduled_rotations_deferred: 0,
             candidate_failure_reports: super::CandidateFailureReports::default(),

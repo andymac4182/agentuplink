@@ -287,6 +287,9 @@ enum EphemeralStringClass {
     /// A relay's graceful-departure marker (task row E1-33): the same scope
     /// and value as its beacon, and as short-lived.
     RelayDeparture { incarnation: String, node: String },
+    /// A relay node's boot fence (task row M6-C40): the boot identifier of
+    /// the one process of the node that may write an owner record.
+    NodeFence { incarnation: String, node: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -756,6 +759,15 @@ fn classify_key(prefix: &str, key: &str) -> Result<ParsedClass, SnapshotSchemaEr
             },
         ));
     }
+    if let Some(tail) = rest.strip_prefix("coord:fence:") {
+        let parts = exact_parts(tail, 2)?;
+        return Ok(ParsedClass::EphemeralString(
+            EphemeralStringClass::NodeFence {
+                incarnation: key_component(&parts[0])?,
+                node: key_component(&parts[1])?,
+            },
+        ));
+    }
     if let Some(tail) = rest.strip_prefix("coord:ticket:") {
         let parts = exact_parts(tail, 4)?;
         if !is_lower_hex(&parts[3], 64) {
@@ -953,7 +965,9 @@ fn validate_class_value(
             digest,
         }) => validate_ticket_fields(incarnation, tenant, device, digest, hash_value(observed)?),
         ParsedClass::EphemeralString(
-            EphemeralStringClass::RelayBeacon { .. } | EphemeralStringClass::RelayDeparture { .. },
+            EphemeralStringClass::RelayBeacon { .. }
+            | EphemeralStringClass::RelayDeparture { .. }
+            | EphemeralStringClass::NodeFence { .. },
         ) => {
             // The writer's boot identifier: bounded, non-empty, never a
             // credential.  Its content is otherwise opaque to recovery.
@@ -1979,6 +1993,47 @@ mod tests {
             validate_observed_catalog(PREFIX, &ttl),
             Err(SnapshotSchemaError::TtlMismatch)
         );
+    }
+
+    /// M6-C40: a node boot fence is a recognized ephemeral key with the
+    /// beacon's rules: a TTL, a bounded boot identifier, and no part in the
+    /// durable catalog a recovery approval binds.
+    #[test]
+    fn node_fence_is_ephemeral_ttl_bound_and_outside_the_durable_snapshot() {
+        let baseline = validate_observed_catalog(PREFIX, &base_catalog()).expect("baseline");
+        let fence = |ttl_ms: i64, value: &str| {
+            ObservedRedisKey::string(
+                format!("{PREFIX}coord:fence:incarnation-1:relay-a"),
+                ttl_ms,
+                value,
+            )
+        };
+        let mut with_fence = base_catalog();
+        with_fence.push(fence(90_000, "boot-1"));
+        let snapshot =
+            validate_observed_catalog(PREFIX, &with_fence).expect("fence is a known key");
+        assert_eq!(snapshot.durable_key_count(), baseline.durable_key_count());
+        assert_eq!(snapshot.canonical_bytes(), baseline.canonical_bytes());
+
+        let mut without_ttl = base_catalog();
+        without_ttl.push(fence(-1, "boot-1"));
+        assert_eq!(
+            validate_observed_catalog(PREFIX, &without_ttl),
+            Err(SnapshotSchemaError::TtlMismatch)
+        );
+        let mut empty = base_catalog();
+        empty.push(fence(90_000, ""));
+        assert_eq!(
+            validate_observed_catalog(PREFIX, &empty),
+            Err(SnapshotSchemaError::InvalidValue)
+        );
+        let mut malformed = base_catalog();
+        malformed.push(ObservedRedisKey::string(
+            format!("{PREFIX}coord:fence:incarnation-1"),
+            90_000,
+            "boot-1",
+        ));
+        assert!(validate_observed_catalog(PREFIX, &malformed).is_err());
     }
 
     /// E1-14: a relay liveness beacon is a recognized ephemeral key.  It

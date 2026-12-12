@@ -372,6 +372,15 @@ pub enum CatalogError {
     Serialization(String),
 }
 
+impl CatalogError {
+    /// Whether an owner write was refused because the caller's node fence
+    /// names a newer boot ([`crate::NODE_FENCED`], task row M6-C40).
+    #[must_use]
+    pub fn is_node_fenced(&self) -> bool {
+        matches!(self, Self::Conflict(label) if *label == crate::NODE_FENCED)
+    }
+}
+
 impl fmt::Display for CatalogError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

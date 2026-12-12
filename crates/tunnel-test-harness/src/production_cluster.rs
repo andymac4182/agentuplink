@@ -6474,6 +6474,8 @@ async fn start_relay(
                 authority_readiness: false,
                 // As `serve` does (M7-C175).
                 clock_offset_health: true,
+                // As `serve` does (M6-C40).
+                node_boot_fence: true,
             },
         )
         .await

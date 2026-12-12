@@ -265,6 +265,24 @@ pub const MIN_RELAY_BEACON_TTL: std::time::Duration = std::time::Duration::from_
 /// by definition: a longer one would keep a dead relay looking alive.
 pub const MAX_RELAY_BEACON_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Shortest node-fence lifetime a catalog accepts (task row M6-C40).
+pub const MIN_NODE_FENCE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Longest node-fence lifetime a catalog accepts.
+pub const MAX_NODE_FENCE_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Whether a relay process still holds its node's boot fence (task row
+/// M6-C40; docs/cluster.md, "Node boot fence").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeFenceState {
+    /// The fence names this boot (or had lapsed and was restored to it).
+    Held,
+    /// The fence names another boot of the node: a newer process started.
+    /// This boot may no longer write an owner record and never becomes the
+    /// holder again.
+    Fenced,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerClaimRequest {
     pub deployment_incarnation: String,

@@ -1793,6 +1793,19 @@ impl RedisCatalog {
         )
     }
 
+    /// A relay node's boot fence (task row M6-C40): ephemeral,
+    /// incarnation-scoped, always written with a Redis TTL.  It names the
+    /// one boot of the node that may write an owner record; it is read only
+    /// by the owner scripts and never for authorization, routing or trust.
+    fn node_fence_key(&self, incarnation: &str, node_id: &str) -> String {
+        format!(
+            "{}coord:fence:{}:{}",
+            self.prefix,
+            key_component(incarnation),
+            key_component(node_id)
+        )
+    }
+
     /// A relay's graceful-departure marker (task row E1-33): the beacon's
     /// key with a `departed` suffix, so it shares the beacon's family and
     /// incarnation/node scope.  Always written with a Redis TTL.
@@ -2372,6 +2385,7 @@ impl Catalog for RedisCatalog {
                     self.active_incarnation_key(),
                     self.redis_run_id_key(),
                     self.catalog_generation_key(),
+                    self.node_fence_key(incarnation, &request.node_id),
                 ],
                 &[
                     incarnation.to_owned(),
@@ -2386,6 +2400,7 @@ impl Catalog for RedisCatalog {
         match reply.first().map(String::as_str) {
             Some("none") => Err(CatalogError::NotFound),
             Some("busy") => Err(CatalogError::OwnerBusy),
+            Some("fenced") => Err(CatalogError::Conflict(crate::NODE_FENCED)),
             Some("incarnation") => Err(CatalogError::Conflict("active deployment incarnation")),
             Some("authority") => Err(CatalogError::Conflict("Redis authority run")),
             Some("missing_epoch") => Err(CatalogError::Conflict("missing owner epoch")),
@@ -2433,6 +2448,7 @@ impl Catalog for RedisCatalog {
                     self.device_key(token.tenant_id, token.device_id),
                     self.active_incarnation_key(),
                     self.redis_run_id_key(),
+                    self.node_fence_key(incarnation, &token.node_id),
                 ],
                 &[
                     incarnation.to_owned(),
@@ -2447,6 +2463,7 @@ impl Catalog for RedisCatalog {
             .await?;
         match reply.first().map(String::as_str) {
             Some("ok") => Ok(true),
+            Some("fenced") => Err(CatalogError::Conflict(crate::NODE_FENCED)),
             Some("stale") => Ok(false),
             Some("incarnation") => Ok(false),
             Some("authority") => Ok(false),
@@ -2472,6 +2489,7 @@ impl Catalog for RedisCatalog {
                     self.owner_key(incarnation, token.tenant_id, token.device_id),
                     self.active_incarnation_key(),
                     self.redis_run_id_key(),
+                    self.node_fence_key(incarnation, &token.node_id),
                 ],
                 &[
                     incarnation.to_owned(),
@@ -2485,6 +2503,7 @@ impl Catalog for RedisCatalog {
             .await?;
         match reply.first().map(String::as_str) {
             Some("ok") => Ok(true),
+            Some("fenced") => Err(CatalogError::Conflict(crate::NODE_FENCED)),
             Some("stale") | Some("incarnation") => Ok(false),
             Some("authority") => Ok(false),
             _ => Err(CatalogError::Serialization(
@@ -2743,6 +2762,85 @@ impl Catalog for RedisCatalog {
             .map(drop)
     }
 
+    /// The startup fence swap (task row M6-C40): one unconditional
+    /// `SET ... PX` in a script that also runs the incarnation and Redis-run
+    /// checks, on the catalog lane.  Repeating it for the same boot changes
+    /// nothing, so the caller may retry a lost reply.
+    async fn establish_node_fence(
+        &self,
+        boot: &crate::RelayBeacon,
+        ttl: Duration,
+    ) -> Result<(), CatalogError> {
+        cluster::validate_node_fence(boot, ttl)?;
+        let incarnation = self.configured_incarnation()?;
+        if incarnation != boot.deployment_incarnation {
+            return Err(CatalogError::Conflict("active deployment incarnation"));
+        }
+        let reply: Vec<String> = self
+            .eval(
+                SCRIPT_ESTABLISH_NODE_FENCE,
+                &[
+                    self.node_fence_key(incarnation, &boot.node_id),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                ],
+                &[
+                    incarnation.to_owned(),
+                    bound_run_id().to_owned(),
+                    boot.boot_id.clone(),
+                    ttl.as_millis().to_string(),
+                ],
+            )
+            .await?;
+        match reply.first().map(String::as_str) {
+            Some("ok") => Ok(()),
+            Some("incarnation") => Err(CatalogError::Conflict("active deployment incarnation")),
+            Some("authority") => Err(CatalogError::Conflict("Redis authority run")),
+            _ => Err(CatalogError::Serialization(
+                "invalid Redis node fence establish reply".into(),
+            )),
+        }
+    }
+
+    /// Compare-and-extend on a maintenance lane.  It writes the value only
+    /// when no fence exists; another boot's fence is never replaced.
+    async fn refresh_node_fence(
+        &self,
+        boot: &crate::RelayBeacon,
+        ttl: Duration,
+    ) -> Result<crate::NodeFenceState, CatalogError> {
+        cluster::validate_node_fence(boot, ttl)?;
+        let incarnation = self.configured_incarnation()?;
+        if incarnation != boot.deployment_incarnation {
+            return Err(CatalogError::Conflict("active deployment incarnation"));
+        }
+        let reply: Vec<String> = self
+            .eval_maintenance(
+                SCRIPT_REFRESH_NODE_FENCE,
+                &[
+                    self.node_fence_key(incarnation, &boot.node_id),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                ],
+                &[
+                    incarnation.to_owned(),
+                    bound_run_id().to_owned(),
+                    boot.boot_id.clone(),
+                    ttl.as_millis().to_string(),
+                ],
+            )
+            .await?;
+        match reply.first().map(String::as_str) {
+            Some("held") => Ok(crate::NodeFenceState::Held),
+            Some("fenced") => Ok(crate::NodeFenceState::Fenced),
+            Some("incarnation") => Err(CatalogError::Conflict("active deployment incarnation")),
+            Some("authority") => Err(CatalogError::Conflict("Redis authority run")),
+            _ => Err(CatalogError::Serialization(
+                "invalid Redis node fence refresh reply".into(),
+            )),
+        }
+    }
+
     /// One `SET ... PX` on a maintenance lane, refused unless the configured
     /// incarnation is active on the bound Redis run (task row E1-14).  The
     /// write is never replayed: the caller refreshes again on its own period.
@@ -2764,6 +2862,7 @@ impl Catalog for RedisCatalog {
                     self.active_incarnation_key(),
                     self.redis_run_id_key(),
                     self.relay_departure_key(incarnation, &beacon.node_id),
+                    self.node_fence_key(incarnation, &beacon.node_id),
                 ],
                 &[
                     incarnation.to_owned(),
@@ -2775,6 +2874,7 @@ impl Catalog for RedisCatalog {
             .await?;
         match reply.first().map(String::as_str) {
             Some("ok") => Ok(()),
+            Some("fenced") => Err(CatalogError::Conflict(crate::NODE_FENCED)),
             Some("departed") => Err(CatalogError::Conflict(crate::RELAY_DEPARTED)),
             Some("incarnation") => Err(CatalogError::Conflict("active deployment incarnation")),
             Some("authority") => Err(CatalogError::Conflict("Redis authority run")),
@@ -2876,6 +2976,7 @@ impl Catalog for RedisCatalog {
                     self.active_incarnation_key(),
                     self.redis_run_id_key(),
                     self.relay_departure_key(incarnation, &beacon.node_id),
+                    self.node_fence_key(incarnation, &beacon.node_id),
                 ],
                 &[
                     incarnation.to_owned(),
@@ -2887,6 +2988,7 @@ impl Catalog for RedisCatalog {
             .await?;
         match reply.first().map(String::as_str) {
             Some("ok") => Ok(()),
+            Some("fenced") => Err(CatalogError::Conflict(crate::NODE_FENCED)),
             Some("incarnation") => Err(CatalogError::Conflict("active deployment incarnation")),
             Some("authority") => Err(CatalogError::Conflict("Redis authority run")),
             _ => Err(CatalogError::Serialization(
@@ -3987,6 +4089,10 @@ local function h(key, field)
 end
 if redis.call('GET', KEYS[4]) ~= ARGV[1] then return {'incarnation'} end
 if redis.call('GET', KEYS[5]) ~= ARGV[2] then return {'authority'} end
+-- Task row M6-C40: a boot whose node fence names another boot writes no
+-- owner record.  An absent fence refuses nothing.
+local fence = redis.call('GET', KEYS[7])
+if fence and fence ~= ARGV[4] then return {'fenced'} end
 if h(KEYS[3], 'device_id') == '' or h(KEYS[3], 'active') ~= '1' then return {'none'} end
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
@@ -4004,7 +4110,19 @@ if expiry and expiry > now then
     redis.call('HSET', KEYS[3], 'last_seen_at_us', string.format('%.0f', now))
     return {'ok', h(KEYS[1], 'owner_epoch'), string.format('%.0f', selected)}
   end
-  return {'busy'}
+  -- Task row M6-C40: a live record is taken over only when it was written
+  -- by an earlier boot of the claimant's own node in this incarnation and
+  -- the node fence names the claimant.  That earlier boot is refused every
+  -- owner write from the fence swap on, in this same authority.  Every
+  -- other live record -- another node's, another incarnation's, this boot's
+  -- own, or any record while the fence is absent or names a third boot --
+  -- keeps the answer it always had.
+  if not (fence == ARGV[4]
+          and h(KEYS[1], 'deployment_incarnation') == ARGV[1]
+          and h(KEYS[1], 'node_id') == ARGV[3]
+          and h(KEYS[1], 'boot_id') ~= ARGV[4]) then
+    return {'busy'}
+  end
 end
 local epoch = redis.call('GET', KEYS[2])
 if not epoch then epoch = h(KEYS[3], 'owner_epoch') end
@@ -4031,6 +4149,9 @@ local function h(key, field)
 end
 if redis.call('GET', KEYS[3]) ~= ARGV[1] then return {'incarnation'} end
 if redis.call('GET', KEYS[4]) ~= ARGV[2] then return {'authority'} end
+-- Task row M6-C40: a fenced boot cannot extend a lease.
+local fence = redis.call('GET', KEYS[5])
+if fence and fence ~= ARGV[5] then return {'fenced'} end
 if h(KEYS[2], 'active') ~= '1' then return {'stale'} end
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
@@ -4057,6 +4178,10 @@ local function h(key, field)
 end
 if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
 if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
+-- Task row M6-C40: a fenced boot writes no owner record, a release included;
+-- its successor takes the record over instead.
+local fence = redis.call('GET', KEYS[4])
+if fence and fence ~= ARGV[5] then return {'fenced'} end
 -- An owner past its lease is absent to every other script, but the key's
 -- millisecond PEXPIREAT outlives the microsecond lease by up to a millisecond.
 -- Refuse a release there too, so an expired owner can never act (M7-C114).
@@ -4073,11 +4198,36 @@ redis.call('DEL', KEYS[1])
 return {'ok'}
 "#;
 
+/// The startup node-fence swap (task row M6-C40): unconditional, so the last
+/// process of a node to start holds the fence.  Always written with a TTL.
+const SCRIPT_ESTABLISH_NODE_FENCE: &str = r#"
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
+if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
+redis.call('SET', KEYS[1], ARGV[3], 'PX', ARGV[4])
+return {'ok'}
+"#;
+
+/// Node-fence refresh (task row M6-C40): extends the caller's own fence,
+/// restores a lapsed one, and never replaces another boot's.
+const SCRIPT_REFRESH_NODE_FENCE: &str = r#"
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
+if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
+local fence = redis.call('GET', KEYS[1])
+if fence and fence ~= ARGV[3] then return {'fenced'} end
+redis.call('SET', KEYS[1], ARGV[3], 'PX', ARGV[4])
+return {'held'}
+"#;
+
 /// Relay liveness beacon write (task row E1-14).  The value is the writer's
 /// boot identifier; the key always carries a TTL.
 const SCRIPT_REFRESH_RELAY_BEACON: &str = r#"
 if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
 if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
+-- M6-C40: a fenced boot is not the node's process any more.  Its beacon
+-- would keep the node looking alive after its successor stopped, and would
+-- delete its successor's departure marker.
+local fence = redis.call('GET', KEYS[5])
+if fence and fence ~= ARGV[3] then return {'fenced'} end
 -- E1-33: a boot that announced its departure never resurrects its beacon;
 -- any other boot of the node is a restart and clears the stale marker.
 local departed = redis.call('GET', KEYS[4])
@@ -4092,6 +4242,9 @@ return {'ok'}
 const SCRIPT_PUBLISH_RELAY_DEPARTURE: &str = r#"
 if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
 if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
+-- M6-C40: a fenced boot announces nothing for a node a newer process runs.
+local fence = redis.call('GET', KEYS[5])
+if fence and fence ~= ARGV[3] then return {'fenced'} end
 redis.call('SET', KEYS[4], ARGV[3], 'PX', ARGV[4])
 if redis.call('GET', KEYS[1]) == ARGV[3] then redis.call('DEL', KEYS[1]) end
 return {'ok'}

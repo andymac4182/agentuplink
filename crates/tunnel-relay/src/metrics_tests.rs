@@ -119,6 +119,11 @@ fn rendered() -> String {
             measurements: 7,
             failures: 1,
         }),
+        node_fence: Some(crate::node_fence::NodeFenceDiagnostics {
+            phase: crate::node_fence::NodeFencePhase::Fenced,
+            refreshes: 41,
+            refresh_failures: 3,
+        }),
         membership: Some(crate::MembershipReadiness::Unready(
             crate::MembershipUnreadyReason::CatalogUnavailable,
         )),
@@ -330,6 +335,7 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
         ready: true,
         authority: None,
         clock: None,
+        node_fence: None,
         membership: None,
         snapshot: &snapshot,
         consumer_refusals: BTreeMap::new(),

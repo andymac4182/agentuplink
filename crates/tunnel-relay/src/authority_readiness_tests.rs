@@ -248,6 +248,7 @@ async fn m6c67_readyz_follows_a_lost_and_a_stalled_authority_and_recovers() {
         crate::health::ReadinessChecks {
             authority: Some(authority),
             clock: None,
+            node_fence: None,
         },
     );
     let bound = PROBE_INTERVAL + PROBE_DEADLINE + Duration::from_secs(2);

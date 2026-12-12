@@ -1391,6 +1391,8 @@ impl ServeConfig {
             authority_readiness: self.cluster.is_none(),
             // M7-C175: every served relay follows its clock offset from Redis.
             clock_offset_health: true,
+            // M6-C40: every served relay takes its node's boot fence.
+            node_boot_fence: true,
             ..crate::ListenerSocketOptions::default()
         })
     }
