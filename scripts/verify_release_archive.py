@@ -20,7 +20,8 @@ prints, not left to a reader to infer:
   checksums    the adjacent `.sha256` file names the archive and its digest
   layout       safe member paths; exactly the target's binaries (no relay in
                a device-half archive: Windows, M6-C83, and every CI-only
-               target, M6-C115); `release.json` agrees with
+               target, M6-C115; an additional target, E1-77, is a full
+               archive); `release.json` agrees with
                the archive name and the expected commit and run
   targets      every binary's executable format and CPU architecture match
                the triple, and the verifying host is that OS and architecture,

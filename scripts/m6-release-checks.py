@@ -1434,6 +1434,15 @@ DECLARED_TRIPLE_RE = re.compile(r"[0-9a-z_]+(?:-[0-9a-z_.]+){2,3}")
 # never lists it.  Neither is visible to any other check.
 SITE_TARGETS_ARRAY = re.compile(r"(?m)^\s*const\s+targets\s*=\s*\[([^\]]*)\]\s*;")
 SITE_LABELS_ARRAY = re.compile(r"(?m)^\s*const\s+labels\s*=\s*\[([^\]]*)\]\s*;")
+# The additional targets (docs/tasks.md E1-77): published with each release,
+# listed by the site when a release carries the asset, and never required.
+# Bound the same way and for the mirror reason: an additional triple placed
+# in `targets` instead would hide every release published before it, and one
+# missing from `additionalTargets` is published but never offered.
+SITE_ADDITIONAL_TARGETS_ARRAY = re.compile(
+    r"(?m)^\s*const\s+additionalTargets\s*=\s*\[([^\]]*)\]\s*;")
+SITE_ADDITIONAL_LABELS_ARRAY = re.compile(
+    r"(?m)^\s*const\s+additionalLabels\s*=\s*\[([^\]]*)\]\s*;")
 
 
 def site_array(source: str, pattern: re.Pattern[str]) -> list[str] | None:
@@ -1467,7 +1476,8 @@ def site_array_count(source: str, pattern: re.Pattern[str]) -> int:
 def packaging_verdict(declared: list[str], matrix: list[str],
                       packager_source: str,
                       site_source: str,
-                      ci_only: list[str] | tuple[str, ...] = ()) -> tuple[bool, list[str]]:
+                      ci_only: list[str] | tuple[str, ...] = (),
+                      additional: list[str] | tuple[str, ...] = ()) -> tuple[bool, list[str]]:
     """Compare the declaration against the workflow matrix and the packager.
 
     Pure, so `--self-test` can drive it in both directions with recorded
@@ -1477,14 +1487,22 @@ def packaging_verdict(declared: list[str], matrix: list[str],
     notes: list[str] = []
     ok = True
     declared_set, matrix_set = sorted(set(declared)), sorted(set(matrix))
-    # CI-only targets (M6-C115) are built, verified and attested but never
-    # published or advertised: the matrix must build the union, and a triple
-    # may not be both, because it is either offered to the public or not.
-    built_set = sorted(set(declared) | set(ci_only))
-    shared = sorted(set(declared) & set(ci_only))
-    if shared:
-        notes.append(f"  FAIL: {shared} is declared both advertised and CI-only")
-        return False, notes
+    # Three categories.  Advertised: published, and required by the site.
+    # Additional (E1-77): published with the full binary set, listed by the
+    # site when present, never required.  CI-only (M6-C115): built, verified
+    # and attested, never published.  The matrix must build the union, and a
+    # triple may be in only one, because each category answers "is it
+    # published?" and "does the site require it?" differently.
+    built_set = sorted(set(declared) | set(ci_only) | set(additional))
+    for first, first_name, second, second_name in (
+        (declared, "advertised", ci_only, "CI-only"),
+        (declared, "advertised", additional, "additional"),
+        (additional, "additional", ci_only, "CI-only"),
+    ):
+        shared = sorted(set(first) & set(second))
+        if shared:
+            notes.append(f"  FAIL: {shared} is declared both {first_name} and {second_name}")
+            return False, notes
     if not matrix_set:
         notes.append(
             f"  FAIL: no `target:` entries found in {RELEASE_WORKFLOW}. Either the "
@@ -1504,7 +1522,8 @@ def packaging_verdict(declared: list[str], matrix: list[str],
         ok = False
     else:
         notes.append(
-            f"  {len(declared_set)} advertised targets and {len(ci_only)} CI-only "
+            f"  {len(declared_set)} advertised targets, {len(additional)} additional "
+            f"target(s) {sorted(additional)} and {len(ci_only)} CI-only "
             f"target(s) {sorted(ci_only)}, and {RELEASE_WORKFLOW}'s matrix builds exactly "
             f"those: {matrix_set}"
         )
@@ -1568,6 +1587,54 @@ def packaging_verdict(declared: list[str], matrix: list[str],
             f"  {SITE_RELEASES} advertises exactly the declared set, with "
             f"{len(site_labels)} label(s) paired to {len(site_targets)} target(s)"
         )
+
+    # The site's additional list.  It must exist exactly once even when the
+    # declaration is empty (an empty array is a declaration; an array this
+    # check cannot find is not), and equal the declared additional set.  That
+    # an additional triple is not in the *required* `targets` array needs no
+    # rule of its own: `targets` must equal the advertised set above, and the
+    # categories are disjoint.
+    additional_set = sorted(set(additional))
+    site_additional = site_array(site_source, SITE_ADDITIONAL_TARGETS_ARRAY)
+    site_additional_labels = site_array(site_source, SITE_ADDITIONAL_LABELS_ARRAY)
+    additional_decls = site_array_count(site_source, SITE_ADDITIONAL_TARGETS_ARRAY)
+    additional_label_decls = site_array_count(site_source, SITE_ADDITIONAL_LABELS_ARRAY)
+    if additional_decls > 1 or additional_label_decls > 1:
+        notes.append(
+            f"  FAIL: {SITE_RELEASES} declares `const additionalTargets` {additional_decls} "
+            f"time(s) and `const additionalLabels` {additional_label_decls} time(s); each "
+            "must be declared exactly once, for the reason `targets` must."
+        )
+        ok = False
+    elif site_additional is None:
+        notes.append(
+            f"  FAIL: no `const additionalTargets = [...]` array found in {SITE_RELEASES}. "
+            "The additional targets are published but the site would never list them, or "
+            "this check's pattern no longer matches; an array that cannot be found must "
+            "never compare equal to the declaration."
+        )
+        ok = False
+    elif sorted(set(site_additional)) != additional_set:
+        missing = [t for t in additional_set if t not in site_additional]
+        extra = [t for t in sorted(set(site_additional)) if t not in additional_set]
+        notes.append(
+            f"  FAIL: {SITE_RELEASES}'s additional list and the declaration disagree. "
+            f"Declared additional but never listed by the site: {missing or 'none'}. "
+            f"Listed by the site but not declared additional: {extra or 'none'}."
+        )
+        ok = False
+    elif site_additional_labels is None or len(site_additional_labels) != len(site_additional):
+        notes.append(
+            f"  FAIL: {SITE_RELEASES} pairs `additionalTargets[i]` with `additionalLabels[i]`, "
+            f"and it declares {len(site_additional)} additional target(s) against "
+            f"{'no additional labels array' if site_additional_labels is None else str(len(site_additional_labels)) + ' additional label(s)'}."
+        )
+        ok = False
+    else:
+        notes.append(
+            f"  {SITE_RELEASES} lists exactly the declared additional set "
+            f"{additional_set} when a release carries it, and does not require it"
+        )
     return ok, notes
 
 
@@ -1595,12 +1662,14 @@ def check_packaging() -> Result:
 
     matrix = WORKFLOW_MATRIX_TARGET.findall(workflow.read_text(encoding="utf-8"))
     result.note(f"  declared: [workspace.metadata.release] advertised-targets = {declared}")
+    additional = release_table().get("additional-targets", [])
+    result.note(f"  declared: [workspace.metadata.release] additional-targets = {additional}")
     ci_only = release_table().get("ci-only-targets", [])
     result.note(f"  declared: [workspace.metadata.release] ci-only-targets = {ci_only}")
     ok, notes = packaging_verdict(declared, matrix,
                                   packager.read_text(encoding="utf-8"),
                                   site.read_text(encoding="utf-8"),
-                                  ci_only)
+                                  ci_only, additional)
     for line in notes:
         result.note(line)
     result.note(
@@ -2370,29 +2439,61 @@ def control_packaging_matrix_divergence_is_caught() -> tuple[bool, str]:
     clean = (REPO / PACKAGER).read_text(encoding="utf-8")
     site = (REPO / SITE_RELEASES).read_text(encoding="utf-8")
     extra = "i686-unknown-linux-gnu"
+
+    def site_listing(additional: tuple[str, ...]) -> str:
+        """The live site source with its additional list replaced."""
+        body = ", ".join(f"'{t}'" for t in additional)
+        labels = ", ".join(f"'Label {i}'" for i in range(len(additional)))
+        replaced = SITE_ADDITIONAL_TARGETS_ARRAY.sub(f"  const additionalTargets = [{body}];", site)
+        return SITE_ADDITIONAL_LABELS_ARRAY.sub(f"  const additionalLabels = [{labels}];", replaced)
+
+    # (label, matrix, CI-only, additional, expected, the phrase only that
+    # rule's FAIL line carries -- so a case caught by a sibling rule is not
+    # credited to the rule it names).
     cases = [
-        ("identical", declared, (), True),
-        ("one target dropped from the matrix", declared[:-1], (), False),
-        ("an extra target built but not declared", declared + [extra], (), False),
-        ("an empty matrix", [], (), False),
+        ("identical", declared, (), (), True, None),
+        ("one target dropped from the matrix", declared[:-1], (), (), False, "matrix and the declaration disagree"),
+        ("an extra target built but not declared", declared + [extra], (), (), False, "matrix and the declaration disagree"),
+        ("an empty matrix", [], (), (), False, "no `target:` entries"),
         # CI-only targets (M6-C115): built and declared CI-only is accepted;
         # declared CI-only but not built, or declared both ways, is not.
-        ("an extra target declared CI-only", declared + [extra], (extra,), True),
-        ("a CI-only target the matrix does not build", declared, (extra,), False),
-        ("a target declared both advertised and CI-only", declared, (declared[0],), False),
+        ("an extra target declared CI-only", declared + [extra], (extra,), (), True, None),
+        ("a CI-only target the matrix does not build", declared, (extra,), (), False, "matrix and the declaration disagree"),
+        ("a target declared both advertised and CI-only", declared, (declared[0],), (), False,
+         "both advertised and CI-only"),
+        # Additional targets (E1-77): built and declared additional is
+        # accepted; declared additional but not built, or in two categories,
+        # is not.
+        ("an extra target declared additional", declared + [extra], (), (extra,), True, None),
+        ("an additional target the matrix does not build", declared, (), (extra,), False,
+         "matrix and the declaration disagree"),
+        ("a target declared both advertised and additional", declared, (), (declared[0],), False,
+         "both advertised and additional"),
+        ("a target declared both additional and CI-only", declared + [extra], (extra,), (extra,), False,
+         "both additional and CI-only"),
     ]
-    for label, matrix, ci_only, want in cases:
-        got, notes = packaging_verdict(declared, matrix, clean, site, ci_only)
+    for label, matrix, ci_only, additional, want, marker in cases:
+        got, notes = packaging_verdict(declared, matrix, clean, site_listing(additional),
+                                       ci_only, additional)
         if got != want:
             return False, (
                 f"case {label!r}: verdict {got}, expected {want}. Notes: "
                 f"{[n.strip() for n in notes]}"
             )
+        fails = [n.strip() for n in notes if "FAIL" in n]
+        if marker and (len(fails) != 1 or marker not in fails[0]):
+            return False, (
+                f"case {label!r} went red, but not for its own reason alone (expected one "
+                f"FAIL naming {marker!r}): {fails}"
+            )
     return True, (
         f"the comparison accepts the live {len(declared)}-target matrix and rejects a "
         "dropped target, an undeclared extra, and an empty matrix -- so a matrix that "
         "no longer parses cannot pass by matching nothing; it accepts an extra declared "
-        "CI-only and rejects a CI-only target left unbuilt or declared both ways"
+        "CI-only and rejects a CI-only target left unbuilt or declared both ways; it "
+        "accepts an extra declared additional and rejects an additional target left "
+        "unbuilt, declared advertised as well, or declared CI-only as well -- each red "
+        "for its own reason"
     )
 
 
@@ -2405,16 +2506,18 @@ def control_packaging_a_second_copy_of_the_set_is_caught() -> tuple[bool, str]:
     caught rather than merely discouraged by a comment.
     """
     declared = declared_targets()
+    additional = tuple(release_table().get("additional-targets", []))
+    built = declared + list(additional)
     clean = (REPO / PACKAGER).read_text(encoding="utf-8")
     site = (REPO / SITE_RELEASES).read_text(encoding="utf-8")
-    clean_ok, clean_notes = packaging_verdict(declared, declared, clean, site)
+    clean_ok, clean_notes = packaging_verdict(declared, built, clean, site, (), additional)
     if not clean_ok:
         return False, (
             "the real packager does not pass its own check, so a red below would not "
             f"be attributable to the planted literal: {[n.strip() for n in clean_notes]}"
         )
     planted = clean + '\nTARGETS = ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin")\n'
-    planted_ok, planted_notes = packaging_verdict(declared, declared, planted, site)
+    planted_ok, planted_notes = packaging_verdict(declared, built, planted, site, (), additional)
     if planted_ok:
         return False, (
             "a literal target tuple appended to the packager's source did NOT turn the "
@@ -2448,13 +2551,26 @@ def control_packaging_site_list_divergence_is_caught() -> tuple[bool, str]:
     clean_packager = (REPO / PACKAGER).read_text(encoding="utf-8")
     clean_site = (REPO / SITE_RELEASES).read_text(encoding="utf-8")
 
-    def site_with(targets: list[str], labels: list[str] | None = None) -> str:
+    additional = tuple(release_table().get("additional-targets", []))
+    built = declared + list(additional)
+    stray = "i686-unknown-linux-gnu"
+
+    def site_with(targets: list[str], labels: list[str] | None = None,
+                  listed: tuple[str, ...] | None = additional,
+                  listed_labels: list[str] | None = None) -> str:
         body = ", ".join(f"'{t}'" for t in targets)
         names = labels if labels is not None else [f"Label {i}" for i in range(len(targets))]
-        return (f"  const targets = [{body}];\n"
-                f"  const labels = [{', '.join(repr(n) for n in names)}];\n")
+        source = (f"  const targets = [{body}];\n"
+                  f"  const labels = [{', '.join(repr(n) for n in names)}];\n")
+        if listed is None:
+            return source
+        more = (listed_labels if listed_labels is not None
+                else [f"Additional {i}" for i in range(len(listed))])
+        return source + (
+            f"  const additionalTargets = [{', '.join(repr(t) for t in listed)}];\n"
+            f"  const additionalLabels = [{', '.join(repr(n) for n in more)}];\n")
 
-    baseline, notes = packaging_verdict(declared, declared, clean_packager, clean_site)
+    baseline, notes = packaging_verdict(declared, built, clean_packager, clean_site, (), additional)
     if not baseline:
         return False, (
             "the real site file does not pass its own check, so a red below would not "
@@ -2473,15 +2589,33 @@ def control_packaging_site_list_divergence_is_caught() -> tuple[bool, str]:
          site_with(declared, labels=["only one label"]), False),
         ("a later shadowing `const targets` after the real one",
          clean_site + "\n  const targets = ['i686-unknown-linux-gnu'];\n", False),
+        # The additional list (E1-77).
+        ("an additional target the site requires instead of listing",
+         site_with(declared + list(additional or (stray,)), listed=()), False),
+        ("no additional array at all", site_with(declared, listed=None), False),
+        ("a declared additional target the site never lists",
+         site_with(declared, listed=additional[:-1] if additional else (stray,)), False),
+        ("an additional target the site lists that is not declared",
+         site_with(declared, listed=additional + (stray,)), False),
+        ("additional labels no longer paired with additional targets",
+         site_with(declared, listed_labels=["one", "label", "too", "many"]), False),
+        ("a later shadowing `const additionalTargets`",
+         clean_site + "\n  const additionalTargets = [];\n", False),
     ]
     # Each red case must go red FOR ITS OWN REASON: a case that happened to be
     # caught by a sibling rule would credit this control with a rule it never
     # exercised.  The marker is a phrase only that rule's FAIL line contains.
     reasons = {
         "a later shadowing `const targets` after the real one": "each must be declared exactly once",
+        "an additional target the site requires instead of listing": "Offered but not declared",
+        "no additional array at all": "no `const additionalTargets = [...]` array found",
+        "a declared additional target the site never lists": "additional list and the declaration disagree",
+        "an additional target the site lists that is not declared": "additional list and the declaration disagree",
+        "additional labels no longer paired with additional targets": "pairs `additionalTargets[i]`",
+        "a later shadowing `const additionalTargets`": "`const additionalTargets` 2 time(s)",
     }
     for label, source, want in cases:
-        got, case_notes = packaging_verdict(declared, declared, clean_packager, source)
+        got, case_notes = packaging_verdict(declared, built, clean_packager, source, (), additional)
         if got != want:
             return False, (
                 f"case {label!r}: verdict {got}, expected {want}. Notes: "
@@ -2499,7 +2633,10 @@ def control_packaging_site_list_divergence_is_caught() -> tuple[bool, str]:
         "array it can no longer find, labels that no longer pair with their "
         "targets, and a later shadowing declaration (red for its own reason: "
         "declared more than once) -- so a renamed, emptied or shadowed array "
-        "cannot pass by binding the wrong thing"
+        "cannot pass by binding the wrong thing; and for the additional list it "
+        "rejects a triple moved into the required array, a missing array, a declared "
+        "additional target never listed, an undeclared one listed, unpaired labels and "
+        "a shadowing declaration, each red for its own reason"
     )
 
 
@@ -2527,12 +2664,39 @@ def control_packaging_reads_the_manifest_not_a_tuple() -> tuple[bool, str]:
         return False, (
             f"the packager accepts {accepted} while the manifest declares {declared}"
         )
+    # The other two categories and the two sets derived from them (E1-77):
+    # what is published and what is built must follow the same table.
+    table = release_table()
+    additional = sorted(table.get("additional-targets", []))
+    ci_only = sorted(table.get("ci-only-targets", []))
+    derived = {
+        "additional_targets": (sorted(module.additional_targets()), additional),
+        "ci_only_targets": (sorted(module.ci_only_targets()), ci_only),
+        "published_targets": (sorted(module.published_targets()), sorted(declared + additional)),
+        "built_targets": (sorted(module.built_targets()), sorted(declared + additional + ci_only)),
+    }
+    for name, (got, want) in derived.items():
+        if got != want:
+            return False, (
+                f"`package_release.{name}()` returns {got} while the manifest gives {want}"
+            )
+    device_halves = sorted(t for t in module.built_targets() if module.device_only(t))
+    expected_halves = sorted(t for t in declared + additional + ci_only
+                             if t.endswith("windows-msvc") or t in ci_only)
+    if device_halves != expected_halves:
+        return False, (
+            f"the packager treats {device_halves} as device halves; Windows and the "
+            f"CI-only targets are {expected_halves}. An additional target carries the "
+            "full binary set."
+        )
     if not hasattr(module, "advertised_targets"):
         return False, "the packager no longer exposes a manifest reader"
     return True, (
         f"`package_release.advertised_targets()` returns exactly the {len(declared)} "
         "triples an independent read of [workspace.metadata.release] gives, so the "
-        "packager and this gate resolve the same declaration rather than two copies"
+        "packager and this gate resolve the same declaration rather than two copies; "
+        f"its additional ({additional}), CI-only ({ci_only}), published and built sets "
+        f"follow the same table, and its device halves are exactly {device_halves}"
     )
 
 

@@ -4,6 +4,12 @@
   const repo = 'andymac4182/agentuplink';
   const targets = ['x86_64-unknown-linux-gnu', 'aarch64-apple-darwin', 'x86_64-apple-darwin', 'x86_64-pc-windows-msvc'];
   const labels = ['Linux x64 (Ubuntu 24.04 baseline)', 'macOS Apple Silicon', 'macOS Intel', 'Windows x64'];
+  // Published with each release from the first one that builds it, but never
+  // required: a release is shown when it has every `targets` asset, and an
+  // additional download is listed only when that release carries it. Adding a
+  // triple to `targets` instead would hide every release published before it.
+  const additionalTargets = ['aarch64-unknown-linux-gnu'];
+  const additionalLabels = ['Linux arm64 (Ubuntu 24.04 baseline)'];
   const releaseUrl = `https://github.com/${repo}/releases`;
   function link(text, href) {
     const element = document.createElement('a');
@@ -35,6 +41,13 @@
         const [archive, checksum] = assetFor(release, target);
         const item = document.createElement('li');
         item.append(link(labels[i], archive.browser_download_url), ' · ', link('SHA-256', checksum.browser_download_url));
+        list.append(item);
+      });
+      additionalTargets.forEach((target, i) => {
+        const [archive, checksum] = assetFor(release, target);
+        if (!archive || !checksum) return;
+        const item = document.createElement('li');
+        item.append(link(additionalLabels[i], archive.browser_download_url), ' · ', link('SHA-256', checksum.browser_download_url));
         list.append(item);
       });
       container.replaceChildren(heading, list, link('Release notes', `${releaseUrl}/tag/${encodeURIComponent(release.tag_name)}`));

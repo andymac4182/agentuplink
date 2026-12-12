@@ -9,6 +9,8 @@ Two packages, one per addon, each carrying its prebuilt libraries (no per-platfo
 | `@agentuplink/relay-napi` | `crates/relay-napi` | `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64` |
 | `@agentuplink/client-napi` | `crates/client-napi` | the same four, and `win32-x64` |
 
+The command-line tools a relay is provisioned with (`tunnel-relay`, `tunnel-authority`) are not in these packages; they come from the GitHub release archives. The release workflow builds a Linux arm64 archive to go with the `linux-arm64` prebuild (task row E1-77), published from the first release cut after that change; its glibc baseline is Ubuntu 24.04's, not the 2.28 these libraries are built against ([embedding-guide.md section 3.1](embedding-guide.md#31-what-must-exist-before-embeddedrelaystart-can-succeed)).
+
 Layout of a published package:
 
 ```text
