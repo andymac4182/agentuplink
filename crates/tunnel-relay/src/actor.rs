@@ -20958,11 +20958,18 @@ impl RunningRelay {
         // remains the emergency cancellation path.
         let actor_shutdown = tokio::time::timeout_at(deadline, self.handle.shutdown()).await;
 
-        // M6-C40: the sessions are closed and the owner releases have run;
-        // give the node's boot fence back, so a process of this node that
-        // this one fenced serves again at its next check.  Compare-and-
-        // delete of this boot's own fence, bounded, best effort.
-        self.handle.node_fence().release(&self.catalog).await;
+        // M6-C40: give the node's boot fence back, so a process of this
+        // node that this one fenced serves again at its next check -- but
+        // only on the departure marker's evidence: the actor answered and
+        // recorded that every session is closed and every owner release
+        // ran.  After a timed-out, failed or incomplete shutdown the fence
+        // stays and lapses with its lifetime: this process may still hold
+        // sessions or live owner records, and a fenced sibling must not be
+        // let in beside them.  Compare-and-delete of this boot's own fence,
+        // bounded, best effort.
+        if departure_may_be_published(&actor_shutdown, self.handle.owner_release_complete()) {
+            self.handle.node_fence().release(&self.catalog).await;
+        }
 
         // E1-33: a graceful stop is announced here, and only here: the
         // first point at which the actor has closed every session and run

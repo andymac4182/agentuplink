@@ -154,6 +154,9 @@ struct HeldCatalog {
     release_delay_ms: Arc<AtomicU64>,
     releases_in_flight: Arc<AtomicUsize>,
     max_releases_in_flight: Arc<AtomicUsize>,
+    /// M6-C40: `establish_node_fence` writes the fence and then reports a
+    /// failure, as a write whose reply was lost does.
+    establish_lands_then_errors: Arc<AtomicBool>,
 }
 
 impl HeldCatalog {
@@ -172,6 +175,7 @@ impl HeldCatalog {
             release_delay_ms: Arc::new(AtomicU64::new(0)),
             releases_in_flight: Arc::new(AtomicUsize::new(0)),
             max_releases_in_flight: Arc::new(AtomicUsize::new(0)),
+            establish_lands_then_errors: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -215,7 +219,13 @@ impl Catalog for HeldCatalog {
         boot: &tunnel_catalog::RelayBeacon,
         ttl: std::time::Duration,
     ) -> std::result::Result<(), tunnel_catalog::CatalogError> {
-        self.inner.establish_node_fence(boot, ttl).await
+        self.inner.establish_node_fence(boot, ttl).await?;
+        if self.establish_lands_then_errors.load(Ordering::Acquire) {
+            return Err(CatalogError::Serialization(
+                "test: the fence write landed and its reply was lost".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     async fn refresh_node_fence(
@@ -2319,6 +2329,14 @@ async fn c40_start(
     boot_id: &str,
     listener_options: crate::ListenerSocketOptions,
 ) -> Result<RunningRelay, RelayError> {
+    c40_start_on(Arc::new(catalog.clone()), boot_id, listener_options).await
+}
+
+async fn c40_start_on(
+    catalog: tunnel_catalog::SharedCatalog,
+    boot_id: &str,
+    listener_options: crate::ListenerSocketOptions,
+) -> Result<RunningRelay, RelayError> {
     let consumer_listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind consumer listener");
@@ -2333,7 +2351,7 @@ async fn c40_start(
     options.boot_id = identity.boot_id;
     Relay::start_with_listener_options(
         options,
-        Arc::new(catalog.clone()),
+        catalog,
         consumer_listener,
         device_listener,
         tls.clone(),
@@ -2475,4 +2493,140 @@ async fn m6c40_a_relay_that_takes_no_fence_is_not_ready_while_another_process_fe
     assert!(c40_no_fence(&catalog).await, "it wrote a fence");
     running.shutdown().await.expect("orderly shutdown");
     assert!(c40_no_fence(&catalog).await);
+}
+
+/// A relay with the node fence and one live device session on a catalog
+/// whose owner releases can be delayed.
+async fn c40_serving_relay() -> (
+    HeldCatalog,
+    Uuid,
+    Uuid,
+    RunningRelay,
+    super::ControlRegistration,
+) {
+    let (catalog, tenant_id, device_id, identity) = prepared_lifecycle_catalog().await;
+    let running = c40_start_on(
+        Arc::new(catalog.clone()),
+        "boot-1",
+        crate::ListenerSocketOptions {
+            node_boot_fence: true,
+            ..crate::ListenerSocketOptions::default()
+        },
+    )
+    .await
+    .expect("start");
+    let registration = running
+        .handle
+        .register_forwarded_control(
+            identity,
+            LIFECYCLE_SPKI.to_owned(),
+            lifecycle_hello(device_id),
+        )
+        .await
+        .expect("register a live session");
+    assert_eq!(still_claimed(&catalog, tenant_id, &[device_id]).await, 1);
+    assert!(c40_fence_names(&catalog.inner, "boot-1").await);
+    (catalog, tenant_id, device_id, running, registration)
+}
+
+/// Task row M6-C40 (second review): a stopping relay keeps its node's fence
+/// until its sessions are closed and its owner releases have run.  Given
+/// back earlier, a sibling it fenced could take the fence and serve beside
+/// a process that still holds sessions and live owner records.  The owner
+/// release is held in flight here; the fence must still be this boot's, and
+/// is gone once the stop has finished.
+#[tokio::test]
+async fn m6c40_a_stopping_relay_keeps_the_node_fence_until_its_owner_releases_have_run() {
+    let (catalog, tenant_id, device_id, running, registration) = c40_serving_relay().await;
+    catalog.release_delay_ms.store(500, Ordering::Release);
+    let stop = tokio::spawn(running.shutdown());
+    timeout(Duration::from_secs(5), async {
+        while catalog.releases_in_flight.load(Ordering::Acquire) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the stop reaches the owner release");
+    assert_eq!(still_claimed(&catalog, tenant_id, &[device_id]).await, 1);
+    assert!(
+        c40_fence_names(&catalog.inner, "boot-1").await,
+        "the node fence was given back while an owner record was still unreleased"
+    );
+    stop.await.expect("join").expect("orderly shutdown");
+    assert_eq!(still_claimed(&catalog, tenant_id, &[device_id]).await, 0);
+    assert!(
+        c40_no_fence(&catalog.inner).await,
+        "a relay that stopped in order left its node fence behind"
+    );
+    drop(registration);
+}
+
+/// Task row M6-C40 (second review): a stop that did not record a complete
+/// owner release does not give the fence back.  More live sessions than the
+/// cleanup queue holds, with releases that outlast the shutdown deadline,
+/// leave owner records abandoned to their leases (the case
+/// `close_all_logs_the_abandoned_live_session_owner_count` builds); the
+/// fence then stays and lapses with its lifetime.
+#[tokio::test(start_paused = true)]
+async fn m6c40_a_stop_with_an_incomplete_owner_release_keeps_the_node_fence() {
+    const LIVE: usize = super::CLEANUP_QUEUE_CAPACITY * 2 + 5;
+    let catalog = HeldCatalog::new();
+    let running = c40_start_on(
+        Arc::new(catalog.clone()),
+        "boot-1",
+        crate::ListenerSocketOptions {
+            node_boot_fence: true,
+            ..crate::ListenerSocketOptions::default()
+        },
+    )
+    .await
+    .expect("start");
+    let handle = running.handle.clone();
+    let (tenant_id, device_ids, registrations) =
+        register_live_sessions(&handle, &catalog, LIVE).await;
+    catalog.release_delay_ms.store(10_000, Ordering::Release);
+    let stopped = timeout(Duration::from_secs(60), running.shutdown())
+        .await
+        .expect("shutdown is bounded");
+    drop(stopped);
+    catalog.release_delay_ms.store(0, Ordering::Release);
+    assert!(
+        !handle.owner_release_complete(),
+        "the owner release was complete; this test needs it incomplete"
+    );
+    assert!(still_claimed(&catalog, tenant_id, &device_ids).await > 0);
+    assert!(
+        c40_fence_names(&catalog.inner, "boot-1").await,
+        "the node fence was given back after an incomplete owner release"
+    );
+    drop(registrations);
+}
+
+/// Task row M6-C40 (second review): a start whose fence write landed but
+/// was reported as failed does not start, and deletes the fence it may have
+/// written, so a serving relay of the node is not left fenced by a process
+/// that never ran.
+#[tokio::test]
+async fn m6c40_a_start_whose_fence_write_landed_but_failed_leaves_no_fence() {
+    let catalog = HeldCatalog::new();
+    catalog
+        .establish_lands_then_errors
+        .store(true, Ordering::Release);
+    let failed = c40_start_on(
+        Arc::new(catalog.clone()),
+        "boot-1",
+        crate::ListenerSocketOptions {
+            node_boot_fence: true,
+            ..crate::ListenerSocketOptions::default()
+        },
+    )
+    .await;
+    assert!(
+        matches!(failed, Err(RelayError::Catalog(_))),
+        "the start did not fail on the fence"
+    );
+    assert!(
+        c40_no_fence(&catalog.inner).await,
+        "a start that failed on its fence write left the fence behind"
+    );
 }
