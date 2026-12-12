@@ -1102,8 +1102,11 @@ answers `/readyz` `503` and refuses everything for as long as the second
 runs; it does not exit ([cluster.md](cluster.md), "Node boot fence"). It
 serves again by itself, logging `phase="node_fence_recovered"`, when the
 second is gone: within about 5 s after the second stops with SIGTERM, and
-within about 67 s after the second is killed or fails (its marker in Redis
-has to lapse first). `/healthz` stays `200` throughout, so a liveness probe
+within about 67 s after the second is killed, or stops without finishing
+its shutdown (its marker in Redis has to lapse first). A second process that
+**crash-loops** takes the devices away again at every restart: the first
+logs `phase="node_fenced"` and `phase="node_fence_recovered"` in turn and
+`node_fence_recoveries_total` rises; stop the failing process. `/healthz` stays `200` throughout, so a liveness probe
 does not restart it; restarting it would make *it* the newest process and
 take the devices back. **A refusal after TLS** -- a revoked or
 inactive catalog credential, a `device_id` that does not match the
