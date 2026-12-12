@@ -151,6 +151,19 @@ impl Catalog for SwitchableBeacons {
         self.inner.refresh_node_fence(boot, ttl).await
     }
 
+    async fn read_node_fence(
+        &self,
+        boot: &RelayBeacon,
+    ) -> Result<tunnel_catalog::NodeFenceState, CatalogError> {
+        Self::fault(&self.reads).await?;
+        self.inner.read_node_fence(boot).await
+    }
+
+    async fn clear_node_fence(&self, boot: &RelayBeacon) -> Result<bool, CatalogError> {
+        Self::fault(&self.writes).await?;
+        self.inner.clear_node_fence(boot).await
+    }
+
     async fn clear_relay_beacon(&self, beacon: &RelayBeacon) -> Result<bool, CatalogError> {
         Self::fault(&self.writes).await?;
         self.inner.clear_relay_beacon(beacon).await

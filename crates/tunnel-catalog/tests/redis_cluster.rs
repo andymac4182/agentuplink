@@ -1593,3 +1593,170 @@ async fn m6c40_the_fence_swap_is_atomic_with_a_concurrent_claim_renew_and_releas
     );
     cleanup(&catalog).await;
 }
+
+/// Task row M6-C40: how a fenced relay finds the fence free again.  A read
+/// writes nothing.  Only the boot a fence names deletes it.  A refresh takes
+/// an absent fence and never another boot's, in one script: of three boots
+/// that find the fence absent at once, on three connections, exactly one
+/// holds it afterwards and the other two read `fenced`, in every round.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn m6c40_an_absent_fence_has_exactly_one_taker_and_only_its_holder_deletes_it() {
+    use tunnel_catalog::NodeFenceState::{Fenced, Held};
+    let (catalog, _fixture, namespace) = catalog().await;
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("Redis URL");
+    let second = RedisCatalog::connect_for_recovery(&url, &namespace, "m7-incarnation")
+        .await
+        .expect("second handle");
+    let third = RedisCatalog::connect_for_recovery(&url, &namespace, "m7-incarnation")
+        .await
+        .expect("third handle");
+    let fence_key = format!("tunnel-catalog:{namespace}:coord:fence:m7-incarnation:node-a");
+    let mut raw = raw_connection().await;
+    let boot = |name: &str| relay_beacon("m7-incarnation", "node-a", name);
+
+    // No fence: every boot reads held, and the read wrote nothing.
+    assert_eq!(
+        catalog
+            .read_node_fence(&boot("boot-1"))
+            .await
+            .expect("read"),
+        Held
+    );
+    let value: Option<String> = raw.get(&fence_key).await.expect("fence value");
+    assert_eq!(value, None, "a read wrote the fence");
+    assert!(
+        !catalog
+            .clear_node_fence(&boot("boot-1"))
+            .await
+            .expect("clear")
+    );
+
+    // Held by boot-2: boot-1 reads fenced however often, deletes nothing,
+    // and its refresh neither takes nor extends it.
+    catalog
+        .establish_node_fence(&boot("boot-2"), FENCE_TTL)
+        .await
+        .expect("establish");
+    for _ in 0..3 {
+        assert_eq!(
+            catalog
+                .read_node_fence(&boot("boot-1"))
+                .await
+                .expect("read"),
+            Fenced
+        );
+        assert_eq!(
+            catalog
+                .refresh_node_fence(&boot("boot-1"), FENCE_TTL)
+                .await
+                .expect("refresh"),
+            Fenced
+        );
+        assert!(
+            !catalog
+                .clear_node_fence(&boot("boot-1"))
+                .await
+                .expect("clear")
+        );
+    }
+    let value: Option<String> = raw.get(&fence_key).await.expect("fence value");
+    assert_eq!(value.as_deref(), Some("boot-2"));
+    assert_eq!(
+        catalog
+            .read_node_fence(&boot("boot-2"))
+            .await
+            .expect("read"),
+        Held
+    );
+
+    // The holder stops: it deletes its own fence, once.
+    assert!(
+        catalog
+            .clear_node_fence(&boot("boot-2"))
+            .await
+            .expect("clear")
+    );
+    assert!(
+        !catalog
+            .clear_node_fence(&boot("boot-2"))
+            .await
+            .expect("clear")
+    );
+    let value: Option<String> = raw.get(&fence_key).await.expect("fence value");
+    assert_eq!(value, None);
+
+    // Three boots find it absent at once.
+    let mut winners = [0_u32; 3];
+    for round in 0..96_u32 {
+        let names = [
+            format!("boot-{round}-a"),
+            format!("boot-{round}-b"),
+            format!("boot-{round}-c"),
+        ];
+        let boots = [boot(&names[0]), boot(&names[1]), boot(&names[2])];
+        // Each call starts after its own round-dependent delay, so the
+        // rounds cover different orders of arrival; the test fails if one
+        // boot won them all.
+        let stagger = |slot: u32| {
+            std::time::Duration::from_micros(u64::from((round / 3_u32.pow(slot)) % 3) * 1_500)
+        };
+        let (a, b, c) = tokio::join!(
+            async {
+                tokio::time::sleep(stagger(0)).await;
+                catalog.refresh_node_fence(&boots[0], FENCE_TTL).await
+            },
+            async {
+                tokio::time::sleep(stagger(1)).await;
+                second.refresh_node_fence(&boots[1], FENCE_TTL).await
+            },
+            async {
+                tokio::time::sleep(stagger(2)).await;
+                third.refresh_node_fence(&boots[2], FENCE_TTL).await
+            },
+        );
+        let answers = [
+            a.expect("refresh"),
+            b.expect("refresh"),
+            c.expect("refresh"),
+        ];
+        let held: Vec<usize> = (0..3).filter(|index| answers[*index] == Held).collect();
+        assert_eq!(held.len(), 1, "round {round}: {answers:?}");
+        let winner = held[0];
+        winners[winner] += 1;
+        let value: Option<String> = raw.get(&fence_key).await.expect("fence value");
+        assert_eq!(
+            value.as_deref(),
+            Some(names[winner].as_str()),
+            "round {round}"
+        );
+        for (index, candidate) in boots.iter().enumerate() {
+            assert_eq!(
+                catalog.read_node_fence(candidate).await.expect("read"),
+                if index == winner { Held } else { Fenced },
+                "round {round}"
+            );
+        }
+        // The losers delete nothing; then the winner deletes its own.
+        for (index, candidate) in boots.iter().enumerate() {
+            if index != winner {
+                assert!(
+                    !catalog.clear_node_fence(candidate).await.expect("clear"),
+                    "round {round}"
+                );
+            }
+        }
+        assert!(
+            catalog
+                .clear_node_fence(&boots[winner])
+                .await
+                .expect("clear"),
+            "round {round}"
+        );
+    }
+    assert!(
+        winners.iter().filter(|count| **count > 0).count() >= 2,
+        "the race never varied: {winners:?}"
+    );
+    println!("m6c40-fence-absent-race ok rounds=96 winners={winners:?}");
+}

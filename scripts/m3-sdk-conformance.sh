@@ -316,7 +316,6 @@ PY
   set_key "$dir/relay.toml" consumer_tls_cert_chain "\"$work/relay-cert-chain.pem\""
   set_key "$dir/relay.toml" consumer_tls_private_key "\"$work/relay-key.pem\""
   set_key "$dir/relay.toml" node_id "\"m3sc-$name\""
-  set_key "$dir/relay.toml" boot_id "\"$nonce-$name-boot\""
   set_key "$dir/relay.toml" deployment_incarnation "\"$nonce-$name\""
   {
     printf 'redis_tls_root_ca_path = "%s"\n' "$work/server-ca.pem"

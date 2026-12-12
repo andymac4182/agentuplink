@@ -18,19 +18,37 @@
 //!   never replaces another boot's fence; it is also how a relay with no
 //!   session to renew learns that a newer process started.
 //! - **A relay that learns it is fenced** -- from a refused claim, a refused
-//!   renewal or a refresh -- is fenced for good ([`NodeFencePhase::Fenced`]
-//!   has no way out).  It ends its sessions with [`NODE_FENCED`], answers
-//!   `/readyz` not ready, refuses device registrations, stops refreshing and
-//!   never writes the fence again.  It keeps running: a process that exited
+//!   renewal or a refresh -- ends its sessions with [`NODE_FENCED`], answers
+//!   `/readyz` not ready and refuses device registrations for as long as the
+//!   fence names another boot.  It keeps running: a process that exited
 //!   would be restarted by its service manager, take the fence back, and the
 //!   two processes would steal each other's devices for as long as both ran.
+//! - **It keeps looking**, every [`NODE_FENCE_REFRESH`], with the same
+//!   refresh.  That refresh never writes over another boot's fence, so two
+//!   live processes cannot trade the fence back and forth: a live holder
+//!   extends its fence every period, and a fence that is absent means its
+//!   holder stopped (it deletes its own fence when it stops, [`NodeFence::
+//!   release`]) or has not reached the catalog for the fence's whole
+//!   lifetime.  The refresh takes an absent fence (set-if-absent, one
+//!   script), and the relay serves again: new sessions; it kept nothing.
+//!   Without this a holder that crashed, failed its start or stopped again
+//!   would leave the node with no serving relay for good.
+//! - **A relay that takes no fence** (a library caller without
+//!   `node_boot_fence`) writes nothing here, ever.  The catalog still
+//!   refuses its owner writes while another process of its node holds a
+//!   fence, so it latches and reports not ready the same way, and its check
+//!   is a read: it is ready again once the fence no longer names another
+//!   boot.
+//!
+//! The one rule: **a process writes over another boot's fence only at its
+//! own start.**
 //!
 //! Diagnostics are identifiers, a phase and counters only.
 
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -40,16 +58,24 @@ use tunnel_catalog::{
     CatalogError, NodeFenceState, RelayBeacon, SharedCatalog, clock::MAX_CLUSTER_CLOCK_SKEW,
 };
 
-/// The fence's lifetime in the catalog.  It only has to outlive every owner
-/// record a fenced boot could still hold: such a record was last renewed
-/// before the fence swap and lapses within one owner lease plus the accepted
-/// clock skew, so a fence that lasts longer than that cannot lapse while a
-/// fenced boot still has a live record to renew.  Four leases leave room for
-/// a long catalog outage before the fence has to be restored.
-pub const NODE_FENCE_TTL: Duration = Duration::from_secs(120);
+/// The fence's lifetime in the catalog.
+///
+/// Two bounds pull against each other.  **Below:** it must outlive every
+/// owner record a fenced boot could still hold.  Such a record was last
+/// renewed before the fence swap and lapses within one owner lease plus the
+/// accepted clock skew, so a longer fence cannot lapse while a boot it
+/// fenced still has a live record to go on renewing; and it must cover
+/// several refresh periods, so a late or failed refresh never lets a running
+/// relay's fence lapse (the compile-time bound below: lease, skew and four
+/// refreshes, 55 s).  **Above:** it is how long a relay fenced by a process
+/// that then died without deleting its fence stays out of service
+/// ([`NODE_FENCE_TTL`] plus one check), so it is kept close to the lower
+/// bound: 60 s, which is eleven missed refreshes.
+pub const NODE_FENCE_TTL: Duration = Duration::from_secs(60);
 
 /// How often a running relay extends its fence, and so the longest a relay
-/// with nothing to renew takes to notice a newer process of its node.
+/// with nothing to renew takes to notice a newer process of its node, and
+/// the longest a fenced relay takes to notice that the fence is free.
 pub const NODE_FENCE_REFRESH: Duration = Duration::from_secs(5);
 
 /// The bound on one fence operation.
@@ -98,33 +124,35 @@ impl NodeFenceEvidence {
     }
 }
 
-/// The fence state machine.  `Fenced` is absorbing.
+/// The fence state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum NodeFencePhase {
     /// No newer process of this node has been observed.
     Held = 0,
-    /// A newer process of this node holds the fence.  Final.
+    /// Another process of this node holds the fence.
     Fenced = 1,
 }
 
 /// One observation of the fence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NodeFenceEvent {
-    /// The catalog confirmed this boot holds (or restored) the fence.
+    /// The catalog confirmed, in answer to this relay's own check, that
+    /// this boot holds the fence (extended, or taken because none existed)
+    /// or, for a relay that takes no fence, that no other boot holds one.
     Confirmed,
     /// The catalog reported another boot's fence.
     Lost,
 }
 
 impl NodeFencePhase {
-    /// The only transition.  Nothing leaves `Fenced`: a later confirmation
-    /// (which the catalog never gives a fenced boot while the fence lives)
-    /// cannot make a relay that ended its sessions serve again.
+    /// The whole table.  A loss is believed from any source; only the
+    /// catalog's answer to this relay's own check ends it, and the catalog
+    /// gives that answer only when no other boot's fence exists.
     pub(crate) const fn on_event(self, event: NodeFenceEvent) -> Self {
         match (self, event) {
-            (Self::Held, NodeFenceEvent::Confirmed) => Self::Held,
-            (Self::Held, NodeFenceEvent::Lost) | (Self::Fenced, _) => Self::Fenced,
+            (Self::Held | Self::Fenced, NodeFenceEvent::Confirmed) => Self::Held,
+            (Self::Held | Self::Fenced, NodeFenceEvent::Lost) => Self::Fenced,
         }
     }
 
@@ -209,28 +237,67 @@ pub struct NodeFenceDiagnostics {
     /// Refreshes that failed or exceeded their deadline.  Each is retried on
     /// the next period and changes nothing else.
     pub refresh_failures: u64,
+    /// Times this relay left `Fenced`: the fence it was fenced by was gone.
+    pub recoveries: u64,
+}
+
+/// The fence's lifetime and check period.  Production uses
+/// [`NodeFenceTiming::PRODUCTION`]; tests shorten both.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NodeFenceTiming {
+    pub(crate) ttl: Duration,
+    pub(crate) refresh: Duration,
+}
+
+impl NodeFenceTiming {
+    pub(crate) const PRODUCTION: Self = Self {
+        ttl: NODE_FENCE_TTL,
+        refresh: NODE_FENCE_REFRESH,
+    };
 }
 
 /// This relay process's view of its node's boot fence.
 pub struct NodeFence {
     identity: RelayBeacon,
-    /// The encoded [`NodeFencePhase`].  Only ever moves to `Fenced`.
+    timing: NodeFenceTiming,
+    /// Whether this process took the fence at its start.  Only then does it
+    /// ever write the fence; otherwise its check is a read.
+    takes_fence: AtomicBool,
+    /// The encoded [`NodeFencePhase`].
     phase: AtomicU8,
     refreshes: AtomicU64,
     refresh_failures: AtomicU64,
+    recoveries: AtomicU64,
 }
 
 impl NodeFence {
     pub(crate) fn new(deployment_incarnation: &str, node_id: &str, boot_id: &str) -> Arc<Self> {
+        Self::with_timing(
+            deployment_incarnation,
+            node_id,
+            boot_id,
+            NodeFenceTiming::PRODUCTION,
+        )
+    }
+
+    pub(crate) fn with_timing(
+        deployment_incarnation: &str,
+        node_id: &str,
+        boot_id: &str,
+        timing: NodeFenceTiming,
+    ) -> Arc<Self> {
         Arc::new(Self {
             identity: RelayBeacon {
                 deployment_incarnation: deployment_incarnation.to_owned(),
                 node_id: node_id.to_owned(),
                 boot_id: boot_id.to_owned(),
             },
+            timing,
+            takes_fence: AtomicBool::new(false),
             phase: AtomicU8::new(NodeFencePhase::Held as u8),
             refreshes: AtomicU64::new(0),
             refresh_failures: AtomicU64::new(0),
+            recoveries: AtomicU64::new(0),
         })
     }
 
@@ -239,11 +306,17 @@ impl NodeFence {
         NodeFencePhase::decode(self.phase.load(Ordering::Acquire))
     }
 
-    /// Whether a newer process of this node holds the fence.  Final once
-    /// true.  Reads one atomic.
+    /// Whether another process of this node holds the fence, as far as this
+    /// relay knows.  Reads one atomic.
     #[must_use]
     pub fn is_fenced(&self) -> bool {
         self.phase() == NodeFencePhase::Fenced
+    }
+
+    /// Whether this process took the node's fence at its start.
+    #[must_use]
+    pub fn takes_fence(&self) -> bool {
+        self.takes_fence.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -252,22 +325,42 @@ impl NodeFence {
             phase: self.phase(),
             refreshes: self.refreshes.load(Ordering::Relaxed),
             refresh_failures: self.refresh_failures.load(Ordering::Relaxed),
+            recoveries: self.recoveries.load(Ordering::Relaxed),
         }
     }
 
-    /// Apply one observation; logs the single transition to `Fenced`.
+    /// Apply one observation; logs each change of phase once.
+    ///
+    /// A refusal that was already on its way when a check confirmed the
+    /// fence can land afterwards and fence the relay again; the next check
+    /// (one period) confirms again.  Fail closed in between.
     fn apply(&self, event: NodeFenceEvent, evidence: NodeFenceEvidence) {
-        let next = self.phase().on_event(event);
-        let previous = NodeFencePhase::decode(self.phase.fetch_max(next as u8, Ordering::AcqRel));
-        if previous == NodeFencePhase::Held && next == NodeFencePhase::Fenced {
-            tracing::error!(
+        let next = match event {
+            NodeFenceEvent::Confirmed => NodeFencePhase::Held,
+            NodeFenceEvent::Lost => NodeFencePhase::Fenced,
+        };
+        let previous = NodeFencePhase::decode(self.phase.swap(next as u8, Ordering::AcqRel));
+        debug_assert!(previous.on_event(event) == next);
+        match (previous, next) {
+            (NodeFencePhase::Held, NodeFencePhase::Fenced) => tracing::error!(
                 node_id = %self.identity.node_id,
                 boot_id = %self.identity.boot_id,
                 phase = "node_fenced",
                 evidence = evidence.label(),
-                "a newer relay process of this node holds the node boot fence; this process \
-                 ends its device sessions, is not ready and will not serve again"
-            );
+                "another relay process of this node holds the node boot fence; this process \
+                 ends its device sessions and is not ready while that fence exists"
+            ),
+            (NodeFencePhase::Fenced, NodeFencePhase::Held) => {
+                self.recoveries.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    node_id = %self.identity.node_id,
+                    boot_id = %self.identity.boot_id,
+                    phase = "node_fence_recovered",
+                    "the node boot fence that fenced this relay process is gone; this process \
+                     serves again"
+                );
+            }
+            _ => {}
         }
     }
 
@@ -286,6 +379,7 @@ impl NodeFence {
     }
 
     /// Take the node's fence for this boot before the relay serves anything.
+    /// The only write that replaces another boot's fence.
     ///
     /// Bounded: at most [`NODE_FENCE_ESTABLISH_ATTEMPTS`] attempts of
     /// [`NODE_FENCE_OPERATION_DEADLINE`] each, with a doubling wait from
@@ -294,18 +388,22 @@ impl NodeFence {
     ///
     /// # Errors
     /// [`NodeFenceNotEstablished`] when no attempt was acknowledged; the
-    /// relay then does not start.
+    /// relay then does not start.  An attempt that timed out may still
+    /// reach the catalog afterwards; the caller releases the fence
+    /// ([`Self::release`]) and what that misses lapses with its lifetime.
     pub(crate) async fn establish(
         &self,
         catalog: &SharedCatalog,
     ) -> Result<(), NodeFenceNotEstablished> {
+        // From the first attempt on a write may have landed.
+        self.takes_fence.store(true, Ordering::Release);
         let mut backoff = NODE_FENCE_ESTABLISH_BACKOFF;
         let mut attempts = 0;
         loop {
             attempts += 1;
             let cause = match tokio::time::timeout(
                 NODE_FENCE_OPERATION_DEADLINE,
-                catalog.establish_node_fence(&self.identity, NODE_FENCE_TTL),
+                catalog.establish_node_fence(&self.identity, self.timing.ttl),
             )
             .await
             {
@@ -321,17 +419,31 @@ impl NodeFence {
         }
     }
 
-    /// One bounded refresh.  A fenced relay refreshes nothing.
-    pub(crate) async fn refresh_once(&self, catalog: &SharedCatalog) {
-        if self.is_fenced() {
+    /// One bounded check.
+    ///
+    /// A relay that took the fence refreshes it: the catalog extends its own
+    /// fence, gives it an absent one, and reports another boot's without
+    /// writing.  That is the same call whether the relay is fenced or not,
+    /// and it is how a fenced relay finds the fence free again.
+    ///
+    /// A relay that took no fence never writes one: while it is fenced it
+    /// reads, and is confirmed once no other boot's fence exists.
+    pub(crate) async fn check_once(&self, catalog: &SharedCatalog) {
+        let takes_fence = self.takes_fence();
+        if !takes_fence && !self.is_fenced() {
             return;
         }
-        match tokio::time::timeout(
-            NODE_FENCE_OPERATION_DEADLINE,
-            catalog.refresh_node_fence(&self.identity, NODE_FENCE_TTL),
-        )
-        .await
-        {
+        let answer = tokio::time::timeout(NODE_FENCE_OPERATION_DEADLINE, async {
+            if takes_fence {
+                catalog
+                    .refresh_node_fence(&self.identity, self.timing.ttl)
+                    .await
+            } else {
+                catalog.read_node_fence(&self.identity).await
+            }
+        })
+        .await;
+        match answer {
             Ok(Ok(NodeFenceState::Held)) => {
                 self.refreshes.fetch_add(1, Ordering::Relaxed);
                 self.apply(NodeFenceEvent::Confirmed, NodeFenceEvidence::Refresh);
@@ -347,24 +459,52 @@ impl NodeFence {
         }
     }
 
-    /// Refresh every `period` until `cancel` fires or the relay is fenced.
-    pub(crate) fn spawn_refresh(
+    /// Delete this boot's fence, if it still names this boot, so a fenced
+    /// process of the node is free at its next check instead of after the
+    /// fence's lifetime.  Called when the relay has stopped and released
+    /// what it owned, and when its start failed after the fence was taken.
+    /// Bounded and best effort: a failure leaves the fence to lapse.  A
+    /// relay that took no fence deletes nothing.  Returns whether a fence
+    /// was deleted.
+    pub(crate) async fn release(&self, catalog: &SharedCatalog) -> bool {
+        if !self.takes_fence() {
+            return false;
+        }
+        let released = matches!(
+            tokio::time::timeout(
+                NODE_FENCE_OPERATION_DEADLINE,
+                catalog.clear_node_fence(&self.identity),
+            )
+            .await,
+            Ok(Ok(true))
+        );
+        tracing::debug!(
+            node_id = %self.identity.node_id,
+            boot_id = %self.identity.boot_id,
+            released,
+            phase = "node_fence_released",
+            "relay released its node boot fence"
+        );
+        released
+    }
+
+    /// Check every period until `cancel` fires, fenced or not.
+    pub(crate) fn spawn_checks(
         self: &Arc<Self>,
         catalog: SharedCatalog,
-        period: Duration,
         cancel: CancellationToken,
     ) {
         let fence = Arc::clone(self);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(period);
+            let mut ticker = tokio::time::interval(fence.timing.refresh);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // The fence was written a moment ago; the first refresh is due
-            // one period later.
+            // The fence was written a moment ago; the first check is due one
+            // period later.
             ticker.tick().await;
-            while !fence.is_fenced() {
+            loop {
                 tokio::select! {
                     () = cancel.cancelled() => break,
-                    _ = ticker.tick() => fence.refresh_once(&catalog).await,
+                    _ = ticker.tick() => fence.check_once(&catalog).await,
                 }
             }
         });

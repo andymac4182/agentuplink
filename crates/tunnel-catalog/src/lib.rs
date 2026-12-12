@@ -348,28 +348,41 @@ pub trait Catalog: Send + Sync {
     /// named boot may take over a live record of an earlier boot of the same
     /// node.  A record of another node is never affected.
     ///
-    /// A catalog without a fence accepts and does nothing: none of its owner
-    /// writes is ever refused as fenced, and none reclaims a live record.
+    /// Unconditional: the last process of a node to start holds the fence.
+    /// It is the only operation that replaces another boot's fence, and a
+    /// relay calls it once, at its own start.
+    ///
+    /// Required of every implementor, with no default: a wrapper that fell
+    /// back to "accepted, nothing written" would run a relay that believes
+    /// it holds a fence it never took.
     async fn establish_node_fence(
         &self,
-        _boot: &RelayBeacon,
-        _ttl: std::time::Duration,
-    ) -> Result<(), CatalogError> {
-        Ok(())
-    }
+        boot: &RelayBeacon,
+        ttl: std::time::Duration,
+    ) -> Result<(), CatalogError>;
 
-    /// Extend this boot's fence, or learn that a newer boot holds it.
+    /// Extend this boot's fence, take it when no fence exists, or learn that
+    /// another boot holds it -- in one step.
     ///
-    /// Never replaces another boot's fence.  A fence that lapsed (no boot of
-    /// the node reached the authority for its whole lifetime) is restored to
-    /// the caller, which is still [`NodeFenceState::Held`].
+    /// Never replaces another boot's fence.  A fence that is absent (it
+    /// lapsed, or its holder deleted it when it stopped) becomes the
+    /// caller's, which is [`NodeFenceState::Held`]: set-if-absent, so of
+    /// several callers that find it absent exactly one holds it afterwards.
     async fn refresh_node_fence(
         &self,
-        _boot: &RelayBeacon,
-        _ttl: std::time::Duration,
-    ) -> Result<NodeFenceState, CatalogError> {
-        Ok(NodeFenceState::Held)
-    }
+        boot: &RelayBeacon,
+        ttl: std::time::Duration,
+    ) -> Result<NodeFenceState, CatalogError>;
+
+    /// Read the fence and write nothing: [`NodeFenceState::Fenced`] when it
+    /// exists and names another boot, [`NodeFenceState::Held`] when it names
+    /// this boot or does not exist.
+    async fn read_node_fence(&self, boot: &RelayBeacon) -> Result<NodeFenceState, CatalogError>;
+
+    /// Delete the fence if it still names this exact boot.  `Ok(false)`
+    /// means another boot's fence, or none, was there; a successor's fence
+    /// is never deleted.
+    async fn clear_node_fence(&self, boot: &RelayBeacon) -> Result<bool, CatalogError>;
 }
 
 /// The `CatalogError::Conflict` detail of an owner write by a relay boot
@@ -1114,6 +1127,34 @@ mod tests {
             .refresh_relay_beacon(&boot("node-a", "boot-2"), beacon_ttl)
             .await
             .unwrap();
+        // Read and compare-and-delete, as in Redis.
+        assert_eq!(
+            catalog
+                .read_node_fence(&boot("node-a", "boot-1"))
+                .await
+                .unwrap(),
+            NodeFenceState::Fenced
+        );
+        assert_eq!(
+            catalog
+                .read_node_fence(&boot("node-a", "boot-2"))
+                .await
+                .unwrap(),
+            NodeFenceState::Held
+        );
+        assert!(
+            !catalog
+                .clear_node_fence(&boot("node-a", "boot-1"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            catalog
+                .refresh_node_fence(&boot("node-a", "boot-1"), ttl)
+                .await
+                .unwrap(),
+            NodeFenceState::Fenced
+        );
         let reclaimed = catalog
             .claim_owner(&claim("node-a", "boot-2", "s6"))
             .await
@@ -1255,5 +1296,57 @@ mod tests {
                 Err(CatalogError::InvalidInput(_))
             ));
         }
+    }
+
+    /// The memory catalog's read, set-if-absent refresh and compare-and-
+    /// delete match the Redis scripts (task row M6-C40; the Redis side is
+    /// `m6c40_an_absent_fence_has_exactly_one_taker_and_only_its_holder_deletes_it`).
+    #[tokio::test]
+    async fn memory_node_fence_release_and_take_match_the_redis_contract() {
+        let catalog = MemoryCatalog::new();
+        let ttl = std::time::Duration::from_secs(60);
+        let boot = |boot: &str| RelayBeacon {
+            deployment_incarnation: "inc-1".into(),
+            node_id: "node-a".into(),
+            boot_id: boot.into(),
+        };
+        assert_eq!(
+            catalog.read_node_fence(&boot("boot-1")).await.unwrap(),
+            NodeFenceState::Held
+        );
+        assert!(!catalog.clear_node_fence(&boot("boot-1")).await.unwrap());
+        // The read wrote nothing: another boot still takes the absent fence.
+        assert_eq!(
+            catalog
+                .refresh_node_fence(&boot("boot-2"), ttl)
+                .await
+                .unwrap(),
+            NodeFenceState::Held
+        );
+        assert_eq!(
+            catalog
+                .refresh_node_fence(&boot("boot-1"), ttl)
+                .await
+                .unwrap(),
+            NodeFenceState::Fenced
+        );
+        assert_eq!(
+            catalog.read_node_fence(&boot("boot-1")).await.unwrap(),
+            NodeFenceState::Fenced
+        );
+        assert!(!catalog.clear_node_fence(&boot("boot-1")).await.unwrap());
+        assert!(catalog.clear_node_fence(&boot("boot-2")).await.unwrap());
+        assert!(!catalog.clear_node_fence(&boot("boot-2")).await.unwrap());
+        assert_eq!(
+            catalog
+                .refresh_node_fence(&boot("boot-1"), ttl)
+                .await
+                .unwrap(),
+            NodeFenceState::Held
+        );
+        assert_eq!(
+            catalog.read_node_fence(&boot("boot-2")).await.unwrap(),
+            NodeFenceState::Fenced
+        );
     }
 }

@@ -21,8 +21,10 @@
 //!   operator mistake, or a predecessor that was not killed): the process
 //!   started last takes the device from the first one's live owner record at
 //!   once; the first one learns it is fenced, logs it, ends its session,
-//!   answers `/readyz` `503`, admits neither the device nor an echo again,
-//!   and never takes the device back.
+//!   answers `/readyz` `503`, admits neither the device nor an echo, and
+//!   never takes the device back while the second holds the fence; once the
+//!   second stops in order (within one check), or is killed (once its fence
+//!   has lapsed), the first serves the device again.
 //! * `m6c23_connect_started_before_its_relay_backs_off_until_the_relay_appears`
 //!   -- the client starts while nothing listens, backs off at least twice with
 //!   `TRANSPORT_ERROR`, and connects once `serve` starts.
@@ -130,6 +132,12 @@ const _: () = assert!(RESTART_IN_PLACE_BOUND.as_secs() * 3 <= OWNER_LEASE.as_sec
 const FENCED_NOTICE_BOUND: Duration = Duration::from_secs(15);
 const _: () = assert!(FENCED_NOTICE_BOUND.as_secs() < OWNER_LEASE.as_secs());
 
+/// Task row M6-C40.  Bound on a fenced relay serving again after the
+/// process that fenced it was killed: that process's fence lapses 60 s
+/// (`NODE_FENCE_TTL`) after its last refresh, the fenced relay checks every
+/// 5 s with a 2 s deadline, the client's backoff adds up to 1 s, and slack.
+const FENCE_LAPSE_BOUND: Duration = Duration::from_secs(80);
+
 /// The client's reconnect policy in these runs: small, so the gate is quick,
 /// and a cap well under the step deadline.
 const RECONNECT: &str = "\n[reconnect]\ninitial_delay_ms = 200\nmax_delay_ms = 1000\n";
@@ -191,20 +199,6 @@ fn set_key(document: &str, key: &str, value: &str) -> String {
         .collect();
     assert!(found, "the shipped example has no `{key}` line to replace");
     lines.join("\n") + "\n"
-}
-
-/// Drop the `key = ...` line of the shipped example.
-fn remove_key(document: &str, key: &str) -> String {
-    let prefix = format!("{key} = ");
-    let kept: Vec<&str> = document
-        .lines()
-        .filter(|line| !line.starts_with(&prefix))
-        .collect();
-    assert!(
-        kept.len() < document.lines().count(),
-        "the shipped example has no `{key}` line to remove"
-    );
-    kept.join("\n") + "\n"
 }
 
 fn toml_string(value: &Path) -> String {
@@ -686,10 +680,13 @@ impl Deployment {
         ] {
             relay_toml = set_key(&relay_toml, key, &value);
         }
-        // No configured boot identifier, as docs/operator.md directs: each
-        // process then has a fresh one, which is what lets a restarted relay
-        // take its earlier boot's owner records over (M6-C40).
-        relay_toml = remove_key(&relay_toml, "boot_id");
+        // The shipped example configures no boot identifier: each process
+        // has a fresh one, which is what lets a restarted relay take its
+        // earlier boot's owner records over (M6-C40).
+        assert!(
+            !relay_toml.lines().any(|line| line.starts_with("boot_id")),
+            "the shipped relay example sets a fixed boot_id"
+        );
         relay_toml = format!(
             "redis_tls_root_ca_path = {}\n{relay_toml}",
             toml_string(&server_ca)
@@ -1291,7 +1288,11 @@ impl Deployment {
 /// first process's live owner record at once; the first process learns it is
 /// fenced within `FENCED_NOTICE_BOUND`, says so in one payload-free log
 /// line, ends its device session, answers `/readyz` `503`, and from then on
-/// admits neither the device nor an echo -- and never takes the device back.
+/// admits neither the device nor an echo -- and never takes the device back
+/// while the second process holds the fence.  When the second process stops
+/// in order the first serves again within one check; when a second process
+/// is killed instead, the first serves again once the dead process's fence
+/// has lapsed.
 ///
 /// The device is reached by two `connect` processes holding the same
 /// credential, one for each relay: the first stands for the session the
@@ -1414,20 +1415,75 @@ async fn m6c40_a_second_relay_of_the_node_takes_the_device_and_the_first_fails_c
         .as_str()
         .unwrap_or("?")
         .to_owned();
-    second_client.stop();
-    drop(first_client);
+
+    // The second process stops in order.  It releases the device and gives
+    // the fence back, so the first process -- still running, still fenced --
+    // is the node's only process again: within one check it takes the free
+    // fence, is ready, and admits the device, which has been retrying it
+    // all along.
+    stop_relay(second_relay);
+    let stopped = Instant::now();
+    let readies = first_client.wait_for_within(
+        "the first relay serves again after the second stopped",
+        "ready",
+        2,
+        FENCED_NOTICE_BOUND,
+    );
+    let recovered_after_stop = readies[1].0.duration_since(stopped);
+    deployment
+        .echo("echo through the recovered first", &mut first_client)
+        .await;
+    assert_eq!(deployment.readyz(deployment.consumer).await, Ok(200));
+    wait_for_log_line(&mut first_log, "\"phase\":\"node_fence_recovered\"");
+
+    // A second process again, and this time it is killed: it releases
+    // nothing and its fence stays until it lapses.  The first process is
+    // fenced again and then serves again once the dead process's fence has
+    // lapsed.
+    let second_relay = deployment.serve_config("second relay again", "warn", None, &second.config);
+    second_client.wait_for_within(
+        "the restarted second relay takes the device",
+        "ready",
+        2,
+        RESTART_IN_PLACE_BOUND,
+    );
+    first_client.wait_for_within("the first is fenced again", "lost", 2, FENCED_NOTICE_BOUND);
     drop(second_relay);
+    let killed = Instant::now();
+    let readies = first_client.wait_for_within(
+        "the first relay serves again after the second was killed",
+        "ready",
+        3,
+        FENCE_LAPSE_BOUND,
+    );
+    let recovered_after_kill = readies[2].0.duration_since(killed);
+    assert!(
+        recovered_after_kill > OWNER_LEASE,
+        "the first relay served {recovered_after_kill:?} after the kill: before the dead \
+         process's owner lease could have lapsed"
+    );
+    deployment
+        .echo("echo through the first after the kill", &mut first_client)
+        .await;
+    assert_eq!(deployment.readyz(deployment.consumer).await, Ok(200));
+
+    drop(second_client);
+    first_client.stop();
     drop(first_relay);
     println!(
         "m6c40-node-fence ok label=fence nonce={} takeover_ms={} takeover_bound_ms={} \
          first_fenced_after_ms={} fenced_bound_ms={} evidence={evidence} lost_code={lost_code} \
-         first_readyz=503 second_readyz=200 fenced_echo_status={} refusal_codes={refusal_codes:?}",
+         first_readyz=503 second_readyz=200 fenced_echo_status={} refusal_codes={refusal_codes:?} \
+         recovered_after_graceful_stop_ms={} recovered_after_kill_ms={} fence_lapse_bound_ms={}",
         deployment.nonce,
         takeover.as_millis(),
         RESTART_IN_PLACE_BOUND.as_millis(),
         fenced_after.as_millis(),
         FENCED_NOTICE_BOUND.as_millis(),
         refused_echo.unwrap_or(0),
+        recovered_after_stop.as_millis(),
+        recovered_after_kill.as_millis(),
+        FENCE_LAPSE_BOUND.as_millis(),
     );
 }
 

@@ -232,7 +232,6 @@ values = {
     "consumer_tls_cert_chain": '"${S}/relay-chain.pem"',
     "consumer_tls_private_key": '"${S}/relay-key.pem"',
     "node_id": '"relay-m5-cua-demo"',
-    "boot_id": '"m5-cua-demo-boot-${NONCE}"',
     "deployment_incarnation": '"${NAMESPACE}"',
 }
 for key, value in values.items():

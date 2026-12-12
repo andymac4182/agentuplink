@@ -2206,8 +2206,8 @@ def check_docs(bundle: Path, doc: Path | None = None, runtime_doc: Path | None =
 #   CA (the guide says the rehearsal uses one CA for both), and the identity
 #   issuer is an RSA key from `openssl genpkey`, whose token this check signs
 #   with `openssl dgst`.  The relay configuration is the bundle's
-#   `examples/m1-relay.toml` with its placeholders filled in and its
-#   `boot_id` line deleted, as section 3.1 says to.
+#   `examples/m1-relay.toml` with its placeholders filled in (it sets no
+#   `boot_id`; the filter below is for a bundle from before that).
 # * Each `sh shape-only` command that writes Redis or serves is taken **from
 #   the guide**, in document order, and run with its `/etc/agent-tunnel/...`
 #   paths mapped to those files.  A path the map does not know is a red,

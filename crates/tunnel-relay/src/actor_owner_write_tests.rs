@@ -93,6 +93,37 @@ impl LostReplyCatalog {
 
 #[async_trait]
 impl Catalog for LostReplyCatalog {
+    /// The node boot fence (M6-C40) is the inner catalog's.
+    async fn establish_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+        ttl: std::time::Duration,
+    ) -> std::result::Result<(), tunnel_catalog::CatalogError> {
+        self.inner.establish_node_fence(boot, ttl).await
+    }
+
+    async fn refresh_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+        ttl: std::time::Duration,
+    ) -> std::result::Result<tunnel_catalog::NodeFenceState, tunnel_catalog::CatalogError> {
+        self.inner.refresh_node_fence(boot, ttl).await
+    }
+
+    async fn read_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+    ) -> std::result::Result<tunnel_catalog::NodeFenceState, tunnel_catalog::CatalogError> {
+        self.inner.read_node_fence(boot).await
+    }
+
+    async fn clear_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+    ) -> std::result::Result<bool, tunnel_catalog::CatalogError> {
+        self.inner.clear_node_fence(boot).await
+    }
+
     async fn resolve_device(
         &self,
         spki_fingerprint: &str,

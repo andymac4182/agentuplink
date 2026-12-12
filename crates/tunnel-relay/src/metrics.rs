@@ -548,7 +548,7 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         gauge(
             &mut out,
             "tunnel_relay_node_fenced",
-            "1 once a newer relay process of this node holds the node boot fence: this process has ended its sessions and is not ready again.",
+            "1 while another relay process of this node holds the node boot fence: this process has ended its sessions and is not ready.",
             u64::from(fence.phase == crate::node_fence::NodeFencePhase::Fenced),
         );
         counter(
@@ -562,6 +562,12 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
             "tunnel_relay_node_fence_refresh_failures_total",
             "Node boot fence refreshes that failed or exceeded their deadline.",
             fence.refresh_failures,
+        );
+        counter(
+            &mut out,
+            "tunnel_relay_node_fence_recoveries_total",
+            "Times this process served again after the fence that fenced it was gone.",
+            fence.recoveries,
         );
     }
 

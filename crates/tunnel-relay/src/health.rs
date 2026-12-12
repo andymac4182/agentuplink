@@ -7,8 +7,8 @@
 //! while liveness remains available. Every relay `serve` starts also follows
 //! its clock offset from Redis ([`crate::clock_offset`], M7-C175): an offset
 //! beyond the cluster clock-skew bound is not ready; and holds its node's boot
-//! fence ([`crate::node_fence`], M6-C40): a relay a newer process of its node
-//! has fenced is not ready again. Neither endpoint exposes membership
+//! fence ([`crate::node_fence`], M6-C40): a relay another process of its node
+//! has fenced is not ready while that fence exists. Neither endpoint exposes membership
 //! records, endpoints, pins, tenant identifiers, or backend error details, and
 //! neither reaches Redis while answering.
 
@@ -35,8 +35,8 @@ pub(crate) struct ReadinessChecks {
     pub(crate) authority: Option<Arc<AuthorityReadiness>>,
     /// The relay's clock offset from Redis (M7-C175).
     pub(crate) clock: Option<Arc<ClockOffsetHealth>>,
-    /// The node's boot fence (M6-C40): not ready, for good, once a newer
-    /// process of this node holds it.
+    /// The node's boot fence (M6-C40): not ready while another process of
+    /// this node holds it.
     pub(crate) node_fence: Option<Arc<crate::node_fence::NodeFence>>,
 }
 
