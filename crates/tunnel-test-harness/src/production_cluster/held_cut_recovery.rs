@@ -2113,8 +2113,8 @@ pub struct GracefulDepartureEvidence {
     /// The stopped relay owned the device's session before the stop.
     pub owned_before_stop: bool,
     /// Sampled while the published departure was held, inside the stopping
-    /// relay's `RunningRelay::shutdown` (its peer listener has already
-    /// stopped by then; see the NOT ASSERTED note below):
+    /// relay's `RunningRelay::shutdown`, between its marker and the stop of
+    /// its peer listener (E1-39):
     pub marker_present_at_barrier: bool,
     pub beacon_absent_at_barrier: bool,
     /// the authority held no owner record naming the departed relay (the
@@ -2150,12 +2150,11 @@ pub struct GracefulDepartureEvidence {
     pub readiness_samples_after_release_window: u64,
     /// runs of unready samples that began before the stop (must be 0),
     pub unready_before_stop: u64,
-    /// runs explained by the in-flight owner release: begun between the
-    /// stop request and one presence-read deadline (2 s) after the marker
-    /// was readable, and over within the window.  A survivor whose probe is
-    /// refused after the stopping relay closed its peer listener and before
-    /// it wrote its marker reads a live beacon and is unready until its
-    /// next pass (the known ordering gap, docs/cluster.md).  Reported.
+    /// runs begun between the stop request and one presence-read deadline
+    /// (2 s) after the marker was readable, and over within the window
+    /// (must be 0 since E1-39: the stopping relay answers its probes until
+    /// its marker is written, so no survivor reads a live beacon beside an
+    /// unanswered probe; before that order this was the known gap),
     pub unready_in_release_window: u64,
     /// every other run of unready samples (must be 0),
     pub unready_unexplained: u64,
@@ -2236,18 +2235,20 @@ impl GracefulDepartureEvidence {
 
 /// Reported, not asserted: how long the survivors took.  One refresh pass
 /// reads the marker, but only after its probe of the stopped relay has
-/// failed, and a probe that gets no refusal runs into its 5 s deadline.
+/// failed, and a probe that gets no refusal runs into its 5 s deadline (in
+/// this fixture every peer path is a UDP proxy that outlives its relay, so
+/// every such probe does).  The survivors are ready for all of that time.
 const DEPARTURE_EXCUSE_BOUND: Duration = Duration::from_millis(4_500);
 
-// NOT ASSERTED, and the reason this gate does not yet prove the order the
-// design asks for: `peer_connections_at_barrier`,
-// `survivor_probe_answered_at_barrier` and `excused_at_barrier` are measured
-// and printed only.  Measured on this tree they read 0, false and 1: the
-// relay actor's `close_all` cancels the relay's shared shutdown token before
-// it closes sessions and releases owners, and the private peer listener
-// stops on that token, so the peers lose the relay before the marker can be
-// written at the first point where it owns nothing.  The marker therefore
-// follows the listener close by the duration of `close_all`.
+// E1-39: the order is asserted.  At the barrier (marker stored, the relay
+// held before it stops its peer listener) the stopping relay must still
+// supervise its peers' connections, a survivor's fresh probe must be
+// answered, and no survivor may have excused it; across the whole stop no
+// survivor may be unready on any 5 ms sample.  Before E1-39 these read 0,
+// false and 1 on every run: the peer listener stopped with the relay's
+// shared shutdown token, which the actor's `close_all` cancels before it
+// closes sessions and releases owners, so the marker followed the listener
+// close by the duration of `close_all`.
 
 pub fn validate_graceful_departure_evidence(evidence: &GracefulDepartureEvidence) -> Result<()> {
     let checks = [
@@ -2267,6 +2268,18 @@ pub fn validate_graceful_departure_evidence(evidence: &GracefulDepartureEvidence
         (
             "nothing was owned when the marker was written",
             evidence.owner_absent_at_barrier,
+        ),
+        (
+            "E1-39: the stopping relay still supervised its peers' connections when its marker was readable",
+            evidence.peer_connections_at_barrier >= 1,
+        ),
+        (
+            "E1-39: a survivor's fresh probe was answered when the marker was readable",
+            evidence.survivor_probe_answered_at_barrier,
+        ),
+        (
+            "E1-39: no survivor had excused a relay that still answered",
+            evidence.excused_at_barrier == 0,
         ),
         (
             "every survivor excused it by its departure",
@@ -2306,8 +2319,8 @@ pub fn validate_graceful_departure_evidence(evidence: &GracefulDepartureEvidence
             evidence.unready_before_stop == 0,
         ),
         (
-            "no survivor was unready across a graceful stop outside its owner-release window",
-            evidence.unready_unexplained == 0,
+            "E1-39: no survivor was unready on any sample across the graceful stop",
+            evidence.unready_in_release_window == 0 && evidence.unready_unexplained == 0,
         ),
         (
             "a killed relay left the last relay unready while its beacon was present",
@@ -2350,11 +2363,12 @@ pub fn validate_graceful_departure_evidence(evidence: &GracefulDepartureEvidence
 /// How often a gate samples every survivor's readiness across a stop.
 const READINESS_SAMPLE_PERIOD: Duration = Duration::from_millis(5);
 
-/// How long after the departure marker is readable a survivor may still be
-/// unready: it was refused in the ordering gap, and needs one more refresh
-/// pass (the fixture's refresh period, then a probe that runs into its
-/// deadline, then the presence read) to read the marker.  Derived from the
-/// relay's own constants, plus one second.
+/// How long after the departure marker is readable a gate goes on sampling
+/// survivor readiness: one more refresh pass (the fixture's refresh period,
+/// then a probe that runs into its deadline, then the presence read), which
+/// is when every survivor has read the marker.  Derived from the relay's
+/// own constants, plus one second.  Before E1-39 a survivor refused in the
+/// ordering gap could be unready for this long; no run is allowed now.
 pub(super) const RELEASE_WINDOW_TAIL: Duration = Duration::from_secs(
     super::FIXTURE_PEER_REFRESH_INTERVAL.as_secs()
         + tunnel_relay::PEER_PROBE_TIMEOUT.as_secs()
@@ -2379,10 +2393,11 @@ pub(super) struct ReadinessAcrossStop {
     pub(super) samples_after_window: u64,
     /// Unready runs that began before the stop was requested.
     pub(super) unready_before_stop: u64,
-    /// Unready runs explained by the in-flight owner release (the known
-    /// ordering gap, docs/cluster.md): begun between the stop request and
-    /// one presence-read deadline after the marker was readable, and over
-    /// within [`RELEASE_WINDOW_TAIL`] of the marker.
+    /// Unready runs inside the release window: begun between the stop
+    /// request and one presence-read deadline after the marker was
+    /// readable, and over within [`RELEASE_WINDOW_TAIL`] of the marker.
+    /// Since E1-39 the gates allow none; the class is kept apart so a
+    /// failure says which side of the window it fell on.
     pub(super) unready_in_release_window: u64,
     /// Every other unready run.
     pub(super) unready_unexplained: u64,

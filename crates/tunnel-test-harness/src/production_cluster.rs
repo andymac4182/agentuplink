@@ -3604,6 +3604,11 @@ impl ProductionCluster {
         // survivor may be unready only inside the owner-release window: a
         // run that began between the stop request and one presence-read
         // deadline after that return, and was over within the window.
+        // Since E1-39 the order of the stop itself causes no such run (the
+        // departure gate allows none); this stop runs under consumer
+        // traffic, where a request dialled from a route cached before the
+        // stop can still mark the route once the peer listener has closed,
+        // so the window is kept here and a run inside it is reported.
         tokio::time::sleep_until(
             (owner_relay_stopped_at
                 + held_cut_recovery::RELEASE_WINDOW_TAIL

@@ -931,6 +931,11 @@ struct ReadinessShared {
     /// Latched when a change could not reach the owner (its runtime is
     /// gone).  A table that can no longer be withdrawn must not read ready.
     owner_lost: AtomicBool,
+    /// Latched by an ordered stop (task row E1-39): the listener is
+    /// `Draining`, so this relay is unready and admits no public work, but
+    /// it goes on answering its peers' probes for as long as the listener
+    /// itself serves.  See [`PeerReadiness::begin_ordered_stop`].
+    stopping_in_order: AtomicBool,
 }
 
 impl fmt::Debug for ReadinessShared {
@@ -940,6 +945,7 @@ impl fmt::Debug for ReadinessShared {
             .field("listener", &decode_listener(self.listener.load(SeqCst)))
             .field("owner_started", &self.owner.get().is_some())
             .field("owner_lost", &self.owner_lost.load(SeqCst))
+            .field("stopping_in_order", &self.stopping_in_order.load(SeqCst))
             .finish_non_exhaustive()
     }
 }
@@ -1004,6 +1010,7 @@ impl PeerReadiness {
                 withdrawals: Arc::new(WithdrawalCounters::default()),
                 owner: OnceLock::new(),
                 owner_lost: AtomicBool::new(false),
+                stopping_in_order: AtomicBool::new(false),
             }),
         })
     }
@@ -1124,6 +1131,29 @@ impl PeerReadiness {
         self.shared
             .listener
             .store(encode_listener(listener), SeqCst);
+    }
+
+    /// Begin an ordered stop of this relay (task row E1-39): the listener
+    /// is `Draining` from here on, exactly as [`Self::set_listener_state`]
+    /// makes it, so this relay reads unready and admits no public work; and
+    /// an authenticated peer's probe is still answered until the private
+    /// listener itself stops.
+    ///
+    /// A relay that stops in order keeps its private listener serving until
+    /// its ownership release has completed and its departure marker is
+    /// written.  A probe refused in that interval would reach the prober
+    /// with this relay's beacon still present, which is the evidence of a
+    /// running relay that cannot be reached: the prober would be unready
+    /// until its next pass.  Answering says only what is true, that this
+    /// process is alive and reachable; it grants nothing, and every request
+    /// forwarded here is still judged by the owner checks of its own route.
+    ///
+    /// One-way, synchronous and usable from any path: two atomic stores.
+    /// A planned listener drain and a dropped relay do not call it and
+    /// refuse probes as before.
+    pub fn begin_ordered_stop(&self) {
+        self.shared.stopping_in_order.store(true, SeqCst);
+        self.set_listener_state(PeerListenerState::Draining);
     }
 
     /// Record the currently available bounded peer capacity.  Zero is valid
@@ -1488,7 +1518,11 @@ impl PeerReadiness {
     #[must_use]
     pub fn accepts_probe(&self, node_id: &str, spki_sha256: &str) -> bool {
         self.admission_sample().is_some_and(|(listener, table)| {
-            listener == PeerListenerState::Bound
+            // E1-39: a relay stopping in order is `Draining` and still
+            // answers; see [`Self::begin_ordered_stop`].
+            (listener == PeerListenerState::Bound
+                || (listener == PeerListenerState::Draining
+                    && self.shared.stopping_in_order.load(SeqCst)))
                 && table.routes_known
                 && table.routes.values().any(|route| {
                     route.target.node_id() == node_id
@@ -2228,6 +2262,39 @@ mod tests {
                 .expect("fresh probe")
         );
         assert!(readiness.is_ready());
+    }
+
+    /// Task row E1-39: a relay stopping in order is unready, exactly as a
+    /// draining one is, and still answers an approved peer's probe; a plain
+    /// drain (a planned listener drain, a dropped relay) refuses probes as
+    /// before.  Trust is unchanged by either: an unapproved key is refused,
+    /// and a trust withdrawal still closes probe admission.
+    #[tokio::test]
+    async fn e1_39_an_ordered_stop_is_unready_and_still_answers_approved_probes() {
+        let (draining, _) = ready_with_one_route(true).await;
+        draining.set_listener_state(PeerListenerState::Draining);
+        assert!(!draining.is_ready());
+        assert!(
+            !draining.accepts_probe("relay-a", "aa"),
+            "a plain drain answered a probe"
+        );
+
+        let (stopping, _) = ready_with_one_route(true).await;
+        assert!(stopping.is_ready(), "control: ready before the stop");
+        stopping.begin_ordered_stop();
+        assert_eq!(stopping.snapshot().listener, PeerListenerState::Draining);
+        assert!(!stopping.is_ready(), "a stopping relay stayed ready");
+        assert!(
+            stopping.accepts_probe("relay-a", "aa"),
+            "a relay stopping in order refused an approved peer's probe"
+        );
+        assert!(!stopping.accepts_probe("relay-a", "unapproved"));
+        assert!(!stopping.accepts_probe("relay-b", "aa"));
+        stopping.withdraw_trust().await;
+        assert!(
+            !stopping.accepts_probe("relay-a", "aa"),
+            "an ordered stop answered a probe after its trust was withdrawn"
+        );
     }
 
     /// Task row M6-C278 item 13: the combined trust withdrawal is one step.

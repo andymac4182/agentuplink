@@ -26,8 +26,8 @@ use tunnel_transport::{
 use crate::{
     MembershipReadiness, MembershipRuntime, MembershipRuntimeConfig, MembershipRuntimeError,
     MembershipUnreadyReason, MembershipVersionStateIdentity, MembershipVersionStateStore,
-    PeerListenerConfig, PeerListenerState, PeerReadiness, PeerRouteTarget, PeerRuntime,
-    RelayBeaconTiming, RelayLiveness, RelayOptions, RunningRelay, ServeConfig,
+    PeerListenerConfig, PeerReadiness, PeerRouteTarget, PeerRuntime, RelayBeaconTiming,
+    RelayLiveness, RelayOptions, RunningRelay, ServeConfig,
     membership_runtime::PeerInvalidationCallback,
     peer_rekey::{PeerRekey, PeerRekeyConfig},
     redis_connection::{self, RedisConnectionError, RedisConnectionStage, RedisTlsMaterialPaths},
@@ -82,8 +82,10 @@ impl ClusterRelay {
         self.shutdown.clone()
     }
 
-    /// Drain and stop: the peer listener stops admitting, every task is
-    /// cancelled and joined, and device ownership leases are released.
+    /// Drain and stop: the relay is unready, device ownership leases are
+    /// released, the departure is announced, the peer listener stops, and
+    /// every task is cancelled and joined (`RunningRelay::shutdown` has the
+    /// order).
     ///
     /// # Errors
     /// The first failure among the relay, the peer readiness task and the
@@ -102,7 +104,9 @@ impl ClusterRelay {
             beacon_task,
             beacon_guard,
         } = self;
-        peer_runtime.set_peer_listener_state(PeerListenerState::Draining);
+        // Unready from here; a peer's probe is still answered until the
+        // peer listener stops, after the departure marker (E1-39).
+        peer_runtime.begin_ordered_stop();
         // The shared token is NOT cancelled before `running.shutdown()`
         // (E1-33): cancelling first raced the actor into `close_all` ahead
         // of the explicit shutdown request.  `RunningRelay::shutdown`
@@ -119,13 +123,12 @@ impl ClusterRelay {
         let membership_result = membership_handle.shutdown().await;
         // The relay has drained and its ownership release has run.
         // `RunningRelay::shutdown` announced the departure (marker written,
-        // beacon deleted) when that release was complete (E1-33).  The
-        // peer listener had already stopped by then: the actor's
-        // `close_all` cancels the shared token before it releases owners
-        // (docs/cluster.md, known gap).  Stop the beacon writer and delete
-        // the beacon here for the cases where it was not announced (best
-        // effort, this exact boot only): peers then excuse the stop after
-        // the absence confirmations, without waiting out the beacon lifetime.
+        // beacon deleted) when that release was complete (E1-33), and
+        // stopped the peer listener only after that (E1-39).  Stop the
+        // beacon writer and delete the beacon here for the cases where it
+        // was not announced (best effort, this exact boot only): peers then
+        // excuse the stop after the absence confirmations, without waiting
+        // out the beacon lifetime.
         drop(beacon_guard);
         let _ = beacon_task.await;
         let _ = liveness.clear().await;

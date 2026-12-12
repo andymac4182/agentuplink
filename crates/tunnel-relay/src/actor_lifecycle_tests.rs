@@ -438,6 +438,7 @@ async fn dropping_running_relay_stops_actor_and_maintenance_sender() {
         peer_runtime: None,
         peer_diagnostics: None,
         peer_planned_cancel: None,
+        peer_stop: None,
         readiness: crate::health::ReadinessChecks::default(),
         consumer_addr: "127.0.0.1:0".parse().expect("consumer address"),
         device_addr: "127.0.0.1:0".parse().expect("device address"),
@@ -512,6 +513,7 @@ async fn shutdown_joins_siblings_after_first_listener_error() {
         peer_runtime: None,
         peer_diagnostics: None,
         peer_planned_cancel: None,
+        peer_stop: None,
         readiness: crate::health::ReadinessChecks::default(),
         consumer_addr: "127.0.0.1:0".parse().expect("consumer address"),
         device_addr: "127.0.0.1:0".parse().expect("device address"),
@@ -1614,6 +1616,7 @@ async fn e1_33_shutdown_stops_accepting_before_the_actor_is_asked() {
         peer_runtime: None,
         peer_diagnostics: None,
         peer_planned_cancel: None,
+        peer_stop: None,
         readiness: crate::health::ReadinessChecks::default(),
         consumer_addr: "127.0.0.1:0".parse().expect("consumer address"),
         device_addr: "127.0.0.1:0".parse().expect("device address"),
@@ -2270,3 +2273,6 @@ async fn a_candidate_failed_report_is_ignored_when_late_and_fatal_when_unnegotia
         let _ = handle.shutdown().await;
     }
 }
+
+#[path = "actor_shutdown_order_tests.rs"]
+mod shutdown_order_tests;

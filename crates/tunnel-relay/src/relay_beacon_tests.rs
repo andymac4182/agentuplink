@@ -40,6 +40,12 @@ pub(crate) struct SwitchableBeacons {
     inner: MemoryCatalog,
     reads: AtomicU8,
     writes: AtomicU8,
+    /// Departure publications begun, counted before any fault applies.
+    departure_attempts: tokio::sync::watch::Sender<u64>,
+    /// The hold of [`Self::hold_next_departure`]: armed, reached, released.
+    departure_hold: std::sync::atomic::AtomicBool,
+    departure_held: tokio::sync::watch::Sender<bool>,
+    departure_released: tokio::sync::watch::Sender<bool>,
 }
 
 impl SwitchableBeacons {
@@ -48,7 +54,45 @@ impl SwitchableBeacons {
             inner: MemoryCatalog::default(),
             reads: AtomicU8::new(BeaconFault::None as u8),
             writes: AtomicU8::new(BeaconFault::None as u8),
+            departure_attempts: tokio::sync::watch::Sender::new(0),
+            departure_hold: std::sync::atomic::AtomicBool::new(false),
+            departure_held: tokio::sync::watch::Sender::new(false),
+            departure_released: tokio::sync::watch::Sender::new(false),
         })
+    }
+
+    /// Resolves once a departure publication has begun (whatever becomes
+    /// of it).
+    pub(crate) async fn departure_attempted(&self) {
+        let mut attempts = self.departure_attempts.subscribe();
+        let _ = attempts.wait_for(|attempts| *attempts > 0).await;
+    }
+
+    /// Hold the next departure publication after the marker is stored and
+    /// before the publication returns to the stopping relay, until
+    /// [`Self::release_departure`].  The publisher bounds the whole call by
+    /// its operation deadline, so a hold must be released well inside it.
+    pub(crate) fn hold_next_departure(&self) {
+        self.departure_hold.store(true, AtomicOrdering::Release);
+    }
+
+    /// Resolves once a held publication has stored its marker.
+    pub(crate) async fn departure_held(&self) {
+        let mut held = self.departure_held.subscribe();
+        let _ = held.wait_for(|held| *held).await;
+    }
+
+    pub(crate) fn release_departure(&self) {
+        self.departure_released.send_replace(true);
+    }
+
+    /// The boot named by `node_id`'s stored departure marker, if any.
+    pub(crate) async fn departed(&self, node_id: &str) -> Option<String> {
+        self.inner
+            .read_relay_presence(TEST_INCARNATION, node_id)
+            .await
+            .expect("stored presence")
+            .departed
     }
 
     pub(crate) fn set_reads(&self, fault: BeaconFault) {
@@ -143,8 +187,16 @@ impl Catalog for SwitchableBeacons {
         beacon: &RelayBeacon,
         ttl: Duration,
     ) -> Result<(), CatalogError> {
+        self.departure_attempts
+            .send_modify(|attempts| *attempts += 1);
         Self::fault(&self.writes).await?;
-        self.inner.publish_relay_departure(beacon, ttl).await
+        self.inner.publish_relay_departure(beacon, ttl).await?;
+        if self.departure_hold.swap(false, AtomicOrdering::AcqRel) {
+            let mut released = self.departure_released.subscribe();
+            self.departure_held.send_replace(true);
+            let _ = released.wait_for(|released| *released).await;
+        }
+        Ok(())
     }
 
     async fn clear_relay_departure(

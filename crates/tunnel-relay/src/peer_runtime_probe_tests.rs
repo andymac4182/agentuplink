@@ -38,9 +38,9 @@ use crate::{
     routing::{OwnerRouter, RelayIdentity},
 };
 
-const SOURCE_NODE: &str = "probe-source";
+pub(crate) const SOURCE_NODE: &str = "probe-source";
 const SOURCE_BOOT: &str = "probe-source-boot";
-const DESTINATION_NODE: &str = "probe-destination";
+pub(crate) const DESTINATION_NODE: &str = "probe-destination";
 const DESTINATION_BOOT: &str = "probe-destination-boot";
 
 #[derive(Clone, Copy)]
@@ -289,6 +289,158 @@ impl FixturePki {
     }
 }
 
+/// Both ends of one authenticated peer route over real mTLS/HTTP/3, before
+/// anything serves the destination's endpoint: [`H3Fixture`] serves it with
+/// its probe handler, and the E1-39 shutdown-order tests hand it to a real
+/// relay.
+pub(crate) struct PeerRouteParts {
+    pub(crate) server_endpoint: quinn::Endpoint,
+    /// The destination's approved pin set: the source's certificate.
+    pub(crate) server_pins: ApprovedPeerPins,
+    pub(crate) limits: PeerTransportLimits,
+    pub(crate) client_runtime: Arc<PeerRuntime>,
+    pub(crate) server_runtime: Arc<PeerRuntime>,
+    pub(crate) client_readiness: Arc<PeerReadiness>,
+    pub(crate) server_readiness: Arc<PeerReadiness>,
+    client_provider: ReadyProvider,
+    server_provider: ReadyProvider,
+    server_route: PeerRouteTarget,
+    /// The source's route to the destination.
+    pub(crate) target: PeerRouteTarget,
+}
+
+pub(crate) async fn peer_route_parts(
+    max_streams_per_connection: usize,
+    stream_timeout: Duration,
+    idle_timeout: Duration,
+) -> PeerRouteParts {
+    let pki = FixturePki::new();
+    let source_leaf = pki.issue_peer(SOURCE_NODE);
+    let destination_leaf = pki.issue_peer(DESTINATION_NODE);
+    let source_chain = pki.chain(&source_leaf);
+    let destination_chain = pki.chain(&destination_leaf);
+    let source_pin = spki_sha256_from_der(&source_leaf.der)
+        .expect("source SPKI")
+        .to_hex();
+    let destination_pin = spki_sha256_from_der(&destination_leaf.der)
+        .expect("destination SPKI")
+        .to_hex();
+
+    let server_config = load_peer_server_config_from_pem(
+        destination_chain.as_bytes(),
+        destination_leaf.private_key_pem.as_bytes(),
+        pki.ca_pem.as_bytes(),
+    )
+    .expect("probe server TLS");
+    let server_endpoint =
+        quinn::Endpoint::server(server_config, SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("probe server endpoint");
+    let destination_address = server_endpoint.local_addr().expect("destination address");
+
+    let mut client_endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("probe client endpoint");
+    let source_address = client_endpoint.local_addr().expect("source address");
+    let client_config = load_peer_client_config_from_pem(
+        source_chain.as_bytes(),
+        source_leaf.private_key_pem.as_bytes(),
+        pki.ca_pem.as_bytes(),
+    )
+    .expect("probe client TLS");
+    client_endpoint.set_default_client_config(client_config);
+
+    let mut server_client_endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("server runtime client endpoint");
+    let server_client_config = load_peer_client_config_from_pem(
+        destination_chain.as_bytes(),
+        destination_leaf.private_key_pem.as_bytes(),
+        pki.ca_pem.as_bytes(),
+    )
+    .expect("server runtime client TLS");
+    server_client_endpoint.set_default_client_config(server_client_config);
+
+    let limits = PeerTransportLimits {
+        max_streams_per_connection,
+        stream_timeout,
+        idle_timeout,
+        drain_timeout: Duration::from_secs(1),
+        ..PeerTransportLimits::default()
+    };
+
+    let client_readiness = readiness(PeerRouteTarget::for_test(
+        DESTINATION_NODE,
+        destination_address.to_string(),
+        "localhost",
+        vec![destination_pin.clone()],
+    ))
+    .await;
+    let server_route = PeerRouteTarget::for_test(
+        SOURCE_NODE,
+        source_address.to_string(),
+        "localhost",
+        vec![source_pin.clone()],
+    );
+    let server_readiness = readiness(server_route.clone()).await;
+    let client_provider = ReadyProvider::default();
+    let server_provider = ReadyProvider::default();
+    let client_bindings: Arc<dyn PeerBindingProvider> = Arc::new(client_provider.clone());
+    let server_bindings: Arc<dyn PeerBindingProvider> = Arc::new(server_provider.clone());
+    let client_router = owner_router(SOURCE_NODE, SOURCE_BOOT);
+    let server_router = owner_router(DESTINATION_NODE, DESTINATION_BOOT);
+    let client = PeerClient::new(
+        client_endpoint,
+        ApprovedPeerPins::new([
+            spki_sha256_from_der(&destination_leaf.der).expect("destination pin")
+        ])
+        .expect("client pins"),
+        limits.clone(),
+    )
+    .expect("peer client");
+    let server_client = PeerClient::new(
+        server_client_endpoint,
+        ApprovedPeerPins::new([spki_sha256_from_der(&source_leaf.der).expect("source pin")])
+            .expect("server runtime pins"),
+        limits.clone(),
+    )
+    .expect("server runtime client");
+    let client_runtime = Arc::new(PeerRuntime::new_with_readiness(
+        client,
+        client_router,
+        client_bindings,
+        SOURCE_NODE,
+        SOURCE_BOOT,
+        Arc::clone(&client_readiness),
+    ));
+    let server_runtime = Arc::new(PeerRuntime::new_with_readiness(
+        server_client,
+        server_router,
+        server_bindings,
+        DESTINATION_NODE,
+        DESTINATION_BOOT,
+        Arc::clone(&server_readiness),
+    ));
+    PeerRouteParts {
+        server_endpoint,
+        server_pins: ApprovedPeerPins::new([
+            spki_sha256_from_der(&source_leaf.der).expect("source server pin")
+        ])
+        .expect("server pins"),
+        limits,
+        client_runtime,
+        server_runtime,
+        client_readiness,
+        server_readiness,
+        client_provider,
+        server_provider,
+        server_route,
+        target: PeerRouteTarget::for_test(
+            DESTINATION_NODE,
+            destination_address.to_string(),
+            "localhost",
+            vec![destination_pin],
+        ),
+    }
+}
+
 struct H3Fixture {
     client_runtime: Arc<PeerRuntime>,
     server_runtime: Arc<PeerRuntime>,
@@ -354,111 +506,19 @@ impl H3Fixture {
         idle_timeout: Duration,
         handler_override: Option<Arc<dyn PeerRequestHandler>>,
     ) -> Self {
-        let pki = FixturePki::new();
-        let source_leaf = pki.issue_peer(SOURCE_NODE);
-        let destination_leaf = pki.issue_peer(DESTINATION_NODE);
-        let source_chain = pki.chain(&source_leaf);
-        let destination_chain = pki.chain(&destination_leaf);
-        let source_pin = spki_sha256_from_der(&source_leaf.der)
-            .expect("source SPKI")
-            .to_hex();
-        let destination_pin = spki_sha256_from_der(&destination_leaf.der)
-            .expect("destination SPKI")
-            .to_hex();
-
-        let server_config = load_peer_server_config_from_pem(
-            destination_chain.as_bytes(),
-            destination_leaf.private_key_pem.as_bytes(),
-            pki.ca_pem.as_bytes(),
-        )
-        .expect("probe server TLS");
-        let server_endpoint =
-            quinn::Endpoint::server(server_config, SocketAddr::from(([127, 0, 0, 1], 0)))
-                .expect("probe server endpoint");
-        let destination_address = server_endpoint.local_addr().expect("destination address");
-
-        let mut client_endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .expect("probe client endpoint");
-        let source_address = client_endpoint.local_addr().expect("source address");
-        let client_config = load_peer_client_config_from_pem(
-            source_chain.as_bytes(),
-            source_leaf.private_key_pem.as_bytes(),
-            pki.ca_pem.as_bytes(),
-        )
-        .expect("probe client TLS");
-        client_endpoint.set_default_client_config(client_config);
-
-        let mut server_client_endpoint =
-            quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
-                .expect("server runtime client endpoint");
-        let server_client_config = load_peer_client_config_from_pem(
-            destination_chain.as_bytes(),
-            destination_leaf.private_key_pem.as_bytes(),
-            pki.ca_pem.as_bytes(),
-        )
-        .expect("server runtime client TLS");
-        server_client_endpoint.set_default_client_config(server_client_config);
-
-        let limits = PeerTransportLimits {
-            max_streams_per_connection,
-            stream_timeout,
-            idle_timeout,
-            drain_timeout: Duration::from_secs(1),
-            ..PeerTransportLimits::default()
-        };
-
-        let client_readiness = readiness(PeerRouteTarget::for_test(
-            DESTINATION_NODE,
-            destination_address.to_string(),
-            "localhost",
-            vec![destination_pin.clone()],
-        ))
-        .await;
-        let server_route = PeerRouteTarget::for_test(
-            SOURCE_NODE,
-            source_address.to_string(),
-            "localhost",
-            vec![source_pin.clone()],
-        );
-        let server_readiness = readiness(server_route.clone()).await;
-        let client_provider = ReadyProvider::default();
-        let server_provider = ReadyProvider::default();
-        let client_bindings: Arc<dyn PeerBindingProvider> = Arc::new(client_provider.clone());
-        let server_bindings: Arc<dyn PeerBindingProvider> = Arc::new(server_provider.clone());
-        let client_router = owner_router(SOURCE_NODE, SOURCE_BOOT);
-        let server_router = owner_router(DESTINATION_NODE, DESTINATION_BOOT);
-        let client = PeerClient::new(
-            client_endpoint,
-            ApprovedPeerPins::new([
-                spki_sha256_from_der(&destination_leaf.der).expect("destination pin")
-            ])
-            .expect("client pins"),
-            limits.clone(),
-        )
-        .expect("peer client");
-        let server_client = PeerClient::new(
-            server_client_endpoint,
-            ApprovedPeerPins::new([spki_sha256_from_der(&source_leaf.der).expect("source pin")])
-                .expect("server runtime pins"),
-            limits.clone(),
-        )
-        .expect("server runtime client");
-        let client_runtime = Arc::new(PeerRuntime::new_with_readiness(
-            client,
-            client_router,
-            client_bindings,
-            SOURCE_NODE,
-            SOURCE_BOOT,
-            Arc::clone(&client_readiness),
-        ));
-        let server_runtime = Arc::new(PeerRuntime::new_with_readiness(
-            server_client,
-            server_router,
-            server_bindings,
-            DESTINATION_NODE,
-            DESTINATION_BOOT,
-            Arc::clone(&server_readiness),
-        ));
+        let PeerRouteParts {
+            server_endpoint,
+            server_pins,
+            limits,
+            client_runtime,
+            server_runtime,
+            client_readiness,
+            server_readiness,
+            client_provider,
+            server_provider,
+            server_route,
+            target,
+        } = peer_route_parts(max_streams_per_connection, stream_timeout, idle_timeout).await;
         let mode = Arc::new(AtomicU8::new(mode as u8));
         let customer_started = Arc::new(tokio::sync::Notify::new());
         let release_customer = Arc::new(tokio::sync::Notify::new());
@@ -481,10 +541,7 @@ impl H3Fixture {
         };
         let server = PeerServer::new(
             server_endpoint,
-            ApprovedPeerPins::new([
-                spki_sha256_from_der(&source_leaf.der).expect("source server pin")
-            ])
-            .expect("server pins"),
+            server_pins,
             limits,
             PeerRuntime::server_policy(),
             handler,
@@ -500,12 +557,7 @@ impl H3Fixture {
             client_provider,
             server_provider,
             server_route,
-            target: PeerRouteTarget::for_test(
-                DESTINATION_NODE,
-                destination_address.to_string(),
-                "localhost",
-                vec![destination_pin],
-            ),
+            target,
             mode,
             customer_started,
             release_customer,
