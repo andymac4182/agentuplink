@@ -205,6 +205,9 @@ pub(crate) struct MetricsInput<'a> {
     pub(crate) authority: Option<AuthorityMetrics>,
     /// `None` on a relay without the clock-offset check (a library relay).
     pub(crate) clock: Option<ClockOffsetMetrics>,
+    /// `None` on a relay that does not take its node's boot fence (a
+    /// library relay); task row M6-C40.
+    pub(crate) node_fence: Option<crate::node_fence::NodeFenceDiagnostics>,
     /// The signed-membership readiness of a cluster relay (task row M0-03);
     /// `None` on a relay without membership.
     pub(crate) membership: Option<crate::MembershipReadiness>,
@@ -541,6 +544,27 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         );
     }
 
+    if let Some(fence) = &input.node_fence {
+        gauge(
+            &mut out,
+            "tunnel_relay_node_fenced",
+            "1 once a newer relay process of this node holds the node boot fence: this process has ended its sessions and is not ready again.",
+            u64::from(fence.phase == crate::node_fence::NodeFencePhase::Fenced),
+        );
+        counter(
+            &mut out,
+            "tunnel_relay_node_fence_refreshes_total",
+            "Node boot fence refreshes the authority answered as still held.",
+            fence.refreshes,
+        );
+        counter(
+            &mut out,
+            "tunnel_relay_node_fence_refresh_failures_total",
+            "Node boot fence refreshes that failed or exceeded their deadline.",
+            fence.refresh_failures,
+        );
+    }
+
     if let Some(routes) = &input.peer_routes {
         gauge(
             &mut out,
@@ -841,6 +865,11 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         ready,
         authority,
         clock,
+        node_fence: state
+            .checks
+            .node_fence
+            .as_ref()
+            .map(|fence| fence.diagnostics()),
         membership,
         snapshot: &snapshot,
         consumer_refusals: consumer_refusals(),

@@ -978,7 +978,9 @@ For one relay, **delete that line** rather than choosing a value. A `boot_id`
 must be fresh for every process ([cluster.md](cluster.md)), so a fixed value
 written into a configuration file is reused on every restart. Without the line,
 `serve` generates a fresh one each time it starts (measured: `check-serve-config`
-and `serve` both accept a configuration without it; M6-C61).
+and `serve` both accept a configuration without it; M6-C61). A fixed value
+also turns off the recovery below after a crash: a restarted relay takes its
+dead predecessor's devices over only when its `boot_id` differs (M6-C40).
 
 Then start it. **Shape-only:** this command needs your provisioned files and a
 provisioned Redis namespace (section 2.3). `scripts/m6-provisioning-verify.sh`
@@ -1081,11 +1083,23 @@ the session. The local three-relay CLI gate measures old-owner release within
 with its retry delay capped at one second. Full candidate acceptance remains
 tracked under M6-C68.
 
-Two limits, both measured (runtime.md has the detail). **After a relay
-crash**, the relay's claim on the device outlives it in Redis for up to the
-owner lease (30 s by default), and reconnects are refused `OWNER_BUSY` until
-it lapses: a device reconnected about 30 s after a SIGKILLed relay was back,
-and in under a second after one stopped with SIGTERM (M6-C40). **A refusal after TLS** -- a revoked or
+Two limits (runtime.md has the detail). **After a relay crash**, the relay's
+claim on the device outlives it in Redis for up to the owner lease (30 s by
+default). **A restart in place recovers at once** (M6-C40): the restarted
+relay, with the same `node_id` and a fresh `boot_id`, takes its dead
+predecessor's devices over as they reconnect, so a device is back at its next
+attempt after the relay is listening, as after an orderly stop (measured:
+172 to 290 ms in five runs with the gate's 1 s backoff ceiling; the gate
+bounds it at 10 s and requires that no reconnect was refused `OWNER_BUSY`;
+before this the device waited out the lease, about 30 s). **A relay that
+stays dead still costs its lease:** until it lapses the device is refused
+`OWNER_BUSY` by every other relay, because a dead relay cannot be told from
+an unreachable one any sooner. The same mechanism means **only one process
+may run with a given `node_id`**: start a second one and it takes the
+devices, while the first logs `phase="node_fenced"` once, ends its sessions,
+answers `/readyz` `503` and refuses everything until you stop it; it does not
+exit, and it never takes the devices back ([cluster.md](cluster.md), "Node
+boot fence"). **A refusal after TLS** -- a revoked or
 inactive catalog credential, a `device_id` that does not match the
 certificate, a protocol version the relay does not speak -- looks to the
 client like a relay that dropped the connection, and is retried (M6-C38).
@@ -1628,7 +1642,8 @@ of `connect`'s waits only by unit tests.
 1. Stop the service (`systemctl stop`, or `launchctl bootout`). Stopping a
    relay ends the device sessions it owns; the devices back off and
    reconnect by themselves when it returns (measured: under a second after
-   an orderly restart, about 30 s after a crash; M6-C40). In-flight operations on those sessions end with them,
+   an orderly restart, and at the first reconnect attempt after a crashed
+   relay is started again; M6-C40). In-flight operations on those sessions end with them,
    and a mutation's outcome can be unknown ([protocol.md](protocol.md)).
 2. Replace the installed binaries from one bundle: keep `tunnel-client` and
    `tunnel-deadman` together on device hosts, replace `tunnel-relay` on relay
@@ -1647,8 +1662,13 @@ Redis namespace, or a client and a relay from different bundles -- nothing
 versions the catalog records, and the only version check is the protocol
 major, which a relay refuses at HELLO without a reason the client can read,
 so a mismatched client retries it (M6-C38); and a downgrade. A relay that
-dies instead of stopping holds its devices' owner records until their lease
-lapses (up to 30 s), so stop relays with SIGTERM, not SIGKILL.
+dies instead of stopping leaves its devices' owner records behind. **A
+restart in place recovers at once:** the restarted relay takes them over
+(M6-C40, section 3.1; this needs the new relay to be from a bundle with the
+node boot fence, and no fixed `boot_id`). **A relay that stays dead still
+costs its lease** (up to 30 s) before another relay can serve its devices.
+SIGTERM remains the right way to stop a relay: it drains and releases, where
+a kill ends in-flight work with an unknown outcome.
 
 **Backup and restore.** Only the Redis catalog holds durable state. Back it up
 with your Redis tooling, using the durability settings in
@@ -1811,7 +1831,11 @@ the clock offset from Redis (M7-C175, section 3.2): the signed gauge
 `clock_offset_milliseconds` (this relay's clock minus Redis `TIME`, absent
 before the first measurement; the only sample that can be negative),
 `clock_offset_ready`, `clock_offset_measurements_total` and
-`clock_offset_measurement_failures_total`; on a relay with `[cluster]`,
+`clock_offset_measurement_failures_total`; and the node boot fence (M6-C40,
+section 3.1): the gauge `node_fenced` (`1` once a newer process with this
+relay's `node_id` has started: this process ended its sessions and is not
+ready again; alert on it and stop the process),
+`node_fence_refreshes_total` and `node_fence_refresh_failures_total`; on a relay with `[cluster]`,
 `membership_readiness{state}` (M0-03): one sample per fixed signed-membership
 state -- `starting`, `ready`, `unknown_authority`, `checkpoint_expired`,
 `catalog_unavailable`, `membership_rejected`, `missing_local_membership`,

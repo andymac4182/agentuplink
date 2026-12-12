@@ -10,9 +10,19 @@
 //! * `m6c23_connect_reconnects_after_the_relay_is_killed_and_after_it_is_stopped`
 //!   -- a ready session, one echo; the relay is **SIGKILLed**, stays down long
 //!   enough for the client to back off at least twice, and is restarted: the
-//!   client must reconnect to a new session and serve an echo again. Then the
+//!   client must reconnect to a new session and serve an echo again, within
+//!   `RESTART_IN_PLACE_BOUND` of the restart and so well inside the dead
+//!   process's owner lease (task row M6-C40: the restarted relay holds its
+//!   node's boot fence and takes its earlier boot's owner record over). Then the
 //!   relay is stopped **in order (SIGTERM)** and restarted, and the same must
 //!   hold. Finally the client is stopped with SIGTERM and must exit `0`.
+//! * `m6c40_a_second_relay_of_the_node_takes_the_device_and_the_first_fails_closed`
+//!   -- task row M6-C40, two live processes sharing one `node_id` (an
+//!   operator mistake, or a predecessor that was not killed): the process
+//!   started last takes the device from the first one's live owner record at
+//!   once; the first one learns it is fenced, logs it, ends its session,
+//!   answers `/readyz` `503`, admits neither the device nor an echo again,
+//!   and never takes the device back.
 //! * `m6c23_connect_started_before_its_relay_backs_off_until_the_relay_appears`
 //!   -- the client starts while nothing listens, backs off at least twice with
 //!   `TRANSPORT_ERROR`, and connects once `serve` starts.
@@ -99,10 +109,26 @@ const AUDIENCE: &str = "agent-tunnel";
 const CANARY: &str = "m1-device-a-synthetic";
 const STEP_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Bound on the reconnect after the relay was SIGKILLed: its owner record
-/// outlives it in Redis until the lease lapses, and the client is refused
-/// `OWNER_BUSY` until then (measured; see docs/runtime.md).
-const STALE_OWNER_DEADLINE: Duration = Duration::from_secs(150);
+/// The owner lease these relays run with: the default, which the example
+/// configuration does not override.
+const OWNER_LEASE: Duration = Duration::from_secs(30);
+
+/// Task row M6-C40.  Bound on the reconnect after a SIGKILLed relay is
+/// restarted in place, measured from the restarted relay's `listening` line:
+/// the client's largest backoff step in these runs (1 s), one connect, and
+/// scheduling slack.  Before the node boot fence the dead process's owner
+/// record refused the client `OWNER_BUSY` until its lease lapsed, 21-24 s
+/// after the restart in this test.  A third of the lease, so a run that
+/// waited the lease out cannot pass.
+const RESTART_IN_PLACE_BOUND: Duration = Duration::from_secs(10);
+const _: () = assert!(RESTART_IN_PLACE_BOUND.as_secs() * 3 <= OWNER_LEASE.as_secs());
+
+/// Task row M6-C40.  Bound on a running relay noticing that a newer process
+/// of its node holds the fence and failing closed: its fence refresh period
+/// (5 s; a lease renewal, due every third of the lease, can tell it sooner),
+/// the refresh's own deadline (2 s), two maintenance ticks, and slack.
+const FENCED_NOTICE_BOUND: Duration = Duration::from_secs(15);
+const _: () = assert!(FENCED_NOTICE_BOUND.as_secs() < OWNER_LEASE.as_secs());
 
 /// The client's reconnect policy in these runs: small, so the gate is quick,
 /// and a cap well under the step deadline.
@@ -165,6 +191,20 @@ fn set_key(document: &str, key: &str, value: &str) -> String {
         .collect();
     assert!(found, "the shipped example has no `{key}` line to replace");
     lines.join("\n") + "\n"
+}
+
+/// Drop the `key = ...` line of the shipped example.
+fn remove_key(document: &str, key: &str) -> String {
+    let prefix = format!("{key} = ");
+    let kept: Vec<&str> = document
+        .lines()
+        .filter(|line| !line.starts_with(&prefix))
+        .collect();
+    assert!(
+        kept.len() < document.lines().count(),
+        "the shipped example has no `{key}` line to remove"
+    );
+    kept.join("\n") + "\n"
 }
 
 fn toml_string(value: &Path) -> String {
@@ -387,6 +427,36 @@ async fn consumer_post(
     token: &str,
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), String> {
+    consumer_request(
+        hyper::Method::POST,
+        consumer,
+        server_ca_pem,
+        path,
+        Some(token),
+        body,
+    )
+    .await
+}
+
+/// The status of an unauthenticated `GET path` on a relay's public listener.
+async fn consumer_get_status(
+    consumer: SocketAddr,
+    server_ca_pem: &str,
+    path: &str,
+) -> Result<u16, String> {
+    consumer_request(hyper::Method::GET, consumer, server_ca_pem, path, None, &[])
+        .await
+        .map(|(status, _)| status)
+}
+
+async fn consumer_request(
+    method: hyper::Method,
+    consumer: SocketAddr,
+    server_ca_pem: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), String> {
     let mut roots = rustls::RootCertStore::empty();
     for certificate in tunnel_transport::pem::certs(&mut server_ca_pem.as_bytes()) {
         roots
@@ -414,9 +484,14 @@ async fn consumer_post(
         .await
         .map_err(|error| format!("consumer HTTP: {error}"))?;
     tokio::spawn(connection);
-    let request = hyper::Request::post(path)
-        .header("host", consumer.to_string())
-        .header("authorization", format!("Bearer {token}"))
+    let mut request = hyper::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", consumer.to_string());
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let request = request
         .header("content-type", "application/octet-stream")
         .body(Full::new(bytes::Bytes::copy_from_slice(body)))
         .map_err(|error| error.to_string())?;
@@ -607,11 +682,14 @@ impl Deployment {
             ("device_tls_client_ca", toml_string(&device_ca)),
             ("consumer_tls_cert_chain", toml_string(&server_chain)),
             ("consumer_tls_private_key", toml_string(&server_key)),
-            ("boot_id", format!("\"m6c23-boot-{nonce}\"")),
             ("deployment_incarnation", format!("\"{incarnation}\"")),
         ] {
             relay_toml = set_key(&relay_toml, key, &value);
         }
+        // No configured boot identifier, as docs/operator.md directs: each
+        // process then has a fresh one, which is what lets a restarted relay
+        // take its earlier boot's owner records over (M6-C40).
+        relay_toml = remove_key(&relay_toml, "boot_id");
         relay_toml = format!(
             "redis_tls_root_ca_path = {}\n{relay_toml}",
             toml_string(&server_ca)
@@ -677,10 +755,20 @@ impl Deployment {
         level: &str,
         keep: Option<std::sync::mpsc::Sender<String>>,
     ) -> Running {
+        self.serve_config(name, level, keep, &self.relay_config)
+    }
+
+    fn serve_config(
+        &self,
+        name: &str,
+        level: &str,
+        keep: Option<std::sync::mpsc::Sender<String>>,
+        config: &Path,
+    ) -> Running {
         let mut relay = Running(
             Command::new(&self.relay_bin)
                 .args(["serve", "--config"])
-                .arg(&self.relay_config)
+                .arg(config)
                 .env("RUST_LOG", level)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -724,13 +812,19 @@ impl Deployment {
     /// One echo through the relay to the device, retried until the step
     /// deadline; returns only on the device's canary followed by the bytes.
     async fn echo(&self, step_name: &str, client: &mut Client) {
+        self.echo_at(self.consumer, step_name, client).await;
+    }
+
+    /// [`Deployment::echo`] through the relay whose consumer listener is
+    /// `consumer`.
+    async fn echo_at(&self, consumer: SocketAddr, step_name: &str, client: &mut Client) {
         let token = access_token(&self.issuer_key, &self.subject);
         let payload = format!("m6c23-{step_name}-{}", self.nonce);
         let deadline = Instant::now() + STEP_DEADLINE;
         let expected = format!("{CANARY}{payload}");
         loop {
             let attempt = consumer_post(
-                self.consumer,
+                consumer,
                 &self.server_ca_pem,
                 &self.echo_path,
                 &token,
@@ -1051,17 +1145,31 @@ async fn m6c23_connect_reconnects_after_the_relay_is_killed_and_after_it_is_stop
     let down = wait_for_backoffs_since(&mut client, "relay down after SIGKILL", killed, 2);
     let relay = deployment.serve("serve 2");
     let restarted = Instant::now();
+    // M6-C40: the dead process's owner record is still live (its lease has
+    // most of its 30 s left), and the restarted relay takes it over.
     let reconnected = client.wait_for_within(
         "reconnect after SIGKILL",
         "reconnected",
         1,
-        STALE_OWNER_DEADLINE,
+        RESTART_IN_PLACE_BOUND,
     );
     let readies = client.wait_for("session 2", "ready", 2);
     let second = session_id(&readies[1].1);
     assert_ne!(second, first, "a new session, not the old one");
     assert_eq!(session_id(&reconnected[0].1), second);
     let kill_reconnect = reconnected[0].0.duration_since(restarted);
+    assert!(
+        kill_reconnect < RESTART_IN_PLACE_BOUND,
+        "the reconnect took {kill_reconnect:?} after the restart; bound {RESTART_IN_PLACE_BOUND:?}"
+    );
+    // Nothing refused the device while the relay was back: every refusal in
+    // this step is the relay being away.
+    let busy = client
+        .states("backoff")
+        .iter()
+        .filter(|(at, event)| *at >= killed && event["result"]["code"] == "OWNER_BUSY")
+        .count();
+    assert_eq!(busy, 0, "refused OWNER_BUSY: {}", client.context());
     deployment.echo("echo 2", &mut client).await;
 
     // 2. The relay is stopped in order, as a service manager would.
@@ -1093,11 +1201,233 @@ async fn m6c23_connect_reconnects_after_the_relay_is_killed_and_after_it_is_stop
     println!(
         "m6c23-reconnect ok label=restart nonce={} sessions=3 backoffs={backoffs} \
          down_backoffs_after_kill={} reconnect_after_kill_restart_ms={} \
+         restart_in_place_bound_ms={} owner_busy_after_kill=0 \
          reconnect_after_orderly_restart_ms={} causes={causes:?}",
         deployment.nonce,
         down.len(),
         kill_reconnect.as_millis(),
+        RESTART_IN_PLACE_BOUND.as_millis(),
         stop_reconnect.as_millis()
+    );
+}
+
+/// Copy a directory of regular files and directories, keeping file modes
+/// (the client refuses a private key readable by others).
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("create directory copy");
+    fs::set_permissions(
+        to,
+        fs::metadata(from).expect("directory mode").permissions(),
+    )
+    .expect("copy directory mode");
+    for entry in fs::read_dir(from).expect("read directory") {
+        let entry = entry.expect("directory entry");
+        let target = to.join(entry.file_name());
+        let kind = entry.file_type().expect("entry type");
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else if kind.is_file() {
+            // `fs::copy` keeps the permission bits.
+            fs::copy(entry.path(), &target).expect("copy file");
+        }
+    }
+}
+
+/// A second relay process of the same node: the same configuration and so
+/// the same `node_id`, catalog and incarnation, on listeners of its own.
+struct SecondRelay {
+    config: PathBuf,
+    consumer: SocketAddr,
+    /// A device profile that reaches this process.
+    profile: PathBuf,
+}
+
+impl Deployment {
+    fn second_relay(&self) -> SecondRelay {
+        let consumer = free_port();
+        let device_listener = free_port();
+        let mut relay_toml = fs::read_to_string(&self.relay_config).expect("read relay config");
+        for (key, value) in [
+            ("consumer_bind", format!("\"{consumer}\"")),
+            ("device_bind", format!("\"{device_listener}\"")),
+        ] {
+            relay_toml = set_key(&relay_toml, key, &value);
+        }
+        let config = self.relay_config.with_file_name("relay-second.toml");
+        fs::write(&config, relay_toml).expect("second relay config");
+        // A copy of the whole device directory: `connect` takes a supervisor
+        // lock beside the client key, so a second process on the same
+        // directory would be refused before it reached any relay.
+        let device_dir = self.client_config.parent().expect("device directory");
+        let second_dir = device_dir.with_file_name("device-second");
+        copy_tree(device_dir, &second_dir);
+        let profile = second_dir.join(self.client_config.file_name().expect("profile name"));
+        fs::write(
+            &profile,
+            set_key(
+                &fs::read_to_string(&self.client_config).expect("read profile"),
+                "relay_url",
+                &format!(
+                    "\"wss://127.0.0.1:{}/v1/tunnel/control\"",
+                    device_listener.port()
+                ),
+            ),
+        )
+        .expect("second profile");
+        SecondRelay {
+            config,
+            consumer,
+            profile,
+        }
+    }
+
+    async fn readyz(&self, consumer: SocketAddr) -> Result<u16, String> {
+        consumer_get_status(consumer, &self.server_ca_pem, "/readyz").await
+    }
+}
+
+/// Task row M6-C40: two live relay processes with one `node_id`.  The last
+/// to start holds the node's boot fence.  It takes the device from the
+/// first process's live owner record at once; the first process learns it is
+/// fenced within `FENCED_NOTICE_BOUND`, says so in one payload-free log
+/// line, ends its device session, answers `/readyz` `503`, and from then on
+/// admits neither the device nor an echo -- and never takes the device back.
+///
+/// The device is reached by two `connect` processes holding the same
+/// credential, one for each relay: the first stands for the session the
+/// fenced process still holds, the second for the device arriving at the
+/// process that replaced it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-reconnect-verify.sh"]
+async fn m6c40_a_second_relay_of_the_node_takes_the_device_and_the_first_fails_closed() {
+    let deployment = Deployment::provision("fence").await;
+    let (first_relay, mut first_log) = deployment.serve_logged("first relay");
+    let mut first_client = deployment.connect();
+    let first_session = session_id(&first_client.wait_for("first session", "ready", 1)[0].1);
+    deployment
+        .echo("echo through the first", &mut first_client)
+        .await;
+    assert_eq!(deployment.readyz(deployment.consumer).await, Ok(200));
+
+    // The second process of the node starts; the first is alive and holds
+    // the device's owner record, renewed moments ago.
+    let second = deployment.second_relay();
+    let second_relay = deployment.serve_config("second relay", "warn", None, &second.config);
+    let second_started = Instant::now();
+    let mut second_client = deployment.connect_with(&second.profile);
+    let ready = second_client.wait_for_within(
+        "the second relay takes the device",
+        "ready",
+        1,
+        RESTART_IN_PLACE_BOUND,
+    );
+    let takeover = ready[0].0.duration_since(second_started);
+    let second_session = session_id(&ready[0].1);
+    assert_ne!(second_session, first_session);
+    deployment
+        .echo_at(
+            second.consumer,
+            "echo through the second",
+            &mut second_client,
+        )
+        .await;
+
+    // The first process fails closed: one log line, no session, not ready.
+    let fenced_line = wait_for_log_line(&mut first_log, "\"phase\":\"node_fenced\"");
+    let fenced_fields: Value = serde_json::from_str(&fenced_line).expect("JSON log line");
+    let fenced_fields = &fenced_fields["fields"];
+    assert_eq!(fenced_fields["node_id"], "relay-m1-local", "{fenced_line}");
+    assert!(fenced_fields["boot_id"].is_string(), "{fenced_line}");
+    let evidence = fenced_fields["evidence"]
+        .as_str()
+        .expect("evidence label")
+        .to_owned();
+    let lost =
+        first_client.wait_for_within("the first ends its session", "lost", 1, FENCED_NOTICE_BOUND);
+    let fenced_after = lost[0].0.duration_since(second_started);
+    assert_eq!(lost[0].1["result"]["session_id"], first_session.as_str());
+    let deadline = Instant::now() + FENCED_NOTICE_BOUND;
+    loop {
+        let status = deployment.readyz(deployment.consumer).await;
+        if status == Ok(503) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fenced relay's /readyz answered {status:?}, not 503"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // It refuses the device for good: the first client keeps backing off
+    // against it and never has a second session, and it serves no echo.
+    let refused_since = Instant::now();
+    let refusals = wait_for_backoffs_since(
+        &mut first_client,
+        "the fenced relay refuses the device",
+        refused_since,
+        3,
+    );
+    assert_eq!(
+        first_client.states("ready").len(),
+        1,
+        "the fenced relay admitted the device again: {}",
+        first_client.context()
+    );
+    let token = access_token(&deployment.issuer_key, &deployment.subject);
+    let refused_echo = consumer_post(
+        deployment.consumer,
+        &deployment.server_ca_pem,
+        &deployment.echo_path,
+        &token,
+        b"m6c40-fenced",
+    )
+    .await
+    .map(|(status, _)| status);
+    assert!(
+        matches!(refused_echo, Ok(status) if status != 200),
+        "the fenced relay served an echo: {refused_echo:?}"
+    );
+
+    // The second process is untouched: same session, ready, still serving.
+    assert_eq!(deployment.readyz(second.consumer).await, Ok(200));
+    deployment
+        .echo_at(
+            second.consumer,
+            "echo through the second again",
+            &mut second_client,
+        )
+        .await;
+    assert_eq!(second_client.states("ready").len(), 1);
+    assert_eq!(
+        second_client.states("lost").len(),
+        0,
+        "{}",
+        second_client.context()
+    );
+
+    let refusal_codes: Vec<String> = refusals
+        .iter()
+        .map(|event| event["result"]["code"].as_str().unwrap_or("?").to_owned())
+        .collect();
+    let lost_code = lost[0].1["result"]["code"]
+        .as_str()
+        .unwrap_or("?")
+        .to_owned();
+    second_client.stop();
+    drop(first_client);
+    drop(second_relay);
+    drop(first_relay);
+    println!(
+        "m6c40-node-fence ok label=fence nonce={} takeover_ms={} takeover_bound_ms={} \
+         first_fenced_after_ms={} fenced_bound_ms={} evidence={evidence} lost_code={lost_code} \
+         first_readyz=503 second_readyz=200 fenced_echo_status={} refusal_codes={refusal_codes:?}",
+        deployment.nonce,
+        takeover.as_millis(),
+        RESTART_IN_PLACE_BOUND.as_millis(),
+        fenced_after.as_millis(),
+        FENCED_NOTICE_BOUND.as_millis(),
+        refused_echo.unwrap_or(0),
     );
 }
 

@@ -311,6 +311,7 @@ async fn readyz_is_not_ready_beyond_the_skew_bound() {
         crate::health::ReadinessChecks {
             authority: None,
             clock: Some(Arc::clone(&state)),
+            node_fence: None,
         },
     );
     assert_eq!(readyz_status(&app).await.0, 200);
@@ -339,6 +340,7 @@ async fn the_readiness_handle_follows_readyz_through_a_clock_fault() {
     let checks = crate::health::ReadinessChecks {
         authority: None,
         clock: Some(Arc::clone(&state)),
+        node_fence: None,
     };
     let app: axum::Router = crate::health::router(None, checks.clone());
     let handle = crate::RelayReadiness::new(None, checks);

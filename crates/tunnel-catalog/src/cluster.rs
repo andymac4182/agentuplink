@@ -103,6 +103,18 @@ pub(crate) fn validate_relay_beacon(
     Ok(())
 }
 
+/// Validate one node-fence write (task row M6-C40).
+pub(crate) fn validate_node_fence(
+    boot: &crate::RelayBeacon,
+    ttl: std::time::Duration,
+) -> Result<(), CatalogError> {
+    validate_relay_beacon_identity(boot)?;
+    if !(crate::MIN_NODE_FENCE_TTL..=crate::MAX_NODE_FENCE_TTL).contains(&ttl) {
+        return Err(CatalogError::InvalidInput("node fence lifetime"));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_relay_beacon_identity(
     beacon: &crate::RelayBeacon,
 ) -> Result<(), CatalogError> {

@@ -8,7 +8,12 @@
 #    directory, so the gate never runs a stale client.
 # 2. Runs `crates/tunnel-relay/tests/m6_reconnect_process.rs`: a relay
 #    SIGKILLed and restarted, then stopped with SIGTERM and restarted, under a
-#    running `connect` that must reconnect and serve an echo each time; and a
+#    running `connect` that must reconnect and serve an echo each time -- after
+#    the SIGKILL inside a bound a third of the owner lease, with no OWNER_BUSY
+#    refusal (M6-C40, the node boot fence); and (M6-C40) a second relay process
+#    of the same node, which must take the device at once while the first
+#    fails closed: logged, session ended, /readyz 503, device and echo refused;
+#    and a
 #    `connect` started before its relay, which must back off until `serve`
 #    appears; a device certificate not yet valid (clock skew), which must be
 #    retried until it is; an expired one, which must exit 3 at once; and a
@@ -57,7 +62,7 @@ echo "m6-reconnect-verify: reconnect gates" >&2
 cargo test -p tunnel-relay --test m6_reconnect_process --locked -- --ignored --nocapture --test-threads=1 \
   > "$scratch/reconnect.log" 2>&1 || { cat "$scratch/reconnect.log" >&2; exit 1; }
 cat "$scratch/reconnect.log"
-for needle in "test result: ok. 9 passed" "m6c23-reconnect ok label=restart nonce=" \
+for needle in "test result: ok. 10 passed" "m6c23-reconnect ok label=restart nonce=" "owner_busy_after_kill=0" "m6c40-node-fence ok label=fence nonce=" \
   "m6c23-reconnect ok label=late-relay nonce=" "m6c23-reconnect ok label=not-yet-valid nonce=" \
   "m6c23-reconnect ok label=expired nonce=" "relay_tls_refusal_logged=true" "m6c23-reconnect ok label=identity nonce=" "relay_refusal_logged=true" "m6c38-protocol ok nonce=" "m6c23-reconnect ok label=issuer nonce=" \
   "m6c68-liveness ok label=cut-path nonce=" "m6c105-held-ack ok label=held-ack nonce=" \

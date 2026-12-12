@@ -37,11 +37,12 @@ pub use types::{
     AttachmentTicketIssueRequest, AttachmentTicketLocator, AuthenticatedConsumer, CatalogFixture,
     ConsumedAttachmentTicket, CredentialId, CredentialRecord, DeviceId, DeviceIdentity,
     DeviceListFilter, DeviceSummary, FixtureDevice, GrantConstraints, GrantRevision, GrantSnapshot,
-    GrantSpec, MAX_ATTACHMENT_TICKETS_PER_DEVICE, MAX_RELAY_BEACON_TTL,
-    MAX_SIGNED_MEMBERSHIP_BYTES, MAX_SIGNED_MEMBERSHIP_RECORDS, MIN_RELAY_BEACON_TTL,
-    MembershipRecord, MembershipRole, OwnerClaim, OwnerClaimRequest, OwnerToken, PermissionSet,
-    PrincipalIdentity, RelayBeacon, RelayPresence, ServiceId, ServiceRecord, ServiceSpec,
-    SignedMembershipRecord, TenantId, TenantRecord, UserId, UserRecord,
+    GrantSpec, MAX_ATTACHMENT_TICKETS_PER_DEVICE, MAX_NODE_FENCE_TTL, MAX_RELAY_BEACON_TTL,
+    MAX_SIGNED_MEMBERSHIP_BYTES, MAX_SIGNED_MEMBERSHIP_RECORDS, MIN_NODE_FENCE_TTL,
+    MIN_RELAY_BEACON_TTL, MembershipRecord, MembershipRole, NodeFenceState, OwnerClaim,
+    OwnerClaimRequest, OwnerToken, PermissionSet, PrincipalIdentity, RelayBeacon, RelayPresence,
+    ServiceId, ServiceRecord, ServiceSpec, SignedMembershipRecord, TenantId, TenantRecord, UserId,
+    UserRecord,
 };
 
 use async_trait::async_trait;
@@ -332,7 +333,48 @@ pub trait Catalog: Send + Sync {
             departed: None,
         })
     }
+
+    /// Take this node's boot fence for `boot` (task row M6-C40): in one
+    /// step, make `boot.boot_id` the only boot of `boot.node_id` that may
+    /// write an owner record in `boot.deployment_incarnation`, whatever boot
+    /// held the fence before.  A relay process calls this exactly once, at
+    /// startup, before it can claim anything; the last process to start
+    /// holds the fence.
+    ///
+    /// The fence is ephemeral, incarnation-scoped coordination state with a
+    /// lifetime of `ttl`, extended by [`Self::refresh_node_fence`].  While it
+    /// names another boot, `claim_owner`, `renew_owner` and `release_owner`
+    /// by this node are refused with [`NODE_FENCED`], and a claim by the
+    /// named boot may take over a live record of an earlier boot of the same
+    /// node.  A record of another node is never affected.
+    ///
+    /// A catalog without a fence accepts and does nothing: none of its owner
+    /// writes is ever refused as fenced, and none reclaims a live record.
+    async fn establish_node_fence(
+        &self,
+        _boot: &RelayBeacon,
+        _ttl: std::time::Duration,
+    ) -> Result<(), CatalogError> {
+        Ok(())
+    }
+
+    /// Extend this boot's fence, or learn that a newer boot holds it.
+    ///
+    /// Never replaces another boot's fence.  A fence that lapsed (no boot of
+    /// the node reached the authority for its whole lifetime) is restored to
+    /// the caller, which is still [`NodeFenceState::Held`].
+    async fn refresh_node_fence(
+        &self,
+        _boot: &RelayBeacon,
+        _ttl: std::time::Duration,
+    ) -> Result<NodeFenceState, CatalogError> {
+        Ok(NodeFenceState::Held)
+    }
 }
+
+/// The `CatalogError::Conflict` detail of an owner write by a relay boot
+/// whose node fence names a newer boot (task row M6-C40).
+pub const NODE_FENCED: &str = "relay node fence is held by a newer boot";
 
 /// The `CatalogError::Conflict` detail of a beacon refresh by a boot that
 /// has already announced its departure.
@@ -972,6 +1014,157 @@ mod tests {
                 )
                 .await
                 .is_err()
+        );
+    }
+
+    /// M6-C40 parity with the Redis catalog (`m6c40_*` in
+    /// `tests/redis_cluster.rs`): who may reclaim, what a fenced boot is
+    /// refused, and that a fenced boot's refresh never retakes the fence.
+    #[tokio::test]
+    async fn memory_node_fence_matches_the_redis_contract() {
+        let records = fixture();
+        let catalog = MemoryCatalog::new();
+        catalog.seed_fixture(&records).await.unwrap();
+        let device = &records.devices[0];
+        let boot = |node: &str, boot: &str| RelayBeacon {
+            deployment_incarnation: "inc-1".into(),
+            node_id: node.into(),
+            boot_id: boot.into(),
+        };
+        let claim = |node: &str, boot: &str, session: &str| OwnerClaimRequest {
+            deployment_incarnation: "inc-1".into(),
+            tenant_id: device.tenant_id,
+            device_id: device.device_id,
+            node_id: node.into(),
+            boot_id: boot.into(),
+            session_id: session.into(),
+            lease_expires_at: Utc::now() + Duration::seconds(10),
+        };
+        let ttl = std::time::Duration::from_secs(60);
+        let fenced = |error: &CatalogError| error.is_node_fenced();
+
+        let first = catalog
+            .claim_owner(&claim("node-a", "boot-1", "s1"))
+            .await
+            .unwrap();
+        // No fence: a later boot waits.
+        assert!(matches!(
+            catalog.claim_owner(&claim("node-a", "boot-2", "s2")).await,
+            Err(CatalogError::OwnerBusy)
+        ));
+        // Another node holding its own fence: never.
+        catalog
+            .establish_node_fence(&boot("node-b", "boot-9"), ttl)
+            .await
+            .unwrap();
+        assert!(matches!(
+            catalog.claim_owner(&claim("node-b", "boot-9", "s3")).await,
+            Err(CatalogError::OwnerBusy)
+        ));
+        // The record's own boot under another session: busy.
+        catalog
+            .establish_node_fence(&boot("node-a", "boot-1"), ttl)
+            .await
+            .unwrap();
+        assert!(matches!(
+            catalog.claim_owner(&claim("node-a", "boot-1", "s4")).await,
+            Err(CatalogError::OwnerBusy)
+        ));
+        // The fence holder reclaims; the fenced boot writes nothing.
+        catalog
+            .establish_node_fence(&boot("node-a", "boot-2"), ttl)
+            .await
+            .unwrap();
+        assert!(fenced(
+            &catalog
+                .renew_owner(&first.token, Utc::now() + Duration::seconds(10))
+                .await
+                .unwrap_err()
+        ));
+        assert!(fenced(
+            &catalog.release_owner(&first.token).await.unwrap_err()
+        ));
+        assert!(fenced(
+            &catalog
+                .claim_owner(&claim("node-a", "boot-1", "s5"))
+                .await
+                .unwrap_err()
+        ));
+        assert_eq!(
+            catalog
+                .refresh_node_fence(&boot("node-a", "boot-1"), ttl)
+                .await
+                .unwrap(),
+            NodeFenceState::Fenced
+        );
+        let beacon_ttl = std::time::Duration::from_secs(15);
+        assert!(fenced(
+            &catalog
+                .refresh_relay_beacon(&boot("node-a", "boot-1"), beacon_ttl)
+                .await
+                .unwrap_err()
+        ));
+        assert!(fenced(
+            &catalog
+                .publish_relay_departure(&boot("node-a", "boot-1"), beacon_ttl)
+                .await
+                .unwrap_err()
+        ));
+        catalog
+            .refresh_relay_beacon(&boot("node-a", "boot-2"), beacon_ttl)
+            .await
+            .unwrap();
+        let reclaimed = catalog
+            .claim_owner(&claim("node-a", "boot-2", "s6"))
+            .await
+            .unwrap();
+        assert_eq!(reclaimed.token.epoch, first.token.epoch + 1);
+        assert!(fenced(
+            &catalog
+                .renew_owner(&first.token, Utc::now() + Duration::seconds(10))
+                .await
+                .unwrap_err()
+        ));
+        assert_eq!(
+            catalog
+                .current_owner(device.tenant_id, device.device_id, Utc::now())
+                .await
+                .unwrap()
+                .map(|claim| claim.token),
+            Some(reclaimed.token.clone())
+        );
+        assert_eq!(
+            catalog
+                .refresh_node_fence(&boot("node-a", "boot-2"), ttl)
+                .await
+                .unwrap(),
+            NodeFenceState::Held
+        );
+        // A lapsed fence refuses nothing and is restored by a refresh.
+        catalog
+            .establish_node_fence(&boot("node-a", "boot-3"), MIN_NODE_FENCE_TTL)
+            .await
+            .unwrap();
+        tokio::time::sleep(MIN_NODE_FENCE_TTL + std::time::Duration::from_millis(100)).await;
+        assert!(
+            catalog
+                .renew_owner(&reclaimed.token, Utc::now() + Duration::seconds(10))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            catalog
+                .refresh_node_fence(&boot("node-a", "boot-2"), ttl)
+                .await
+                .unwrap(),
+            NodeFenceState::Held
+        );
+        assert_eq!(
+            catalog
+                .refresh_node_fence(&boot("node-a", "boot-3"), ttl)
+                .await
+                .unwrap(),
+            NodeFenceState::Fenced
         );
     }
 
