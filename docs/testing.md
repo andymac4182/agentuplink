@@ -168,17 +168,23 @@ so these gates exercise cluster readiness with the absent-peer excuse of
   Since E1-33 the stop is also announced: the relay writes its departure
   marker when it owns nothing, and a survivor that had read its beacon
   excuses it on its first unanswered pass. **A gate must not expect the
-  survivors to fail closed after this stop**: they may be unready for the
-  pass that ran before the marker was readable, or not at all. That is
+  survivors to fail closed after this stop.** Since E1-39 the stopping relay
+  answers its peers' probes until its marker is written, so a survivor has no
+  pass on which it reads a live beacon beside an unanswered probe. That is
   asserted, not only printed: `verify-m7-production` and
   `verify-e1-33-graceful-departure` sample every survivor's readiness every
-  5 ms from before the stop until after the release window, and fail on any
-  run of unready samples that began before the stop, began more than one
-  presence-read deadline (2 s) after the marker was readable, or outlasted
-  the window (marker + 1 s refresh period + 5 s probe deadline + 2 s read
-  deadline + 1 s). A run inside the window is the known ordering gap
-  (docs/cluster.md) and is reported with its length. Both gates also require
-  samples on both sides of the window, so the check cannot pass unsampled.
+  5 ms from before the stop until after the release window (marker + 1 s
+  refresh period + 5 s probe deadline + 2 s read deadline + 1 s).
+  `verify-e1-33-graceful-departure` fails on any run of unready samples at
+  all. `verify-m7-production` stops its relay under consumer traffic, where a
+  request dialled from a route cached before the stop can still mark the
+  route after the peer listener has closed (docs/cluster.md, "What the order
+  does not change"), so it keeps the wider rule: it fails on a run that
+  began before the stop, began more than one presence-read deadline (2 s)
+  after the marker was readable, or outlasted the window, and reports a run
+  inside the window with its length.
+  Both gates also require samples on both sides of the window, so the check
+  cannot pass unsampled.
   What is required besides is that the stopped relay owns nothing, that every
   survivor holds its route `absent` (required, excused, not routable),
   excused by departure, and is ready, within the same 24 second bound from
@@ -242,8 +248,11 @@ so these gates exercise cluster readiness with the absent-peer excuse of
   the stopped relay at that point (the device reconnects by itself, so it may
   already be owned by a survivor), and that every survivor excuses the relay
   by its departure.
-  It measures but does not assert that the peer listener is still open then;
-  on this tree it is not (docs/cluster.md, known gap).  It then requires the
+  It also asserts the order of the stop there (E1-39): the stopping relay
+  still supervises its peers' connections, a survivor's fresh probe of it is
+  answered, and no survivor has excused it; all three were the other way
+  round before (docs/cluster.md, "The order of a graceful stop").  It then
+  requires the
   departed route `absent` and every survivor ready, the device attached to a
   survivor by itself and serving a record there, and finally kills the other
   survivor to assert the fail-closed rule that an announced stop no longer
