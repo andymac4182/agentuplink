@@ -123,6 +123,7 @@ fn rendered() -> String {
             phase: crate::node_fence::NodeFencePhase::Fenced,
             refreshes: 41,
             refresh_failures: 3,
+            recoveries: 2,
         }),
         membership: Some(crate::MembershipReadiness::Unready(
             crate::MembershipUnreadyReason::CatalogUnavailable,

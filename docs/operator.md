@@ -973,8 +973,9 @@ exit=1
 ```
 
 The relay exits `0` or `1`, and `130` when a stop request ends `serve` before an orderly completion or a second one abandons a writing command (section 4). It does not otherwise use the client's exit-code table.
-`examples/m1-relay.toml` sets `boot_id = "replace-with-a-unique-boot-id"`.
-For one relay, **delete that line** rather than choosing a value. A `boot_id`
+`examples/m1-relay.toml` sets no `boot_id`, and neither should you (bundles
+from before M6-C40 shipped `boot_id = "replace-with-a-unique-boot-id"`: if
+your configuration was copied from one, **delete that line**). A `boot_id`
 must be fresh for every process ([cluster.md](cluster.md)), so a fixed value
 written into a configuration file is reused on every restart. Without the line,
 `serve` generates a fresh one each time it starts (measured: `check-serve-config`
@@ -1097,9 +1098,14 @@ stays dead still costs its lease:** until it lapses the device is refused
 an unreachable one any sooner. The same mechanism means **only one process
 may run with a given `node_id`**: start a second one and it takes the
 devices, while the first logs `phase="node_fenced"` once, ends its sessions,
-answers `/readyz` `503` and refuses everything until you stop it; it does not
-exit, and it never takes the devices back ([cluster.md](cluster.md), "Node
-boot fence"). **A refusal after TLS** -- a revoked or
+answers `/readyz` `503` and refuses everything for as long as the second
+runs; it does not exit ([cluster.md](cluster.md), "Node boot fence"). It
+serves again by itself, logging `phase="node_fence_recovered"`, when the
+second is gone: within about 5 s after the second stops with SIGTERM, and
+within about 67 s after the second is killed or fails (its marker in Redis
+has to lapse first). `/healthz` stays `200` throughout, so a liveness probe
+does not restart it; restarting it would make *it* the newest process and
+take the devices back. **A refusal after TLS** -- a revoked or
 inactive catalog credential, a `device_id` that does not match the
 certificate, a protocol version the relay does not speak -- looks to the
 client like a relay that dropped the connection, and is retried (M6-C38).
@@ -1668,7 +1674,14 @@ restart in place recovers at once:** the restarted relay takes them over
 node boot fence, and no fixed `boot_id`). **A relay that stays dead still
 costs its lease** (up to 30 s) before another relay can serve its devices.
 SIGTERM remains the right way to stop a relay: it drains and releases, where
-a kill ends in-flight work with an unknown outcome.
+a kill ends in-flight work with an unknown outcome. **Rolling back to a
+bundle from before M6-C40:** stop the newer relays with SIGTERM first, or
+wait 60 s after the last one is gone, before you run that older bundle's
+recovery or backup commands against the namespace. A newer relay keeps a
+`coord:fence:...` key in Redis while it runs (deleted by an orderly stop,
+lapsed within 60 s after a kill), and the older recovery tooling rejects a
+namespace containing a key it does not know (`malformed Redis key`) instead
+of snapshotting it. The older *relay* is not affected: it ignores the key.
 
 **Backup and restore.** Only the Redis catalog holds durable state. Back it up
 with your Redis tooling, using the durability settings in
@@ -1832,10 +1845,12 @@ the clock offset from Redis (M7-C175, section 3.2): the signed gauge
 before the first measurement; the only sample that can be negative),
 `clock_offset_ready`, `clock_offset_measurements_total` and
 `clock_offset_measurement_failures_total`; and the node boot fence (M6-C40,
-section 3.1): the gauge `node_fenced` (`1` once a newer process with this
-relay's `node_id` has started: this process ended its sessions and is not
-ready again; alert on it and stop the process),
-`node_fence_refreshes_total` and `node_fence_refresh_failures_total`; on a relay with `[cluster]`,
+section 3.1): the gauge `node_fenced` (`1` while another process with this
+relay's `node_id` holds the node's fence: this process ended its sessions
+and is not ready; alert on it, because two processes are running with one
+`node_id` or one just died), `node_fence_refreshes_total`,
+`node_fence_refresh_failures_total` and `node_fence_recoveries_total` (times
+this process served again after the other was gone); on a relay with `[cluster]`,
 `membership_readiness{state}` (M0-03): one sample per fixed signed-membership
 state -- `starting`, `ready`, `unknown_authority`, `checkpoint_expired`,
 `catalog_unavailable`, `membership_rejected`, `missing_local_membership`,

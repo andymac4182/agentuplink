@@ -1104,7 +1104,6 @@ async fn provision_and_serve_with(
         ("device_tls_client_ca", toml_string(&device_ca)),
         ("consumer_tls_cert_chain", toml_string(&server_chain)),
         ("consumer_tls_private_key", toml_string(&server_key)),
-        ("boot_id", format!("\"m6c21-boot-{nonce}\"")),
         ("deployment_incarnation", format!("\"{incarnation}\"")),
     ] {
         relay_toml = set_key(&relay_toml, key, &value);
@@ -1112,8 +1111,11 @@ async fn provision_and_serve_with(
     if let Some(rotation) = rotation {
         relay_toml = with_rotation(&relay_toml, rotation);
     }
+    // The shipped example sets no `boot_id` (a relay generates a fresh one
+    // for every process).  These gates assert the owner record's boot, so
+    // they configure a known one, which a relay without `[cluster]` accepts.
     relay_toml = format!(
-        "redis_tls_root_ca_path = {}\n{}{relay_toml}{}",
+        "redis_tls_root_ca_path = {}\nboot_id = \"m6c21-boot-{nonce}\"\n{}{relay_toml}{}",
         toml_string(&server_ca),
         options.relay_top_level,
         kind.relay_tables(&catalog_value)

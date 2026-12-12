@@ -216,7 +216,6 @@ set_key "$work/relay.toml" device_tls_private_key "\"$work/relay-key.pem\""
 set_key "$work/relay.toml" device_tls_client_ca "\"$work/device-ca.pem\""
 set_key "$work/relay.toml" consumer_tls_cert_chain "\"$work/relay-cert-chain.pem\""
 set_key "$work/relay.toml" consumer_tls_private_key "\"$work/relay-key.pem\""
-set_key "$work/relay.toml" boot_id "\"mcp-demo-boot-$nonce\""
 set_key "$work/relay.toml" deployment_incarnation "\"mcp-demo-$nonce\""
 {
   printf 'redis_tls_root_ca_path = "%s"\n' "$work/server-ca.pem"

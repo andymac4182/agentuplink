@@ -5995,9 +5995,9 @@ struct RelayActor {
     /// E1-34: whether this relay's own device data route admits a rotation
     /// candidate.  `None` (no peer runtime) is always ready.
     candidate_attach_readiness: watch::Sender<Option<CandidateAttachReadiness>>,
-    /// This process's view of its node's boot fence (task row M6-C40).  Once
-    /// fenced, the actor ends every session, refuses registrations and never
-    /// claims or renews again.
+    /// This process's view of its node's boot fence (task row M6-C40).
+    /// While fenced, the actor ends every session, refuses registrations
+    /// and claims nothing.
     node_fence: Arc<crate::node_fence::NodeFence>,
     /// E1-34: sessions whose due scheduled rotation the policy timer held
     /// back at least once, counted once for each such episode.
@@ -20577,6 +20577,8 @@ async fn join_relay_task<E: std::fmt::Display>(
 /// to observe all joins and catalog lease cleanup.
 pub struct RunningRelay {
     pub(crate) handle: RelayHandle,
+    /// For the node boot fence release at shutdown (M6-C40).
+    catalog: SharedCatalog,
     cancel: CancellationToken,
     /// Closes the two public listening sockets without ending the serving
     /// of accepted connections (E1-33).  Cancelled first in `shutdown`, so
@@ -21023,6 +21025,12 @@ impl RunningRelay {
         // remains the emergency cancellation path.
         let actor_shutdown = tokio::time::timeout_at(deadline, self.handle.shutdown()).await;
 
+        // M6-C40: the sessions are closed and the owner releases have run;
+        // give the node's boot fence back, so a process of this node that
+        // this one fenced serves again at its next check.  Compare-and-
+        // delete of this boot's own fence, bounded, best effort.
+        self.handle.node_fence().release(&self.catalog).await;
+
         // E1-33: a graceful stop is announced here, and only here: the
         // first point at which the actor has closed every session and run
         // every owner release.  E1-39: the private peer listener is still
@@ -21171,9 +21179,14 @@ pub struct ListenerSocketOptions {
     /// newer process of the node holds it ([`crate::node_fence`]).
     /// `ServeConfig` sets it for every relay, with or without `[cluster]`.
     /// Library callers default to `false`: such a relay never writes a
-    /// fence, never reclaims a live owner record, and is still refused its
-    /// owner writes if another process of its node set one.
+    /// fence and never reclaims a live owner record.  It is still refused
+    /// its owner writes while another process of its node holds one, and
+    /// then ends its sessions and answers `/readyz` not ready like any
+    /// other, until that fence is gone.
     pub node_boot_fence: bool,
+    /// Test seam: fail the start right after the node fence was taken.
+    #[cfg(test)]
+    pub(crate) fail_start_after_node_fence: bool,
 }
 
 impl Relay {
@@ -21358,15 +21371,48 @@ impl Relay {
             &options.node_id,
             &options.boot_id,
         );
-        if listener_options.node_boot_fence {
-            node_fence
-                .establish(&catalog)
-                .await
-                .map_err(|error| RelayError::Catalog(error.to_string()))?;
+        if listener_options.node_boot_fence
+            && let Err(error) = node_fence.establish(&catalog).await
+        {
+            // An attempt that timed out may still have written.
+            node_fence.release(&catalog).await;
+            return Err(RelayError::Catalog(error.to_string()));
         }
+        // From here a failed start gives the fence back, so a relay of this
+        // node that this start fenced is free at its next check.
+        let started = Self::start_with_node_fence(
+            options,
+            catalog.clone(),
+            listeners,
+            peer,
+            listener_options,
+            Arc::clone(&node_fence),
+        )
+        .await;
+        if started.is_err() {
+            node_fence.release(&catalog).await;
+        }
+        started
+    }
+
+    async fn start_with_node_fence(
+        options: RelayOptions,
+        catalog: SharedCatalog,
+        listeners: PublicListeners,
+        peer: Option<(PeerListenerConfig, Arc<crate::PeerRuntime>)>,
+        listener_options: ListenerSocketOptions,
+        node_fence: Arc<crate::node_fence::NodeFence>,
+    ) -> Result<RunningRelay, RelayError> {
         let handle =
             RelayHandle::spawn_with_node_fence(options.clone(), catalog.clone(), node_fence);
         let cancel = options.shutdown.clone();
+        #[cfg(test)]
+        if listener_options.fail_start_after_node_fence {
+            cancel.cancel();
+            return Err(RelayError::Config(
+                "test: start failed after the node fence was taken".to_owned(),
+            ));
+        }
         let unspecified = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
         let (consumer_addr, device_addr) = match &listeners {
             PublicListeners::Sockets {
@@ -21492,19 +21538,16 @@ impl Relay {
         let clock = listener_options.clock_offset_health.then(|| {
             crate::clock_offset::ClockOffsetHealth::spawn(catalog.clone(), cancel.child_token())
         });
-        let node_fence = listener_options.node_boot_fence.then(|| {
-            let fence = handle.node_fence();
-            fence.spawn_refresh(
-                catalog.clone(),
-                crate::node_fence::NODE_FENCE_REFRESH,
-                cancel.child_token(),
-            );
-            fence
-        });
+        // Every relay: one that took the fence refreshes it; one that did
+        // not can still be refused its owner writes by another process's
+        // fence, and then reads until that fence is gone.  Readiness follows
+        // the same state either way.
+        let node_fence = handle.node_fence();
+        node_fence.spawn_checks(catalog.clone(), cancel.child_token());
         let readiness = crate::health::ReadinessChecks {
             authority,
             clock,
-            node_fence,
+            node_fence: Some(node_fence),
         };
         let consumer_router = http::consumer_router_with_peer_and_barriers(
             handle.clone(),
@@ -21601,6 +21644,7 @@ impl Relay {
         };
         Ok(RunningRelay {
             handle,
+            catalog,
             cancel,
             stop_accepting,
             consumer_task,

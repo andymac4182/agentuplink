@@ -416,6 +416,38 @@ impl AuthorizationDelayCatalog {
 
 #[async_trait]
 impl Catalog for AuthorizationDelayCatalog {
+    /// Forwarded (task row M6-C40), so the relays behind this wrapper take
+    /// and keep the production node boot fence.
+    async fn establish_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+        ttl: std::time::Duration,
+    ) -> std::result::Result<(), tunnel_catalog::CatalogError> {
+        self.inner.establish_node_fence(boot, ttl).await
+    }
+
+    async fn refresh_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+        ttl: std::time::Duration,
+    ) -> std::result::Result<tunnel_catalog::NodeFenceState, tunnel_catalog::CatalogError> {
+        self.inner.refresh_node_fence(boot, ttl).await
+    }
+
+    async fn read_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+    ) -> std::result::Result<tunnel_catalog::NodeFenceState, tunnel_catalog::CatalogError> {
+        self.inner.read_node_fence(boot).await
+    }
+
+    async fn clear_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+    ) -> std::result::Result<bool, tunnel_catalog::CatalogError> {
+        self.inner.clear_node_fence(boot).await
+    }
+
     /// Forwarded, so the relay's clock-offset health (M7-C175) measures
     /// the real Redis clock behind this wrapper.
     async fn authority_time(&self) -> std::result::Result<Option<DateTime<Utc>>, CatalogError> {

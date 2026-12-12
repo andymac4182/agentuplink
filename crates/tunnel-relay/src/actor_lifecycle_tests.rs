@@ -209,6 +209,37 @@ impl HeldCatalog {
 
 #[async_trait]
 impl Catalog for HeldCatalog {
+    /// The node boot fence (M6-C40) is the inner catalog's.
+    async fn establish_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+        ttl: std::time::Duration,
+    ) -> std::result::Result<(), tunnel_catalog::CatalogError> {
+        self.inner.establish_node_fence(boot, ttl).await
+    }
+
+    async fn refresh_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+        ttl: std::time::Duration,
+    ) -> std::result::Result<tunnel_catalog::NodeFenceState, tunnel_catalog::CatalogError> {
+        self.inner.refresh_node_fence(boot, ttl).await
+    }
+
+    async fn read_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+    ) -> std::result::Result<tunnel_catalog::NodeFenceState, tunnel_catalog::CatalogError> {
+        self.inner.read_node_fence(boot).await
+    }
+
+    async fn clear_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+    ) -> std::result::Result<bool, tunnel_catalog::CatalogError> {
+        self.inner.clear_node_fence(boot).await
+    }
+
     async fn resolve_device(
         &self,
         spki_fingerprint: &str,
@@ -430,6 +461,7 @@ async fn dropping_running_relay_stops_actor_and_maintenance_sender() {
     let listeners_finished = Arc::new(AtomicUsize::new(0));
     let running = RunningRelay {
         handle,
+        catalog: Arc::new(MemoryCatalog::new()),
         cancel: cancel.clone(),
         stop_accepting: CancellationToken::new(),
         consumer_task: listener_until_cancel(cancel.clone(), Arc::clone(&listeners_finished)),
@@ -505,6 +537,7 @@ async fn shutdown_joins_siblings_after_first_listener_error() {
     });
     let running = RunningRelay {
         handle: test_handle(),
+        catalog: Arc::new(MemoryCatalog::new()),
         cancel: CancellationToken::new(),
         stop_accepting: CancellationToken::new(),
         consumer_task: consumer_error,
@@ -1608,6 +1641,7 @@ async fn e1_33_shutdown_stops_accepting_before_the_actor_is_asked() {
     let finished = Arc::new(AtomicUsize::new(0));
     let running = RunningRelay {
         handle: test_handle_with_cancel(cancel.clone()),
+        catalog: Arc::new(MemoryCatalog::new()),
         cancel: cancel.clone(),
         stop_accepting: stop_accepting.clone(),
         consumer_task: listener_until_cancel(cancel.clone(), Arc::clone(&finished)),
@@ -2272,6 +2306,178 @@ async fn a_candidate_failed_report_is_ignored_when_late_and_fatal_when_unnegotia
         }
         let _ = handle.shutdown().await;
     }
+}
+
+/// A node boot fence identity for the M6-C40 lifecycle tests below.
+fn c40_boot(boot_id: &str) -> tunnel_catalog::RelayBeacon {
+    tunnel_catalog::RelayBeacon {
+        deployment_incarnation: "c40-lifecycle".to_owned(),
+        node_id: "relay-a".to_owned(),
+        boot_id: boot_id.to_owned(),
+    }
+}
+
+async fn c40_start(
+    catalog: &MemoryCatalog,
+    boot_id: &str,
+    listener_options: crate::ListenerSocketOptions,
+) -> Result<RunningRelay, RelayError> {
+    let consumer_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind consumer listener");
+    let device_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind device listener");
+    let tls = test_server_config();
+    let mut options = RelayOptions::new(test_oidc());
+    let identity = c40_boot(boot_id);
+    options.deployment_incarnation = identity.deployment_incarnation;
+    options.node_id = identity.node_id;
+    options.boot_id = identity.boot_id;
+    Relay::start_with_listener_options(
+        options,
+        Arc::new(catalog.clone()),
+        consumer_listener,
+        device_listener,
+        tls.clone(),
+        tls,
+        listener_options,
+    )
+    .await
+}
+
+/// Whether a node fence exists that names `boot_id`: another boot reads
+/// `fenced`, and a third value would not be `boot_id`'s to delete.
+async fn c40_fence_names(catalog: &MemoryCatalog, boot_id: &str) -> bool {
+    catalog
+        .read_node_fence(&c40_boot("some-other-boot"))
+        .await
+        .expect("fence read")
+        == tunnel_catalog::NodeFenceState::Fenced
+        && catalog
+            .read_node_fence(&c40_boot(boot_id))
+            .await
+            .expect("fence read")
+            == tunnel_catalog::NodeFenceState::Held
+}
+
+async fn c40_no_fence(catalog: &MemoryCatalog) -> bool {
+    catalog
+        .read_node_fence(&c40_boot("some-other-boot"))
+        .await
+        .expect("fence read")
+        == tunnel_catalog::NodeFenceState::Held
+}
+
+/// Task row M6-C40: a relay started with `node_boot_fence` holds its node's
+/// fence while it runs and deletes it when it stops in order, so a process
+/// of the node it fenced is free at its next check instead of after the
+/// fence's lifetime.  It deletes only its own: stopped after a successor
+/// took the fence, it leaves the successor's in place.
+#[tokio::test]
+async fn m6c40_a_graceful_stop_gives_the_node_fence_back_but_never_a_successors() {
+    let catalog = MemoryCatalog::new();
+    let options = || crate::ListenerSocketOptions {
+        node_boot_fence: true,
+        ..crate::ListenerSocketOptions::default()
+    };
+    let running = c40_start(&catalog, "boot-1", options())
+        .await
+        .expect("start");
+    assert!(running.handle.node_fence().takes_fence());
+    assert!(c40_fence_names(&catalog, "boot-1").await);
+    running.shutdown().await.expect("orderly shutdown");
+    assert!(
+        c40_no_fence(&catalog).await,
+        "a relay that stopped in order left its node fence behind"
+    );
+
+    let first = c40_start(&catalog, "boot-2", options())
+        .await
+        .expect("start");
+    let second = c40_start(&catalog, "boot-3", options())
+        .await
+        .expect("start");
+    assert!(c40_fence_names(&catalog, "boot-3").await);
+    first.shutdown().await.expect("orderly shutdown");
+    assert!(
+        c40_fence_names(&catalog, "boot-3").await,
+        "a stopping relay deleted its successor's fence"
+    );
+    second.shutdown().await.expect("orderly shutdown");
+    assert!(c40_no_fence(&catalog).await);
+}
+
+/// Task row M6-C40: a start that fails after the fence was taken gives it
+/// back.  Otherwise a serving relay of the node, fenced by a process that
+/// never ran, would wait out the fence's lifetime.
+#[tokio::test]
+async fn m6c40_a_start_that_fails_after_taking_the_node_fence_leaves_none() {
+    let catalog = MemoryCatalog::new();
+    let failed = c40_start(
+        &catalog,
+        "boot-1",
+        crate::ListenerSocketOptions {
+            node_boot_fence: true,
+            fail_start_after_node_fence: true,
+            ..crate::ListenerSocketOptions::default()
+        },
+    )
+    .await;
+    assert!(
+        matches!(&failed, Err(RelayError::Config(message)) if message.starts_with("test:")),
+        "the seam did not fail the start"
+    );
+    assert!(
+        c40_no_fence(&catalog).await,
+        "a failed start left its node fence behind"
+    );
+}
+
+/// Task row M6-C40 (review item 2): a relay started without
+/// `node_boot_fence` writes no fence, but the catalog still refuses its
+/// owner writes while another process of its node holds one, and the relay
+/// latches on that refusal.  Its readiness must say so: it reports not
+/// ready while latched, and ready again once the holder's fence is gone --
+/// found by a read, with no fence written.
+#[tokio::test]
+async fn m6c40_a_relay_that_takes_no_fence_is_not_ready_while_another_process_fences_it() {
+    let catalog = MemoryCatalog::new();
+    let shared: tunnel_catalog::SharedCatalog = Arc::new(catalog.clone());
+    let running = c40_start(&catalog, "boot-1", crate::ListenerSocketOptions::default())
+        .await
+        .expect("start");
+    let fence = running.handle.node_fence();
+    assert!(!fence.takes_fence());
+    assert!(c40_no_fence(&catalog).await, "it took a fence");
+    assert!(running.readiness().is_ready());
+
+    catalog
+        .establish_node_fence(&c40_boot("boot-2"), crate::node_fence::NODE_FENCE_TTL)
+        .await
+        .expect("a served relay of the node takes the fence");
+    assert!(fence.observe_refusal(
+        &CatalogError::Conflict(tunnel_catalog::NODE_FENCED),
+        crate::node_fence::NodeFenceEvidence::Claim,
+    ));
+    assert!(
+        !running.readiness().is_ready(),
+        "a relay that refuses every device as fenced reported ready"
+    );
+    fence.check_once(&shared).await;
+    assert!(!running.readiness().is_ready(), "the holder is still there");
+
+    assert!(
+        catalog
+            .clear_node_fence(&c40_boot("boot-2"))
+            .await
+            .expect("the holder stops")
+    );
+    fence.check_once(&shared).await;
+    assert!(running.readiness().is_ready());
+    assert!(c40_no_fence(&catalog).await, "it wrote a fence");
+    running.shutdown().await.expect("orderly shutdown");
+    assert!(c40_no_fence(&catalog).await);
 }
 
 #[path = "actor_shutdown_order_tests.rs"]

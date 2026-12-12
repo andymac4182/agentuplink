@@ -208,28 +208,31 @@ async fn rejection_within(
 }
 
 #[test]
-fn m6c40_fenced_is_the_only_transition_and_nothing_leaves_it() {
+fn m6c40_the_transition_table_and_the_shared_cell_agree() {
     use NodeFenceEvent::{Confirmed, Lost};
     use NodeFencePhase::{Fenced, Held};
     for (from, event, to) in [
         (Held, Confirmed, Held),
         (Held, Lost, Fenced),
-        (Fenced, Confirmed, Fenced),
         (Fenced, Lost, Fenced),
+        // Only the catalog's answer to this relay's own check ends it.
+        (Fenced, Confirmed, Held),
     ] {
         assert_eq!(from.on_event(event), to, "{from:?} on {event:?}");
     }
     // A byte no phase encodes to is the fail-closed phase.
     assert_eq!(NodeFencePhase::decode(7), Fenced);
 
-    // The shared cell follows the table: a confirmation after a loss does
-    // not make the relay serve again.
     let fence = NodeFence::new(INCARNATION, NODE_ID, EARLIER_BOOT);
     fence.apply(Confirmed, NodeFenceEvidence::Refresh);
     assert_eq!(fence.phase(), Held);
     fence.apply(Lost, NodeFenceEvidence::Renew);
-    fence.apply(Confirmed, NodeFenceEvidence::Refresh);
+    fence.apply(Lost, NodeFenceEvidence::Claim);
     assert_eq!(fence.phase(), Fenced);
+    assert_eq!(fence.diagnostics().recoveries, 0);
+    fence.apply(Confirmed, NodeFenceEvidence::Refresh);
+    assert_eq!(fence.phase(), Held);
+    assert_eq!(fence.diagnostics().recoveries, 1);
 }
 
 /// A starting relay retries a lost connection a bounded number of times and
@@ -276,22 +279,21 @@ async fn m6c40_establish_is_bounded_and_fails_the_start() {
     );
 }
 
-/// An unreachable catalog is not evidence of a newer process: failed and
-/// hung refreshes are counted and change nothing.  The first refresh that
-/// reads another boot's fence is final, and from then on the relay writes
-/// nothing: its refresh neither retakes the fence nor restores it after it
-/// lapses.
+/// An unreachable catalog is not evidence either way: failed and hung
+/// checks are counted and change nothing, fenced or not.  While another
+/// boot holds the fence a fenced relay stays fenced however often it checks,
+/// and **writes nothing**: the holder's fence is still the holder's.
 #[tokio::test(start_paused = true)]
-async fn m6c40_a_failed_refresh_is_not_a_loss_and_a_fenced_relay_never_writes_the_fence() {
+async fn m6c40_a_fenced_relay_stays_fenced_and_writes_nothing_while_another_boot_holds_the_fence() {
     let catalog = SwitchableBeacons::new();
     let shared: SharedCatalog = catalog.clone();
     let fence = NodeFence::new(INCARNATION, NODE_ID, EARLIER_BOOT);
     fence.establish(&shared).await.expect("establish");
-    fence.refresh_once(&shared).await;
+    fence.check_once(&shared).await;
     catalog.set_writes(BeaconFault::Fail);
-    fence.refresh_once(&shared).await;
+    fence.check_once(&shared).await;
     catalog.set_writes(BeaconFault::Hang);
-    fence.refresh_once(&shared).await;
+    fence.check_once(&shared).await;
     catalog.set_writes(BeaconFault::None);
     assert_eq!(
         fence.diagnostics(),
@@ -299,48 +301,135 @@ async fn m6c40_a_failed_refresh_is_not_a_loss_and_a_fenced_relay_never_writes_th
             phase: NodeFencePhase::Held,
             refreshes: 1,
             refresh_failures: 2,
+            recoveries: 0,
         }
     );
 
-    // A newer process of the node starts.
+    // Another process of the node starts.
     shared
         .establish_node_fence(&boot(LATER_BOOT), NODE_FENCE_TTL)
         .await
         .expect("the later boot takes the fence");
-    fence.refresh_once(&shared).await;
+    fence.check_once(&shared).await;
     assert!(fence.is_fenced());
-    assert_eq!(fence.diagnostics().refreshes, 1);
-
-    // The later boot's fence lapses (its process is gone too).  The fenced
-    // relay's refreshes must not put its own boot back.
-    // The memory catalog measures the lifetime on the real clock.
-    let short = tunnel_catalog::MIN_NODE_FENCE_TTL;
-    shared
-        .establish_node_fence(&boot(LATER_BOOT), short)
-        .await
-        .expect("shorten the later boot's fence");
-    tokio::time::resume();
-    tokio::time::sleep(short + Duration::from_millis(200)).await;
-    for _ in 0..3 {
-        fence.refresh_once(&shared).await;
+    // A failed check while fenced is not a recovery.
+    catalog.set_writes(BeaconFault::Fail);
+    fence.check_once(&shared).await;
+    catalog.set_writes(BeaconFault::None);
+    for _ in 0..5 {
+        fence.check_once(&shared).await;
     }
     assert_eq!(
         fence.diagnostics(),
         NodeFenceDiagnostics {
             phase: NodeFencePhase::Fenced,
             refreshes: 1,
-            refresh_failures: 2,
+            refresh_failures: 3,
+            recoveries: 0,
         }
     );
-    // Had the fenced relay written `boot-earlier` back, a third boot's
-    // refresh would read it as fenced.
+    // The fence is still the later boot's: it reads held, and it can delete
+    // it, which it could not had the fenced relay written its own boot.
+    assert_eq!(
+        shared
+            .read_node_fence(&boot(LATER_BOOT))
+            .await
+            .expect("fence read"),
+        NodeFenceState::Held
+    );
+    assert!(
+        shared
+            .clear_node_fence(&boot(LATER_BOOT))
+            .await
+            .expect("the holder deletes its own fence"),
+        "a fenced relay wrote over the holder's fence"
+    );
+}
+
+/// The holder is gone without a word (a crash, a failed start whose release
+/// did not land, a late establish from a process that never ran): its fence
+/// lapses, and the fenced relay's next check takes the absent fence and the
+/// relay leaves the fenced state.  It holds the fence from then on: a third
+/// boot's refresh reads `fenced`.
+#[tokio::test]
+async fn m6c40_a_fenced_relay_recovers_once_the_holders_fence_has_lapsed() {
+    let shared: SharedCatalog = Arc::new(MemoryCatalog::new());
+    let fence = NodeFence::new(INCARNATION, NODE_ID, EARLIER_BOOT);
+    fence.establish(&shared).await.expect("establish");
+    // The memory catalog measures the lifetime on the real clock.
+    let short = tunnel_catalog::MIN_NODE_FENCE_TTL;
+    shared
+        .establish_node_fence(&boot(LATER_BOOT), short)
+        .await
+        .expect("the later boot takes the fence, and then dies");
+    fence.check_once(&shared).await;
+    assert!(fence.is_fenced());
+
+    tokio::time::sleep(short + Duration::from_millis(200)).await;
+    fence.check_once(&shared).await;
+    assert_eq!(
+        fence.diagnostics(),
+        NodeFenceDiagnostics {
+            phase: NodeFencePhase::Held,
+            refreshes: 1,
+            refresh_failures: 0,
+            recoveries: 1,
+        },
+        "the fenced relay did not recover once the holder's fence had lapsed"
+    );
     assert_eq!(
         shared
             .refresh_node_fence(&boot("boot-third"), NODE_FENCE_TTL)
             .await
-            .expect("the lapsed fence is free"),
+            .expect("fence read"),
+        NodeFenceState::Fenced,
+        "the recovered relay does not hold the fence"
+    );
+}
+
+/// A relay that took no fence (a library caller) is still refused by
+/// another process's fence and latches like any other, but it never writes:
+/// its check is a read.  While the fence names another boot it stays
+/// fenced; once the holder deletes its fence it is confirmed, and no fence
+/// exists afterwards.
+#[tokio::test]
+async fn m6c40_a_relay_that_takes_no_fence_recovers_by_reading_and_never_writes_one() {
+    let shared: SharedCatalog = Arc::new(MemoryCatalog::new());
+    let passive = NodeFence::new(INCARNATION, NODE_ID, EARLIER_BOOT);
+    assert!(!passive.takes_fence());
+    shared
+        .establish_node_fence(&boot(LATER_BOOT), NODE_FENCE_TTL)
+        .await
+        .expect("a served relay of the node takes the fence");
+    // Not fenced yet: it has been refused nothing, and it does not look.
+    passive.check_once(&shared).await;
+    assert!(!passive.is_fenced());
+    assert!(passive.observe_refusal(
+        &tunnel_catalog::CatalogError::Conflict(tunnel_catalog::NODE_FENCED),
+        NodeFenceEvidence::Claim
+    ));
+    passive.check_once(&shared).await;
+    assert!(passive.is_fenced(), "the holder's fence is still there");
+
+    assert!(
+        shared
+            .clear_node_fence(&boot(LATER_BOOT))
+            .await
+            .expect("the holder stops")
+    );
+    passive.check_once(&shared).await;
+    assert!(!passive.is_fenced());
+    assert_eq!(passive.diagnostics().recoveries, 1);
+    // It wrote nothing: any boot still finds the fence free to take, and
+    // the passive relay has nothing to release.
+    assert!(!passive.release(&shared).await);
+    assert_eq!(
+        shared
+            .refresh_node_fence(&boot("boot-third"), NODE_FENCE_TTL)
+            .await
+            .expect("fence read"),
         NodeFenceState::Held,
-        "a fenced relay wrote the node fence again"
+        "a relay that takes no fence wrote one"
     );
 }
 
@@ -391,7 +480,7 @@ async fn m6c40_a_restarted_node_takes_its_device_at_once_and_the_earlier_process
     assert!(crate::health::relay_ready(None, &checks(&earlier)));
     assert_eq!(earlier.live_sessions().await, 1);
 
-    earlier.fence.refresh_once(&shared).await;
+    earlier.fence.check_once(&shared).await;
     assert!(earlier.fence.is_fenced());
     assert!(
         !crate::health::relay_ready(None, &checks(&earlier)),
@@ -425,7 +514,7 @@ async fn m6c40_a_restarted_node_takes_its_device_at_once_and_the_earlier_process
     );
     assert_eq!(
         shared
-            .refresh_node_fence(&boot(EARLIER_BOOT), NODE_FENCE_TTL)
+            .read_node_fence(&boot(EARLIER_BOOT))
             .await
             .expect("fence read"),
         NodeFenceState::Fenced,
@@ -433,8 +522,34 @@ async fn m6c40_a_restarted_node_takes_its_device_at_once_and_the_earlier_process
     );
     assert_eq!(later.live_sessions().await, 1);
     assert!(!later.fence.is_fenced());
-    earlier.shutdown().await;
+
+    // The later process stops in order: its sessions close, its owner
+    // record is released, and it gives the fence back
+    // (`RunningRelay::shutdown` does this; these processes are bare
+    // actors).  The earlier process, still running and fenced, is the
+    // node's only process again.  Its next check takes the free fence, it is
+    // ready, and the device registers with it.
+    let later_fence = Arc::clone(&later.fence);
     later.shutdown().await;
+    assert!(later_fence.release(&shared).await);
+    assert_eq!(owner_boot(&catalog, tenant_id, device_id).await, None);
+    earlier.fence.check_once(&shared).await;
+    assert!(
+        !earlier.fence.is_fenced(),
+        "the fenced relay did not recover after the holder stopped and released its fence"
+    );
+    assert_eq!(earlier.fence.diagnostics().recoveries, 1);
+    assert!(crate::health::relay_ready(None, &checks(&earlier)));
+    let _recovered_control = earlier
+        .register(&catalog, device_id)
+        .await
+        .expect("the recovered relay admits the device again");
+    assert_eq!(
+        owner_boot(&catalog, tenant_id, device_id).await.as_deref(),
+        Some(EARLIER_BOOT)
+    );
+    assert_eq!(earlier.live_sessions().await, 1);
+    earlier.shutdown().await;
 }
 
 /// A relay whose fence refresh never runs still learns from the catalog's

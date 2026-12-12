@@ -2926,6 +2926,74 @@ impl Catalog for RedisCatalog {
 
     /// Compare-and-delete on a maintenance lane: only this exact boot's
     /// beacon is removed.
+    /// Read-only, on a maintenance lane.
+    async fn read_node_fence(
+        &self,
+        boot: &crate::RelayBeacon,
+    ) -> Result<crate::NodeFenceState, CatalogError> {
+        cluster::validate_relay_beacon_identity(boot)?;
+        let incarnation = self.configured_incarnation()?;
+        if incarnation != boot.deployment_incarnation {
+            return Err(CatalogError::Conflict("active deployment incarnation"));
+        }
+        let reply: Vec<String> = self
+            .eval_maintenance(
+                SCRIPT_READ_NODE_FENCE,
+                &[
+                    self.node_fence_key(incarnation, &boot.node_id),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                ],
+                &[
+                    incarnation.to_owned(),
+                    bound_run_id().to_owned(),
+                    boot.boot_id.clone(),
+                ],
+            )
+            .await?;
+        match reply.first().map(String::as_str) {
+            Some("held") => Ok(crate::NodeFenceState::Held),
+            Some("fenced") => Ok(crate::NodeFenceState::Fenced),
+            Some("incarnation") => Err(CatalogError::Conflict("active deployment incarnation")),
+            Some("authority") => Err(CatalogError::Conflict("Redis authority run")),
+            _ => Err(CatalogError::Serialization(
+                "invalid Redis node fence read reply".into(),
+            )),
+        }
+    }
+
+    /// Compare-and-delete in one script on a maintenance lane.  Never
+    /// replayed: a lost reply leaves the fence to its lifetime.
+    async fn clear_node_fence(&self, boot: &crate::RelayBeacon) -> Result<bool, CatalogError> {
+        cluster::validate_relay_beacon_identity(boot)?;
+        let incarnation = self.configured_incarnation()?;
+        if incarnation != boot.deployment_incarnation {
+            return Ok(false);
+        }
+        let reply: Vec<String> = self
+            .eval_maintenance(
+                SCRIPT_CLEAR_NODE_FENCE,
+                &[
+                    self.node_fence_key(incarnation, &boot.node_id),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                ],
+                &[
+                    incarnation.to_owned(),
+                    bound_run_id().to_owned(),
+                    boot.boot_id.clone(),
+                ],
+            )
+            .await?;
+        match reply.first().map(String::as_str) {
+            Some("ok") => Ok(true),
+            Some("stale") | Some("incarnation") | Some("authority") => Ok(false),
+            _ => Err(CatalogError::Serialization(
+                "invalid Redis node fence clear reply".into(),
+            )),
+        }
+    }
+
     async fn clear_relay_beacon(&self, beacon: &crate::RelayBeacon) -> Result<bool, CatalogError> {
         cluster::validate_relay_beacon_identity(beacon)?;
         let incarnation = self.configured_incarnation()?;
@@ -4208,7 +4276,9 @@ return {'ok'}
 "#;
 
 /// Node-fence refresh (task row M6-C40): extends the caller's own fence,
-/// restores a lapsed one, and never replaces another boot's.
+/// takes an absent one, and never replaces another boot's.  The read and
+/// the write are one script, so of several boots that find the fence absent
+/// exactly one holds it afterwards and the others read `fenced`.
 const SCRIPT_REFRESH_NODE_FENCE: &str = r#"
 if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
 if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
@@ -4269,6 +4339,25 @@ if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
 local boot = redis.call('GET', KEYS[1])
 if not boot then return {'absent'} end
 return {'present', boot}
+"#;
+
+/// Node-fence read (task row M6-C40): writes nothing.
+const SCRIPT_READ_NODE_FENCE: &str = r#"
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
+if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
+local fence = redis.call('GET', KEYS[1])
+if fence and fence ~= ARGV[3] then return {'fenced'} end
+return {'held'}
+"#;
+
+/// Node-fence release (task row M6-C40): deletes only the caller's own
+/// fence, so a successor's is never removed.
+const SCRIPT_CLEAR_NODE_FENCE: &str = r#"
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'incarnation'} end
+if redis.call('GET', KEYS[3]) ~= ARGV[2] then return {'authority'} end
+if redis.call('GET', KEYS[1]) ~= ARGV[3] then return {'stale'} end
+redis.call('DEL', KEYS[1])
+return {'ok'}
 "#;
 
 const SCRIPT_CLEAR_RELAY_BEACON: &str = r#"

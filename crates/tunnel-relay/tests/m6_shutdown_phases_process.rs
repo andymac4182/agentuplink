@@ -622,7 +622,6 @@ impl Deployment {
             ("device_tls_client_ca", toml_string(&device_ca)),
             ("consumer_tls_cert_chain", toml_string(&server_chain)),
             ("consumer_tls_private_key", toml_string(&server_key)),
-            ("boot_id", format!("\"m606-boot-{nonce}\"")),
             ("deployment_incarnation", format!("\"{incarnation}\"")),
         ] {
             relay_toml = set_key(&relay_toml, key, &value);

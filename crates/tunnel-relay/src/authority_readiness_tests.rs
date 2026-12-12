@@ -54,6 +54,37 @@ struct SwitchableAuthority {
 
 #[async_trait]
 impl Catalog for SwitchableAuthority {
+    /// The node boot fence (M6-C40) is the inner catalog's.
+    async fn establish_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+        ttl: std::time::Duration,
+    ) -> std::result::Result<(), tunnel_catalog::CatalogError> {
+        self.inner.establish_node_fence(boot, ttl).await
+    }
+
+    async fn refresh_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+        ttl: std::time::Duration,
+    ) -> std::result::Result<tunnel_catalog::NodeFenceState, tunnel_catalog::CatalogError> {
+        self.inner.refresh_node_fence(boot, ttl).await
+    }
+
+    async fn read_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+    ) -> std::result::Result<tunnel_catalog::NodeFenceState, tunnel_catalog::CatalogError> {
+        self.inner.read_node_fence(boot).await
+    }
+
+    async fn clear_node_fence(
+        &self,
+        boot: &tunnel_catalog::RelayBeacon,
+    ) -> std::result::Result<bool, tunnel_catalog::CatalogError> {
+        self.inner.clear_node_fence(boot).await
+    }
+
     async fn check_authority(&self) -> Result<(), CatalogError> {
         self.checks.fetch_add(1, Ordering::AcqRel);
         if self.hang.load(Ordering::Acquire) {

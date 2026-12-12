@@ -1070,6 +1070,45 @@ impl Catalog for MemoryCatalog {
         .await
     }
 
+    async fn read_node_fence(
+        &self,
+        boot: &crate::RelayBeacon,
+    ) -> Result<crate::NodeFenceState, CatalogError> {
+        cluster::validate_relay_beacon_identity(boot)?;
+        let boot = boot.clone();
+        self.with_state(move |state| {
+            Ok(
+                if node_fenced(
+                    state,
+                    &boot.deployment_incarnation,
+                    &boot.node_id,
+                    &boot.boot_id,
+                ) {
+                    crate::NodeFenceState::Fenced
+                } else {
+                    crate::NodeFenceState::Held
+                },
+            )
+        })
+        .await
+    }
+
+    async fn clear_node_fence(&self, boot: &crate::RelayBeacon) -> Result<bool, CatalogError> {
+        cluster::validate_relay_beacon_identity(boot)?;
+        let boot = boot.clone();
+        self.with_state(move |state| {
+            let held = live_node_fence(state, &boot.deployment_incarnation, &boot.node_id)
+                == Some(boot.boot_id.as_str());
+            if held {
+                state
+                    .node_fences
+                    .remove(&(boot.deployment_incarnation, boot.node_id));
+            }
+            Ok(held)
+        })
+        .await
+    }
+
     async fn refresh_relay_beacon(
         &self,
         beacon: &crate::RelayBeacon,
