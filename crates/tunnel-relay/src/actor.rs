@@ -20369,6 +20369,44 @@ fn record_first_error(slot: &mut Option<RelayError>, error: RelayError) {
     }
 }
 
+/// How long the private peer listener may outlive the relay's shared
+/// shutdown token when nothing stops it sooner (task row E1-39): the bound
+/// of an ordered stop that began with the cancellation, which awaits the
+/// actor for `RUNNING_RELAY_SHUTDOWN_TIMEOUT` and then publishes within one
+/// beacon operation deadline.
+const PEER_LISTENER_STOP_GRACE: Duration = Duration::from_secs(
+    RUNNING_RELAY_SHUTDOWN_TIMEOUT.as_secs()
+        + crate::relay_beacon::RELAY_BEACON_OPERATION_DEADLINE.as_secs(),
+);
+
+/// Tie the private peer listener's stop to the relay's shared shutdown
+/// token without making it a child of that token (task row E1-39).
+///
+/// `RunningRelay::shutdown` and `Drop` cancel `peer_stop` themselves, after
+/// the departure marker and at once respectively; this returns as soon as
+/// either has.  When the shared token is cancelled first (the actor's
+/// `close_all` in an ordered stop, or a relay task that failed and stopped
+/// the relay), `on_relay_stopping` runs once, synchronously -- the relay is
+/// unready from that instant, as it was when the listener ended there --
+/// and the listener is then stopped after `grace` at the latest, so a relay
+/// whose owner never calls `shutdown` and never drops it cannot go on
+/// answering its peers.
+async fn stop_peer_listener_with_relay(
+    shared: CancellationToken,
+    peer_stop: CancellationToken,
+    grace: Duration,
+    on_relay_stopping: impl FnOnce(),
+) {
+    tokio::select! {
+        biased;
+        () = peer_stop.cancelled() => return,
+        () = shared.cancelled() => {}
+    }
+    on_relay_stopping();
+    let _ = tokio::time::timeout(grace, peer_stop.cancelled()).await;
+    peer_stop.cancel();
+}
+
 async fn join_relay_task<E: std::fmt::Display>(
     task: &mut JoinHandle<Result<(), E>>,
     deadline: tokio::time::Instant,
@@ -20409,6 +20447,15 @@ pub struct RunningRelay {
     peer_runtime: Option<Arc<crate::PeerRuntime>>,
     peer_diagnostics: Option<Arc<PeerServerDiagnostics>>,
     peer_planned_cancel: Option<CancellationToken>,
+    /// Stops the private peer listener (task row E1-39).  It is not a child
+    /// of `cancel`: the actor's `close_all` cancels `cancel` before it
+    /// closes sessions and releases owners, and a peer listener that stopped
+    /// there was gone, to every other relay, before the departure marker
+    /// could be written.  `shutdown` cancels it only after the marker is
+    /// written (or was not to be written), `Drop` cancels it at once, and
+    /// [`stop_peer_listener_with_relay`] bounds how long it can outlive
+    /// `cancel` when neither runs.
+    peer_stop: Option<CancellationToken>,
     /// A single relay's Redis authority state (M6-C67) and the clock-offset
     /// state (M7-C175), for the private metrics listener.
     readiness: crate::health::ReadinessChecks,
@@ -20783,9 +20830,29 @@ impl RunningRelay {
         Ok(())
     }
 
+    /// Stop in order.
+    ///
+    /// The order, and what another relay sees in each step (task rows E1-33
+    /// and E1-39; `docs/cluster.md`, "Graceful departure"):
+    ///
+    /// 1. This relay is unready (`Draining`) and its public listening
+    ///    sockets are closed.  The private peer listener keeps serving and
+    ///    a peer's probe is still answered.
+    /// 2. The actor's `close_all` cancels the shared token, ends every
+    ///    session and releases every owner.  The peer listener is not on
+    ///    that token: probes are answered, and a forwarded request is
+    ///    refused by the owner checks of its own route.
+    /// 3. The departure marker is written (when the release was complete).
+    /// 4. Only then is the peer listener stopped.  The first probe a peer
+    ///    finds unanswered therefore finds the marker beside it.
+    ///
+    /// The whole call keeps its bound: the actor is awaited until
+    /// `RUNNING_RELAY_SHUTDOWN_TIMEOUT`, the publication adds at most one
+    /// beacon operation deadline, and every join after it is cut off at the
+    /// first deadline.
     pub async fn shutdown(mut self) -> Result<(), RelayError> {
         if let Some(peer_runtime) = &self.peer_runtime {
-            peer_runtime.set_peer_listener_state(PeerListenerState::Draining);
+            peer_runtime.begin_ordered_stop();
         }
         let deadline = tokio::time::Instant::now() + RUNNING_RELAY_SHUTDOWN_TIMEOUT;
         let mut first_error = None;
@@ -20814,12 +20881,11 @@ impl RunningRelay {
 
         // E1-33: a graceful stop is announced here, and only here: the
         // first point at which the actor has closed every session and run
-        // every owner release.  KNOWN GAP: `close_all` cancels the shared
-        // shutdown token before it closes sessions, and the private peer
-        // listener stops on that token, so peers can already have seen
-        // this relay refuse a probe (with its beacon still present, which
-        // keeps them unready) before the marker is readable.  One bounded
-        // authority call; `Drop` never reaches this.
+        // every owner release.  E1-39: the private peer listener is still
+        // serving (`close_all` cancelled the shared token, which no longer
+        // stops it), so no peer has yet found this relay's probe
+        // unanswered; it is stopped below, after the marker is written.
+        // One bounded authority call; `Drop` never reaches this.
         //
         // `ClusterRelay::shutdown` no longer cancels the shared token
         // before calling this.  When something else does (a cancelled token
@@ -20835,7 +20901,16 @@ impl RunningRelay {
         {
             let _ = liveness.publish_departure().await;
         }
+        // The shared token first, so the peer listener task sees a relay
+        // that is stopping and does not report an unexpected end.
         self.cancel.cancel();
+        // E1-39: the peer listener stops here on every path: the marker is
+        // written, or it could not be (a failed or timed-out publication,
+        // an incomplete release, an actor that did not answer) and peers
+        // fall back to the missed-beacon confirmations.
+        if let Some(peer_stop) = &self.peer_stop {
+            peer_stop.cancel();
+        }
 
         // Cancellation can still win the actor's select before the explicit
         // shutdown command is received (an earlier listener failure, a panic
@@ -20887,6 +20962,11 @@ impl Drop for RunningRelay {
             peer_runtime.set_peer_listener_state(PeerListenerState::Draining);
         }
         self.cancel.cancel();
+        // A dropped relay announces nothing and answers nothing: its peer
+        // listener stops at once, as it did when it hung off `cancel`.
+        if let Some(peer_stop) = &self.peer_stop {
+            peer_stop.cancel();
+        }
     }
 }
 
@@ -21139,7 +21219,7 @@ impl Relay {
             }
             PublicListeners::Embedded(_) => (unspecified, unspecified),
         };
-        let (peer_runtime, peer_task, peer_diagnostics, peer_planned_cancel) =
+        let (peer_runtime, peer_task, peer_diagnostics, peer_planned_cancel, peer_stop) =
             if let Some((peer, peer_runtime)) = peer {
                 let owner_callback = http::peer_ingress_handler_with_control_attach_barrier(
                     handle.clone(),
@@ -21170,17 +21250,21 @@ impl Relay {
                 // caller.  Publish Bound from the library lifecycle itself so
                 // readiness cannot depend on an executable-specific setter.
                 peer_runtime.set_peer_listener_state(PeerListenerState::Bound);
-                let peer_cancel = cancel.child_token();
+                // E1-39: the listener's own stop signal, deliberately not a
+                // child of the shared token (see `RunningRelay::peer_stop`).
+                let peer_stop = CancellationToken::new();
+                let peer_stop_for_task = peer_stop.clone();
                 let peer_planned_cancel = CancellationToken::new();
                 let peer_planned_for_task = peer_planned_cancel.clone();
                 let peer_state = peer_runtime.clone();
                 let peer_shared_cancel = cancel.clone();
                 let task = tokio::spawn(async move {
-                    // Catch a supervisor panic in this task so the readiness
-                    // transition and sibling cancellation still run.
-                    let result =
-                        match AssertUnwindSafe(server.serve_with_planned_shutdown(
-                            peer_cancel,
+                    let serve = async {
+                        // Catch a supervisor panic in this task so the
+                        // readiness transition and sibling cancellation
+                        // still run.
+                        let result = match AssertUnwindSafe(server.serve_with_planned_shutdown(
+                            peer_stop_for_task.clone(),
                             peer_planned_for_task.clone(),
                         ))
                         .catch_unwind()
@@ -21191,6 +21275,21 @@ impl Relay {
                                 "peer listener task panicked".to_owned(),
                             )),
                         };
+                        // The listener has ended, however it ended: nothing
+                        // is left to stop, and the watcher below ends.
+                        peer_stop_for_task.cancel();
+                        result
+                    };
+                    let stopping_state = peer_state.clone();
+                    let (result, ()) = tokio::join!(
+                        serve,
+                        stop_peer_listener_with_relay(
+                            peer_shared_cancel.clone(),
+                            peer_stop_for_task.clone(),
+                            PEER_LISTENER_STOP_GRACE,
+                            move || stopping_state.begin_ordered_stop(),
+                        ),
+                    );
                     let planned = peer_planned_for_task.is_cancelled();
                     let result = if result.is_ok() && !peer_shared_cancel.is_cancelled() && !planned
                     {
@@ -21211,9 +21310,10 @@ impl Relay {
                     Some(task),
                     Some(peer_diagnostics),
                     Some(peer_planned_cancel),
+                    Some(peer_stop),
                 )
             } else {
-                (None, None, None, None)
+                (None, None, None, None, None)
             };
         let authority =
             (listener_options.authority_readiness && peer_runtime.is_none()).then(|| {
@@ -21329,6 +21429,7 @@ impl Relay {
             peer_runtime,
             peer_diagnostics,
             peer_planned_cancel,
+            peer_stop,
             readiness,
             consumer_addr,
             device_addr,

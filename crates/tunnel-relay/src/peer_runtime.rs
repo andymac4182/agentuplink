@@ -27,7 +27,7 @@ pub mod peer_readiness;
 
 #[cfg(test)]
 #[path = "peer_runtime_probe_tests.rs"]
-mod peer_runtime_probe_tests;
+pub(crate) mod peer_runtime_probe_tests;
 
 use axum::http::{Request, Response, StatusCode};
 use chrono::{DateTime, TimeZone, Utc};
@@ -1435,6 +1435,16 @@ impl PeerRuntime {
     pub fn set_peer_listener_state(&self, state: PeerListenerState) {
         if let Some(readiness) = &self.readiness {
             readiness.set_listener_state(state);
+        }
+    }
+
+    /// Begin this relay's ordered stop (task row E1-39): unready and
+    /// admitting no public work from here on, as `Draining` is, while a
+    /// peer's probe is still answered until the private listener stops.
+    /// See [`PeerReadiness::begin_ordered_stop`].
+    pub fn begin_ordered_stop(&self) {
+        if let Some(readiness) = &self.readiness {
+            readiness.begin_ordered_stop();
         }
     }
 
