@@ -7,7 +7,8 @@ import zipfile
 from pathlib import Path
 import package_release
 from package_release import (
-    BINARIES, CI_ONLY_TARGETS, GUIDE, ROOT, SOURCE_URL, TARGETS, binaries_for, package,
+    ADDITIONAL_TARGETS, BINARIES, BUILT_TARGETS, CI_ONLY_TARGETS, DEVICE_BINARIES, GUIDE,
+    PUBLISHED_TARGETS, ROOT, SOURCE_URL, TARGETS, binaries_for, package,
     release_documents, release_examples, stage_documents, unresolved_links, version,
 )
 from publish_release import assets
@@ -53,7 +54,8 @@ class PackagingTests(unittest.TestCase):
             '[workspace.package]\nversion = "0.1.0"\n\n'
             "[workspace.metadata.release]\n"
             f"advertised-targets = [\n{declaration}]\n"
-            f"ci-only-targets = {list(CI_ONLY_TARGETS)!r}\n".replace("'", '"')
+            f"additional-targets = {list(ADDITIONAL_TARGETS)!r}\n".replace("'", '"')
+            + f"ci-only-targets = {list(CI_ONLY_TARGETS)!r}\n".replace("'", '"')
         )
         (self.root / "LICENSE").write_text("Synthetic project licence")
         (self.root / "docs").mkdir()
@@ -68,7 +70,7 @@ class PackagingTests(unittest.TestCase):
         for name in ("tunnel-client.service", "tunnel-relay.service"):
             (self.root / "examples" / "service" / name).write_text("# unit")
         (self.root / "secret.key").write_text("must not ship")
-        for target in TARGETS + CI_ONLY_TARGETS:
+        for target in BUILT_TARGETS:
             directory = self.root / "target" / target / "release"
             directory.mkdir(parents=True)
             for name in binaries_for(target):
@@ -79,7 +81,8 @@ class PackagingTests(unittest.TestCase):
         self.output = self.root / "dist"
 
     def build_all(self):
-        for target in TARGETS:
+        # Everything a release publishes: advertised plus additional (E1-77).
+        for target in PUBLISHED_TARGETS:
             package(self.root, target, self.sha, "123", self.output, {"packages": []})
 
     def notice_dependency(self):
@@ -152,7 +155,7 @@ class PackagingTests(unittest.TestCase):
             "notices": [{"file": "dep-LICENSE", "sha256": hashlib.sha256(data).hexdigest(),
                          "url": "https://example.invalid/commit/LICENSE"}],
         }]}))
-        for target in TARGETS + CI_ONLY_TARGETS:
+        for target in BUILT_TARGETS:
             with self.subTest(target=target):
                 archive = package(self.root, target, self.sha, "123", self.output, metadata)
                 checksum = archive.with_name(archive.name + ".sha256")
@@ -160,7 +163,7 @@ class PackagingTests(unittest.TestCase):
                 self.assertEqual(checksum.read_bytes(),
                                  f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n".encode())
         self.assertFalse((self.output / "dep-LICENSE.sha256").exists())
-        self.assertEqual(len(assets(self.output, version(self.root, self.sha, "123"))), 8)
+        self.assertEqual(len(assets(self.output, version(self.root, self.sha, "123"))), 2 * len(PUBLISHED_TARGETS))
 
     def test_complete_archives_and_checksums(self):
         self.build_all()
@@ -169,7 +172,7 @@ class PackagingTests(unittest.TestCase):
             body = file.read_bytes()
             self.assertNotIn(b"\r", body, file.name)
             self.assertTrue(body.endswith(b"\n") and body.count(b"\n") == 1, file.name)
-        self.assertEqual(len(assets(self.output, version(self.root, self.sha, "123"))), 8)
+        self.assertEqual(len(assets(self.output, version(self.root, self.sha, "123"))), 2 * len(PUBLISHED_TARGETS))
         for file in self.output.iterdir():
             if file.name.endswith("tar.gz"):
                 with tarfile.open(file) as archive:
@@ -217,7 +220,7 @@ class PackagingTests(unittest.TestCase):
         return destination
 
     def test_every_archive_ships_the_guide_and_its_links_resolve(self):
-        for target in TARGETS:
+        for target in PUBLISHED_TARGETS:
             with self.subTest(target=target):
                 unpacked = self.extracted(target)
                 # The guide is byte-identical: the docs check executes this copy.
@@ -283,7 +286,7 @@ class PackagingTests(unittest.TestCase):
         # release workflow's `verify` jobs went red on main -- while every
         # test here, which packs a synthetic guide, stayed green.
         import verify_release_archive as verifier
-        for target in TARGETS + CI_ONLY_TARGETS:
+        for target in BUILT_TARGETS:
             with self.subTest(target=target):
                 binaries = self.root / "target" / target / "release"
                 output = self.root / "real-dist" / target
@@ -348,29 +351,96 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("examples/m1-client.toml", windows)
         self.assertFalse([path for path in windows if "relay" in path or "catalog" in path], windows)
 
-    def test_a_ci_only_target_is_a_device_half_and_never_published(self):
-        # M6-C115: CI builds it, the release never carries it.
-        self.assertTrue(CI_ONLY_TARGETS, "the real manifest declares a CI-only target")
+    def test_an_additional_target_is_a_full_archive_and_is_published(self):
+        # docs/tasks.md E1-77: published with every release, full binary set,
+        # not advertised.  The real manifest declares one.
+        self.assertTrue(ADDITIONAL_TARGETS, "the real manifest declares an additional target")
+        self.assertFalse(set(ADDITIONAL_TARGETS) & set(TARGETS))
         self.build_all()
-        for target in CI_ONLY_TARGETS:
+        tag = version(self.root, self.sha, "123")
+        for target in ADDITIONAL_TARGETS:
+            self.assertEqual(binaries_for(target, self.root), BINARIES)
+            self.assertFalse(package_release.device_only(target, self.root))
+            archive = self.output / f"agentuplink-{tag}-{target}.tar.gz"
+            with tarfile.open(archive) as handle:
+                names = handle.getnames()
+                readme = handle.extractfile("README.txt").read().decode()
+            for binary in BINARIES:
+                self.assertIn(f"bin/{binary}", names)
+            for example in UNIX_EXAMPLES:
+                self.assertIn(example, names)
+            self.assertIn("Install tunnel-relay on relay hosts", readme)
+            self.assertNotIn("client-only", readme)
+        published = assets(self.output, tag)
+        self.assertEqual(len(published), 2 * len(TARGETS + ADDITIONAL_TARGETS))
+        for target in ADDITIONAL_TARGETS:
+            self.assertEqual(
+                sorted(p.name for p in published if target in p.name),
+                [f"agentuplink-{tag}-{target}.tar.gz", f"agentuplink-{tag}-{target}.tar.gz.sha256"])
+
+    def test_a_release_missing_an_additional_archive_is_not_published(self):
+        # An additional target is required of a release exactly as an
+        # advertised one is; only the site does not require it.
+        self.build_all()
+        tag = version(self.root, self.sha, "123")
+        (self.output / f"agentuplink-{tag}-{ADDITIONAL_TARGETS[0]}.tar.gz").unlink()
+        with self.assertRaises(FileNotFoundError):
+            assets(self.output, tag)
+
+    def move_additional_to_ci_only(self):
+        """Redeclare the fixture's additional targets as CI-only; return them."""
+        manifest = self.root / "Cargo.toml"
+        text = manifest.read_text()
+        additional = f"additional-targets = {list(ADDITIONAL_TARGETS)!r}\n".replace("'", '"')
+        ci_only = f"ci-only-targets = {list(CI_ONLY_TARGETS)!r}\n".replace("'", '"')
+        self.assertIn(additional, text)
+        self.assertIn(ci_only, text)
+        moved = ADDITIONAL_TARGETS + CI_ONLY_TARGETS
+        manifest.write_text(text.replace(additional, "additional-targets = []\n").replace(
+            ci_only, f"ci-only-targets = {list(moved)!r}\n".replace("'", '"')))
+        return moved
+
+    def test_a_ci_only_target_is_a_device_half_and_never_published(self):
+        # M6-C115: CI builds it, the release never carries it.  The real
+        # manifest's CI-only list is empty since E1-77, so the category is
+        # exercised by redeclaring the fixture's additional target as CI-only:
+        # the same triple then packs as a device half and is not published.
+        self.build_all()
+        ci_only = self.move_additional_to_ci_only()
+        self.assertTrue(ci_only)
+        self.assertEqual(package_release.ci_only_targets(self.root), tuple(sorted(ci_only)))
+        for target in ci_only:
+            self.assertEqual(binaries_for(target, self.root), DEVICE_BINARIES)
             archive = package(self.root, target, self.sha, "123", self.output, {"packages": []})
             with tarfile.open(archive) as handle:
                 names = handle.getnames()
+                readme = handle.extractfile("README.txt").read().decode()
             self.assertIn("bin/tunnel-client", names)
             self.assertIn("bin/tunnel-deadman", names)
             self.assertNotIn("bin/tunnel-relay", names)
             self.assertNotIn("bin/tunnel-authority", names)
             self.assertFalse([n for n in names if n.startswith("examples/") and "relay" in n], names)
-        published = assets(self.output, version(self.root, self.sha, "123"))
-        self.assertEqual(len(published), 2 * len(TARGETS))
-        self.assertFalse([p for p in published if any(t in p.name for t in CI_ONLY_TARGETS)])
+            self.assertIn("client-only CI build", readme)
+        # `assets` resolves the published set when the module is imported, so
+        # the publisher is asked through the function that reads this root.
+        self.assertEqual(package_release.published_targets(self.root), TARGETS)
+        self.assertFalse(set(ci_only) & set(package_release.published_targets(self.root)))
 
-    def test_a_triple_declared_both_ways_is_refused(self):
+    def test_a_triple_declared_in_two_categories_is_refused(self):
         manifest = self.root / "Cargo.toml"
-        manifest.write_text(manifest.read_text().replace(
-            "ci-only-targets = [", f'ci-only-targets = ["{TARGETS[0]}", ', 1))
-        with self.assertRaises(ValueError):
-            package_release.ci_only_targets(self.root)
+        original = manifest.read_text()
+        for key, other in (("ci-only-targets", TARGETS[0]), ("additional-targets", TARGETS[0])):
+            with self.subTest(key=key):
+                manifest.write_text(original.replace(f"{key} = [", f'{key} = ["{other}", ', 1))
+                for reader in (package_release.ci_only_targets, package_release.additional_targets,
+                               package_release.published_targets, package_release.built_targets):
+                    with self.assertRaises(ValueError):
+                        reader(self.root)
+        with self.subTest(key="additional and CI-only"):
+            manifest.write_text(original.replace(
+                "ci-only-targets = [", f'ci-only-targets = ["{ADDITIONAL_TARGETS[0]}", ', 1))
+            with self.assertRaises(ValueError):
+                package_release.built_targets(self.root)
 
     def test_tar_modes_do_not_depend_on_the_build_host(self):
         # A Windows runner's file system has no execute bits, so the release

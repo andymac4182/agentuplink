@@ -43,8 +43,12 @@ in step with `../docs/embedding.md` and the E1 rows of `../docs/tasks.md`.
 
 The downloads/setup pages query public GitHub releases for the newest complete
 main development release. Drafts, incomplete matrices and other tag formats
-are excluded; failed API lookups do not invent a version. `test-releases.cjs`
-tests these states with synthetic responses. No browser credentials are used.
+are excluded; failed API lookups do not invent a version. A release is
+complete when it has every advertised target's archive and checksum; the
+additional Linux arm64 download is listed when the release carries it and is
+never required, so releases published before it existed are still shown.
+`test-releases.cjs` tests these states with synthetic responses. No browser
+credentials are used.
 Main release workflow activation requires landing `.github/workflows/release.yml`
 on the default branch, and all existing main CI gates must pass before packaging.
 Published builds are prereleases, not production or complete platform acceptance.

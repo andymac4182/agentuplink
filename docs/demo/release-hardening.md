@@ -89,18 +89,21 @@ can be later than the one the archive was built from; the source identity is
 code signing and not a review of the source (see join-relay.md section 1).
 A release published before this change answers `HTTP 404`.
 
-## 4. An aarch64 Linux client (CI-built, not a release target)
+## 4. An aarch64 Linux archive (published, not advertised)
 
-`aarch64-unknown-linux-gnu` is a CI-only target (`ci-only-targets` in the
-root `Cargo.toml`). Advertising it is an owner decision (M6-C115). The
-release workflow builds it on `ubuntu-24.04-arm` as a client-only archive,
-verifies the unpacked archive there, and, on a main release run, attests it,
-but never publishes it. Take it from a green **main release** run's workflow
-artifact, which is kept for 7 days. Pull-request runs build and verify it but
-are not attested, and the attestation check below refuses them:
+`aarch64-unknown-linux-gnu` is an additional target (`additional-targets` in
+the root `Cargo.toml`, task row E1-77). The release workflow builds it on
+`ubuntu-24.04-arm` as a full Unix archive (`tunnel-relay`, `tunnel-authority`,
+`tunnel-client`, `tunnel-deadman`), verifies the unpacked archive there with
+the checks the x86_64 Linux archive gets, and, on a main release run, attests
+and publishes it with the release. It is not in `advertised-targets`, so the
+downloads page does not require it; advertising it is an owner decision
+(M6-C115). Until E1-77 it was a CI-only, client-only workflow artifact, so
+**releases cut before that change have no such asset**. From a release that
+has it:
 
 ```text
-gh run download <run-id> -R andymac4182/agentuplink -n release-aarch64-unknown-linux-gnu -D armlinux
+gh release download <tag> -R andymac4182/agentuplink -p '*aarch64-unknown-linux-gnu*' -D armlinux
 cd armlinux && sha256sum -c agentuplink-*.tar.gz.sha256
 gh attestation verify agentuplink-*.tar.gz -R andymac4182/agentuplink \
   --signer-workflow andymac4182/agentuplink/.github/workflows/release.yml \
@@ -108,14 +111,20 @@ gh attestation verify agentuplink-*.tar.gz -R andymac4182/agentuplink \
 mkdir release && tar -xzf agentuplink-*.tar.gz -C release
 ```
 
-The unpacked `bin/` holds `tunnel-client` and `tunnel-deadman`. Keep them
-together, then continue with [join-relay.md](../join-relay.md) section 2.
+A pull-request run builds and verifies the archive but neither attests nor
+publishes it; its copy is the workflow artifact
+`release-aarch64-unknown-linux-gnu`, kept for 7 days
+(`gh run download <run-id> -n release-aarch64-unknown-linux-gnu`).
+
+On a device, keep `tunnel-client` and `tunnel-deadman` from the unpacked
+`bin/` together, then continue with [join-relay.md](../join-relay.md)
+section 2.
 
 ### 4.1 Local build without CI
 
 On an Apple silicon Mac with Docker, the local
-`rust:1.95.0` image (linux/arm64) builds the device half natively, reusing the
-host's crate cache so nothing is fetched:
+`rust:1.95.0` image (linux/arm64) builds the archive's four executables
+natively, reusing the host's crate cache so no crate is fetched:
 
 ```text
 docker run --rm --platform linux/arm64 \
@@ -123,17 +132,27 @@ docker run --rm --platform linux/arm64 \
   -v "$HOME/.cargo/registry":/usr/local/cargo/registry:ro \
   -e CARGO_TARGET_DIR=/target -w /src rust:1.95.0 \
   cargo build --release --locked --offline --target aarch64-unknown-linux-gnu \
-  -p tunnel-client -p tunnel-deadman --bins
+  -p tunnel-client -p tunnel-relay -p tunnel-deadman -p tunnel-authority --bins
 ```
 
-**Not run to completion: Docker unavailable.** This exact command was started
-on the maintainer's Apple silicon host on 2026-09-25. It compiled about 95
-crates, and then Docker Desktop wedged under machine-wide load. The command is
-documented but not measured. No aarch64 Linux binary from it has been
-executed.
+**Measured once, 2026-12-12, on the maintainer's Apple silicon host** (task row
+E1-77), at the commit that made the archive a full one: this command built all
+four executables in about 17 minutes at three build jobs, including the relay
+and authority's `aws-lc-sys`. `scripts/package_release.py`'s `package()` then
+packed them with this repository's documents and examples, and
+`scripts/verify_release_archive.py --self-test` passed 7 of 7 checks and 12 of
+12 planted-defect controls against the unpacked archive on `linux/aarch64` in
+the same container. That container is Debian 13 (glibc 2.41), **not** the
+hosted `ubuntu-24.04-arm` runner the release uses, so it shows the full archive
+builds and verifies on arm64 Linux and says nothing about the hosted run. The
+executables it produced reference glibc symbol versions up to 2.38 (relay,
+authority) and 2.39 (client, sentinel), read with `objdump -T`.
+
+An earlier attempt at the device half alone, on 2026-09-25, did not finish:
+Docker Desktop wedged under machine-wide load after about 95 crates.
 
 The binaries land in `../armlinux-target/aarch64-unknown-linux-gnu/release/`.
-Copy `tunnel-client` and `tunnel-deadman` together into the guest's `bin/`.
+For a device, copy `tunnel-client` and `tunnel-deadman` together into the guest's `bin/`.
 On an arm64 Linux host, the same `cargo build` line without Docker does the
 same. If `--offline` reports a missing crate, run `cargo fetch --locked` on the
 host once and retry.

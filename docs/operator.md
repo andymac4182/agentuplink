@@ -192,6 +192,15 @@ runners and verifies each unpacked archive with
 CLI and portability checks. Successful main-branch runs publish those archives
 as GitHub prereleases; pull-request runs retain workflow artifacts.
 
+One more target is built, verified the same way, attested and published with
+each release without being advertised: `aarch64-unknown-linux-gnu`, declared in
+`additional-targets` in the same table (task row E1-77). Its archive is a full
+Unix archive with the same four executables as the `x86_64-unknown-linux-gnu`
+one, built on the arm image of the same Ubuntu 24.04 release. "Not advertised"
+means only that the downloads page does not require it: a release is shown
+whether or not it has this archive, and releases cut before the target was
+added do not have it.
+
 Those seven CI archive checks are separate from the maintainer-bundle checks
 below, including source parity, build receipts and the complete operator-guide
 session. Recorded full maintainer-bundle acceptance exists for

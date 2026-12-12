@@ -63,8 +63,11 @@ jobs:
             target: x86_64-apple-darwin
           - os: windows-2022
             target: x86_64-pc-windows-msvc
-          # CI-only (Cargo.toml `ci-only-targets`, M6-C115): client-only,
-          # built, verified and attested here, never published.
+          # Additional (Cargo.toml `additional-targets`, docs/tasks.md
+          # E1-77): a full Unix archive -- relay and authority included --
+          # built on the arm image of the same Ubuntu release as the x86_64
+          # one, verified natively, attested and published, but not one of
+          # the advertised targets the site requires.
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
@@ -102,7 +105,9 @@ jobs:
       - name: Build release binaries
         # The relay is not built for device-half targets: Windows (task row
         # M6-C83 -- it has never run there and refuses to start) and every
-        # CI-only target (M6-C115). The set comes from
+        # CI-only target (M6-C115; none is declared now). Every other target,
+        # the additional arm Linux one included (E1-77), builds the relay and
+        # the authority. The set comes from
         # scripts/package_release.py's `binaries_for`, which also decides
         # what is packed, so the two cannot disagree.
         run: |
@@ -143,8 +148,9 @@ jobs:
   # target's, so a label that moves to another architecture goes red rather
   # than silently verifying nothing natively.  `x86_64-apple-darwin` has no
   # `-latest` Intel label; `macos-15-intel` is the Intel image, and
-  # `ubuntu-24.04-arm` is the arm Linux image.  Windows (M6-C83) and the
-  # CI-only arm Linux target (M6-C115) are client-only device halves.
+  # `ubuntu-24.04-arm` is the arm Linux image.  Windows (M6-C83) is a
+  # client-only device half; the additional arm Linux target (E1-77) is a
+  # full archive and gets every check the x86_64 Linux archive gets.
   verify:
     needs: build
     strategy:
@@ -239,8 +245,9 @@ jobs:
             echo "attestation verified: $(basename "$file")"
             count=$((count + 1))
           done
-          # publish_release.py separately refuses an incomplete matrix; this
-          # only refuses a run that verified nothing.
+          # publish_release.py separately refuses an incomplete matrix
+          # (advertised plus additional targets); this only refuses a run
+          # that verified nothing.
           test "$count" -ge 2
 
   publish:
@@ -260,6 +267,9 @@ jobs:
           pattern: release-*
           merge-multiple: true
           path: dist
+      # Every advertised and every additional target's archive and checksum
+      # (docs/tasks.md E1-77); a CI-only target's archive, if one is ever
+      # declared again, is downloaded here and left unpublished.
       - name: Publish complete development release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -116,9 +116,9 @@ class VerifierTests(unittest.TestCase):
         # repository's real documents and examples with synthetic binaries,
         # so the unexpected-top-level control (and the check it plants
         # against) is enforced by the packaging tests on every host.
-        from package_release import CI_ONLY_TARGETS, ROOT, TARGETS, binaries_for, package
+        from package_release import BUILT_TARGETS, ROOT, binaries_for, package
         wanted = {"checksum-mismatch", "top-level", "binary-set"}
-        for target in TARGETS + CI_ONLY_TARGETS:
+        for target in BUILT_TARGETS:
             with self.subTest(target=target):
                 binaries = self.dir / "bin-src" / target
                 binaries.mkdir(parents=True)

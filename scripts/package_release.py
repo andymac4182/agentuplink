@@ -23,7 +23,9 @@ DEVICE_BINARIES = ("tunnel-client", "tunnel-deadman")
 def binaries_for(target, root=None):
     """The binaries one target's bundle carries.
 
-    Windows and every CI-only target (M6-C115) are the device half.
+    Windows and every CI-only target (M6-C115) are the device half.  An
+    additional target (E1-77) carries its platform's full set, like an
+    advertised one.
     """
     return DEVICE_BINARIES if device_only(target, root) else BINARIES
 
@@ -86,33 +88,85 @@ def advertised_targets(root=ROOT):
     return tuple(sorted(targets))
 
 
-def ci_only_targets(root=ROOT):
-    """Targets CI builds, verifies and attests but never publishes (M6-C115).
+def _optional_targets(root, key):
+    """One optional target list of the release table; absent means none.
 
-    `[workspace.metadata.release] ci-only-targets`; absent means none.  The
-    same acceptance rule as `advertised-targets`, and the two must not share
-    a triple: a target is either offered to the public or it is not.
+    The same acceptance rule as `advertised-targets`: strings, no repeats,
+    target triples only.
     """
     table = tomllib.loads((root / "Cargo.toml").read_text())
     release = table.get("workspace", {}).get("metadata", {}).get("release", {})
-    targets = release.get("ci-only-targets", [])
+    targets = release.get(key, [])
     if not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
-        raise ValueError("ci-only-targets must be a list of strings")
+        raise ValueError(f"{key} must be a list of strings")
     if len(set(targets)) != len(targets):
-        raise ValueError("ci-only-targets repeats a triple")
+        raise ValueError(f"{key} repeats a triple")
     malformed = [t for t in targets if not TRIPLE_RE.fullmatch(t)]
     if malformed:
-        raise ValueError(f"ci-only-targets are not target triples: {malformed}")
-    shared = sorted(set(targets) & set(advertised_targets(root)))
-    if shared:
-        raise ValueError(f"ci-only-targets and advertised-targets share {shared}")
+        raise ValueError(f"{key} are not target triples: {malformed}")
     return tuple(sorted(targets))
 
 
-#: Kept as a module-level name because `scripts/test_package_release.py`
-#: imports it, but it is now *derived* rather than declared.
+def _categories(root):
+    """The three target categories, refused unless pairwise disjoint.
+
+    A target is in exactly one: advertised (published, required by the site),
+    additional (published, not required by the site) or CI-only (never
+    published).  Every reader goes through here, so no caller can see a
+    triple in two categories.
+    """
+    categories = {
+        "advertised-targets": advertised_targets(root),
+        "additional-targets": _optional_targets(root, "additional-targets"),
+        "ci-only-targets": _optional_targets(root, "ci-only-targets"),
+    }
+    names = list(categories)
+    for index, first in enumerate(names):
+        for second in names[index + 1:]:
+            shared = sorted(set(categories[first]) & set(categories[second]))
+            if shared:
+                raise ValueError(f"{second} and {first} share {shared}")
+    return categories
+
+
+def additional_targets(root=ROOT):
+    """Targets published with every release but not advertised (E1-77).
+
+    `[workspace.metadata.release] additional-targets`; absent means none.
+    Built, verified natively, attested and published with the full binary set
+    of the platform.  `site/releases.js` lists such an asset when a release
+    has it and never requires it, so adding one here does not hide the
+    releases published before it.
+    """
+    return _categories(root)["additional-targets"]
+
+
+def ci_only_targets(root=ROOT):
+    """Targets CI builds, verifies and attests but never publishes (M6-C115).
+
+    `[workspace.metadata.release] ci-only-targets`; absent or empty means
+    none.  A CI-only target is a device half (`device_only`).
+    """
+    return _categories(root)["ci-only-targets"]
+
+
+def published_targets(root=ROOT):
+    """Every target a release carries an asset for: advertised plus additional."""
+    return tuple(sorted(advertised_targets(root) + additional_targets(root)))
+
+
+def built_targets(root=ROOT):
+    """Every target the release workflow builds and this script packages."""
+    return tuple(sorted(published_targets(root) + ci_only_targets(root)))
+
+
+#: Kept as module-level names because the tests and `publish_release.py`
+#: import them, but they are *derived* rather than declared.
 TARGETS = advertised_targets()
+ADDITIONAL_TARGETS = additional_targets()
 CI_ONLY_TARGETS = ci_only_targets()
+PUBLISHED_TARGETS = published_targets()
+BUILT_TARGETS = built_targets()
 
 
 # --------------------------------------------------------------------------
@@ -348,7 +402,7 @@ def package(root, target, sha, run, output, metadata, binaries=None):
     # binaries so it can package *this repository's* real documents and
     # examples and check the archive's layout before a release does
     # (docs/tasks.md M6-C216).
-    if target not in advertised_targets(root) + ci_only_targets(root):
+    if target not in built_targets(root):
         raise ValueError("unsupported target")
     tag = version(root, sha, run)
     output.mkdir(parents=True, exist_ok=True)
@@ -451,7 +505,7 @@ def package(root, target, sha, run, output, metadata, binaries=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--target", required=True, choices=TARGETS + CI_ONLY_TARGETS)
+    parser.add_argument("--target", required=True, choices=BUILT_TARGETS)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--output", type=Path, required=True)

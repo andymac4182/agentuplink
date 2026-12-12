@@ -107,9 +107,16 @@ The relay needs seven things from outside your server. The project ships command
 | macOS, Apple silicon | `agentuplink-<tag>-aarch64-apple-darwin.tar.gz` | `tunnel-relay`, `tunnel-authority`, `tunnel-client`, `tunnel-deadman` |
 | macOS, Intel | `agentuplink-<tag>-x86_64-apple-darwin.tar.gz` | the same four |
 | Linux x86-64 (glibc) | `agentuplink-<tag>-x86_64-unknown-linux-gnu.tar.gz` | the same four |
+| Linux arm64 (glibc) | `agentuplink-<tag>-aarch64-unknown-linux-gnu.tar.gz` | the same four, **only in releases cut after the change that added it** (see below) |
 | Windows x64 | `agentuplink-<tag>-x86_64-pc-windows-msvc.zip` | `tunnel-client.exe`, `tunnel-deadman.exe` only: the device half |
 
-There is **no published archive for Linux arm64**, although the relay addon has a `linux-arm64` prebuild: on that platform build the tools from a checkout (Rust 1.95.0, pinned by `rust-toolchain.toml`):
+**Linux arm64 (Graviton, Ampere, arm containers).** The relay addon has a `linux-arm64` prebuild, and the release workflow now builds the same four executables for `aarch64-unknown-linux-gnu`, checks the unpacked archive on an arm64 runner with the checks the x86-64 Linux archive gets, attests it and publishes it beside the others (task row E1-77). Three things to know:
+
+- **Releases cut before that change have no Linux arm64 archive**, and at the time this was written no release containing one had been published. Look for the `aarch64-unknown-linux-gnu` asset on the release you are using; if it is not there, use a later release or build from source as below.
+- It is an *additional* asset, not one of the advertised targets: the downloads page shows a release whether or not it has this archive, and lists the arm64 download only when the release carries it.
+- **Its glibc requirement is the Linux x86-64 archive's, not the addon's.** Both Linux archives are built on Ubuntu 24.04 (glibc 2.39) and promise only that baseline (the archive's `README.txt` says so); the addons are built against glibc 2.28. On an older distribution that can load the addon (RHEL 8 or 9, Amazon Linux 2023, Debian 12) the published executables may not start. Run them on a host or container at the Ubuntu 24.04 baseline (provisioning does not have to happen on the machine that runs the relay), or build them from source on the system you have.
+
+To build the tools from a checkout (Rust 1.95.0, pinned by `rust-toolchain.toml`):
 
 ```sh
 cargo build --release --locked -p tunnel-relay -p tunnel-authority -p tunnel-client
@@ -1108,7 +1115,7 @@ Platforms and packaging:
 - **Device certificates cannot be renewed (M6-C56).** Enrol again before expiry.
 - **One tenant.** A second tenant, and changing or deactivating a user or a service, are not supported by the catalog commands ([operator.md section 2.5](operator.md#25-day-2-catalog-changes-more-users-and-devices-grants-revocation)).
 - **At most 32 distinct `node_id`s per namespace, ever (M6-C236), so autoscaling cannot mint identities.** A `node_id` is a slot: removing a node does not free it and there is no cleanup command. A platform that gives every new instance a new name (an autoscaling group, a container id, a pod name from a Deployment) uses the slots up and then cannot add an instance. Size the deployment as a fixed set of named slots (for example a StatefulSet's ordinals), each with its own state file, peer certificate and inventory entry, and scale within that set. Adding a slot is an inventory change with the authority stopped (section 4.4), not something a scaling event can do.
-- **No published command-line tools for Linux arm64.** The relay addon has a `linux-arm64` prebuild; `tunnel-relay` and `tunnel-authority` for that platform are built from source (section 3.1).
+- **Command-line tools for Linux arm64 exist only in releases cut after task row E1-77's change, and need a newer glibc than the addon.** The relay addon has a `linux-arm64` prebuild; `tunnel-relay` and `tunnel-authority` for `aarch64-unknown-linux-gnu` are built and published by the release workflow from that change on, and no earlier release has them. They are built on Ubuntu 24.04 (glibc 2.39), like the Linux x86-64 archive, while the addon's floor is glibc 2.28; on an older system, or with an earlier release, build them from source (section 3.1).
 - **A deployment's first tenant and catalog must be written before the authority first serves** (section 3.2); there is no command that adds a tenant later.
 - **No rolling or mixed-version upgrade is supported in general** ([operator.md](operator.md#what-the-alpha-can-and-cannot-do-today); the service-management and upgrade row M6-C23 is open). A deploy that briefly runs two versions of the relay side by side is outside what has been verified.
 - **The authority is a single process with no failover** ([authority.md](authority.md)). While it is down no relay can start, and running relays go unready when their records expire.
