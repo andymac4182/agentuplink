@@ -156,6 +156,14 @@ or file handles in the new session. Reconcile any operation with an unknown
 outcome before retrying it. Device certificate renewal is independent, see
 [the Electron sample](../electron-app/README.md#rotate-device-credentials).
 
+For filesystem sessions, plan the reconnect before `expiresAt`. The device
+starts its authorization clock when it sends a challenge. It can stop work
+slightly before the relay token expires. The SDK reports `SESSION_LOST`
+(1011) for that lapse while the token is still valid and `AUTH_EXPIRED`
+(1008) when the relay observes expiry or invalidation. Other failures can
+also produce 1011. Check the operation's `outcome` separately. Either close
+requires a fresh session to do more work.
+
 ## Run
 
 ```sh

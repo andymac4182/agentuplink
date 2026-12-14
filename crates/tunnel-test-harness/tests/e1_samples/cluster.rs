@@ -470,7 +470,10 @@ async fn deploy(
             .env("RELAY_LOGS", "1")
             .env(
                 "RUST_LOG",
-                env::var("E1_HOST_LOG").unwrap_or_else(|_| "info".to_owned()),
+                format!(
+                    "{},tunnel_relay::http::fs=debug",
+                    env::var("E1_HOST_LOG").unwrap_or_else(|_| "info".to_owned())
+                ),
             );
         servers.push((INSTANCES[index], port, metrics_port, h2_port, spec));
     }
@@ -1220,7 +1223,10 @@ async fn scenario(
         .iter()
         .map(|server| (server.port, server.h2_port))
         .collect();
-    deployment.services.verify(&ports, 0, None).await?;
+    deployment
+        .services
+        .verify(&ports, 0, None, &deployment.servers[0].process)
+        .await?;
     // The relay checks the token the sample minted: the same user with a
     // scope the route does not accept is refused by the relay, not the host.
     // Drive both implementations so Express cannot accidentally bypass the
@@ -1311,7 +1317,12 @@ async fn scenario(
         .map_err(|e| e.to_string())?;
     deployment
         .services
-        .verify(&ports, 1, Some(changed.revision))
+        .verify(
+            &ports,
+            1,
+            Some(changed.revision),
+            &deployment.servers[1].process,
+        )
         .await?;
     electron.quit_in_order().await?;
     deployment.readiness_follows_a_killed_instance().await?;

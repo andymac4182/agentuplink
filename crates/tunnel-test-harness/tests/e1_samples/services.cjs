@@ -258,14 +258,20 @@ async function checkFs() {
     allowInsecureLoopback: true,
     token: () => 'sample-short-login-' + (++shortTokens),
   })
-  // The relay closes a live filesystem session at the host token's absolute
-  // expiry. Wait beyond the synthetic three-second authority window, then make
-  // exactly one operation against that closed session and retain AUTH_EXPIRED.
+  // The device can end its conservative challenge window just before the
+  // relay's absolute deadline. The Rust harness checks the exact reset and
+  // token state at the owner for either ordering.
   await delay(3_500)
   step = 'filesystem expired read'
+  assert.equal(shortClient.state, 'closed')
+  const close = shortClient.closedWith
+  assert.equal(close?.local, false)
+  assert.ok(close.code === 1008 || close.code === 1011)
+  assert.equal(close.reason, close.code === 1008 ? 'AUTH_EXPIRED' : 'SESSION_LOST')
   await assert.rejects(shortClient.readFile('/probe.txt'), error => {
-    assert.equal(error.code, 'AUTH_EXPIRED')
-    assert.equal(error.closeCode, 1008)
+    assert.equal(error.code, close.reason)
+    assert.equal(error.closeCode, close.code)
+    assert.equal(error.retryable, close.code === 1011)
     assert.equal(error.outcome, 'not_started')
     return true
   })
@@ -284,6 +290,7 @@ async function checkFs() {
     await freshClient.close()
   }
   assert.equal(freshTokens, 2, 'fresh filesystem admission uses fresh logins')
+  return close.code
 }
 
 async function main() {
@@ -292,8 +299,8 @@ async function main() {
     await checkMcpExpiry(port, index)
     await checkAcp(port, h2Port)
   }
-  await checkFs()
-  console.log('sample services ok')
+  const close = await checkFs()
+  console.log('sample services ok', close)
 }
 
 main().catch(error => {

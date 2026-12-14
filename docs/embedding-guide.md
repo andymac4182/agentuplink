@@ -439,6 +439,14 @@ The host owns session refresh. The relay never receives a refresh token.
 Use `refreshAt` and `expiresAt` (Unix seconds) to plan a fresh admission.
 A new login cannot change the deadline of an open WebSocket.
 
+For 9P, reopen before the deadline. The device measures its authorization
+window from challenge creation, so it can stop a session slightly early.
+The relay reports `SESSION_LOST` (1011) for a freshness lapse with a live
+token and `AUTH_EXPIRED` (1008) for an expired token or an invalidated
+grant. Other transport failures can also produce 1011. Neither code tells
+you whether a dispatched write took effect. See the [filesystem error
+contract](filesystem-api.md) and the [Node example](../examples/node-server/README.md#consumer-login-and-refresh).
+
 What the relay checks, read from its verifier (`crates/tunnel-catalog/src/oidc.rs`) and JWKS loader:
 
 - The header must carry a `kid` that names a key in the JWKS file, and `alg` `RS256`. The JWKS file accepts RSA keys only (`"kty": "RSA"`, `alg` absent or `RS256`), modulus 2048 to 4096 bits:

@@ -445,6 +445,22 @@ deadline retry, and the three-relay `verify-m7-ec023-owner-death` and
 `verify-m7-ec025-handover` gates all passed. The original matrix keeps its
 98 source cases and their historical results.
 
+## Embedded filesystem token deadline (E1-82)
+
+[Task E1-82](tasks.md) extends EC-008 to live 9P consumer sessions.
+The connector can withdraw dispatch permission before the host token expires.
+Verify the reason for each close, the outcome of a subsequent read on the
+old connection and a new admission on each owner. The historical EC-008
+echo observations keep their original scope.
+
+Verified locally. Completed at 2026-12-14T14:11:44+10:00. The installed Node 24
+and 26 implementations agreed with the owner across replacement. The
+expiry check requires a fresh login and a successful read. The stale
+case requires the owner's 4006 and a live token, and the expired case
+requires a 1008. A supplemental concurrent run observed 168 timer
+closes and seven early freshness lapses, all with `not_started` on the
+next read. The source inventory and historical EC-008 result are unchanged.
+
 ## M7 completion rule
 
 The matrix is complete only when every applicable row has a concrete test or
@@ -574,3 +590,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-07T08:14:05+10:00: Task-row link E1-38 added (open, not a completion): a deliberate change to verified M7 behaviour. A relay that stops in order now writes a graceful departure marker, and a survivor that reads a marker matching the last beacon boot it observed excuses that peer from readiness on one pass, so survivors need not report unready through an announced stop; a killed relay, a present beacon and a failed read still fail closed. Touches FP-10/EC-011 (route reachability is part of readiness) and EC-023 (owner death); `verify-m7-production` now takes its fail-closed readiness evidence from a cut path and asserts survivor readiness across the graceful stop. Every changed assertion is listed old → new in [tasks.md](tasks.md) E1-38 and E1-58. Local evidence only on `b21fa5f2` (whole `scripts/m7-harness-verify.sh`, one run, macOS); no hosted run, and the owner has not yet acknowledged the change. The matrix count and row statuses are unchanged.
 - 2026-12-14T13:19:34+10:00 — [E1-94](tasks.md) added as an open device-attachment case alongside EC-023 and EC-025. Two installed handoffs reached a fresh epoch only after a ten-second timeout. The historical consumer cases retain their original scope and dates.
 - 2026-12-14T13:33:49+10:00 — [E1-94](tasks.md) first completion locally. Fresh authenticated device routes and the immediate worker change passed alongside the EC-023 and EC-025 three-relay gates. Consumer cache behaviour remains unchanged.
+- 2026-12-14T14:02:58+10:00 — [E1-82](tasks.md) reopened for the additional EC-008 filesystem boundary. The installed build at `2f525e3e` sometimes closed 1011 before the server timer fired. Preserve the documented freshness and expiry distinction.
+- 2026-12-14T14:11:44+10:00 — [E1-82](tasks.md) re-verified locally for EC-008. Matched the installed SDK close to the owner decision through both Node hosts. The earlier credential and echo boundaries retain their original dates.
