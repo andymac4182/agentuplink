@@ -9,6 +9,7 @@
 //
 // Configuration (see README.md):
 //   PORT                   port to listen on (default 3000)
+//   RELAY_HTTP_HOST        bind address (default 127.0.0.1, demo stays local)
 //   METRICS_PORT           loopback port the relay's metrics are served on
 //                          (default 9464)
 //   RELAY_CONFIG           path of the relay's TOML file (default ./relay.toml)
@@ -41,6 +42,7 @@ const {
   assertRelayMount,
   createHostDispatcher,
   listen,
+  sampleBindHost,
   normalizePublicOrigin,
   pathOf,
   safeErrorFields,
@@ -284,13 +286,15 @@ async function main(options = {}) {
   // Listen first: /healthz answers while the relay is still starting.
   const port = portFromEnvironment('PORT', 3000)
   const metricsPort = portFromEnvironment('METRICS_PORT', 9464)
-  await listen(server, port)
+  const host = sampleBindHost(options.login, process.env.RELAY_HTTP_HOST)
+  const acpHost = acpHttp2Server && sampleBindHost(options.login, process.env.ACP_HTTP2_HOST)
+  await listen(server, { port, host })
   // Loopback only: see `metricsServer` above.
   await listen(metricsServer, { port: metricsPort, host: '127.0.0.1' })
   if (acpHttp2Server) {
     await listen(acpHttp2Server, {
       port: portFromEnvironment('ACP_HTTP2_PORT', 0),
-      host: process.env.ACP_HTTP2_HOST || '127.0.0.1',
+      host: acpHost,
     })
   }
   const listening = { port: server.address().port, metrics_port: metricsServer.address().port }

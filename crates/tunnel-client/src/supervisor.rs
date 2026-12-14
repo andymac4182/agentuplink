@@ -1664,6 +1664,42 @@ fn interrupted_during_backoff(
     }
 }
 
+enum BackoffWait {
+    Retry,
+    Stop(StopRequest),
+}
+
+/// Publish a backoff only after registering the one-shot wake that can end it.
+/// `ReconnectNow` deliberately stores no permit, so an observer that requests
+/// a reconnect from the published backoff must be able to wake this wait.
+async fn wait_for_backoff<S, P>(
+    stop: &mut Stops<'_, S>,
+    reconnect_now: &ReconnectNow,
+    delay: std::time::Duration,
+    publish: P,
+) -> Result<BackoffWait, SupervisorError>
+where
+    S: StopSource,
+    P: FnOnce(),
+{
+    let woken = reconnect_now.waiting.notified();
+    tokio::pin!(woken);
+    // Register before publishing `backoff`: observers may synchronously call
+    // `ReconnectNow::request()` after seeing that publication.
+    woken.as_mut().enable();
+    publish();
+
+    // The wait races the stop request, `biased` toward it: a process sleeping
+    // in backoff exits on the first signal, not after the delay. The host's
+    // `ReconnectNow` ends it early and changes nothing else.
+    tokio::select! {
+        biased;
+        signal = stop.recv() => Ok(BackoffWait::Stop(signal?)),
+        () = tokio::time::sleep(delay) => Ok(BackoffWait::Retry),
+        () = &mut woken => Ok(BackoffWait::Retry),
+    }
+}
+
 /// The process-wide count of sockets ended by the receive deadline: a
 /// session's own count dies with it, and the timeout that ends a session is
 /// exactly the one a host wants to still see afterwards.
@@ -1985,51 +2021,41 @@ async fn run_supervised<S: StopSource, O: Observer>(
             return Err(error);
         };
         let session_id = ready.as_ref().map(|(id, _)| id.as_str());
-        publisher.advance_with(
-            SupervisorEvent::BackoffStarted {
+        let wait = wait_for_backoff(stop, reconnect_now, delay, || {
+            publisher.advance_with(
+                SupervisorEvent::BackoffStarted {
+                    attempt,
+                    delay_ms: millis(delay),
+                },
+                |status| {
+                    status.last_error_code = Some(error.code().to_owned());
+                    status.sessions = state.sessions;
+                },
+            );
+            observer.event(Event::Disconnected {
                 attempt,
+                sessions: state.sessions,
+                session_id,
+                ready_ms: ready.as_ref().map(|(_, lasted)| millis(*lasted)),
+                code: error.code(),
+                message: &error.message,
+            });
+            observer.event(Event::Backoff {
+                attempt,
+                sessions: state.sessions,
+                code: error.code(),
+                message: &error.message,
                 delay_ms: millis(delay),
-            },
-            |status| {
-                status.last_error_code = Some(error.code().to_owned());
-                status.sessions = state.sessions;
-            },
-        );
-        observer.event(Event::Disconnected {
-            attempt,
-            sessions: state.sessions,
-            session_id,
-            ready_ms: ready.as_ref().map(|(_, lasted)| millis(*lasted)),
-            code: error.code(),
-            message: &error.message,
-        });
-        observer.event(Event::Backoff {
-            attempt,
-            sessions: state.sessions,
-            code: error.code(),
-            message: &error.message,
-            delay_ms: millis(delay),
-        });
-        // The wait races the stop request, `biased` toward it: a process
-        // sleeping in backoff exits on the first signal, not after the delay.
-        // The host's `ReconnectNow` ends it early and changes nothing else.
-        let woken = reconnect_now.waiting.notified();
-        tokio::pin!(woken);
-        // Registered now, so a request from here on is not missed.
-        woken.as_mut().enable();
-        tokio::select! {
-            biased;
-            signal = stop.recv() => {
-                let signal = signal?;
-                return offline_stop.end(
-                    signal,
-                    policy.failure_policy(),
-                    observer,
-                    interrupted_during_backoff(signal, attempt, &error),
-                );
-            }
-            () = tokio::time::sleep(delay) => {}
-            () = &mut woken => {}
+            });
+        })
+        .await?;
+        if let BackoffWait::Stop(signal) = wait {
+            return offline_stop.end(
+                signal,
+                policy.failure_policy(),
+                observer,
+                interrupted_during_backoff(signal, attempt, &error),
+            );
         }
         observer.event(Event::Reconnecting {
             attempt,
@@ -4103,6 +4129,59 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(1), &mut woken)
             .await
             .expect("a request during the wait ends it");
+    }
+
+    struct RequestOnBackoff {
+        reconnect_now: ReconnectNow,
+        backoffs: u32,
+    }
+
+    impl Observer for RequestOnBackoff {
+        fn event(&mut self, event: Event<'_>) {
+            if matches!(event, Event::Backoff { .. }) {
+                self.backoffs += 1;
+                self.reconnect_now.request();
+            }
+        }
+    }
+
+    /// The host may request a reconnect synchronously from the published
+    /// backoff. The first retry uses the explicit equal-jitter floor here, so
+    /// a lost notification would leave this test waiting for thirty seconds.
+    #[tokio::test]
+    async fn reconnect_now_from_published_backoff_starts_the_next_attempt_promptly() {
+        let host = ReconnectNow::default();
+        let mut observer = RequestOnBackoff {
+            reconnect_now: host.clone(),
+            backoffs: 0,
+        };
+        let (_handle, mut source) = StopChannel::new();
+        let mut stop = Stops {
+            source: &mut source,
+            disconnect: None,
+        };
+        let retry_policy = policy(60_000, 60_000, 0);
+        let delay = retry_policy.delay(1, 0);
+        assert_eq!(delay, std::time::Duration::from_secs(30));
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            wait_for_backoff(&mut stop, &host, delay, || {
+                observer.event(Event::Backoff {
+                    attempt: 1,
+                    sessions: 0,
+                    code: "TRANSPORT_ERROR",
+                    message: "synthetic",
+                    delay_ms: millis(delay),
+                });
+            }),
+        )
+        .await
+        .expect("a published backoff request must wake promptly")
+        .expect("the synthetic backoff must not stop");
+
+        assert!(matches!(result, BackoffWait::Retry));
+        assert_eq!(observer.backoffs, 1);
     }
 
     /// The snapshot's cumulative receive-timeout count outlives the session

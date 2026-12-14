@@ -87,6 +87,7 @@ The server reads its settings from the environment:
 | Variable | Meaning |
 |---|---|
 | `PORT` | Port to listen on. Default `3000`. |
+| `RELAY_HTTP_HOST` | HTTP and WebSocket bind address. Defaults to `127.0.0.1`. With the demo login, only `127.0.0.1` and `::1` are accepted. |
 | `METRICS_PORT` | Port on `127.0.0.1` the relay's metrics are served on. Default `9464`. |
 | `RELAY_CONFIG` | Path of the relay's TOML file. Default `relay.toml` in the working directory. |
 | `CONSUMER_JWT_KEY` | Path of the RSA private key (PEM) consumer tokens are signed with. |
@@ -99,7 +100,7 @@ The server reads its settings from the environment:
 | `CONSUMER_AUTH_TIMEOUT_MS` | Dispatcher budget for authentication in milliseconds. Defaults to 5000. The login provider has its own 2000 ms timeout. |
 | `RELAY_START_TIMEOUT_MS`, `RELAY_START_RETRY_MS` | Membership startup budget and delay between retries. Defaults to 90000 and 2000 ms. |
 | `RELAY_SHUTDOWN_GRACE_MS` | Shutdown grace period in milliseconds. Defaults to 15000. |
-| `ACP_HTTP2_PORT`, `ACP_HTTP2_HOST` | Optional cleartext HTTP/2 listener. Off by default. Binds to `127.0.0.1` unless configured. |
+| `ACP_HTTP2_PORT`, `ACP_HTTP2_HOST` | Optional cleartext HTTP/2 listener. Off by default. When enabled, the same address restrictions apply as for `RELAY_HTTP_HOST`. |
 | `DEMO_USERS` | The stub login's users, as JSON: `{"alice":{"sub":"<user name in the catalog>","tenant_id":"<tenant UUID>","scope":"echo:invoke"}}`. |
 | `RELAY_LOGS` | `1` prints the relay's own log on stderr as JSON lines; `RUST_LOG` (`info`, `debug`) filters it. |
 
@@ -114,7 +115,11 @@ The executable samples own their listeners and signal handlers and exit the
 process on shutdown. To use either sample as your server entry point, call
 `main` once. Both samples accept the same options. Supply your own
 `verifySession` and derive access from the authenticated session. Omit
-`DEMO_USERS` outside a local demo.
+`DEMO_USERS` outside a local demo. Keep even the loopback demo behind a
+local-only proxy. Anyone who can reach it can name a demo user. To accept
+traffic from a separate load balancer, pass a verified `login` callback to
+`main` and explicitly set `RELAY_HTTP_HOST` to the private listener address.
+Set `ACP_HTTP2_HOST` independently if using ACP.
 
 ```js
 const { main, shutdown } = require('./server.js') // or ./server-express.js

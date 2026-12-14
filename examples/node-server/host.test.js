@@ -10,6 +10,7 @@ const {
   createHostDispatcher,
   createUpgradeTracker,
   listen,
+  sampleBindHost,
   membershipCategory,
   normalizePublicOrigin,
   refuseUpgrade,
@@ -324,6 +325,18 @@ test('draining or replacing a relay during login refuses both HTTP and upgrades'
     assert.match(socket.refusal, /^HTTP\/1\.1 503/u)
     assert.equal(socket.upgrade, undefined)
   }
+})
+
+test('demo listeners stay on numeric loopback and wider binds require a login provider', () => {
+  for (const value of [undefined, '', '127.0.0.1']) {
+    assert.equal(sampleBindHost(undefined, value), '127.0.0.1')
+  }
+  assert.equal(sampleBindHost(undefined, '::1'), '::1')
+  for (const host of ['0.0.0.0', '::', '10.0.0.4', 'localhost']) {
+    assert.throws(() => sampleBindHost(undefined, host), { code: 'HOST_CONFIG_ERROR' })
+    assert.equal(sampleBindHost(async () => null, host), host)
+  }
+  assert.equal(sampleBindHost(async () => null), '127.0.0.1')
 })
 
 test('partial startup closes bound listeners and releases bind error handlers', async t => {

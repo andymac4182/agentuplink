@@ -196,6 +196,19 @@ async function startRelayWithRetry({
   return null
 }
 
+// The optional demo login trusts a header, so keep it on numeric loopback
+// addresses. A network listener needs a real login provider and an explicit
+// address. A proxy must never expose a demo listener to remote callers.
+function sampleBindHost(login, configuredHost) {
+  const host = configuredHost || '127.0.0.1'
+  if (typeof login !== 'function' && host !== '127.0.0.1' && host !== '::1') {
+    const error = new Error('a non-loopback listener requires a login provider')
+    error.code = 'HOST_CONFIG_ERROR'
+    throw error
+  }
+  return host
+}
+
 function listen(server, options) {
   return new Promise((resolve, reject) => {
     let settled = false
@@ -659,6 +672,7 @@ module.exports = {
   safeErrorFields,
   startRelayWithRetry,
   listen,
+  sampleBindHost,
   closeListener,
   createUpgradeTracker,
   refuseUpgrade,

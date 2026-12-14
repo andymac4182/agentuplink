@@ -48,7 +48,7 @@ The deployment they are built for:
 
 - Both addons use Node-API version 8, so one binary serves every Node and Electron version that provides it; nothing is rebuilt for Electron.
 - `package.json` declares `"engines": { "node": ">=20" }`.
-- What this repository's CI actually runs: Node 24, and Electron 45.6.1 for the client. Other versions are expected to work through Node-API and are not exercised.
+- CI checks native installation and loading on Node 20 and 24. The installed samples run with Electron 45.6.1 and Node 24 on Linux and macOS, plus Node 26 on Linux. Windows runs the client sample on Node 24. Use Node 24 or later for the separate filesystem SDK.
 
 ### Versioning
 
@@ -56,12 +56,7 @@ The package version equals the repository's Cargo workspace version (`0.1.0` now
 
 ## 2. Install
 
-```sh
-npm install @agentuplink/relay-napi     # in the Node server
-npm install @agentuplink/client-napi    # in the Electron application
-```
-
-**Until the first npm publish these names are not on the registry.** Install from tarballs: the `napi` GitHub workflow (`.github/workflows/napi.yml`) packs both, with every platform's library, and uploads them as the artifact `napi-tarballs` of its run. Keep the artifact's `SHA256SUMS` beside the archives.
+**Start with the matched tarballs.** Until the first npm publication, registry installation returns `404`. Download the `napi-tarballs` artifact from one `napi packages` workflow run for your revision. Keep its `SHA256SUMS` beside the two archives. Run the installer in a clean working copy of each npm project. It replaces `node_modules` and skips install scripts. After installation, restore the trusted dependency build steps your application needs.
 
 ```sh
 node /path/to/agentuplink/scripts/napi-install.cjs \
@@ -81,6 +76,13 @@ the manifest dependency to its exact version, and proves a clean
 without them `npm ci` fails rather than consulting an unpublished registry.
 For a one-off local tarball, omit `--checksums`; the installer still checks
 the package name, matched version, exact layout and native object target.
+
+After both packages have been published, you can instead install the matching version from the registry.
+
+```sh
+npm install --save-exact @agentuplink/relay-napi@0.1.0     # in the Node server
+npm install --save-exact @agentuplink/client-napi@0.1.0    # in the Electron application
+```
 
 To make a tarball yourself from a checkout, for the platform you build on, build the library and hand it to the pack tool (`scripts/napi-pack.cjs`; Node built-ins only). It prints the tarball's path as its last line and refuses a library that is not an object file of the platform it is named for:
 
@@ -134,7 +136,7 @@ The relay needs seven things from outside your server. The project ships command
 To build the tools from a checkout (Rust 1.95.0, pinned by `rust-toolchain.toml`):
 
 ```sh
-cargo build --release --locked -p tunnel-relay -p tunnel-authority -p tunnel-client
+cargo build --release --locked -p tunnel-relay -p tunnel-authority -p tunnel-client -p tunnel-deadman
 ```
 
 The archives are development builds: the macOS executables are not code-signed or notarised and the Windows ones are not Authenticode-signed (the archive's own `README.txt` says so).
@@ -477,7 +479,7 @@ With `path_prefix = "/tunnel"` every relay route lives under it. The prefix is w
 | `ANY /v1/devices/{device}/services/{service}/fs` | Filesystem descriptor and 9P WebSocket |
 | `GET /v1/tunnel/control`, `GET /v1/tunnel/data` | Device sockets (WebSocket upgrades) |
 
-One relay path is **outside** the prefix. RFC 9728 fixes the protected-resource metadata of `/tunnel/v1/.../http/...` at `/.well-known/oauth-protected-resource/tunnel/v1/.../http/...`. Hand exactly that path family (`relay.wellKnownPath` and everything under it) to `relay.handleRequest`, before application authentication: it is public metadata. If the public origin differs from the authority Node sees, set `[http_forward].public_url` to the public `https://host[:port]`; otherwise the metadata and its challenge can name the wrong resource. For an unauthenticated host rejection, return a `WWW-Authenticate: Bearer` challenge (including the matching `resource_metadata` URL for HTTP profiles), rather than a bare `401`. Every other root path stays yours; the relay answers `404` for anything else it is handed outside the prefix. You need this only when `[http_forward]` is configured.
+One relay path is **outside** the prefix. RFC 9728 fixes the protected-resource metadata of `/tunnel/v1/.../http/...` at `/.well-known/oauth-protected-resource/tunnel/v1/.../http/...`. Hand exactly that path family (`relay.wellKnownPath` and everything under it) to `relay.handleRequest`, before application authentication: it is public metadata. If the public origin differs from the authority Node sees, set `[http_forward].public_url` to the public `https://host[:port]`; otherwise the metadata and its challenge can name the wrong resource. For an unauthenticated host rejection, return a `WWW-Authenticate: Bearer` challenge (including the matching `resource_metadata` URL for MCP), rather than a bare `401`. Every other root path stays yours; the relay answers `404` for anything else it is handed outside the prefix. You need this only when `[http_forward]` is configured.
 
 For example, a host-side refusal for `/tunnel/v1/.../http/mcp` should name the configured public origin, such as `WWW-Authenticate: Bearer realm="agentuplink", resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/tunnel/v1/.../http/mcp"`; do not build that origin from an untrusted forwarded `Host` header.
 
@@ -505,9 +507,9 @@ drop_request_headers = ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-por
 - Common ones the built-in list does not have: `x-amzn-trace-id` (AWS), `x-cloud-trace-context` (Google Cloud), `cf-ray` (Cloudflare), `fly-request-id` (Fly.io). [`examples/node-server/relay.example.toml`](../examples/node-server/relay.example.toml) has the list commented out; a test uncomments it and requires the relay to accept it.
 - **Headers the relay reads or decides on cannot be listed**; the configuration is refused if one is. Among them `authorization`, `cookie`, `host`, every `content-*`, `mcp-*` and `acp-*` name, and **`origin`**. Because `origin` can never be dropped and no profile lists it, **a browser cannot call an http-forward route directly**: its requests carry `origin` and are refused `400`. Call those routes from your server or from a non-browser client.
 - A header only one route of your own adds can also be removed per request with the handlers' `removeHeaders` option (section 3.4).
-- The reference is [embedding.md](embedding.md#headers-your-infrastructure-adds). The relay's side is tested in `crates/tunnel-relay/tests/e1_embedded_ingress.rs`; an MCP exchange behind a real load balancer through an embedded relay is not run by any gate.
+- See the [header rules](embedding.md#headers-your-infrastructure-adds). The `e1_embedded_node` gate exercises discovery, authentication challenge, initialisation and an MCP echo through Envoy with the explicit drop list. Test any headers added by your own proxy.
 
-**ACP needs HTTP/2 into Node.** The `acp-http-v1` profile admits HTTP/2 consumers only ([acp.md](acp.md)), and the version that counts is the one on the connection into Node, not the one the client spoke to your load balancer. A host on `node:http`, or a load balancer that speaks HTTP/1.1 to its backends, gets `501` with code `HTTP_UNSUPPORTED_FEATURE`, `not_dispatched`, for every ACP request. Serve ACP from a `node:http2` server (`http2.createServer` or `createSecureServer` with a request handler; the compatibility API's request and response objects are accepted by `handleRequest`) that the balancer reaches over HTTP/2, cleartext or TLS. MCP and every other route accept both versions. Device sockets and consumer WebSockets are HTTP/1.1 upgrades and stay on an HTTP/1.1 listener. Tested with a cleartext `node:http2` server against a stand-in relay (`crates/relay-napi/test/http-version.test.js`) and, for the relay's side, in `e1_embedded_ingress.rs`; **an ACP exchange end to end through an HTTP/2 host is not tested.**
+**ACP needs HTTP/2 into Node.** The `acp-http-v1` profile admits HTTP/2 consumers only ([acp.md](acp.md)), and the version that counts is the one on the connection into Node, not the one the client spoke to your load balancer. A host on `node:http`, or a load balancer that speaks HTTP/1.1 to its backends, gets `501` with code `HTTP_UNSUPPORTED_FEATURE`, `not_dispatched`, for every ACP request. Serve ACP from a `node:http2` server (`http2.createServer` or `createSecureServer` with a request handler; the compatibility API's request and response objects are accepted by `handleRequest`) that the balancer reaches over HTTP/2, cleartext or TLS. MCP and every other route accept both versions. Device sockets and consumer WebSockets are HTTP/1.1 upgrades and stay on an HTTP/1.1 listener. The installed `node:http` and Express samples each verify ACP rejection on HTTP/1.1 and successful `initialize` with a connection ID on a separate cleartext HTTP/2 listener. Check prompts, permission callbacks, streaming and cancellation through your deployment before enabling those operations.
 
 ## 4. Cluster mode
 
@@ -868,7 +870,18 @@ Treat the overlap as a delivery window. New registrations with the old key fail 
 
 Each relay accepts up to four credential reads and writes combined. Schedule fairly across tenants in the trusted host and back off on `CREDENTIAL_BUSY`. Calling `shutdown()` closes admission and waits for outstanding credential replies. Keep the saved ID until you have recorded the result. Count all registrations in your device inventory, including expired and revoked credentials. The default catalog limit is 1,024 per device. Plan [re-enrolment](operator.md#21-device-credentials) before reaching it.
 
-If the old key was lost, compromised, revoked or has already expired, use the [operator's revocation and replacement procedure](operator.md#21-device-credentials). For the standalone Unix CLI, use [two-stage renewal](runtime.md#credential-renewal) and the same catalog operation via `tunnel-relay add-credential`. The CLI never needs the user's browser refresh token.
+If the old key was lost, compromised, revoked or has already expired, use the [operator's revocation and replacement procedure](operator.md#21-device-credentials).
+
+#### Renew a standalone Unix CLI through the same Node server
+
+Run the following steps under the account that owns the profile. Keep the CLI and Electron from connecting simultaneously as the same device. Behind the Node TLS terminator, set `device_auth = "key-proof"` in `[connection]` and point the profile at real credential files. The CLI reads those files. Its supervisor keeps using the current key during renewal.
+
+1. Start [two-stage renewal](runtime.md#credential-renewal) with `tunnel-client credentials renew --config client.toml --csr-out successor.csr`. Keep the pending key on the device. Send the CSR to the same external issuer as the current certificate.
+2. Have the trusted Node operator call `relay.addDeviceCredential` and reconcile an uncertain result as above. An operator with the relay configuration can alternatively use `tunnel-relay add-credential`. Confirm registration before delivering the issued public certificate.
+3. Stop submitting work and complete the swap with `tunnel-client credentials renew --config client.toml --certificate successor.pem`. Have the service manager restart `connect` once, within the overlap. For a manually supervised process, run `tunnel-client disconnect --config client.toml`, wait for the old process to exit, then run `tunnel-client connect --config client.toml`.
+4. Wait for a fresh ready session and verify an existing grant. If the response to an earlier write was lost, check its outcome before retrying.
+
+The application renews its own user login as described in [consumer authentication](#36-consumer-authentication). Keep browser refresh tokens out of the CLI, its profile and its environment.
 
 ### 6.4 Events
 
@@ -1134,7 +1147,7 @@ Open task rows in [tasks.md](tasks.md) an integrator can meet, and gaps this gui
 Platforms and packaging:
 
 - **No Windows relay (M6-C83, closed as a decision).** The relay is not built, tested or shipped for Windows and refuses to start there. Run your Node server's relay on Linux or macOS.
-- **No enrolment API in the addon, and none on Windows in the tools.** `client-napi` starts a client from credentials it is given; it generates no key and no certificate request. `tunnel-client credentials create` and `credentials import` refuse to run on Windows (they need owner-only file permissions the tool does not set there). A Windows application generates the key pair and the request in its own code (section 6.3).
+- **The host manages enrolment.** `client-napi` can generate a fresh key and CSR in memory with `createDeviceCsr`. The host protects the key and obtains the signed certificate from an external issuer. Windows applications must manage their own storage because the file-based CLI credential commands require Unix permissions (section 6.3).
 - **`tunnel-deadman` is not in the npm package and works on Unix only** (section 7.1). On Windows, child processes an export started are not ended by a guard if the application dies.
 - **No musl, no `win32-arm64`.** Alpine-based images cannot load either addon.
 - **A signed or notarised Electron application is not exercised (E1-56).** Not covered by any gate: signing with a real Team ID with library validation on, notarisation, Authenticode, the unpacked `tunnel-deadman` and `TUNNEL_DEADMAN_BIN`, a bundle produced by `@electron/packager` or electron-builder, an installer or update, the asar-integrity fuse, a real sleep and `powerMonitor` resume, and reconnect, rotation and a terminal credential error under Electron (those three are covered under plain Node).
@@ -1150,9 +1163,9 @@ Platforms and packaging:
 Embedded relay behaviour:
 
 - **Header bytes outside ASCII on plain requests.** Header values cross between Node and the addon as JavaScript strings. A request header value with bytes `0x80` to `0xFF` reaches the relay re-encoded as UTF-8; a non-ASCII response header value is re-encoded on the way out, and one Node cannot write is answered `502`. Upgraded sockets carry the request head as received.
-- **ACP needs HTTP/2 into Node** (section 3.9). A host on `node:http`, or behind a balancer that speaks HTTP/1.1 to its backends, cannot serve ACP: every request is `501`. An ACP exchange end to end through an HTTP/2 host is not tested.
+- **ACP needs HTTP/2 into Node** (section 3.9). The installed samples exercise initialisation over HTTP/2 and the `501` refusal on HTTP/1.1. Verify the rest of the exchange through your proxy.
 - **Browsers are refused on http-forward routes.** A request with an `origin` header is answered `400 HTTP_INVALID_HEAD`, and `origin` cannot be put in `drop_request_headers`. MCP and ACP through the tunnel are for servers and non-browser clients.
-- **An MCP exchange behind a real load balancer through an embedded relay is not run by any gate.** The header drop list is tested at the relay's ingress; the embedded gate exercises the echo route and the metadata route behind Envoy.
+- **MCP requires a header policy for your load balancer.** The Envoy gate checks the listed headers and an MCP exchange. Check the actual headers added by your proxy and tracing stack (section 3.9).
 - **A peer-key rotation triggered with `relay.reloadPeerKeys()` on a real cluster is not tested** (section 4.6), and the configuration file is not re-read for it (M8-C48).
 - **A request that races an ordered `shutdown()` can still leave another instance unready for a few seconds (E1-39, what the fix does not cover).** Since E1-39 a stopping relay answers its peers until its departure is announced, and the others stay ready across the stop (section 4.5). What remains: an instance that forwards a request to the stopped one just after its peer listener closed, from a route it looked up up to 5 s earlier, sees the dial fail and is unready until its next probe pass (at most 5 s), which excuses the stopped instance at once. This is read from the code, not constructed by any gate. If the departure cannot be written (Redis is away during the stop), `shutdown()` still completes within its bound and the others fall back to the rule for a killed instance in section 4.5. Nothing is admitted that should not be.
 - **The graceful-departure announcement is a deliberate change still awaiting verification (E1-38), with accepted limits (E1-40):** two live processes sharing one `node_id` can race it; a relay handle garbage-collected with the event loop running, and a relay that stopped itself, announce by a path that is read, not tested; requests on already-accepted keep-alive connections are served until the relay's sessions close; and an embedded relay has no listener, so your server must stop accepting.
@@ -1166,11 +1179,13 @@ Embedded relay behaviour:
 - **Unexplained, seen once each in the embedded gate:** a device's control socket ended `TRANSPORT_ERROR "control read failed"` 106 s after ready under extreme CPU load (E1-29, 1 failure in 9 runs, not reproduced); a restarted host failed `Address already in use` on its peer port about 30 s after the port was freed, on a machine running other loops (E1-49; the likely cause is a peer port in the ephemeral range, section 4.1). Both recover by the ordinary retry.
 - **Other open E1 rows concern this repository's test harness, not the addons:** E1-34 and E1-44 (intermittent failures of an ACP cluster scenario; the E1-34 cause is addressed and awaiting verification) and E1-59 (other gates' socket-count assumptions under candidate redials).
 
-Not provided at all:
+Catalog administration follows a separate path.
 
-- **The catalog has no API.** Enrolment and revocation are `tunnel-relay` commands that need the relay configuration and Redis access; on a host that runs only Node you need the release archive's `tunnel-relay` executable beside your server, or a separate administration host.
+- **Provisioning and revocation use `tunnel-relay`.** Run those commands from a trusted host with the relay configuration and Redis access. For [same-device renewal](#renew-the-same-device-before-expiry), the Node relay exposes `addDeviceCredential` and `isDeviceCredentialActive` to the trusted host. Your application controls who may request that change.
 
 ## 11. Samples and publishing
+
+The sample HTTP and WebSocket listener defaults to `127.0.0.1`. The optional ACP listener also defaults to loopback. Keep the demonstration login and any proxy in front of it local. To accept requests from a remote load balancer, supply your own `login` callback to `main` and set `RELAY_HTTP_HOST` and, for ACP, `ACP_HTTP2_HOST` to the intended private addresses.
 
 - [`examples/node-server/README.md`](../examples/node-server/README.md): `server.js` (with `node:http` only; read this one) and `server-express.js` (the same server for Express 5), `relay.example.toml` with every field explained, and a README. Both servers retry the start on its code, swap credentials through the handlers' options, route on `relay.pathPrefix`, answer `/readyz` from `relay.ready()` and serve `relay.metrics()` on a loopback listener.
 - [`examples/electron-app/README.md`](../examples/electron-app/README.md): `main.js` and `tunnel-worker.js`, a minimal Electron application running the client in a `utilityProcess`, with PEM credentials passed over the message port, an ordered stop on quit and the single-instance lock; `client.example.toml`.

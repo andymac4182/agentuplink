@@ -461,6 +461,21 @@ requires a 1008. A supplemental concurrent run observed 168 timer
 closes and seven early freshness lapses, all with `not_started` on the
 next read. The source inventory and historical EC-008 result are unchanged.
 
+## Embedded socket capacity (E1-89)
+
+[Task E1-89](tasks.md) extends EC-033 to the key-proof ingress during
+rotation. Fill the steady capacity, exercise all eight overlapping
+replacements and require a typed refusal for excess control and data.
+Keep a sibling responsive and require sequence continuity through the
+new carriers after the two directional fences drain.
+
+Verified locally. Completed at 2026-12-14T14:30:19+10:00. At `90525869` a temporary
+copy of the [socket fixture](../crates/tunnel-relay/src/http/device_proof_tests.rs)
+used a nine-device limit on one ingress. All ten runs passed with a
+live stream on each device. Every handoff advanced from sequence one
+to two, including the sibling's next rotation. This measures admission
+at the configured ceiling and leaves the historical EC-033 row intact.
+
 ## M7 completion rule
 
 The matrix is complete only when every applicable row has a concrete test or
@@ -592,3 +607,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-14T13:33:49+10:00 — [E1-94](tasks.md) first completion locally. Fresh authenticated device routes and the immediate worker change passed alongside the EC-023 and EC-025 three-relay gates. Consumer cache behaviour remains unchanged.
 - 2026-12-14T14:02:58+10:00 — [E1-82](tasks.md) reopened for the additional EC-008 filesystem boundary. The installed build at `2f525e3e` sometimes closed 1011 before the server timer fired. Preserve the documented freshness and expiry distinction.
 - 2026-12-14T14:11:44+10:00 — [E1-82](tasks.md) re-verified locally for EC-008. Matched the installed SDK close to the owner decision through both Node hosts. The earlier credential and echo boundaries retain their original dates.
+- 2026-12-14T14:30:19+10:00 — [E1-89](tasks.md) added to EC-033 for real key-proof socket admission and ordered drain at a full ingress. The historical stream and tenant limits keep their original evidence.
+- 2026-12-14T14:30:19+10:00 — [E1-89](tasks.md) first completion locally. Ten nine-device runs at `90525869` verified exact overlap capacity, typed refusals, healthy sibling traffic and non-empty sequence fences before traffic on the replacement.

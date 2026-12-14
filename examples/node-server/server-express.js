@@ -18,7 +18,7 @@
 // The optional host settings are the same as server.js: CONSUMER_AUTH_CHALLENGE
 // (a trusted complete challenge), CONSUMER_AUTH_PUBLIC_ORIGIN (an HTTPS origin
 // for metadata challenges), CONSUMER_AUTH_TIMEOUT_MS, ACP_HTTP2_PORT and
-// ACP_HTTP2_HOST, RELAY_START_TIMEOUT_MS, RELAY_START_RETRY_MS and
+// ACP_HTTP2_HOST, RELAY_HTTP_HOST, RELAY_START_TIMEOUT_MS, RELAY_START_RETRY_MS and
 // RELAY_SHUTDOWN_GRACE_MS.
 
 const http = require('node:http')
@@ -34,6 +34,7 @@ const {
   assertRelayMount,
   createHostDispatcher,
   listen,
+  sampleBindHost,
   normalizePublicOrigin,
   pathOf,
   safeErrorFields,
@@ -216,12 +217,14 @@ async function main(options = {}) {
   consumerAuth = createConsumerAuthFromEnv(options.login ? { login: options.login } : {})
   const port = portFromEnvironment('PORT', 3000)
   const metricsPort = portFromEnvironment('METRICS_PORT', 9464)
-  await listen(server, port)
+  const host = sampleBindHost(options.login, process.env.RELAY_HTTP_HOST)
+  const acpHost = acpHttp2Server && sampleBindHost(options.login, process.env.ACP_HTTP2_HOST)
+  await listen(server, { port, host })
   await listen(metricsServer, { port: metricsPort, host: '127.0.0.1' })
   if (acpHttp2Server) {
     await listen(acpHttp2Server, {
       port: portFromEnvironment('ACP_HTTP2_PORT', 0),
-      host: process.env.ACP_HTTP2_HOST || '127.0.0.1',
+      host: acpHost,
     })
   }
   const listening = { port: server.address().port, metrics_port: metricsServer.address().port }

@@ -487,7 +487,9 @@ async fn a_second_client_starts_after_the_first_has_ended() {
 #[tokio::test]
 #[ignore = "needs node and a built client-napi; see the top of this file"]
 async fn reconnect_now_cuts_the_wait_to_reconnect_short() {
-    run_scenario("reconnect_now", Relay::Refusing, 60_000, &[], &[]).await;
+    // Keep the port bound and force a long wait even on the first failure.
+    // Refusing TCP gets full first-retry jitter, which can be zero.
+    run_scenario("reconnect_now", Relay::Untrusted, 60_000, &[], &[]).await;
 }
 
 /// `reconnectNow()` during a connect attempt does nothing and is not kept.
