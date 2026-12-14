@@ -12,7 +12,7 @@
 // changed and never sees the host's own credential.
 //
 // Synthetic data only.  Configuration is by environment:
-//   PORT, INSTANCE, RELAY_CONFIG,
+//   PORT, INSTANCE, RELAY_CONFIG, PUBLIC_ORIGIN,
 //   JWT_KEY_PATH, JWT_KID, JWT_ISSUER, JWT_AUDIENCE, STUB_USERS (JSON)
 
 const crypto = require('node:crypto')
@@ -35,6 +35,11 @@ const users = JSON.parse(env('STUB_USERS'))
 
 const PREFIX = '/tunnel'
 const DEVICE_SOCKETS = new Set([`${PREFIX}/v1/tunnel/control`, `${PREFIX}/v1/tunnel/data`])
+const PUBLIC_ORIGIN = process.env.PUBLIC_ORIGIN || 'https://localhost'
+const MCP_RESOURCE_ROUTE = new RegExp(
+  `^${PREFIX}/v1/devices/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/services/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/http/mcp$`,
+  'i',
+)
 
 const base64url = (value) => Buffer.from(value).toString('base64url')
 
@@ -75,6 +80,16 @@ const asConsumer = (user) => ({
 })
 
 const pathOf = (req) => req.url.split('?')[0]
+
+// The application owns the authentication boundary.  For a protected MCP
+// resource it also names the public RFC 9728 document so a client can retry
+// after login; other host routes retain the application's generic challenge.
+function challengeFor(route) {
+  if (MCP_RESOURCE_ROUTE.test(route)) {
+    return `Bearer realm="agentuplink", resource_metadata="${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource${route}"`
+  }
+  return 'Bearer realm="agentuplink"'
+}
 
 /**
  * Start the relay, retrying while cluster membership is not ready.
@@ -123,7 +138,7 @@ async function main() {
     if (route === PREFIX || route.startsWith(`${PREFIX}/`)) {
       const user = authenticate(req)
       if (!user) {
-        res.writeHead(401, { 'content-type': 'text/plain' })
+        res.writeHead(401, { 'content-type': 'text/plain', 'www-authenticate': challengeFor(route) })
         res.end('log in first\n')
         return
       }
@@ -167,7 +182,7 @@ async function main() {
       // A consumer socket: the host's login, then the relay's token.
       const user = authenticate(req)
       if (!user) {
-        socket.end('HTTP/1.1 401 Unauthorized\r\nconnection: close\r\ncontent-length: 0\r\n\r\n')
+        socket.end(`HTTP/1.1 401 Unauthorized\r\nconnection: close\r\ncontent-length: 0\r\nwww-authenticate: ${challengeFor(route)}\r\n\r\n`)
         return
       }
       options = asConsumer(user)

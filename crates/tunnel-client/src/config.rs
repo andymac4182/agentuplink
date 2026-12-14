@@ -84,7 +84,14 @@ fn warn_deprecated_acp_subscribe_ms() {
 impl RuntimeConfig {
     /// Parse and validate TOML without touching the filesystem.
     pub fn parse(input: &str) -> Result<Self, RuntimeConfigError> {
-        let config: Self = toml::from_str(input)?;
+        // Deserialize the raw shape here instead of `Self`: the custom
+        // `Deserialize` implementation turns the alias/required-path
+        // conversion errors into a TOML serde error.  Keeping this direct
+        // preserves those existing static validation messages while parse
+        // failures still cross the redaction boundary below.
+        let raw: RawRuntimeConfig = toml::from_str(input)
+            .map_err(|error| RuntimeConfigError::Parse(toml_error_summary(&error, input)))?;
+        let config = Self::try_from(raw)?;
         config.validate()?;
         Ok(config)
     }
@@ -945,16 +952,82 @@ impl TryFrom<RawRuntimeConfig> for RuntimeConfig {
 #[derive(Debug)]
 pub enum RuntimeConfigError {
     Io(std::io::Error),
-    Parse(toml::de::Error),
+    /// A TOML parse/deserialization failure reduced to safe diagnostics.
+    ///
+    /// The TOML crate retains the complete source document in its error.  A
+    /// profile is host-controlled input and may contain private paths or
+    /// operator secrets, so this public error never retains that source or
+    /// exposes parser text.  See [`TomlErrorSummary`].
+    Parse(TomlErrorSummary),
     Rotation(CoreConfigError),
     Invalid(&'static str),
+}
+
+/// A redacted TOML failure suitable for client and embedding diagnostics.
+///
+/// `toml::de::Error` retains the complete input and its `Display` output can
+/// include the source line.  Keep only a bounded static category and a
+/// byte-derived location.  In particular, do not copy an unknown field name:
+/// TOML keys are untrusted profile input just like values.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TomlErrorSummary {
+    category: &'static str,
+    line: Option<usize>,
+    column: Option<usize>,
+}
+
+fn toml_error_summary(error: &toml::de::Error, input: &str) -> TomlErrorSummary {
+    let message = error.message();
+    let category = if message.starts_with("unknown field") {
+        "unknown field"
+    } else if message.starts_with("missing field") {
+        "missing field"
+    } else if message.starts_with("duplicate field") {
+        "duplicate field"
+    } else if message.starts_with("invalid type") {
+        "invalid type"
+    } else if message.starts_with("invalid value") {
+        "invalid value"
+    } else if message.starts_with("invalid length") {
+        "invalid length"
+    } else {
+        "syntax or deserialization error"
+    };
+    let (line, column) = error
+        .span()
+        .map(|span| toml_error_location(input, span.start))
+        .unwrap_or((None, None));
+    TomlErrorSummary {
+        category,
+        line,
+        column,
+    }
+}
+
+fn toml_error_location(input: &str, offset: usize) -> (Option<usize>, Option<usize>) {
+    let bytes = input.as_bytes();
+    let offset = offset.min(bytes.len());
+    let prefix = &bytes[..offset];
+    let line = prefix.iter().filter(|byte| **byte == b'\n').count() + 1;
+    let column = prefix
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(offset, |newline| offset.saturating_sub(newline + 1))
+        + 1;
+    (Some(line), Some(column))
 }
 
 impl fmt::Display for RuntimeConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => write!(formatter, "could not read runtime configuration: {error}"),
-            Self::Parse(error) => write!(formatter, "invalid TOML configuration: {error}"),
+            Self::Parse(error) => {
+                write!(formatter, "invalid TOML configuration: {}", error.category)?;
+                if let (Some(line), Some(column)) = (error.line, error.column) {
+                    write!(formatter, " at line {line}, column {column}")?;
+                }
+                Ok(())
+            }
             Self::Rotation(error) => write!(formatter, "invalid rotation policy: {error}"),
             Self::Invalid(message) => formatter.write_str(message),
         }
@@ -965,7 +1038,9 @@ impl Error for RuntimeConfigError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
-            Self::Parse(error) => Some(error),
+            // The original TOML error retains and displays the untrusted
+            // profile source.  It is intentionally not kept as a source.
+            Self::Parse(_) => None,
             Self::Rotation(error) => Some(error),
             Self::Invalid(_) => None,
         }
@@ -975,12 +1050,6 @@ impl Error for RuntimeConfigError {
 impl From<std::io::Error> for RuntimeConfigError {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error)
-    }
-}
-
-impl From<toml::de::Error> for RuntimeConfigError {
-    fn from(error: toml::de::Error) -> Self {
-        Self::Parse(error)
     }
 }
 
@@ -1045,6 +1114,69 @@ device_canary = "fixture-one"
             config.exports["echo"].device_canary.as_deref(),
             Some("fixture-one")
         );
+    }
+
+    #[test]
+    fn toml_parse_diagnostics_redact_source_values_and_keys() {
+        let marker = "PROFILE_SECRET_CANARY_84";
+        let inputs = [
+            // The source value is deliberately unterminated so the TOML
+            // parser would normally quote the marker in its diagnostic.
+            valid_toml().replace(
+                "device_id = \"fixture-one\"",
+                &format!("device_id = \"{marker}"),
+            ),
+            // Unknown-field diagnostics quote the offending key.  A profile
+            // key is untrusted input too, so it must not cross this boundary.
+            format!("{}\n{marker} = \"synthetic\"", valid_toml()),
+            // Type diagnostics may quote the invalid string value.
+            format!("limits = \"{marker}\"\n{}", valid_toml()),
+        ];
+
+        for input in inputs {
+            let error = RuntimeConfig::parse(&input).expect_err("malformed profile");
+            let message = error.to_string();
+            assert!(
+                message.starts_with("invalid TOML configuration:"),
+                "missing stable TOML category: {message}"
+            );
+            assert!(
+                message.contains("line ") && message.contains("column "),
+                "missing safe TOML location: {message}"
+            );
+            assert!(
+                !message.contains(marker),
+                "TOML diagnostic leaked input: {message}"
+            );
+            assert!(
+                !message.contains('|'),
+                "TOML diagnostic retained a source-line rendering: {message}"
+            );
+            assert!(
+                std::error::Error::source(&error).is_none(),
+                "the retained TOML source must not be available through Error::source"
+            );
+            assert!(
+                !format!("{error:?}").contains(marker),
+                "Debug retained untrusted TOML input"
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_profile_errors_remain_static() {
+        let marker = "PROFILE_SECRET_CANARY_84";
+        let input = valid_toml().replace(
+            "device_id = \"fixture-one\"",
+            &format!("device_id = \"{marker}/invalid\""),
+        );
+        let error = RuntimeConfig::parse(&input).expect_err("invalid device id");
+        let message = error.to_string();
+        assert_eq!(
+            message,
+            "device_id must contain 1 to 128 ASCII letters, digits, dots, hyphens, or underscores"
+        );
+        assert!(!message.contains(marker));
     }
 
     #[test]

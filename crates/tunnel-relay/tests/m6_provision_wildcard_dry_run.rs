@@ -37,6 +37,16 @@ fn dry_run(work: &Path, name: &str, service: &str, grant: &str) -> Output {
         .as_str()
         .expect("[device].certificate");
 
+    let ca_key = rcgen::KeyPair::generate().expect("device CA key");
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    let ca = ca_params
+        .self_signed(&ca_key)
+        .expect("device CA certificate");
     let key = rcgen::KeyPair::generate().expect("device key");
     let mut params = rcgen::CertificateParams::default();
     params.subject_alt_names.push(rcgen::SanType::URI(
@@ -44,10 +54,35 @@ fn dry_run(work: &Path, name: &str, service: &str, grant: &str) -> Output {
             .try_into()
             .expect("device role SAN"),
     ));
-    let certificate = params.self_signed(&key).expect("device certificate");
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let certificate = params
+        .signed_by(&key, &ca, &ca_key)
+        .expect("device certificate");
     let dir = work.join(name);
     fs::create_dir_all(&dir).expect("case dir");
     fs::write(dir.join(certificate_name), certificate.pem()).expect("write certificate");
+    let ca_path = dir.join("device-ca.pem");
+    fs::write(&ca_path, ca.pem()).expect("write device CA");
+
+    // The checked-in M1 relay is a shape/reference file and intentionally
+    // points at credentials absent from the source tree.  Supply a local CA
+    // so this dry run exercises the same trust boundary as the operator path.
+    let config = repository().join("examples/m1-relay.toml");
+    let config_text = fs::read_to_string(&config).expect("read relay example");
+    let config_text: String = config_text
+        .lines()
+        .map(|line| {
+            if line.starts_with("device_tls_client_ca = ") {
+                format!("device_tls_client_ca = {:?}", ca_path.to_string_lossy())
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let config_path = dir.join("relay.toml");
+    fs::write(&config_path, config_text).expect("write relay config");
 
     // Replace exactly the two `operations = ...` lines, in document order:
     // the service's and then the grant's.
@@ -73,7 +108,7 @@ fn dry_run(work: &Path, name: &str, service: &str, grant: &str) -> Output {
     fs::write(&path, records).expect("write records");
     Command::new(env!("CARGO_BIN_EXE_tunnel-relay"))
         .args(["provision-catalog", "--config"])
-        .arg(repository().join("examples/m1-relay.toml"))
+        .arg(&config_path)
         .arg("--records")
         .arg(&path)
         .arg("--dry-run")

@@ -83,6 +83,15 @@ export interface EndpointOptions {
   wrongAccept?: boolean;
   /** Select an extension nothing offered. */
   selectExtension?: string | undefined;
+  /**
+   * Optional host-side authentication hook for login-contract tests. A
+   * returned failure is answered before the descriptor or upgrade response.
+   * The hook sees headers only; it never receives a token payload to retain.
+   */
+  authorize?: (
+    phase: 'descriptor' | 'upgrade',
+    headers: Record<string, string | string[] | undefined>,
+  ) => Failure | undefined;
   /** Drive the session. Called once per upgraded connection. */
   onConnection?: (connection: ServerConnection) => void;
   /** Called for each decoded request; return replies to send. */
@@ -93,7 +102,11 @@ export interface Endpoint {
   url: string;
   /** Headers of the last descriptor `GET`, so a test can assert what was sent. */
   lastDescriptorHeaders: Record<string, string | string[] | undefined>;
+  /** Every descriptor request, in order. */
+  descriptorHeaders: Record<string, string | string[] | undefined>[];
   lastUpgradeHeaders: Record<string, string | string[] | undefined>;
+  /** Every upgrade request, in order. */
+  upgradeHeaders: Record<string, string | string[] | undefined>[];
   connections: ServerConnection[];
   close(): Promise<void>;
 }
@@ -244,18 +257,30 @@ class Connection implements ServerConnection {
 /** Start the endpoint. `msize` bounds what the harness itself encodes. */
 export async function startEndpoint(options: EndpointOptions, msize = 65536): Promise<Endpoint> {
   const connections: Connection[] = [];
-  const endpoint: Partial<Endpoint> = { connections };
+  const descriptorHeaders: Record<string, string | string[] | undefined>[] = [];
+  const upgradeHeaders: Record<string, string | string[] | undefined>[] = [];
+  const endpoint: Partial<Endpoint> = { connections, descriptorHeaders, upgradeHeaders };
+
+  function sendFailure(response: ServerResponse, failure: Failure): void {
+    response.writeHead(failure.status, {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+      ...failure.headers,
+    });
+    response.end(failureBody(failure));
+  }
 
   const server: Server = createServer((request: IncomingMessage, response: ServerResponse) => {
     endpoint.lastDescriptorHeaders = request.headers;
+    descriptorHeaders.push(request.headers);
+    const authorizationFailure = options.authorize?.('descriptor', request.headers);
+    if (authorizationFailure !== undefined) {
+      sendFailure(response, authorizationFailure);
+      return;
+    }
     const failure = options.descriptorFailure;
     if (failure !== undefined) {
-      response.writeHead(failure.status, {
-        'Content-Type': 'application/json',
-        'Cache-Control': 'no-store',
-        ...failure.headers,
-      });
-      response.end(failureBody(failure));
+      sendFailure(response, failure);
       return;
     }
     response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -264,6 +289,19 @@ export async function startEndpoint(options: EndpointOptions, msize = 65536): Pr
 
   server.on('upgrade', (request: IncomingMessage, socket: Socket) => {
     endpoint.lastUpgradeHeaders = request.headers;
+    upgradeHeaders.push(request.headers);
+    const authorizationFailure = options.authorize?.('upgrade', request.headers);
+    if (authorizationFailure !== undefined) {
+      const body = failureBody(authorizationFailure);
+      const extra = Object.entries(authorizationFailure.headers ?? {})
+        .map(([name, value]) => `${name}: ${value}\r\n`)
+        .join('');
+      socket.write(
+        `HTTP/1.1 ${authorizationFailure.status} Refused\r\nContent-Type: application/json\r\n${extra}Content-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+      );
+      socket.end();
+      return;
+    }
     const rejection = options.upgradeFailure;
     if (rejection !== undefined) {
       const body = failureBody(rejection);

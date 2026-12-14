@@ -26,7 +26,8 @@ How a package finds its library, and the errors it throws when it cannot, are in
 |---|---|
 | `scripts/napi-pack.cjs` | Stages a clean directory, runs `npm pack`, and refuses a tarball that is not exactly the layout above. Refuses an unsupported platform, a `package.json` version that is not the Cargo workspace version, and a library that is not an object file of the platform it is named for |
 | `scripts/napi-smoke.cjs` | Checks an installed package: exports, version, that the mapped library is the package's own prebuild, and one call answered by native code |
-| `scripts/napi-loader.test.cjs`, `scripts/napi-pack.test.cjs` | `node --test`, no build and no npm dependency |
+| `scripts/napi-install.cjs` | Verifies a local tarball (layout, matched version, object target and optional `SHA256SUMS` entry), records it in a consuming lockfile and proves a clean `npm ci --ignore-scripts` without changing the manifest's exact addon version |
+| `scripts/napi-loader.test.cjs`, `scripts/napi-pack.test.cjs`, `scripts/napi-install.test.cjs` | `node --test`, synthetic native headers for pack/install tests; no Rust build or registry package is required |
 | `.github/workflows/napi.yml` | Builds every prebuild, packs, smoke-tests each platform, runs the sample gates, and publishes for a `napi-v*` tag only |
 
 ## One-time setup, before the first publish
@@ -142,14 +143,15 @@ If the second publish fails after the first succeeded, fix the cause and re-run 
 - **Locally**, on one platform:
 
   ```sh
-  cargo build --locked --release -p relay-napi -p client-napi      # macOS: CARGO_PROFILE_RELEASE_STRIP=none
+  if [ "$(uname -s)" = Darwin ]; then export CARGO_PROFILE_RELEASE_STRIP=none; fi
+  cargo +1.95.0 build --locked --release -p relay-napi -p client-napi
   node scripts/napi-pack.cjs --package client-napi \
        --prebuild darwin-arm64=target/release/libclient_napi.dylib --out dist
   npm publish --dry-run --access public ./dist/agentuplink-client-napi-0.1.0.tgz
   ```
 
   `npm publish --dry-run` lists what would be sent and sends nothing; it needs no login. A tarball packed this way holds one platform only: never publish it. Only the workflow's tarballs hold every prebuild.
-- **Install a tarball anywhere:** `npm install --ignore-scripts ./agentuplink-client-napi-0.1.0.tgz`, then in that project `node <repo>/scripts/napi-smoke.cjs 0.1.0 client-napi`.
+- **Install a tarball in a consumer:** `node <repo>/scripts/napi-install.cjs --project . --client-tarball ./agentuplink-client-napi-0.1.0.tgz --checksums ./SHA256SUMS`. The command copies the verified archive to `vendor/agentuplink-napi/`, binds it in `package-lock.json`, preserves the exact package version in `package.json`, and runs a clean `npm ci --ignore-scripts`; omit `--checksums` only for a tarball made locally. Then run `node <repo>/scripts/napi-smoke.cjs 0.1.0 client-napi`.
 
 ## Taking a version back
 

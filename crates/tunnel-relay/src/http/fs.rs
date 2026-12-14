@@ -685,8 +685,7 @@ async fn upgrade_session(
 
 /// The session close a reset reason names.
 ///
-/// **`AUTHORIZATION_EXPIRED` is 1008 and everything else is 1011.** The
-/// contract requires an authorization invalidation to close the session with
+/// An invalidation closes the session with
 /// 1008, and that decision is taken on the **device** — by the connector, which
 /// holds the authorization context and the clock — or by the owner when a grant
 /// moves under a live stream. Neither can reach the consumer's socket except
@@ -694,14 +693,21 @@ async fn upgrade_session(
 /// before it invalidates, so the provider never runs again and never emits its
 /// own close record.
 ///
-/// The wire has **one** code for the whole class: `AUTHORIZATION_EXPIRED`
+/// The wire has **one** code for the whole class. `AUTHORIZATION_EXPIRED`
 /// covers an expired snapshot, a revoked grant and a moved revision alike. So
 /// this maps to `AuthExpired` rather than `CapabilitiesChanged` — both close
 /// 1008, which is what a consumer branches on, and claiming to distinguish them
 /// here would be inventing a distinction the reason code does not carry.
-fn session_close_for_reset(reason: Option<u16>) -> SessionErrorCode {
+///
+/// `AUTHORIZATION_STALE` reports a local deadline. The connector anchors
+/// its window to the start of a challenge, so it can end the stream just
+/// before the token expires. Only the relay knows the token's deadline.
+/// Actual token expiry wins if both have elapsed when it handles the reset.
+fn session_close_for_reset(reason: Option<u16>, token_expired: bool) -> SessionErrorCode {
+    use tunnel_protocol::reset_reason::{AUTHORIZATION_EXPIRED, AUTHORIZATION_STALE};
     match reason {
-        Some(tunnel_protocol::reset_reason::AUTHORIZATION_EXPIRED) => SessionErrorCode::AuthExpired,
+        Some(AUTHORIZATION_EXPIRED) => SessionErrorCode::AuthExpired,
+        Some(AUTHORIZATION_STALE) if token_expired => SessionErrorCode::AuthExpired,
         _ => SessionErrorCode::SessionLost,
     }
 }
@@ -710,7 +716,7 @@ fn session_close_for_reset(reason: Option<u16>) -> SessionErrorCode {
 /// outside this module (M6-C190 review).
 #[cfg(test)]
 pub(crate) fn session_close_code_for_reset(reason: Option<u16>) -> Option<u16> {
-    session_close_for_reset(reason).close_code()
+    session_close_for_reset(reason, false).close_code()
 }
 
 /// No verdict published yet.
@@ -998,7 +1004,6 @@ async fn pump(
             }
             CarrierEvent::Reset(_) => {
                 exit_arm = PumpExit::CarrierReset;
-                close_with = Some(session_close_for_reset(reader.last_reset_reason()));
                 break;
             }
         }
@@ -1008,10 +1013,16 @@ async fn pump(
     // A RESET the connector raised out of band but never delivered in order —
     // the shape an authorization invalidation takes, because the connector
     // aborts its exchange before it resets — still decides the close code.
-    if close_with.is_none()
-        && let Some(observed) = peer_reset.borrow_and_update().as_ref()
-    {
-        close_with = Some(session_close_for_reset(Some(observed.reason)));
+    let reset_reason = if exit_arm == PumpExit::CarrierReset {
+        reader.last_reset_reason()
+    } else {
+        peer_reset
+            .borrow_and_update()
+            .map(|observed| observed.reason)
+    };
+    let token_expired = Utc::now() >= consumer_expires_at;
+    if close_with.is_none() && (exit_arm == PumpExit::CarrierReset || reset_reason.is_some()) {
+        close_with = Some(session_close_for_reset(reset_reason, token_expired));
     }
     // The actor tore this stream down and said **why**.
     //
@@ -1068,6 +1079,8 @@ async fn pump(
         phase = "fs_pump_exit",
         exit_arm = exit_arm.as_str(),
         forwarded,
+        reset_reason,
+        token_expired,
         cause_present = cause_present,
         close_code = ?close_with.and_then(SessionErrorCode::close_code),
     );
@@ -1155,12 +1168,16 @@ mod tests {
 
     #[test]
     fn m4c70_lapse_and_invalidation_keep_distinct_consumer_closes() {
-        for (reason, expected_code, expected_reason) in [
-            (Some(4_006), 1011, "SESSION_LOST"),
-            (Some(4_001), 1008, "AUTH_EXPIRED"),
-            (None, 1011, "SESSION_LOST"),
+        for (reason, token_expired, expected_code, expected_reason) in [
+            (Some(4_006), false, 1011, "SESSION_LOST"),
+            (Some(4_006), true, 1008, "AUTH_EXPIRED"),
+            (Some(4_001), false, 1008, "AUTH_EXPIRED"),
+            (Some(4_001), true, 1008, "AUTH_EXPIRED"),
+            (Some(4_005), true, 1011, "SESSION_LOST"),
+            (None, true, 1011, "SESSION_LOST"),
+            (None, false, 1011, "SESSION_LOST"),
         ] {
-            let code = super::session_close_for_reset(reason);
+            let code = super::session_close_for_reset(reason, token_expired);
             let frame = super::close_frame(code).expect("consumer close");
             assert_eq!(frame.code, expected_code);
             assert_eq!(frame.reason.as_str(), expected_reason);
@@ -1202,8 +1219,10 @@ mod tests {
             code: tunnel_http_bridge::HttpErrorCode::DeadlineExceeded,
             execution: tunnel_http_bridge::Execution::Unknown,
         };
-        let code =
-            super::session_close_for_reset(Some(tunnel_http_bridge::reset_reason_for(detail)));
+        let code = super::session_close_for_reset(
+            Some(tunnel_http_bridge::reset_reason_for(detail)),
+            false,
+        );
         let frame = super::close_frame(code).expect("a close code");
         assert_eq!(frame.code, 1011);
         assert_eq!(frame.reason.as_str(), "SESSION_LOST");

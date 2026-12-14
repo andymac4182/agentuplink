@@ -55,6 +55,12 @@ const AUDIENCE: &str = "agent-tunnel";
 const CANARY: &str = "m1-device-a-synthetic";
 const STEP_DEADLINE: Duration = Duration::from_secs(20);
 
+#[cfg(unix)]
+#[path = "m6_provisioning_process/credential_renewal.rs"]
+mod credential_renewal;
+#[cfg(unix)]
+#[path = "m6_provisioning_process/embedded_order.rs"]
+mod embedded_order;
 #[path = "m6_provisioning_process/reenrolment_drill.rs"]
 mod reenrolment_drill;
 

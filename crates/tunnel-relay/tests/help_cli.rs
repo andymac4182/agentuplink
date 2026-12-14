@@ -7,7 +7,7 @@
 
 use std::process::Command;
 
-const SUBCOMMANDS: [&str; 17] = [
+const SUBCOMMANDS: [&str; 18] = [
     "check-config",
     "check-serve-config",
     "serve",
@@ -17,6 +17,7 @@ const SUBCOMMANDS: [&str; 17] = [
     "provision-catalog",
     "add-user",
     "add-device",
+    "add-credential",
     "add-service",
     "set-grant",
     "revoke-grant",

@@ -11,6 +11,14 @@ export interface ClientOptions {
   reconnect?: boolean
 }
 
+/** A fresh in-memory device private key and the signed PKCS#10 request for it. */
+export interface DeviceCsr {
+  /** Private-key PEM. Keep it in the host's protected credential store. */
+  privateKeyPem: string
+  /** PKCS#10 certificate signing request PEM for the matching key. */
+  csrPem: string
+}
+
 /** One supervisor event: identifiers, phases, counters and codes only. */
 export type ClientEvent =
   | { type: 'ready'; sessionId: string; epoch: number; generation: number; failurePolicy: string }
@@ -57,7 +65,12 @@ export interface ClientError extends Error {
  * aborted or ended by a terminal cause -- it stays ended, its methods do
  * nothing, and `startClient` starts another.
  */
-export class Client {
+/**
+ * The handle returned by {@link startClient}. This is a type-only view: the
+ * package intentionally has no `Client` runtime export. Import it with
+ * `import type { Client } ...`; use `startClient` to obtain a handle.
+ */
+export interface Client {
   /**
    * Ask the client to stop in order. Idempotent: every call is the same
    * request and returns the same promise, which resolves once the client has
@@ -137,6 +150,15 @@ export const EVENT_QUEUE_CAPACITY: number
  * value.
  */
 export function startClient(options: ClientOptions, onEvent?: (event: ClientEvent) => void | Promise<void>): Client
+
+/**
+ * Generate a fresh device key and CSR synchronously, entirely in memory.
+ * `deviceId` must be a canonical or hyphen-less UUID. The native operation
+ * does not write files or emit events. Throws `ClientError` with
+ * `INVALID_CONFIG` for an invalid ID or `CREDENTIAL_ERROR` if key/CSR
+ * generation fails.
+ */
+export function createDeviceCsr(deviceId: string): DeviceCsr
 
 /**
  * This package's version.  The native library's is checked against it when

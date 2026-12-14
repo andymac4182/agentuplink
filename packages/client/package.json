@@ -5,28 +5,59 @@
   "description": "Shared TypeScript filesystem client for the agent-tunnel.9p.v1 profile: descriptor, authenticated WSS, 9P2000.L codec, session, bytes and limits — plus the four native framework adapters, each reached through its own export subpath and each depending on its framework by type only.",
   "license": "SEE LICENSE IN ../../LICENSE",
   "type": "module",
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "exports": {
-    ".": "./src/index.ts",
-    "./ninep": "./src/ninep/codec.ts",
-    "./files-sdk": "./src/adapters/files-sdk.ts",
-    "./mastra": "./src/adapters/mastra.ts",
-    "./just-bash": "./src/adapters/just-bash.ts",
-    "./ai-sdk": "./src/adapters/ai-sdk.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./ninep": {
+      "types": "./dist/ninep/codec.d.ts",
+      "import": "./dist/ninep/codec.js",
+      "default": "./dist/ninep/codec.js"
+    },
+    "./files-sdk": {
+      "types": "./dist/adapters/files-sdk.d.ts",
+      "import": "./dist/adapters/files-sdk.js",
+      "default": "./dist/adapters/files-sdk.js"
+    },
+    "./mastra": {
+      "types": "./dist/adapters/mastra.d.ts",
+      "import": "./dist/adapters/mastra.js",
+      "default": "./dist/adapters/mastra.js"
+    },
+    "./just-bash": {
+      "types": "./dist/adapters/just-bash.d.ts",
+      "import": "./dist/adapters/just-bash.js",
+      "default": "./dist/adapters/just-bash.js"
+    },
+    "./ai-sdk": {
+      "types": "./dist/adapters/ai-sdk.d.ts",
+      "import": "./dist/adapters/ai-sdk.js",
+      "default": "./dist/adapters/ai-sdk.js"
+    }
   },
-  "engines": {
-    "node": ">=24.0.0"
-  },
+  "types": "./dist/index.d.ts",
   "scripts": {
-    "build": "tsc --project tsconfig.build.json",
+    "prepack": "npm run build",
+    "build": "tsc --project tsconfig.build.json && node scripts/rewrite-declarations.ts",
     "typecheck": "tsc --project tsconfig.json",
     "lint": "node scripts/lint.ts",
     "lint:dist": "node scripts/lint.ts --dist",
     "test": "node --test --test-reporter=spec \"test/**/*.test.ts\"",
     "test:peers": "node --test --test-reporter=spec \"test/peers/*.peers.ts\"",
     "test:consumer-overrides": "node scripts/consumer-overrides.ts",
-    "check": "npm run lint && npm run typecheck && npm run build && npm run lint:dist && npm test && npm run test:peers",
+    "test:package": "node scripts/package-smoke.ts",
+    "check": "npm run lint && npm run typecheck && npm run build && npm run lint:dist && npm test && npm run test:peers && npm run test:package",
     "demo:adapters": "../../scripts/adapters-demo.sh",
     "fuzz:generate": "node fuzz/generate.ts"
+  },
+  "engines": {
+    "node": ">=24.0.0"
   },
   "dependencies": {},
   "peerDependencies": {

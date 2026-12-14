@@ -593,7 +593,18 @@ where
         if let Some(route) = self.try_cached(scope, now, destination).await {
             return Ok((route, now));
         }
+        self.lookup_observed(scope, now, destination).await
+    }
 
+    /// Read ownership from the directory even when this ingress was the local
+    /// owner a moment ago. A device may already hold a new data ticket from
+    /// another relay. Preserve the cache's epoch fence across the lookup.
+    pub(crate) async fn lookup_observed(
+        &self,
+        scope: OwnerScope,
+        now: DateTime<Utc>,
+        destination: Option<&VerifiedPeerBinding>,
+    ) -> Result<(OwnerRoute, DateTime<Utc>), OwnerRoutingError> {
         let lookup_started = Instant::now();
         let owner = self
             .directory
@@ -1037,6 +1048,55 @@ pub(crate) mod tests {
             Err(OwnerRoutingError::NoLiveOwner(found)) if found == scope
         ));
         assert_eq!(directory.lookups(), 2, "expired lease must force a reread");
+    }
+
+    #[tokio::test]
+    async fn a_device_handshake_finds_the_new_owner_while_a_local_route_is_cached() {
+        let now = Utc::now();
+        let scope = OwnerScope::new(Uuid::from_u128(1), Uuid::from_u128(2));
+        let lease = now + ChronoDuration::seconds(30);
+        let directory = Arc::new(TestDirectory::new(owner_with_epoch(
+            "node-a", "boot-a", 1, lease,
+        )));
+        let router =
+            OwnerRouter::with_cache_ttl(directory.clone(), identity(), Duration::from_secs(5))
+                .expect("cache policy");
+        assert!(
+            router
+                .resolve(scope, now, None)
+                .await
+                .expect("local route")
+                .is_local()
+        );
+        directory.set_owner(Some(owner_with_epoch("node-b", "boot-b", 2, lease)));
+        // An ordinary lookup can still answer from the local cache.
+        assert!(
+            router
+                .resolve(scope, now, None)
+                .await
+                .expect("local route")
+                .is_local()
+        );
+        assert_eq!(directory.lookups(), 1);
+
+        let (read, observed) = router
+            .lookup_observed(scope, now, None)
+            .await
+            .expect("fresh route");
+        let binding = remote_binding("node-b", "boot-b", now);
+        let bound = router
+            .bind_remote(scope, read, observed, &binding)
+            .await
+            .expect("verified binding");
+        assert!(!bound.is_local());
+        assert_eq!(bound.owner_token().epoch, 2);
+        assert_eq!(router.cached_owner_epoch(scope).await, Some(2));
+        assert_eq!(directory.lookups(), 2);
+        directory.set_owner(None);
+        assert!(matches!(
+            router.lookup_observed(scope, now, None).await,
+            Err(OwnerRoutingError::NoLiveOwner(found)) if found == scope
+        ));
     }
 
     /// A signed membership binding for one remote node, from a synthetic key

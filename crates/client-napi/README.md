@@ -6,8 +6,12 @@ A native addon (napi-rs) with the prebuilt library for each supported platform i
 
 ## Install
 
+Use matching, checksum-verified archives from the same build for the client
+and relay. For a pinned example lockfile use the [archive installer](https://github.com/andymac4182/agentuplink/blob/main/scripts/napi-install.cjs).
+For a new application with a local tarball run the following command.
+
 ```sh
-npm install @agentuplink/client-napi
+npm install --save-exact ./agentuplink-client-napi-0.1.0.tgz
 ```
 
 ## Use
@@ -27,6 +31,15 @@ process.on('SIGTERM', () => client.stop())
 ```
 
 In Electron, load the package in a `utilityProcess`, not the main process, and unpack `**/*.node` from the asar archive. The profile, the events, the cause codes and Electron packaging are in the [embedding guide](https://github.com/andymac4182/agentuplink/blob/main/docs/embedding-guide.md) and the [reference](https://github.com/andymac4182/agentuplink/blob/main/docs/embedding.md).
+
+## Device credentials
+
+In the trusted utility process, `createDeviceCsr(deviceId)` returns
+`{ privateKeyPem, csrPem }`. Protect the pending key on the device and
+send only the CSR to your authenticated issuer. Register the issued
+certificate on the relay before switching. Stop the client, await its
+exit and start a fresh one with the new pair. A new `ready` event confirms
+admission. See the [Electron sample](https://github.com/andymac4182/agentuplink/tree/main/examples/electron-app#rotate-device-credentials).
 
 ## Supported platforms
 

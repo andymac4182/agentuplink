@@ -12,7 +12,7 @@ use rcgen::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tunnel_transport::{
     CertificateRole, KeyProofError, KeyProofSigner, KeyProofVerifier, MAX_KEY_PROOF_CHAIN,
-    sign_key_proof,
+    sign_key_proof, verify_device_certificate_chain_pem,
 };
 
 const DEVICE_ID: &str = "0f6c3a5e-7b1d-4c2a-9e8f-1a2b3c4d5e6f";
@@ -38,18 +38,23 @@ impl Authority {
     }
 
     fn issue(&self, role_uri: &str) -> Leaf {
+        self.issue_for(role_uri, ExtendedKeyUsagePurpose::ClientAuth)
+    }
+
+    fn issue_for(&self, role_uri: &str, usage: ExtendedKeyUsagePurpose) -> Leaf {
         let key = KeyPair::generate().expect("leaf key");
         let mut params = CertificateParams::default();
         params.distinguished_name.push(DnType::CommonName, "leaf");
         params.subject_alt_names.push(SanType::URI(
             role_uri.to_owned().try_into().expect("role URI"),
         ));
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        params.extended_key_usages = vec![usage];
         let certificate = params
             .signed_by(&key, &self.certificate, &self.key)
             .expect("leaf certificate");
         Leaf {
             der: certificate.der().clone(),
+            pem: certificate.pem(),
             key,
         }
     }
@@ -57,6 +62,7 @@ impl Authority {
 
 struct Leaf {
     der: CertificateDer<'static>,
+    pem: String,
     key: KeyPair,
 }
 
@@ -72,6 +78,34 @@ impl Leaf {
 
 fn device_uri() -> String {
     format!("urn:agent-tunnel:device:{DEVICE_ID}")
+}
+
+#[test]
+fn registration_checks_the_chain_usage_role_and_limit_before_admission() {
+    let ca = Authority::new("device authority");
+    let trust = ca.pem();
+    let check =
+        |chain: &str| verify_device_certificate_chain_pem(chain.as_bytes(), trust.as_bytes());
+    let device = ca.issue(&device_uri());
+    assert_eq!(
+        check(&device.pem).expect("trusted device"),
+        tunnel_transport::leaf_identity_from_der(&device.der).expect("leaf")
+    );
+    let other = Authority::new("other authority").issue(&device_uri());
+    let server = ca.issue_for(&device_uri(), ExtendedKeyUsagePurpose::ServerAuth);
+    for wrong in [other, server] {
+        assert!(matches!(check(&wrong.pem), Err(KeyProofError::Chain(_))));
+    }
+    let peer = ca.issue("urn:agent-tunnel:peer:relay-01");
+    assert!(matches!(check(&peer.pem), Err(KeyProofError::NotDevice)));
+    assert!(matches!(check(""), Err(KeyProofError::EmptyChain)));
+    assert!(matches!(
+        check(&device.pem.repeat(MAX_KEY_PROOF_CHAIN + 1)),
+        Err(KeyProofError::ChainTooLong)
+    ));
+    let malformed = "-----BEGIN CERTIFICATE-----\nprivate-canary!\n-----END CERTIFICATE-----\n";
+    let error = check(malformed).expect_err("malformed chain");
+    assert!(!error.to_string().contains("private-canary"));
 }
 
 #[test]

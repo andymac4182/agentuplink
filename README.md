@@ -112,6 +112,8 @@ restoration of arbitrary backups.
 
 The relay and the device client are also packaged as native Node addons: `@agentuplink/relay-napi` runs the relay inside your own Node web server behind a TLS-terminating load balancer, and `@agentuplink/client-napi` runs the device client inside an Electron application.
 
+**Start with one Node instance configured as a cluster member and an Electron utility process.** Use [matched tarballs and the locked installer](examples/README.md) until the packages are published. The samples exercise both hosts, consumer expiry, and [same-device key renewal](docs/embedding-guide.md#renew-the-same-device-before-expiry). If you use filesystem exports, direct each upgrade to the current device owner. The [integration review](docs/electron-node-integration-review.md) records the original failure cases and deployment limits.
+
 - [Integration guide](docs/embedding-guide.md): from nothing to a working deployment, including prerequisites, configuration, cluster mode, load balancer requirements, Electron packaging and signing, troubleshooting and known limits.
 - [Reference](docs/embedding.md): handler, lifecycle and event behaviour, and the verification gates.
 - Samples: [`examples/node-server`](examples/node-server/) and [`examples/electron-app`](examples/electron-app/).

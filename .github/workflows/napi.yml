@@ -28,6 +28,15 @@ on:
       - 'examples/electron-app/**'
       - 'scripts/napi-*'
       - 'scripts/napi-test-support/**'
+      - 'scripts/napi-types-fixtures/**'
+      - 'crates/tunnel-test-harness/tests/e1_samples.rs'
+      - 'crates/tunnel-test-harness/tests/e1_samples/**'
+      - 'crates/tunnel-test-harness/tests/common/m7_deployment.rs'
+      - 'crates/tunnel-mcp-fixture/**'
+      - 'crates/tunnel-acp-fixture/**'
+      - 'crates/tunnel-deadman/**'
+      - 'packages/client/**'
+      - 'LICENSE'
       - '.github/workflows/napi.yml'
       - '.cargo/config.toml'
       - 'Cargo.lock'
@@ -42,6 +51,15 @@ on:
       - 'examples/electron-app/**'
       - 'scripts/napi-*'
       - 'scripts/napi-test-support/**'
+      - 'scripts/napi-types-fixtures/**'
+      - 'crates/tunnel-test-harness/tests/e1_samples.rs'
+      - 'crates/tunnel-test-harness/tests/e1_samples/**'
+      - 'crates/tunnel-test-harness/tests/common/m7_deployment.rs'
+      - 'crates/tunnel-mcp-fixture/**'
+      - 'crates/tunnel-acp-fixture/**'
+      - 'crates/tunnel-deadman/**'
+      - 'packages/client/**'
+      - 'LICENSE'
       - '.github/workflows/napi.yml'
       - '.cargo/config.toml'
       - 'Cargo.lock'
@@ -301,6 +319,10 @@ jobs:
           # Require the cases to have run, not merely nothing to have failed.
           grep -E "^(ℹ|#) pass [1-9][0-9]*$" "$RUNNER_TEMP/napi-loader.log"
           grep -E "^(ℹ|#) fail 0$" "$RUNNER_TEMP/napi-loader.log"
+      - name: Test Electron and Node host lifecycle and authentication
+        run: node --test examples/electron-app/*.test.js examples/node-server/*.test.js
+      - name: Verify locked local tarball installation
+        run: node --test scripts/napi-install.test.cjs
       - name: Run the pack tool tests
         # Not on Windows: the test lists tarballs with `tar`, and the `tar`
         # first on a Windows runner's PATH reads `C:\...` as a remote host.
@@ -378,6 +400,23 @@ jobs:
             dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
+
+      # Keep the private SDK out of the native packages' release directory.
+      - name: Build the filesystem SDK for the sample gate
+        working-directory: packages/client
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          mkdir "$RUNNER_TEMP/sample-sdk"
+          npm pack --pack-destination "$RUNNER_TEMP/sample-sdk"
+          (cd "$RUNNER_TEMP/sample-sdk" && sha256sum -- *.tgz > SHA256SUMS)
+      - name: Upload the filesystem SDK separately for the sample gate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sample-filesystem-sdk
+          path: ${{ runner.temp }}/sample-sdk
+          if-no-files-found: error
+          retention-days: 1
 
   smoke:
     name: Install and load (${{ matrix.prebuild }}, Node ${{ matrix.node }})
@@ -488,15 +527,20 @@ jobs:
   # The sample applications (examples/node-server, examples/electron-app),
   # run from the packed tarballs by scripts/napi-samples-verify.sh.
   samples:
-    name: Sample gates from the tarballs (${{ matrix.os }})
+    name: Sample gates from the tarballs (${{ matrix.os }}, Node ${{ matrix.node }})
     needs: pack
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
+            node: "24"
+            arguments: both
+          - os: ubuntu-24.04
+            node: "26"
             arguments: both
           - os: macos-15
+            node: "24"
             arguments: both
           # The relay does not run on Windows: the client sample only.
           # windows-2025, not the build job's windows-2022: this job compiles
@@ -505,6 +549,7 @@ jobs:
           # found" (run 48779384997).  ci.yml's Electron job compiles the same
           # harness on the 2025 image without it.
           - os: windows-2025
+            node: "24"
             arguments: client-only
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -530,17 +575,23 @@ jobs:
       - name: Install Rust 1.95.0
         if: hashFiles('scripts/napi-samples-verify.sh') != ''
         run: rustup toolchain install 1.95.0 --profile minimal
-      - name: Install Node 24
+      - name: Install Node ${{ matrix.node }}
         if: hashFiles('scripts/napi-samples-verify.sh') != ''
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: "24"
+          node-version: ${{ matrix.node }}
       - name: Download the tarballs
         if: hashFiles('scripts/napi-samples-verify.sh') != ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: napi-tarballs
           path: ${{ runner.temp }}/napi-tarballs
+      - name: Download the filesystem SDK for the isolated consumer
+        if: matrix.arguments == 'both'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: sample-filesystem-sdk
+          path: ${{ runner.temp }}/sample-sdk
       - name: Let Chromium's sandbox use unprivileged user namespaces
         if: runner.os == 'Linux' && hashFiles('scripts/napi-samples-verify.sh') != ''
         run: |
@@ -585,10 +636,13 @@ jobs:
             display="xvfb-run -a"
           fi
           if [[ "${{ matrix.arguments }}" == client-only ]]; then
-            bash scripts/napi-samples-verify.sh --client-only --client-tarball "$client"
+            bash scripts/napi-samples-verify.sh --client-only --client-tarball "$client" --checksums "$tarballs/SHA256SUMS"
           else
             # shellcheck disable=SC2086
-            $display bash scripts/napi-samples-verify.sh --relay-tarball "$relay" --client-tarball "$client"
+            sdk="$RUNNER_TEMP/sample-sdk"
+            (cd "$sdk" && shasum -a 256 -c SHA256SUMS)
+            $display bash scripts/napi-samples-verify.sh --relay-tarball "$relay" --client-tarball "$client" \
+              --checksums "$tarballs/SHA256SUMS" --sdk-tarball "$sdk"/agent-tunnel-client-*.tgz
           fi
 
   # Everything a release must satisfy that needs no credential, checked before

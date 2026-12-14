@@ -13,7 +13,9 @@ adapters are here too**, as export subpaths rather than as four published
 packages: `@agent-tunnel/client/files-sdk`, `/mastra`, `/just-bash` and
 `/ai-sdk`. Each depends on its framework **by type only**, so this package still
 has zero runtime dependencies and `npm test` still runs with `node_modules`
-deleted. The seventh component of implementation gate 6 — the AI SDK live
+deleted. Development imports use `src/`; the private npm archive uses compiled
+JavaScript and declarations under `dist/`, so Node never has to strip
+TypeScript from a dependency. The seventh component of implementation gate 6 — the AI SDK live
 directory tools, `createFilesystemTools` on the `/ai-sdk` subpath — is here too
 (task row M4-63).
 
@@ -128,6 +130,34 @@ npm ci && npm run typecheck
 `typescript` and `@types/node` are exact-pinned dev-only dependencies with a
 committed `package-lock.json`. They are deliberately kept out of `npm test` so
 the cross-check itself stays runnable with nothing fetched.
+
+### Installing the private package
+
+`@agent-tunnel/client` is intentionally private (`private: true`) and is not
+published to npm. To use the same build from a Node or Electron host, create a
+local archive and install that archive in the host application:
+
+```sh
+npm run build
+npm pack --pack-destination ./dist-packages
+cd /path/to/host
+npm install /path/to/packages/client/dist-packages/agent-tunnel-client-0.0.0.tgz --omit=peer
+```
+
+The archive contains only `dist/`, `README.md`, and its manifest. Its root and
+all five adapter/codec subpaths resolve to JavaScript, with a matching `.d.ts`
+target for TypeScript consumers. `npm run test:package` packs and installs the
+archive in a fresh consumer and imports every public subpath, while also
+asserting that `src/`, the lockfile, and development dependencies are absent.
+The package smoke test is part of `npm run check` and uses no registry access.
+
+The `token` option is a supplier, not a token string. A connect calls it once
+for descriptor `GET` and once again for the WebSocket upgrade, so a host can
+refresh an expiring bearer between those requests. Both tokens must authorize
+the same principal and grant: a changed identity is surfaced as `401
+UNAUTHENTICATED`, while a grant revision that moved between discovery and
+upgrade is surfaced as `409 CAPABILITIES_CHANGED`. The client does not retry or
+reconnect either case.
 
 So are the four frameworks — `files-sdk` 2.4.0, `@mastra/core` 1.65.0,
 `just-bash` 3.4.2, `ai` 7.0.94 and `@ai-sdk/provider` 4.0.11 — as exact dev
@@ -451,9 +481,10 @@ this client's own socket path would not be.
 | `npm run lint` | The invariants above, mechanically: no `any`, no suppressed error, framework imports type-only (whole-file scan: multi-line imports, `export … from`, bare and dynamic imports, `require`), no `console` in `src/`, zero runtime dependencies, exact pins that the lockfile resolves | no |
 | `npm run lint:dist` | The type-only rule against the compiled `dist/`: any framework import left after `tsc` erased the types is a run-time load. Fails if `dist/` is missing | yes (after `build`) |
 | `npm run typecheck` | `tsc` over `src/`, `test/`, `demo/`, `fuzz/` and `scripts/` | yes |
-| `npm run build` | `tsconfig.build.json`: `src/` to `dist/` as JavaScript plus declarations, relative `.ts` imports rewritten | yes |
+| `npm run build` | `tsconfig.build.json`: `src/` to `dist/` as JavaScript plus declarations, with relative `.ts` imports rewritten to `.js` in both outputs | yes |
 | `npm run test:peers` | Each adapter handed to its real framework over the loopback harness | yes |
-| `npm run check` | lint, typecheck, build, lint:dist, test, test:peers | yes |
+| `npm run test:package` | Packs the private archive, installs it in a clean consumer, checks its file set, imports every public subpath, and resolves every public declaration target | yes |
+| `npm run check` | lint, typecheck, build, lint:dist, test, test:peers, test:package | yes |
 | `npm run demo:adapters` | `scripts/adapters-demo.sh`: the four adapters through a local relay and device | yes, plus cargo, docker, openssl |
 
 All fixture values are synthetic, as `fixtures/README.md` records.

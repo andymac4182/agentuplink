@@ -381,9 +381,9 @@ fn credential_code(error: &CredentialError) -> &'static str {
         // M6-C44: the relay refuses a HELLO whose `connector_id` is not the
         // certificate's device, and a `device_id` that is not a UUID names
         // no device; both are this profile/certificate disagreement.
-        CredentialError::DeviceIdNotUuid(_) | CredentialError::DeviceIdMismatch { .. } => {
-            "CREDENTIAL_DEVICE_MISMATCH"
-        }
+        CredentialError::DeviceIdNotUuid(_)
+        | CredentialError::DeviceIdMismatch { .. }
+        | CredentialError::InvalidDeviceId => "CREDENTIAL_DEVICE_MISMATCH",
         CredentialError::CertificateUnparseable(_)
         | CredentialError::UnsupportedCertificateVersion(_)
         | CredentialError::UnsupportedPrivateKey(_)

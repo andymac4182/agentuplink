@@ -129,6 +129,13 @@ function invalid(message) {
 // contents where a path was meant, say -- is refused, not copied.
 const MAX_OPTION_LENGTH = 1024 * 1024
 
+// `tunnel-client` validates the UUID again in native code.  Keeping this
+// narrow check in the JavaScript boundary makes wrong-type and malformed
+// requests deterministic even before a native call, while never echoing the
+// supplied identifier in an error.  Both canonical and hyphen-less UUID
+// spellings are accepted by Rust's UUID parser.
+const DEVICE_ID = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})$/i
+
 const TEXT_OPTIONS = ['profileToml', 'certificatePem', 'privateKeyPem', 'serverCaPem']
 const KNOWN_OPTIONS = new Set([...TEXT_OPTIONS, 'reconnect'])
 
@@ -303,11 +310,25 @@ function startClient(options, onEvent) {
   return new Client(native_client, delivered)
 }
 
-module.exports = {
-  startClient,
-  // The most events held in native memory for a JavaScript thread that is
-  // not taking them; see `startClient` in index.d.ts.
-  EVENT_QUEUE_CAPACITY: native.EVENT_QUEUE_CAPACITY,
-  // This package's version; the native library's is checked against it at load.
-  version,
+/**
+ * Create a fresh device key and CSR synchronously, entirely in memory.  The
+ * returned private key is intentionally present only in the caller's result;
+ * it is never sent through the client's event stream.
+ */
+function createDeviceCsr(deviceId) {
+  if (typeof deviceId !== 'string') throw invalid('deviceId must be a string')
+  if (!DEVICE_ID.test(deviceId)) throw invalid('deviceId must be a UUID')
+  return native.createDeviceCsr(deviceId)
 }
+
+// Keep these as direct assignments rather than an object literal. Node's
+// CommonJS-to-ESM named-export analysis recognizes these assignments, so
+// `import { createDeviceCsr, startClient, version } from '@agentuplink/client-napi'` works on
+// the native ESM loader while the same object remains available to require().
+exports.createDeviceCsr = createDeviceCsr
+exports.startClient = startClient
+// The most events held in native memory for a JavaScript thread that is
+// not taking them; see `startClient` in index.d.ts.
+exports.EVENT_QUEUE_CAPACITY = native.EVENT_QUEUE_CAPACITY
+// This package's version; the native library's is checked against it at load.
+exports.version = version

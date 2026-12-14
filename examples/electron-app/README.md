@@ -8,9 +8,11 @@ only has to start it, hand it the device's credentials, and stop it in order.
 | File | What it is |
 |---|---|
 | `main.js` | The main process: single-instance lock, credentials, the utility process, an ordered stop before quitting, reconnect after sleep. |
+| `client-host.js` | The main-process lifecycle controller and `createElectronClientHost` factory. |
+| `client-diagnostics.js` | The allowlist for worker messages and log fields. |
 | `tunnel-worker.js` | The utility process: the client and nothing else. |
 | `client.example.toml` | The client profile, every field explained. |
-| `package.json`, `package-lock.json` | Electron 45.6.1, pinned. The lock does not list `@agentuplink/client-napi` yet, because that package is installed from a tarball until it is published. |
+| `package.json`, `package-lock.json` | Electron 45.6.1, pinned. The manifest pins the client's exact workspace version; the unpublished client is added to a copy of the lock by `scripts/napi-install.cjs`. |
 
 The sample opens no window. `main.js` marks where yours goes.
 
@@ -22,15 +24,23 @@ The reference for everything here is [docs/embedding.md](../../docs/embedding.md
 
 ## Install
 
-The package is not on the npm registry yet. Install the tarball you were
-given:
+The package is not on the npm registry yet. From the application directory,
+install the verified tarball (the installer keeps the manifest's exact
+version and records the local archive in `package-lock.json`):
 
 ```sh
-npm install ./agentuplink-client-napi-0.1.0.tgz
+node /path/to/agentuplink/scripts/napi-install.cjs \
+  --project . \
+  --client-tarball ./agentuplink-client-napi-0.1.0.tgz \
+  --checksums ./SHA256SUMS
 ```
 
+`--checksums` is the workflow artifact's sidecar; omit it for a tarball you
+just made locally.
+
 That also installs Electron from the lock file. The addon package has no
-install script and no dependencies.
+install script and no dependencies. Keep `vendor/agentuplink-napi/` with the
+lock file so a later `npm ci` remains bound to the checked tarball.
 
 ## Configure
 
@@ -49,8 +59,8 @@ relay's catalog ([docs/operator.md](../../docs/operator.md) describes how a
 device is enrolled and what its certificate must contain).
 
 Reading the key from a file keeps the sample short. In your application keep
-it in the operating system's credential store; `readClientOptions` in
-`main.js` shows where `safeStorage` goes. The client takes the PEM text and
+it in the operating system's credential store; replace `readClientOptions` in
+`main.js` with a reader for your protected credential store. The client takes the PEM text and
 never reads a credential from disk itself.
 
 ## Run
@@ -102,6 +112,29 @@ the menu or with Cmd-Q goes through the same ordered stop.
   can be retried. When `wait()` rejects, show the `code`.
 - **A `Client` is single-use.** To connect again after it ended, start a new
   worker (or call `startClient` again).
+
+## Rotate device credentials
+
+Start the controller from your trusted main process. Keep the worker, its message port and the credential store out of renderer IPC.
+
+```js
+const { createElectronClientHost } = require('./client-host')
+const host = createElectronClientHost()
+host.on('event', event => {
+  if (event.type === 'ready') console.log('Connected at epoch', event.epoch)
+})
+async function connect({ profileToml, certificatePem, privateKeyPem, serverCaPem }) {
+  await host.start({ profileToml, certificatePem, privateKeyPem, serverCaPem })
+}
+```
+
+Before expiry, generate a fresh key on the device using `createDeviceCsr(deviceId)` in a trusted utility process. Send only the CSR to your issuer and wait for your Node server to confirm [the new registration](../../docs/embedding-guide.md#renew-the-same-device-before-expiry). The controller checks the certificate lifetime and key match before draining a healthy worker. A second replacement while one is running fails with `REPLACEMENT_BUSY`.
+
+Keep `profileToml` unchanged for a credential switch. For a different profile, stop the existing worker and start the new configuration explicitly. Pause new work and call `await host.replaceCredentials(nextOptions)`. This stops the old worker before starting the new one. Wait for a fresh `ready` event to confirm admission. A timeout or unexpected disconnect can leave application work with an unknown outcome. Confirm the result before resubmitting any operation with side effects.
+
+On logout, call `await host.stop()` to cancel a pending replacement and wait for the current worker to exit. A state listener can also request a stop during startup. Handle the pending start's `CANCELLED` rejection, or `HOST_CLOSED` if you used `close()`. Calls to `stop()` during the same worker's shutdown share its completion. Starting again after a stop creates a new worker.
+
+Use `host.refreshStatus()` for a new status snapshot, `host.reconnectNow()` after resume and `await host.close()` before quitting. A first launch with `--quit` exits without reading credentials. A second launch with `--quit` tells the existing instance to stop.
 
 ## Packaging
 

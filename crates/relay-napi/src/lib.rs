@@ -12,7 +12,7 @@
 //!
 //! There is no protocol logic here.  Authentication, authorization, limits
 //! and routing are the relay's; configuration and startup are
-//! `tunnel_relay::startup::start_embedded`, the same code the `tunnel-relay`
+//! `tunnel_relay::startup::start_embedded_with_credentials`, the same code the `tunnel-relay`
 //! executable runs for a cluster member.
 //!
 //! No JavaScript object owns mutable Rust state: each is a handle to bounded
@@ -55,8 +55,11 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use tunnel_relay::{
-    EmbeddedIngress, EmbeddedServeError, ServeConfig, peer_rekey::ConfiguredPeerRekey,
-    redis_connection::RedisConnectionError, startup,
+    EmbeddedIngress, EmbeddedServeError, ServeConfig,
+    device_credentials::{CredentialUpdate, DeviceCredentials},
+    peer_rekey::ConfiguredPeerRekey,
+    redis_connection::RedisConnectionError,
+    startup,
 };
 
 /// Bytes the relay may write toward the host before its writes wait for the
@@ -290,6 +293,7 @@ impl Life {
 pub struct Relay {
     ingress: EmbeddedIngress,
     life: Life,
+    credentials: Arc<DeviceCredentials>,
     /// The relay's private metrics router (`GET /metrics` only): what the
     /// executable serves on `metrics_bind`.  Never routed from a request.
     metrics: axum::Router,
@@ -298,6 +302,35 @@ pub struct Relay {
     /// The staging step for the configured successor peer identity: what
     /// the executable runs on `SIGHUP`.
     rekey: ConfiguredPeerRekey,
+}
+
+/// Public inputs from a trusted host, never an HTTP request.
+#[napi(object)]
+pub struct DeviceCredentialUpdate {
+    pub tenant_id: String,
+    pub owner_user_id: String,
+    pub device_id: String,
+    pub previous_credential_id: String,
+    pub credential_id: String,
+    pub certificate_pem: String,
+    pub overlap_until: String,
+}
+
+#[napi(object)]
+pub struct DeviceCredentialLookup {
+    pub tenant_id: String,
+    pub owner_user_id: String,
+    pub device_id: String,
+    pub credential_id: String,
+    pub certificate_pem: String,
+}
+
+#[napi(object)]
+pub struct DeviceCredentialReceipt {
+    pub credential_id: String,
+    pub spki_sha256: String,
+    pub expires_at: String,
+    pub overlap_until: String,
 }
 
 /// A successor peer identity that was staged: public facts only.
@@ -423,7 +456,7 @@ pub async fn start_relay(config_path: String) -> Result<Relay> {
             "an embedded start requires the [embedded] table",
         ));
     }
-    let relay = startup::start_embedded(&config)
+    let (relay, credentials) = startup::start_embedded_with_credentials(&config)
         .await
         .map_err(|error| start_refused(StartCode::of(&error), &error))?;
     let ingress = relay.running.embedded().cloned().ok_or_else(|| {
@@ -445,6 +478,7 @@ pub async fn start_relay(config_path: String) -> Result<Relay> {
     Ok(Relay {
         ingress,
         life,
+        credentials,
         metrics,
         readiness,
         rekey,
@@ -551,6 +585,7 @@ impl Relay {
     /// the relay had already stopped itself, with why.
     #[napi]
     pub async fn shutdown(&self) -> Result<()> {
+        self.credentials.begin_shutdown();
         self.life.shutdown().await
     }
 
@@ -594,6 +629,55 @@ impl Relay {
             return Err(failed(STOPPED_MESSAGE));
         }
         scrape_metrics(self.metrics.clone()).await
+    }
+
+    /// Register an externally issued successor on the running catalog.
+    /// The caller holds the credential ID even if the reply is lost.
+    #[napi]
+    pub async fn add_device_credential(
+        &self,
+        input: DeviceCredentialUpdate,
+    ) -> Result<DeviceCredentialReceipt> {
+        if self.life.stopping() {
+            return Err(failed("RELAY_STOPPED"));
+        }
+        let receipt = self
+            .credentials
+            .add(CredentialUpdate {
+                tenant_id: &input.tenant_id,
+                owner_user_id: &input.owner_user_id,
+                device_id: &input.device_id,
+                previous_credential_id: &input.previous_credential_id,
+                credential_id: &input.credential_id,
+                certificate_pem: &input.certificate_pem,
+                overlap_until: &input.overlap_until,
+            })
+            .await
+            .map_err(|error| failed(error.code()))?;
+        Ok(DeviceCredentialReceipt {
+            credential_id: receipt.credential_id.to_string(),
+            spki_sha256: receipt.spki_sha256,
+            expires_at: receipt.expires_at.to_rfc3339(),
+            overlap_until: receipt.overlap_until.to_rfc3339(),
+        })
+    }
+
+    /// Resolve a specific credential on the same serving catalog without a write.
+    #[napi]
+    pub async fn is_device_credential_active(&self, input: DeviceCredentialLookup) -> Result<bool> {
+        if self.life.stopping() {
+            return Err(failed("RELAY_STOPPED"));
+        }
+        self.credentials
+            .is_active(
+                &input.tenant_id,
+                &input.owner_user_id,
+                &input.device_id,
+                &input.credential_id,
+                input.certificate_pem.as_bytes(),
+            )
+            .await
+            .map_err(|error| failed(error.code()))
     }
 
     /// Read the successor peer identity the configuration names

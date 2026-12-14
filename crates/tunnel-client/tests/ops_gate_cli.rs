@@ -79,6 +79,10 @@ struct Profile {
 
 impl Profile {
     fn new() -> Self {
+        Self::with_reconnect(200, 400)
+    }
+
+    fn with_reconnect(initial_ms: u64, max_ms: u64) -> Self {
         let root = tempdir().expect("fixture root");
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).expect("chmod root");
         let tag = nonce();
@@ -135,7 +139,7 @@ impl Profile {
                 "device_id = \"{DEVICE}\"\n\
                  relay_url = \"wss://127.0.0.1:1/{endpoint}/control\"\n\
                  client_cert = {cert}\nprivate_key = {key}\nserver_ca = {ca}\n\n\
-                 [reconnect]\ninitial_delay_ms = 200\nmax_delay_ms = 400\n\n\
+                 [reconnect]\ninitial_delay_ms = {initial_ms}\nmax_delay_ms = {max_ms}\n\n\
                  [exports.echo]\ntype = \"echo\"\ndevice_canary = \"{device_canary}\"\n\n\
                  [exports.22222222-2222-4222-8222-222222222222]\ntype = \"http-forward\"\n\n\
                  [exports.22222222-2222-4222-8222-222222222222.mcp]\nprofile = \"mcp-2026-07-28\"\n\n\
@@ -220,6 +224,23 @@ fn run_bounded(args: &[&str]) -> Output {
         std::thread::sleep(Duration::from_millis(20));
     }
     child.wait_with_output().expect("collect output")
+}
+
+/// Wait for the reconnect timer to be armed. A responsive supervisor
+/// can still be inside its first connection attempt.
+fn wait_for_backoff(profile: &Profile) {
+    let deadline = Instant::now() + STEP;
+    loop {
+        let output = run_bounded(&["status", "--config", &profile.config_arg(), "--json"]);
+        if output.status.success() && json(&output)["result"]["state"] == "backoff" {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "supervisor did not enter reconnect backoff"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn json(output: &Output) -> Value {
@@ -662,8 +683,11 @@ fn a_lock_that_cannot_be_trusted_stops_connect_before_it_starts() {
 /// itself waits until the supervisor has stopped answering and exits `0`.
 #[test]
 fn disconnect_stops_a_live_supervisor_through_its_orderly_stop() {
-    let profile = Profile::new();
+    // Equal jitter leaves at least 2.5 seconds for the separate CLI to
+    // start. The ordinary 100–200 ms backoff can end during process launch.
+    let profile = Profile::with_reconnect(5_000, 5_000);
     let supervisor = Supervisor::start(&profile);
+    wait_for_backoff(&profile);
     let pid = supervisor.pid();
     let output = run_bounded(&[
         "disconnect",

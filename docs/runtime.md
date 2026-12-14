@@ -118,7 +118,7 @@ Use separate trust purposes for public server authentication, device client cred
 
 Disable TLS resumption and early data on the initial device mTLS profile, so every socket establishes fresh certificate evidence (the anonymous-TLS consumer listener resumes, without early data: M6-C194 above). Disable QUIC 0-RTT on peers. Resumption can be added only with revocation-aware identity restoration and replay tests. No mutation or ticket consumption may occur from early data.
 
-**Second profile: key proof in protocol.** Where TLS is terminated before the relay (the embedded deployment in [embedding.md](embedding.md)), no client certificate exists to verify. The device sockets then negotiate the `+keyproof` subprotocols and prove the same device key by signing the relay's challenge ([protocol.md](protocol.md#key-proof-in-protocol)). The result is the same `VerifiedTlsIdentity`, built at the same restricted boundary from the certificate chain, the signature and the transcript; steps 3 to 7 above apply unchanged, and a ticket still never replaces the key proof. The client selects it with `[connection] device_auth = "key-proof"`; `[connection] proxy` sends both sockets through an HTTP CONNECT proxy.
+**Second profile: key proof in protocol.** Where TLS is terminated before the relay (the embedded deployment; see [PEM credentials and where they come from](../docs/embedding-guide.md#63-pem-credentials-and-where-they-come-from)), no client certificate exists to verify. The device sockets then negotiate the `+keyproof` subprotocols and prove the same device key by signing the relay's challenge ([protocol.md](protocol.md#key-proof-in-protocol)). The result is the same `VerifiedTlsIdentity`, built at the same restricted boundary from the certificate chain, the signature and the transcript; steps 3 to 7 above apply unchanged, and a ticket still never replaces the key proof. The client selects it with `[connection] device_auth = "key-proof"`; `[connection] proxy` sends both sockets through an HTTP CONNECT proxy.
 
 ## Provisioning, renewal, and revocation
 
@@ -138,7 +138,32 @@ The initial credential store may use owner-only files with atomic replacement an
 
 Renewal uses the existing authenticated device plus current authorization and a new local CSR/key. Publish the new credential as an explicit overlap with an absolute deadline, then drain current work and close the old socket pair before connecting a fresh control/data epoch with the new credential. This deliberate reconnect may end sessions; expose pending mutations as `outcome_unknown` where required. Do not mix two credential IDs in one epoch or preserve an old certificate indefinitely to keep a stream open.
 
-**What is implemented (M0-07)** is the local, externally issued form of this: [`credentials renew`](#credential-renewal) writes the new key and CSR, the operator carries the CSR to the issuer, and the issued certificate is checked and swapped in. There is no overlap inside one supervisor: a running `connect` keeps the pair it started with, and the new one is used from the next start, whose fresh control/data epoch presents only the new credential. The issuer protocol, the overlap deadline and the automatic drain above remain the enrollment gate's (M6).
+The externally provisioned operator path for that replacement is implemented by
+`tunnel-relay add-credential` (M6-C56). It publishes a fresh key/certificate
+for the existing active device while retaining the predecessor through an
+explicit future `overlap_until` of no more than 24 hours. The operator must
+reconcile the tenant, owner membership, device, predecessor credential,
+services and grants before writing; `--dry-run` validates the certificate
+chain, client usage, device SAN, identifiers and overlap without Redis, while
+the atomic Redis write revalidates the active incarnation, owner/device scope,
+predecessor state, duplicate ID/SPKI, existing overlap and that the new
+certificate expiry extends the predecessor's catalog expiry. The write does
+not alter services or grants. A new `connect` profile is started only after
+the write, so it presents only the new credential in a fresh session and
+greater owner epoch. A lost private key can still be replaced while its
+catalog credential remains active because the operator has its recorded
+`previous_credential` ID; an expired or revoked predecessor requires
+new-device re-enrolment and inventory reconciliation.
+
+**What is implemented (M0-07)** on the client is the local, externally
+issued half: [`credentials renew`](#credential-renewal) writes the new key and
+CSR, the operator carries the CSR to the issuer, and the issued certificate is
+checked and swapped in. A running `connect` keeps the pair it started with;
+after the relay's `add-credential` write, the next start presents the new
+credential in a fresh control/data epoch. `credentials renew` does not publish
+the relay catalog record itself, and `relay_registration_required` remains
+true until the operator completes that command. The embedded PEM alternative
+is described in [PEM credentials and where they come from](../docs/embedding-guide.md#63-pem-credentials-and-where-they-come-from).
 
 Data-socket rotation every 300 seconds and certificate renewal are independent. The connection actor enforces certificate expiry even on an already-open control socket. Revocation closes affected control/data sockets and stops new dispatch independently of socket rotation; already-dispatched side effects retain their actual or unknown outcome. Bound revocation propagation and behavior on stale authorization state through the cluster/policy contract. Short-lived certificates reduce exposure but do not replace revocation checks.
 
@@ -211,7 +236,7 @@ The handlers are armed **first**: `connect` before it reads the profile, `serve`
 | `connect`, session ready -- including a data rotation or a retained recovery in progress, because one select loop runs for the whole life of the session | orderly stop: cancel, join the supervisor (both sockets closed, handlers dropped, so MCP and ACP sessions end and each child's process group is killed) **bounded by the profile's `rotation.handshake_timeout_seconds + rotation.overlap_seconds`** (40 s with the defaults), then wait up to **5 s** for supervised MCP children to be **reaped** (M6-C29), then print the `stopped` event with `"signal":"SIGTERM"` (or `SIGINT`, or `disconnect`) and exit **`0`**. A join that overruns its bound exits **`130`** (`the orderly stop SIGTERM began did not complete within 40 s; exiting without it`); a reap wait that overruns is not an error |
 | `serve`, during startup (configuration, Redis connection, membership bootstrap, binding) | startup is abandoned, not drained -- nothing is serving yet -- and `serve` exits **`130`** with `tunnel-relay: SIGTERM received during startup; serve stopped before any listener was serving`. Nothing is left bound. Blocking work already handed to the runtime (the membership state store open) is given at most the 5 s runtime-shutdown bound after the diagnostic, then abandoned with the process; every such write goes through a temporary file and one rename, so what an abandoned write can leave is a `.tmp-*` file, not a torn state file |
 | `serve`, serving | orderly drain: `tunnel-relay stopping: signal=SIGTERM` on stderr, then `RunningRelay::shutdown` (bounded), and for a cluster the peer listener set draining, the peer refresh task and the membership runtime joined; then `tunnel-relay stopped: signal=SIGTERM` and exit **`0`** |
-| `tunnel-relay` finite commands that **write** -- `initialize`, `activate-first-incarnation`, `provision-catalog`, the day-2 catalog commands (`add-user`, `add-device`, `add-service`, `set-grant`, `revoke-grant`, `revoke-device`, `revoke-credential`; M6-C31), `recovery-initialize`, `recover` | a first stop request is acknowledged on stderr (`... received during provision-catalog; letting it finish, because an interrupted write cannot be undone`) and the command runs to its own bounded outcome, which is printed and sets the exit status as usual; a second abandons it with **`130`** and says the outcome is unknown. Each catalog write is one Redis script, so an abandoned one is complete or untouched and its rerun says which (M6-C35); an approval consumed part-way cannot be re-used, so finishing is the only stop that leaves a known state. Read-only commands (`check-config`, `check-serve-config`, `recovery-observe`) keep the default action; there is nothing for a stop to damage |
+| `tunnel-relay` finite commands that **write** -- `initialize`, `activate-first-incarnation`, `provision-catalog`, the day-2 catalog commands (`add-user`, `add-device`, `add-credential`, `add-service`, `set-grant`, `revoke-grant`, `revoke-device`, `revoke-credential`; M6-C31), `recovery-initialize`, `recover` | a first stop request is acknowledged on stderr (`... received during provision-catalog; letting it finish, because an interrupted write cannot be undone`) and the command runs to its own bounded outcome, which is printed and sets the exit status as usual; a second abandons it with **`130`** and says the outcome is unknown. Each catalog write is one Redis script, so an abandoned one is complete or untouched and its rerun says which (M6-C35); an approval consumed part-way cannot be re-used, so finishing is the only stop that leaves a known state. Read-only commands (`check-config`, `check-serve-config`, `recovery-observe`) keep the default action; there is nothing for a stop to damage |
 | either, a **second** stop request during **any** wait on the stop path | exits **`130`** at once, without waiting. For `connect` that is every wait: the pre-ready unwind, the drain join, the MCP reap wait and the join of a connector whose session closed by itself -- all go through one helper whose first arm is the next stop request, so none can be missed -- with `... received during the orderly stop SIGTERM began, while waiting for <what>; exiting without waiting` (or `... received while waiting for <what>` when no stop began it). For `serve` it is the serving drain; for the writing commands, the finish. A service manager's own escalation (systemd's `TimeoutStopSec`, then SIGKILL) is unaffected |
 
 **Every wait on the stop path is bounded, and what each bound abandons.** `connect`: the pre-ready unwind 2 s (the attempt is then dropped, closing its sockets); the drain join `handshake_timeout + overlap` (the connector is dropped unjoined and the process exits `130`); the reap wait 5 s (the process exits and a sentinel, if installed, fires); a closed session's join the same drain bound (exit `1` `SUPERVISOR_FAILED`). Both binaries: after the command has returned, **at most 5 s** for work still on the runtime's blocking pool, then the process exits and that work is abandoned (`Runtime::shutdown_timeout`; before this a `serve` whose startup was stopped while a `spawn_blocking` open of its membership state sat on a hung mount would print its `130` diagnostic and never exit, because dropping a runtime waits for blocking tasks indefinitely). A state write abandoned that way leaves its temporary file, not a torn state file: the state stores write then rename. **Not bounded, by design:** `serve`'s serving drain joins the membership runtime without a deadline (`MembershipRuntimeHandle::shutdown` documents why a wall-clock abort would detach a store write), so there the escape is a second stop request or the service manager's SIGKILL; and a first stop request lets a writing relay command finish, which each command's own 2 s Redis and recovery-phase timeouts bound.
@@ -385,9 +410,28 @@ Current macOS evidence is 39 library tests, 8 binary unit tests, 5 actual CLI fi
 
 **A running supervisor keeps its pair until it is stopped and started.** Before M0-07 `connect` re-read its three credential files for every session and every data-socket rotation, so a pair replaced on disk would have been picked up piecemeal at the next rotation -- the data socket presenting a different certificate from the control socket -- and a read between the two renames would have paired the new certificate with the old key. `connect` now reads the files once when it starts and uses those bytes for the life of the process (`CredentialConfig::pin`); it uses the new pair after `disconnect` (or the service manager) and a start. The completion output says so (`restart_required: true`).
 
-**The relay half is not part of this command.** A renewal makes a **new key**, and the relay resolves a device's credential by its SPKI in the catalog, which no shipped command can yet extend with a new credential for an existing device (task row M6-C56). So after a restart the relay refuses the renewed pair (`CREDENTIAL_ERROR`, the M6-C32 identity refusal) until the catalog holds a credential for the new key; the kept `.renew-previous` pair is the way back meanwhile. End-to-end renewal therefore still waits on M6-C56's relay command, and the operator guide's known limitation stands.
+**The relay half is an operator step, not part of this client command.** A
+renewal makes a **new key**; before restarting `connect`, the operator must
+publish its catalog credential with `tunnel-relay add-credential`. The command
+must run while the predecessor is active and unrevoked, with a future
+`overlap_until` no more than 24 hours away and no later than the
+predecessor’s catalog expiry. The new certificate must extend that expiry. Its dry run validates the chain, client usage, device SAN and
+overlap locally, and its atomic write reconciles the live owner/device/
+predecessor and active-incarnation state before adding the successor and
+shortening the predecessor. A lost key is still replaceable when the
+predecessor record remains active because its recorded ID is sufficient. A
+revoked or expired predecessor cannot be renewed in place: re-enrol with a new
+device UUID through `add-device`, `add-service` and `set-grant` after
+reconciling the current inventory. After publication, stop and start
+`connect`; the new pair is then presented in a fresh control/data session and
+greater owner epoch, while existing services and grants remain unchanged.
 
-> **Warning: until M6-C56 is built, completing a renewal makes the device unadmittable after its next restart until it is rolled back.** The running `connect` is unaffected (it keeps its pinned pair), so the failure appears later -- at the next `disconnect`, service restart or reboot -- as exit `3` from the relay's identity refusal.
+> **Warning: completing the local renewal before `add-credential` makes the
+> device unadmittable after its next restart.** The running `connect` is
+> unaffected (it keeps its pinned pair), so publish the successor while the
+> predecessor remains active, then restart with the renewed pair. If the
+> predecessor is already revoked or expired, use the new-device re-enrolment
+> path instead of trying to roll a credential back into the catalog.
 
 **Rollback, and the old private key.** `<key>.renew-previous` **is the previous private key** -- a hard link to it (or an owner-only copy), so mode `0600`, in the key's `0700` directory -- and `<cert>.renew-previous` its certificate. Nothing deletes them automatically; a later renewal replaces them. To roll back:
 
@@ -395,11 +439,16 @@ Current macOS evidence is 39 library tests, 8 binary unit tests, 5 actual CLI fi
 2. Rename both back, certificate first, then key: `mv <cert>.renew-previous <cert>` and `mv <key>.renew-previous <key>`. (A kill between the two leaves the old certificate with the new key; run the second `mv`.)
 3. Start `connect` again. `doctor` should show `credential_key_match` `ok` and `renewal` `none`.
 
-**When the old key may be deleted:** only once the relay has admitted the renewed pair after a restart -- which, until M6-C56, it will not -- **and** the old certificate is revoked or past `notAfter`. Until then it is the only way back to an admittable device. Delete both `.renew-previous` files together; the old key is a live credential until its certificate is revoked or expires, so treat the file as the private key it is.
+**When the old key may be deleted:** only once the relay has admitted the
+successor after a restart **and** the predecessor's explicit overlap has ended
+or it has been revoked/passed `notAfter`. Until then it is the only way back to
+the previous admitted profile. Delete both `.renew-previous` files together;
+the old key is a live credential until its catalog record is no longer usable,
+so treat the file as the private key it is.
 
-**Output.** `--json` prints `{"schema_version":1,"command":"credentials renew",...}`: on a request `state: pending`, `discarded_pending`, `recovered`; on a completion `state: renewed`, `certificate_count`, `not_before_unix`, `not_after_unix`, `not_yet_valid`, `already_installed`, `recovered`, `restart_required`, and `relay_registration_required` (always `true` until M6-C56: the relay must still register the new key). No path, key or certificate body is printed in either mode's diagnostics; text mode names the CSR path the operator gave. **Exit codes:** `0`; `2` for a bad invocation (including a CSR output path that exists or names a credential file), `RENEWAL_PENDING`, `RENEWAL_NOT_PENDING`, or a layout rename cannot renew (key and certificate in one file, or a symbolic link: `CONFIG_ERROR`); `3` for every credential refusal; `7` for `RENEWAL_LOCKED` (retryable).
+**Output.** `--json` prints `{"schema_version":1,"command":"credentials renew",...}`: on a request `state: pending`, `discarded_pending`, `recovered`; on a completion `state: renewed`, `certificate_count`, `not_before_unix`, `not_after_unix`, `not_yet_valid`, `already_installed`, `recovered`, `restart_required`, and `relay_registration_required` (true because this local command does not publish the relay record; treat it as the operator hand-off reminder and verify `add-credential` separately). No path, key or certificate body is printed in either mode's diagnostics; text mode names the CSR path the operator gave. **Exit codes:** `0`; `2` for a bad invocation (including a CSR output path that exists or names a credential file), `RENEWAL_PENDING`, `RENEWAL_NOT_PENDING`, or a layout rename cannot renew (key and certificate in one file, or a symbolic link: `CONFIG_ERROR`); `3` for every credential refusal; `7` for `RENEWAL_LOCKED` (retryable).
 
-**Evidence.** `renewal.rs` unit tests (each refusal, the stale-pending rule, modes, the lock, and a swap stopped after each of its seven steps then recovered); `tests/renew_cli.rs` on the real binary (each exit, the redaction canary, a debug build **aborted** after each step by `TUNNEL_CLIENT_TEST_RENEW_ABORT_AFTER` -- compiled only with `debug_assertions` -- then `doctor` and `connect` on the result, and a running `connect` that keeps its pair); `scripts/m0-guard-exit-codes.py` suite `m0-07-renewal`. Not covered: a real relay accepting the renewed pair after a restart, which it cannot until M6-C56 (above); the M1 harness exercises import, not renewal, a power loss rather than a process kill (the directory syncs are what that relies on, and nothing here cuts power), and a filesystem without hard links (the copy fallback is not exercised).
+**Evidence.** `renewal.rs` unit tests (each refusal, the stale-pending rule, modes, the lock, and a swap stopped after each of its seven steps then recovered); `tests/renew_cli.rs` on the real binary (each exit, the redaction canary, a debug build **aborted** after each step by `TUNNEL_CLIENT_TEST_RENEW_ABORT_AFTER` -- compiled only with `debug_assertions` -- then `doctor` and `connect` on the result, and a running `connect` that keeps its pair); `scripts/m0-guard-exit-codes.py` suite `m0-07-renewal`; and the M6-C56 process gate `tests/m6_provisioning_process/credential_renewal.rs`, which exercises a trusted successor, untrusted preflight, owner validation, overlap expiry, retained grants and a fresh session epoch. Its second rotation keeps the incumbent connected until the relay retires it, then verifies refusal of the previous key and admission of the next key. The local relay gate is separate from the client file-swap evidence; the M1 harness exercises import, not renewal, a power loss rather than a process kill (the directory syncs are what that relies on, and nothing here cuts power), and a filesystem without hard links (the copy fallback is not exercised).
 
 ## Debugging and deployment contract
 

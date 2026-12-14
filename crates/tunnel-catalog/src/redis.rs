@@ -1176,6 +1176,74 @@ impl RedisCatalog {
         day2_reply(&reply)
     }
 
+    /// Day-2 catalog change for same-device credential renewal (M6-C56,
+    /// option (b)).  The successor is added to the existing credential set
+    /// while the predecessor is shortened to the explicit overlap deadline.
+    /// All scope, validity, uniqueness, and overlap checks happen in one Lua
+    /// transaction; neither grants nor the device epoch/version are touched.
+    ///
+    /// The predecessor's effective expiry is the overlap marker.  A second
+    /// live credential is therefore rejected while the first overlap is in
+    /// force, without adding a new durable key or recovery-schema field.
+    pub async fn add_credential(
+        &self,
+        owner_user_id: Uuid,
+        previous_credential_id: Uuid,
+        credential: &CredentialRecord,
+        overlap_until: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        validate_credential_rotation_input(owner_user_id, previous_credential_id, credential)?;
+        let not_before = datetime_micros(credential.not_before)?;
+        let expires = datetime_micros(credential.expires_at)?;
+        let overlap = datetime_micros(overlap_until)?;
+        let incarnation = self.configured_incarnation()?;
+        let candidate_key = self.credential_key(
+            credential.tenant_id,
+            credential.device_id,
+            credential.credential_id,
+        );
+        let candidate_fingerprint_key = self.fingerprint_index(&credential.spki_fingerprint);
+        let reply: Vec<String> = self
+            .eval_durable_write(
+                &format!("{LUA_DECIMAL_HELPERS}{SCRIPT_ADD_CREDENTIAL_BODY}"),
+                &[
+                    self.fixture_seed_guard_key(),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                    self.catalog_generation_key(),
+                    self.tenant_key(credential.tenant_id),
+                    self.membership_key(credential.tenant_id, owner_user_id),
+                    self.device_key(credential.tenant_id, credential.device_id),
+                    self.credential_key(
+                        credential.tenant_id,
+                        credential.device_id,
+                        previous_credential_id,
+                    ),
+                    candidate_key,
+                    candidate_fingerprint_key,
+                    self.credentials_index(credential.tenant_id, credential.device_id),
+                ],
+                &[
+                    incarnation.to_owned(),
+                    bound_run_id().to_owned(),
+                    owner_user_id.to_string(),
+                    credential.tenant_id.to_string(),
+                    credential.device_id.to_string(),
+                    previous_credential_id.to_string(),
+                    credential.credential_id.to_string(),
+                    credential.spki_fingerprint.clone(),
+                    credential.serial.clone().unwrap_or_default(),
+                    not_before.to_string(),
+                    expires.to_string(),
+                    overlap.to_string(),
+                    self.prefix.clone(),
+                    self.max_list_items.to_string(),
+                ],
+            )
+            .await?;
+        credential_rotation_reply(&reply)
+    }
+
     /// Day-2 catalog change (M6-C31): add one service to an existing active
     /// device, with the preconditions of [`Self::add_user`].  The service
     /// must be new; its record is the seed's layout at version 1.
@@ -1456,6 +1524,20 @@ impl RedisCatalog {
     /// on the catalog lane.  A reply lost after dispatch is the typed
     /// [`CatalogError::WriteOutcomeUnknown`], never a replay.
     async fn eval_owner_write<T: FromRedisValue>(
+        &self,
+        script: &str,
+        keys: &[String],
+        args: &[String],
+    ) -> Result<T, CatalogError> {
+        self.connection.query_eval(script, keys, args, true).await
+    }
+
+    /// Run a catalog mutation on the catalog lane with the lost-reply
+    /// contract required for durable writes.  Once Redis has dispatched the
+    /// script, a missing reply is [`CatalogError::WriteOutcomeUnknown`]; the
+    /// caller must reconcile by reading Redis and must never replay the
+    /// mutation.
+    async fn eval_durable_write<T: FromRedisValue>(
         &self,
         script: &str,
         keys: &[String],
@@ -4587,6 +4669,165 @@ redis.call('SET', KEYS[4], next_generation)
 return {'ok'}
 "#;
 
+/// Same-device credential renewal.  KEYS[1..4] are the shared day-2
+/// provisioning/incarnation/run/generation guards; [5] tenant, [6]
+/// owner membership, [7] device, [8] predecessor credential, [9] candidate
+/// credential, [10] candidate fingerprint index and [11] device credential
+/// index.  ARGV[1] incarnation, [2] Redis run, [3] owner, [4] tenant, [5]
+/// device, [6] predecessor id, [7] candidate id, [8] candidate SPKI, [9]
+/// serial, [10] candidate not-before, [11] candidate expiry, [12] overlap
+/// deadline, [13] namespace prefix and [14] per-device index bound.
+const SCRIPT_ADD_CREDENTIAL_BODY: &str = r#"
+local function h(key, field)
+  return redis.call('HGET', key, field) or ''
+end
+local function valid_fingerprint(value)
+  return #value == 64 and string.match(value, '^[0-9a-f]+$') ~= nil
+end
+local function valid_uuid(value)
+  if #value ~= 36
+     or string.sub(value, 9, 9) ~= '-'
+     or string.sub(value, 14, 14) ~= '-'
+     or string.sub(value, 19, 19) ~= '-'
+     or string.sub(value, 24, 24) ~= '-' then
+    return false
+  end
+  for index = 1, #value do
+    if index ~= 9 and index ~= 14 and index ~= 19 and index ~= 24
+       and string.match(string.sub(value, index, index), '^[0-9a-f]$') == nil then
+      return false
+    end
+  end
+  return true
+end
+local function valid_decimal(value)
+  return value ~= nil
+     and (value == '0' or string.match(value, '^[1-9][0-9]*$') ~= nil)
+end
+local function inspect_credential(key, tenant, device, credential_id)
+  if not valid_uuid(credential_id) then return 'corrupt' end
+  if redis.call('EXISTS', key) ~= 1 then return 'absent' end
+  if redis.call('HLEN', key) ~= 9 then return 'corrupt' end
+  if h(key, 'tenant_id') ~= tenant
+     or h(key, 'device_id') ~= device
+     or h(key, 'credential_id') ~= credential_id then
+    return 'scope'
+  end
+  local fingerprint = h(key, 'spki_fingerprint')
+  local not_before = tonumber(h(key, 'not_before_us'))
+  local expires = tonumber(h(key, 'expires_at_us'))
+  local revoked = h(key, 'revoked_at_us')
+  if not valid_fingerprint(fingerprint)
+     or not not_before or not expires or expires <= not_before
+     or (revoked ~= '' and not tonumber(revoked))
+     or (h(key, 'active') ~= '0' and h(key, 'active') ~= '1') then
+    return 'corrupt'
+  end
+  local fingerprint_key = ARGV[13] .. 'idx:fingerprint:' .. fingerprint
+  if redis.call('GET', fingerprint_key) ~= key then return 'corrupt' end
+  return 'ok', {fingerprint, not_before, expires, revoked, h(key, 'active')}
+end
+
+if redis.call('EXISTS', KEYS[1]) ~= 1 then return {'unprovisioned'} end
+if redis.call('GET', KEYS[2]) ~= ARGV[1]
+   or redis.call('GET', KEYS[3]) ~= ARGV[2] then
+  return {'incarnation'}
+end
+local generation = redis.call('GET', KEYS[4])
+if not valid_decimal(generation) then return {'corrupt'} end
+local next_generation = decimal_increment(generation)
+if not next_generation then return {'overflow'} end
+
+if redis.call('HLEN', KEYS[5]) ~= 3
+   or h(KEYS[5], 'tenant_id') ~= ARGV[4]
+   or h(KEYS[5], 'active') ~= '1' then return {'tenant'} end
+if redis.call('HLEN', KEYS[6]) ~= 4
+   or h(KEYS[6], 'tenant_id') ~= ARGV[4]
+   or h(KEYS[6], 'user_id') ~= ARGV[3]
+   or h(KEYS[6], 'active') ~= '1' then return {'membership'} end
+if redis.call('HLEN', KEYS[7]) ~= 7
+   or h(KEYS[7], 'tenant_id') ~= ARGV[4]
+   or h(KEYS[7], 'device_id') ~= ARGV[5]
+   or h(KEYS[7], 'owner_user_id') ~= ARGV[3]
+   or h(KEYS[7], 'active') ~= '1' then return {'device'} end
+
+local clock = redis.call('TIME')
+local seconds = tonumber(clock[1])
+local micros = tonumber(clock[2])
+if not seconds or not micros or micros < 0 or micros >= 1000000 then
+  return {'clock'}
+end
+local now = seconds * 1000000 + micros
+local overlap = tonumber(ARGV[12])
+local candidate_not_before = tonumber(ARGV[10])
+local candidate_expires = tonumber(ARGV[11])
+if not overlap or not candidate_not_before or not candidate_expires
+   or overlap <= now
+   or overlap > now + 86400000000 then return {'overlap'} end
+if candidate_not_before > now or candidate_expires <= now
+   or candidate_expires <= candidate_not_before then return {'candidate'} end
+if not valid_uuid(ARGV[6]) or not valid_uuid(ARGV[7])
+   or ARGV[6] == ARGV[7] or not valid_fingerprint(ARGV[8]) then
+  return {'candidate'}
+end
+if redis.call('EXISTS', KEYS[9]) == 1 then return {'credential_exists'} end
+if redis.call('EXISTS', KEYS[10]) == 1 then return {'fingerprint_exists'} end
+
+local predecessor_status, predecessor = inspect_credential(KEYS[8], ARGV[4], ARGV[5], ARGV[6])
+if predecessor_status == 'scope' then
+  return {'predecessor'}
+end
+if predecessor_status ~= 'ok' and predecessor_status ~= 'absent' then
+  return {'corrupt'}
+end
+local predecessor_missing = predecessor_status == 'absent'
+if not predecessor_missing then
+  if predecessor[5] ~= '1' or predecessor[4] ~= ''
+     or predecessor[2] > now or predecessor[3] <= now then
+    return {'predecessor'}
+  end
+  if predecessor[1] == ARGV[8] then return {'candidate'} end
+  if overlap > predecessor[3] or candidate_expires <= predecessor[3] then
+    return {'expiry'}
+  end
+end
+
+local count = redis.call('SCARD', KEYS[11])
+local max_credentials = tonumber(ARGV[14])
+if not max_credentials or count >= max_credentials then return {'bound'} end
+local previous_seen = false
+local sibling_found = false
+for _, credential_id in ipairs(redis.call('SMEMBERS', KEYS[11])) do
+  local credential_key = ARGV[13] .. 'credential:' .. ARGV[4] .. ':' .. ARGV[5] .. ':' .. credential_id
+  local record_status, record = inspect_credential(credential_key, ARGV[4], ARGV[5], credential_id)
+  if record_status ~= 'ok' then return {'corrupt'} end
+  if credential_id == ARGV[6] then
+    previous_seen = true
+  elseif record[5] == '1' and record[4] == '' and record[3] > now then
+    -- A second usable credential means an overlap is already active (or a
+    -- corrupt future credential would become usable during this operation).
+    sibling_found = true
+  end
+end
+if predecessor_missing then
+  if previous_seen then return {'corrupt'} end
+  return {'predecessor'}
+end
+if not previous_seen then return {'predecessor'} end
+if sibling_found then return {'sibling'} end
+
+redis.call('HSET', KEYS[9],
+  'tenant_id', ARGV[4], 'device_id', ARGV[5], 'credential_id', ARGV[7],
+  'spki_fingerprint', ARGV[8], 'serial', ARGV[9],
+  'not_before_us', ARGV[10], 'expires_at_us', ARGV[11],
+  'revoked_at_us', '', 'active', '1')
+redis.call('SET', KEYS[10], KEYS[9])
+redis.call('SADD', KEYS[11], ARGV[7])
+redis.call('HSET', KEYS[8], 'expires_at_us', ARGV[12])
+redis.call('SET', KEYS[4], next_generation)
+return {'ok'}
+"#;
+
 /// KEYS[5] tenant, [6] device, [7] service, [8] device services index.
 /// ARGV[3] tenant, [4] device, [5] service, [6] type, [7] display name,
 /// [8] capabilities JSON.
@@ -4637,6 +4878,31 @@ pub fn validate_device_addition(
     Ok(())
 }
 
+/// Validate the caller-owned portion of same-device credential renewal before
+/// contacting Redis.  Time-relative validity, predecessor scope, uniqueness,
+/// and the overlap deadline are authoritative Redis checks because they must
+/// use one server clock and one atomic transaction.
+fn validate_credential_rotation_input(
+    owner_user_id: Uuid,
+    previous_credential_id: Uuid,
+    credential: &CredentialRecord,
+) -> Result<(), CatalogError> {
+    if owner_user_id.is_nil()
+        || previous_credential_id.is_nil()
+        || credential.tenant_id.is_nil()
+        || credential.device_id.is_nil()
+        || credential.credential_id.is_nil()
+        || credential.credential_id == previous_credential_id
+        || !credential.active
+        || credential.revoked_at.is_some()
+        || !valid_fingerprint(&credential.spki_fingerprint)
+        || credential.expires_at <= credential.not_before
+    {
+        return Err(CatalogError::InvalidInput("credential rotation"));
+    }
+    Ok(())
+}
+
 /// The record rules of [`RedisCatalog::add_service`], applied before any
 /// Redis call (M6-C31).
 pub fn validate_service_addition(service: &ServiceSpec) -> Result<(), CatalogError> {
@@ -4680,6 +4946,55 @@ fn day2_reply(reply: &[String]) -> Result<(), CatalogError> {
         Some("service_exists") => Err(CatalogError::Conflict("service already exists")),
         _ => Err(CatalogError::Serialization(
             "invalid Redis catalog change reply".into(),
+        )),
+    }
+}
+
+fn credential_rotation_reply(reply: &[String]) -> Result<(), CatalogError> {
+    match reply.first().map(String::as_str) {
+        Some("ok") => Ok(()),
+        Some("unprovisioned") => Err(CatalogError::Conflict(
+            "namespace has not been provisioned; run provision-catalog first",
+        )),
+        Some("incarnation") => Err(CatalogError::Conflict(
+            "active deployment incarnation or Redis authority run",
+        )),
+        Some("overflow") => Err(CatalogError::RevisionOverflow),
+        Some("tenant") => Err(CatalogError::Conflict(
+            "tenant does not exist or is inactive",
+        )),
+        Some("membership") => Err(CatalogError::Conflict(
+            "owner is not an active member of the tenant",
+        )),
+        Some("device") => Err(CatalogError::Conflict(
+            "device does not exist, is inactive, or has another owner",
+        )),
+        Some("predecessor") => Err(CatalogError::Conflict(
+            "predecessor credential is not currently usable",
+        )),
+        Some("candidate") => Err(CatalogError::Conflict(
+            "replacement credential is not currently valid",
+        )),
+        Some("credential_exists") => Err(CatalogError::Conflict(
+            "replacement credential already exists",
+        )),
+        Some("fingerprint_exists") => Err(CatalogError::Conflict("duplicate SPKI fingerprint")),
+        Some("sibling") => Err(CatalogError::Conflict(
+            "device already has a credential overlap in progress",
+        )),
+        Some("expiry") => Err(CatalogError::Conflict(
+            "replacement credential does not extend predecessor validity",
+        )),
+        Some("overlap") => Err(CatalogError::Conflict(
+            "credential overlap deadline is outside the bounded window",
+        )),
+        Some("bound") => Err(CatalogError::Conflict("credential index lookup bound")),
+        Some("clock") => Err(CatalogError::Conflict("Redis authority clock")),
+        Some("corrupt") => Err(CatalogError::Conflict(
+            "credential catalog state is corrupt",
+        )),
+        _ => Err(CatalogError::Serialization(
+            "invalid Redis credential rotation reply".into(),
         )),
     }
 }

@@ -1,8 +1,8 @@
 /**
  * `@agent-tunnel/client`: the shared TypeScript filesystem client.
  *
- * Implementation gate 6 of `docs/filesystem-api.md`, minus the four native
- * adapters, which are a later chunk and are **not** in this package.
+ * Implementation gate 6 of `docs/filesystem-api.md`, with the four native
+ * adapters exported through their own subpaths.
  */
 
 export {

@@ -267,7 +267,86 @@ function reportDeliveryError(thrown) {
   process.emitWarning(warning)
 }
 
+// A host middleware that has decoded a request body has already destroyed the
+// byte-for-byte contract of this bridge.  Answer it locally rather than
+// handing a string to napi (which would throw from the data event and leave
+// the native request waiting for an END it can never receive).
+const RAW_BODY_REFUSAL = Buffer.from('the relay requires an unread request body of raw bytes\n')
+
+function refuseRawBody(res) {
+  if (res.destroyed) return
+  try {
+    if (res.headersSent) {
+      res.destroy()
+      return
+    }
+    res.writeHead(400, {
+      'content-type': 'text/plain',
+      'content-length': RAW_BODY_REFUSAL.length,
+      connection: 'close',
+    })
+    res.end(RAW_BODY_REFUSAL)
+  } catch {
+    // A response can disappear between the checks above.  The handler still
+    // has to settle, and there is no useful answer left to write.
+    try { res.destroy() } catch {}
+  }
+}
+
+const RAW_UPGRADE_REFUSAL = Buffer.from(
+  `HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: ${RAW_BODY_REFUSAL.length}\r\nconnection: close\r\n\r\n${RAW_BODY_REFUSAL.toString('latin1')}`,
+  'latin1',
+)
+
+function refuseRawUpgrade(socket) {
+  socket.on('error', () => {})
+  try {
+    socket.end(RAW_UPGRADE_REFUSAL)
+    // `destroySoon` preserves the refusal while guaranteeing that a peer
+    // which keeps its read side open cannot keep the host handler pending.
+    if (typeof socket.destroySoon === 'function') socket.destroySoon()
+    else socket.destroy()
+  } catch {
+    try { socket.destroy() } catch {}
+  }
+}
+
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const credentialErrors = new Set([
+  'INVALID_CREDENTIAL', 'CREDENTIAL_CONFLICT', 'CREDENTIAL_BUSY', 'RELAY_STOPPED', 'CREDENTIAL_OUTCOME_UNKNOWN', 'CREDENTIAL_UNAVAILABLE',
+])
+
+// Snapshot the documented fields once. Never copy credentials, a CA or a
+// configuration path from extra properties to the native control plane.
+function credentialInput(input, writing) {
+  const invalid = () => loadError('INVALID_CREDENTIAL', 'Invalid device credential update')
+  if (!input || typeof input !== 'object') throw invalid()
+  const { tenantId, ownerUserId, deviceId, credentialId,
+    certificatePem } = input
+  for (const id of [tenantId, ownerUserId, deviceId, credentialId]) {
+    if (typeof id !== 'string' || !uuidPattern.test(id)) throw invalid()
+  }
+  if (typeof certificatePem !== 'string' || !certificatePem ||
+      Buffer.byteLength(certificatePem) > 256 * 1024 || certificatePem.includes('PRIVATE KEY')) throw invalid()
+  const key = { tenantId, ownerUserId, deviceId, credentialId, certificatePem }
+  if (!writing) return key
+  const { previousCredentialId, overlapUntil } = input
+  if (typeof previousCredentialId !== 'string' || !uuidPattern.test(previousCredentialId) ||
+      typeof overlapUntil !== 'string' || !overlapUntil || overlapUntil.length > 64) throw invalid()
+  return { ...key, previousCredentialId, overlapUntil }
+}
+
 class EmbeddedRelay {
+  #closing = false
+  #credentialOperations = new Set()
+
+  /** Narrow a caught rejection without exposing the underlying native error. */
+  static isDeviceCredentialError(error) {
+    if (!(error instanceof Error) || !credentialErrors.has(error.code)) return false
+    if (error.credentialId === undefined) return error.code === 'INVALID_CREDENTIAL'
+    return typeof error.credentialId === 'string' && uuidPattern.test(error.credentialId)
+  }
+
   /**
    * Start a relay from a ServeConfig file with an `[embedded]` table.
    * Rejects with an Error whose `code` says what to do and whose message is
@@ -354,6 +433,16 @@ class EmbeddedRelay {
       res.destroy()
       return
     }
+    // `setEncoding` is sticky on a Node readable.  If it was applied before
+    // asynchronous authentication handed the request to us, no byte stream
+    // remains to forward.  Refuse it before opening native work, then take
+    // ownership of the input so a paused request cannot hold the connection.
+    if (typeof req.readableEncoding === 'string') {
+      req.on('error', () => {})
+      req.resume()
+      refuseRawBody(res)
+      return
+    }
     const request = this.relay.request({
       method: req.method,
       target: req.originalUrl || req.url,
@@ -361,8 +450,11 @@ class EmbeddedRelay {
       httpVersion: req.httpVersion,
     })
     let finished = false
+    let aborted = false
     const abort = () => {
-      if (!finished) request.abort().catch(() => {})
+      if (finished || aborted) return
+      aborted = true
+      request.abort().catch(() => {})
     }
     // The consumer went away before the answer was complete: cancel the
     // relay's side rather than let it run.  Nothing else aborts: the relay
@@ -379,16 +471,38 @@ class EmbeddedRelay {
       req.resume()
     }
     req.on('error', () => {})
+    let bodyRejected = false
+    const rejectBody = () => {
+      if (bodyRejected) return
+      bodyRejected = true
+      // Mark this exchange terminal before writing the refusal.  A response
+      // close caused by the refusal must not race a second abort, while the
+      // native response watcher still observes the cancellation below.
+      drain()
+      abort()
+      finished = true
+      refuseRawBody(res)
+    }
     // A write waiting for room in the relay's queue.  Node can still emit
     // `end` (and, across a resume, `data`) while it waits, so whatever
     // follows goes behind it: the relay sees the body in order.
     let waiting = null
     req.on('data', (chunk) => {
       if (discard) return
+      // IncomingMessage emits Buffer objects unless a host called
+      // setEncoding.  Do not coerce another value: coercion would silently
+      // change the bytes the relay sees.
+      if (!Buffer.isBuffer(chunk)) {
+        rejectBody()
+        return
+      }
       try {
         if (waiting === null && request.tryWriteBody(chunk)) return
       } catch {
-        discard = true
+        // The relay may answer without reading its body (401/413), or may
+        // have stopped.  Its response owns the outcome; drain the input and
+        // let the response path settle the native request.
+        drain()
         return
       }
       req.pause()
@@ -411,14 +525,22 @@ class EmbeddedRelay {
     // emits nothing more: the relay is given an empty body rather than left
     // waiting for one.  Mount the relay before anything that reads bodies.
     if (req.readableEnded) ended()
-    else req.once('end', ended)
+    else {
+      req.once('end', ended)
+      // A host may have paused this request while it awaited authentication.
+      // The bridge owns flow control from this point: resume only after the
+      // listeners above are installed, and pause again whenever the native
+      // queue is full.
+      if (waiting === null) req.resume()
+    }
     try {
       const head = await request.response()
+      if (bodyRejected) return
       // The consumer left while the relay was answering.  Its `close` has
       // been and gone, so nothing later would say so.
       if (res.destroyed) {
+        abort()
         finished = true
-        request.abort().catch(() => {})
         return
       }
       writeHead(res, head, req.httpVersionMajor >= 2)
@@ -455,13 +577,15 @@ class EmbeddedRelay {
             }
           })
         })
+        if (bodyRejected) return
         finished = true
         res.end()
         drain()
       }
     } catch (error) {
+      if (bodyRejected) return
+      abort()
       finished = true
-      request.abort().catch(() => {})
       drain()
       if (res.headersSent) res.destroy(error)
       else {
@@ -481,6 +605,17 @@ class EmbeddedRelay {
    */
   handleUpgrade(req, socket, head, options) {
     const edits = headerEdits(options)
+    // A socket that disappeared while the host authenticated it cannot be
+    // handed to the relay.  Likewise, a host encoding the socket has changed
+    // the bytes and must be refused before native stream work is opened.
+    if (socket.destroyed) {
+      socket.destroy()
+      return Promise.resolve()
+    }
+    if (typeof socket.readableEncoding === 'string' || (head && !Buffer.isBuffer(head))) {
+      refuseRawUpgrade(socket)
+      return Promise.resolve()
+    }
     return new Promise((resolve) => {
       let stream
       let done = false
@@ -533,10 +668,12 @@ class EmbeddedRelay {
             grace = setTimeout(finish, CLOSE_GRACE_MS)
             grace.unref()
             ended()
-          } else if (socket.write(chunk)) stream.ack()
+          } else if (!Buffer.isBuffer(chunk)) rejectUpgrade()
+          else if (socket.write(chunk)) stream.ack()
           else socket.once('drain', () => stream.ack())
         }
       } catch {
+        if (stream) stream.close()
         socket.destroy()
         resolve()
         return
@@ -552,11 +689,23 @@ class EmbeddedRelay {
         sending = false
         socket.resume()
       }
+      const rejectUpgrade = () => {
+        if (done) return
+        stopSending()
+        finish()
+      }
       const forward = (chunk) => {
         if (!sending) return
+        if (!Buffer.isBuffer(chunk)) {
+          rejectUpgrade()
+          return
+        }
         try {
           if (waiting === null && stream.tryWrite(chunk)) return
         } catch {
+          // A relay that refused the stream closes its read side before its
+          // refusal bytes are delivered.  Stop sending, but leave the stream
+          // alive so `deliver` can carry that answer to the peer.
           stopSending()
           return
         }
@@ -575,14 +724,24 @@ class EmbeddedRelay {
       if (head && head.length) forward(head)
       socket.on('error', () => {})
       socket.on('data', forward)
-      socket.once('end', () => {
+      const peerEnd = () => {
+        if (peerEnded) return
         peerEnded = true
         // The relay may still send: it is told the peer is done sending.
         if (sending) (waiting || Promise.resolve()).then(() => stream.end()).catch(stopSending)
         ended()
-      })
+      }
+      socket.once('end', peerEnd)
       // The socket closing, for any reason, ends both directions.
       socket.once('close', () => finish())
+      if (socket.readableEnded) {
+        peerEnd()
+      } else if (sending && waiting === null) {
+        // The host may have paused this socket while it awaited
+        // authentication.  Resume only after the head and any initial bytes
+        // are queued; if that queue was full, the pending write owns resume.
+        socket.resume()
+      }
     })
   }
 
@@ -594,8 +753,16 @@ class EmbeddedRelay {
    * itself, with the reason.  From the call on, requests and upgrades are
    * answered 503.
    */
-  shutdown() {
-    return this.relay.shutdown()
+  async shutdown() {
+    // Close admission in the same JS turn, even before the native shutdown
+    // future is polled. Deliver outstanding replies on either shutdown path.
+    this.#closing = true
+    const drained = Promise.allSettled(this.#credentialOperations)
+    try {
+      return await this.relay.shutdown()
+    } finally {
+      await drained
+    }
   }
 
   /**
@@ -609,6 +776,53 @@ class EmbeddedRelay {
    */
   metrics() {
     return this.relay.metrics()
+  }
+
+  // Bound outstanding JS promises and PEM copies before crossing N-API.
+  // Rust independently enforces this limit for every native caller.
+  async #credentialOperation(method, request) {
+    if (this.#closing) throw new Error('RELAY_STOPPED')
+    if (this.#credentialOperations.size >= 4) throw new Error('CREDENTIAL_BUSY')
+    const operation = Promise.resolve(this.relay[method](request))
+    this.#credentialOperations.add(operation)
+    try {
+      return await operation
+    } finally {
+      this.#credentialOperations.delete(operation)
+    }
+  }
+
+  /** Trusted host operation. Reconcile an unknown outcome by credential ID before retrying. */
+  async addDeviceCredential(input) {
+    const update = credentialInput(input, true)
+    try {
+      return await this.#credentialOperation('addDeviceCredential', update)
+    } catch (error) {
+      // Only fixed native codes may leave this boundary. Treat an unexpected
+      // rejection as ambiguous and expose the public ID for reconciliation.
+      const code = credentialErrors.has(error?.message) ? error.message : 'CREDENTIAL_OUTCOME_UNKNOWN'
+      const failure = loadError(code, code === 'CREDENTIAL_OUTCOME_UNKNOWN'
+        ? 'Device credential write outcome unknown. Reconcile the credential ID before retrying.'
+        : 'Device credential update refused')
+      failure.credentialId = update.credentialId
+      throw failure
+    }
+  }
+
+  /** Confirm the saved credential ID and public key after an uncertain write. */
+  async isDeviceCredentialActive(input) {
+    const key = credentialInput(input, false)
+    try {
+      return await this.#credentialOperation('isDeviceCredentialActive', key)
+    } catch (error) {
+      const code = credentialErrors.has(error?.message) ? error.message : 'CREDENTIAL_UNAVAILABLE'
+      const failure = loadError(code, 'Could not verify the device credential')
+      // The lookup is dispatched only after credentialInput has accepted the
+      // request. Keep the public ID for correlation without carrying any PEM
+      // or backend diagnostic across the boundary.
+      failure.credentialId = key.credentialId
+      throw failure
+    }
   }
 
   /**
@@ -640,4 +854,10 @@ class EmbeddedRelay {
   }
 }
 
-module.exports = { EmbeddedRelay, initLogging: native.initLogging, version }
+// Keep these as direct assignments rather than an object literal. Node's
+// CommonJS-to-ESM named-export analysis recognizes these assignments, so
+// named imports work on the native ESM loader while the same object remains
+// available to require().
+exports.EmbeddedRelay = EmbeddedRelay
+exports.initLogging = native.initLogging
+exports.version = version

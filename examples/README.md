@@ -17,42 +17,69 @@ reference for both libraries.
 
 ### The gate: the samples run from the packed tarballs
 
-`scripts/napi-samples-verify.sh` runs the sample files **unmodified**, from
-directories where the packages were installed from their npm tarballs, and
-fails unless they work end to end.
+`scripts/napi-samples-verify.sh` installs the native packages from their npm
+tarballs into clean copies of the samples. Test wrappers call the samples’
+entry points with synthetic login and private controls for credential rotation.
+The wrappers stay outside the public HTTP routes.
 
 ```sh
 # 1. Build the two libraries and pack them (docs/embedding.md, "Building").
-cargo build --locked --release -p relay-napi -p client-napi
+#    macOS must keep the release library unstripped: Xcode's strip can leave
+#    a Mach-O LINKEDIT that Node refuses to map.
+if [ "$(uname -s)" = Darwin ]; then export CARGO_PROFILE_RELEASE_STRIP=none; fi
+cargo +1.95.0 build --locked --release -p relay-napi -p client-napi
+target=$(node -p 'process.platform + "-" + process.arch')
+case "$target" in
+  darwin-*) suffix=dylib; prefix=lib ;;
+  linux-*)  suffix=so;    prefix=lib ;;
+  *) echo "the relay sample is Unix-only (target: $target)" >&2; exit 2 ;;
+esac
 node scripts/napi-pack.cjs --package relay-napi \
-  --prebuild "$(node -p 'process.platform + "-" + process.arch')=target/release/librelay_napi.dylib" --out /tmp/napi
+  --prebuild "$target=target/release/${prefix}relay_napi.$suffix" --out /tmp/napi
 node scripts/napi-pack.cjs --package client-napi \
-  --prebuild "$(node -p 'process.platform + "-" + process.arch')=target/release/libclient_napi.dylib" --out /tmp/napi
-#    (`.so` instead of `.dylib` on Linux.)
+  --prebuild "$target=target/release/${prefix}client_napi.$suffix" --out /tmp/napi
+(cd /tmp/napi && if command -v sha256sum >/dev/null; then sha256sum -- *.tgz; else shasum -a 256 *.tgz; fi > SHA256SUMS)
 
-# 2. Run the gate.
+# 2. Pack the private filesystem SDK for the isolated consumer.
+mkdir -p /tmp/napi/sdk
+(cd packages/client && npm ci --ignore-scripts && npm pack --pack-destination /tmp/napi/sdk)
+
+# 3. Run the gate.
 TEST_REDIS_URL=redis://127.0.0.1:6379 scripts/napi-samples-verify.sh \
   --relay-tarball /tmp/napi/agentuplink-relay-napi-0.1.0.tgz \
-  --client-tarball /tmp/napi/agentuplink-client-napi-0.1.0.tgz
+  --client-tarball /tmp/napi/agentuplink-client-napi-0.1.0.tgz \
+  --checksums /tmp/napi/SHA256SUMS \
+  --sdk-tarball /tmp/napi/sdk/agent-tunnel-client-0.0.0.tgz
 ```
+
+With `--sdk-tarball`, the test installs the local SDK with an offline lockfile
+and `npm ci`. Omitting that flag runs the same requests against the checkout’s
+TypeScript sources. The CI sample jobs use the archive for both Node 24 and 26.
+
+On Windows, build and pack only `client-napi` as
+`win32-x64=target/release/client_napi.dll`, then use the `--client-only`
+sample mode. Windows arm64 is not a supported client prebuild; the package's
+loader reports `UNSUPPORTED_PLATFORM` there even though npm's broad CPU field
+can admit an install.
 
 A passing run ends with the line `napi-samples-verify: ok (...)`.
 
 What it does:
 
 1. copies `examples/electron-app` and `examples/node-server` to a temporary
-   directory and runs `npm install --ignore-scripts <tarball>` in each copy
-   (the lock files pin Electron's and Express's trees, so nothing else is
-   resolved afresh), then Electron's own `install.js`, which downloads the
-   Electron binary (about 130 MB, checked against the package's checksums)
-   unless it is cached;
-2. builds `tunnel-relay` and `tunnel-authority`, and runs the ignored test
+   directory and runs `scripts/napi-install.cjs` in each copy. The installer
+   checks the tarballs, records their local paths and integrity in the copied
+   lock files, preserves the exact addon versions in `package.json`, and
+   proves a clean `npm ci --ignore-scripts`; Electron's own `install.js` then
+   downloads the Electron binary (about 130 MB, checked against the package's
+   checksums) unless it is cached;
+2. builds the relay, authority and protocol fixtures, then runs the ignored test
    `cluster::the_samples_run_from_their_installed_packages` in
    `crates/tunnel-test-harness/tests/e1_samples.rs`, which:
    - generates every certificate, key and configuration file for the run;
    - starts the real `tunnel-authority serve` and a TLS forwarder in front of
      Redis (the relay requires `rediss://`);
-   - starts `node server.js` and `node server-express.js` from the copy, each
+   - starts `server.js` and `server-express.js` from the copy, each
      embedding a relay, as two instances of one cluster, and a third instance
      (`server.js` again) whose only part is to be killed later;
    - waits for each server's `/healthz` and `/readyz`, checks its own route,
@@ -70,6 +97,14 @@ What it does:
    - requires the device's `ready` event, an echo answered with the device's
      bytes through each server as a logged-in user, and `403` from the relay
      for a token the sample minted without the route's scope;
+   - lets real consumer WebSockets expire on both hosts, then authenticates
+     again and opens fresh connections,
+   - checks MCP discovery, challenge, Origin handling and a tool invocation,
+     and checks ACP over HTTP/2 and its refusal over HTTP/1.1,
+   - reads a file through the SDK at the device owner, checks non-owner
+     refusal and rejects a stale filesystem grant revision,
+   - registers a new device key, switches the Electron worker, checks the
+     higher owner epoch and tests the old credential after the overlap,
    - quits the Electron sample with a second launch and `--quit`, and
      requires the ordered stop (`stopped`, the worker and Electron exiting 0);
    - kills the third instance and requires both servers to report `unready`
@@ -83,11 +118,35 @@ against a relay embedded in the test process (memory catalog, no Redis). It
 is the mode for Windows, where the relay does not run, and it works under Git
 Bash.
 
+### Installing an unpublished package in an application
+
+Until the first npm publication, keep the matching tarballs and the workflow's
+`SHA256SUMS` beside the application and use the repository's installer:
+
+```sh
+node /path/to/agentuplink/scripts/napi-install.cjs \
+  --project . \
+  --client-tarball /path/to/agentuplink-client-napi-0.1.0.tgz \
+  --checksums /path/to/SHA256SUMS
+```
+
+Use `--relay-tarball` for a Node relay host; pass both flags when one project
+uses both addons. The installer checks the package name, version, exact npm
+layout, native object target and (when supplied) SHA-256 sidecar. It copies
+the verified archive to `vendor/agentuplink-napi/`, records that path and the
+archive's integrity in the project's lock file, keeps the manifest dependency
+at the exact package version, and runs a clean `npm ci --ignore-scripts`.
+Keep the vendor archives with the lock file: removing them makes a later
+`npm ci` fail instead of silently consulting a registry. The installer refuses
+the unsupported `win32-arm64` client tuple; a plain npm install can admit that
+tuple because npm's `os`/`cpu` fields cannot express platform/architecture
+pairs, but the loader then reports `UNSUPPORTED_PLATFORM`.
+
 What it needs:
 
 - `node` 20 or later with `npm`, and the pinned Rust toolchain;
-- network access for `npm install` and, the first time, the Electron
-  download;
+- network access for the pinned Express/Electron dependencies and, the first
+  time, the Electron download (the addon tarballs themselves are local);
 - default mode only: **`TEST_REDIS_URL`**, a plain (`redis://`) Redis on
   loopback that the gate may create and delete an ACL user on. It writes
   under its own namespace and removes it. A local `redis-server` is enough;
@@ -109,19 +168,14 @@ What it does **not** prove:
 - anything about a packaged, signed or notarised application, an installer
   or an update (the packaged layout is covered, without signing, by
   `e1_electron_utility.rs`);
-- reconnecting, rotation, sleep and resume, terminal errors, or the bounded
-  stop when an ordered stop hangs: the run is one healthy session
-  (`e1_client_addon.rs` and `e1_embedded_node.rs` cover those for the
-  libraries, not for these samples);
+- machine sleep and resume, automatic recovery from every transport error,
+  or a hung worker during an application update in a packaged application,
 - a real load balancer, real DNS names or a public certificate: everything is
   on loopback, the host name is `localhost`, and the TLS terminator is the
   test's own;
 - the sample's stub login being safe, or `safeStorage`: the device key is
   read from a file, as the sample does;
-- MCP or ACP through the tunnel, the well-known route, or a consumer
-  WebSocket: the only service is `echo`;
-- more than two relay instances, a deploy, or a relay restart (the start
-  retry in `server.js` is not exercised: a first start does not wait);
+- a rolling deployment or a restart of the terminated third relay,
 - Alpine (musl), Windows on arm64, or any platform the gate was not run on.
   A prebuilt library for another platform inside the tarball is not loaded
   by this run.

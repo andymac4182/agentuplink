@@ -487,7 +487,9 @@ async fn a_second_client_starts_after_the_first_has_ended() {
 #[tokio::test]
 #[ignore = "needs node and a built client-napi; see the top of this file"]
 async fn reconnect_now_cuts_the_wait_to_reconnect_short() {
-    run_scenario("reconnect_now", Relay::Refusing, 60_000, &[], &[]).await;
+    // Keep the port bound and force a long wait even on the first failure.
+    // Refusing TCP gets full first-retry jitter, which can be zero.
+    run_scenario("reconnect_now", Relay::Untrusted, 60_000, &[], &[]).await;
 }
 
 /// `reconnectNow()` during a connect attempt does nothing and is not kept.
@@ -503,6 +505,16 @@ async fn reconnect_now_during_a_connect_attempt_does_nothing() {
 #[ignore = "needs node and a built client-napi; see the top of this file"]
 async fn invalid_options_are_refused_as_invalid_config_naming_the_key() {
     run_scenario("validation", Relay::Refusing, 60_000, &[], &[]).await;
+}
+
+/// Malformed and semantically invalid profile TOML crosses the native addon
+/// boundary as `INVALID_CONFIG` without a source value, key, or source-line
+/// rendering.  The safe line/column is useful to a host without exposing
+/// profile-controlled text.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn profile_errors_are_redacted_with_stable_locations_and_codes() {
+    run_scenario("profile_errors", Relay::Refusing, 60_000, &[], &[]).await;
 }
 
 /// The final `stopped` event is delivered, before `wait()` settles, while a

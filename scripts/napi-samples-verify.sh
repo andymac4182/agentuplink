@@ -3,12 +3,13 @@
 #
 #   scripts/napi-samples-verify.sh --relay-tarball PATH --client-tarball PATH
 #   scripts/napi-samples-verify.sh --client-only --client-tarball PATH
+#   ... [--checksums SHA256SUMS] [--sdk-tarball PATH]
 #
 # It copies each example to a temporary directory, installs the addon there
-# from its tarball with `npm install --ignore-scripts` (so the samples load
-# the packages by name from node_modules, exactly as an integrator's copy
-# does, and nothing comes from this checkout's build output), installs the
-# pinned Electron for the Electron sample, and runs the harness gate
+# from its tarball with scripts/napi-install.cjs (which checks the package
+# layout and platform, records the local tarball and integrity in a lockfile,
+# and proves a clean `npm ci --ignore-scripts`), installs the pinned Electron
+# for the Electron sample, and runs the harness gate
 # crates/tunnel-test-harness/tests/e1_samples.rs on those directories.  That
 # file's header says what is run and what must hold; examples/README.md says
 # what this needs and what it does not prove.
@@ -22,8 +23,11 @@
 # exist; works under Git Bash): the Electron sample alone, against a relay
 # embedded in the test process.  Needs no Redis.
 #
-# Options: --keep leaves the temporary directory behind (it is always kept,
-# and named, when the gate fails).  Environment: CARGO names cargo;
+# Options: --checksums SHA256SUMS verifies both tarballs against a workflow
+# checksum sidecar. --sdk-tarball exercises the packed filesystem SDK in an
+# offline consumer instead of the TS checkout (both-host runs only).
+# --keep leaves the temporary directory behind (it is always
+# kept, and named, when the gate fails).  Environment: CARGO names cargo;
 # E1_ELECTRON_ARGS is passed to Electron (for example `--no-sandbox`).
 #
 # The last line of a passing run is `napi-samples-verify: ok (...)`.
@@ -37,6 +41,8 @@ die() {
 
 relay_tarball=""
 client_tarball=""
+sdk_tarball=""
+checksums=""
 client_only=0
 keep=0
 while [ $# -gt 0 ]; do
@@ -51,6 +57,16 @@ while [ $# -gt 0 ]; do
       client_tarball=$2
       shift 2
       ;;
+    --sdk-tarball)
+      [ $# -ge 2 ] || die "--sdk-tarball needs a path"
+      sdk_tarball=$2
+      shift 2
+      ;;
+    --checksums)
+      [ $# -ge 2 ] || die "--checksums needs a path"
+      checksums=$2
+      shift 2
+      ;;
     --client-only)
       client_only=1
       shift
@@ -60,7 +76,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     *)
-      die "unknown argument $1 (usage: --relay-tarball PATH --client-tarball PATH | --client-only --client-tarball PATH; --keep)"
+      die "unknown argument $1 (usage: --relay-tarball PATH --client-tarball PATH [--checksums SHA256SUMS] [--sdk-tarball PATH] | --client-only --client-tarball PATH [--checksums SHA256SUMS]; --keep)"
       ;;
   esac
 done
@@ -81,6 +97,14 @@ absolute_file() {
 
 [ -n "$client_tarball" ] || die "--client-tarball is required"
 client_tarball=$(absolute_file "$client_tarball")
+unset E1_FS_SDK
+if [ -n "$sdk_tarball" ]; then
+  [ "$client_only" -eq 0 ] || die "--sdk-tarball requires both samples"
+  sdk_tarball=$(absolute_file "$sdk_tarball")
+fi
+if [ -n "$checksums" ]; then
+  checksums=$(absolute_file "$checksums")
+fi
 if [ "$client_only" -eq 0 ]; then
   case "$(uname -s)" in
     Darwin | Linux) ;;
@@ -96,6 +120,32 @@ fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cargo=${CARGO:-cargo}
+
+if [ "$client_only" -eq 0 ]; then
+  # Verify both archives before either example is copied or changed.  The
+  # installer enforces this when given both tarballs, but each sample is a
+  # separate consumer project, so the actual installs below intentionally pass
+  # one archive at a time.  This read-only preflight reuses the installer's
+  # tarball verifier and compares the package manifests without invoking npm.
+  NAPI_INSTALL_TOOL="$root/scripts/napi-install.cjs" \
+  NAPI_RELAY_TARBALL="$relay_tarball" \
+  NAPI_CLIENT_TARBALL="$client_tarball" \
+    node -e '
+      const tool = require(process.env.NAPI_INSTALL_TOOL)
+      try {
+        const relay = tool.verifyTarball("relay-napi", process.env.NAPI_RELAY_TARBALL)
+        const client = tool.verifyTarball("client-napi", process.env.NAPI_CLIENT_TARBALL)
+        if (relay.manifest.version !== client.manifest.version) {
+          throw new Error(`addon tarballs must have one matched version, got ${relay.manifest.version}, ${client.manifest.version}`)
+        }
+        process.stdout.write(`matched addon tarball version ${relay.manifest.version}\n`)
+      } catch (error) {
+        process.stderr.write(`napi-samples-verify: ${error.message}\n`)
+        process.exitCode = 1
+      }
+    '
+fi
+
 work=$(native_path "$(mktemp -d)")
 log="$work/gate.log"
 passed=0
@@ -118,14 +168,21 @@ copy_example() {
   done
 }
 
-# Install one tarball into a copy.  The example's package-lock.json pins
-# every other package (Express, Electron and what they need), so `npm
-# install` adds the addon to that tree and resolves nothing else afresh.  No
-# install script runs: the addon packages have none, and Electron's is run
+# Install one tarball into a copy.  napi-install copies the archive to a
+# stable vendor path, updates only the copied package-lock.json, restores the
+# example's exact version dependency in package.json, and runs a clean npm ci.
+# No install script runs: the addon packages have none, and Electron's is run
 # explicitly below.
 install_tarball() {
   say "installing $(basename "$2") into a copy of examples/$1"
-  (cd "$work/$1" && npm install --ignore-scripts --no-audit --no-fund "$2") >&2
+  case "$3" in
+    @agentuplink/relay-napi) package_flag=--relay-tarball ;;
+    @agentuplink/client-napi) package_flag=--client-tarball ;;
+    *) die "unknown addon package $3" ;;
+  esac
+  install_args=(--project "$work/$1" "$package_flag" "$2")
+  if [ -n "$checksums" ]; then install_args+=(--checksums "$checksums"); fi
+  node "$root/scripts/napi-install.cjs" "${install_args[@]}" >&2
   # The package must load, by name, from the copy: a tarball without a
   # library for this platform fails here, naming the platform.
   (cd "$work/$1" && node -e "require('$3')") || die "$3 does not load from $work/$1"
@@ -142,10 +199,23 @@ if [ "$client_only" -eq 0 ]; then
   copy_example node-server
   install_tarball node-server "$relay_tarball" @agentuplink/relay-napi
   export SAMPLES_NODE_SERVER_DIR="$work/node-server"
+  if [ -n "$sdk_tarball" ]; then
+    say "installing the compiled filesystem SDK in an isolated consumer"
+    export E1_FS_SDK="$work/sdk-consumer"
+    mkdir "$E1_FS_SDK"
+    (
+      cd "$E1_FS_SDK"
+      printf '%s\n' '{"name":"sample-sdk-consumer","private":true}' > package.json
+      npm install --package-lock-only --offline --omit=peer --ignore-scripts --no-audit --no-fund "$sdk_tarball"
+      npm ci --offline --omit=peer --ignore-scripts --no-audit --no-fund
+      node --input-type=module -e 'import {connectFilesystem} from "@agent-tunnel/client"; if (typeof connectFilesystem !== "function") process.exit(1)'
+    ) >&2
+  fi
   # The gate starts the real authority, and prepares each relay's state file
   # with the relay executable, as an operator does.
-  say "building tunnel-relay and tunnel-authority"
-  (cd "$root" && "$cargo" build --locked -p tunnel-relay -p tunnel-authority) >&2
+  say "building tunnel-relay, tunnel-authority and the embedded protocol fixtures"
+  (cd "$root" && "$cargo" build --locked \
+    -p tunnel-relay -p tunnel-authority -p tunnel-mcp-fixture -p tunnel-acp-fixture -p tunnel-deadman) >&2
   test_name="cluster::the_samples_run_from_their_installed_packages"
   marker="e1-samples: ok cluster"
   ran="server.js and server-express.js embedding relay-napi as two instances of a three-instance cluster, the Electron sample ready through both and answering an echo through each, /readyz following the relay through a killed instance, metrics on loopback only, ordered stops"

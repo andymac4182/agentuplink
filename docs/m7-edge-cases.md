@@ -430,6 +430,52 @@ is excused like a stopped one.
   three relays ready and serving the device) and
   `e1_14_a_successful_probe_restores_an_absent_route_to_reachable`.
 
+## Device attachment after owner change (E1-94)
+
+[Task E1-94](tasks.md) extends the EC-023 and EC-025 handover cases to
+device socket admission. A former owner with a warm local route must read
+the authoritative owner when it receives a fresh data ticket from a client
+whose new control socket landed on another node. The peer binding must
+match that owner and boot. Keep consumer routing, one-hop forwarding, the
+cache generation fence and the two-socket steady state intact.
+
+Verified locally. Completed at 2026-12-14T13:33:49+10:00. The warm-cache
+regression, an installed Electron worker changing Node owners without a
+deadline retry, and the three-relay `verify-m7-ec023-owner-death` and
+`verify-m7-ec025-handover` gates all passed. The original matrix keeps its
+98 source cases and their historical results.
+
+## Embedded filesystem token deadline (E1-82)
+
+[Task E1-82](tasks.md) extends EC-008 to live 9P consumer sessions.
+The connector can withdraw dispatch permission before the host token expires.
+Verify the reason for each close, the outcome of a subsequent read on the
+old connection and a new admission on each owner. The historical EC-008
+echo observations keep their original scope.
+
+Verified locally. Completed at 2026-12-14T14:11:44+10:00. The installed Node 24
+and 26 implementations agreed with the owner across replacement. The
+expiry check requires a fresh login and a successful read. The stale
+case requires the owner's 4006 and a live token, and the expired case
+requires a 1008. A supplemental concurrent run observed 168 timer
+closes and seven early freshness lapses, all with `not_started` on the
+next read. The source inventory and historical EC-008 result are unchanged.
+
+## Embedded socket capacity (E1-89)
+
+[Task E1-89](tasks.md) extends EC-033 to the key-proof ingress during
+rotation. Fill the steady capacity, exercise all eight overlapping
+replacements and require a typed refusal for excess control and data.
+Keep a sibling responsive and require sequence continuity through the
+new carriers after the two directional fences drain.
+
+Verified locally. Completed at 2026-12-14T14:30:19+10:00. At `90525869` a temporary
+copy of the [socket fixture](../crates/tunnel-relay/src/http/device_proof_tests.rs)
+used a nine-device limit on one ingress. All ten runs passed with a
+live stream on each device. Every handoff advanced from sequence one
+to two, including the sibling's next rotation. This measures admission
+at the configured ceiling and leaves the historical EC-033 row intact.
+
 ## M7 completion rule
 
 The matrix is complete only when every applicable row has a concrete test or
@@ -557,3 +603,9 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-09-28T10:37:10+10:00: M7-C217 re-verified with new scope after the Opus review of #241 (bounded re-sample when the next attempt begins after the exchange; witness bounds documented as shadowing M2-06's strict-advance check for the partial gate); hosted M7 green on PR run 36359568039 at `80f45237` (PR-run evidence, not main). The matrix count and row statuses are unchanged; completions are recorded in [tasks.md](tasks.md#completion-history).
 - 2026-12-06T13:19:06+10:00: Task-row link E1-14 added and verified local (first completion): a required peer route whose liveness beacon is absent on two consecutive successful reads is excused from readiness; a present beacon, a failed read and any answer from the peer fail closed. Local evidence only (`e1_embedded_node` case 5 with a real `kill -KILL`, the `e1_14_*` relay tests and the `e1_relay_beacon_*` Redis tests). Extends FP-10/EC-010/EC-011 and EC-023; the matrix count and row statuses are unchanged; completions are recorded in [tasks.md](tasks.md#completion-history).
 - 2026-12-07T08:14:05+10:00: Task-row link E1-38 added (open, not a completion): a deliberate change to verified M7 behaviour. A relay that stops in order now writes a graceful departure marker, and a survivor that reads a marker matching the last beacon boot it observed excuses that peer from readiness on one pass, so survivors need not report unready through an announced stop; a killed relay, a present beacon and a failed read still fail closed. Touches FP-10/EC-011 (route reachability is part of readiness) and EC-023 (owner death); `verify-m7-production` now takes its fail-closed readiness evidence from a cut path and asserts survivor readiness across the graceful stop. Every changed assertion is listed old → new in [tasks.md](tasks.md) E1-38 and E1-58. Local evidence only on `b21fa5f2` (whole `scripts/m7-harness-verify.sh`, one run, macOS); no hosted run, and the owner has not yet acknowledged the change. The matrix count and row statuses are unchanged.
+- 2026-12-14T13:19:34+10:00 — [E1-94](tasks.md) added as an open device-attachment case alongside EC-023 and EC-025. Two installed handoffs reached a fresh epoch only after a ten-second timeout. The historical consumer cases retain their original scope and dates.
+- 2026-12-14T13:33:49+10:00 — [E1-94](tasks.md) first completion locally. Fresh authenticated device routes and the immediate worker change passed alongside the EC-023 and EC-025 three-relay gates. Consumer cache behaviour remains unchanged.
+- 2026-12-14T14:02:58+10:00 — [E1-82](tasks.md) reopened for the additional EC-008 filesystem boundary. The installed build at `2f525e3e` sometimes closed 1011 before the server timer fired. Preserve the documented freshness and expiry distinction.
+- 2026-12-14T14:11:44+10:00 — [E1-82](tasks.md) re-verified locally for EC-008. Matched the installed SDK close to the owner decision through both Node hosts. The earlier credential and echo boundaries retain their original dates.
+- 2026-12-14T14:30:19+10:00 — [E1-89](tasks.md) added to EC-033 for real key-proof socket admission and ordered drain at a full ingress. The historical stream and tenant limits keep their original evidence.
+- 2026-12-14T14:30:19+10:00 — [E1-89](tasks.md) first completion locally. Ten nine-device runs at `90525869` verified exact overlap capacity, typed refusals, healthy sibling traffic and non-empty sequence fences before traffic on the replacement.

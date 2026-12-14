@@ -796,6 +796,147 @@ async fn m7_ec014_committed_owner_write_withheld_reply_is_bounded_unknown_once()
     }
 }
 
+/// M6-C56: a committed successor credential whose reply is lost is the typed
+/// unknown outcome.  The caller reconciles the assigned SPKI/credential UUID
+/// through the existing bounded `resolve_device` reader, and the proxy proves
+/// that the rotation EVAL was not replayed.
+async fn run_credential_rotation_scenario(
+    catalog: RedisCatalog,
+    upstream_url: String,
+    namespace: String,
+) {
+    catalog
+        .activate_deployment_incarnation()
+        .await
+        .expect("activate M6-C56 lost-reply incarnation");
+    let (fixture, tenant_id, user_id, device_id, _service_id) = fixture_values();
+    let previous = fixture
+        .credentials
+        .first()
+        .cloned()
+        .expect("M6-C56 lost-reply predecessor");
+    catalog
+        .seed_fixture(&fixture)
+        .await
+        .expect("seed M6-C56 lost-reply fixture");
+
+    let replacement = CredentialRecord {
+        tenant_id,
+        device_id,
+        credential_id: Uuid::new_v4(),
+        spki_fingerprint: format!("{:064x}", Uuid::new_v4().as_u128()),
+        serial: Some("m6c56-lost-reply-successor".into()),
+        not_before: Utc::now() - Duration::seconds(1),
+        expires_at: previous.expires_at + Duration::hours(1),
+        revoked_at: None,
+        active: true,
+    };
+    let overlap_until = Utc::now() + Duration::minutes(10);
+
+    let proxy = LoopbackProxy::start(&upstream_url).await;
+    let control = proxy.control.clone();
+    let proxied = RedisCatalog::connect_for_recovery(&proxy.url, &namespace, INCARNATION)
+        .await
+        .expect("connect proxied M6-C56 catalog");
+    control.arm_selected_mutation();
+    let outcome = timeout(
+        StdDuration::from_secs(5),
+        proxied.add_credential(user_id, previous.credential_id, &replacement, overlap_until),
+    )
+    .await;
+    control.wait_selected_mutation().await;
+    assert_typed_unknown(outcome, "credential rotation");
+    timeout(
+        StdDuration::from_secs(1),
+        tokio::time::sleep(StdDuration::from_millis(250)),
+    )
+    .await
+    .expect("bounded post-error rotation retry observation");
+    assert_eq!(
+        control.selected_count(),
+        1,
+        "no post-error credential rotation replay"
+    );
+    drop(proxied);
+    proxy.shutdown().await;
+    assert_eq!(
+        control.selected_count(),
+        1,
+        "selected credential rotation EVAL must run once"
+    );
+
+    let candidate_key = format!(
+        "tunnel-catalog:{}:credential:{}:{}:{}",
+        namespace, tenant_id, device_id, replacement.credential_id
+    );
+    let observer_client =
+        redis::Client::open(upstream_url.as_str()).expect("open M6-C56 lost-reply observer");
+    let mut observer = observer_client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect M6-C56 lost-reply observer");
+    let candidate_exists: bool = observer
+        .exists::<_, bool>(&candidate_key)
+        .await
+        .expect("read committed successor");
+    assert!(candidate_exists, "lost-reply successor must be durable");
+
+    let reconciled = catalog
+        .resolve_device(&replacement.spki_fingerprint, Utc::now())
+        .await
+        .expect("reconcile successor after lost reply")
+        .expect("successor must resolve after lost reply");
+    assert_eq!(reconciled.credential_id, replacement.credential_id);
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn m6c56_committed_rotation_withheld_reply_is_typed_unknown_and_reconciles() {
+    let upstream_url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
+        .expect("M6-C56 lost-reply test requires TUNNEL_CATALOG_REDIS_URL");
+    let namespace = format!("test-m6c56-lost-reply-{}", Uuid::new_v4());
+    let cleanup_catalog =
+        RedisCatalog::connect_for_recovery(&upstream_url, &namespace, INCARNATION)
+            .await
+            .expect("connect M6-C56 lost-reply cleanup catalog");
+    let scenario_catalog = cleanup_catalog.clone();
+    let scenario_upstream = upstream_url.clone();
+    let scenario_namespace = namespace.clone();
+    let mut scenario = tokio::spawn(async move {
+        run_credential_rotation_scenario(scenario_catalog, scenario_upstream, scenario_namespace)
+            .await;
+    });
+
+    let primary = match timeout(StdDuration::from_secs(30), &mut scenario).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(join_error)) if join_error.is_panic() => {
+            Err(format!("scenario panicked: {join_error}"))
+        }
+        Ok(Err(join_error)) => Err(format!("scenario did not complete: {join_error}")),
+        Err(_) => {
+            scenario.abort();
+            let _ = scenario.await;
+            Err("scenario deadline exceeded after 30 seconds".into())
+        }
+    };
+    let cleanup = match timeout(
+        StdDuration::from_secs(5),
+        cleanup_catalog.cleanup_fixture_namespace(),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("cleanup failed: {error}")),
+        Err(_) => Err("cleanup deadline exceeded after 5 seconds".into()),
+    };
+    match (primary, cleanup) {
+        (Ok(()), Ok(())) => {}
+        (primary, cleanup) => {
+            panic!("M6-C56 lost-rotation scenario failed: primary={primary:?}; cleanup={cleanup:?}")
+        }
+    }
+}
+
 /// M7-C189: a signed membership publish whose reply is lost after it was
 /// dispatched is the typed unknown outcome, because it may have committed --
 /// and here it did.  The catalog used to report it as a definite

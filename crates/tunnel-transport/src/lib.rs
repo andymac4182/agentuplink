@@ -60,4 +60,5 @@ pub use tls::{
     load_server_auth_client_config_from_pem_with_alpn, load_server_config_from_pem,
     load_server_config_from_pem_with_alpn, process_provider_is_ring, require_client_ca,
     require_root_certificates, sign_key_proof, spki_sha256_from_der,
+    verify_device_certificate_chain_pem,
 };

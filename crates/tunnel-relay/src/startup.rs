@@ -28,6 +28,7 @@ use crate::{
     MembershipUnreadyReason, MembershipVersionStateIdentity, MembershipVersionStateStore,
     PeerListenerConfig, PeerReadiness, PeerRouteTarget, PeerRuntime, RelayBeaconTiming,
     RelayLiveness, RelayOptions, RunningRelay, ServeConfig,
+    device_credentials::DeviceCredentials,
     membership_runtime::PeerInvalidationCallback,
     peer_rekey::{PeerRekey, PeerRekeyConfig},
     redis_connection::{self, RedisConnectionError, RedisConnectionStage, RedisTlsMaterialPaths},
@@ -56,6 +57,7 @@ pub enum ClusterListeners {
 /// A serving cluster relay and everything its orderly shutdown must join.
 pub struct ClusterRelay {
     pub running: RunningRelay,
+    device_credentials: Option<Arc<DeviceCredentials>>,
     pub peer_runtime: Arc<PeerRuntime>,
     peer_task: tokio::task::JoinHandle<()>,
     surrender_task: tokio::task::JoinHandle<()>,
@@ -93,6 +95,7 @@ impl ClusterRelay {
     pub async fn shutdown(self) -> Result<(), StartupError> {
         let Self {
             running,
+            device_credentials,
             peer_runtime,
             peer_task,
             surrender_task,
@@ -107,6 +110,9 @@ impl ClusterRelay {
         // Unready from here; a peer's probe is still answered until the
         // peer listener stops, after the departure marker (E1-39).
         peer_runtime.begin_ordered_stop();
+        if let Some(credentials) = device_credentials {
+            credentials.drain().await;
+        }
         // The shared token is NOT cancelled before `running.shutdown()`
         // (E1-33): cancelling first raced the actor into `close_all` ahead
         // of the explicit shutdown request.  `RunningRelay::shutdown`
@@ -232,19 +238,43 @@ pub async fn open_catalog(config: &ServeConfig) -> Result<RedisCatalog, StartupE
 /// # Errors
 /// A configuration without `[embedded]`, or any startup failure.
 pub async fn start_embedded(config: &ServeConfig) -> Result<ClusterRelay, StartupError> {
+    start_embedded_with_credentials(config)
+        .await
+        .map(|(relay, _)| relay)
+}
+
+/// Start an embedded relay and give its trusted host a credential writer
+/// bound to this instance's catalog and device trust roots. A later change
+/// to the operator's configuration on disk cannot redirect this writer.
+///
+/// # Errors
+/// As for [`start_embedded`].
+pub async fn start_embedded_with_credentials(
+    config: &ServeConfig,
+) -> Result<(ClusterRelay, Arc<DeviceCredentials>), StartupError> {
     if config.embedded.is_none() {
         return Err("an embedded start requires the [embedded] table".into());
     }
     let oidc = oidc_verifier(config)?;
-    let catalog: SharedCatalog = Arc::new(open_catalog(config).await?);
+    let catalog = Arc::new(open_catalog(config).await?);
     let device_ca_pem = fs::read(&config.device_tls_client_ca)?;
-    start_cluster(
+    let credentials_catalog = Arc::downgrade(&catalog);
+    let mut relay = start_cluster(
         config,
         RelayOptions::new(oidc),
         catalog,
-        ClusterListeners::Embedded { device_ca_pem },
+        ClusterListeners::Embedded {
+            device_ca_pem: device_ca_pem.clone(),
+        },
     )
-    .await
+    .await?;
+    let credentials = Arc::new(DeviceCredentials::new(
+        credentials_catalog,
+        device_ca_pem,
+        relay.shutdown_token(),
+    ));
+    relay.device_credentials = Some(Arc::clone(&credentials));
+    Ok((relay, credentials))
 }
 
 /// Start the M7 private peer path after constructing every trust input from
@@ -504,6 +534,7 @@ pub async fn start_cluster(
 
     Ok(ClusterRelay {
         running,
+        device_credentials: None,
         peer_runtime,
         peer_task,
         surrender_task,

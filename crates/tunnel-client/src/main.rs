@@ -333,8 +333,8 @@ struct RenewCompleteResult {
     /// until it is stopped and started.
     restart_required: bool,
     /// Always `true`: the relay admits the new key only once its catalog
-    /// holds a credential for it, which no shipped command adds yet (task
-    /// row M6-C56). Until then a restart presents a key the relay refuses.
+    /// holds a credential for it. Register the successor with
+    /// `tunnel-relay add-credential` before restarting (M6-C56).
     relay_registration_required: bool,
 }
 
@@ -398,7 +398,7 @@ fn run_renew(config_path: &Path, step: RenewStep, json: bool) -> Result<(), CliE
                      A running `tunnel-client connect` keeps the previous pair until it is \
                      stopped and started (`tunnel-client disconnect`, or the service manager). \
                      The relay admits the new key only once its catalog holds a credential \
-                     for it (task row M6-C56).",
+                     for it. Register it with `tunnel-relay add-credential` before restarting.",
                     if renewed.already_installed {
                         "Already installed"
                     } else {

@@ -13,6 +13,7 @@ use std::{
 };
 
 use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
@@ -22,6 +23,10 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::{
+    WebSocketStream, client_async,
+    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
+};
 use tunnel_catalog::{Catalog, RedisCatalog};
 use tunnel_test_harness::{
     ClusterFixture, FixturePki, FixtureTopology, ManagedProcess, OidcFixture, ProcessSpec,
@@ -37,6 +42,10 @@ use super::{
 
 #[path = "../common/m7_deployment.rs"]
 mod common;
+#[path = "replacement.rs"]
+mod replacement;
+#[path = "services.rs"]
+mod services;
 use common::{
     FixtureFiles, ProcessConfigFixture, RedisTlsProxy, base64_url, free_tcp_addr,
     parse_plaintext_upstream, relay_binary_path, send_sigterm, toml_path, toml_string,
@@ -65,9 +74,15 @@ const READY_BOUND: Duration = Duration::from_secs(90);
 const UNREADY_BOUND: Duration = Duration::from_secs(30);
 const RECOVERY_BOUND: Duration = Duration::from_secs(90);
 const SCENARIO_BOUND: Duration = Duration::from_secs(420);
+/// `server.js` and `server-express.js` mint consumer JWTs for sixty seconds.
+/// A stream must be closed by the relay shortly after that deadline, while a
+/// fresh request through the host application gets a new token.
+const CONSUMER_TOKEN_TTL: Duration = Duration::from_secs(60);
+const CONSUMER_EXPIRY_BOUND: Duration = Duration::from_secs(75);
+const ECHO_STREAM_SUBPROTOCOL: &str = "agent-tunnel.echo.v1";
 
 /// A built executable beside the test executable's `deps` directory.
-fn built(name: &str) -> Gate<PathBuf> {
+pub(super) fn built(name: &str) -> Gate<PathBuf> {
     let executable = env::current_exe().map_err(|error| error.to_string())?;
     let profile = executable
         .parent()
@@ -78,7 +93,7 @@ fn built(name: &str) -> Gate<PathBuf> {
         Ok(path)
     } else {
         fail(format!(
-            "{} is not built: run `cargo build --locked -p tunnel-relay -p tunnel-authority` first",
+            "{} is not built: run `cargo build --locked -p {name}` first",
             path.display()
         ))
     }
@@ -109,6 +124,7 @@ struct Server {
     port: u16,
     /// The loopback port the sample serves the relay's metrics on.
     metrics_port: u16,
+    h2_port: u16,
     process: ManagedProcess,
 }
 
@@ -116,6 +132,8 @@ struct Deployment {
     _files: FixtureFiles,
     pki: FixturePki,
     topology: FixtureTopology,
+    services: services::Services,
+    replacement: replacement::Replacement,
     servers: Vec<Server>,
     authority: ManagedProcess,
     proxy: Option<RedisTlsProxy>,
@@ -123,6 +141,7 @@ struct Deployment {
     terminator_port: u16,
     /// Connections the terminator sent to each server.
     balanced: Arc<[AtomicUsize; 2]>,
+    next_backend: Arc<AtomicUsize>,
 }
 
 /// A TLS terminator with no client authentication that sends each
@@ -132,6 +151,7 @@ async fn terminator(
     pki: &FixturePki,
     backends: [u16; 2],
     balanced: Arc<[AtomicUsize; 2]>,
+    next_backend: Arc<AtomicUsize>,
 ) -> Gate<u16> {
     let leaf = pki
         .issue_server("localhost")
@@ -151,10 +171,8 @@ async fn terminator(
         .map_err(|error| error.to_string())?
         .port();
     tokio::spawn(async move {
-        let mut next = 0_usize;
         while let Ok((stream, _)) = listener.accept().await {
-            let index = next % backends.len();
-            next += 1;
+            let index = next_backend.fetch_add(1, Ordering::Relaxed) % backends.len();
             let acceptor = acceptor.clone();
             let balanced = balanced.clone();
             tokio::spawn(async move {
@@ -323,15 +341,18 @@ async fn deploy(
     )?;
 
     let topology = FixtureTopology::new(&pki).map_err(text)?;
+    let mut records = topology.catalog_fixture(&oidc).map_err(text)?;
+    let services = services::Services::add(&topology, &mut records)?;
+    let replacement = replacement::Replacement::prepare(&records, &topology, &files)?;
     catalog
-        .seed_fixture(&topology.catalog_fixture(&oidc).map_err(text)?)
+        .seed_fixture(&records)
         .await
         .map_err(|error| format!("seed catalog: {error}"))?;
     let consumer = topology.consumers_a.first().ok_or("consumer fixture")?;
     // The sample's stub login.  `mallory` is the same catalog user with a
     // scope the echo route does not accept.
     let users = json!({
-        "alice": {"sub": consumer.name, "tenant_id": consumer.tenant_id, "scope": "echo:invoke"},
+        "alice": {"sub": consumer.name, "tenant_id": consumer.tenant_id, "scope": "echo:invoke http:invoke fs:connect"},
         "mallory": {"sub": consumer.name, "tenant_id": consumer.tenant_id, "scope": "nothing:invoke"},
     });
 
@@ -401,7 +422,7 @@ async fn deploy(
         let config = write(
             &format!("{}.toml", node_fixture.node_id),
             format!(
-                "{embedded}\n\n[embedded]\nrelay_hostnames = [\"localhost\"]\npath_prefix = \"{PREFIX}\"\n"
+                "{embedded}\n\n[http_forward]\nprofiles = [\"mcp-2025-11-25\", \"acp-http-v1\"]\npublic_url = \"https://localhost\"\n\n[embedded]\nrelay_hostnames = [\"localhost\"]\npath_prefix = \"{PREFIX}\"\n"
             )
             .as_bytes(),
         )?;
@@ -417,10 +438,21 @@ async fn deploy(
         .await?;
         let port = free_tcp_addr().port();
         let metrics_port = free_tcp_addr().port();
-        // The sample, as its README starts it: the script in its installed
-        // directory, configured by the documented environment variables.
-        let spec = ProcessSpec::new(&node)
-            .arg(node_server.join(INSTANCES[index]).display().to_string())
+        let h2_port = free_tcp_addr().port();
+        // Use both installed hosts with an async application login. Also
+        // start a stock command-line sample as the third instance.
+        let mut spec = ProcessSpec::new(&node);
+        if index != BYSTANDER {
+            let wrapper =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e1_samples/node-host.cjs");
+            spec = spec.arg(wrapper.display().to_string());
+        }
+        spec = spec.arg(node_server.join(INSTANCES[index]).display().to_string());
+        if index == 0 {
+            spec = spec.arg(replacement.trigger.display().to_string());
+        }
+        let spec = spec
+            .env("ACP_HTTP2_PORT", h2_port.to_string())
             .current_dir(node_server)
             .env("PORT", port.to_string())
             .env("METRICS_PORT", metrics_port.to_string())
@@ -428,14 +460,22 @@ async fn deploy(
             .env("CONSUMER_JWT_KEY", jwt_key_path.display().to_string())
             .env("CONSUMER_JWT_KID", jwt_kid)
             .env("CONSUMER_JWT_ISSUER", oidc.issuer.clone())
+            .env("CONSUMER_AUTH_PUBLIC_ORIGIN", "https://localhost")
             .env("CONSUMER_JWT_AUDIENCE", oidc.audience.clone())
+            .env(
+                "CONSUMER_JWT_LIFETIME_SECONDS",
+                CONSUMER_TOKEN_TTL.as_secs().to_string(),
+            )
             .env("DEMO_USERS", users.to_string())
             .env("RELAY_LOGS", "1")
             .env(
                 "RUST_LOG",
-                env::var("E1_HOST_LOG").unwrap_or_else(|_| "info".to_owned()),
+                format!(
+                    "{},tunnel_relay::http::fs=debug",
+                    env::var("E1_HOST_LOG").unwrap_or_else(|_| "info".to_owned())
+                ),
             );
-        servers.push((INSTANCES[index], port, metrics_port, spec));
+        servers.push((INSTANCES[index], port, metrics_port, h2_port, spec));
     }
 
     let authority = ManagedProcess::spawn(
@@ -451,11 +491,14 @@ async fn deploy(
         _files: files,
         pki,
         topology,
+        services,
+        replacement,
         servers: Vec::new(),
         authority,
         proxy: Some(proxy),
         terminator_port: 0,
         balanced: Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]),
+        next_backend: Arc::new(AtomicUsize::new(0)),
     };
     // The authority first: a relay's start asks it for a checkpoint.
     let deadline = Instant::now() + PROCESS_BOUND;
@@ -475,7 +518,7 @@ async fn deploy(
         sleep(Duration::from_millis(50)).await;
     }
     let mut ports = [0_u16; 2];
-    for (index, (script, port, metrics_port, spec)) in servers.into_iter().enumerate() {
+    for (index, (script, port, metrics_port, h2_port, spec)) in servers.into_iter().enumerate() {
         // Only the two sample servers are behind the load balancer.
         if let Some(balanced) = ports.get_mut(index) {
             *balanced = port;
@@ -484,13 +527,19 @@ async fn deploy(
             script,
             port,
             metrics_port,
+            h2_port,
             process: ManagedProcess::spawn(format!("e1-samples-{index}-{script}"), spec)
                 .await
                 .map_err(text)?,
         });
     }
-    deployment.terminator_port =
-        terminator(&deployment.pki, ports, deployment.balanced.clone()).await?;
+    deployment.terminator_port = terminator(
+        &deployment.pki,
+        ports,
+        deployment.balanced.clone(),
+        deployment.next_backend.clone(),
+    )
+    .await?;
     Ok(deployment)
 }
 
@@ -547,6 +596,139 @@ async fn request(
     timeout(Duration::from_secs(20), exchange)
         .await
         .map_err(|_| format!("{method} {path} on port {port}: deadline"))?
+}
+
+type ConsumerStream = WebSocketStream<TcpStream>;
+
+/// Open the sample's consumer echo WebSocket through one of its host
+/// implementations.  The sample authenticates `x-demo-user` and swaps it
+/// for the relay's short-lived bearer token before handing the raw upgrade to
+/// the embedded relay.
+async fn open_consumer_stream(port: u16, path: &str, user: &str) -> Gate<ConsumerStream> {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|error| format!("consumer WebSocket connect: {error}"))?;
+    let mut request = format!("ws://localhost:{port}{path}")
+        .into_client_request()
+        .map_err(|error| format!("consumer WebSocket request: {error}"))?;
+    request
+        .headers_mut()
+        .insert("host", HeaderValue::from_static("localhost"));
+    request.headers_mut().insert(
+        "x-demo-user",
+        HeaderValue::from_str(user)
+            .map_err(|error| format!("consumer WebSocket user header: {error}"))?,
+    );
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        HeaderValue::from_static(ECHO_STREAM_SUBPROTOCOL),
+    );
+    let (stream, response) = timeout(Duration::from_secs(20), client_async(request, stream))
+        .await
+        .map_err(|_| "consumer WebSocket upgrade deadline".to_owned())?
+        .map_err(|error| format!("consumer WebSocket upgrade: {error}"))?;
+    require(
+        response.status().as_u16() == 101,
+        format!("consumer WebSocket upgrade answered {}", response.status()),
+    )?;
+    Ok(stream)
+}
+
+/// Send one length-prefixed echo record and collect exactly one complete
+/// response record.  The framing is the public echo WebSocket contract, not a
+/// test-only shortcut.
+async fn consumer_round_trip(stream: &mut ConsumerStream, body: &[u8]) -> Gate<Vec<u8>> {
+    let length = u32::try_from(body.len()).map_err(|_| "consumer record too large".to_owned())?;
+    let mut record = length.to_be_bytes().to_vec();
+    record.extend_from_slice(body);
+    stream
+        .send(Message::Binary(record.into()))
+        .await
+        .map_err(|error| format!("consumer WebSocket send: {error}"))?;
+
+    let answer = timeout(STEP, async {
+        let mut answer = Vec::new();
+        loop {
+            let message = stream
+                .next()
+                .await
+                .ok_or_else(|| "consumer WebSocket ended before its echo".to_owned())?
+                .map_err(|error| format!("consumer WebSocket read: {error}"))?;
+            match message {
+                Message::Binary(bytes) => {
+                    answer.extend_from_slice(&bytes);
+                    if answer.len() < 4 {
+                        continue;
+                    }
+                    let declared =
+                        u32::from_be_bytes([answer[0], answer[1], answer[2], answer[3]]) as usize;
+                    if answer.len() - 4 < declared {
+                        continue;
+                    }
+                    require(
+                        answer.len() - 4 == declared,
+                        "consumer WebSocket returned more than one record",
+                    )?;
+                    return Ok(answer.split_off(4));
+                }
+                Message::Ping(_) | Message::Pong(_) => {}
+                Message::Close(frame) => {
+                    return fail(format!(
+                        "consumer WebSocket closed before its echo: {frame:?}"
+                    ));
+                }
+                Message::Text(_) => {
+                    return fail("consumer WebSocket returned a text frame");
+                }
+                Message::Frame(_) => {
+                    return fail("consumer WebSocket returned an undecoded frame");
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| "consumer WebSocket echo deadline".to_owned())??;
+    Ok(answer)
+}
+
+/// Wait for the relay to close a consumer stream when the sample's 60-second
+/// JWT expires.  The relay deliberately sends a codeless close for ordinary
+/// authorization expiry; the fresh stream below is the proof that the host
+/// minted a new credential rather than reusing the expired one.
+async fn wait_consumer_expiry(stream: &mut ConsumerStream, label: &str) -> Gate<Duration> {
+    let started = Instant::now();
+    let close = timeout(CONSUMER_EXPIRY_BOUND, async {
+        loop {
+            let message = stream
+                .next()
+                .await
+                .ok_or_else(|| format!("{label} consumer WebSocket ended without a close"))?
+                .map_err(|error| format!("{label} consumer WebSocket expiry read: {error}"))?;
+            match message {
+                Message::Close(frame) => return Ok(frame),
+                Message::Ping(_) | Message::Pong(_) => {}
+                Message::Binary(_) | Message::Text(_) | Message::Frame(_) => {
+                    return fail(format!(
+                        "{label} consumer WebSocket carried data after its token should expire"
+                    ));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        format!("{label} consumer WebSocket did not expire within {CONSUMER_EXPIRY_BOUND:?}")
+    })??;
+    require(
+        close.is_none(),
+        format!("{label} consumer WebSocket expired with a coded close: {close:?}"),
+    )?;
+    let elapsed = started.elapsed();
+    require(
+        elapsed >= CONSUMER_TOKEN_TTL.saturating_sub(Duration::from_secs(2)),
+        format!("{label} consumer WebSocket expired too early after {elapsed:?}"),
+    )?;
+    Ok(elapsed)
 }
 
 impl Deployment {
@@ -934,7 +1116,11 @@ impl Deployment {
     }
 }
 
-async fn scenario(deployment: &mut Deployment, electron_app: &Path) -> Gate {
+async fn scenario(
+    deployment: &mut Deployment,
+    electron_app: &Path,
+    catalog: &RedisCatalog,
+) -> Gate {
     for index in 0..INSTANCES.len() {
         deployment.wait_ready(index).await?;
     }
@@ -956,6 +1142,23 @@ async fn scenario(deployment: &mut Deployment, electron_app: &Path) -> Gate {
             status == 200 && body == b"the host application\n",
             format!("{}: its own route answered {status}", server.script),
         )?;
+        // The relay's bounded liveness/readiness probes are deliberately
+        // public. They are still under the configured prefix, so exercise
+        // the host dispatcher rather than talking to the relay directly.
+        for (path, expected_status, expected_body) in [
+            (format!("{PREFIX}/livez"), 200, r#"{"status":"live"}"#),
+            (format!("{PREFIX}/readyz"), 200, r#"{"status":"ready"}"#),
+        ] {
+            let (status, body) = request(server.port, "GET", &path, None, b"").await?;
+            require(
+                status == expected_status && body == expected_body.as_bytes(),
+                format!(
+                    "{}: anonymous {path} answered {status} {:?}",
+                    server.script,
+                    String::from_utf8_lossy(&body)
+                ),
+            )?;
+        }
         let (status, body) = request(server.port, "POST", &echo, None, b"anonymous").await?;
         // The host's own refusal, by its body: the relay never saw the call.
         require(
@@ -981,12 +1184,13 @@ async fn scenario(deployment: &mut Deployment, electron_app: &Path) -> Gate {
     let device = deployment.topology.devices_a[0].clone();
     let work = tempfile::tempdir().map_err(|error| error.to_string())?;
     let work_path = resolved(work.path())?;
-    let profile = client_profile(
+    let mut profile = client_profile(
         deployment.terminator_port,
         &device,
         deployment.topology.service_ids[&device.id],
     );
-    let mut electron = Electron::start(
+    profile.push_str(&deployment.services.exports(&work_path)?);
+    let mut electron = Electron::start_with_switch(
         electron_app,
         &work_path,
         &profile,
@@ -1015,21 +1219,111 @@ async fn scenario(deployment: &mut Deployment, electron_app: &Path) -> Gate {
     eprintln!(
         "e1-samples: echo answered through both servers (device sockets per server: {balanced:?})"
     );
+    let ports: Vec<_> = deployment.servers[..SERVERS.len()]
+        .iter()
+        .map(|server| (server.port, server.h2_port))
+        .collect();
+    deployment
+        .services
+        .verify(&ports, 0, None, &deployment.servers[0].process)
+        .await?;
     // The relay checks the token the sample minted: the same user with a
     // scope the route does not accept is refused by the relay, not the host.
-    let (status, _) = request(
+    // Drive both implementations so Express cannot accidentally bypass the
+    // credential replacement or scope check that node:http performs.
+    for server in &deployment.servers[..SERVERS.len()] {
+        let (status, _) =
+            request(server.port, "POST", &echo, Some("mallory"), b"wrong scope").await?;
+        require(
+            status == 403,
+            format!(
+                "{}: a token without the route's scope was answered {status}",
+                server.script
+            ),
+        )?;
+    }
+
+    // The samples mint a deliberately short-lived (60 s) consumer token for
+    // every request and upgrade.  Keep one authenticated WebSocket open on
+    // each host until its token expires, then make a fresh attempt through
+    // each implementation.  This proves both the relay's long-lived-stream
+    // expiry and the host's per-upgrade credential refresh without exposing a
+    // bearer token to the fixture.
+    let mut node_stream = open_consumer_stream(
         deployment.servers[0].port,
-        "POST",
-        &echo,
-        Some("mallory"),
-        b"wrong scope",
+        &echo.replace("/echo", "/stream"),
+        "alice",
     )
     .await?;
-    require(
-        status == 403,
-        format!("a token without the route's scope was answered {status}"),
-    )?;
+    let mut express_stream = open_consumer_stream(
+        deployment.servers[1].port,
+        &echo.replace("/echo", "/stream"),
+        "alice",
+    )
+    .await?;
+    for (stream, server) in [
+        (&mut node_stream, deployment.servers[0].script),
+        (&mut express_stream, deployment.servers[1].script),
+    ] {
+        let body = format!("{server} consumer before expiry");
+        let answer = consumer_round_trip(stream, body.as_bytes()).await?;
+        require(
+            answer == format!("{CANARY}{body}").as_bytes(),
+            format!("{server}: consumer WebSocket returned the wrong bytes before expiry"),
+        )?;
+    }
+    let (node_expiry, express_expiry) = tokio::join!(
+        wait_consumer_expiry(&mut node_stream, "node:http"),
+        wait_consumer_expiry(&mut express_stream, "Express"),
+    );
+    let node_expiry = node_expiry?;
+    let express_expiry = express_expiry?;
+    eprintln!(
+        "e1-samples: consumer WebSockets expired and closed after {node_expiry:?} (node:http) and {express_expiry:?} (Express)"
+    );
+    for server in deployment.servers[..SERVERS.len()].iter() {
+        let stream_path = echo.replace("/echo", "/stream");
+        let mut fresh = open_consumer_stream(server.port, &stream_path, "alice").await?;
+        let body = format!("{} fresh consumer", server.script);
+        let answer = consumer_round_trip(&mut fresh, body.as_bytes()).await?;
+        require(
+            answer == format!("{CANARY}{body}").as_bytes(),
+            format!(
+                "{}: a fresh consumer WebSocket attempt returned the wrong bytes",
+                server.script
+            ),
+        )?;
+        timeout(Duration::from_secs(2), fresh.close(None))
+            .await
+            .map_err(|_| {
+                format!(
+                    "{}: closing fresh consumer WebSocket timed out",
+                    server.script
+                )
+            })?
+            .map_err(|error| {
+                format!("{}: close fresh consumer WebSocket: {error}", server.script)
+            })?;
+    }
 
+    deployment
+        .verify_replacement(catalog, &mut electron, &work_path, &ready)
+        .await?;
+    // The same service now belongs to the other host. Change the grant
+    // revision and require both ingress paths to reject the stale revision.
+    let changed = catalog
+        .upsert_grant(&deployment.services.fs_grant)
+        .await
+        .map_err(|e| e.to_string())?;
+    deployment
+        .services
+        .verify(
+            &ports,
+            1,
+            Some(changed.revision),
+            &deployment.servers[1].process,
+        )
+        .await?;
     electron.quit_in_order().await?;
     deployment.readiness_follows_a_killed_instance().await?;
     for index in 0..SERVERS.len() {
@@ -1045,11 +1339,19 @@ async fn the_samples_run_from_their_installed_packages() {
     let node_server = installed_sample(
         "SAMPLES_NODE_SERVER_DIR",
         "node-server",
-        &SERVERS,
+        &[
+            "server.js",
+            "server-express.js",
+            "host.js",
+            "consumer-auth.js",
+        ],
         "relay-napi",
     )
     .expect("the installed Node sample");
     let electron_app = installed_electron_app().expect("the installed Electron sample");
+    Electron::verify_launches(&electron_app)
+        .await
+        .expect("Electron startup");
     let upstream_url = env::var("TEST_REDIS_URL").expect("TEST_REDIS_URL is required");
     let upstream = parse_plaintext_upstream(&upstream_url).expect("disposable loopback Redis");
     let suffix = Uuid::new_v4().simple().to_string();
@@ -1093,10 +1395,13 @@ async fn the_samples_run_from_their_installed_packages() {
         .await
         {
             Ok(mut deployment) => {
-                let result = timeout(SCENARIO_BOUND, scenario(&mut deployment, &electron_app))
-                    .await
-                    .map_err(|_| "the scenario exceeded its deadline".to_owned())
-                    .and_then(|result| result);
+                let result = timeout(
+                    SCENARIO_BOUND,
+                    scenario(&mut deployment, &electron_app, &catalog),
+                )
+                .await
+                .map_err(|_| "the scenario exceeded its deadline".to_owned())
+                .and_then(|result| result);
                 if let Err(error) = &result {
                     eprintln!("e1-samples: FAILED: {error}");
                     for server in &deployment.servers {

@@ -39,6 +39,8 @@ use tunnel_protocol::device_proof::{
 use tunnel_transport::{KeyProofError, KeyProofVerifier, TlsIdentity};
 use uuid::Uuid;
 
+use crate::actor::MAX_SCHEDULED_ROTATIONS_PREPARING;
+
 /// How many device sockets one relay holds in their key proof at once: the
 /// budget for sockets that have been upgraded and have not yet proved a key.
 ///
@@ -70,6 +72,16 @@ use uuid::Uuid;
 /// attached or mTLS device anything, and it cannot hold device capacity.
 pub const MAX_PENDING_DEVICE_PROOFS: usize = 32;
 
+/// Extra data-socket headroom in the key-proof aggregate while an authenticated
+/// replacement drains. The actor admits at most one candidate per session;
+/// this relay-wide headroom uses the existing eight-preparation bound so a
+/// skewed ingress cannot turn the per-device third-socket allowance into an
+/// unbounded process-wide exception. Initial data may consume the same
+/// headroom because HTTP sees only an opaque ticket; the actor remains the
+/// authority for ticket kind, session pairing and candidate state. The mTLS
+/// path keeps its separate `2 * max_devices` semaphore unchanged.
+pub(crate) const MAX_ROTATION_SOCKET_OVERLAP: usize = MAX_SCHEDULED_ROTATIONS_PREPARING;
+
 /// Largest number of relay hostnames a key-proof configuration may name.
 pub const MAX_KEY_PROOF_HOSTNAMES: usize = 16;
 
@@ -92,13 +104,21 @@ pub struct DeviceKeyProofConfig {
 pub(crate) struct DeviceKeyProof {
     config: DeviceKeyProofConfig,
     pending: Arc<Semaphore>,
+    /// One aggregate pool for all key-proof device sockets. It includes the
+    /// steady-state capacity plus the bounded data overlap headroom. Control
+    /// proofs acquire through [`try_device_socket_permit`] so the final eight
+    /// permits remain available to data proofs at a skewed ingress.
+    admission: Arc<Semaphore>,
 }
 
 impl DeviceKeyProof {
-    pub(crate) fn new(config: DeviceKeyProofConfig) -> Self {
+    pub(crate) fn new(config: DeviceKeyProofConfig, steady_capacity: usize) -> Self {
         Self {
             config,
             pending: Arc::new(Semaphore::new(MAX_PENDING_DEVICE_PROOFS)),
+            admission: Arc::new(Semaphore::new(
+                steady_capacity.saturating_add(MAX_ROTATION_SOCKET_OVERLAP),
+            )),
         }
     }
 
@@ -108,6 +128,7 @@ impl DeviceKeyProof {
         let permit = self.pending.clone().try_acquire_owned().ok()?;
         Some(PendingProof {
             config: self.config.clone(),
+            admission: Arc::clone(&self.admission),
             _permit: permit,
         })
     }
@@ -118,15 +139,20 @@ impl DeviceKeyProof {
 /// outcome, or when an upgrade that never completes drops its handler.
 pub(crate) struct PendingProof {
     config: DeviceKeyProofConfig,
+    admission: Arc<Semaphore>,
     _permit: OwnedSemaphorePermit,
 }
 
 impl PendingProof {
     /// Run the exchange on the freshly upgraded `socket`.
     ///
-    /// A device socket permit is taken from `admission` only once the proof
-    /// has verified, and before `DEVICE_PROOF_ACCEPTED` is sent, so the
-    /// device never hears "accepted" on a socket the relay has no room for.
+    /// A device socket permit is taken from the aggregate key-proof pool only
+    /// once the proof has verified, and before `DEVICE_PROOF_ACCEPTED` is
+    /// sent, so the device never hears "accepted" on a socket the relay has
+    /// no room for. The aggregate has `2 * max_devices + 8` permits. Data
+    /// proofs may consume the eight extra permits (an initial attachment and
+    /// a candidate are indistinguishable at this HTTP boundary); controls
+    /// reserve nine permits atomically and retain eight for data.
     /// Returns the proven identity and that permit; on any refusal the
     /// socket has been answered with its typed close and the caller drops
     /// it.  The pending slot is released on return either way.
@@ -135,9 +161,15 @@ impl PendingProof {
         socket: &mut WebSocket,
         role: DeviceProofRole,
         attachment_ticket: Option<&str>,
-        admission: &Arc<Semaphore>,
     ) -> Option<(TlsIdentity, OwnedSemaphorePermit)> {
-        prove_device(socket, &self.config, role, attachment_ticket, admission).await
+        prove_device(
+            socket,
+            &self.config,
+            role,
+            attachment_ticket,
+            &self.admission,
+        )
+        .await
     }
 }
 
@@ -483,11 +515,14 @@ async fn prove_device(
                 // The device is authenticated: only now does it take a
                 // device socket permit.  The verified identity is not a
                 // claim, so the capacity refusal logs no claimed device.
-                admission
-                    .clone()
-                    .try_acquire_owned()
+                //
+                // Data may use the bounded overlap headroom. The ticket is
+                // intentionally not treated as a candidate marker: initial
+                // data has one too, and the actor remains authoritative for
+                // ticket kind, session pairing and rotation state.
+                try_device_socket_permit(admission, role)
                     .map(|permit| (identity, permit, proof.message_id.clone()))
-                    .map_err(|_| (ProofRefusal::SocketLimit, String::new()))
+                    .ok_or((ProofRefusal::SocketLimit, String::new()))
             }),
         Err(refusal) => Err((refusal, String::new())),
     };
@@ -510,6 +545,30 @@ async fn prove_device(
             None
         }
     }
+}
+
+/// Take a key-proof device permit from the aggregate socket pool. Data can
+/// consume the eight extra permits; controls must atomically acquire nine and
+/// split one, so they stop at the steady `2 * max_devices` ceiling while the
+/// data headroom remains available. The proof and actor paths call this only
+/// after key proof succeeds; the actor then rejects an ordinary duplicate or
+/// unauthorized ticket before it can become a steady carrier.
+fn try_device_socket_permit(
+    admission: &Arc<Semaphore>,
+    role: DeviceProofRole,
+) -> Option<OwnedSemaphorePermit> {
+    if role == DeviceProofRole::Data {
+        return admission.clone().try_acquire_owned().ok();
+    }
+
+    let mut reserved = admission
+        .clone()
+        .try_acquire_many_owned(
+            u32::try_from(MAX_ROTATION_SOCKET_OVERLAP + 1)
+                .expect("rotation overlap bound fits a semaphore permit count"),
+        )
+        .ok()?;
+    reserved.split(1)
 }
 
 #[cfg(test)]
