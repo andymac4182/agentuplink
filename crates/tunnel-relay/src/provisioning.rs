@@ -53,9 +53,11 @@ use serde::Deserialize;
 use tunnel_catalog::{
     CatalogError, CatalogFixture, CredentialRecord, FixtureDevice, GrantSpec, MembershipRecord,
     MembershipRole, PermissionSet, PrincipalIdentity, RedisCatalog, ServiceSpec, TenantRecord,
-    UserRecord,
+    UnknownWriteCause, UserRecord,
 };
-use tunnel_transport::{CertificateRole, leaf_identity_from_der};
+use tunnel_transport::{
+    CertificateRole, TlsIdentity, leaf_identity_from_der, verify_device_certificate_chain_pem,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -76,6 +78,14 @@ pub enum ProvisioningError {
     Certificate(String),
     Redis(RedisConnectionError),
     Catalog(CatalogError),
+    /// A dispatched credential replacement may have committed.  The stable
+    /// replacement identifier is retained so an operator can reconcile the
+    /// authority before taking another action.
+    WriteOutcomeUnknown {
+        credential_id: Uuid,
+        previous_credential_id: Uuid,
+        cause: UnknownWriteCause,
+    },
 }
 
 impl fmt::Display for ProvisioningError {
@@ -88,6 +98,15 @@ impl fmt::Display for ProvisioningError {
             }
             Self::Redis(error) => write!(formatter, "{error}"),
             Self::Catalog(error) => write!(formatter, "{error}"),
+            Self::WriteOutcomeUnknown {
+                credential_id,
+                previous_credential_id,
+                cause,
+            } => write!(
+                formatter,
+                "add-credential outcome unknown after dispatch ({}) for credential {credential_id} (predecessor {previous_credential_id}); the write may have committed. Do not retry automatically: reconcile the authoritative catalog for credential {credential_id} before taking further action",
+                cause.as_str(),
+            ),
         }
     }
 }
@@ -490,7 +509,7 @@ pub(crate) fn check_grant_expiry(
 /// A device credential as the device listener will see it, derived from the
 /// device's issued certificate.
 #[derive(Clone, Debug)]
-pub(crate) struct DeviceCredential {
+pub struct DeviceCredential {
     pub spki_fingerprint: String,
     pub serial: String,
     pub not_before: DateTime<Utc>,
@@ -507,12 +526,26 @@ pub(crate) fn device_credential(
 ) -> Result<DeviceCredential, ProvisioningError> {
     let pem = read_bounded(certificate_path, "device.certificate")
         .map_err(ProvisioningError::Certificate)?;
-    let leaf = tunnel_transport::pem::certs(&mut pem.as_slice())
+    let mut pem_bytes = pem.as_slice();
+    let leaf = tunnel_transport::pem::certs(&mut pem_bytes)
         .next()
         .ok_or_else(|| ProvisioningError::Certificate("no PEM certificate found".into()))?
         .map_err(|_| ProvisioningError::Certificate("malformed PEM certificate".into()))?;
     let identity = leaf_identity_from_der(leaf.as_ref())
         .map_err(|error| ProvisioningError::Certificate(error.to_string()))?;
+    device_credential_from_identity(&identity, device_id, now)
+}
+
+/// Derive a catalog credential from a certificate identity after the
+/// certificate has crossed the relevant trust boundary.  This is kept
+/// separate from [`device_credential`] because the day-2 renewal path must
+/// verify the complete chain and client-auth purpose before deriving the same
+/// catalog fields.
+fn device_credential_from_identity(
+    identity: &TlsIdentity,
+    device_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<DeviceCredential, ProvisioningError> {
     // The device listener parses this SAN into the device identifier and
     // registration refuses a credential whose catalog device differs, so a
     // mismatch here is a device that could never connect.
@@ -544,6 +577,80 @@ pub(crate) fn device_credential(
     })
 }
 
+/// Largest total DER size accepted for a renewal certificate chain.  This is
+/// the embedded enrollment bound; applying it to the file-backed command as
+/// well keeps the CLI and embedded paths equivalent and prevents an operator
+/// document from making the verifier retain an unexpectedly large chain.
+pub const MAX_RENEWAL_CHAIN_DER_BYTES: usize = 16 * 1024;
+
+/// Verify and derive a renewal credential from certificate and CA PEM bytes.
+///
+/// The transport verifier is the single trust boundary here: it requires a
+/// chain rooted in the configured device CA, a currently valid client-auth
+/// certificate, and the device role.  This function then binds the leaf's
+/// role identifier to the trusted device ID and derives only public metadata;
+/// no certificate or key bytes enter the returned plan.  The total DER bound
+/// is checked before verification so the embedded API cannot bypass it.
+pub fn verified_device_credential_from_pem(
+    certificate_pem: &[u8],
+    ca_pem: &[u8],
+    device_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<DeviceCredential, ProvisioningError> {
+    if certificate_pem.is_empty() || certificate_pem.len() > MAX_PROVISIONING_FILE_BYTES as usize {
+        return Err(ProvisioningError::Certificate(
+            "certificate chain PEM must be non-empty and within the provisioning size bound".into(),
+        ));
+    }
+    if ca_pem.is_empty() || ca_pem.len() > MAX_PROVISIONING_FILE_BYTES as usize {
+        return Err(ProvisioningError::Certificate(
+            "device CA PEM must be non-empty and within the provisioning size bound".into(),
+        ));
+    }
+
+    let mut chain_bytes = certificate_pem;
+    let chain = tunnel_transport::pem::certs(&mut chain_bytes);
+    let mut total_der = 0usize;
+    let mut certificate_count = 0usize;
+    for certificate in chain {
+        let certificate = certificate
+            .map_err(|_| ProvisioningError::Certificate("malformed PEM certificate".into()))?;
+        certificate_count = certificate_count.saturating_add(1);
+        total_der = total_der
+            .checked_add(certificate.as_ref().len())
+            .ok_or_else(|| {
+                ProvisioningError::Certificate("certificate chain is too large".into())
+            })?;
+        if total_der > MAX_RENEWAL_CHAIN_DER_BYTES {
+            return Err(ProvisioningError::Certificate(format!(
+                "certificate chain DER exceeds the {MAX_RENEWAL_CHAIN_DER_BYTES}-byte bound"
+            )));
+        }
+    }
+    if certificate_count == 0 {
+        return Err(ProvisioningError::Certificate(
+            "no PEM certificate found".into(),
+        ));
+    }
+
+    let identity = verify_device_certificate_chain_pem(certificate_pem, ca_pem)
+        .map_err(|error| ProvisioningError::Certificate(error.to_string()))?;
+    device_credential_from_identity(&identity, device_id, now)
+}
+
+/// File-backed form of [`verified_device_credential_from_pem`] for operator
+/// commands whose certificate path is relative to a records document.
+pub(crate) fn verified_device_credential(
+    certificate_path: &Path,
+    ca_pem: &[u8],
+    device_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<DeviceCredential, ProvisioningError> {
+    let certificate_pem = read_bounded(certificate_path, "device certificate")
+        .map_err(ProvisioningError::Certificate)?;
+    verified_device_credential_from_pem(&certificate_pem, ca_pem, device_id, now)
+}
+
 fn timestamp(seconds: i64, field: &str) -> Result<DateTime<Utc>, ProvisioningError> {
     Utc.timestamp_opt(seconds, 0).single().ok_or_else(|| {
         ProvisioningError::Certificate(format!("{field} is outside the supported range"))
@@ -552,14 +659,46 @@ fn timestamp(seconds: i64, field: &str) -> Result<DateTime<Utc>, ProvisioningErr
 
 /// Build the catalog seed for one records document without contacting Redis.
 ///
-/// `records_path` anchors the relative certificate path.  `issuer` is the
-/// relay's configured `oidc_issuer`; `served_profiles` is its
-/// `[http_forward] profiles` (empty when the table is absent); `now` is the
-/// instant the credential must still be valid at.
+/// This compatibility planner parses the certificate identity but does not
+/// have a trust bundle.  The shipped operator command uses
+/// [`plan_provisioning_with_ca`], which crosses the configured device-CA
+/// boundary before deriving the credential.  Keeping this pure planner lets
+/// fixture callers construct synthetic plans without opening credential files.
 pub fn plan_provisioning(
     records_path: &Path,
     issuer: &str,
     served_profiles: &[String],
+    now: DateTime<Utc>,
+) -> Result<ProvisioningPlan, ProvisioningError> {
+    plan_provisioning_inner(records_path, issuer, served_profiles, None, now)
+}
+
+/// Build a catalog seed after verifying the device certificate chain against
+/// the configured device client CA.  This is the path used by
+/// `provision-catalog`, including `--dry-run`, so a syntactically valid but
+/// untrusted or server-auth-only certificate is never accepted as an initial
+/// enrollment.
+pub fn plan_provisioning_with_ca(
+    records_path: &Path,
+    issuer: &str,
+    served_profiles: &[String],
+    device_ca_pem: &[u8],
+    now: DateTime<Utc>,
+) -> Result<ProvisioningPlan, ProvisioningError> {
+    plan_provisioning_inner(
+        records_path,
+        issuer,
+        served_profiles,
+        Some(device_ca_pem),
+        now,
+    )
+}
+
+fn plan_provisioning_inner(
+    records_path: &Path,
+    issuer: &str,
+    served_profiles: &[String],
+    device_ca_pem: Option<&[u8]>,
     now: DateTime<Utc>,
 ) -> Result<ProvisioningPlan, ProvisioningError> {
     let text =
@@ -594,7 +733,19 @@ pub fn plan_provisioning(
         serial,
         not_before,
         expires_at,
-    } = device_credential(&certificate_path, document.device.id, now)?;
+    } = match device_ca_pem {
+        Some(device_ca_pem) => {
+            let certificate_pem = read_bounded(&certificate_path, "device.certificate")
+                .map_err(ProvisioningError::Certificate)?;
+            verified_device_credential_from_pem(
+                &certificate_pem,
+                device_ca_pem,
+                document.device.id,
+                now,
+            )?
+        }
+        None => device_credential(&certificate_path, document.device.id, now)?,
+    };
 
     let tenant_id = document.tenant.id;
     let user_id = document.user.id;
@@ -850,14 +1001,17 @@ fn parse_provision_arguments(args: &[OsString]) -> Result<ProvisionArguments, Pr
 pub async fn provision_catalog(args: &[OsString]) -> Result<String, Box<dyn Error>> {
     let arguments = parse_provision_arguments(args)?;
     let config = load_config(&arguments.config)?;
+    let device_ca_pem = read_bounded(&config.device_tls_client_ca, "configured device CA")
+        .map_err(ProvisioningError::Certificate)?;
     let served_profiles = config
         .http_forward
         .as_ref()
         .map_or(&[][..], |http_forward| http_forward.profiles.as_slice());
-    let plan = plan_provisioning(
+    let plan = plan_provisioning_with_ca(
         &arguments.records,
         &config.oidc_issuer,
         served_profiles,
+        &device_ca_pem,
         Utc::now(),
     )?;
     if arguments.dry_run {
@@ -1014,6 +1168,56 @@ mod tests {
             plan_provisioning(&path, ISSUER, served_profiles, Utc::now()),
             der,
         )
+    }
+
+    fn trusted_device_certificate(device_id: Uuid) -> (String, String) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+            KeyUsagePurpose, SanType,
+        };
+        let ca_key = KeyPair::generate().expect("device CA key");
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca = ca_params.self_signed(&ca_key).expect("device CA");
+        let leaf_key = KeyPair::generate().expect("device key");
+        let mut leaf_params = CertificateParams::default();
+        leaf_params.subject_alt_names.push(SanType::URI(
+            format!("urn:agent-tunnel:device:{device_id}")
+                .try_into()
+                .expect("device SAN"),
+        ));
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let leaf = leaf_params
+            .signed_by(&leaf_key, &ca, &ca_key)
+            .expect("device certificate");
+        (leaf.pem(), ca.pem())
+    }
+
+    #[test]
+    fn ca_bound_provisioning_rejects_untrusted_device_certificates() {
+        let dir = scratch();
+        let device_id = Uuid::parse_str(DEVICE).expect("device id");
+        let document = records("[\"echo:invoke\"]");
+        let records_path = dir.0.join("records.toml");
+        fs::write(&records_path, document).expect("write records");
+        let (certificate, ca) = trusted_device_certificate(device_id);
+        fs::write(dir.0.join("device.pem"), certificate).expect("write device certificate");
+        let plan =
+            plan_provisioning_with_ca(&records_path, ISSUER, &served(), ca.as_bytes(), Utc::now())
+                .expect("trusted device certificate");
+        assert_eq!(plan.device_id, device_id);
+
+        let (_, other_ca) = trusted_device_certificate(Uuid::new_v4());
+        let refused = plan_provisioning_with_ca(
+            &records_path,
+            ISSUER,
+            &served(),
+            other_ca.as_bytes(),
+            Utc::now(),
+        )
+        .expect_err("certificate from another CA");
+        assert!(refused.to_string().contains("certificate"), "{refused}");
     }
 
     /// M6-C57: each service type the alpha serves is written with the

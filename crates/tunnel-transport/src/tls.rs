@@ -396,20 +396,11 @@ impl KeyProofVerifier {
         })
     }
 
-    /// Verify a device's key proof and return its identity.
-    ///
-    /// `chain` is leaf first.  `scheme` is the TLS `SignatureScheme` code
-    /// point the device signed with, and `signature` its signature over
-    /// exactly `transcript`.  `now` is the time the chain's validity is
-    /// judged at.
-    pub fn verify_device(
+    fn verify_chain<'a, 'der>(
         &self,
-        chain: &[CertificateDer<'_>],
-        scheme: u16,
-        signature: &[u8],
-        transcript: &[u8],
+        chain: &'a [CertificateDer<'der>],
         now: std::time::SystemTime,
-    ) -> Result<TlsIdentity, KeyProofError> {
+    ) -> Result<&'a CertificateDer<'der>, KeyProofError> {
         let (leaf, intermediates) = chain.split_first().ok_or(KeyProofError::EmptyChain)?;
         if chain.len() > MAX_KEY_PROOF_CHAIN {
             return Err(KeyProofError::ChainTooLong);
@@ -430,6 +421,24 @@ impl KeyProofVerifier {
                 ) => KeyProofError::NotCurrent,
                 error => KeyProofError::Chain(error.to_string()),
             })?;
+        Ok(leaf)
+    }
+
+    /// Verify a device's key proof and return its identity.
+    ///
+    /// `chain` is leaf first.  `scheme` is the TLS `SignatureScheme` code
+    /// point the device signed with, and `signature` its signature over
+    /// exactly `transcript`.  `now` is the time the chain's validity is
+    /// judged at.
+    pub fn verify_device(
+        &self,
+        chain: &[CertificateDer<'_>],
+        scheme: u16,
+        signature: &[u8],
+        transcript: &[u8],
+        now: std::time::SystemTime,
+    ) -> Result<TlsIdentity, KeyProofError> {
+        let leaf = self.verify_chain(chain, now)?;
         let scheme = SignatureScheme::from(scheme);
         if !KEY_PROOF_SCHEMES.contains(&scheme) {
             return Err(KeyProofError::UnsupportedScheme);
@@ -446,12 +455,34 @@ impl KeyProofVerifier {
         certificate
             .verify_signature(*algorithm, transcript, signature)
             .map_err(|_| KeyProofError::Signature)?;
-        let identity = parse_leaf_identity(chain)?;
-        if !identity.role().is_device() {
-            return Err(KeyProofError::NotDevice);
-        }
-        Ok(identity)
+        device_identity(chain)
     }
+}
+
+fn device_identity(chain: &[CertificateDer<'_>]) -> Result<TlsIdentity, KeyProofError> {
+    let identity = parse_leaf_identity(chain)?;
+    if !identity.role().is_device() {
+        return Err(KeyProofError::NotDevice);
+    }
+    Ok(identity)
+}
+
+/// Preflight an externally issued device chain for credential registration.
+/// This checks the issuer, validity, client usage and role. The operator must
+/// still authorise the device and match its expected ID. Socket admission
+/// always requires a separate proof of possession of the corresponding key.
+pub fn verify_device_certificate_chain_pem(
+    mut chain_pem: &[u8],
+    ca_pem: &[u8],
+) -> Result<TlsIdentity, KeyProofError> {
+    let chain = crate::pem::certs(&mut chain_pem)
+        .take(MAX_KEY_PROOF_CHAIN + 1)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| KeyProofError::Chain("invalid device certificate PEM".into()))?;
+    let verifier = KeyProofVerifier::from_client_ca_pem(ca_pem)
+        .map_err(|_| KeyProofError::Chain("invalid device CA bundle".into()))?;
+    verifier.verify_chain(&chain, std::time::SystemTime::now())?;
+    device_identity(&chain)
 }
 
 /// A device private key loaded once for signing key proofs.

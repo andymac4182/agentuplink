@@ -232,19 +232,42 @@ pub async fn open_catalog(config: &ServeConfig) -> Result<RedisCatalog, StartupE
 /// # Errors
 /// A configuration without `[embedded]`, or any startup failure.
 pub async fn start_embedded(config: &ServeConfig) -> Result<ClusterRelay, StartupError> {
+    start_embedded_with_credentials(config)
+        .await
+        .map(|(relay, _)| relay)
+}
+
+/// Start an embedded relay and give its trusted host a credential writer
+/// bound to this instance's catalog and device trust roots. A later change
+/// to the operator's configuration on disk cannot redirect this writer.
+///
+/// # Errors
+/// As for [`start_embedded`].
+pub async fn start_embedded_with_credentials(
+    config: &ServeConfig,
+) -> Result<(ClusterRelay, crate::device_credentials::DeviceCredentials), StartupError> {
     if config.embedded.is_none() {
         return Err("an embedded start requires the [embedded] table".into());
     }
     let oidc = oidc_verifier(config)?;
-    let catalog: SharedCatalog = Arc::new(open_catalog(config).await?);
+    let catalog = Arc::new(open_catalog(config).await?);
     let device_ca_pem = fs::read(&config.device_tls_client_ca)?;
-    start_cluster(
+    let credentials_catalog = Arc::downgrade(&catalog);
+    let relay = start_cluster(
         config,
         RelayOptions::new(oidc),
         catalog,
-        ClusterListeners::Embedded { device_ca_pem },
+        ClusterListeners::Embedded {
+            device_ca_pem: device_ca_pem.clone(),
+        },
     )
-    .await
+    .await?;
+    let credentials = crate::device_credentials::DeviceCredentials::new(
+        credentials_catalog,
+        device_ca_pem,
+        relay.shutdown_token(),
+    );
+    Ok((relay, credentials))
 }
 
 /// Start the M7 private peer path after constructing every trust input from

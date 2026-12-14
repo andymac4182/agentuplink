@@ -52,7 +52,7 @@ The deployment they are built for:
 
 ### Versioning
 
-The package version equals the repository's Cargo workspace version (`0.1.0` now). Before 1.0, **a breaking API or configuration change bumps the minor version**: pin `~0.1.0`, not `^0`, and read the release notes before taking a new minor. Keep the relay and client packages on the same version. The device protocol negotiates its own version separately; a relay and a client that share no protocol major end with `PROTOCOL_ERROR`.
+The package version equals the repository's Cargo workspace version (`0.1.0` now). Before 1.0, **a breaking API or configuration change bumps the minor version**: after publication, pin `~0.1.0`, not `^0`, and read the release notes before taking a new minor. For an unpublished local tarball, keep the dependency at its exact version so `scripts/napi-install.cjs` can bind that archive without a registry. Keep the relay and client packages on the same version. The device protocol negotiates its own version separately; a relay and a client that share no protocol major end with `PROTOCOL_ERROR`.
 
 ## 2. Install
 
@@ -61,22 +61,37 @@ npm install @agentuplink/relay-napi     # in the Node server
 npm install @agentuplink/client-napi    # in the Electron application
 ```
 
-**Until the first npm publish these names are not on the registry.** Install from tarballs: the `napi` GitHub workflow (`.github/workflows/napi.yml`) packs both, with every platform's library, and uploads them as the artifact `napi-tarballs` of its run.
+**Until the first npm publish these names are not on the registry.** Install from tarballs: the `napi` GitHub workflow (`.github/workflows/napi.yml`) packs both, with every platform's library, and uploads them as the artifact `napi-tarballs` of its run. Keep the artifact's `SHA256SUMS` beside the archives.
 
 ```sh
-npm install ./agentuplink-relay-napi-0.1.0.tgz
-npm install ./agentuplink-client-napi-0.1.0.tgz
+node /path/to/agentuplink/scripts/napi-install.cjs \
+  --project /path/to/node-server \
+  --relay-tarball /path/to/agentuplink-relay-napi-0.1.0.tgz \
+  --checksums /path/to/SHA256SUMS
+node /path/to/agentuplink/scripts/napi-install.cjs \
+  --project /path/to/electron-app \
+  --client-tarball /path/to/agentuplink-client-napi-0.1.0.tgz \
+  --checksums /path/to/SHA256SUMS
 ```
+
+The installer copies each verified archive to `vendor/agentuplink-napi/`,
+records its local `file:` path and integrity in `package-lock.json`, restores
+the manifest dependency to its exact version, and proves a clean
+`npm ci --ignore-scripts`. Keep those vendor archives with the lock file;
+without them `npm ci` fails rather than consulting an unpublished registry.
+For a one-off local tarball, omit `--checksums`; the installer still checks
+the package name, matched version, exact layout and native object target.
 
 To make a tarball yourself from a checkout, for the platform you build on, build the library and hand it to the pack tool (`scripts/napi-pack.cjs`; Node built-ins only). It prints the tarball's path as its last line and refuses a library that is not an object file of the platform it is named for:
 
 ```sh
-cargo build --release --locked -p relay-napi -p client-napi
+if [ "$(uname -s)" = Darwin ]; then export CARGO_PROFILE_RELEASE_STRIP=none; fi
+cargo +1.95.0 build --release --locked -p relay-napi -p client-napi
 node scripts/napi-pack.cjs --package relay-napi  --prebuild darwin-arm64=target/release/librelay_napi.dylib  --out dist
 node scripts/napi-pack.cjs --package client-napi --prebuild darwin-arm64=target/release/libclient_napi.dylib --out dist
 ```
 
-(On Linux the libraries are `librelay_napi.so` and `libclient_napi.so` and the prebuild name is `linux-x64` or `linux-arm64`; a library built on your own Linux needs that system's glibc or later, not 2.28.) [npm-publishing.md](npm-publishing.md) describes how the published tarballs are built and the publish step.
+(On Linux the libraries are `librelay_napi.so` and `libclient_napi.so` and the prebuild name is `linux-x64` or `linux-arm64`; a library built on your own Linux needs that system's glibc or later, not 2.28. On Windows, only `client-napi`/`win32-x64` is supported and the library is `target/release/client_napi.dll`; `win32-arm64` is refused by the loader.) [npm-publishing.md](npm-publishing.md) describes how the published tarballs are built and the publish step.
 
 The packages have no dependencies and **no install scripts**: nothing is downloaded or compiled at install time, and `npm install --ignore-scripts` changes nothing. Each tarball holds `index.js`, `index.d.ts`, `package.json`, `README.md`, `LICENSE` and one binary per supported platform under `prebuilds/<platform>-<arch>/`.
 
@@ -142,7 +157,8 @@ Run the command-line tools on Linux or macOS. Each step names the document that 
 2. **Issue the certificates**: the device CA, the peer CA and one peer certificate per instance, the authority's HTTPS server certificate, and one checkpoint client certificate per instance. An instance may use its peer certificate as its checkpoint client certificate, as this repository's gates and section 12 do; the two approvals are still separate inventory fields.
 3. **Generate the authority's membership key** (`tunnel-authority generate-key --purpose membership`). Every relay configuration names the public trust file it emits (`membership_signer_trust_path`), so this comes before the relay files.
 4. **Write one `relay.toml` per instance** (section 3.3) and check each: `tunnel-relay check-serve-config --config relay.toml`. It reads the document only, opens no socket and prints `Relay embedded configuration is valid: ...`.
-5. **Activate the namespace and write the first catalog records**, once for the deployment, with any one instance's file, **before the authority is started for the first time**:
+5. **Initialize each instance's local membership state**, once, in a directory only the server's user can read: `tunnel-relay initialize --config relay.toml`. Do this before touching the empty Redis namespace; a second run is refused (`membership state already exists`), which is correct.
+6. **Activate the namespace and write the first catalog records**, once for the deployment, with any one instance's file, **before the authority is started for the first time**:
 
    ```sh
    tunnel-relay activate-first-incarnation --config relay.toml
@@ -152,11 +168,10 @@ Run the command-line tools on Linux or macOS. Each step names the document that 
    `catalog.toml` holds one tenant, one user (its `oidc_subject` is the `sub` your server will put in tokens), one device with its signed certificate, one service and one grant; section 12 has a complete one. `--dry-run` checks the records without contacting Redis. So the first device must be enrolled (section 6.3) before this step. Later users, devices, services and grants are added with `add-user`, `add-device`, `add-service` and `set-grant` while everything runs.
 
    The order matters, and it was found by running it. Both commands require a namespace that holds nothing else, and the authority writes its membership records into the same namespace as soon as it serves. After the authority has published, `activate-first-incarnation` is refused with `catalog conflict: namespace is not empty; first activation requires an empty namespace` and `provision-catalog` with `catalog conflict: namespace holds records other than its active incarnation`. There is no command that adds a tenant afterwards.
-6. **Set up and start the authority**: write `authority.toml` and the inventory that lists every instance (`node_id`, `peer_endpoint`, `server_name`, the SHA-256 of each peer certificate's public key, the checkpoint client pins), then `initialize-membership`, `check-config`, `serve`, in that order (`check-config` needs the state `initialize-membership` creates). All of this is [authority.md](authority.md).
-7. **Initialize each instance's local state**, once, in a directory only the server's user can read: `tunnel-relay initialize --config relay.toml`. A second run is refused (`membership state already exists`); that is correct.
+7. **Set up and start the authority**: write `authority.toml` and the inventory that lists every instance (`node_id`, `peer_endpoint`, `server_name`, the SHA-256 of each peer certificate's public key, the checkpoint client pins), then `initialize-membership`, `check-config`, `serve`, in that order (`check-config` needs the state `initialize-membership` creates). All of this is [authority.md](authority.md).
 8. **Start your Node instances.**
 
-Run by hand with an `[embedded]` configuration, in exactly this order, on 2026-12-11 (section 12). The repository's gates do not run step 5 with the command-line tools against an `[embedded]` file: they seed the catalog through a test fixture, and `scripts/m6-provisioning-verify.sh` runs `activate-first-incarnation` and `provision-catalog` with non-embedded files. Whether `tunnel-relay initialize` may also be run before step 5 or 6 was not tried.
+This is the supported cluster order in [operator.md](operator.md#23-tenant-scoped-authorization-and-the-first-incarnation): initialize relay state, activate and provision the empty namespace, initialize and start the authority, then start the relays. The authority writes membership records into the same namespace as soon as it serves, so moving activation or provisioning later makes both commands refuse the now-nonempty namespace. The repository's gates seed one catalog through a test fixture and separately run the CLI provisioning commands with non-embedded files; neither replaces this deployment order.
 
 The SHA-256 the inventory wants for a certificate is the digest of its DER-encoded SubjectPublicKeyInfo, lower-case hex:
 
@@ -205,7 +220,7 @@ deployment_incarnation = "prod-1"                # required. Same on every insta
 
 [embedded]                                       # required for an embedded relay
 relay_hostnames = ["app.example.com"]            # required, 1..=16, no port. The public names devices dial.
-path_prefix = "/tunnel"                          # optional. Where your server mounts the relay; absent = at the root.
+path_prefix = "/tunnel"                          # use a non-empty prefix in a host application; absent = at the root (the sample refuses this)
 # drop_request_headers = [...]                  # optional. Absent = a built-in list of proxy and tracing headers; section 3.9
 
 [cluster]                                        # required with [embedded]
@@ -296,15 +311,22 @@ async function main() {
 
   const server = http.createServer(async (req, res) => {
     const route = pathOf(req)
+    const probe = route === `${prefix}/livez` || route === `${prefix}/readyz`
+    const metadata = route === relay.wellKnownPath || route.startsWith(`${relay.wellKnownPath}/`)
     if (route === '/readyz') {                 // YOUR health route (section 5.2)
       const ready = !draining && (await relay.ready())
       res.writeHead(ready ? 200 : 503).end()
+    } else if (probe || metadata) {
+      // These relay-owned paths are public.  Dispatch them before the
+      // generic prefix authentication branch below.
+      relay.handleRequest(req, res)
     } else if (route === prefix || route.startsWith(`${prefix}/`)) {
       const user = authenticate(req)           // YOUR login check
-      if (!user) { res.writeHead(401).end(); return }
+      if (!user) {
+        res.writeHead(401, { 'www-authenticate': 'Bearer realm="agentuplink"' }).end()
+        return
+      }
       relay.handleRequest(req, res, asConsumer(user))   // section 3.6
-    } else if (route.startsWith(`${relay.wellKnownPath}/`)) {
-      relay.handleRequest(req, res)            // public RFC 9728 metadata: no login, no token
     } else {
       yourOwnRoutes(req, res)
     }
@@ -315,9 +337,15 @@ async function main() {
     if (deviceSockets.has(route)) {
       // A device socket: no login here. The device proves its key to the relay.
       relay.handleUpgrade(req, socket, head)
+    } else if (route === `${prefix}/livez` || route === `${prefix}/readyz` || route === relay.wellKnownPath || route.startsWith(`${relay.wellKnownPath}/`)) {
+      // Probes and metadata are HTTP routes, never authenticated upgrades.
+      socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n')
     } else if (route.startsWith(`${prefix}/`)) {
       const user = authenticate(req)           // a consumer WebSocket
-      if (!user) { socket.end('HTTP/1.1 401 Unauthorized\r\nconnection: close\r\ncontent-length: 0\r\n\r\n'); return }
+      if (!user) {
+        socket.end('HTTP/1.1 401 Unauthorized\r\nwww-authenticate: Bearer realm="agentuplink"\r\nconnection: close\r\ncontent-length: 0\r\n\r\n')
+        return
+      }
       relay.handleUpgrade(req, socket, head, asConsumer(user))
     } else {
       yourOwnUpgrades(req, socket, head)
@@ -325,7 +353,7 @@ async function main() {
   })
 
   relay.stopped.then(({ reason, error }) => {
-    if (reason === 'failed') { console.error('relay stopped itself:', error); process.exit(1) }
+    if (reason === 'failed') { console.error('relay stopped itself:', { code: error?.code || 'START_FAILED' }); process.exit(1) }
   })
 
   let draining = false
@@ -340,10 +368,10 @@ async function main() {
   process.on('SIGINT', stop)
   server.listen(3000)
 }
-main().catch((error) => { console.error(error.code, error.message); process.exit(1) })
+main().catch((error) => { console.error('relay start failed:', { code: error?.code || 'START_FAILED' }); process.exit(1) })
 ```
 
-The sample listens before the relay has started, so that `/healthz` answers at once and `/readyz` says `starting`; the listing above starts the relay first to stay short.
+The production samples listen before the relay has started, so `/healthz` answers at once and `/readyz` stays unready while startup is pending; the listing above starts the relay first to stay short. Keep the retry finite (the samples use a 90-second deadline), retry only `MEMBERSHIP_NOT_READY`, and exit with an allowlisted code/category when the deadline expires. Validate the signer key, issuer and audience before publishing readiness, and do not leave a process liveness-green and readiness-red forever on a permanent authority, inventory or Redis error.
 
 **`EmbeddedRelay.start` rejects with an `Error` that has a `code`.** Decide on the code; the message is `CODE: reason` and the reason is for a person.
 
@@ -360,7 +388,7 @@ What the running relay tells you about itself:
 
 | Property or method | Value |
 |---|---|
-| `relay.pathPrefix` | `[embedded].path_prefix` as the relay mounted it; `''` when there is none. Read-only. |
+| `relay.pathPrefix` | `[embedded].path_prefix` as the relay mounted it; `''` when there is none. Read-only. A host dispatcher should require a non-empty prefix so the relay cannot claim the application's ordinary routes. |
 | `relay.wellKnownPath` | `/.well-known/oauth-protected-resource` followed by the prefix: the one path family outside the prefix that is the relay's (section 3.7). Read-only. |
 | `await relay.ready()` | `true` exactly when the relay's own `<prefix>/readyz` would answer `200` (section 5.2); `false` once the relay is stopping. Never rejects. |
 | `await relay.metrics()` | The relay's Prometheus text (section 5.5) |
@@ -376,6 +404,18 @@ What the two handlers promise (the full rules are in [embedding.md](embedding.md
 - One request is served per handed-in socket. A refused upgrade is answered once with `Connection: close`.
 - **The HTTP version is your server's.** A request from Node's `http2` compatibility API is passed to the relay as HTTP/2; from `node:http`, as HTTP/1.1. Only ACP depends on it (section 3.9).
 
+The bridge takes ownership of flow control only after the host hands over the
+raw stream. It resumes a request or upgrade socket that was paused during
+asynchronous authentication, then pauses it again when a bounded native queue
+is full. Do not call `setEncoding()`, parse, decompress or otherwise consume
+the body before `handleRequest`; decoded bodies and non-`Buffer` chunks are
+refused with `400`, the native operation is cancelled or never opened, and
+the input is drained so the host does not stall. If another middleware already
+consumed the body, the relay receives an empty body; mount it first. For an
+upgrade, pass the original `head` `Buffer` and leave the socket in byte mode.
+Slow readers, disconnects and large uploads still need host timeouts and
+bounded queues; do not buffer an entire exchange in application middleware.
+
 ### 3.5 Wiring into Express
 
 This is the shape of [`examples/node-server/server-express.js`](../examples/node-server/server-express.js) (Express 5), which the samples gate runs unmodified beside `server.js`.
@@ -385,12 +425,13 @@ const app = express()
 
 // 1. The relay FIRST, before any body parser. No mount path: the relay says which paths are its own.
 app.use((req, res, next) => {
-  const metadata = req.path.startsWith(`${relay.wellKnownPath}/`)       // public; only needed for MCP
+  const metadata = req.path === relay.wellKnownPath || req.path.startsWith(`${relay.wellKnownPath}/`) // public; only needed for MCP
+  const probe = req.path === `${relay.pathPrefix}/livez` || req.path === `${relay.pathPrefix}/readyz`
   const tunnel = req.path === relay.pathPrefix || req.path.startsWith(`${relay.pathPrefix}/`)
-  if (!metadata && !tunnel) return next()
-  if (metadata) return void relay.handleRequest(req, res)
+  if (!metadata && !probe && !tunnel) return next()
+  if (metadata || probe) return void relay.handleRequest(req, res)
   const user = authenticate(req)
-  if (!user) return res.status(401).end()
+  if (!user) return res.status(401).set('WWW-Authenticate', 'Bearer realm="agentuplink"').end()
   relay.handleRequest(req, res, asConsumer(user))
 })
 
@@ -403,6 +444,7 @@ server.on('upgrade', /* exactly as in section 3.4 */)
 ```
 
 - **Order relative to body parsers.** `handleRequest` streams the body from the request object. If `express.json()` (or any parser) ran first and read the body to its end, the relay is given an **empty body**, not the parsed one. A body read in part reaches the relay without the part already read. Mount the relay before every body-reading middleware, or scope those middlewares to your own paths.
+- **Raw bytes and paused handoffs.** The bridge resumes an `IncomingMessage` paused while an async login runs, then applies its own bounded queue backpressure. It refuses `setEncoding()` bodies and non-`Buffer` chunks with a settled `400` response, draining the request and cancelling any native work; it never waits forever for a body that cannot be decoded back to bytes. Keep compression, decoding and object-mode transforms after the relay (or off the tunnel paths).
 - **`originalUrl`.** If you mount the middleware at a path instead (`app.use('/tunnel', ...)`), Express strips the mount path from `req.url`. The wrapper reads `req.originalUrl` first, so the relay still sees `/tunnel/...`. Do not rewrite `originalUrl`.
 - **Upgrades never reach Express.** Attach the `upgrade` listener to the `http.Server`.
 - **`Expect: 100-continue`** is answered by Node before your handler runs; see [embedding.md](embedding.md#server-handing-traffic-to-the-relay) if you need the relay to refuse an upload before it starts.
@@ -449,13 +491,14 @@ What the relay checks, read from its verifier (`crates/tunnel-catalog/src/oidc.r
 - Required claims: `iss` (equal to `oidc_issuer`), `aud` (one of `oidc_audience`), `sub`, `exp`. `exp` is strict: a token is refused at the instant it expires. `nbf`, if present, is honoured with 60 s of leeway. `scope` is a space-separated list; a route refuses a token without its operation's scope (`403`).
 - **No other claim is read.** The user is found in the catalog by (`iss`, `sub`); the tenant comes from that record, not from the token. A `tenant_id` or `iat` claim is harmless and ignored.
 - The JWKS file is read once, at start. To rotate the signing key, add the new public key to the file under a new `kid`, restart every instance, then switch the signer.
-- Keep the token short-lived (about 60 s). A long-lived stream or WebSocket is admitted with the token it was opened with.
+- The samples mint `exp = now + 60` tokens. Treat that as a bounded admission and operation window, not as permission for an indefinite stream: the relay enforces expiry on active consumer streams, filesystem (9P) sessions and forwarded HTTP. Define the maximum operation time within your host session's authority and reauthenticate explicitly before expiry, minting a fresh token and reopening the request or socket. Do not silently extend an existing token or replay a mutation after a disconnect; keep revocation effective and reconcile an application operation ID (or surface an unknown outcome) before retrying.
+- Retry only an operation whose explicit outcome is safe to retry, and honour `Retry-After` on a refusal. A lost response is not proof that a write was not dispatched.
 
 Authorization is the catalog's: a valid token for a user with no grant on the requested service is refused.
 
 ### 3.7 Path prefix and the RFC 9728 well-known route
 
-With `path_prefix = "/tunnel"` every relay route lives under it. The prefix is written in the relay's TOML only; your server reads it back as `relay.pathPrefix`.
+With `path_prefix = "/tunnel"` every relay route lives under it. The prefix is written in the relay's TOML only; your server reads it back as `relay.pathPrefix`. Although the relay format permits an empty prefix, an embedding host should use an explicit non-empty prefix: at the root the relay and application predicates overlap. The sample dispatcher rejects an empty prefix and uses one upgrade dispatcher for all WebSockets.
 
 | Route (under the prefix) | Purpose |
 |---|---|
@@ -466,7 +509,11 @@ With `path_prefix = "/tunnel"` every relay route lives under it. The prefix is w
 | `ANY /v1/devices/{device}/services/{service}/fs` | Filesystem descriptor and 9P WebSocket |
 | `GET /v1/tunnel/control`, `GET /v1/tunnel/data` | Device sockets (WebSocket upgrades) |
 
-One relay path is **outside** the prefix. RFC 9728 fixes the protected-resource metadata of `/tunnel/v1/.../http/...` at `/.well-known/oauth-protected-resource/tunnel/v1/.../http/...`. Hand exactly that path family (`relay.wellKnownPath` and everything under it) to `relay.handleRequest`, without your authentication: it is public metadata. Every other root path stays yours; the relay answers `404` for anything else it is handed outside the prefix. You need this only when `[http_forward]` is configured.
+One relay path is **outside** the prefix. RFC 9728 fixes the protected-resource metadata of `/tunnel/v1/.../http/...` at `/.well-known/oauth-protected-resource/tunnel/v1/.../http/...`. Hand exactly that path family (`relay.wellKnownPath` and everything under it) to `relay.handleRequest`, before application authentication: it is public metadata. If the public origin differs from the authority Node sees, set `[http_forward].public_url` to the public `https://host[:port]`; otherwise the metadata and its challenge can name the wrong resource. For an unauthenticated host rejection, return a `WWW-Authenticate: Bearer` challenge (including the matching `resource_metadata` URL for HTTP profiles), rather than a bare `401`. Every other root path stays yours; the relay answers `404` for anything else it is handed outside the prefix. You need this only when `[http_forward]` is configured.
+
+For example, a host-side refusal for `/tunnel/v1/.../http/mcp` should name the configured public origin, such as `WWW-Authenticate: Bearer realm="agentuplink", resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/tunnel/v1/.../http/mcp"`; do not build that origin from an untrusted forwarded `Host` header.
+
+Filesystem routing is the exception to general round-robin placement. Discovery may report a remotely owned export as online, but the 9P WebSocket upgrade must reach the current device owner; a different relay answers `503 DEVICE_NOT_OWNED_HERE`, which the client surfaces as `BACKEND_UNAVAILABLE` with `execution: not_started`. For a pilot, keep one stable owner for the filesystem device. Otherwise use a supported authenticated owner-aware ingress with fencing on reconnect. The addon has no public owner lookup: do not infer ownership from a data socket, cached descriptor or caller-supplied destination. Test ownership changing between discovery and upgrade, and preserve grant revisions, revocation and ambiguous write outcomes.
 
 The prefix must be one or more `/segment` parts of ASCII letters, digits, `.`, `-`, `_` or `~`, at most 128 bytes, with no trailing slash.
 
@@ -594,7 +641,7 @@ process.on('SIGHUP', async () => {
 | **TLS 1.3** offered on the public listener | The client's key-proof profile is TLS 1.3 only. A terminator that negotiates less is retried by the device with code `TLS_VERSION_UNSUPPORTED` and never connects. |
 | **A certificate the device trusts** | The client validates the load balancer's certificate against the `serverCaPem` you give it and nothing else: no system trust store is consulted. If the certificate is from a public CA, `serverCaPem` must hold that CA's root. |
 | **A per-source connection limit** | The relay never sees client addresses. Unauthenticated sockets can occupy the relay's 32 pending-proof slots (section 5.4); only the load balancer or your server can limit them per source. |
-| **No sticky sessions** | Not needed. A device's two sockets and a consumer's requests may land on any instance; the peer path routes them to the owner. The gate balances round-robin. |
+| **No sticky sessions for general relay traffic** | A device's two sockets and ordinary consumer requests may land on any instance; the peer path routes them to the owner. The filesystem export is different: its discovery can land anywhere, but its 9P upgrade must reach the current device owner. Use one dedicated, long-lived owner process for a filesystem pilot or supported authenticated owner-aware ingress; consumer stickiness alone cannot select the owner, and interchangeable workers must not share a `node_id`. |
 | **No forwarded client certificates** | The relay reads no certificate header. Do not configure the load balancer to forward one, and do not rely on one. |
 | **A stream or request timeout that allows long requests** | An http-forward exchange may run up to `http_forward.deadline_seconds` (default 300 s). |
 
@@ -630,9 +677,17 @@ The relay also answers two unauthenticated routes through `handleRequest`, like 
 | `GET /tunnel/livez` | `200 {"status":"live"}` | The relay answers. It consults nothing. Not for routing. |
 | `GET /tunnel/readyz` | `200 {"status":"ready"}` or `503 {"status":"unready"}` | The same answer as `relay.ready()`. Three different `503` bodies can come from this path: `{"status":"unready"}`, `CONNECTION_LIMIT` and `RELAY_STOPPED`. |
 
+These paths are public relay routes, not an automatic exemption in your
+application. Dispatch `/tunnel/livez` and `/tunnel/readyz` to
+`handleRequest` before the generic consumer-authentication branch, and use the
+host's root `/readyz` (which also checks your own starting/draining state) for
+the load balancer. A probe upgrade is not a WebSocket endpoint; return `404`
+without authenticating it. The public metadata family has the same
+pre-authentication routing rule.
+
 The relay's lifecycle, as your server sees it:
 
-- **`EmbeddedRelay.start` rejecting** means this instance has no relay. `MEMBERSHIP_NOT_READY` is retried (section 4.5); any other code is not transient in general: exit non-zero and fix it. Until `start` resolves there is no relay object, so answer your health route not ready.
+- **`EmbeddedRelay.start` rejecting** means this instance has no relay. `MEMBERSHIP_NOT_READY` may be retried only until a finite startup deadline (section 3.4); any other code is not transient in general: exit non-zero and fix it. Until `start` resolves there is no relay object, so answer your health route not ready. Log only the typed code and a safe category, not the native reason or configuration paths in a public log.
 - **`relay.stopped` resolving with `{ reason: 'failed', error }`** means the relay stopped itself because one of its tasks failed. It does not come back. From that moment `relay.ready()` is `false` and plain requests and upgrades are answered `503` with code `RELAY_STOPPED` and `Retry-After: 1`. Take the instance out of rotation and exit so the process manager starts a new one. `relay.stopped` never rejects; `{ reason: 'shutdown' }` follows your own `shutdown()`.
 
 ### 5.3 Shutdown on deploy
@@ -820,15 +875,9 @@ device_canary = "my-device"
 
 ### 6.3 PEM credentials and where they come from
 
-A device needs three PEM documents: its private key, its certificate chain, and the CA that signed your load balancer's certificate. **`serverCaPem` is the only trust root**: the client builds its TLS configuration from the certificates in that PEM and consults no system or bundled root store (read from `crates/tunnel-transport/src/tls.rs`), so a load balancer certificate from a public CA needs that CA's root in `serverCaPem`. There is no self-service enrolment endpoint in this project and **no enrolment function in the addon**; device enrolment is a flow you build from these parts:
+A device needs its private key, its certificate chain and the CA bundle for the load balancer. **The only trust roots used to verify the relay are the ones in `serverCaPem`.** Include the relevant root even when a public CA signed the load balancer certificate. The device CA and the load balancer CA may be different. Your application authenticates the device owner and obtains certificates from an external issuer.
 
-1. **Generate the key on the device and a certificate signing request (CSR) for it.** On Linux and macOS the shipped tool does both and never overwrites:
-
-   ```sh
-   tunnel-client credentials create --config client.toml --csr-out device.csr
-   ```
-
-   It generates the key with the default of the `rcgen` library, which is ECDSA P-256 as far as that library's documentation says; the algorithm is not named in this repository's source. `credentials create` and `credentials import` **refuse to run on Windows**, and inside an Electron application you will normally not shell out at all: generate the key pair and CSR in your own code and keep the key in the operating system's credential store. The key proof accepts Ed25519, ECDSA P-256 and P-384, and RSA-PSS ([protocol.md](protocol.md#key-proof-in-protocol)); which of those are exercised through the addon was not checked for this guide.
+1. **Generate a key and certificate signing request (CSR) on the device.** In a trusted utility process use `const { privateKeyPem, csrPem } = require('@agentuplink/client-napi').createDeviceCsr(deviceId)`. The addon returns both strings in memory. Send only `csrPem` to your issuer. Store the pending key under a new entry in the OS credential store and keep the current pair available until the new connection succeeds. The separate Unix CLI uses `tunnel-client credentials create --config client.toml --csr-out device.csr` for first enrolment.
 2. **Sign the CSR with your device CA.** The certificate must be X.509 v3 and carry `extendedKeyUsage = clientAuth` and `subjectAltName = URI:urn:agent-tunnel:device:<device UUID>`. [operator.md section 2.1](operator.md#21-device-credentials) shows a complete `openssl` rehearsal.
 3. **Register the device in the catalog** so the relay will admit it, from a host that has the relay configuration:
 
@@ -844,7 +893,28 @@ A device needs three PEM documents: its private key, its certificate chain, and 
 To remove a device: `tunnel-relay revoke-device --config relay.toml --tenant <tenant UUID> --device <device UUID>`. A revoked device's client ends with a terminal `CREDENTIAL_ERROR`; how quickly a session that is already live is closed was not measured for this guide.
 
 - **Credentials stay in memory.** The private key is held in one native buffer that is wiped when the client no longer needs it. The JavaScript string you passed is not wiped (V8 owns it): drop your references, and do not log the `start` message.
-- **Device certificates cannot be renewed** (task row M6-C56): before a certificate expires, enrol the device again with a new device UUID and revoke the old one.
+
+#### Renew the same device before expiry
+
+1. Generate a **new key** with `createDeviceCsr(deviceId)` and have the issuer sign its CSR for the same device. Keep the pending pair together. The replacement must already be valid, extend the old expiry and chain to the running relay's device CA. Only one overlap is allowed at a time.
+2. On the Node server, authorize the operation against your own account and device records. Read the tenant, owner, device and previous credential UUIDs from those trusted records. Pick a new credential UUID and a UTC overlap deadline in the future, within 24 hours and no later than the old expiry. Allow enough time for delivery and an orderly restart. Persist the identifiers and the **public** certificate before dispatch so another process can reconcile a lost response.
+
+   ```js
+   const { randomUUID } = require('node:crypto')
+   const update = {
+     tenantId, ownerUserId, deviceId, previousCredentialId,
+     credentialId: randomUUID(), certificatePem, overlapUntil,
+   }
+   await savePendingRegistration(update) // your durable operator record
+   const receipt = await relay.addDeviceCredential(update)
+   ```
+
+   This is a trusted operator call on the existing `EmbeddedRelay` instance. Never mount the method directly as a public endpoint. It uses that instance's startup CA and Redis namespace. One atomic catalog change registers the new key and shortens the previous credential's lifetime. It preserves the device's service IDs and grants. The receipt contains `credentialId`, `spkiSha256`, `expiresAt` and `overlapUntil`. Keep the new ID for the next renewal.
+
+3. Deliver the public certificate to the device. In Electron's main process, use the [sample controller](../examples/electron-app/client-host.js) to call `await host.replaceCredentials({ profileToml, certificatePem, privateKeyPem, serverCaPem })`. Stop submitting work first. The old worker drains and exits before the next starts. Wait for a **new `ready` event** before marking the new pair current. The returned promise covers worker startup, and relay admission happens afterwards. Retire the old material when the transition is confirmed. `reconnectNow()` only shortens backoff for the current pair.
+4. On `CREDENTIAL_OUTCOME_UNKNOWN` or a host crash, use the saved update with `await relay.isDeviceCredentialActive(update)`. A `true` result confirms the current tenant, owner, device, ID and key. A negative result means that combination is not currently active. A rejected lookup gives no answer. Resolve the registration with the operator before another write. Never replay a write or a user operation whose outcome is unknown. A `CREDENTIAL_CONFLICT` can mean stale ownership, an unusable predecessor, a duplicate key or an overlap already in progress.
+
+If the old key was lost, compromised, revoked or has already expired, use the [operator's revocation and replacement procedure](operator.md#21-device-credentials). For the standalone Unix CLI, use [two-stage renewal](runtime.md#credential-renewal) and the same catalog operation via `tunnel-relay add-credential`. The CLI never needs the user's browser refresh token.
 
 ### 6.4 Events
 
@@ -972,7 +1042,7 @@ The repository's packaged gate makes this check with the library beside `index.j
   Sign `tunnel-deadman` the same way if you ship it.
 - **Entitlements.** The addon needs none of its own. Electron needs `com.apple.security.cs.allow-jit`. **Do not add `com.apple.security.cs.disable-library-validation`** for the addon: with the addon signed by your Team ID it is unnecessary, and it turns off the check that makes signing the addon worth doing. What was actually tried in this repository, by hand, is only an **ad-hoc** signature with the hardened runtime: there Electron itself does not start without `disable-library-validation` (an ad-hoc signature has no Team ID), and with `allow-jit` plus `disable-library-validation` the packaged cases pass. That shows the hardened runtime does not stop the utility process or the addon; it does not show a Developer ID build, which nobody here has run.
 - **Notarisation.** Notarise the application as usual (`notarytool`, or the packager's notarise step). Every Mach-O in the bundle must be signed with the hardened runtime and a timestamp, the unpacked `.node` files included; an unsigned prebuild for the other macOS architecture left in the bundle will fail notarisation, so sign it or remove it. Not exercised here.
-- The published prebuilds are not stripped with Xcode's `strip` (see "mis-aligned LINKEDIT" in section 9). Do not strip them in your build.
+- The published prebuilds are not stripped with Xcode's `strip` (see "mis-aligned LINKEDIT" in section 9). For a locally built macOS archive, export `CARGO_PROFILE_RELEASE_STRIP=none` before `cargo build` (the command in section 2), then pack the unmodified Mach-O with `scripts/napi-pack.cjs`. Do not strip it in a post-build or packaging step; `scripts/napi-install.cjs` can install the resulting archive and verify its layout, but cannot repair a stripped library.
 
 ### 7.3 Windows: Authenticode
 
@@ -1033,7 +1103,7 @@ Checklist:
 
 - [ ] Every consumer path under the prefix passes your own authentication **before** `handleRequest` or `handleUpgrade`; only the two device socket paths, `/livez`, `/readyz` and the well-known metadata path skip it.
 - [ ] The caller's `Authorization` header and cookies are **removed** and replaced by the minted token, through the handlers' options (section 3.4). Never forward a user's own credential to the relay.
-- [ ] Minted tokens live about 60 s, carry only the scopes that user may use, and use a `sub` you map from your own user record, never from request input.
+- [ ] Minted tokens live about 60 s, carry only the scopes that user may use, and use a `sub` you map from your own user record, never from request input; explicitly reauthenticate and reopen long-lived work before expiry, and never replay an ambiguous mutation automatically.
 - [ ] The token-signing private key, peer keys, checkpoint client keys and the Redis URL (it may hold a password) are in your secret store, mode `0600`, **never in the repository or the image**. The membership signing key and all CA keys are not on any Node host at all.
 - [ ] The load balancer or your server limits connections per source address on the tunnel paths.
 - [ ] Only the well-known metadata path is handed to the relay outside the prefix. No other root path.
@@ -1053,7 +1123,7 @@ Relay side:
 |---|---|---|
 | `require()` throws, `code` `UNSUPPORTED_PLATFORM` | No prebuilt binary for this platform and architecture, or Linux with musl (Alpine) | Use a supported platform (section 1). For the relay on Windows there is none. |
 | `require()` throws, `code` `ADDON_VERSION_MISMATCH` | A stale `<name>.node` beside `index.js`, or mixed package files | Remove the stray file; reinstall the package. |
-| `dlopen` fails on macOS mentioning "mis-aligned LINKEDIT" | The library was stripped with Xcode's `strip` (a locally built addon with a `strip` profile, or a post-processing step of your packager) | Use the published prebuild unmodified; build locally with `strip = "none"`. |
+| `dlopen` fails on macOS mentioning "mis-aligned LINKEDIT" | The library was stripped with Xcode's `strip` (a locally built addon with a strip profile, or a post-processing step of your packager) | Use the published prebuild unmodified; for a local build export `CARGO_PROFILE_RELEASE_STRIP=none` before `cargo build`, then pack without post-processing. |
 | `start` rejects, `code` `CONFIG_ERROR`: `relay configuration <path>: ...` | The file cannot be read. Relative paths resolve from the working directory. | Use absolute paths. |
 | `start` rejects, `code` `CONFIG_ERROR`, with a message naming a key (`[embedded] requires [cluster]`, `[embedded] opens no public listener: remove ...`, `cluster mode requires a fresh process boot_id ...`, `embedded.relay_hostnames must list ...`, `[embedded] opens no listener: remove metrics_bind ...`) | Configuration refused | `tunnel-relay check-serve-config --config relay.toml` gives the same verdict without starting anything. |
 | `start` rejects, `code` `CATALOG_UNAVAILABLE`: `Redis catalog connection failed; stage=... class=...` | Redis unreachable or refusing. `class=unbound`: the namespace was never activated. `class=unprovisioned`: activated, no catalog. `class=run_changed`: Redis restarted. `tls_certificate`, `auth`, `dns`, `timeout` say what they mean. | [operator.md section 2.4](operator.md#24-redis-credentials) lists every stage and class. For a cluster, a Redis restart is recovered with the recovery procedure ([recovery-cli.md](recovery-cli.md)). |
@@ -1068,11 +1138,13 @@ Relay side:
 | `503` `PEER_UNAVAILABLE` | The device's owning instance just stopped or was killed | Retry; the device reconnects by itself and is owned by another instance (section 4.5). |
 | `400` `BAD_REQUEST` or `431` from the addon | The request target, method or a header is not representable, or more than 100 headers | Fix the client or the middleware that rewrote the request. |
 | `502` `relay unavailable` | The relay failed before answering | Read the relay log; if `relay.stopped` resolved, restart. |
-| `401` on a consumer request you authenticated | The minted token is refused: `iss`/`aud` do not equal the configuration, no `kid` or an unknown one, expired (`exp` is strict; check the clock), or not `RS256` | Compare the token with section 3.6. The relay logs the stage; the consumer is not told which check failed. |
+| `401` on a consumer request you authenticated, or a bare `401` from the host | The minted token is refused: `iss`/`aud` do not equal the configuration, no `kid` or an unknown one, expired (`exp` is strict; check the clock), or not `RS256`; or the host did not issue an RFC 9728 bearer challenge | Compare the token with section 3.6 and return `WWW-Authenticate: Bearer` (with the matching `resource_metadata` URL for http-forward). The relay logs the stage; the consumer is not told which token check failed. |
 | `403` or `404` on a consumer request | The token lacks the route's scope, the user has no grant on the service, or the service's type or http-forward profile is not served | Check `scope`, `set-grant`, and `[http_forward] profiles`. |
 | `400` `HTTP_INVALID_HEAD` on an MCP or ACP route, with a `header` field | The http-forward profile refuses a header it does not list, such as one your load balancer added (`x-forwarded-for`, `x-request-id`) or a browser's `origin` | The built-in drop list covers the common proxy headers; for another, write `[embedded].drop_request_headers` with the built-in names plus the one named (section 3.9). `origin` cannot be dropped: browsers cannot call these routes. |
 | `501` `HTTP_UNSUPPORTED_FEATURE` on an ACP route | ACP admits HTTP/2 only, and the request reached Node over HTTP/1.1 | Serve ACP from a `node:http2` server the balancer reaches over HTTP/2 (section 3.9). |
 | The relay answers a `POST` as if the body were empty | A body parser ran before `handleRequest` | Mount the relay before body parsers (section 3.5). |
+| A tunnel request is paused or its body is decoded, then stalls (or gets `400` raw-body refusal) | Async host authentication paused the input, or `setEncoding()`/object-mode middleware changed the byte stream | Hand over the untouched request or socket after authentication; the bridge resumes paused inputs and owns bounded backpressure, but decoded and non-`Buffer` inputs are intentionally refused and drained (section 3.4). |
+| Filesystem discovery says `online`, but the 9P upgrade gets `503 DEVICE_NOT_OWNED_HERE` / client `BACKEND_UNAVAILABLE` `not_started` | Discovery reached a relay other than the current device owner | Use one stable owner for the pilot or authenticated owner-aware ingress with fencing; consumer stickiness alone is insufficient (section 3.7). |
 | `404` for every tunnel path under Express | The relay does not see the prefix: `originalUrl` was rewritten, or the path you mounted at differs from `path_prefix` | Route on `relay.pathPrefix`; leave `originalUrl` alone. |
 | `handleRequest` or `handleUpgrade` throws a `TypeError`, `code` `INVALID_OPTIONS` | The options argument has an unknown key, a header name that is not a token, or a value that is not a string or has a line break | The message names the key, never the value. |
 | `tunnel-relay activate-first-incarnation`: `catalog conflict: namespace is not empty; first activation requires an empty namespace`; or `provision-catalog`: `catalog conflict: namespace holds records other than its active incarnation` | The authority has already published membership records into the namespace (or the namespace was used before) | Activate and provision before the authority's first `serve` (section 3.2). On a namespace you can discard, start again with a new `redis_namespace`. |
@@ -1113,7 +1185,7 @@ Platforms and packaging:
 - **No musl, no `win32-arm64`.** Alpine-based images cannot load either addon.
 - **A signed or notarised Electron application is not exercised (E1-56).** Not covered by any gate: signing with a real Team ID with library validation on, notarisation, Authenticode, the unpacked `tunnel-deadman` and `TUNNEL_DEADMAN_BIN`, a bundle produced by `@electron/packager` or electron-builder, an installer or update, the asar-integrity fuse, a real sleep and `powerMonitor` resume, and reconnect, rotation and a terminal credential error under Electron (those three are covered under plain Node).
 - **One relay per process.** Two real relays in one process are not tested, and `initLogging` is process-global.
-- **Device certificates cannot be renewed (M6-C56).** Enrol again before expiry.
+- **The addon does not perform automatic device-certificate renewal (M6-C56).** Use an external replacement or re-enrolment flow before expiry, with overlap and revocation planned as described in [PEM credentials and where they come from](#63-pem-credentials-and-where-they-come-from).
 - **One tenant.** A second tenant, and changing or deactivating a user or a service, are not supported by the catalog commands ([operator.md section 2.5](operator.md#25-day-2-catalog-changes-more-users-and-devices-grants-revocation)).
 - **At most 32 distinct `node_id`s per namespace, ever (M6-C236), so autoscaling cannot mint identities.** A `node_id` is a slot: removing a node does not free it and there is no cleanup command. A platform that gives every new instance a new name (an autoscaling group, a container id, a pod name from a Deployment) uses the slots up and then cannot add an instance. Size the deployment as a fixed set of named slots (for example a StatefulSet's ordinals), each with its own state file, peer certificate and inventory entry, and scale within that set. Adding a slot is an inventory change with the authority stopped (section 4.4), not something a scaling event can do.
 - **Command-line tools for Linux arm64 exist only in releases cut after task row E1-77's change, and need a newer glibc than the addon.** The relay addon has a `linux-arm64` prebuild; `tunnel-relay` and `tunnel-authority` for `aarch64-unknown-linux-gnu` are built and published by the release workflow from that change on, and no earlier release has them. They are built on Ubuntu 24.04 (glibc 2.39), like the Linux x86-64 archive, while the addon's floor is glibc 2.28; on an older system, or with an earlier release, build them from source (section 3.1).
@@ -1148,7 +1220,7 @@ Not provided at all:
 
 - [`examples/node-server/`](../examples/node-server/): `server.js` (with `node:http` only; read this one) and `server-express.js` (the same server for Express 5), `relay.example.toml` with every field explained, and a README. Both servers retry the start on its code, swap credentials through the handlers' options, route on `relay.pathPrefix`, answer `/readyz` from `relay.ready()` and serve `relay.metrics()` on a loopback listener.
 - [`examples/electron-app/`](../examples/electron-app/): `main.js` and `tunnel-worker.js`, a minimal Electron application running the client in a `utilityProcess`, with PEM credentials passed over the message port, an ordered stop on quit and the single-instance lock; `client.example.toml`.
-- [`scripts/napi-samples-verify.sh`](../scripts/napi-samples-verify.sh) installs the two tarballs into copies of the samples and runs them unmodified: `--relay-tarball PATH --client-tarball PATH` runs both servers as a cluster with the real authority and the Electron sample through both; `--client-only --client-tarball PATH` runs the Electron sample alone (the mode for Windows). [examples/README.md](../examples/README.md) lists what it asserts.
+- [`scripts/napi-samples-verify.sh`](../scripts/napi-samples-verify.sh) installs both tarballs into separate copies of the samples with `scripts/napi-install.cjs`; that installer records the vendor archives and runs a clean locked `npm ci --ignore-scripts` before the gate runs them unmodified. `--relay-tarball PATH --client-tarball PATH` runs both servers as a cluster with the real authority and the Electron sample through both; `--client-only --client-tarball PATH` runs the Electron sample alone (the mode for Windows). Pass `--checksums SHA256SUMS` to verify a workflow artifact. [examples/README.md](../examples/README.md) lists what it asserts.
 - `scripts/napi-pack.cjs` makes the tarballs (section 2); [npm-publishing.md](npm-publishing.md): the release tag form and the publish step.
 - [embedding.md](embedding.md): the behavioural reference and the verification gates.
 
@@ -1238,7 +1310,7 @@ tunnel-authority generate-key --purpose membership --key-id membership-1 \
   --private-key "$A/membership.der" --public-keys "$A/membership-public.json"
 ```
 
-**4. The relay configuration, and the namespace's first incarnation.**
+**4. Configure the relay, initialize local membership state and activate the namespace.**
 
 ```sh
 R=$W/relay
@@ -1280,6 +1352,8 @@ path_prefix = "/tunnel"
 TOML
 tunnel-relay check-serve-config --config "$R/relay.toml"
 # Relay embedded configuration is valid: relay_hostnames=1 path_prefix=/tunnel drop_request_headers=10 cluster=configured ...
+tunnel-relay initialize --config "$R/relay.toml"
+# Initialized membership version state for deployment walkthrough node relay-a.
 tunnel-relay activate-first-incarnation --config "$R/relay.toml"
 # Activated deployment incarnation incarnation-1 as the first incarnation of namespace walkthrough-...
 ```
@@ -1401,19 +1475,16 @@ tunnel-authority serve --config "$A/authority.toml"        # leave it running; u
 
 In a real deployment the run id is one you verified independently, not one read with the credentials being approved ([authority.md](authority.md)).
 
-**7. The instance's local state.** In the other terminal, with the same `W`, `TENANT`, `DEVICE` and `SERVICE`:
-
-```sh
-tunnel-relay initialize --config "$W/relay/relay.toml"
-# Initialized membership version state for deployment walkthrough node relay-a.
-```
+**7. Check membership publication.** Wait for `authority_publication_confirmed`. In the next terminal use the same `W`, `TENANT`, `DEVICE` and `SERVICE` values. The instance keeps the local state created in step 4 across restarts.
 
 **8. The sample server**, from the tarball, and something that stands for your load balancer: the sample has no TLS, and a device dials `wss://`.
 
 ```sh
 mkdir "$W/app" && cd "$W/app"
-cp /path/to/agentuplink/examples/node-server/{server.js,server-express.js,package.json,package-lock.json} .
-npm install --ignore-scripts /path/to/agentuplink-relay-napi-0.1.0.tgz
+cp /path/to/agentuplink/examples/node-server/{server.js,server-express.js,host.js,consumer-auth.js,package.json,package-lock.json} .
+node /path/to/agentuplink/scripts/napi-install.cjs --project . \
+  --relay-tarball /path/to/agentuplink-relay-napi-0.1.0.tgz \
+  --checksums /path/to/SHA256SUMS
 RELAY_CONFIG="$W/relay/relay.toml" \
 CONSUMER_JWT_KEY="$W/pki/consumer-jwt-key.pem" CONSUMER_JWT_KID=host-app-1 \
 CONSUMER_JWT_ISSUER=https://app.example.com/ CONSUMER_JWT_AUDIENCE=agent-tunnel \
@@ -1444,8 +1515,10 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:3000/metrics       # 404: not
 
 ```sh
 mkdir "$W/desktop" && cd "$W/desktop"
-cp /path/to/agentuplink/examples/electron-app/{main.js,tunnel-worker.js,package.json,package-lock.json} .
-npm install --ignore-scripts /path/to/agentuplink-client-napi-0.1.0.tgz
+cp /path/to/agentuplink/examples/electron-app/{main.js,tunnel-worker.js,client-host.js,client-diagnostics.js,package.json,package-lock.json} .
+node /path/to/agentuplink/scripts/napi-install.cjs --project . \
+  --client-tarball /path/to/agentuplink-client-napi-0.1.0.tgz \
+  --checksums /path/to/SHA256SUMS
 node node_modules/electron/install.js        # downloads Electron (about 130 MB) unless cached
 AGENTUPLINK_CONFIG_DIR="$W/device" npm start
 # {"at":"...","type":"ready","sessionId":"...","epoch":1,"generation":1,...}

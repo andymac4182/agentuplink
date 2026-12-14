@@ -3,7 +3,7 @@
 //! `provision-catalog` runs once per namespace (M6-C21).  Before this module,
 //! nothing shipped could change the catalog afterwards: no second user,
 //! device, service or grant, no grant change, and no revocation, so every
-//! outside tester needed a namespace of their own.  Seven `tunnel-relay`
+//! outside tester needed a namespace of their own.  Eight `tunnel-relay`
 //! subcommands sit on this module, each reading the relay's own serving
 //! configuration exactly as `provision-catalog` does:
 //!
@@ -17,11 +17,32 @@
 //! * `revoke-device --config RELAY.toml --tenant T --device D [--dry-run]`
 //! * `revoke-credential --config RELAY.toml --tenant T --device D
 //!   --credential C [--dry-run]`
+//! * `add-credential --config RELAY.toml --records RENEWAL.toml [--dry-run]`
 //!
-//! **Writers.**  Each command is one atomic Redis script.  The three additions
-//! use the new `RedisCatalog::add_user`, `add_device` and `add_service`
-//! scripts, which require a provisioned namespace and the active incarnation
-//! and Redis run, refuse any duplicate and overwrite nothing.  `set-grant` and
+//! A renewal record has one `[credential]` table:
+//!
+//! ```toml
+//! [credential]
+//! tenant = "..."
+//! device = "..."
+//! owner = "..."
+//! previous_credential = "..."
+//! id = "..."
+//! certificate = "renewed-chain.pem"
+//! overlap_until = "2026-12-20T12:00:00Z"
+//! ```
+//!
+//! `certificate` is a leaf-first PEM chain, resolved relative to the records
+//! document.  The chain is verified for the configured device CA and client
+//! authentication before any SPKI or validity fields are derived.  The
+//! command keeps the old credential active through `overlap_until`; the
+//! catalog enforces that this is a bounded same-device replacement.
+//!
+//! **Writers.**  Each command is one atomic Redis script.  The four additions
+//! use the `RedisCatalog::add_user`, `add_device`, `add_credential` and
+//! `add_service` scripts, which require a provisioned namespace and the active
+//! incarnation and Redis run, refuse any duplicate and overwrite nothing.
+//! `set-grant` and
 //! the revocations call the catalog's existing `upsert_grant`, `revoke_grant`,
 //! `revoke_device` and `revoke_credential` unchanged -- the methods the row
 //! found with no caller.  No command writes the incarnation, run or
@@ -68,7 +89,8 @@ use crate::{
     provisioning::{
         DeviceCredential, ProvisioningError, ServiceSection, UserRole, check_grant,
         check_grant_expiry, device_credential, load_config, operation_set, read_bounded,
-        service_capabilities, tls_material,
+        service_capabilities, tls_material, verified_device_credential,
+        verified_device_credential_from_pem,
     },
     redis_connection,
 };
@@ -207,6 +229,29 @@ struct NewDevice {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CredentialDocument {
+    credential: NewCredential,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewCredential {
+    tenant: Uuid,
+    device: Uuid,
+    owner: Uuid,
+    previous_credential: Uuid,
+    /// Stable across retries so a dispatched write with a lost reply can be
+    /// reconciled against the authoritative catalog.
+    id: Uuid,
+    /// The issued leaf-first certificate chain, relative to this document.
+    certificate: PathBuf,
+    /// Absolute UTC time through which the previous credential remains
+    /// accepted.  Redis applies the old-credential expiry bound atomically.
+    overlap_until: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ServiceDocument {
     service: NewService,
 }
@@ -321,6 +366,140 @@ impl DevicePlan {
     }
 }
 
+/// A validated same-device credential replacement.  The plan contains only
+/// public certificate metadata; the PEM bytes are consumed during planning
+/// and are never retained in the plan or sent to Redis.
+#[derive(Clone, Debug)]
+pub struct CredentialPlan {
+    pub tenant_id: Uuid,
+    pub device_id: Uuid,
+    pub owner_user_id: Uuid,
+    pub previous_credential_id: Uuid,
+    pub credential: CredentialRecord,
+    pub overlap_until: DateTime<Utc>,
+}
+
+impl CredentialPlan {
+    fn summary(&self) -> String {
+        format!(
+            "tenant={} device={} owner={} previous_credential={} credential={} spki_sha256={} credential_valid={}..{} overlap_until={}",
+            self.tenant_id,
+            self.device_id,
+            self.owner_user_id,
+            self.previous_credential_id,
+            self.credential.credential_id,
+            self.credential.spki_fingerprint,
+            self.credential.not_before.to_rfc3339(),
+            self.credential.expires_at.to_rfc3339(),
+            self.overlap_until.to_rfc3339(),
+        )
+    }
+}
+
+/// Trusted identifiers supplied by an embedded operator before planning a
+/// same-device credential replacement.  Keeping the relationship fields in a
+/// named value prevents callers from accidentally swapping adjacent UUID
+/// arguments at an FFI boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CredentialPlanInput {
+    pub tenant_id: Uuid,
+    pub device_id: Uuid,
+    pub owner_user_id: Uuid,
+    pub previous_credential_id: Uuid,
+    pub credential_id: Uuid,
+}
+
+/// Build a renewal plan from trusted identity fields and PEM bytes.
+///
+/// This is the reusable boundary for embedded callers: it does not read
+/// files, parse command-line text, or connect to Redis.  The caller supplies
+/// the configured CA bytes and all tenant/device/owner IDs; the certificate
+/// chain is verified by the transport verifier before its public metadata is
+/// used.  `credential_id` must be freshly selected by the caller and retained
+/// across retries so an uncertain write can be reconciled safely.
+pub fn plan_add_credential_from_pem(
+    input: CredentialPlanInput,
+    certificate_pem: &[u8],
+    ca_pem: &[u8],
+    overlap_until: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<CredentialPlan, ProvisioningError> {
+    if input.tenant_id.is_nil()
+        || input.device_id.is_nil()
+        || input.owner_user_id.is_nil()
+        || input.previous_credential_id.is_nil()
+        || input.credential_id.is_nil()
+        || input.previous_credential_id == input.credential_id
+    {
+        return Err(ProvisioningError::Records(
+            "credential identifiers must be non-nil and the replacement id must differ from the predecessor"
+                .into(),
+        ));
+    }
+    let credential =
+        verified_device_credential_from_pem(certificate_pem, ca_pem, input.device_id, now)?;
+    let overlap = overlap_until.signed_duration_since(now);
+    if overlap <= chrono::Duration::zero() || overlap > chrono::Duration::hours(24) {
+        return Err(ProvisioningError::Records(
+            "credential.overlap_until must be in the future and no more than 24 hours from now"
+                .into(),
+        ));
+    }
+    if overlap_until > credential.expires_at {
+        return Err(ProvisioningError::Records(
+            "credential.overlap_until cannot be after the new certificate expires".into(),
+        ));
+    }
+    Ok(CredentialPlan {
+        tenant_id: input.tenant_id,
+        device_id: input.device_id,
+        owner_user_id: input.owner_user_id,
+        previous_credential_id: input.previous_credential_id,
+        credential: CredentialRecord {
+            tenant_id: input.tenant_id,
+            device_id: input.device_id,
+            credential_id: input.credential_id,
+            spki_fingerprint: credential.spki_fingerprint,
+            serial: Some(credential.serial),
+            not_before: credential.not_before,
+            expires_at: credential.expires_at,
+            revoked_at: None,
+            active: true,
+        },
+        overlap_until,
+    })
+}
+
+/// Build a renewal plan from a records document and the relay's configured
+/// device CA.  Relative certificate paths are anchored to the document, as
+/// with every other catalog-change records file.
+pub fn plan_add_credential(
+    records_path: &Path,
+    device_ca_pem: &[u8],
+    now: DateTime<Utc>,
+) -> Result<CredentialPlan, ProvisioningError> {
+    let CredentialDocument { credential } = read_document(records_path)?;
+    let certificate_path = records_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(&credential.certificate);
+    let certificate_pem = read_bounded(&certificate_path, "credential.certificate")
+        .map_err(ProvisioningError::Certificate)?;
+    plan_add_credential_from_pem(
+        CredentialPlanInput {
+            tenant_id: credential.tenant,
+            device_id: credential.device,
+            owner_user_id: credential.owner,
+            previous_credential_id: credential.previous_credential,
+            credential_id: credential.id,
+        },
+        &certificate_pem,
+        device_ca_pem,
+        credential.overlap_until,
+        now,
+    )
+}
+
 /// Build the records of `add-device` without contacting Redis: the
 /// certificate is parsed and checked as `provision-catalog` checks it.
 pub fn plan_add_device(
@@ -338,6 +517,51 @@ pub fn plan_add_device(
         not_before,
         expires_at,
     } = device_credential(&certificate_path, device.id, now)?;
+    let plan = DevicePlan {
+        device: FixtureDevice {
+            tenant_id: device.tenant,
+            device_id: device.id,
+            owner_user_id: device.owner,
+            display_name: device.display_name,
+            active: true,
+            last_seen_at: None,
+        },
+        credential: CredentialRecord {
+            tenant_id: device.tenant,
+            device_id: device.id,
+            credential_id: device.credential_id.unwrap_or_else(Uuid::new_v4),
+            spki_fingerprint,
+            serial: Some(serial),
+            not_before,
+            expires_at,
+            revoked_at: None,
+            active: true,
+        },
+    };
+    validate_device_addition(&plan.device, &plan.credential)?;
+    Ok(plan)
+}
+
+/// Build the `add-device` records after verifying the certificate chain and
+/// client-auth purpose against the relay's configured device CA.  The command
+/// uses this variant, including in `--dry-run`; [`plan_add_device`] remains a
+/// parser-only compatibility helper for synthetic library fixtures.
+pub fn plan_add_device_with_ca(
+    records_path: &Path,
+    device_ca_pem: &[u8],
+    now: DateTime<Utc>,
+) -> Result<DevicePlan, ProvisioningError> {
+    let DeviceDocument { device } = read_document(records_path)?;
+    let certificate_path = records_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(&device.certificate);
+    let DeviceCredential {
+        spki_fingerprint,
+        serial,
+        not_before,
+        expires_at,
+    } = verified_device_credential(&certificate_path, device_ca_pem, device.id, now)?;
     let plan = DevicePlan {
         device: FixtureDevice {
             tenant_id: device.tenant,
@@ -524,8 +748,28 @@ fn refused(command: &str, what: &str, error: CatalogError) -> ProvisioningError 
     ProvisioningError::Records(format!("{command} refused for {what}: {error}"))
 }
 
+fn credential_write_error(plan: &CredentialPlan, error: CatalogError) -> ProvisioningError {
+    match error {
+        CatalogError::WriteOutcomeUnknown(cause) => ProvisioningError::WriteOutcomeUnknown {
+            credential_id: plan.credential.credential_id,
+            previous_credential_id: plan.previous_credential_id,
+            cause,
+        },
+        other => refused(
+            "add-credential",
+            &format!(
+                "credential {} for device {}",
+                plan.credential.credential_id, plan.device_id
+            ),
+            other,
+        ),
+    }
+}
+
 const ADD_USER_USAGE: &str = "add-user requires --config PATH --records PATH [--dry-run]";
 const ADD_DEVICE_USAGE: &str = "add-device requires --config PATH --records PATH [--dry-run]";
+const ADD_CREDENTIAL_USAGE: &str =
+    "add-credential requires --config PATH --records PATH [--dry-run]";
 const ADD_SERVICE_USAGE: &str = "add-service requires --config PATH --records PATH [--dry-run]";
 const SET_GRANT_USAGE: &str = "set-grant requires --config PATH --records PATH [--dry-run]";
 const REVOKE_GRANT_USAGE: &str = "revoke-grant requires --config PATH --tenant UUID --user UUID \
@@ -561,7 +805,9 @@ pub async fn add_device(args: &[OsString]) -> Result<String, Box<dyn Error>> {
     let arguments = parse_arguments(args, ADD_DEVICE_USAGE, true, &[])?;
     let config = load_config(&arguments.config)?;
     let records = arguments.records.as_deref().expect("records required");
-    let plan = plan_add_device(records, Utc::now())?;
+    let device_ca_pem = read_bounded(&config.device_tls_client_ca, "configured device CA")
+        .map_err(ProvisioningError::Certificate)?;
+    let plan = plan_add_device_with_ca(records, &device_ca_pem, Utc::now())?;
     if arguments.dry_run {
         return Ok(dry_run_line(&config, "add-device", &plan.summary()));
     }
@@ -578,6 +824,38 @@ pub async fn add_device(args: &[OsString]) -> Result<String, Box<dyn Error>> {
         })?;
     Ok(format!(
         "Added to namespace {}: {}.",
+        config.redis_namespace,
+        plan.summary()
+    ))
+}
+
+/// `tunnel-relay add-credential`: publish a new key's credential for an
+/// existing device, retaining the previous credential through the bounded
+/// overlap deadline.  Certificate verification happens before Redis is
+/// contacted, and the catalog performs the owner/device/old-credential
+/// relationship and validity-extension checks atomically.
+pub async fn add_credential(args: &[OsString]) -> Result<String, Box<dyn Error>> {
+    let arguments = parse_arguments(args, ADD_CREDENTIAL_USAGE, true, &[])?;
+    let config = load_config(&arguments.config)?;
+    let records = arguments.records.as_deref().expect("records required");
+    let device_ca_pem = read_bounded(&config.device_tls_client_ca, "configured device CA")
+        .map_err(ProvisioningError::Certificate)?;
+    let plan = plan_add_credential(records, &device_ca_pem, Utc::now())?;
+    if arguments.dry_run {
+        return Ok(dry_run_line(&config, "add-credential", &plan.summary()));
+    }
+    let catalog = connect(&config).await?;
+    catalog
+        .add_credential(
+            plan.owner_user_id,
+            plan.previous_credential_id,
+            &plan.credential,
+            plan.overlap_until,
+        )
+        .await
+        .map_err(|error| credential_write_error(&plan, error))?;
+    Ok(format!(
+        "Added credential in namespace {}: {}.",
         config.redis_namespace,
         plan.summary()
     ))
@@ -983,6 +1261,30 @@ mod tests {
         params.self_signed(&key).expect("self-sign").pem()
     }
 
+    fn trusted_device_certificate(device_id: Uuid) -> (String, String) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+            KeyUsagePurpose, SanType,
+        };
+        let ca_key = KeyPair::generate().expect("ca key");
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca = ca_params.self_signed(&ca_key).expect("ca certificate");
+        let leaf_key = KeyPair::generate().expect("leaf key");
+        let mut leaf_params = CertificateParams::default();
+        leaf_params.subject_alt_names.push(SanType::URI(
+            format!("urn:agent-tunnel:device:{device_id}")
+                .try_into()
+                .expect("device SAN"),
+        ));
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let leaf = leaf_params
+            .signed_by(&leaf_key, &ca, &ca_key)
+            .expect("leaf certificate");
+        (leaf.pem(), ca.pem())
+    }
+
     #[test]
     fn add_device_plan_derives_the_credential_and_refuses_another_device_certificate() {
         let dir = scratch();
@@ -1007,6 +1309,188 @@ mod tests {
         );
         let error = plan_add_device(&path, Utc::now()).expect_err("another device's SAN");
         assert!(error.to_string().contains("must name device.id"), "{error}");
+    }
+
+    #[test]
+    fn ca_bound_add_device_requires_the_configured_client_ca() {
+        let dir = scratch();
+        let device_id = Uuid::parse_str(DEVICE).expect("device id");
+        let document = format!(
+            "[device]\ntenant = \"{TENANT}\"\nowner = \"{USER}\"\nid = \"{DEVICE}\"\n\
+             display_name = \"d\"\ncertificate = \"device.pem\"\n"
+        );
+        let path = write(&dir.0, "device.toml", &document);
+        let (certificate, ca) = trusted_device_certificate(device_id);
+        write(&dir.0, "device.pem", &certificate);
+        let plan = plan_add_device_with_ca(&path, ca.as_bytes(), Utc::now())
+            .expect("trusted client certificate");
+        assert_eq!(plan.device.device_id, device_id);
+
+        let other_ca = trusted_device_certificate(Uuid::new_v4()).1;
+        let refused = plan_add_device_with_ca(&path, other_ca.as_bytes(), Utc::now())
+            .expect_err("certificate from another CA");
+        assert!(refused.to_string().contains("certificate"), "{refused}");
+    }
+
+    #[test]
+    fn renewal_plan_verifies_client_chain_binds_device_and_bounds_overlap() {
+        let device_id = Uuid::parse_str(DEVICE).expect("device id");
+        let (certificate, ca) = trusted_device_certificate(device_id);
+        let now = Utc::now();
+        let replacement = Uuid::new_v4();
+        let plan = plan_add_credential_from_pem(
+            CredentialPlanInput {
+                tenant_id: Uuid::parse_str(TENANT).expect("tenant"),
+                device_id,
+                owner_user_id: Uuid::parse_str(USER).expect("owner"),
+                previous_credential_id: Uuid::new_v4(),
+                credential_id: replacement,
+            },
+            certificate.as_bytes(),
+            ca.as_bytes(),
+            now + chrono::Duration::hours(1),
+            now,
+        )
+        .expect("trusted renewal certificate");
+        assert_eq!(plan.device_id, device_id);
+        assert_eq!(plan.credential.credential_id, replacement);
+        assert!(plan.credential.active);
+        assert_eq!(plan.credential.revoked_at, None);
+
+        let past = plan_add_credential_from_pem(
+            CredentialPlanInput {
+                tenant_id: plan.tenant_id,
+                device_id,
+                owner_user_id: plan.owner_user_id,
+                previous_credential_id: plan.previous_credential_id,
+                credential_id: Uuid::new_v4(),
+            },
+            certificate.as_bytes(),
+            ca.as_bytes(),
+            now,
+            now,
+        )
+        .expect_err("zero overlap");
+        assert!(past.to_string().contains("overlap_until"), "{past}");
+
+        let too_long = plan_add_credential_from_pem(
+            CredentialPlanInput {
+                tenant_id: plan.tenant_id,
+                device_id,
+                owner_user_id: plan.owner_user_id,
+                previous_credential_id: plan.previous_credential_id,
+                credential_id: Uuid::new_v4(),
+            },
+            certificate.as_bytes(),
+            ca.as_bytes(),
+            now + chrono::Duration::hours(24) + chrono::Duration::seconds(1),
+            now,
+        )
+        .expect_err("overlap exceeds 24 hours");
+        assert!(too_long.to_string().contains("24 hours"), "{too_long}");
+    }
+
+    #[test]
+    fn renewal_plan_refuses_wrong_ca_purpose_role_and_oversized_chain() {
+        let device_id = Uuid::parse_str(DEVICE).expect("device id");
+        let (certificate, ca) = trusted_device_certificate(device_id);
+        let other_ca = trusted_device_certificate(Uuid::new_v4()).1;
+        let now = Utc::now();
+        let common = |certificate: &[u8], ca: &[u8]| {
+            plan_add_credential_from_pem(
+                CredentialPlanInput {
+                    tenant_id: Uuid::parse_str(TENANT).expect("tenant"),
+                    device_id,
+                    owner_user_id: Uuid::parse_str(USER).expect("owner"),
+                    previous_credential_id: Uuid::new_v4(),
+                    credential_id: Uuid::new_v4(),
+                },
+                certificate,
+                ca,
+                now + chrono::Duration::hours(1),
+                now,
+            )
+        };
+        let wrong_ca = common(certificate.as_bytes(), other_ca.as_bytes())
+            .expect_err("untrusted renewal chain");
+        assert!(wrong_ca.to_string().contains("certificate"), "{wrong_ca}");
+
+        let oversized = certificate.repeat(64);
+        let too_large =
+            common(oversized.as_bytes(), ca.as_bytes()).expect_err("oversized renewal chain");
+        assert!(too_large.to_string().contains("DER"), "{too_large}");
+
+        let peer = {
+            let key = rcgen::KeyPair::generate().expect("peer key");
+            let mut params = rcgen::CertificateParams::default();
+            params.subject_alt_names.push(rcgen::SanType::URI(
+                "urn:agent-tunnel:peer:relay-01"
+                    .try_into()
+                    .expect("peer SAN"),
+            ));
+            params.self_signed(&key).expect("peer certificate").pem()
+        };
+        let peer_error = common(peer.as_bytes(), ca.as_bytes()).expect_err("peer role");
+        assert!(
+            peer_error.to_string().contains("certificate"),
+            "{peer_error}"
+        );
+    }
+
+    #[test]
+    fn renewal_records_are_relative_and_strict() {
+        let dir = scratch();
+        let device_id = Uuid::parse_str(DEVICE).expect("device id");
+        let (certificate, ca) = trusted_device_certificate(device_id);
+        write(&dir.0, "renewed.pem", &certificate);
+        let now = Utc::now();
+        let records = write(
+            &dir.0,
+            "renewal.toml",
+            &format!(
+                "[credential]\ntenant = \"{TENANT}\"\ndevice = \"{DEVICE}\"\nowner = \"{USER}\"\n\
+                 previous_credential = \"{}\"\nid = \"{}\"\ncertificate = \"renewed.pem\"\n\
+                 overlap_until = \"{}\"\n",
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                (now + chrono::Duration::hours(1)).to_rfc3339()
+            ),
+        );
+        let plan = plan_add_credential(&records, ca.as_bytes(), now).expect("renewal records");
+        assert_eq!(plan.device_id, device_id);
+        let missing_id = write(
+            &dir.0,
+            "missing-id.toml",
+            &fs::read_to_string(&records)
+                .expect("records")
+                .replace(&format!("id = \"{}\"\n", plan.credential.credential_id), ""),
+        );
+        assert!(
+            plan_add_credential(&missing_id, ca.as_bytes(), now).is_err(),
+            "a renewal must name a stable replacement ID"
+        );
+        let extra = write(
+            &dir.0,
+            "extra.toml",
+            &format!(
+                "{}\n[credential.extra]\nvalue = true\n",
+                fs::read_to_string(&records).expect("records")
+            ),
+        );
+        assert!(plan_add_credential(&extra, ca.as_bytes(), now).is_err());
+
+        let unknown = credential_write_error(
+            &plan,
+            CatalogError::WriteOutcomeUnknown(tunnel_catalog::UnknownWriteCause::ReplyTimeout),
+        );
+        let message = unknown.to_string();
+        assert!(message.contains("outcome unknown"), "{message}");
+        assert!(
+            message.contains(&plan.credential.credential_id.to_string()),
+            "{message}"
+        );
+        assert!(message.contains("reconcile"), "{message}");
+        assert!(message.contains("Do not retry"), "{message}");
     }
 
     #[test]

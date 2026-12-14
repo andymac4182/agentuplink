@@ -1,74 +1,209 @@
 'use strict'
+
 // The utility process: the tunnel client, and nothing else.
 //
-// It talks only to the main process, over `process.parentPort`:
-//
-//   in   { type: 'start', options }   start the client (once)
-//        { type: 'stop' }             stop in order
-//        { type: 'abort' }            stop now, abandoning what is in flight
-//        { type: 'reconnect-now' }    the network may be back
-//   out  { type: 'event', event }     one supervisor event
-//        { type: 'ended', ok, code }  how the client ended; then this exits
-//        { type: 'failed', message }  a message could not be handled
+// The main process owns credentials and sends them over process.parentPort:
+//   in   { type: 'start', options }
+//        { type: 'stop' }
+//        { type: 'abort' }
+//        { type: 'status' }
+//        { type: 'reconnect-now', reason }
+//   out  { type: 'event', event }       safe event fields only
+//        { type: 'status', status }     safe status fields only
+//        { type: 'ended', ok, code }    no human-readable error text
+//        { type: 'failed', code }       no human-readable error text
 
-const { startClient } = require('@agentuplink/client-napi')
+const { errorCode, sanitizeEvent, sanitizeStatus, safeCode } = require('./client-diagnostics')
 
 const port = process.parentPort
 let client = null
+let parentAlive = true
+let ending = false
+let parentLossTimer = null
 
-function start(options) {
-  // `startClient` throws at once, with a `code`, when the options or the
-  // profile are refused (INVALID_CONFIG) or the PEM text is not a usable
-  // credential (CREDENTIAL_ERROR); the message handler below reports it.
-  //
-  // The callback gets every supervisor event.  It must not throw; this one
-  // only forwards.  The client never waits for it.
-  client = startClient(options, (event) => port.postMessage({ type: 'event', event }))
-
-  // `wait()` settles when the client has ended, after its last event:
-  //   resolved  `stop()` was called and the stop was in order;
-  //   rejected  a terminal cause ended it.  Read `error.code`; do not parse
-  //             the message.  The client has already retried everything
-  //             that can be retried, so do not restart it in a loop.
-  //
-  // The explicit `process.exit()` is required: an Electron utility process
-  // does not exit by itself when it has nothing left to do.
-  client.wait().then(
-    () => {
-      port.postMessage({ type: 'ended', ok: true })
-      process.exit(0)
-    },
-    (error) => {
-      port.postMessage({ type: 'ended', ok: false, code: error.code })
-      process.exit(1)
-    },
-  )
+function post(message) {
+  if (!parentAlive || !port || typeof port.postMessage !== 'function') return false
+  try {
+    port.postMessage(message)
+    return true
+  } catch {
+    parentAlive = false
+    return false
+  }
 }
 
-port.on('message', ({ data }) => {
+function exit(code) {
+  if (ending) return
+  ending = true
+  if (parentLossTimer !== null) clearTimeout(parentLossTimer)
+  process.exit(code)
+}
+
+function stopAfterParentLoss() {
+  if (ending) return
+  if (!client) {
+    exit(0)
+    return
+  }
+  try {
+    // The parent is gone, so this is best effort.  Give the native client a
+    // short opportunity to send its graceful departure before ending this
+    // process; termination must not depend on a message delivery succeeding.
+    ignoreRejection(client.stop())
+  } catch {
+    exit(1)
+    return
+  }
+  parentLossTimer = setTimeout(() => exit(1), 2000)
+}
+
+function reportFailed(code) {
+  post({ type: 'failed', code: safeCode(code, 'WORKER_ERROR') })
+}
+
+function start(options) {
+  if (client) {
+    reportFailed('INVALID_COMMAND')
+    return
+  }
+  try {
+    // Load lazily so an unsupported platform or a missing prebuild is
+    // reported through the safe worker protocol instead of an uncaught
+    // module-loader stack trace.
+    const { startClient } = require('@agentuplink/client-napi')
+    // `startClient` validates the profile and PEMs synchronously.  Do not
+    // forward its message: parser diagnostics can contain a profile line or
+    // another secret-bearing value.
+    client = startClient(options, (event) => {
+      post({ type: 'event', event: sanitizeEvent(event) })
+    })
+  } catch (error) {
+    reportFailed(errorCode(error, 'WORKER_ERROR'))
+    exit(1)
+    return
+  }
+
+  Promise.resolve()
+    .then(() => client.wait())
+    .then(
+      () => {
+        post({ type: 'ended', ok: true })
+        exit(0)
+      },
+      (error) => {
+        post({ type: 'ended', ok: false, code: errorCode(error, 'WORKER_ERROR') })
+        exit(1)
+      },
+    )
+}
+
+function status() {
+  if (!client) {
+    post({ type: 'status', status: null })
+    return
+  }
+  try {
+    const value = client.status()
+    post({ type: 'status', status: sanitizeStatus(value) })
+  } catch {
+    reportFailed('STATUS_UNAVAILABLE')
+  }
+}
+
+function handleMessage(data) {
+  if (!data || typeof data !== 'object') {
+    reportFailed('INVALID_COMMAND')
+    return
+  }
   try {
     if (data.type === 'start') {
-      // A client is single-use and this process runs one.  A duplicated
-      // `start` is ignored rather than allowed to disturb the running one.
-      if (!client) start(data.options)
-    } else if (data.type === 'stop') {
-      // Ordered: the relay is told the device is leaving.  Idempotent.
-      // `wait()` above resolves when it is done.
-      if (client) client.stop()
-      else process.exit(0)
-    } else if (data.type === 'abort') {
-      // The ordered stop took too long: give up what it was waiting for (a
-      // connect attempt in flight, a session's drain).  `wait()` then
-      // rejects CANCELLED.  Valid after `stop()`.
-      if (client) client.abort()
-      else process.exit(0)
-    } else if (data.type === 'reconnect-now') {
-      // Ends the wait before the next connect attempt; does nothing in any
-      // other state.
+      start(data.options)
+    } else if (data.type === 'status') {
+      status()
+    } else if (data.type === 'reconnect-now' || data.type === 'reconnect') {
       if (client) client.reconnectNow()
+      post({ type: 'reconnect-now', started: client !== null })
+    } else if (data.type === 'stop') {
+      if (client) ignoreRejection(client.stop())
+      else {
+        post({ type: 'ended', ok: true })
+        exit(0)
+      }
+    } else if (data.type === 'abort') {
+      if (client) ignoreRejection(client.abort())
+      else {
+        post({ type: 'ended', ok: true })
+        exit(0)
+      }
+    } else {
+      reportFailed('INVALID_COMMAND')
     }
   } catch (error) {
-    port.postMessage({ type: 'failed', code: error.code, message: String(error.message) })
-    process.exit(1)
+    reportFailed(errorCode(error, 'WORKER_ERROR'))
+    // A command failure must not leave a native client orphaned.  `abort`
+    // itself can throw if the addon is already ending, so exit is a fallback.
+    if (client) {
+      try {
+        ignoreRejection(client.abort())
+      } catch {
+        exit(1)
+      }
+    } else {
+      exit(1)
+    }
   }
-})
+}
+
+if (!port || typeof port.on !== 'function') {
+  // This file is only a utility-process entry point.  Keep the failure code
+  // stable and do not dereference a missing parent port.
+  process.exit(1)
+} else {
+  port.on('message', (message) => handleMessage(message && message.data))
+  // Electron's MessagePort exposes `close`; the guard keeps this compatible
+  // with the minimal fake used by the node:test suite.
+  try {
+    port.on('close', () => {
+      parentAlive = false
+      stopAfterParentLoss()
+    })
+  } catch {
+    // A port implementation without close notifications is still usable.
+  }
+}
+
+function uncaught(kind) {
+  reportFailed(kind)
+  if (client) {
+    try {
+      ignoreRejection(client.abort())
+    } catch {
+      exit(1)
+    }
+  } else {
+    exit(1)
+  }
+}
+
+process.on('uncaughtException', () => uncaught('UNCAUGHT_EXCEPTION'))
+process.on('unhandledRejection', () => uncaught('UNHANDLED_REJECTION'))
+
+function signal() {
+  if (ending) return
+  if (!client) {
+    exit(0)
+    return
+  }
+  try {
+    ignoreRejection(client.stop())
+  } catch {
+    exit(1)
+  }
+}
+
+process.on('SIGTERM', signal)
+process.on('SIGINT', signal)
+
+function ignoreRejection(promise) {
+  if (promise && typeof promise.catch === 'function') promise.catch(() => {})
+}

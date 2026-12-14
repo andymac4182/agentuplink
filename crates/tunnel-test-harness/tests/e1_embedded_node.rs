@@ -36,7 +36,7 @@
 //!
 //! Requirements: `TEST_REDIS_URL` (a disposable loopback Redis with ACL
 //! administration), Docker, `node`, and built `tunnel-relay`,
-//! `tunnel-authority`, `relay-napi` and `client-napi`.  Every certificate,
+//! `tunnel-authority`, `tunnel-mcp-fixture`, `relay-napi` and `client-napi`.  Every certificate,
 //! key and token is generated for the run.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
@@ -51,7 +51,7 @@ use std::{
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Request, body::Bytes};
+use hyper::{HeaderMap, Request, body::Bytes};
 use hyper_util::rt::TokioIo;
 use rustls::{
     ClientConfig, RootCertStore,
@@ -165,7 +165,7 @@ fn built(name: &str) -> Gate<PathBuf> {
         Ok(path)
     } else {
         fail(format!(
-            "{} is not built: run `cargo build -p tunnel-relay -p tunnel-authority -p relay-napi -p client-napi` first",
+            "{} is not built: run `cargo build -p tunnel-relay -p tunnel-authority -p tunnel-mcp-fixture -p relay-napi -p client-napi` first",
             path.display()
         ))
     }
@@ -239,6 +239,7 @@ struct Deployment {
     /// The case-7 device, held here so a failure keeps what it wrote.
     second_device: Option<ManagedProcess>,
     topology: FixtureTopology,
+    mcp_service: Uuid,
     tls: TlsConnector,
     /// Streams of processes that already ended, for the evidence directory.
     kept: Vec<Kept>,
@@ -549,6 +550,10 @@ impl Deployment {
         self.topology.service_ids[&self.device_fixture(device).id]
     }
 
+    fn mcp_service(&self) -> Uuid {
+        self.mcp_service
+    }
+
     /// One HTTPS request through Envoy.  `instance` pins it to one host.
     async fn request(
         &self,
@@ -558,6 +563,25 @@ impl Deployment {
         instance: Option<usize>,
         body: &[u8],
     ) -> Gate<(u16, Vec<u8>)> {
+        let (status, _headers, body) = self
+            .request_with_headers(method, path, user, instance, &[], body)
+            .await?;
+        Ok((status, body))
+    }
+
+    /// One HTTPS request through Envoy, retaining response headers for
+    /// protocol exchanges whose state is carried in them (MCP discovery and
+    /// the legacy session identifier).  The extra request headers are sent
+    /// exactly as supplied so this gate can exercise the embedded drop policy.
+    async fn request_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        user: Option<&str>,
+        instance: Option<usize>,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Gate<(u16, HeaderMap, Vec<u8>)> {
         let exchange = async {
             let stream = TcpStream::connect(("127.0.0.1", self.lb_port))
                 .await
@@ -583,6 +607,9 @@ impl Deployment {
             if let Some(instance) = instance {
                 request = request.header("x-e1-instance", instance.to_string());
             }
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
             let request = request
                 .body(Full::new(Bytes::copy_from_slice(body)))
                 .map_err(|error| error.to_string())?;
@@ -591,6 +618,7 @@ impl Deployment {
                 .await
                 .map_err(|error| format!("request through Envoy: {error}"))?;
             let status = response.status().as_u16();
+            let headers = response.headers().clone();
             let body = Limited::new(response.into_body(), 1 << 20)
                 .collect()
                 .await
@@ -598,11 +626,199 @@ impl Deployment {
                 .to_bytes()
                 .to_vec();
             connection.abort();
-            Ok((status, body))
+            Ok((status, headers, body))
         };
         timeout(Duration::from_secs(20), exchange)
             .await
             .map_err(|_| format!("{method} {path} through Envoy: deadline"))?
+    }
+
+    /// Exercise the legacy MCP profile through the real Envoy and the Node
+    /// host boundary: public discovery, the host-issued login challenge,
+    /// initialization, a session notification, and one tool call.  The
+    /// request headers include the kinds Envoy and tracing middleware add;
+    /// the configured embedded drop list must remove them before the strict
+    /// MCP header policy runs.
+    async fn mcp_exchange(&self) -> Gate {
+        let route = format!(
+            "{PREFIX}/v1/devices/{}/services/{}/http/mcp",
+            self.device_fixture(0).id,
+            self.mcp_service(),
+        );
+        let metadata_path = format!("/.well-known/oauth-protected-resource{route}");
+        let (status, _headers, body) = self
+            .request_with_headers("GET", &metadata_path, None, None, &[], b"")
+            .await?;
+        require(status == 200, format!("MCP discovery answered {status}"))?;
+        let metadata: Value = serde_json::from_slice(&body)
+            .map_err(|error| format!("MCP discovery document: {error}"))?;
+        require(
+            metadata["resource"] == json!(format!("https://localhost{route}")),
+            format!("MCP discovery named {:?}", metadata["resource"]),
+        )?;
+
+        let json_headers = [
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+        ];
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "clientInfo": {"name": "e1-embedded-node", "version": "1"},
+                "capabilities": {},
+            },
+            "id": 1,
+        })
+        .to_string();
+        let (status, headers, _body) = self
+            .request_with_headers(
+                "POST",
+                &route,
+                None,
+                None,
+                &json_headers,
+                initialize.as_bytes(),
+            )
+            .await?;
+        require(
+            status == 401,
+            format!("anonymous MCP request answered {status}"),
+        )?;
+        let challenge = headers
+            .get("www-authenticate")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        require(
+            challenge
+                == format!(
+                    "Bearer realm=\"agentuplink\", resource_metadata=\"https://localhost/.well-known/oauth-protected-resource{route}\""
+                ),
+            format!("MCP login challenge was {challenge:?}"),
+        )?;
+
+        let origin_headers = [
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+            ("x-stub-user", "alice"),
+            ("origin", "https://example.invalid"),
+        ];
+        let (status, _headers, body) = self
+            .request_with_headers(
+                "POST",
+                &route,
+                None,
+                None,
+                &origin_headers,
+                initialize.as_bytes(),
+            )
+            .await?;
+        let refused_header = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|value| value["error"]["header"].as_str().map(str::to_owned));
+        require(
+            status == 400 && refused_header.as_deref() == Some("origin"),
+            format!("MCP origin policy answered {status} for {refused_header:?}: {body:?}"),
+        )?;
+
+        let mut authenticated_headers = vec![
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+            // Envoy/tracing headers are deliberately present at the host
+            // boundary.  `embedded.drop_request_headers` must remove them.
+            ("x-forwarded-proto", "https"),
+            ("x-request-id", "e1-envoy-request"),
+            ("traceparent", "00-e1-embedded-0000000000000001-01"),
+            ("x-stub-user", "alice"),
+        ];
+        let (status, headers, body) = self
+            .request_with_headers(
+                "POST",
+                &route,
+                None,
+                None,
+                &authenticated_headers,
+                initialize.as_bytes(),
+            )
+            .await?;
+        require(
+            status == 200,
+            format!("authenticated MCP initialize answered {status}: {body:?}"),
+        )?;
+        let session = headers
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .ok_or("MCP initialize did not return a session id")?
+            .to_owned();
+        authenticated_headers.push(("mcp-session-id", session.as_str()));
+        authenticated_headers.push(("mcp-protocol-version", "2025-11-25"));
+
+        let initialized =
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string();
+        let (status, _headers, body) = self
+            .request_with_headers(
+                "POST",
+                &route,
+                None,
+                None,
+                &authenticated_headers,
+                initialized.as_bytes(),
+            )
+            .await?;
+        require(
+            status == 202,
+            format!("MCP initialized notification answered {status}: {body:?}"),
+        )?;
+
+        let list = json!({"jsonrpc": "2.0", "method": "tools/list", "id": 2}).to_string();
+        let (status, _headers, body) = self
+            .request_with_headers(
+                "POST",
+                &route,
+                None,
+                None,
+                &authenticated_headers,
+                list.as_bytes(),
+            )
+            .await?;
+        require(
+            status == 200 && body.windows(b"echo".len()).any(|window| window == b"echo"),
+            format!("MCP tools/list answered {status} without echo: {body:?}"),
+        )?;
+
+        let call = json!({
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {"name": "echo", "arguments": {"message": "e1-envoy-mcp-echo"}},
+            "id": 3,
+        })
+        .to_string();
+        let (status, _headers, body) = self
+            .request_with_headers(
+                "POST",
+                &route,
+                None,
+                None,
+                &authenticated_headers,
+                call.as_bytes(),
+            )
+            .await?;
+        require(
+            status == 200
+                && body
+                    .windows(b"e1-envoy-mcp-echo".len())
+                    .any(|window| window == b"e1-envoy-mcp-echo"),
+            format!("MCP echo answered {status} without the canary: {body:?}"),
+        )?;
+
+        let (status, _headers, body) = self
+            .request_with_headers("DELETE", &route, None, None, &authenticated_headers, b"")
+            .await?;
+        require(
+            status == 204,
+            format!("MCP session close answered {status}: {body:?}"),
+        )
     }
 
     /// One request Envoy balances itself (no pin): the status, and the host
@@ -1257,19 +1473,34 @@ fn became_ready(event: &Value) -> bool {
     event["type"] == json!("ready")
 }
 
-fn device_profile(lb_port: u16, device: &DeviceFixture, service: Uuid) -> String {
+fn device_profile(
+    lb_port: u16,
+    device: &DeviceFixture,
+    service: Uuid,
+    mcp_service: Option<Uuid>,
+    mcp_command: &Path,
+    mcp_workspace: &Path,
+) -> String {
+    let mcp_export = mcp_service.map_or_else(String::new, |mcp_service| {
+        format!(
+            "\n[exports.\"{mcp_service}\"]\ntype = \"http-forward\"\n[exports.\"{mcp_service}\".mcp]\nprofile = \"mcp-2025-11-25\"\n[exports.\"{mcp_service}\".mcp.backend]\nkind = \"stdio\"\ncommand = {mcp_command}\nargs = [\"stdio\"]\nworkspace = {mcp_workspace}\n",
+            mcp_command = toml_path(mcp_command),
+            mcp_workspace = toml_path(mcp_workspace),
+        )
+    });
     format!(
         "device_id = {id}\nrelay_url = {url}\n\
          client_cert = \"unused-device-cert.pem\"\nprivate_key = \"unused-device-key.pem\"\nserver_ca = \"unused-server-ca.pem\"\n\n\
          [connection]\ndevice_auth = \"key-proof\"\n\n\
          [rotation]\ninterval_seconds = {ROTATION_SECONDS}\nhandshake_timeout_seconds = 5\noverlap_seconds = 15\n\n\
          [reconnect]\ninitial_delay_ms = 250\nmax_delay_ms = 2000\n\n\
-         [exports.{service}]\ntype = \"echo\"\ndevice_canary = {canary}\n",
+         [exports.\"{service}\"]\ntype = \"echo\"\ndevice_canary = {canary}\n{mcp_export}",
         id = toml_string(&device.id.to_string()),
         url = toml_string(&format!(
             "wss://localhost:{lb_port}{PREFIX}/v1/tunnel/control"
         )),
         canary = toml_string(CANARY),
+        mcp_export = mcp_export,
     )
 }
 
@@ -1285,6 +1516,7 @@ async fn deploy(
     let text = |error: tunnel_test_harness::HarnessError| error.to_string();
     let authority_binary = built("tunnel-authority")?;
     let relay_binary = relay_binary_path().map_err(text)?;
+    let mcp_fixture_binary = built("tunnel-mcp-fixture")?;
     let relay_addon = addon("relay_napi")?;
     let client_addon = addon("client_napi")?;
     let node = env::var("NODE_BIN").unwrap_or_else(|_| "node".to_owned());
@@ -1422,12 +1654,21 @@ async fn deploy(
     )?;
 
     let topology = FixtureTopology::new(&pki).map_err(text)?;
+    let mut catalog_fixture = topology.catalog_fixture(&oidc).map_err(text)?;
+    let mcp_service = topology
+        .push_http_forward_service_with_profile(
+            &mut catalog_fixture,
+            topology.devices_a[0].id,
+            "mcp-2025-11-25",
+            "MCP fixture",
+        )
+        .map_err(text)?;
     catalog
-        .seed_fixture(&topology.catalog_fixture(&oidc).map_err(text)?)
+        .seed_fixture(&catalog_fixture)
         .await
         .map_err(|error| format!("seed catalog: {error}"))?;
     let consumer = topology.consumers_a.first().ok_or("consumer fixture")?;
-    let users = json!({"alice": {"sub": consumer.name, "tenant_id": consumer.tenant_id, "scope": "echo:invoke"}});
+    let users = json!({"alice": {"sub": consumer.name, "tenant_id": consumer.tenant_id, "scope": "echo:invoke http:invoke"}});
 
     // Unused by an embedded relay, required by the configuration renderer.
     let placeholder = write("unused.pem", b"unused")?;
@@ -1455,6 +1696,10 @@ async fn deploy(
         &client_addon,
     )
     .map_err(|error| error.to_string())?;
+    let mcp_workspace = write("mcp-workspace/.keep", b"")?
+        .parent()
+        .ok_or("MCP workspace directory")?
+        .to_owned();
 
     let mut hosts = Vec::new();
     let mut host_ports = Vec::new();
@@ -1518,10 +1763,12 @@ async fn deploy(
             })
             .collect::<Vec<_>>()
             .join("\n");
+        // Envoy supplies the forwarded/request-id headers, and the explicit
+        // list keeps this fixture's policy stable even if its defaults change.
         let config = write(
             &format!("{}.toml", node_fixture.node_id),
             format!(
-                "{embedded}\n\n[embedded]\nrelay_hostnames = [\"localhost\"]\npath_prefix = \"{PREFIX}\"\n\n[http_forward]\nprofiles = [\"mcp-2026-07-28\"]\n"
+                "{embedded}\n\n[embedded]\nrelay_hostnames = [\"localhost\"]\npath_prefix = \"{PREFIX}\"\ndrop_request_headers = [\"x-forwarded-for\", \"x-forwarded-proto\", \"x-forwarded-port\", \"x-forwarded-host\", \"forwarded\", \"via\", \"x-request-id\", \"traceparent\", \"tracestate\", \"baggage\"]\n\n[http_forward]\nprofiles = [\"mcp-2025-11-25\"]\npublic_url = \"https://localhost\"\n"
             )
             .as_bytes(),
         )?;
@@ -1546,6 +1793,7 @@ async fn deploy(
             .env("JWT_KID", jwt_kid)
             .env("JWT_ISSUER", oidc.issuer.clone())
             .env("JWT_AUDIENCE", oidc.audience.clone())
+            .env("PUBLIC_ORIGIN", "https://localhost")
             .env("STUB_USERS", users.to_string())
             .env("RELAY_LOGS", "1")
             .env(
@@ -1608,7 +1856,15 @@ async fn deploy(
         let service = topology.service_ids[&device.id];
         let profile = write(
             &format!("device-{index}.toml"),
-            device_profile(lb_port, device, service).as_bytes(),
+            device_profile(
+                lb_port,
+                device,
+                service,
+                (index == 0).then_some(mcp_service),
+                &mcp_fixture_binary,
+                &mcp_workspace,
+            )
+            .as_bytes(),
         )?;
         let certificate = write(
             &format!("device-{index}.pem"),
@@ -1654,6 +1910,7 @@ async fn deploy(
         second_device_spec: second,
         second_device: None,
         topology,
+        mcp_service,
         tls,
         kept: Vec::new(),
         pressure: Some(PressureRecord::start()),
@@ -2528,7 +2785,7 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
     let route = format!(
         "/v1/devices/{}/services/{}/http/mcp",
         deployment.device_fixture(0).id,
-        deployment.service(0)
+        deployment.mcp_service()
     );
     for instance in 0..deployment.hosts.len() {
         let (status, body) = deployment
@@ -2566,6 +2823,8 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
         )?;
     }
     eprintln!("e1: case 9 passed (root discovery document served by every host)");
+    deployment.mcp_exchange().await?;
+    eprintln!("e1: MCP discovery, challenge, initialize and echo passed through Envoy");
     let _ = deployment.hosts[settled.0].index;
     let _ = deployment.hosts[settled.0].port;
     let _ = &deployment.pki;

@@ -1,198 +1,264 @@
 'use strict'
+
 // Electron main process of an application that keeps a device connected to
-// the agentuplink relay.
+// the agentuplink relay.  The reusable lifecycle controller lives in
+// client-host.js; this file is the small stock headless application used by
+// the sample gate.
 //
-// The tunnel client does not run here.  It runs in a utility process
-// (tunnel-worker.js): it then cannot stall the UI, and a fault in native
-// code cannot take the application down.  This file owns everything around
-// it: one instance per device, the device's credentials, and getting the
-// client stopped in order before the application quits.
-//
-// The sample opens no window, so it also runs on a machine with no display
-// session to speak of; `createWindow` marks where yours goes.
-//
-// Configuration (see README.md):
-//   AGENTUPLINK_CONFIG_DIR  the directory holding client.toml and the three
-//                           PEM files (default: Electron's userData directory)
+// The tunnel client does not run here.  It runs in tunnel-worker.js, so it
+// cannot stall a UI and a native fault is isolated from the main process.
+// Credentials are read by this trusted process and handed to the worker over
+// its message port.  Renderer code must never receive the private key or the
+// `ClientHost` object.
 
 const fs = require('node:fs')
 const path = require('node:path')
 const { app, utilityProcess, powerMonitor } = require('electron')
 
-// How long an ordered stop may hold up a quit before the worker is killed.
-// The client's own drain is bounded as well (40 s by default); this is how
-// much of it you are willing to make the user wait for.
-const QUIT_STOP_BOUND_MS = 5000
+const { ClientHost, EmbeddedClientHost } = require('./client-host')
+const { errorCode, sanitizeEvent, safeCode } = require('./client-diagnostics')
 
-// One line per event on stdout.  Events carry identifiers, phases, counters
-// and codes only: never payloads or credentials, so they are safe to log.
-const log = (type, fields = {}) => {
+const QUIT_STOP_BOUND_MS = 5000
+const WORKER_KILL_GRACE_MS = 1000
+
+// One line per event on stdout.  Only identifiers, phases, counters and
+// stable codes are emitted.  In particular, `message`, stack traces, profile
+// text and PEM values never cross this logging boundary.
+function log(type, fields = {}) {
+  const safe = safeLogFields(type, fields)
   try {
-    console.log(JSON.stringify({ at: new Date().toISOString(), type, ...fields }))
+    console.log(JSON.stringify({ at: new Date().toISOString(), type, ...safe }))
   } catch {
     // A closed stdout must not become an exception in the main process.
   }
 }
+
+function safeLogFields(type, fields) {
+  if (!fields || typeof fields !== 'object') return {}
+  if (type === 'ready' || type === 'status' || type === 'disconnected' || type === 'backoff' || type === 'reconnecting' || type === 'reconnected' || type === 'children_unreaped' || type === 'renewal_recovered' || type === 'ipc_unavailable' || type === 'stopped') {
+    const event = sanitizeEvent({ type, ...fields })
+    delete event.type
+    return event
+  }
+  const output = {}
+  for (const [key, value] of Object.entries(fields)) {
+    if (key === 'message' || key === 'stack' || key === 'error' || key === 'payload' || key === 'credential' || key === 'privateKey' || key === 'certificatePem' || key === 'serverCaPem') continue
+    if (key === 'code') {
+      if (Number.isInteger(value) && value >= 0) output.code = value
+      else output.code = safeCode(value, 'UNKNOWN')
+    } else if (key === 'ok' || key === 'ordered') {
+      if (typeof value === 'boolean') output[key] = value
+    } else if (key === 'boundMs' || key === 'pid' || key === 'generation' || key === 'exitCode') {
+      if (Number.isInteger(value) && value >= 0) output[key] = value
+    } else if (key === 'command' || key === 'reason' || key === 'signal') {
+      if (typeof value === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(value)) output[key] = value
+    } else if (key === 'sessionId') {
+      if (typeof value === 'string' && /^[A-Za-z0-9._:/+-]{1,160}$/.test(value)) output[key] = value
+    }
+  }
+  return output
+}
+
 process.stdout.on('error', () => {})
 process.stderr.on('error', () => {})
 
-// An uncaught exception in the main process otherwise opens a modal dialog
-// and the application sits behind it.  Decide what yours does; a background
-// agent logs and exits so that whatever supervises it can restart it.
-process.on('uncaughtException', (error) => {
-  log('main_uncaught', { message: String(error && error.message) })
-  app.exit(1)
+// The sample is headless.  A fatal main-process exception must not leave an
+// Electron modal dialog or an orphan utility process behind.  The diagnostic
+// is intentionally code-only.
+let activeHost = null
+let fatalMainError = false
+process.on('uncaughtException', () => {
+  fatalMainError = true
+  log('main_uncaught', { code: 'UNCAUGHT_EXCEPTION' })
+  if (activeHost && (activeHost.hasWorker || activeHost.isReplacing)) {
+    activeHost.close({ reason: 'uncaught-exception', boundMs: 1000 }).finally(() => app.exit(1))
+  } else {
+    app.exit(1)
+  }
 })
 
-// ---------------------------------------------------------------------------
-// One instance per device identity.
-//
-// A second instance would start a second client with the same device
-// certificate.  The relay lets one client own a device, so the newcomer is
-// refused `OWNER_BUSY` (and gives up after 60 s).  The lock is per userData
-// directory.  Take it before anything else.
-// ---------------------------------------------------------------------------
-if (!app.requestSingleInstanceLock()) {
-  // The first instance is told through its `second-instance` event below.
-  app.quit()
-} else {
-  main()
-}
-
-// ---------------------------------------------------------------------------
-// The device's credentials.
-//
-// The sample reads three PEM files.  In a real application the private key
-// does not belong in a plain file: keep it in the operating system's
-// credential store and read it here, in the main process, for example
-//
-//   const { safeStorage } = require('electron')          // after app `ready`
-//   const privateKeyPem = safeStorage.decryptString(fs.readFileSync(sealedKeyPath))
-//
-// (written once, at enrolment, with `safeStorage.encryptString`), or a
-// keychain module of your choice.  The client takes the PEM text itself and
-// never reads the credential paths named in the profile, so nothing has to
-// be written back to disk.
-// ---------------------------------------------------------------------------
 function readClientOptions() {
   const directory = process.env.AGENTUPLINK_CONFIG_DIR || app.getPath('userData')
   const read = (name) => fs.readFileSync(path.join(directory, name), 'utf8')
   return {
-    // Which relay, which device, what it exports: client.example.toml.
     profileToml: read('client.toml'),
-    // The device's certificate chain and its private key.
     certificatePem: read('device-cert.pem'),
     privateKeyPem: read('device-key.pem'),
-    // The CA the relay's public TLS certificate chains to.  The client
-    // trusts this and nothing else: not the system's root store.
     serverCaPem: read('relay-ca.pem'),
   }
 }
 
+function createClientHost(options = {}) {
+  return new ClientHost({
+    workerFactory: options.workerFactory || utilityProcess,
+    workerPath: options.workerPath || path.join(__dirname, 'tunnel-worker.js'),
+    serviceName: options.serviceName || 'agentuplink tunnel',
+    stopBoundMs: options.stopBoundMs === undefined ? QUIT_STOP_BOUND_MS : options.stopBoundMs,
+    killGraceMs: options.killGraceMs === undefined ? WORKER_KILL_GRACE_MS : options.killGraceMs,
+  })
+}
+
 function main() {
-  // No window, so no Dock icon.  Remove this when you add one.
   if (app.dock) app.dock.hide()
-  // Without a window Electron would quit as soon as "all windows are
-  // closed"; a background agent keeps running.
+  // A headless agent remains alive without a BrowserWindow.
   app.on('window-all-closed', () => {})
 
-  let worker = null
-  let workerExited = false
-  let stopRequested = false
-  let stopTimer = null
+  const host = createClientHost()
+  activeHost = host
+  let hostState = host.state
+  let shutdownRequested = false
+  let exitInitiated = false
 
-  // Every path that stops the client comes through here, so the worker is
-  // asked exactly once however many things ask (a quit, a second quit, a
-  // log-out).  A client is single-use; there is nothing to stop twice.
-  const stopInOrder = () => {
-    if (stopRequested || !worker || workerExited) return
-    stopRequested = true
-    log('stop_requested')
-    worker.postMessage({ type: 'stop' })
-    // The bound: if the ordered stop has not finished, tell the client to
-    // abandon it, and a second later end the worker whatever it is doing.
-    // The relay then sees the device vanish and frees it when its lease
-    // runs out (about 30 s) instead of at once.
-    stopTimer = setTimeout(() => {
-      log('stop_bound_exceeded', { boundMs: QUIT_STOP_BOUND_MS })
-      worker.postMessage({ type: 'abort' })
-      stopTimer = setTimeout(() => worker.kill(), 1000)
-    }, QUIT_STOP_BOUND_MS)
+  const finishAfterWorker = (exitCode) => {
+    if (fatalMainError || exitInitiated) return
+    exitInitiated = true
+    // `app.exit` is deliberate here: `before-quit` already ran and would
+    // otherwise re-enter the ordered-stop guard.
+    app.exit(exitCode)
   }
 
-  // Quitting (the menu, Cmd-Q, a log-out, an updater) ends the utility
-  // process with the application, with no ordered stop: the relay would see
-  // the device disappear rather than leave.  So hold the quit, stop the
-  // client, and quit for real when the worker has exited.
+  const requestShutdown = (reason = 'shutdown') => {
+    if (shutdownRequested) return
+    shutdownRequested = true
+    if (!host.hasWorker && !host.isReplacing) {
+      finishAfterWorker(0)
+      return
+    }
+    host
+      .close({ reason })
+      .catch(() => {})
+      .then(() => {
+        // During credential replacement there can be a short interval with
+        // no worker between the old exit and the new spawn.  There is no
+        // worker `exit` event left to finish a quit in that interval.
+        if (!host.hasWorker) finishAfterWorker(0)
+      })
+  }
+
+  // Every normal application quit, including SIGTERM/SIGINT, uses the same
+  // ordered stop.  The controller bounds abort/kill independently of IPC
+  // success, so a closed worker channel cannot hang shutdown.
   app.on('before-quit', (event) => {
-    if (!worker || workerExited) return
+    if (!host.hasWorker && !host.isReplacing) return
     event.preventDefault()
-    stopInOrder()
+    requestShutdown('shutdown')
+  })
+  // Some platform shutdown paths do not deliver `before-quit`; `will-quit`
+  // is the last Electron lifecycle hook available for an orderly departure.
+  app.on('will-quit', (event) => {
+    if (!host.hasWorker && !host.isReplacing) return
+    event.preventDefault()
+    requestShutdown('will-quit')
   })
 
-  // Another launch of the application.  Usually you would focus your window
-  // here.  `--quit` asks the running instance to leave in order, which is
-  // what an updater or an uninstaller wants, and it works on every platform
-  // (Windows has no SIGTERM to send).
+  const signal = (name) => {
+    log('signal_received', { signal: name })
+    requestShutdown(name.toLowerCase())
+  }
+  process.on('SIGTERM', () => signal('SIGTERM'))
+  process.on('SIGINT', () => signal('SIGINT'))
+
+  host.on('state', (state) => {
+    hostState = state
+  })
+  host.on('stop-requested', ({ reason }) => log('stop_requested', { reason }))
+  host.on('stop-bound-exceeded', ({ boundMs }) => log('stop_bound_exceeded', { boundMs }))
+  host.on('worker-kill-requested', () => log('worker_kill_requested'))
+  host.on('spawn', ({ pid }) => log('worker_spawned', { pid }))
+  host.on('event', (event) => {
+    const safe = sanitizeEvent(event)
+    log(safe.type, safe)
+  })
+  host.on('status', () => {
+    // Status replies are consumed by the application API.  A status event
+    // from the native supervisor is logged by the `event` listener above;
+    // this listener intentionally emits no duplicate line.
+  })
+  host.on('ended', (ended) => log('client_ended', ended))
+  host.on('worker-error', ({ code }) => log('worker_error', { code }))
+  host.on('ipc-error', ({ code, command }) => log('ipc_error', { code, command }))
+  host.on('reconnect', () => {})
+  host.on('exit', (result) => {
+    log('worker_exit', { code: result.code, signal: result.signal, ordered: result.ordered })
+    // A credentials replacement is the one expected path where the old
+    // worker exits while the host remains alive.
+    if (hostState === 'replacing') return
+    if (shutdownRequested) {
+      finishAfterWorker(result.ordered ? 0 : 1)
+    } else {
+      finishAfterWorker(result.code === 0 ? 0 : 1)
+    }
+  })
+
+  // A resume can happen during a backoff wait.  `reconnectNow` is harmless in
+  // every other client state and is safe when the worker has already exited.
+  const reconnect = (reason) => {
+    host.reconnectNow(reason)
+  }
+  if (powerMonitor && typeof powerMonitor.on === 'function') {
+    powerMonitor.on('resume', () => reconnect('resume'))
+    powerMonitor.on('shutdown', () => requestShutdown('system-shutdown'))
+  }
+
+  app.whenReady().then(() => {
+    if (shutdownRequested) return
+    let options
+    try {
+      options = readClientOptions()
+    } catch {
+      log('credentials_unavailable', { code: 'CREDENTIALS_UNAVAILABLE' })
+      finishAfterWorker(1)
+      return
+    }
+
+    // Once start has sent the structured-clone message the host drops its
+    // reference.  A real application can call `host.replaceCredentials(next)`
+    // from trusted main-process enrolment code; the old worker is stopped in
+    // order and the new one starts without exiting Electron.
+    if (shutdownRequested) return
+    host.start(options).catch((error) => {
+      log('worker_error', { code: errorCode(error, 'WORKER_ERROR') })
+      if (shutdownRequested) return
+      if (host.hasWorker) {
+        host.close({ reason: 'startup-failed' }).catch(() => {})
+      } else {
+        finishAfterWorker(1)
+      }
+    })
+  })
+
+  return host
+}
+
+// A first launch with `--quit` must not read credentials or start a worker.
+// A second launch is handled by the primary instance's `second-instance`
+// event below; the secondary can exit immediately.
+const quitRequested = process.argv.includes('--quit')
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  app.quit()
+} else if (quitRequested) {
+  log('quit_requested')
+  app.once('ready', () => app.exit(0))
+} else {
+  // `second-instance` is registered before the first app is ready so a fast
+  // updater relaunch cannot be missed.
   app.on('second-instance', (event, argv) => {
-    if (argv.includes('--quit')) {
+    if (Array.isArray(argv) && argv.includes('--quit')) {
       log('quit_requested')
       app.quit()
     }
   })
+  main()
+}
 
-  app.whenReady().then(() => {
-    let options
-    try {
-      options = readClientOptions()
-    } catch (error) {
-      // Not enrolled yet, or the files are unreadable: nothing to connect.
-      log('credentials_unavailable', { code: error.code })
-      app.exit(1)
-      return
-    }
-
-    worker = utilityProcess.fork(path.join(__dirname, 'tunnel-worker.js'), [], {
-      serviceName: 'agentuplink tunnel',
-    })
-    // The credentials go over the message port, in memory: not through the
-    // environment or the command line, where other processes can read them.
-    worker.once('spawn', () => {
-      worker.postMessage({ type: 'start', options })
-      // Drop this process's copy of the key; the worker holds the only one.
-      options = null
-    })
-
-    worker.on('message', (message) => {
-      // `event` is one supervisor event: ready, status, disconnected,
-      // backoff, reconnecting, reconnected, stopped.  This is where a real
-      // application updates its tray icon or tells its renderer.
-      if (message.type === 'event') log(message.event.type, message.event)
-      // `ended` says how the client ended; `code` is set when it was not an
-      // ordered stop.  CREDENTIAL_ERROR means re-enrol, not retry.
-      else if (message.type === 'ended') log('client_ended', { ok: message.ok, code: message.code })
-      else log(`worker_${message.type}`, { code: message.code, message: message.message })
-    })
-
-    // The wait before a reconnect is timed by a clock that, on macOS, does
-    // not advance while the machine sleeps: after a wake most of a long wait
-    // would still be ahead.  Tell the client the network may be back.  It
-    // does nothing unless the client is in that wait.  A renderer's `online`
-    // event, forwarded over IPC, is the other moment to do this.
-    powerMonitor.on('resume', () => {
-      if (worker && !workerExited && !stopRequested) worker.postMessage({ type: 'reconnect-now' })
-    })
-
-    worker.on('exit', (code) => {
-      workerExited = true
-      if (stopTimer) clearTimeout(stopTimer)
-      log('worker_exit', { code })
-      // The worker exits 0 only after an ordered stop.  Anything else is a
-      // terminal cause (see `client_ended`) or a crash: a real application
-      // would show it and offer to re-enrol or retry; the sample exits.
-      app.exit(stopRequested && code === 0 ? 0 : 1)
-    })
-
-    // createWindow()   <- your BrowserWindow, if the application has one.
-  })
+// Existing Electron applications can import the controller and use the same
+// lifecycle API from their trusted main process.  They should not expose the
+// host or `replaceCredentials` to a renderer.
+module.exports = {
+  ClientHost,
+  EmbeddedClientHost,
+  createClientHost,
+  getActiveClientHost: () => activeHost,
+  readClientOptions,
 }

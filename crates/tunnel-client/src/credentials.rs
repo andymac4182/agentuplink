@@ -6,7 +6,6 @@
 //! separately supplied server CA bundle.
 
 use crate::config::{CredentialConfig, RuntimeConfig};
-#[cfg(unix)]
 use rcgen::{CertificateParams, DnType, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
@@ -77,10 +76,11 @@ pub fn create_csr(
 }
 
 /// A fresh local ECDSA key and a PEM CSR for it naming `device/<device_id>`,
-/// as `(key PEM, CSR PEM)`.  Shared by `credentials create` and
-/// `credentials renew` (M0-07), so a renewal request is the same request an
-/// enrolment makes.
-#[cfg(unix)]
+/// as `(key PEM, CSR PEM)`.  Shared by `credentials create`,
+/// `credentials renew` (M0-07), and the in-memory embedding API, so a renewal
+/// request is the same request an enrolment makes.  The cryptographic
+/// generation itself is portable; only the file-writing wrapper above is
+/// Unix-only because it needs owner-only filesystem permissions.
 pub(crate) fn generate_request(device_id: &str) -> Result<(String, String), CredentialError> {
     let key_pair =
         KeyPair::generate().map_err(|error| CredentialError::Provision(error.to_string()))?;
@@ -95,6 +95,19 @@ pub(crate) fn generate_request(device_id: &str) -> Result<(String, String), Cred
         .pem()
         .map_err(|error| CredentialError::Provision(error.to_string()))?;
     Ok((key_pair.serialize_pem(), csr_pem))
+}
+
+/// Generate a device CSR entirely in memory.
+///
+/// This is the embedding-facing form used by native adapters.  A device
+/// credential is issued for a catalog UUID, so validate that identity before
+/// generating any private material.  The returned pair is `(private-key PEM,
+/// CSR PEM)` and is never written, logged, or included in an error.
+pub fn generate_device_csr(device_id: &str) -> Result<(String, String), CredentialError> {
+    if device_id.parse::<uuid::Uuid>().is_err() {
+        return Err(CredentialError::InvalidDeviceId);
+    }
+    generate_request(device_id)
 }
 
 /// Validate and import an externally issued certificate and server trust
@@ -804,6 +817,8 @@ pub enum CredentialError {
     MissingDeviceRole(String),
     /// The profile's `device_id` is not a UUID, which the relay requires.
     DeviceIdNotUuid(String),
+    /// An embedding CSR request supplied an invalid device UUID.
+    InvalidDeviceId,
     /// The certificate's device role SAN names another device than the
     /// profile's `device_id` (compared as UUIDs, as the relay compares them).
     DeviceIdMismatch {
@@ -881,6 +896,7 @@ impl fmt::Display for CredentialError {
                 "the profile's device_id {device_id:?} is not a UUID; the relay accepts \
                  only the catalog device UUID"
             ),
+            Self::InvalidDeviceId => formatter.write_str("device_id must be a UUID"),
             Self::DeviceIdMismatch {
                 certificate,
                 configured,
@@ -937,7 +953,69 @@ impl From<CredentialError> for io::Error {
 mod tests {
     use super::*;
     use crate::config::ExportConfig;
+    use ring::signature::UnparsedPublicKey;
     use tempfile::tempdir;
+    use x509_parser::{
+        certification_request::X509CertificationRequest, pem::parse_x509_pem, prelude::FromDer,
+    };
+
+    #[test]
+    fn in_memory_device_csr_is_signed_matches_key_and_names_device() {
+        let device_id = "11111111-1111-4111-8111-111111111111";
+        let (private_key_pem, csr_pem) =
+            generate_device_csr(device_id).expect("generate in-memory device CSR");
+
+        assert!(private_key_pem.contains("BEGIN PRIVATE KEY"));
+        assert!(csr_pem.contains("BEGIN CERTIFICATE REQUEST"));
+        assert!(!csr_pem.contains("PRIVATE KEY"));
+
+        let key_pair = KeyPair::from_pem(&private_key_pem).expect("parse generated private key");
+        let (_, pem) = parse_x509_pem(csr_pem.as_bytes()).expect("parse CSR PEM");
+        assert_eq!(pem.label, "CERTIFICATE REQUEST");
+        let (_, csr) = X509CertificationRequest::from_der(&pem.contents).expect("parse CSR DER");
+
+        // The generated CSR uses rcgen's default P-256 ECDSA key.  Verify the
+        // PKCS#10 self-signature with the public point carried by the CSR,
+        // rather than merely checking that both PEM blocks parse.
+        UnparsedPublicKey::new(
+            &ring::signature::ECDSA_P256_SHA256_ASN1,
+            csr.certification_request_info
+                .subject_pki
+                .subject_public_key
+                .data
+                .as_ref(),
+        )
+        .verify(
+            csr.certification_request_info.raw,
+            csr.signature_value.data.as_ref(),
+        )
+        .expect("CSR signature verifies");
+
+        assert_eq!(
+            key_pair.public_key_der().as_slice(),
+            csr.certification_request_info.subject_pki.raw
+        );
+        let common_name = csr
+            .certification_request_info
+            .subject
+            .iter_common_name()
+            .next()
+            .expect("CSR common name");
+        assert_eq!(
+            common_name.as_str().expect("common name text"),
+            format!("device/{device_id}")
+        );
+    }
+
+    #[test]
+    fn in_memory_device_csr_rejects_invalid_uuid_without_echoing_input() {
+        let invalid = "not-a-device-id-with-secret-looking-text";
+        let error = generate_device_csr(invalid).expect_err("invalid UUID");
+        assert!(matches!(error, CredentialError::InvalidDeviceId));
+        let message = error.to_string();
+        assert_eq!(message, "device_id must be a UUID");
+        assert!(!message.contains(invalid));
+    }
 
     #[test]
     #[cfg(unix)]

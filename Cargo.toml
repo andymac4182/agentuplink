@@ -143,3 +143,18 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# Xcode strip can leave a misaligned LINKEDIT string pool that both Node and
+# Electron refuse to load. Keep the two loadable libraries intact even on a
+# local debug=0 build. The profiles for standalone binaries are unchanged.
+[profile.dev.package.client-napi]
+strip = "none"
+
+[profile.dev.package.relay-napi]
+strip = "none"
+
+[profile.release.package.client-napi]
+strip = "none"
+
+[profile.release.package.relay-napi]
+strip = "none"

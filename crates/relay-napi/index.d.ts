@@ -17,6 +17,33 @@ export interface StagedPeerKey {
   convergenceHoldSeconds: number
 }
 
+/** Existing identifiers must come from the authenticated operator's records. */
+export interface DeviceCredentialUpdate {
+  tenantId: string
+  ownerUserId: string
+  deviceId: string
+  previousCredentialId: string
+  /** Fresh UUID. Supply and persist it before calling to allow recovery after a crash. */
+  credentialId: string
+  /** Leaf first, signed by the configured device CA. No private keys. */
+  certificatePem: string
+  /** RFC 3339 deadline within 24 hours and within both certificates' validity. */
+  overlapUntil: string
+}
+
+export type DeviceCredentialLookup = Pick<DeviceCredentialUpdate,
+  'tenantId' | 'deviceId' | 'ownerUserId' | 'certificatePem'> & { credentialId: string }
+
+export interface DeviceCredentialReceipt {
+  credentialId: string
+  spkiSha256: string
+  expiresAt: string
+  overlapUntil: string
+}
+
+export type DeviceCredentialErrorCode = 'INVALID_CREDENTIAL' | 'CREDENTIAL_CONFLICT'
+  | 'CREDENTIAL_BUSY' | 'RELAY_STOPPED' | 'CREDENTIAL_OUTCOME_UNKNOWN' | 'CREDENTIAL_UNAVAILABLE'
+
 /** What `EmbeddedRelay.start` rejects with: an `Error` carrying one of these as `code`. */
 export type StartErrorCode =
   /** Cluster membership is not ready. Normal for up to about 20 s after a restart: retry. */
@@ -50,6 +77,8 @@ export interface ForwardOptions {
  * found was built as another version than the package's.
  */
 export class EmbeddedRelay {
+  /** Instances are created by `EmbeddedRelay.start`; direct construction is not supported. */
+  private constructor()
   /**
    * Start from a relay ServeConfig file that has an `[embedded]` table.
    *
@@ -150,6 +179,16 @@ export class EmbeddedRelay {
    * and once the relay is stopping or has stopped.
    */
   metrics(): Promise<string>
+  /**
+   * Register a fresh public key for an existing device and shorten its old
+   * credential's lifetime atomically. Invoke only from a trusted host after
+   * authorizing the operator. Never expose this directly as a public route.
+   * Rejections carry a DeviceCredentialErrorCode as code. On
+   * CREDENTIAL_OUTCOME_UNKNOWN, reconcile error.credentialId before retrying.
+   */
+  addDeviceCredential(input: DeviceCredentialUpdate): Promise<DeviceCredentialReceipt>
+  /** Trusted host lookup. A failed lookup rejects and must never be treated as false. */
+  isDeviceCredentialActive(input: DeviceCredentialLookup): Promise<boolean>
   /**
    * Stage the successor peer identity the configuration names
    * (`cluster.peer_tls_next_cert_chain`, `cluster.peer_tls_next_private_key`):

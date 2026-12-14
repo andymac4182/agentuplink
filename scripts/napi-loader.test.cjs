@@ -188,6 +188,17 @@ for (const [name, supported] of Object.entries(PACKAGES)) {
     for (const target of supported) assert.ok(outcome.message.includes(target), `${target} in: ${outcome.message}`)
   })
 
+  test(`${name}: Windows arm64 is not admitted by the loader`, () => {
+    // The client manifest has broad `win32` and `arm64` fields because npm
+    // cannot express platform/architecture tuples.  The fixed loader list is
+    // authoritative and must still reject the unsupported combination.
+    const { root } = assemble(name, { [prebuild('win32-arm64')]: stub(name, 'unsupported') })
+    const outcome = load(name, root, { env: { FAKE_PLATFORM: 'win32', FAKE_ARCH: 'arm64' } })
+    assert.deepStrictEqual(outcome.loads, [])
+    assert.strictEqual(outcome.code, 'UNSUPPORTED_PLATFORM')
+    assert.match(outcome.message, /win32-arm64/)
+  })
+
   test(`${name}: Linux without glibc is refused before the prebuild is loaded`, () => {
     const { root } = assemble(name, { [prebuild('linux-x64')]: stub(name, 'prebuild') })
     const outcome = load(name, root, { env: { FAKE_PLATFORM: 'linux', FAKE_ARCH: 'x64', FAKE_GLIBC: 'none' } })

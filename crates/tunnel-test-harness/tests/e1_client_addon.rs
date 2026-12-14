@@ -505,6 +505,16 @@ async fn invalid_options_are_refused_as_invalid_config_naming_the_key() {
     run_scenario("validation", Relay::Refusing, 60_000, &[], &[]).await;
 }
 
+/// Malformed and semantically invalid profile TOML crosses the native addon
+/// boundary as `INVALID_CONFIG` without a source value, key, or source-line
+/// rendering.  The safe line/column is useful to a host without exposing
+/// profile-controlled text.
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn profile_errors_are_redacted_with_stable_locations_and_codes() {
+    run_scenario("profile_errors", Relay::Refusing, 60_000, &[], &[]).await;
+}
+
 /// The final `stopped` event is delivered, before `wait()` settles, while a
 /// slow callback has the native queues full.
 #[tokio::test]

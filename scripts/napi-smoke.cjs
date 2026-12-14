@@ -13,6 +13,7 @@
 // Used by .github/workflows/napi.yml; Node built-ins only.
 
 const assert = require('node:assert')
+const crypto = require('node:crypto')
 const fs = require('node:fs')
 const { createRequire } = require('node:module')
 const path = require('node:path')
@@ -22,7 +23,7 @@ const project = createRequire(path.join(process.cwd(), 'napi-smoke.cjs'))
 
 const EXPORTS = {
   'relay-napi': ['EmbeddedRelay', 'initLogging', 'version'],
-  'client-napi': ['EVENT_QUEUE_CAPACITY', 'startClient', 'version'],
+  'client-napi': ['EVENT_QUEUE_CAPACITY', 'createDeviceCsr', 'startClient', 'version'],
 }
 
 const canonical = (file) => {
@@ -38,6 +39,12 @@ async function native(name, loaded) {
     await assert.rejects(loaded.EmbeddedRelay.start(missing), (error) => error instanceof Error && error.message.length > 0)
   } else {
     assert.ok(Number.isInteger(loaded.EVENT_QUEUE_CAPACITY) && loaded.EVENT_QUEUE_CAPACITY > 0)
+    const csr = loaded.createDeviceCsr('11111111-1111-4111-8111-111111111111')
+    assert.strictEqual(typeof csr.privateKeyPem, 'string')
+    assert.strictEqual(typeof csr.csrPem, 'string')
+    assert.match(csr.privateKeyPem, /BEGIN PRIVATE KEY/)
+    assert.match(csr.csrPem, /BEGIN CERTIFICATE REQUEST/)
+    crypto.createPrivateKey(csr.privateKeyPem)
     // Options that pass the JavaScript checks and are refused by the native
     // client: the profile is not a profile.
     const text = { profileToml: 'not = [a profile', certificatePem: 'x', privateKeyPem: 'x', serverCaPem: 'x' }

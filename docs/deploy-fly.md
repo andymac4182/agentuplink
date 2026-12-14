@@ -1211,7 +1211,9 @@ The old namespace's keys stay in Redis; nothing shipped removes them.
 ### 6.5 Certificate expiry and rotation
 
 Section 3.1 issues the relay's server certificate for 90 days and the CAs for
-365. Nothing here renews anything. Read from the code, not measured:
+365. The relay/server/CA rotations below are manual; the device bullet names
+the operator's same-device `add-credential` replacement flow. Read from the
+code, not measured:
 
 - **The relay's server certificate** (`relay-server.pem`) expires on day 91.
   The relay keeps serving it; every new TLS handshake from a device or a
@@ -1237,18 +1239,31 @@ Section 3.1 issues the relay's server certificate for 90 days and the CAs for
   every device (`credentials import --server-ca`).
 - **The device certificate** carries the validity your issuer gave it, and
   `provision-catalog` copies that window into the credential record. After it
-  expires the relay refuses the device. Renewing the certificate of the
-  *same* device is not implemented (M6-C56). A new key and certificate can be
-  registered as a **new device**, with a new device UUID, by `tunnel-relay
-  add-device` (with `add-service` and `set-grant` for its export and grant)
-  on the running relay, and the old device revoked with `revoke-device`
-  ([operator.md section 2.5](operator.md), M6-C31). The device profile's
-  `device_id` and export names change to the new UUIDs; the namespace is
-  kept. On Fly, each of those commands runs in a one-off machine exactly as
-  section 6.6 shows (its "Revocation" part has `revoke-device`). The relay
-  entrypoint accepts them from the commit that adds section 6.6 on (M6-C91);
-  an image built before that, including `main-af23c2f`, refuses them with
-  `unknown command`.
+  expires the relay refuses the device. For a current same-device replacement
+  (M6-C56), issue a fresh key and certificate with the existing device UUID,
+  reconcile the tenant/device/owner/predecessor and service/grant inventory,
+  and write a `[credential]` document with `tenant`, `device`, `owner`,
+  `previous_credential`, `id`, `certificate` and `overlap_until`.
+  Run `tunnel-relay add-credential --config PATH --records PATH --dry-run` in
+  a Fly one-off first, then the live command before the predecessor expires.
+  The overlap must end in the future, within 24 hours and no later than the
+  predecessor’s catalog expiry. The new certificate must extend that expiry. The dry run validates the configured device CA, client usage
+  and device SAN; the atomic write revalidates the active owner/device,
+  predecessor, active incarnation, duplicate ID/SPKI and existing overlap,
+  then shortens the predecessor and leaves services/grants unchanged. Stop
+  and start the device with the renewed pair after the write and verify a fresh
+  session and owner epoch. An active lost credential can be replaced using its
+  recorded predecessor ID; an expired or revoked predecessor requires the
+  new-device fallback: a new device UUID with `add-device`, `add-service` and
+  `set-grant`, followed by explicit inventory reconciliation and caller
+  migration. For an embedded relay, see [PEM credentials and where they come
+  from](../docs/embedding-guide.md#63-pem-credentials-and-where-they-come-from).
+  The namespace is kept in either path. On Fly, each command runs in a
+  one-off machine exactly as section 6.6 shows. The relay entrypoint accepts
+  these commands from the commit that adds section 6.6 on (M6-C91); an image
+  built before that, including `main-af23c2f`, refuses them with `unknown
+  command`. Use an image containing M6-C56 for same-device replacement; the
+  historical M6-C91 Fly proof did not exercise `add-credential`.
 
 #### 6.5.1 Rotating every credential at once
 
@@ -1262,9 +1277,15 @@ unavailable for about two minutes and ten seconds**, from step 2 to step 6.
 **Replacing the device CA cuts off every enrolled device at once.** From the
 moment the relay serves the new `AT_DEVICE_CLIENT_CA_B64` (step 6), it refuses
 the TLS handshake of every device whose certificate the old device CA signed:
-`connect` exits `3` with `CREDENTIAL_ERROR` "unknown CA". Renewing a device in
-place is not implemented (M6-C56), so **each enrolled device has to be enrolled
-again** with a new device UUID. For each device, that means:
+`connect` exits `3` with `CREDENTIAL_ERROR` "unknown CA". The following is the
+historical 2026-09-25 procedure, when M6-C56's same-device command was not yet
+available, so **each enrolled device was enrolled again** with a new device
+UUID. It remains the fallback when a predecessor is revoked, expired or cannot
+be reconciled. For a current device whose predecessor catalog credential is
+still active, publish a fresh certificate with `add-credential` after the new
+CA is serving; the old TLS certificate is not expected to work during this CA
+cutover even while its catalog overlap remains. For the historical run and the
+fallback path, each device means:
 - on the device: a new key and certificate request (`credentials create` in a
   new profile), then importing the certificate and the new `relay-ca.pem`, and
   restarting `connect` with the new profile;
@@ -1358,10 +1379,10 @@ each after its dry run, each `exit_code=0`, with `oneoff` below. The route is al
 ran in a one-off container of the relay image through its entrypoint, with its
 records copied in, and the new tester's echo succeeded.
 
-The seven catalog commands of [operator.md section 2.5](operator.md) (`add-user`,
-`add-device`, `add-service`, `set-grant`, `revoke-grant`, `revoke-device`,
-`revoke-credential`) change the namespace **while the relay serves**, with no
-restart and no redeploy. On Fly each one runs like section 6.2's steps: in a
+The day-2 catalog commands of [operator.md section 2.5](operator.md)
+(`add-user`, `add-device`, `add-credential`, `add-service`, `set-grant`,
+`revoke-grant`, `revoke-device`, `revoke-credential`) change the namespace
+**while the relay serves**, with no restart and no redeploy. On Fly each one runs like section 6.2's steps: in a
 one-off machine of the relay app, which gets the app's secrets, reaches Redis
 over the private network, has no services, and is destroyed afterwards. The
 entrypoint writes the same secret files and the same configuration as `serve`,
@@ -1369,6 +1390,21 @@ then runs `tunnel-relay COMMAND --config <that configuration> ARGS...`, passing
 each argument after `--` unchanged. Do not pass `--config`; the entrypoint
 refuses it. Records files and certificates reach the machine with
 `--file-local`, as in section 6.2. The records are not secret.
+
+**Same-device replacement on Fly.** Keep the serving relay up while the
+successor is staged. Reconcile the current tenant, device, owner membership,
+predecessor credential ID, services and grants, copy a `[credential]` document
+and its leaf-first certificate into the one-off machine, and run
+`add-credential --records /tmp/provision/credential.toml --dry-run` through
+`oneoff` before the live command. `overlap_until` is an absolute future time
+no more than 24 hours ahead and no later than the new certificate expiry; the
+new expiry must extend the predecessor's catalog expiry. The write is atomic
+and leaves existing grants/services intact. After it succeeds, stop/start the
+device with the successor profile and verify its new session and owner epoch;
+the predecessor remains usable only through the explicit overlap. A lost key
+can use its still-active predecessor ID, but an expired or revoked predecessor
+requires the new-device path in the onboarding procedure, with retained
+inventory reconciled before `add-device`, `add-service` and `set-grant`.
 
 **Why a one-off machine and not `fly ssh console`.** The one-off machine is
 the path section 6.2 already uses on Fly, runs as the image's `relay` user, and
@@ -1539,8 +1575,11 @@ fly machine list -a agentuplink-relay
 
 Each prints what it revoked. A revoked device or credential cannot be
 reactivated, and a revoked device's UUID cannot be added again: give a
-replacement a new UUID. Changing or deactivating a user is not supported in
-this alpha ([operator.md section 2.5](operator.md)); to cut a tester off, revoke
+replacement a new UUID. A lost credential that is still active can be
+replaced with `add-credential` using its recorded `previous_credential` ID;
+once revoked or expired, use that new-device path after reconciling the
+operator inventory. Changing or deactivating a user is not supported in this
+alpha ([operator.md section 2.5](operator.md)); to cut a tester off, revoke
 their grants or their devices.
 
 ### 6.7 Teardown
@@ -1618,7 +1657,7 @@ one-off container, with `serve` running:
 | Check | Result |
 | --- | --- |
 | An unknown command; `add-user ... --config X`; `add-user ... --config=X` | all refused by the entrypoint, exit `1` (the `--config=X` form from the `c2169ec` run below) |
-| All seven catalog commands with `--dry-run` | exit `0`, each `This dry run contacted no Redis authority and wrote nothing.` |
+| The seven catalog commands present in this historical M6-C91 run, each with `--dry-run` | exit `0`, each `This dry run contacted no Redis authority and wrote nothing.`; current same-device replacement uses `add-credential` as described above |
 | `add-user`, with a records path holding a space, `$(...)`, a backquote and a quote | exit `0`, so `tunnel-relay` read exactly that path, unexpanded; the same again exit `1`, `catalog conflict: user already exists` |
 | `add-device` (certificate from the proof's device CA), `add-service`, `set-grant` | exit `0` each; the grant `revision=1` |
 | The new tester's echo through the new device | HTTP 200, body = canary + payload, no relay restart |

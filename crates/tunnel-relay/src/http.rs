@@ -1019,11 +1019,15 @@ fn device_routes(
             peer_admits_public_work(Some(&peer))
         }));
     }
+    let steady_device_capacity = limits.max_devices.saturating_mul(2);
+    let admission = Arc::new(Semaphore::new(steady_device_capacity));
+    let device_key_proof = device_key_proof
+        .map(|config| device_proof::DeviceKeyProof::new(config, steady_device_capacity));
     let state = HttpState {
         handle,
         catalog,
         oidc: None,
-        admission: Arc::new(Semaphore::new(limits.max_devices.saturating_mul(2))),
+        admission,
         // Device sockets authenticate with their own mTLS identity and are
         // already bounded per device by the actor; the consumer-side per-owner
         // bound is carried here only so both routers share one state type.
@@ -1037,7 +1041,7 @@ fn device_routes(
         peer_admission_barrier: None,
         control_attach_barrier,
         http_forward: None,
-        device_key_proof: device_key_proof.map(device_proof::DeviceKeyProof::new),
+        device_key_proof,
     };
     Router::new()
         .route("/v1/tunnel/control", get(control))
@@ -2087,8 +2091,16 @@ struct RemoteConsumerEnd {
     /// Whether the request pump already ran to completion inside the loop;
     /// otherwise it is stopped and awaited after it.
     forwarder_finished: bool,
-    /// The owner's coded close for an OPEN its connector refused.
-    close: Option<CloseFrame>,
+    close: RemoteConsumerClose,
+}
+
+/// A cancelled WebSocket send may have queued a partial response. In that
+/// case dropping the socket is the only way to avoid flushing data after
+/// authorization expires. Otherwise a payload-free close is safe on expiry.
+#[derive(Debug, PartialEq)]
+enum RemoteConsumerClose {
+    Send(Option<CloseFrame>),
+    Drop,
 }
 
 /// The phase of the forwarded consumer loop.  Each live phase is one shape of
@@ -2411,7 +2423,13 @@ async fn handle_remote_consumer_stream(
     fn ended<S>() -> RemoteConsumerStep<S> {
         RemoteConsumerStep::End(RemoteConsumerEnd {
             forwarder_finished: false,
-            close: None,
+            close: RemoteConsumerClose::Send(None),
+        })
+    }
+    fn interrupted_write<S>() -> RemoteConsumerStep<S> {
+        RemoteConsumerStep::End(RemoteConsumerEnd {
+            forwarder_finished: false,
+            close: RemoteConsumerClose::Drop,
         })
     }
     let mut phase = RemoteConsumerPhase::Reading {
@@ -2494,7 +2512,7 @@ async fn handle_remote_consumer_stream(
                 }
                 RemoteConsumerStep::End(RemoteConsumerEnd {
                     forwarder_finished: true,
-                    close: None,
+                    close: RemoteConsumerClose::Send(None),
                 })
             }
             RemoteConsumerEvent::Inbound(inbound) => match inbound {
@@ -2518,7 +2536,7 @@ async fn handle_remote_consumer_stream(
                     {
                         RemoteConsumerStep::Continue
                     } else {
-                        ended()
+                        interrupted_write()
                     }
                 }
                 Some(Ok(Message::Pong(_))) => RemoteConsumerStep::Continue,
@@ -2552,14 +2570,14 @@ async fn handle_remote_consumer_stream(
                                 phase = "consumer_public_response_send",
                                 "consumer response forwarding failed"
                             );
-                            ended()
+                            interrupted_write()
                         }
                     }
                     // The owner's coded close for an OPEN its connector
                     // refused (task row M6-C213).
                     PeerRecordKind::Close => RemoteConsumerStep::End(RemoteConsumerEnd {
                         forwarder_finished: false,
-                        close: forwarded_refusal_close(record.body()),
+                        close: RemoteConsumerClose::Send(forwarded_refusal_close(record.body())),
                     }),
                     _ => ended(),
                 },
@@ -2607,7 +2625,7 @@ async fn handle_remote_consumer_stream(
                 );
                 RemoteConsumerPhase::Closing(RemoteConsumerEnd {
                     forwarder_finished: false,
-                    close: None,
+                    close: RemoteConsumerClose::Send(None),
                 })
             }
         };
@@ -2621,7 +2639,17 @@ async fn handle_remote_consumer_stream(
         let _ = forwarder.await;
     }
     recv.cancel();
-    let _ = send_socket_until(&mut socket, Message::Close(end.close), consumer_deadline).await;
+    if let RemoteConsumerClose::Send(frame) = end.close {
+        // At ordinary expiry, the authorization timer would suppress the
+        // close itself. Tear down the peer first and give only the empty
+        // control frame the same physical bound as an owner-local close.
+        if let Some(frame) = frame {
+            let _ = send_socket_until(&mut socket, Message::Close(Some(frame)), consumer_deadline)
+                .await;
+        } else {
+            let _ = send_socket(&mut socket, Message::Close(None)).await;
+        }
+    }
 }
 
 async fn service_and_grant(
@@ -2969,12 +2997,7 @@ async fn control(
         .max_write_buffer_size(MAX_CONTROL_BYTES * 2)
         .on_upgrade(move |mut socket| async move {
             let Some((identity, _permit)) = admission
-                .authenticate(
-                    &mut socket,
-                    DeviceProofRole::Control,
-                    None,
-                    &state.admission,
-                )
+                .authenticate(&mut socket, DeviceProofRole::Control, None)
                 .await
             else {
                 return;
@@ -3051,12 +3074,7 @@ async fn data(
             // The ticket the upgrade carried is part of a key proof's signed
             // bytes, so a proof cannot be moved to another ticket.
             let Some((identity, _permit)) = admission
-                .authenticate(
-                    &mut socket,
-                    DeviceProofRole::Data,
-                    Some(&ticket),
-                    &state.admission,
-                )
+                .authenticate(&mut socket, DeviceProofRole::Data, Some(&ticket))
                 .await
             else {
                 return;
@@ -3118,22 +3136,21 @@ impl DeviceSocketAdmission {
     }
 
     /// The socket's identity and its device socket permit, after the key
-    /// proof where one is owed.  `None`: the socket was answered with its
-    /// typed close and the caller drops it; no permit is held.
+    /// proof where one is owed.  Key-proof sockets use their own aggregate
+    /// pool: data may consume its bounded overlap headroom, while controls
+    /// stop at the steady ceiling and leave that headroom available.  The
+    /// mTLS path retains the base pool and its pre-upgrade behavior. `None`:
+    /// the socket was answered with its typed close and the caller drops it;
+    /// no permit is held.
     async fn authenticate(
         self,
         socket: &mut WebSocket,
         role: DeviceProofRole,
         attachment_ticket: Option<&str>,
-        admission: &Arc<Semaphore>,
     ) -> Option<(TlsIdentity, tokio::sync::OwnedSemaphorePermit)> {
         match self {
             Self::Tls(identity, permit) => Some((identity, permit)),
-            Self::KeyProof(pending) => {
-                pending
-                    .prove(socket, role, attachment_ticket, admission)
-                    .await
-            }
+            Self::KeyProof(pending) => pending.prove(socket, role, attachment_ticket).await,
         }
     }
 }
@@ -6721,7 +6738,7 @@ mod tests {
         type Step = RemoteConsumerStep<&'static str>;
         let end = || RemoteConsumerEnd {
             forwarder_finished: true,
-            close: None,
+            close: super::RemoteConsumerClose::Send(None),
         };
         assert_eq!(Remote.flipped(), Local);
         assert_eq!(Local.flipped(), Remote);
@@ -6780,6 +6797,22 @@ mod tests {
             assert_eq!(
                 holding().on_step(Step::End(end())),
                 Ok((RemoteConsumerPhase::Closing(end()), None))
+            );
+        }
+        let interrupted = || RemoteConsumerEnd {
+            forwarder_finished: false,
+            close: super::RemoteConsumerClose::Drop,
+        };
+        for phase in [
+            RemoteConsumerPhase::Reading { turn: Local },
+            RemoteConsumerPhase::Holding {
+                turn: Remote,
+                frame: vec![1],
+            },
+        ] {
+            assert_eq!(
+                phase.on_step(Step::End(interrupted())),
+                Ok((RemoteConsumerPhase::Closing(interrupted()), None))
             );
         }
         let closing = || RemoteConsumerPhase::Closing(end());

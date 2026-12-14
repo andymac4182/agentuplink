@@ -152,7 +152,11 @@ The relay is not changed. Your server authenticates the user however it already 
 - the public key goes in the JWKS file `oidc_jwks_path` names on every instance; the private key stays in your server;
 - never forward the user's own cookie or bearer token to the relay.
 
-`crates/tunnel-test-harness/tests/e1_embedded_node/host.js` is a complete small example.
+The [Node sample](../examples/node-server/README.md#consumer-login-and-refresh) provides a login callback for HTTP and upgrades, a signer that caps expiry at the verified login deadline, and a separate public metadata route. The host refreshes its own login and issues a new relay token on each admission. An open socket keeps its original deadline. Reconnect for a fresh admission and reconcile ambiguous operations before retrying.
+
+### Device credential renewal
+
+Use the [same-device renewal procedure](embedding-guide.md#63-pem-credentials-and-where-they-come-from) while the predecessor is still active. Keep the new private key on the device. Only a trusted server operation can call `relay.addDeviceCredential`. Resolve the tenant, device, owner and existing credential from authenticated inventory, require a newly issued certificate and choose a short overlap. Give the operation a stable fresh credential ID. On an unknown outcome, check `relay.isDeviceCredentialActive` against that same ID, owner, device and certificate before switching. The catalog keeps the device and grants, bounds the old credential and requires a new session with the new key. Never put the operation or the signing CA behind an unauthenticated route.
 
 ## Client: Electron
 

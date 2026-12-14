@@ -18,44 +18,42 @@
 //   CONSUMER_JWT_ISSUER    must equal `oidc_issuer` in the relay's TOML
 //   CONSUMER_JWT_AUDIENCE  must be one of `oidc_audience` in the relay's TOML
 //   DEMO_USERS             JSON for the stub login below
+//   CONSUMER_AUTH_CHALLENGE trusted complete WWW-Authenticate value (optional)
+//   CONSUMER_AUTH_PUBLIC_ORIGIN trusted HTTPS origin for metadata challenges
+//   CONSUMER_AUTH_TIMEOUT_MS host authentication budget (default 5000)
+//   ACP_HTTP2_PORT         optional clear-text HTTP/2 listener for ACP
+//   ACP_HTTP2_HOST         bind host for the optional HTTP/2 listener
+//   RELAY_START_TIMEOUT_MS bounded startup deadline (default 90000)
+//   RELAY_START_RETRY_MS   membership retry delay (default 2000)
+//   RELAY_SHUTDOWN_GRACE_MS bounded shutdown grace (default 15000)
 //   RELAY_LOGS=1           print the relay's own log (JSON lines, on stderr,
 //                          filtered by RUST_LOG)
 
-const crypto = require('node:crypto')
-const fs = require('node:fs')
 const http = require('node:http')
+const http2 = require('node:http2')
 const { EmbeddedRelay, initLogging } = require('@agentuplink/relay-napi')
+const { createConsumerAuthFromEnv } = require('./consumer-auth')
+const {
+  DEFAULT_AUTH_TIMEOUT_MS,
+  DEFAULT_SHUTDOWN_GRACE_MS,
+  DEFAULT_START_RETRY_MS,
+  DEFAULT_START_TIMEOUT_MS,
+  assertRelayMount,
+  createHostDispatcher,
+  listen,
+  normalizePublicOrigin,
+  pathOf,
+  safeErrorFields,
+  shutdownHost,
+  startRelayWithRetry,
+} = require('./host')
 
-// Where the relay is mounted is written once, in `[embedded].path_prefix` of
-// the relay's TOML.  The running relay says it back (`relay.pathPrefix`,
-// here '/tunnel'), and the one path family outside the prefix that is also
-// its own (`relay.wellKnownPath`), so neither is repeated in this file.
-//
-// Under the prefix, two paths are the device sockets.  A device
-// authenticates itself to the relay (it proves its private key in the
-// protocol), so these are passed through without this server's login.
-// Everything else under the prefix is a consumer call and goes through the
-// login.
-const isDeviceSocket = (route) =>
-  route === `${relay.pathPrefix}/v1/tunnel/control` || route === `${relay.pathPrefix}/v1/tunnel/data`
-// Plain requests and upgrades under the prefix are the relay's.
-const isTunnel = (route) => route === relay.pathPrefix || route.startsWith(`${relay.pathPrefix}/`)
-// RFC 9728 fixes where the metadata of a protected resource lives: at the
-// origin root, outside the prefix.  Needed only if you serve MCP through the
-// tunnel; it is public by definition, so it gets no login and no token.
-const isWellKnown = (route) => route.startsWith(`${relay.wellKnownPath}/`)
-
-const required = (name) => {
-  const value = process.env[name]
-  if (!value) throw new Error(`${name} is required`)
-  return value
-}
 const log = (event, fields = {}) => console.log(JSON.stringify({ at: new Date().toISOString(), event, ...fields }))
 
 // ---------------------------------------------------------------------------
-// Your login.  Replace this with whatever your server already does (a
-// session cookie, your own bearer token, ...).  It returns what the tunnel
-// needs to know about the user, or null.
+// Your login.  Replace the provider in `createConsumerAuthFromEnv` with your
+// own verifier in a real host.  The sample's DEMO_USERS path is deliberately
+// explicit and is never used as a fallback when a provider is supplied.
 //
 //   sub        the user's name as the relay's catalog knows it
 //   tenant_id  the tenant that user belongs to in the catalog
@@ -64,55 +62,18 @@ const log = (event, fields = {}) => console.log(JSON.stringify({ at: new Date().
 //
 // The stub trusts an `x-demo-user` header.  Never ship that.
 // ---------------------------------------------------------------------------
-const demoUsers = JSON.parse(process.env.DEMO_USERS || '{}')
+let consumerAuth = null
 function authenticate(req) {
-  const name = req.headers['x-demo-user']
-  return typeof name === 'string' && Object.hasOwn(demoUsers, name) ? demoUsers[name] : null
+  return consumerAuth ? consumerAuth.forRequest(req) : null
 }
 
 // ---------------------------------------------------------------------------
-// The relay's consumer token.  The relay does not know your login.  It
-// accepts one thing from a consumer: an RS256 JWT whose issuer, audience and
-// signing key match its own configuration (`oidc_issuer`, `oidc_audience`,
-// and the public key in the file `oidc_jwks_path` names).  So after your
-// login has accepted the caller, mint that token here, for this one request.
-//
-// It lives 60 seconds: it only has to survive the hop from this function to
-// the relay in the same process, and a short life means a token that leaks
-// into a log is useless almost at once.
+// ConsumerAuth returns a request-bound result.  The dispatcher hands only its
+// relay options to the native bridge, replacing all caller credential headers
+// while leaving the IncomingMessage itself untouched.
 // ---------------------------------------------------------------------------
-const jwtKey = crypto.createPrivateKey(fs.readFileSync(required('CONSUMER_JWT_KEY')))
-const base64url = (value) => Buffer.from(value).toString('base64url')
-function mintConsumerToken(user) {
-  const now = Math.floor(Date.now() / 1000)
-  const header = base64url(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: required('CONSUMER_JWT_KID') }))
-  const claims = base64url(
-    JSON.stringify({
-      iss: required('CONSUMER_JWT_ISSUER'),
-      aud: required('CONSUMER_JWT_AUDIENCE'),
-      sub: user.sub,
-      tenant_id: user.tenant_id,
-      scope: user.scope,
-      iat: now,
-      exp: now + 60,
-    }),
-  )
-  const signature = crypto.sign('RSA-SHA256', Buffer.from(`${header}.${claims}`), jwtKey)
-  return `${header}.${claims}.${base64url(signature)}`
-}
-
-// Swap the caller's credentials for the relay's token.
-//
-// The handlers take the change as an argument and apply it to the headers
-// the relay is given; `req` itself is left alone.  (Editing `req.headers`
-// would do nothing: the relay is given the raw header list.)  The caller's
-// own `authorization` and `cookie` are removed: they are your server's
-// business and must never travel on to the relay or to a device.  Setting a
-// header replaces whatever the caller sent under that name, in any case.
-const asConsumer = (user) => ({
-  headers: { authorization: `Bearer ${mintConsumerToken(user)}` },
-  removeHeaders: ['cookie', 'x-demo-user'],
-})
+const relayOptions = (authenticated) => authenticated && authenticated.options
+let readyHook = null
 
 // ---------------------------------------------------------------------------
 // The relay's lifecycle, as this server sees it.
@@ -127,36 +88,25 @@ let relay = null
 let state = 'starting'
 let exiting = false
 
-// Start the relay, retrying while cluster membership is not ready.
-//
-// A relay that restarts must not act on membership older than what it had
-// already accepted, so it refuses to start until the membership authority
-// has published its next round (about every 20 s).  That refusal is normal
-// after every restart and deploy, and `start` rejects it with the code
-// MEMBERSHIP_NOT_READY.  Any other code (CONFIG_ERROR, CATALOG_UNAVAILABLE,
-// START_FAILED) is a fault that retrying at once will not fix, so it is
-// thrown.  Resolves with null if the process was asked to stop before the
-// relay started.
+// Start the relay, retrying while cluster membership is not ready.  The
+// helper bounds the retry window and logs only the typed/safe category; the
+// native error message can contain deployment details that do not belong in
+// the sample's public logs.
 async function startRelay(configPath) {
-  while (!exiting) {
-    try {
-      return await EmbeddedRelay.start(configPath)
-    } catch (error) {
-      if (error.code !== 'MEMBERSHIP_NOT_READY') throw error
-      log('relay_waiting_for_membership')
-      await new Promise((resolve) => setTimeout(resolve, 2000))
-    }
-  }
-  return null
+  return startRelayWithRetry({
+    start: EmbeddedRelay.start,
+    configPath,
+    retryable: (error) => {
+      if (error.code !== 'MEMBERSHIP_NOT_READY') return false
+      return true
+    },
+    shouldStop: () => exiting,
+    deadlineMs: Number(process.env.RELAY_START_TIMEOUT_MS || DEFAULT_START_TIMEOUT_MS),
+    retryMs: Number(process.env.RELAY_START_RETRY_MS || DEFAULT_START_RETRY_MS),
+    log,
+  })
 }
 let starting = Promise.resolve(null)
-
-const unavailable = (res) => {
-  // What the relay itself answers while it is stopping; a client retries.
-  res.writeHead(503, { 'content-type': 'text/plain', 'retry-after': '1' })
-  res.end('the tunnel is not available on this instance\n')
-}
-const pathOf = (req) => req.url.split('?')[0]
 
 // What /readyz reports: this server's own state, then the relay's.
 // `relay.ready()` is what the relay's own `<prefix>/readyz` answers (cluster
@@ -168,7 +118,7 @@ async function readiness() {
   return (await relay.ready()) ? 'ready' : 'unready'
 }
 
-const server = http.createServer((req, res) => {
+const applicationRequest = (req, res) => {
   const route = pathOf(req)
 
   // Liveness: this process is running.  It says nothing about the relay, so
@@ -192,30 +142,6 @@ const server = http.createServer((req, res) => {
     return
   }
 
-  // The tunnel.  These routes come before anything that reads a request
-  // body: the relay streams the body from `req`, and a body parser that
-  // already consumed it would leave the relay an empty one.  Until the relay
-  // has started nothing is known to be its path, and the instance is not
-  // ready, so the load balancer sends it no tunnel traffic.
-  if (relay !== null && isWellKnown(route)) {
-    if (state !== 'ready') return unavailable(res)
-    relay.handleRequest(req, res)
-    return
-  }
-  if (relay !== null && isTunnel(route)) {
-    if (state !== 'ready') return unavailable(res)
-    const user = authenticate(req)
-    if (!user) {
-      res.writeHead(401, { 'content-type': 'text/plain' })
-      res.end('log in first\n')
-      return
-    }
-    // The promise settles when the exchange is over and never rejects for
-    // anything a client sent, so there is nothing to catch or await.
-    relay.handleRequest(req, res, asConsumer(user))
-    return
-  }
-
   // Your own routes.
   if (route === '/') {
     res.writeHead(200, { 'content-type': 'text/plain' })
@@ -224,23 +150,37 @@ const server = http.createServer((req, res) => {
   }
   res.writeHead(404, { 'content-type': 'text/plain' })
   res.end('not found\n')
+}
+
+// The dispatcher is shared with the Express sample.  It routes the relay's
+// public metadata and probe paths without host login, awaits host login for
+// consumer requests (including upgrades), and leaves unrelated application
+// routes to this server.
+const dispatcher = createHostDispatcher({
+  getRelay: () => relay,
+  getState: () => state,
+  authenticate,
+  consumerOptions: relayOptions,
+  applicationRequest,
+  authTimeoutMs: Number(process.env.CONSUMER_AUTH_TIMEOUT_MS || DEFAULT_AUTH_TIMEOUT_MS),
+  challenge: process.env.CONSUMER_AUTH_CHALLENGE,
+  publicOrigin: process.env.CONSUMER_AUTH_PUBLIC_ORIGIN,
+  log,
 })
+
+const server = http.createServer((req, res) => dispatcher.handleRequest(req, res))
 
 // WebSocket upgrades never reach the request handler above: Node emits
 // `upgrade` instead, with the raw socket.
-const refuse = (socket, status) => socket.end(`HTTP/1.1 ${status}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`)
-server.on('upgrade', (req, socket, head) => {
-  const route = pathOf(req)
-  // This server has no WebSockets of its own.
-  if (relay === null) return refuse(socket, '503 Service Unavailable')
-  if (!isTunnel(route) || route === relay.pathPrefix) return refuse(socket, '404 Not Found')
-  if (state !== 'ready') return refuse(socket, '503 Service Unavailable')
-  if (isDeviceSocket(route)) return relay.handleUpgrade(req, socket, head)
-  // A consumer WebSocket: your login, then the relay's token.
-  const user = authenticate(req)
-  if (!user) return refuse(socket, '401 Unauthorized')
-  relay.handleUpgrade(req, socket, head, asConsumer(user))
-})
+server.on('upgrade', (req, socket, head) => dispatcher.handleUpgrade(req, socket, head))
+
+// Optional clear-text HTTP/2 listener for ACP.  Device and consumer
+// WebSockets stay on the HTTP/1.1 listener above; ACP is the only profile
+// whose relay route requires the incoming version to remain HTTP/2.
+let acpHttp2Server = null
+if (process.env.ACP_HTTP2_PORT !== undefined && process.env.ACP_HTTP2_PORT !== '') {
+  acpHttp2Server = http2.createServer((req, res) => dispatcher.handleRequest(req, res))
+}
 
 // The relay's metrics, for your Prometheus.  The relay opens no metrics
 // listener when it is embedded; `relay.metrics()` resolves with the text and
@@ -264,57 +204,108 @@ const metricsServer = http.createServer(async (req, res) => {
 
 // Ordered shutdown, for a deploy or a scale-down.  The order matters:
 //   1. stop being ready, so the load balancer sends nothing new here;
-//   2. stop accepting connections and close the idle ones;
+//   2. stop accepting connections and let existing application requests drain;
 //   3. let the relay close its sessions and release the devices it owns, so
 //      they reconnect to another instance at once instead of waiting for a
 //      lease to run out.  From this call on the relay answers 503 itself;
-//   4. exit.
+//   4. bound the whole drain and exit.
+let shutdownPromise = null
 async function shutdown(reason, exitCode) {
-  if (exiting) return
-  exiting = true
-  state = 'stopped'
-  log('stopping', { reason })
-  server.close()
-  server.closeIdleConnections()
-  metricsServer.close()
-  metricsServer.closeIdleConnections()
-  // A start still in flight is awaited, not abandoned: a relay that came up
-  // a moment after the signal is shut down in order like any other.
-  const started = await starting.catch(() => null)
-  let outcome = 'never_started'
-  if (started) {
+  if (shutdownPromise) return shutdownPromise
+  shutdownPromise = (async () => {
+    exiting = true
+    state = 'stopped'
+    log('stopping', { reason })
+    // A start still in flight is handed to shutdownHost. The retry helper
+    // observes `exiting` and closes a relay that happens to finish startup;
+    // shutdown itself never waits past its own grace period for membership.
+    const started = relay
+    let outcome = 'never_started'
+    let drain = { forced: false }
     try {
-      await started.shutdown()
-    } catch (error) {
-      // Also what a relay that had already stopped itself answers.
-      log('relay_shutdown_failed', { message: String(error.message) })
+      drain = await shutdownHost({
+        servers: [server, metricsServer, acpHttp2Server],
+        relay: started,
+        relayPromise: starting,
+        tracker: dispatcher.tracker,
+        graceMs: Number(process.env.RELAY_SHUTDOWN_GRACE_MS || DEFAULT_SHUTDOWN_GRACE_MS),
+        log,
+      })
+    } catch {
       exitCode = 1
     }
-    // How the relay ended, from the relay: 'shutdown' after an ordered one.
-    outcome = (await started.stopped).reason
-  }
-  log('stopped', { relay: outcome })
-  process.exit(exitCode)
+    const endedRelay = drain.started || started
+    if (drain.forced) {
+      outcome = 'shutdown_timeout'
+    } else if (endedRelay && endedRelay.stopped) {
+      outcome = (await Promise.resolve(endedRelay.stopped).catch(() => ({ reason: 'failed' }))).reason
+    }
+    log('stopped', { relay: outcome })
+    process.exit(exitCode)
+  })()
+  return shutdownPromise
 }
-process.on('SIGTERM', () => shutdown('SIGTERM', 0))
-process.on('SIGINT', () => shutdown('SIGINT', 0))
+process.on('SIGTERM', () => { void shutdown('SIGTERM', 0) })
+process.on('SIGINT', () => { void shutdown('SIGINT', 0) })
 
-async function main() {
+function portFromEnvironment(name, defaultValue) {
+  const raw = process.env[name]
+  if (raw === undefined || raw === '') return defaultValue
+  const port = Number(raw)
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    const error = new Error(`${name} must be an integer port`)
+    error.code = 'HOST_CONFIG_ERROR'
+    throw error
+  }
+  return port
+}
+
+async function main(options = {}) {
   if (process.env.RELAY_LOGS === '1') initLogging()
+  if (options === null || typeof options !== 'object') throw new TypeError('main options must be an object')
+  if (options.login !== undefined) {
+    if (typeof options.login !== 'function') throw new TypeError('main.login must be a function')
+  }
+  if (options.onReady !== undefined) {
+    if (typeof options.onReady !== 'function') throw new TypeError('main.onReady must be a function')
+  }
+  readyHook = options.onReady || null
+  const publicOrigin = process.env.CONSUMER_AUTH_PUBLIC_ORIGIN
+  if (publicOrigin !== undefined && publicOrigin !== '' && !normalizePublicOrigin(publicOrigin)) {
+    const error = new Error('CONSUMER_AUTH_PUBLIC_ORIGIN must be an HTTPS origin')
+    error.code = 'HOST_CONFIG_ERROR'
+    throw error
+  }
+  // Validate the signer, issuer, audience and demo/provider configuration
+  // before publishing readiness or starting relay work.  Invalid settings
+  // therefore fail through the same bounded startup path as a bind failure.
+  consumerAuth = createConsumerAuthFromEnv(options.login ? { login: options.login } : {})
 
   // Listen first: /healthz answers while the relay is still starting.
-  const port = Number(process.env.PORT || 3000)
-  await new Promise((resolve) => server.listen(port, resolve))
+  const port = portFromEnvironment('PORT', 3000)
+  const metricsPort = portFromEnvironment('METRICS_PORT', 9464)
+  await listen(server, port)
   // Loopback only: see `metricsServer` above.
-  await new Promise((resolve) => metricsServer.listen(Number(process.env.METRICS_PORT || 9464), '127.0.0.1', resolve))
-  log('listening', { port: server.address().port, metrics_port: metricsServer.address().port })
+  await listen(metricsServer, { port: metricsPort, host: '127.0.0.1' })
+  if (acpHttp2Server) {
+    await listen(acpHttp2Server, {
+      port: portFromEnvironment('ACP_HTTP2_PORT', 0),
+      host: process.env.ACP_HTTP2_HOST || '127.0.0.1',
+    })
+  }
+  const listening = { port: server.address().port, metrics_port: metricsServer.address().port }
+  if (acpHttp2Server) listening.acp_http2_port = acpHttp2Server.address().port
+  log('listening', listening)
 
   starting = startRelay(process.env.RELAY_CONFIG || 'relay.toml')
   relay = await starting
   // Asked to stop while the relay was starting: `shutdown` has it from here.
   if (relay === null || exiting) return
+  const mountError = assertRelayMount(relay)
+  if (mountError) throw mountError
   state = 'ready'
-  log('relay_ready', { path_prefix: relay.pathPrefix })
+  log('relay_ready', { path_prefix: relay.pathPrefix, metadata_path: relay.wellKnownPath })
+  if (readyHook) await readyHook(relay)
 
   // To rotate this instance's peer key without a restart, an operator's
   // trigger (a signal, an authenticated administrative command; never a
@@ -327,13 +318,25 @@ async function main() {
   // that case is already being handled above.)
   relay.stopped.then(({ reason, error }) => {
     if (reason === 'failed') {
-      log('relay_failed', { message: error })
-      shutdown('relay_failed', 1)
+      log('relay_failed', safeErrorFields(error))
+      void shutdown('relay_failed', 1)
     }
   })
 }
 
-main().catch((error) => {
-  log('start_failed', { message: String(error && error.message) })
-  process.exit(1)
-})
+async function run() {
+  try {
+    await main()
+  } catch (error) {
+    const fields = safeErrorFields(error)
+    log('start_failed', fields)
+    await shutdown('startup_failed', 1)
+  }
+}
+
+module.exports = {
+  main,
+  shutdown,
+}
+
+if (require.main === module) void run()

@@ -22,6 +22,10 @@
 //!   its `tunnel_relay_ready` series say, ready and (after a third instance
 //!   is killed) not ready; the relay's metrics must be on the server's
 //!   loopback listener and `404` on its public one.
+//!   The cluster case also exercises the host application's anonymous
+//!   prefix refusal on both server implementations, a token with the wrong
+//!   scope, and an authenticated consumer echo WebSocket whose short-lived
+//!   token expires before a fresh WebSocket succeeds through each server.
 //! * [`the_electron_sample_runs_from_its_installed_package`] (every
 //!   platform): the Electron sample alone, against an embedded relay in this
 //!   process with the memory catalog, for Windows, where the relay addon
@@ -57,6 +61,8 @@ use std::{
 use axum::{body::Body, http::Request};
 use http_body_util::BodyExt;
 use serde_json::Value;
+#[cfg(unix)]
+use tokio::{io::AsyncWriteExt, net::UnixStream};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::TcpListener,
@@ -180,7 +186,12 @@ fn installed_electron_app() -> Gate<PathBuf> {
     installed_sample(
         "SAMPLES_ELECTRON_APP_DIR",
         "electron-app",
-        &["main.js", "tunnel-worker.js"],
+        &[
+            "main.js",
+            "client-host.js",
+            "client-diagnostics.js",
+            "tunnel-worker.js",
+        ],
         "client-napi",
     )
 }
@@ -237,6 +248,10 @@ struct Electron {
     /// process inherits the main process's streams, so its panics are here.
     panics: mpsc::Receiver<String>,
     started: Instant,
+    /// Present only for the Unix-only credential-switch wrapper.  The normal
+    /// sample launch has no test control socket and remains stock.
+    switch_socket: Option<PathBuf>,
+    switch_main: Option<PathBuf>,
 }
 
 impl Drop for Electron {
@@ -293,6 +308,73 @@ impl Electron {
         command
     }
 
+    /// Cover an updater's first launch with no primary, and a rejected
+    /// profile in the actual utility process. Never print the rejected
+    /// profile or either captured stream, even on failure.
+    async fn verify_launches(application: &Path) -> Gate {
+        const CANARY_PROFILE: &str = "E1_REJECTED_PROFILE_MARKER";
+        let executable = Self::executable(application)?;
+        let work = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let base = resolved(work.path())?;
+        for quit in [true, false] {
+            let user_data = base.join(if quit { "quit" } else { "bad-profile" });
+            fs::create_dir_all(&user_data).map_err(|error| error.to_string())?;
+            let args: &[&str] = if quit { &["--quit"] } else { &[] };
+            if !quit {
+                for name in ["device-cert.pem", "device-key.pem", "relay-ca.pem"] {
+                    fs::write(base.join(name), "invalid").map_err(|e| e.to_string())?;
+                }
+                fs::write(
+                    base.join("client.toml"),
+                    format!("device_id = \"{CANARY_PROFILE}"),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            let output = timeout(
+                STEP,
+                Self::command(&executable, &user_data, application, args)
+                    .env("AGENTUPLINK_CONFIG_DIR", &base)
+                    .output(),
+            )
+            .await
+            .map_err(|_| "Electron startup case exceeded its bound")?
+            .map_err(|e| e.to_string())?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            require(
+                [CANARY_PROFILE, PANIC_MARKER]
+                    .iter()
+                    .all(|marker| !stdout.contains(marker) && !stderr.contains(marker)),
+                "rejected profile marker or panic reached Electron output",
+            )?;
+            let events: Vec<Value> = stdout
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            if quit {
+                require(
+                    output.status.success()
+                        && events.iter().any(|e| e["type"] == "quit_requested")
+                        && !events.iter().any(|e| {
+                            e["type"] == "worker_spawned" || e["type"] == "credentials_unavailable"
+                        }),
+                    "first --quit launch read credentials or started a worker",
+                )?;
+            } else {
+                require(
+                    output.status.code() == Some(1)
+                        && events
+                            .iter()
+                            .any(|e| e["type"] == "worker_error" && e["code"] == "INVALID_CONFIG")
+                        && !events.iter().any(|e| e["type"] == "ready"),
+                    "the utility process did not reject a malformed profile with INVALID_CONFIG",
+                )?;
+            }
+        }
+        eprintln!("e1-samples: first-launch quit and redacted profile refusal verified");
+        Ok(())
+    }
+
     /// Write the sample's configuration directory under `work` and start
     /// the application on it.
     fn start(
@@ -301,6 +383,71 @@ impl Electron {
         profile: &str,
         device: &DeviceFixture,
         relay_ca_pem: &str,
+    ) -> Gate<Self> {
+        Self::start_inner(
+            application,
+            application,
+            work,
+            profile,
+            device,
+            relay_ca_pem,
+            None,
+            None,
+        )
+    }
+
+    /// Start the real sample through the test-only launcher.  The launcher
+    /// requires `main.js` from the installed sample, so the client and worker
+    /// code are exactly the same as the stock path; it only adds a private
+    /// Unix-domain command socket for trusted test control.
+    #[cfg(unix)]
+    fn start_with_switch(
+        application: &Path,
+        work: &Path,
+        profile: &str,
+        device: &DeviceFixture,
+        relay_ca_pem: &str,
+    ) -> Gate<Self> {
+        let launcher =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e1_samples/electron-switch.cjs");
+        require(
+            launcher.is_file(),
+            format!(
+                "the Electron switch launcher is missing: {}",
+                launcher.display()
+            ),
+        )?;
+        let socket = work.join("electron-switch.sock");
+        let sample_main = application.join("main.js");
+        require(
+            sample_main.is_file(),
+            format!(
+                "the installed Electron main.js is missing: {}",
+                sample_main.display()
+            ),
+        )?;
+        Self::start_inner(
+            &launcher,
+            application,
+            work,
+            profile,
+            device,
+            relay_ca_pem,
+            Some(&socket),
+            Some(&sample_main),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        launch_application: &Path,
+        sample_application: &Path,
+        work: &Path,
+        profile: &str,
+        device: &DeviceFixture,
+        relay_ca_pem: &str,
+        switch_socket: Option<&Path>,
+        switch_main: Option<&Path>,
     ) -> Gate<Self> {
         let config = work.join("config");
         let user_data = work.join("user-data");
@@ -322,14 +469,25 @@ impl Electron {
         ] {
             fs::write(config.join(name), contents).map_err(|error| error.to_string())?;
         }
-        let executable = Self::executable(application)?;
+        let executable = Self::executable(sample_application)?;
         let (sender, lines) = mpsc::channel(4096);
         let (panic_sender, panics) = mpsc::channel(PANIC_LINES);
-        let mut command = Self::command(&executable, &user_data, application, &[]);
+        if let Some(socket) = switch_socket {
+            let _ = fs::remove_file(socket);
+        }
+        let mut command = Self::command(&executable, &user_data, launch_application, &[]);
         command
             .env("AGENTUPLINK_CONFIG_DIR", &config)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(socket) = switch_socket {
+            command.env("E1_ELECTRON_SWITCH_SOCKET", socket);
+            #[cfg(unix)]
+            command.env("TUNNEL_DEADMAN_BIN", cluster::built("tunnel-deadman")?);
+        }
+        if let Some(main) = switch_main {
+            command.env("E1_ELECTRON_SWITCH_MAIN", main);
+        }
         #[cfg(unix)]
         command.process_group(0);
         let mut child = command
@@ -366,13 +524,15 @@ impl Electron {
             child,
             pid,
             executable,
-            application: application.to_owned(),
+            application: launch_application.to_owned(),
             user_data,
             lines,
             seen: Vec::new(),
             readers: vec![output, errors],
             panics,
             started: Instant::now(),
+            switch_socket: switch_socket.map(Path::to_owned),
+            switch_main: switch_main.map(Path::to_owned),
         })
     }
 
@@ -419,21 +579,128 @@ impl Electron {
         lines.join(" | ")
     }
 
+    /// Ask the private launcher to replace the live sample's credentials.
+    /// The certificate and key are sent only over the mode-0600 local socket
+    /// and never enter stdout, stderr or a diagnostic value.  The launcher
+    /// returns the old worker's numeric ordered exit and the fresh worker's
+    /// safe `ready` event only after both sides of the replacement completed.
+    #[cfg(unix)]
+    async fn replace(&mut self, work: &Path, next: &DeviceFixture) -> Gate<Value> {
+        let socket = self
+            .switch_socket
+            .as_ref()
+            .ok_or("the Electron instance has no credential-switch socket")?;
+        let config = work.join("config");
+        let profile = fs::read_to_string(config.join("client.toml"))
+            .map_err(|error| format!("read replacement client profile: {error}"))?;
+        let server_ca = fs::read_to_string(config.join("relay-ca.pem"))
+            .map_err(|error| format!("read replacement relay CA: {error}"))?;
+        let request = serde_json::json!({
+            "type": "replace",
+            "options": {
+                "profileToml": profile,
+                "certificatePem": next.certificate.certificate_pem.as_str(),
+                "privateKeyPem": next.certificate.private_key_pem.as_str(),
+                "serverCaPem": server_ca,
+            },
+        });
+        let mut payload = serde_json::to_vec(&request)
+            .map_err(|error| format!("encode credential replacement: {error}"))?;
+        payload.push(b'\n');
+        let mut stream = timeout(STEP, UnixStream::connect(socket))
+            .await
+            .map_err(|_| "connect to the Electron switch launcher timed out".to_owned())?
+            .map_err(|error| format!("connect to the Electron switch launcher: {error}"))?;
+        timeout(STEP, async {
+            stream
+                .write_all(&payload)
+                .await
+                .map_err(|error| format!("send credential replacement: {error}"))?;
+            stream
+                .shutdown()
+                .await
+                .map_err(|error| format!("finish credential replacement request: {error}"))
+        })
+        .await
+        .map_err(|_| "send credential replacement timed out".to_owned())??;
+
+        let mut response = String::new();
+        let count = timeout(STEP, BufReader::new(stream).read_line(&mut response))
+            .await
+            .map_err(|_| "read Electron credential replacement timed out".to_owned())?
+            .map_err(|error| format!("read Electron credential replacement: {error}"))?;
+        require(
+            count != 0,
+            "the Electron switch launcher closed without a result",
+        )?;
+        let result: Value = serde_json::from_str(&response)
+            .map_err(|_| "the Electron switch launcher returned malformed JSON".to_owned())?;
+        require(
+            result["ok"] == true,
+            "the Electron credential replacement did not complete",
+        )?;
+        let old_worker = result
+            .get("oldWorker")
+            .ok_or("the Electron switch result omitted the old worker")?;
+        require(
+            old_worker["code"].as_i64() == Some(0) && old_worker["ordered"] == true,
+            "the replaced Electron worker did not exit with ordered code 0",
+        )?;
+        let old_generation = old_worker["generation"]
+            .as_u64()
+            .ok_or("the Electron switch result omitted the old generation")?;
+        let new_generation = result["newWorkerGeneration"]
+            .as_u64()
+            .ok_or("the Electron switch result omitted the new generation")?;
+        require(
+            new_generation > old_generation,
+            "the Electron credential replacement did not advance worker generation",
+        )?;
+        let ready = result
+            .get("ready")
+            .cloned()
+            .ok_or("the Electron switch result omitted the fresh ready event")?;
+        require(
+            ready["type"] == "ready" && ready["sessionId"].is_string(),
+            "the Electron credential replacement did not produce a fresh ready event",
+        )?;
+        if let Some(previous) = self.seen.iter().rev().find(|line| line["type"] == "ready")
+            && let (Some(previous), Some(fresh)) =
+                (previous["sessionId"].as_str(), ready["sessionId"].as_str())
+        {
+            require(
+                previous != fresh,
+                "the Electron credential replacement reused the old session",
+            )?;
+        }
+        // Keep the monotonic event history for a second replacement and for
+        // diagnostics; this is the same safe event shape the sample logs.
+        self.seen.push(ready.clone());
+        Ok(ready)
+    }
+
     /// Ask the running application to quit the way its README says (a
     /// second launch with `--quit`), and require the ordered stop: the quit
     /// is held, the client's last event is `stopped`, the worker exits 0,
     /// Electron exits 0, and nothing printed a native panic.
     async fn quit_in_order(mut self) -> Gate {
-        let mut second = Self::command(
+        let mut second_command = Self::command(
             &self.executable,
             &self.user_data,
             &self.application,
             &["--quit"],
-        )
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("start the second instance: {error}"))?;
+        );
+        if let Some(main) = &self.switch_main {
+            second_command.env("E1_ELECTRON_SWITCH_MAIN", main);
+        }
+        if let Some(socket) = &self.switch_socket {
+            second_command.env("E1_ELECTRON_SWITCH_SOCKET", socket);
+        }
+        let mut second = second_command
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("start the second instance: {error}"))?;
         self.wait("quit_requested").await?;
         self.wait("stop_requested").await?;
         let stopped = self.wait("stopped").await?;
@@ -613,6 +880,7 @@ impl LocalRelay {
 
 async fn electron_sample_alone() -> Gate {
     let application = installed_electron_app()?;
+    Electron::verify_launches(&application).await?;
     let deployment = local_relay().await?;
     let work = tempfile::tempdir().map_err(|error| error.to_string())?;
     let work_path = resolved(work.path())?;

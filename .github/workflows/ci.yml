@@ -59,6 +59,11 @@ jobs:
           cache-dependency-path: packages/client/package-lock.json
       - run: npm ci --ignore-scripts
       - run: npm run check
+      - name: Verify the embedded addon declarations and runtime exports
+        shell: bash
+        run: |
+          TSC="$PWD/node_modules/.bin/tsc" node --test ../../scripts/napi-types.test.cjs | tee "$RUNNER_TEMP/napi-types.log"
+          grep -E "^(ℹ|#) skipped 0$" "$RUNNER_TEMP/napi-types.log"
       - name: Verify consuming-root npm override behavior
         run: npm run test:consumer-overrides
       # High and critical advisories fail, except those listed with a reason
@@ -316,6 +321,22 @@ jobs:
         run: cargo +1.95.0 build --workspace --bins --locked
       - name: Test authoritative Redis catalog
         run: cargo +1.95.0 test -p tunnel-catalog --test redis_catalog --locked -- --ignored
+      - name: Verify concurrent credential replacement and the shipped CLI handoff
+        shell: bash
+        env:
+          TUNNEL_CLIENT_BIN: ${{ github.workspace }}/target/debug/tunnel-client
+        run: |
+          cargo +1.95.0 test --locked -p tunnel-catalog --test redis_credential_rotation -- --ignored | tee "$RUNNER_TEMP/credential-catalog.log"
+          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/credential-catalog.log"
+          cargo +1.95.0 test --locked -p tunnel-relay --test m6_provisioning_process \
+            credential_renewal::m6c56_same_device_new_key_handoff_uses_add_credential \
+            -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/credential-handoff.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/credential-handoff.log"
+          cargo +1.95.0 test --locked -p tunnel-relay --test m6_provisioning_process \
+            embedded_order::e1_92_embedded_cli_deployment_order_and_credential_preflight \
+            -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/embedded-order.log"
+          grep -F 'e1-92-embedded-order ok namespace=' "$RUNNER_TEMP/embedded-order.log"
+          grep -F 'm6c56-same-device ok nonce=' "$RUNNER_TEMP/credential-handoff.log"
       - name: Verify offline authority approvals through real Redis recovery
         run: cargo +1.95.0 test -p tunnel-authority --test recovery_redis --locked -- --ignored
       - name: Verify replacement-device credential-expiry workaround
@@ -781,7 +802,7 @@ jobs:
           docker pull envoyproxy/envoy:v1.33.0
           docker image inspect envoyproxy/envoy:v1.33.0 --format '{{json .RepoDigests}}'
       - name: Build the relay, the authority and both addons
-        run: cargo +1.95.0 build --locked -p tunnel-relay -p tunnel-authority -p relay-napi -p client-napi
+        run: cargo +1.95.0 build --locked -p tunnel-relay -p tunnel-authority -p relay-napi -p client-napi -p tunnel-mcp-fixture -p tunnel-deadman
       - name: Run the embedded deployment gate
         shell: bash
         run: |

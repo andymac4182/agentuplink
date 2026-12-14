@@ -16,56 +16,54 @@ diagnostics the binaries have today. **Where the alpha cannot do something,
 this guide says "not supported in this alpha" and names the task row, instead of
 describing a procedure the code does not have.**
 
-> **Known limitation: device certificate renewal.** A device certificate
-> cannot be renewed in this alpha (task row M6-C56, deferred by owner
-> decision on 2026-09-25). `credentials import` refuses to replace an
-> installed certificate, and the relay's catalog keeps the **first**
-> certificate's expiry, so even a hand-installed renewal stops being accepted
-> at the original expiry. `credentials renew` (M0-07) now replaces the
-> device's own key and certificate safely, but nothing yet registers the new
-> key in the relay's catalog, so it does not lift this limitation.
-> **Do not complete a renewal on a device you need admitted:** after its
-> next restart the relay refuses it (exit `3`) until you roll back. The
-> previous pair is kept as `<key>.renew-previous` -- **the old private key**,
-> mode `0600` in the key's `0700` directory, never deleted automatically --
-> and `<cert>.renew-previous`. To roll back: stop `connect`
-> (`tunnel-client disconnect --config PATH` or the service manager), rename
-> `<cert>.renew-previous` back to `<cert>` and then `<key>.renew-previous`
-> back to `<key>`, and start it again. Delete the `.renew-previous` files
-> only once the relay has admitted the renewed pair after a restart and the
-> old certificate is revoked or expired
-> ([runtime.md](runtime.md#credential-renewal)).
-> **Re-enrol the device before its certificate expires**, as a new device:
+> **Same-device credential replacement (M6-C56).** The earlier limitation was
+> deferred by owner decision on 2026-09-25; it is superseded by the operator
+> `tunnel-relay add-credential` flow. This is not self-service enrollment.
+> Keep the current credential, device, service and grant inventory while the
+> issuer prepares a fresh key and certificate:
 >
-> 1. Create a new key and CSR in a new profile and have it issued, as in
->    [section 2.1](#21-device-credentials) (`credentials create`, the
->    issuer's `openssl x509 -req` step, whose `subjectAltName` must name the
->    new device UUID, then `credentials import`).
-> 2. Register it with a **new device UUID** by `tunnel-relay add-device`,
->    with `add-service` and `set-grant` for its export and grant, as in
->    [section 2.5](#25-day-2-catalog-changes-more-users-and-devices-grants-revocation).
->    The new profile's `device_id` and its export names must be the **new**
->    device and service UUIDs, not the old ones.
->    Recreate every affected user's grant with the same operations and
->    optional expiry. Keep the original records as the migration inventory;
->    there is no automatic grant migration command. An ungranted user must
->    remain ungranted.
-> 3. Switch `connect` to the new profile, and switch every cloud caller to
->    the new device and service IDs: requests addressed to the old ones stop
->    working once it is revoked.
-> 4. Verify the new identity serves each migrated caller, then `revoke-device`
->    the old device while its certificate is still valid. This also revokes
->    its credentials and grants; a subsequent `revoke-credential` for one of
->    those credentials correctly refuses with `no active credential`.
-> 5. Restart `connect` with the new profile to verify the persisted key and
->    certificate. At the next relay restart, verify a fresh device session
->    and service for the migrated callers, plus refusal of the old identity.
+> 1. On the device, use `tunnel-client credentials renew --config PATH --csr-out successor.csr`.
+>    Send only the CSR to a trusted issuer. Request an X.509 v3 client
+>    certificate with the same device UUID role SAN. Leave the pair pending.
+>    The public key must be new and the certificate's expiry must extend the
+>    predecessor credential's catalog expiry. For an embedded relay, use
+>    [PEM credentials and where they come from](../docs/embedding-guide.md#63-pem-credentials-and-where-they-come-from).
+> 2. Reconcile the current tenant, device, owner membership, predecessor
+>    credential ID, services and grants against the operator inventory. Write
+>    a `[credential]` records document with `tenant`, `device`, `owner`,
+>    `previous_credential`, a fresh `id`, `certificate` and `overlap_until`.
+>    `overlap_until` must be in the future, no more than 24 hours ahead, and no
+>    later than either certificate expiry. Save the new ID before dispatch. Run
+>    `tunnel-relay add-credential --config PATH --records PATH --dry-run` first;
+>    it validates the chain, client usage, device SAN, identifiers and overlap
+>    without contacting Redis. It uses the local clock. Redis checks the time
+>    again at commit, so leave margin on both sides of the deadline.
+> 3. Before the predecessor expires, and while it remains active and
+>    unrevoked, run the same command without `--dry-run`. The atomic catalog
+>    write revalidates the owner, device, predecessor, active incarnation,
+>    uniqueness and SPKI, rejects a second live overlap, requires the new
+>    expiry to extend the old one, adds the successor and shortens the old
+>    credential to `overlap_until`. Services and grants are unchanged. Keep the
+>    output's predecessor and successor IDs in the operator inventory.
+> 4. After confirming registration, use `tunnel-client credentials renew --config PATH --certificate successor.pem`.
+>    Restart `connect` with the same profile. The fresh process claims
+>    a new control/data session and a greater owner epoch; verify both in
+>    `tunnel-client status --config PATH --json` and verify the existing service
+>    and grant still work. The old credential remains usable only through the
+>    explicit overlap (or until an earlier `revoke-credential`).
+> 5. A lost private key does not prevent replacement while its catalog
+>    credential is still active: the operator needs its recorded predecessor
+>    ID, not possession of the old key. If the predecessor is expired or
+>    revoked, or its current catalog state cannot be reconciled, `add-credential`
+>    refuses. Re-enrol with a new device UUID using `add-device`, `add-service`
+>    and `set-grant`, retain the original records as migration inventory,
+>    reconcile revoked users/grants explicitly, switch callers to the new
+>    device/service IDs, and revoke the old device if it is still active.
 >
 > [deploy-fly.md section 6.5](deploy-fly.md#65-certificate-expiry-and-rotation)
-> describes the same path on Fly.
-> The earliest expiry this affects is the dogfood credential's catalog
-> expiry, 2026-12-22; renewal must be resolved before certificates issued to
-> testers approach expiry.
+> describes the same path on Fly. The earliest expiry this affects is the
+> dogfood credential's catalog expiry, 2026-12-22; complete the replacement
+> before certificates issued to testers approach expiry.
 
 ## How this guide is tested
 
@@ -125,9 +123,10 @@ namespace and synthetic issuer credentials. The old certificate really
 expires after 120 seconds; live old-device revocation must be observed
 before that expiry. Two existing users' grants move to a new device and
 service without broadening policy, and the replacement must serve after
-client and relay restarts and beyond the old expiry. This is not a live
-tester credential rehearsal, a CA rollover, multi-relay acceptance or
-same-device renewal. The local drill and four independent negative controls
+client and relay restarts and beyond the old expiry. At the time of this
+historical run it was not a live tester credential rehearsal, a CA rollover,
+multi-relay acceptance or same-device renewal; the `add-credential` flow is
+documented above now. The local drill and four independent negative controls
 passed on 2026-10-31; repository task M6-C233 records the exact evidence.
 Hosted execution of this gate is tracked separately.
 
@@ -152,9 +151,9 @@ while it runs (section 2.5). Anything larger is not supported yet:
 | Creating one tenant, user, device, credential record, service and grant in the Redis catalog | Supported, once per namespace, with `tunnel-relay provision-catalog` (section 2.3) | M6-C21 |
 | Service types `provision-catalog` can create | The synthetic echo (`echo`), an MCP server or an ACP agent (`http-forward`, by `http_forward_profile`), and a filesystem export (`fs`), one per namespace (section 2.3); any other type is refused by the dry run | M6-C57 |
 | First activation of a deployment incarnation in a new Redis namespace | Supported with `tunnel-relay activate-first-incarnation` (section 2.3) | M6-C21 |
-| Adding users, devices, services and grants after the first provisioning, replacing a grant, and revoking a grant, device or credential | Supported while `serve` runs, with `add-user`, `add-device`, `add-service`, `set-grant`, `revoke-grant`, `revoke-device` and `revoke-credential` (section 2.5); a second tenant, and changing or deactivating a user or service, are **not supported in this alpha** | M6-C31 |
+| Adding users, devices, services and grants after the first provisioning, replacing a grant, replacing a device credential, and revoking a grant, device or credential | Supported while `serve` runs, with `add-user`, `add-device`, `add-credential`, `add-service`, `set-grant`, `revoke-grant`, `revoke-device` and `revoke-credential` (section 2.5); a second tenant, and changing or deactivating a user or service, are **not supported in this alpha** | M6-C31, M6-C56 |
 | Cluster membership publishing and the HTTPS checkpoint authority | Separate `tunnel-authority serve` with independent durable approval and mandatory mTLS; deployment and recovery acceptance remain open | M6-C22, M6-C234 |
-| Device certificate renewal | **Not supported in this alpha**: re-enrol before the certificate expires (see the known limitation above) | M6-C56 |
+| Device certificate replacement | Supported for an existing active device with `add-credential`: a fresh key and certificate, an explicit future overlap of no more than 24 hours, a new expiry beyond the predecessor, operator validation/reconciliation, and a fresh `connect` epoch; an expired or revoked predecessor requires new-device re-enrolment | M6-C56 |
 | Windows | **Client-only**: `tunnel-client` and `tunnel-deadman` build and pass the locked checks; the relay, `credentials create` and `credentials import` refuse there, and the M1 real-socket acceptance runs on Linux and macOS only (section 1) | M1-04 |
 | Automatic reconnect of `connect` after a relay restart or a network loss | Supported, with bounded jittered backoff (section 3.1) | M6-C23 |
 | Service installation | Example systemd units (relay and client) and a launchd agent (client) in `examples/service/`, checked but not packaged in the bundle (section 4); **Windows service: not supported in this alpha** | M6-C23 |
@@ -414,11 +413,19 @@ creates. Self-service enrollment is not implemented (`enroll` in
 [runtime.md](runtime.md#proposed-cli-surface)). The **device half** of
 renewal is (M0-07): `credentials renew` writes a new key and CSR beside the
 current pair and later swaps an issued certificate in, crash-safely
-([runtime.md](runtime.md#credential-renewal)). The **relay half** is not:
-the new key needs a catalog credential that no shipped command can add for an
-existing device (M6-C56, deferred by owner decision), so the relay refuses the
-renewed pair until then. **Re-enrol before the certificate expires**; see the
-known limitation at the top of this guide.
+([runtime.md](runtime.md#credential-renewal)). For same-device admission,
+complete that local work with the operator flow in [section
+2.5](#25-day-2-catalog-changes-more-users-and-devices-grants-revocation):
+issue a fresh key and certificate, run `add-credential`'s dry run, reconcile
+the live owner/device/predecessor inventory, then publish the successor before
+the old catalog credential expires. The command verifies the configured device
+CA, client usage and device SAN before Redis, and its atomic write checks the
+active owner, predecessor, overlap and extended expiry. After publication, install the
+issued chain with `credentials renew --certificate` on the same profile.
+Restart `connect` to present the new credential in a fresh epoch.
+If the predecessor is lost but still active, its recorded ID is sufficient;
+if it is revoked or expired, use the new-device re-enrolment fallback in
+section 2.5.
 
 `connect` reads its certificate, private key **and server CA file** once, when
 it starts, and uses those bytes for its whole life (M0-07). A change to any of
@@ -664,8 +671,9 @@ whether `tunnel-relay initialize` may also run after activation was not tried.
 
 **One tenant per namespace.** `provision-catalog` creates the namespace's one
 tenant and there is no command that adds another to a live deployment; the
-day-2 commands (section 2.5) add users, devices, services and grants to that
-tenant. A second tenant needs its own namespace and relay deployment today.
+day-2 commands (section 2.5) add users, devices, credentials, services and
+grants to that tenant. A second tenant needs its own namespace and relay
+deployment today.
 **Shape-only:** both write Redis, which `--check docs` does not have.
 `--check docs-redis` runs them with this bundle's binaries against a
 disposable Redis ("How this guide is tested"), and
@@ -805,15 +813,16 @@ with `stage=connection_establishment class=timeout`.
 
 ### 2.5 Day-2 catalog changes: more users and devices, grants, revocation
 
-`provision-catalog` runs once per namespace. After that, seven `tunnel-relay`
-commands change the catalog **while `serve` is running**, with no restart
-(task row M6-C31). This is how each further tester gets their own user and
-device on your relay:
+`provision-catalog` runs once per namespace. After that, the day-2
+`tunnel-relay` commands change the catalog **while `serve` is running**, with
+no restart (task rows M6-C31 and M6-C56). This is how each further tester gets
+their own user and device on your relay:
 
 | Command | What it does |
 | --- | --- |
 | `add-user --records USER.toml` | Adds one user, bound to the `sub` your identity issuer gives them, as a member of an existing tenant |
 | `add-device --records DEVICE.toml` | Adds one device, owned by an existing member, with the credential of its issued certificate |
+| `add-credential --records CREDENTIAL.toml` | Adds a fresh key/certificate to an existing active device, keeps `previous_credential` through an explicit overlap of no more than 24 hours, and requires the new certificate expiry to extend the predecessor |
 | `add-service --records SERVICE.toml` | Adds one service to an existing device, of the types in section 2.3 |
 | `set-grant --records GRANT.toml` | Adds the grant of one user on one service, or replaces it (the revision goes up) |
 | `revoke-grant --tenant T --user U --device D --service S` | Revokes one grant |
@@ -833,6 +842,31 @@ configuration whose incarnation is not the active one, and any duplicate: an
 existing user, `sub`, device, certificate key or service is refused by name and
 nothing is overwritten. None of the commands changes the incarnation. Records
 documents refuse unknown fields, like section 2.3's.
+
+**Replacing one device credential.** Use `add-credential` only while the
+predecessor is active, unrevoked and not expired. Create a fresh key and
+certificate using the pending CSR above, then write a records document with `[credential]`
+fields `tenant`, `device`, `owner`, `previous_credential`, a fresh `id`,
+`certificate` and `overlap_until`. The certificate must be a leaf-first PEM
+chain trusted by the relay's configured device CA and must carry the existing
+device's role SAN. `overlap_until` must be future, no more than 24 hours ahead,
+and no later than the earlier certificate expiry. The live write requires the
+new expiry to extend the predecessor's catalog expiry. Run
+`tunnel-relay add-credential --config PATH --records CREDENTIAL.toml --dry-run`
+before reconciling and applying the live write. The dry run contacts no Redis;
+the live atomic script rechecks the owner, device, predecessor, active
+incarnation, duplicate credential/SPKI, existing overlap and expiry. It adds
+the successor and shortens the predecessor to the overlap without changing
+services or grants. A lost reply means the new credential may already be
+registered. Check the stored ID and the signed public credential with
+`relay.isDeviceCredentialActive` on a trusted embedded host, or reconcile
+the operator inventory with authoritative state before another operation.
+Never replay a write with an unknown outcome. Install the certificate and
+restart `connect` only after confirmation, then verify a fresh session and epoch. A lost private key is still
+replaceable while its catalog record is active because `previous_credential`
+is an inventory ID; an expired or revoked predecessor is not. In that case
+re-enrol with a new device UUID through `add-device`, `add-service` and
+`set-grant`, reconciling the retained user/grant inventory first.
 
 A second tester, in the tenant of `examples/m6-catalog.toml`. Their user:
 
@@ -888,8 +922,10 @@ Catalog change is valid for namespace agent-tunnel-m1: revoke-device tenant=1111
 ```
 
 Then, against your Redis, the writes. **Shape-only:** they write Redis, which
-`--check docs` does not have; `--check docs-redis` runs all seven in this
-order with this bundle's binaries. `scripts/m6-provisioning-verify.sh` runs
+`--check docs` does not have; `--check docs-redis` runs the commands shown
+below in this order with this bundle's binaries. The same-device
+`add-credential` handoff is covered by the M6-C56 process gate described in
+the runtime guide. `scripts/m6-provisioning-verify.sh` runs
 the four additions, `revoke-grant` and `revoke-device` end to end against a
 real Redis while `serve` is running, and `revoke-credential`'s refusal of a
 credential that is no longer active:
@@ -948,10 +984,11 @@ looks up the user and authorizes the grant, in Redis. So:
 
 **Not supported in this alpha:** a second tenant, changing or deactivating a
 user or a membership, changing a service's type or operations, and
-reactivating a revoked device or credential. Renewing a device certificate is
-M6-C56. Since M6-C35 `provision-catalog` cannot leave a namespace partly
-provisioned; one left partly written by an earlier `tunnel-relay` can take
-these additions, but it is still not repaired.
+reactivating a revoked device or credential. A revoked or expired predecessor
+cannot be passed to `add-credential`; re-enrol it as a new device after
+reconciling the current inventory. Since M6-C35 `provision-catalog` cannot
+leave a namespace partly provisioned; one left partly written by an earlier
+`tunnel-relay` can take these additions, but it is still not repaired.
 
 ## 3. Deployment
 

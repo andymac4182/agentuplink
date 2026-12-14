@@ -215,6 +215,61 @@ describe('the upgrade', () => {
     await remote.close();
   });
 
+  it('uses a fresh bearer token for each request in one connect', async () => {
+    const supplied = ['descriptor-token', 'upgrade-token'];
+    let calls = 0;
+    const provider = new FakeProvider();
+    const endpoint = await endpointWith({ descriptor: descriptorFixture(), onRequest: provider.handle });
+    const remote = await connectFilesystem({
+      endpoint: endpoint.url,
+      token: () => {
+        const token = supplied[calls];
+        calls += 1;
+        assert.ok(token !== undefined);
+        return token;
+      },
+      allowInsecureLoopback: true,
+    });
+    assert.equal(calls, 2);
+    assert.equal(endpoint.descriptorHeaders[0]?.['authorization'], 'Bearer descriptor-token');
+    assert.equal(endpoint.upgradeHeaders[0]?.['authorization'], 'Bearer upgrade-token');
+    await remote.close();
+  });
+
+  it('surfaces a host 401 when the fresh token changes identity', async () => {
+    let descriptorIdentity: string | undefined;
+    const endpoint = await endpointWith({
+      descriptor: descriptorFixture(),
+      authorize: (phase, headers) => {
+        const authorization = headers['authorization'];
+        const identity = Array.isArray(authorization) ? authorization[0] : authorization;
+        if (phase === 'descriptor') {
+          descriptorIdentity = identity;
+          return undefined;
+        }
+        if (identity !== descriptorIdentity) {
+          return { status: 401, body: { error: { code: 'UNAUTHENTICATED' } } };
+        }
+        return undefined;
+      },
+    });
+    let calls = 0;
+    await assert.rejects(
+      connectFilesystem({
+        endpoint: endpoint.url,
+        token: () => `principal-${++calls}`,
+        allowInsecureLoopback: true,
+      }),
+      (error: FilesystemError) => {
+        assert.equal(error.code, 'UNAUTHENTICATED');
+        assert.equal(error.operation, 'upgrade');
+        assert.equal(error.outcome, 'not_started');
+        return true;
+      },
+    );
+    assert.equal(calls, 2, 'the identity was checked on both authenticated requests');
+  });
+
   it('refuses a 101 that did not select the subprotocol', async () => {
     const endpoint = await endpointWith({
       descriptor: descriptorFixture(),

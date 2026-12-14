@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tunnel_client::{
     ClientError, ConnectConfig,
-    credentials::PinnedCredentials,
+    credentials::{CredentialError, PinnedCredentials},
     supervisor::{
         self, Cause, Event, Observer, OfflineStop, ReconnectNow, Resilience, StopChannel,
         StopHandle, SupervisorError, SupervisorIpcMode, SupervisorOptions,
@@ -89,6 +89,31 @@ pub struct ClientOptions {
     pub server_ca_pem: String,
     /// `false` switches the profile's `[reconnect]` table off.
     pub reconnect: Option<bool>,
+}
+
+/// A freshly generated device key and the PKCS#10 request for it.  The pair
+/// exists only in memory until the host deliberately stores it in its own
+/// credential mechanism; neither field is sent through client events.
+#[napi(object)]
+pub struct DeviceCsr {
+    pub private_key_pem: String,
+    pub csr_pem: String,
+}
+
+/// Keep CSR generation failures useful to a host without forwarding an
+/// rcgen/provider detail that could accidentally contain input or key
+/// material.  The only input error is a fixed, non-secret UUID diagnosis.
+fn csr_error(error: CredentialError) -> Error<CauseCode> {
+    match error {
+        CredentialError::InvalidDeviceId => Error::new(
+            CauseCode("INVALID_CONFIG"),
+            "device_id must be a UUID".to_owned(),
+        ),
+        _ => Error::new(
+            CauseCode("CREDENTIAL_ERROR"),
+            "could not generate device CSR".to_owned(),
+        ),
+    }
 }
 
 /// How the supervisor ended, once it has: in order, or with a cause's code
@@ -353,6 +378,19 @@ impl Observer for Forward {
     fn status_channel(&mut self, status: watch::Receiver<SupervisorStatus>) {
         self.status.send_replace(Some(status));
     }
+}
+
+/// Generate a fresh device private key and CSR synchronously, entirely in
+/// memory.  The CSR subject is `device/<device_id>`; the host is responsible
+/// for protecting the returned private-key PEM in its credential store.
+#[napi]
+pub fn create_device_csr(device_id: String) -> Result<DeviceCsr, CauseCode> {
+    let (private_key_pem, csr_pem) =
+        tunnel_client::credentials::generate_device_csr(&device_id).map_err(csr_error)?;
+    Ok(DeviceCsr {
+        private_key_pem,
+        csr_pem,
+    })
 }
 
 /// Start the supervised client.  `onEvent(error, json)` receives one JSON

@@ -28,6 +28,15 @@ on:
       - 'examples/electron-app/**'
       - 'scripts/napi-*'
       - 'scripts/napi-test-support/**'
+      - 'scripts/napi-types-fixtures/**'
+      - 'crates/tunnel-test-harness/tests/e1_samples.rs'
+      - 'crates/tunnel-test-harness/tests/e1_samples/**'
+      - 'crates/tunnel-test-harness/tests/common/m7_deployment.rs'
+      - 'crates/tunnel-mcp-fixture/**'
+      - 'crates/tunnel-acp-fixture/**'
+      - 'crates/tunnel-deadman/**'
+      - 'packages/client/src/**'
+      - 'LICENSE'
       - '.github/workflows/napi.yml'
       - '.cargo/config.toml'
       - 'Cargo.lock'
@@ -42,6 +51,15 @@ on:
       - 'examples/electron-app/**'
       - 'scripts/napi-*'
       - 'scripts/napi-test-support/**'
+      - 'scripts/napi-types-fixtures/**'
+      - 'crates/tunnel-test-harness/tests/e1_samples.rs'
+      - 'crates/tunnel-test-harness/tests/e1_samples/**'
+      - 'crates/tunnel-test-harness/tests/common/m7_deployment.rs'
+      - 'crates/tunnel-mcp-fixture/**'
+      - 'crates/tunnel-acp-fixture/**'
+      - 'crates/tunnel-deadman/**'
+      - 'packages/client/src/**'
+      - 'LICENSE'
       - '.github/workflows/napi.yml'
       - '.cargo/config.toml'
       - 'Cargo.lock'
@@ -301,6 +319,10 @@ jobs:
           # Require the cases to have run, not merely nothing to have failed.
           grep -E "^(ℹ|#) pass [1-9][0-9]*$" "$RUNNER_TEMP/napi-loader.log"
           grep -E "^(ℹ|#) fail 0$" "$RUNNER_TEMP/napi-loader.log"
+      - name: Test Electron and Node host lifecycle and authentication
+        run: node --test examples/electron-app/*.test.js examples/node-server/*.test.js
+      - name: Verify locked local tarball installation
+        run: node --test scripts/napi-install.test.cjs
       - name: Run the pack tool tests
         # Not on Windows: the test lists tarballs with `tar`, and the `tar`
         # first on a Windows runner's PATH reads `C:\...` as a remote host.
@@ -585,10 +607,10 @@ jobs:
             display="xvfb-run -a"
           fi
           if [[ "${{ matrix.arguments }}" == client-only ]]; then
-            bash scripts/napi-samples-verify.sh --client-only --client-tarball "$client"
+            bash scripts/napi-samples-verify.sh --client-only --client-tarball "$client" --checksums "$tarballs/SHA256SUMS"
           else
             # shellcheck disable=SC2086
-            $display bash scripts/napi-samples-verify.sh --relay-tarball "$relay" --client-tarball "$client"
+            $display bash scripts/napi-samples-verify.sh --relay-tarball "$relay" --client-tarball "$client" --checksums "$tarballs/SHA256SUMS"
           fi
 
   # Everything a release must satisfy that needs no credential, checked before

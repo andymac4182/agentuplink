@@ -50,12 +50,18 @@ export interface ConnectOptions {
   /** The canonical `https://…/fs` endpoint. Never a bare WebSocket URL. */
   endpoint: string;
   /**
-   * An access-token supplier, called for each explicit connect.
+   * An access-token supplier, called once for each authenticated HTTP request
+   * in an explicit connect: once for descriptor discovery and once for the
+   * WebSocket upgrade. A fresh token is useful when the descriptor request and
+   * upgrade are separated by an identity-provider refresh, but both values
+   * must authorize the same principal and grant. A host may refuse a changed
+   * identity with `401 UNAUTHENTICATED` or a changed grant with
+   * `409 CAPABILITIES_CHANGED`.
    *
-   * A supplier rather than a string, so the token is fresh and is never put in
-   * a config file. It is read once per connect and is never stored on the
-   * returned object: the client "exposes its immutable effective descriptor and
-   * lifecycle state, never raw tokens or raw host paths".
+   * A supplier rather than a string, so each request can receive a fresh token
+   * and no token is put in a config file. Returned tokens are never stored on
+   * the client: it "exposes its immutable effective descriptor and lifecycle
+   * state, never raw tokens or raw host paths".
    */
   token: () => string | Promise<string>;
   /** Cap the negotiated `msize` below the descriptor's, for testing and tuning. */

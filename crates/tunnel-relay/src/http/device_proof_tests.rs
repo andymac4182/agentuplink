@@ -19,6 +19,7 @@ use rcgen::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::{
     net::{TcpListener, TcpStream},
+    sync::Semaphore,
     time::timeout,
 };
 use tokio_tungstenite::{
@@ -41,11 +42,15 @@ use tunnel_protocol::{
         DeviceProofChallenge, DeviceProofMessage, DeviceProofRole, DeviceProofTranscript,
         decode_device_proof_message, encode_device_proof_message,
     },
+    rotation_control::{DataAttachmentPurpose, RotatePrepare, RotateRequest},
 };
 use tunnel_transport::{sign_key_proof, spki_sha256_from_der};
 use uuid::Uuid;
 
-use super::{DeviceKeyProofConfig, IssuedChallenge, MAX_PENDING_DEVICE_PROOFS, ProofRefusal};
+use super::{
+    DeviceKeyProofConfig, IssuedChallenge, MAX_PENDING_DEVICE_PROOFS, MAX_ROTATION_SOCKET_OVERLAP,
+    ProofRefusal, try_device_socket_permit,
+};
 use crate::{
     actor::RelayHandle,
     config::{RelayLimits, RelayOptions},
@@ -805,6 +810,77 @@ async fn registered(relay: &Relay) -> (Socket, tunnel_protocol::Welcome) {
     (socket, welcome)
 }
 
+/// Prove and register a control socket with the ordered-rotation profile so a
+/// test can ask the real actor for an authorized candidate ticket.
+async fn registered_rotation(relay: &Relay) -> (Socket, tunnel_protocol::Welcome) {
+    let mut socket = open(
+        relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("upgrade");
+    let issued = challenge(&mut socket).await;
+    let proof = relay
+        .device
+        .prove(&answer(&issued, DeviceProofRole::Control, None));
+    let proof_id = proof.message_id.clone();
+    send_proof(&mut socket, proof).await;
+    accepted(&mut socket, &proof_id).await;
+    let mut hello = Hello::new("hello-rotation", relay.device.connector_id(), MAJOR, 0);
+    hello.features = vec![
+        "echo".to_owned(),
+        crate::wire::ORDERED_ROTATION_FEATURE.to_owned(),
+    ];
+    let hello = ControlMessage::Hello(hello);
+    let text = crate::wire::encode_control_message(&hello).expect("encode rotation HELLO");
+    socket
+        .send(ClientMessage::Text(text.into()))
+        .await
+        .expect("send rotation HELLO");
+    let welcome = welcome(&mut socket).await;
+    (socket, welcome)
+}
+
+/// Ask the owner to start one real rotation and return its opaque candidate
+/// ticket.  This is the same authorized control path used by a connector's
+/// scheduled request; the test deliberately stops after PREPARE so the old
+/// carrier remains live while the candidate attaches.
+async fn request_rotation(
+    control: &mut Socket,
+    welcome: &tunnel_protocol::Welcome,
+) -> RotatePrepare {
+    let request = ControlMessage::RotateRequest(RotateRequest {
+        message_id: "rotation-request".to_owned(),
+        reply_to: String::new(),
+        session_id: welcome.session_id.clone(),
+        epoch: welcome.epoch,
+        owner_id: welcome.owner_id.clone().expect("rotation owner"),
+        generation: welcome.generation,
+        connection_id: welcome.connection_id.clone(),
+        desired_interval_ms: None,
+        reason: Some("scheduled_test".to_owned()),
+    });
+    let text = crate::wire::encode_control_message(&request).expect("encode rotation request");
+    control
+        .send(ClientMessage::Text(text.into()))
+        .await
+        .expect("send rotation request");
+    loop {
+        match next(control).await {
+            ClientMessage::Text(text) => match crate::wire::parse_control(text.as_bytes()) {
+                Ok(ControlMessage::RotatePrepare(prepare)) => return prepare,
+                Ok(ControlMessage::OwnerFence(_)) | Ok(ControlMessage::Ping(_)) => {}
+                Ok(other) => panic!("expected ROTATE_PREPARE, got {other:?}"),
+                Err(error) => panic!("invalid rotation response: {error}"),
+            },
+            ClientMessage::Ping(_) | ClientMessage::Pong(_) => {}
+            other => panic!("expected ROTATE_PREPARE, got {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_proven_control_socket_registers_without_a_tls_identity() {
     let relay = start(true, false).await;
@@ -862,6 +938,45 @@ async fn a_proven_data_socket_attaches_with_its_ticket_in_the_proof() {
         },
         other => panic!("expected DATA_READY, got {other:?}"),
     }
+}
+
+/// With one device's steady control/data pair already resident, the real
+/// ordered-rotation path can attach its authorized candidate on the bounded
+/// third socket.  The overlap is data-only: a fourth control proof still gets
+/// the typed socket-limit close.
+#[tokio::test]
+async fn an_authorized_rotation_candidate_uses_the_bounded_third_socket() {
+    let relay = start_with(true, false, one_device()).await;
+    let (mut control, welcome) = registered_rotation(&relay).await;
+    let _old_data = attach_data(&relay, &mut control, &welcome.attachment_ticket).await;
+    let prepare = request_rotation(&mut control, &welcome).await;
+    assert_eq!(
+        prepare.attachment_purpose,
+        DataAttachmentPurpose::RotationCandidate
+    );
+
+    // The base semaphore is full (control + old data), so this candidate can
+    // succeed only through the post-proof overlap permit.
+    let _candidate = attach_data(&relay, &mut control, &prepare.attachment_ticket).await;
+
+    let mut extra_control = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("the overlap must not be spent by the control route");
+    let issued = challenge(&mut extra_control).await;
+    let proof = relay
+        .device
+        .prove(&answer(&issued, DeviceProofRole::Control, None));
+    send_proof(&mut extra_control, proof).await;
+    assert_close(
+        next(&mut extra_control).await,
+        DEVICE_PROOF_SOCKET_LIMIT_CLOSE_CODE,
+        DEVICE_PROOF_SOCKET_LIMIT_CLOSE_REASON,
+    );
 }
 
 /// A data proof signs the ticket its socket carried.  Replayed on a real
@@ -1497,6 +1612,54 @@ fn one_device() -> RelayLimits {
         max_devices: 1,
         ..RelayLimits::default()
     }
+}
+
+/// The key-proof aggregate has two steady permits plus the existing
+/// eight-preparation data headroom. Controls stop at the two-socket ceiling,
+/// while data can consume and release all eight headroom permits in multiple
+/// waves. This deliberately does not infer candidate status from the opaque
+/// ticket; the actor remains authoritative for initial/candidate kind.
+#[test]
+fn rotation_overlap_is_bounded_and_data_only() {
+    let admission = Arc::new(Semaphore::new(
+        2usize.saturating_add(MAX_ROTATION_SOCKET_OVERLAP),
+    ));
+    let control = try_device_socket_permit(&admission, DeviceProofRole::Control)
+        .expect("the first steady socket");
+    let data = try_device_socket_permit(&admission, DeviceProofRole::Data)
+        .expect("the second steady socket");
+    assert_eq!(admission.available_permits(), MAX_ROTATION_SOCKET_OVERLAP);
+
+    assert!(try_device_socket_permit(&admission, DeviceProofRole::Control).is_none());
+
+    for wave in 0..2 {
+        let mut candidates = Vec::with_capacity(MAX_ROTATION_SOCKET_OVERLAP);
+        for index in 0..MAX_ROTATION_SOCKET_OVERLAP {
+            candidates.push(
+                try_device_socket_permit(&admission, DeviceProofRole::Data)
+                    .unwrap_or_else(|| panic!("wave {wave} data permit {index} unavailable")),
+            );
+        }
+        assert_eq!(admission.available_permits(), 0);
+        assert!(
+            try_device_socket_permit(&admission, DeviceProofRole::Data).is_none(),
+            "the eight-preparation data bound must not be exceeded"
+        );
+        assert!(
+            try_device_socket_permit(&admission, DeviceProofRole::Control).is_none(),
+            "controls must stop while data consumes the reserved headroom"
+        );
+        drop(candidates);
+        assert_eq!(admission.available_permits(), MAX_ROTATION_SOCKET_OVERLAP);
+    }
+
+    drop(data);
+    let second_control = try_device_socket_permit(&admission, DeviceProofRole::Control)
+        .expect("a released steady data permit admits the second control");
+    assert_eq!(admission.available_permits(), MAX_ROTATION_SOCKET_OVERLAP);
+    assert!(try_device_socket_permit(&admission, DeviceProofRole::Control).is_none());
+    drop(second_control);
+    drop(control);
 }
 
 /// Attach a data socket for `ticket` by key proof and wait for the relay's
