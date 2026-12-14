@@ -69,7 +69,6 @@ class ClientHost extends EventEmitter {
     this.lastStatus = null
     this.lastEvent = null
     this.state = 'idle'
-    this.stopPromise = null
     this.replacePromise = null
     this.closed = false
     this.failed = false
@@ -136,7 +135,6 @@ class ClientHost extends EventEmitter {
     const previousState = this.state
     this.replacementCancelled = false
     this.state = 'replacing'
-    this.emit('state', this.state)
     const operation = Promise.resolve()
       .then(() => this.#runCredentialPreflight(replacementOptions))
       .then(() => {
@@ -161,7 +159,10 @@ class ClientHost extends EventEmitter {
         this.emit('state', this.state)
       }
     })
+    // EventEmitter calls listeners synchronously. A listener that stops the
+    // host here must be able to cancel this replacement before it can spawn.
     this.replacePromise = tracked
+    this.emit('state', this.state)
     return tracked
   }
 
@@ -171,30 +172,36 @@ class ClientHost extends EventEmitter {
    * need to keep a second kill path.
    */
   stop(options = {}) {
-    if (this.replacePromise) this.replacementCancelled = true
+    return this.#requestStop(options, false)
+  }
+
+  #requestStop(options, close) {
     const normalized = normalizeStopOptions(options, this.stopBoundMs)
     if (!normalized.ok) return Promise.reject(normalized.error)
+    if (close) this.closed = true
+    if (this.replacePromise) this.replacementCancelled = true
     return this.#stopWorker(normalized.value)
   }
 
   #stopWorker({ reason = 'shutdown', boundMs = this.stopBoundMs, replacementDrain = false } = {}) {
     if (!this.workerRecord || this.workerRecord.exited) {
-      this.state = this.closed ? 'closed' : 'stopped'
-      this.emit('state', this.state)
+      const state = this.closed ? 'closed' : 'stopped'
+      if (this.state !== state) {
+        this.state = state
+        this.emit('state', this.state)
+      }
       return Promise.resolve()
     }
-    if (this.stopPromise) return this.stopPromise
-
     const record = this.workerRecord
+    // A stopped listener can start and stop a successor before the previous
+    // generation's promise callbacks run. Each worker owns its own stop.
+    if (record.stopPromise) return record.stopPromise
     record.stopRequested = true
     record.stopReason = safeReason(reason)
     record.replacementDrain = replacementDrain === true
+    record.startOptions = null
     if (!record.startSettled) this.#rejectStart(record, this.closed ? 'HOST_CLOSED' : 'CANCELLED')
-    this.state = 'stopping'
-    this.emit('state', this.state)
-    this.emit('stop-requested', { reason: record.stopReason })
-
-    this.stopPromise = new Promise((resolve) => {
+    record.stopPromise = new Promise((resolve) => {
       record.stopResolve = resolve
       record.stopTimer = this.setTimeout(() => {
         if (record.exited) return
@@ -212,14 +219,18 @@ class ClientHost extends EventEmitter {
           safeCall(() => record.worker.kill())
         }, this.killGraceMs)
       }, boundMs)
-    }).finally(() => {
-      if (this.stopPromise === record.stopPromise) this.stopPromise = null
     })
-    record.stopPromise = this.stopPromise
-    // Install the resolver before posting.  A fake (and, in practice, a very
-    // fast child) may synchronously emit `exit` when the stop command lands.
+    this.state = 'stopping'
+    this.emit('state', this.state)
+    this.emit('stop-requested', { reason: record.stopReason })
+    this.#sendStop(record)
+    return record.stopPromise
+  }
+
+  #sendStop(record) {
+    if (!record.spawned || record.exited || record.stopSent) return
+    record.stopSent = true
     this.#post(record, { type: 'stop' }, 'stop')
-    return this.stopPromise
   }
 
   /**
@@ -272,9 +283,8 @@ class ClientHost extends EventEmitter {
   }
 
   /** Stop and prevent any future worker from being started. */
-  close(options) {
-    this.closed = true
-    return this.stop(options)
+  close(options = {}) {
+    return this.#requestStop(options, true)
   }
 
   #runCredentialPreflight(options) {
@@ -321,6 +331,7 @@ class ClientHost extends EventEmitter {
       exited: false,
       spawned: false,
       stopRequested: false,
+      stopSent: false,
       stopReason: null,
       replacementDrain: false,
       forced: false,
@@ -343,13 +354,12 @@ class ClientHost extends EventEmitter {
     this.worker = worker
     this.workerRecord = record
     this.state = 'starting'
-    this.emit('state', this.state)
-
     record.startPromise = new Promise((resolve, reject) => {
       record.startResolve = resolve
       record.startReject = reject
     })
     this.#listen(record)
+    if (!record.exited) this.emit('state', this.state)
     return record.startPromise
   }
 
@@ -363,18 +373,17 @@ class ClientHost extends EventEmitter {
       if (record.exited) return
       record.spawned = true
       this.emit('spawn', { generation: record.generation, pid: safePid(worker.pid) })
+      if (record.exited) return
       if (record.stopRequested) {
-        record.startOptions = null
-        this.#rejectStart(record, this.closed ? 'HOST_CLOSED' : 'CANCELLED')
-        this.#post(record, { type: 'stop' }, 'stop')
+        this.#sendStop(record)
       } else if (this.#post(record, { type: 'start', options: record.startOptions }, 'start') && !record.exited) {
         // Do not retain PEM strings in the host once the structured-clone hand
         // off has completed.  The utility process owns its copy.
         record.startOptions = null
         record.profileAccepted = true
         this.state = 'running'
-        this.emit('state', this.state)
         this.#resolveStart(record)
+        this.emit('state', this.state)
       } else {
         record.startOptions = null
         if (!record.startSettled) this.#rejectStart(record, record.exited ? 'WORKER_EXITED' : 'IPC_UNAVAILABLE')

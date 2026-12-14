@@ -132,6 +132,8 @@ Before expiry, generate a fresh key on the device using `createDeviceCsr(deviceI
 
 Keep `profileToml` unchanged for a credential switch. For a different profile, stop the existing worker and start the new configuration explicitly. Pause new work and call `await host.replaceCredentials(nextOptions)`. This stops the old worker before starting the new one. Wait for a fresh `ready` event to confirm admission. A timeout or unexpected disconnect can leave application work with an unknown outcome. Confirm the result before resubmitting any operation with side effects.
 
+On logout, call `await host.stop()` to cancel a pending replacement and wait for the current worker to exit. A state listener can also request a stop during startup. Handle the pending start's `CANCELLED` rejection, or `HOST_CLOSED` if you used `close()`. Calls to `stop()` during the same worker's shutdown share its completion. Starting again after a stop creates a new worker.
+
 Use `host.refreshStatus()` for a new status snapshot, `host.reconnectNow()` after resume and `await host.close()` before quitting. A first launch with `--quit` exits without reading credentials. A second launch with `--quit` tells the existing instance to stop.
 
 ## Packaging

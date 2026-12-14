@@ -244,6 +244,84 @@ test('stop and close settle a start that has not spawned yet', async () => {
   assert.equal(closing.state, 'closed')
 })
 
+test('a stop in the starting callback cancels the start and sends no credentials', async () => {
+  const factory = new FakeFactory()
+  const host = hostFor(factory)
+  let stop
+  host.once('state', state => {
+    assert.equal(state, 'starting')
+    stop = host.stop()
+  })
+  const start = host.start(options('one'))
+  const worker = factory.workers[0]
+  worker.emit('spawn')
+  await assert.rejects(Promise.race([start, tick()]), { code: 'CANCELLED' })
+  await stop
+  assert.deepEqual(worker.messages, [{ type: 'stop' }])
+  assert.equal(host.state, 'stopped')
+})
+
+test('a stop in the replacing callback prevents a successor from starting', async () => {
+  const factory = new FakeFactory()
+  const host = hostFor(factory)
+  const started = host.start(options('one'))
+  factory.workers[0].emit('spawn')
+  await started
+  let stop
+  host.once('state', state => {
+    assert.equal(state, 'replacing')
+    stop = host.stop()
+  })
+  const replacement = host.replaceCredentials(options('two', 'one'))
+  await assert.rejects(Promise.race([replacement, tick()]), { code: 'REPLACEMENT_UNAVAILABLE' })
+  await stop
+  assert.equal(factory.workers.length, 1)
+  assert.equal(host.state, 'stopped')
+})
+
+test('a close in the stopping callback shares one ordered stop', async () => {
+  const factory = new FakeFactory()
+  const host = hostFor(factory)
+  const started = host.start(options('one'))
+  const worker = factory.workers[0]
+  worker.emit('spawn')
+  await started
+  let close
+  host.once('state', state => {
+    assert.equal(state, 'stopping')
+    close = host.close()
+  })
+  const stop = host.stop()
+  assert.equal(stop, close)
+  await stop
+  assert.equal(host.state, 'closed')
+  assert.equal(worker.messages.filter(m => m.type === 'stop').length, 1)
+})
+
+test('a worker started in the stopped callback owns a new stop promise', async () => {
+  const factory = new FakeFactory()
+  const host = hostFor(factory)
+  const started = host.start(options('one'))
+  factory.workers[0].emit('spawn')
+  await started
+  let nextStart
+  let nextStop
+  function restart(state) {
+    if (state !== 'stopped') return
+    host.off('state', restart)
+    nextStart = host.start(options('two'))
+    factory.workers[1].emit('spawn')
+    nextStop = host.stop()
+  }
+  host.on('state', restart)
+  const stop = host.stop()
+  assert.ok(nextStop)
+  assert.notEqual(stop, nextStop)
+  await Promise.all([stop, nextStart, nextStop])
+  assert.equal(host.hasWorker, false)
+  assert.deepEqual(factory.workers[1].messages.at(-1), { type: 'stop' })
+})
+
 test('public stop always cancels replacement and validates command bounds', async () => {
   const factory = new FakeFactory()
   const host = hostFor(factory, {
@@ -272,6 +350,23 @@ test('public stop always cancels replacement and validates command bounds', asyn
   await assert.rejects(fresh.command('stop', { boundMs: MAX_TIMER_MS + 1 }), { code: 'INVALID_CONFIG' })
   await assert.rejects(fresh.command('stop', { boundMs: -1 }), { code: 'INVALID_CONFIG' })
   await fresh.close()
+})
+
+test('invalid shutdown options leave an accepted replacement intact', async () => {
+  const factory = new FakeFactory()
+  const host = hostFor(factory)
+  const start = host.start(options('one'))
+  factory.workers[0].emit('spawn')
+  await start
+  const replacement = host.replaceCredentials(options('two', 'one'))
+  await assert.rejects(host.stop({ boundMs: -1 }), { code: 'INVALID_CONFIG' })
+  await assert.rejects(host.close({ boundMs: Infinity }), { code: 'INVALID_CONFIG' })
+  await tick()
+  assert.equal(factory.workers.length, 2)
+  factory.workers[1].emit('spawn')
+  await replacement
+  assert.equal(host.state, 'running')
+  await host.close()
 })
 
 test('constructor timer options are finite and capped', () => {
