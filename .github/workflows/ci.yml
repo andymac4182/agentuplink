@@ -337,6 +337,7 @@ jobs:
             -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/embedded-order.log"
           grep -F 'e1-92-embedded-order ok namespace=' "$RUNNER_TEMP/embedded-order.log"
           grep -F 'm6c56-same-device ok nonce=' "$RUNNER_TEMP/credential-handoff.log"
+          grep -F 'incumbent_expired=true' "$RUNNER_TEMP/credential-handoff.log"
       - name: Verify offline authority approvals through real Redis recovery
         run: cargo +1.95.0 test -p tunnel-authority --test recovery_redis --locked -- --ignored
       - name: Verify replacement-device credential-expiry workaround

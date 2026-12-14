@@ -28,6 +28,26 @@ const request = (headers = {}, fields = {}) => ({
   ...fields,
 })
 
+const testAbortSignal = () => {
+  let aborted = false
+  const listeners = new Set()
+  return {
+    get aborted() { return aborted },
+    get listenerCount() { return listeners.size },
+    addEventListener(type, listener) {
+      if (type === 'abort') listeners.add(listener)
+    },
+    removeEventListener(type, listener) {
+      if (type === 'abort') listeners.delete(listener)
+    },
+    abort() {
+      if (aborted) return
+      aborted = true
+      for (const listener of [...listeners]) listener()
+    },
+  }
+}
+
 const makeAuth = (overrides = {}) =>
   createConsumerAuth({
     issuer,
@@ -237,6 +257,74 @@ test('refuses closed requests, invalid host sessions and unsafe operation settin
   const refused = await auth.forRequestDetailed(request(), { lifetimeSeconds: Number.POSITIVE_INFINITY })
   assert.equal(refused.ok, false)
   assert.equal(JSON.stringify(refused).includes('Infinity'), false)
+})
+
+test('an already-aborted signal refuses before login and does not mint', async () => {
+  const controller = new AbortController()
+  controller.abort()
+  let calls = 0
+  const auth = makeAuth({
+    login: async () => {
+      calls += 1
+      return principal
+    },
+  })
+  const req = request()
+  const detailed = await auth.forRequestDetailed(req, { signal: controller.signal })
+  assert.deepEqual(detailed, { ok: false, code: 'REQUEST_CLOSED', status: 499, retryable: false })
+  assert.equal(await auth.forRequest(req, { signal: controller.signal }), null)
+  assert.equal(calls, 0)
+})
+
+test('outer cancellation aborts a stalled provider, cleans up and cannot mint late', async () => {
+  const outer = testAbortSignal()
+  let providerSignal
+  let release
+  let calls = 0
+  const auth = makeAuth({
+    login: async (_request, { signal }) => {
+      calls += 1
+      providerSignal = signal
+      return new Promise((resolve) => { release = resolve })
+    },
+  })
+  const pending = auth.forRequestDetailed(request(), { signal: outer })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(calls, 1)
+  assert.equal(outer.listenerCount, 1)
+
+  outer.abort()
+  const timeout = Symbol('auth cancellation timeout')
+  const result = await Promise.race([
+    pending,
+    new Promise((resolve) => setTimeout(() => resolve(timeout), 100)),
+  ])
+  assert.notEqual(result, timeout)
+  assert.deepEqual(result, { ok: false, code: 'REQUEST_CLOSED', status: 499, retryable: false })
+  assert.equal(providerSignal.aborted, true)
+  assert.equal(outer.listenerCount, 0)
+
+  // A provider that ignores its aborted signal may still settle later, but it
+  // must not be able to mint a token after the caller has gone away.
+  release(principal)
+  await new Promise((resolve) => setImmediate(resolve))
+})
+
+test('cancellation observed while validating operation fields prevents signing', async () => {
+  const outer = new AbortController()
+  const auth = makeAuth({ login: async () => { throw new Error('login should not run') } })
+  const req = request()
+  const marker = auth.injectVerifiedHost(req, principal)
+  const operation = {
+    signal: outer.signal,
+    verifiedPrincipal: marker,
+    get scope() {
+      outer.abort()
+      return 'echo:invoke'
+    },
+  }
+  const result = await auth.forRequestDetailed(req, operation)
+  assert.deepEqual(result, { ok: false, code: 'REQUEST_CLOSED', status: 499, retryable: false })
 })
 
 test('bounds and aborts a slow host login', async () => {

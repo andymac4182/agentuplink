@@ -1,6 +1,7 @@
 import { EVENT_QUEUE_CAPACITY, createDeviceCsr, startClient, version as clientVersion } from '@agentuplink/client-napi'
 import type { Client, ClientEvent, ClientOptions, DeviceCsr } from '@agentuplink/client-napi'
 import { EmbeddedRelay, version as relayVersion } from '@agentuplink/relay-napi'
+import type { DeviceCredentialError } from '@agentuplink/relay-napi'
 
 const options: ClientOptions = {
   profileToml: 'profile',
@@ -33,3 +34,26 @@ const update = {
 const receipt = await (await relay).addDeviceCredential(update)
 const active: boolean = await (await relay).isDeviceCredentialActive({ ...update, credentialId: receipt.credentialId })
 void active
+
+async function reconcileAfterUnknown(relayInstance: EmbeddedRelay): Promise<boolean> {
+  try {
+    await relayInstance.addDeviceCredential(update)
+    return true
+  } catch (caught: unknown) {
+    // Promise rejection values are unknown; the package's error contract is a
+    // discriminated union, so non-preflight branches expose the saved ID.
+    if (!EmbeddedRelay.isDeviceCredentialError(caught)) throw caught
+    const error: DeviceCredentialError = caught
+    if (error.code === 'CREDENTIAL_OUTCOME_UNKNOWN') {
+      const savedCredentialId: string = error.credentialId
+      return relayInstance.isDeviceCredentialActive({ ...update, credentialId: savedCredentialId })
+    }
+    if (error.code !== 'INVALID_CREDENTIAL') {
+      const savedCredentialId: string = error.credentialId
+      void savedCredentialId
+    }
+    return false
+  }
+}
+
+void reconcileAfterUnknown

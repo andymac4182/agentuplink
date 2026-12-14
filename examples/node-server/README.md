@@ -108,8 +108,11 @@ the Node process, not from the file.
 
 ## Consumer login and refresh
 
-For a host that already authenticates users, call `main` once in the server
-entry point. Both samples accept the same options. Supply your own
+To add the relay to an existing process, copy `host.js` and `consumer-auth.js`
+and follow the [dispatcher example](../../docs/embedding-guide.md#34-wiring-into-nodehttp).
+The executable samples own their listeners and signal handlers and exit the
+process on shutdown. To use either sample as your server entry point, call
+`main` once. Both samples accept the same options. Supply your own
 `verifySession` and derive access from the authenticated session. Omit
 `DEMO_USERS` outside a local demo.
 

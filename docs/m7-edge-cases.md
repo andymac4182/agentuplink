@@ -430,6 +430,21 @@ is excused like a stopped one.
   three relays ready and serving the device) and
   `e1_14_a_successful_probe_restores_an_absent_route_to_reachable`.
 
+## Device attachment after owner change (E1-94)
+
+[Task E1-94](tasks.md) extends the EC-023 and EC-025 handover cases to
+device socket admission. A former owner with a warm local route must read
+the authoritative owner when it receives a fresh data ticket from a client
+whose new control socket landed on another node. The peer binding must
+match that owner and boot. Keep consumer routing, one-hop forwarding, the
+cache generation fence and the two-socket steady state intact.
+
+Verified locally. Completed at 2026-12-14T13:33:49+10:00. The warm-cache
+regression, an installed Electron worker changing Node owners without a
+deadline retry, and the three-relay `verify-m7-ec023-owner-death` and
+`verify-m7-ec025-handover` gates all passed. The original matrix keeps its
+98 source cases and their historical results.
+
 ## M7 completion rule
 
 The matrix is complete only when every applicable row has a concrete test or
@@ -557,3 +572,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-09-28T10:37:10+10:00: M7-C217 re-verified with new scope after the Opus review of #241 (bounded re-sample when the next attempt begins after the exchange; witness bounds documented as shadowing M2-06's strict-advance check for the partial gate); hosted M7 green on PR run 36359568039 at `80f45237` (PR-run evidence, not main). The matrix count and row statuses are unchanged; completions are recorded in [tasks.md](tasks.md#completion-history).
 - 2026-12-06T13:19:06+10:00: Task-row link E1-14 added and verified local (first completion): a required peer route whose liveness beacon is absent on two consecutive successful reads is excused from readiness; a present beacon, a failed read and any answer from the peer fail closed. Local evidence only (`e1_embedded_node` case 5 with a real `kill -KILL`, the `e1_14_*` relay tests and the `e1_relay_beacon_*` Redis tests). Extends FP-10/EC-010/EC-011 and EC-023; the matrix count and row statuses are unchanged; completions are recorded in [tasks.md](tasks.md#completion-history).
 - 2026-12-07T08:14:05+10:00: Task-row link E1-38 added (open, not a completion): a deliberate change to verified M7 behaviour. A relay that stops in order now writes a graceful departure marker, and a survivor that reads a marker matching the last beacon boot it observed excuses that peer from readiness on one pass, so survivors need not report unready through an announced stop; a killed relay, a present beacon and a failed read still fail closed. Touches FP-10/EC-011 (route reachability is part of readiness) and EC-023 (owner death); `verify-m7-production` now takes its fail-closed readiness evidence from a cut path and asserts survivor readiness across the graceful stop. Every changed assertion is listed old → new in [tasks.md](tasks.md) E1-38 and E1-58. Local evidence only on `b21fa5f2` (whole `scripts/m7-harness-verify.sh`, one run, macOS); no hosted run, and the owner has not yet acknowledged the change. The matrix count and row statuses are unchanged.
+- 2026-12-14T13:19:34+10:00 — [E1-94](tasks.md) added as an open device-attachment case alongside EC-023 and EC-025. Two installed handoffs reached a fresh epoch only after a ten-second timeout. The historical consumer cases retain their original scope and dates.
+- 2026-12-14T13:33:49+10:00 — [E1-94](tasks.md) first completion locally. Fresh authenticated device routes and the immediate worker change passed alongside the EC-023 and EC-025 three-relay gates. Consumer cache behaviour remains unchanged.

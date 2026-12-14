@@ -49,9 +49,15 @@ describing a procedure the code does not have.**
 >    Restart `connect` with the same profile. The fresh process claims
 >    a new control/data session and a greater owner epoch; verify both in
 >    `tunnel-client status --config PATH --json` and verify the existing service
->    and grant still work. The old credential remains usable only through the
->    explicit overlap (or until an earlier `revoke-credential`).
-> 5. A lost private key does not prevent replacement while its catalog
+>    and grant still work. Old-key registrations fail at the overlap deadline
+>    or on earlier revocation. The owner retires an existing session on its
+>    next credential check, normally every 500 ms for up to 64 sessions per
+>    tick. Stop the incumbent deliberately before the deadline.
+> 5. Keep a count of every registration for this device, including its initial
+>    key and expired or revoked records. Each rotation checks this history.
+>    The default Redis catalog limit is 1,024 credentials per device. Arrange
+>    re-enrolment before reaching that limit. Preserve historical records.
+> 6. A lost private key does not prevent replacement while its catalog
 >    credential is still active: the operator needs its recorded predecessor
 >    ID, not possession of the old key. If the predecessor is expired or
 >    revoked, or its current catalog state cannot be reconciled, `add-credential`

@@ -130,7 +130,7 @@ async function connect({ profileToml, certificatePem, privateKeyPem, serverCaPem
 
 Before expiry, generate a fresh key on the device using `createDeviceCsr(deviceId)` in a trusted utility process. Send only the CSR to your issuer and wait for your Node server to confirm [the new registration](../../docs/embedding-guide.md#renew-the-same-device-before-expiry). The controller checks the certificate lifetime and key match before draining a healthy worker. A second replacement while one is running fails with `REPLACEMENT_BUSY`.
 
-Pause new work and call `await host.replaceCredentials(nextOptions)`. This stops the old worker before starting the new one. Wait for a fresh `ready` event to confirm admission. A timeout or unexpected disconnect can leave application work with an unknown outcome. Confirm the result before resubmitting any operation with side effects.
+Keep `profileToml` unchanged for a credential switch. For a different profile, stop the existing worker and start the new configuration explicitly. Pause new work and call `await host.replaceCredentials(nextOptions)`. This stops the old worker before starting the new one. Wait for a fresh `ready` event to confirm admission. A timeout or unexpected disconnect can leave application work with an unknown outcome. Confirm the result before resubmitting any operation with side effects.
 
 Use `host.refreshStatus()` for a new status snapshot, `host.reconnectNow()` after resume and `await host.close()` before quitting. A first launch with `--quit` exits without reading credentials. A second launch with `--quit` tells the existing instance to stop.
 

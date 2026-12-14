@@ -3,7 +3,7 @@
 #
 #   scripts/napi-samples-verify.sh --relay-tarball PATH --client-tarball PATH
 #   scripts/napi-samples-verify.sh --client-only --client-tarball PATH
-#   ... [--checksums SHA256SUMS]
+#   ... [--checksums SHA256SUMS] [--sdk-tarball PATH]
 #
 # It copies each example to a temporary directory, installs the addon there
 # from its tarball with scripts/napi-install.cjs (which checks the package
@@ -24,7 +24,9 @@
 # embedded in the test process.  Needs no Redis.
 #
 # Options: --checksums SHA256SUMS verifies both tarballs against a workflow
-# checksum sidecar; --keep leaves the temporary directory behind (it is always
+# checksum sidecar. --sdk-tarball exercises the packed filesystem SDK in an
+# offline consumer instead of the TS checkout (both-host runs only).
+# --keep leaves the temporary directory behind (it is always
 # kept, and named, when the gate fails).  Environment: CARGO names cargo;
 # E1_ELECTRON_ARGS is passed to Electron (for example `--no-sandbox`).
 #
@@ -39,6 +41,7 @@ die() {
 
 relay_tarball=""
 client_tarball=""
+sdk_tarball=""
 checksums=""
 client_only=0
 keep=0
@@ -52,6 +55,11 @@ while [ $# -gt 0 ]; do
     --client-tarball)
       [ $# -ge 2 ] || die "--client-tarball needs a path"
       client_tarball=$2
+      shift 2
+      ;;
+    --sdk-tarball)
+      [ $# -ge 2 ] || die "--sdk-tarball needs a path"
+      sdk_tarball=$2
       shift 2
       ;;
     --checksums)
@@ -68,7 +76,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     *)
-      die "unknown argument $1 (usage: --relay-tarball PATH --client-tarball PATH [--checksums SHA256SUMS] | --client-only --client-tarball PATH [--checksums SHA256SUMS]; --keep)"
+      die "unknown argument $1 (usage: --relay-tarball PATH --client-tarball PATH [--checksums SHA256SUMS] [--sdk-tarball PATH] | --client-only --client-tarball PATH [--checksums SHA256SUMS]; --keep)"
       ;;
   esac
 done
@@ -89,6 +97,11 @@ absolute_file() {
 
 [ -n "$client_tarball" ] || die "--client-tarball is required"
 client_tarball=$(absolute_file "$client_tarball")
+unset E1_FS_SDK
+if [ -n "$sdk_tarball" ]; then
+  [ "$client_only" -eq 0 ] || die "--sdk-tarball requires both samples"
+  sdk_tarball=$(absolute_file "$sdk_tarball")
+fi
 if [ -n "$checksums" ]; then
   checksums=$(absolute_file "$checksums")
 fi
@@ -186,6 +199,18 @@ if [ "$client_only" -eq 0 ]; then
   copy_example node-server
   install_tarball node-server "$relay_tarball" @agentuplink/relay-napi
   export SAMPLES_NODE_SERVER_DIR="$work/node-server"
+  if [ -n "$sdk_tarball" ]; then
+    say "installing the compiled filesystem SDK in an isolated consumer"
+    export E1_FS_SDK="$work/sdk-consumer"
+    mkdir "$E1_FS_SDK"
+    (
+      cd "$E1_FS_SDK"
+      printf '%s\n' '{"name":"sample-sdk-consumer","private":true}' > package.json
+      npm install --package-lock-only --offline --omit=peer --ignore-scripts --no-audit --no-fund "$sdk_tarball"
+      npm ci --offline --omit=peer --ignore-scripts --no-audit --no-fund
+      node --input-type=module -e 'import {connectFilesystem} from "@agent-tunnel/client"; if (typeof connectFilesystem !== "function") process.exit(1)'
+    ) >&2
+  fi
   # The gate starts the real authority, and prepares each relay's state file
   # with the relay executable, as an operator does.
   say "building tunnel-relay, tunnel-authority and the embedded protocol fixtures"

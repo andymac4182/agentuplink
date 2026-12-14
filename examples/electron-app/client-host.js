@@ -10,6 +10,7 @@ const { errorCode, sanitizeEvent, sanitizeStatus, safeCode } = require('./client
 const DEFAULT_STOP_BOUND_MS = 5000
 const DEFAULT_KILL_GRACE_MS = 1000
 const DEFAULT_STATUS_TIMEOUT_MS = 2000
+const MAX_TIMER_MS = 60_000
 
 function noop() {}
 
@@ -54,9 +55,9 @@ class ClientHost extends EventEmitter {
     this.workerFactory = workerFactory
     this.workerPath = workerPath
     this.serviceName = serviceName
-    this.stopBoundMs = Number.isFinite(stopBoundMs) && stopBoundMs >= 0 ? stopBoundMs : DEFAULT_STOP_BOUND_MS
-    this.killGraceMs = Number.isFinite(killGraceMs) && killGraceMs >= 0 ? killGraceMs : DEFAULT_KILL_GRACE_MS
-    this.statusTimeoutMs = Number.isFinite(statusTimeoutMs) && statusTimeoutMs >= 0 ? statusTimeoutMs : DEFAULT_STATUS_TIMEOUT_MS
+    this.stopBoundMs = normalizeTimerOption(stopBoundMs, DEFAULT_STOP_BOUND_MS)
+    this.killGraceMs = normalizeTimerOption(killGraceMs, DEFAULT_KILL_GRACE_MS)
+    this.statusTimeoutMs = normalizeTimerOption(statusTimeoutMs, DEFAULT_STATUS_TIMEOUT_MS)
     this.setTimeout = setTimeoutFn
     this.clearTimeout = clearTimeoutFn
     this.logger = typeof logger === 'function' ? logger : noop
@@ -97,7 +98,14 @@ class ClientHost extends EventEmitter {
     if (this.workerRecord && !this.workerRecord.exited) {
       return Promise.reject(new Error('client host is already running'))
     }
-    return this.#spawn(snapshotClientOptions(options))
+    let startOptions
+    try {
+      startOptions = snapshotClientOptions(options)
+      validateClientOptions(startOptions)
+    } catch (error) {
+      return Promise.reject(clientOptionsError(error))
+    }
+    return this.#spawn(startOptions)
   }
 
   /**
@@ -112,8 +120,18 @@ class ClientHost extends EventEmitter {
     let replacementOptions
     try {
       replacementOptions = snapshotClientOptions(options)
+      validateClientOptions(replacementOptions)
     } catch (error) {
-      return Promise.reject(preflightError(error))
+      return Promise.reject(clientOptionsError(error))
+    }
+    const current = this.workerRecord
+    if (!current || current.exited) return Promise.reject(safeError('REPLACEMENT_UNAVAILABLE'))
+    if (current.stopRequested || !current.profileAccepted) return Promise.reject(safeError('REPLACEMENT_BUSY'))
+    if (replacementOptions.profileToml !== current.profileToml) {
+      // A profile change is a different client configuration, not a
+      // credential rotation.  Keep the current worker intact; callers should
+      // stop/close it explicitly and start a new host generation.
+      return Promise.reject(safeError('INVALID_CONFIG'))
     }
     const previousState = this.state
     this.replacementCancelled = false
@@ -126,7 +144,7 @@ class ClientHost extends EventEmitter {
         // is no longer a truthful view of the generation being installed.
         this.lastStatus = null
         this.lastEvent = null
-        return this.stop({ reason: 'credential-replacement' })
+        return this.#stopWorker({ reason: 'credential-replacement', replacementDrain: true })
       })
       .then(() => {
         if (this.closed) throw safeError('HOST_CLOSED')
@@ -152,8 +170,14 @@ class ClientHost extends EventEmitter {
    * gone away, including a worker crash or a bounded abort; callers do not
    * need to keep a second kill path.
    */
-  stop({ reason = 'shutdown', boundMs = this.stopBoundMs } = {}) {
-    if (this.replacePromise && reason !== 'credential-replacement') this.replacementCancelled = true
+  stop(options = {}) {
+    if (this.replacePromise) this.replacementCancelled = true
+    const normalized = normalizeStopOptions(options, this.stopBoundMs)
+    if (!normalized.ok) return Promise.reject(normalized.error)
+    return this.#stopWorker(normalized.value)
+  }
+
+  #stopWorker({ reason = 'shutdown', boundMs = this.stopBoundMs, replacementDrain = false } = {}) {
     if (!this.workerRecord || this.workerRecord.exited) {
       this.state = this.closed ? 'closed' : 'stopped'
       this.emit('state', this.state)
@@ -163,10 +187,12 @@ class ClientHost extends EventEmitter {
 
     const record = this.workerRecord
     record.stopRequested = true
-    record.stopReason = reason
+    record.stopReason = safeReason(reason)
+    record.replacementDrain = replacementDrain === true
+    if (!record.startSettled) this.#rejectStart(record, this.closed ? 'HOST_CLOSED' : 'CANCELLED')
     this.state = 'stopping'
     this.emit('state', this.state)
-    this.emit('stop-requested', { reason })
+    this.emit('stop-requested', { reason: record.stopReason })
 
     this.stopPromise = new Promise((resolve) => {
       record.stopResolve = resolve
@@ -241,7 +267,7 @@ class ClientHost extends EventEmitter {
     if (type === 'status') return this.refreshStatus()
     const input = fields && typeof fields === 'object' ? fields : {}
     if (type === 'reconnect-now' || type === 'reconnect') return this.reconnectNow(input.reason)
-    if (type === 'stop') return this.stop(input)
+    if (type === 'stop') return this.stop(fields)
     return false
   }
 
@@ -296,6 +322,7 @@ class ClientHost extends EventEmitter {
       spawned: false,
       stopRequested: false,
       stopReason: null,
+      replacementDrain: false,
       forced: false,
       stopTimer: null,
       killTimer: null,
@@ -306,9 +333,12 @@ class ClientHost extends EventEmitter {
       statusResolve: null,
       statusPromise: null,
       startOptions: options,
+      profileToml: options.profileToml,
+      profileAccepted: false,
       startResolve: null,
       startReject: null,
       startPromise: null,
+      startSettled: false,
     }
     this.worker = worker
     this.workerRecord = record
@@ -334,18 +364,21 @@ class ClientHost extends EventEmitter {
       record.spawned = true
       this.emit('spawn', { generation: record.generation, pid: safePid(worker.pid) })
       if (record.stopRequested) {
+        record.startOptions = null
+        this.#rejectStart(record, this.closed ? 'HOST_CLOSED' : 'CANCELLED')
         this.#post(record, { type: 'stop' }, 'stop')
-      } else if (this.#post(record, { type: 'start', options: record.startOptions }, 'start')) {
+      } else if (this.#post(record, { type: 'start', options: record.startOptions }, 'start') && !record.exited) {
         // Do not retain PEM strings in the host once the structured-clone hand
         // off has completed.  The utility process owns its copy.
         record.startOptions = null
+        record.profileAccepted = true
         this.state = 'running'
         this.emit('state', this.state)
-        record.startResolve()
+        this.#resolveStart(record)
       } else {
         record.startOptions = null
-        record.startReject(safeError('IPC_UNAVAILABLE'))
-        safeCall(() => worker.kill())
+        if (!record.startSettled) this.#rejectStart(record, record.exited ? 'WORKER_EXITED' : 'IPC_UNAVAILABLE')
+        if (!record.exited) safeCall(() => worker.kill())
       }
     })
     worker.on('message', (message) => this.#message(record, message))
@@ -403,7 +436,7 @@ class ClientHost extends EventEmitter {
     const diagnostic = { code: errorCode(error, 'WORKER_ERROR') }
     this.emit('worker-error', diagnostic)
     if (!record.spawned && !record.exited) {
-      record.startReject(safeError(diagnostic.code))
+      this.#rejectStart(record, diagnostic.code)
       safeCall(() => record.worker.kill())
     } else if (!record.stopRequested) {
       // Electron's `error` is a process-level failure, not a native client
@@ -416,7 +449,7 @@ class ClientHost extends EventEmitter {
   #workerFailure(record, code) {
     this.failed = true
     this.emit('worker-error', { code })
-    if (record.startReject) record.startReject(safeError(code))
+    this.#rejectStart(record, code)
     safeCall(() => record.worker.kill())
     if (!record.exited) this.#exit(record, 1, null)
   }
@@ -429,7 +462,9 @@ class ClientHost extends EventEmitter {
     record.startOptions = null
     record.statusRequested = false
     this.#resolveStatusRequest(record)
-    if (record.startReject && !record.spawned) record.startReject(safeError('WORKER_EXITED'))
+    if (!record.startSettled) {
+      this.#rejectStart(record, record.stopRequested ? (this.closed ? 'HOST_CLOSED' : 'CANCELLED') : 'WORKER_EXITED')
+    }
     if (record.stopResolve) record.stopResolve()
 
     if (!record.stopRequested || record.forced || code !== 0) this.failed = true
@@ -439,7 +474,7 @@ class ClientHost extends EventEmitter {
       this.worker = null
       this.workerRecord = null
       if (this.failed || this.forcedDrain) this.state = 'failed'
-      else if (this.replacePromise && record.stopReason === 'credential-replacement') this.state = 'replacing'
+      else if (this.replacePromise && record.replacementDrain) this.state = 'replacing'
       else if (!this.closed && !record.stopRequested) this.state = 'failed'
       else this.state = this.closed ? 'closed' : 'stopped'
       this.emit('state', this.state)
@@ -451,6 +486,24 @@ class ClientHost extends EventEmitter {
       reason: record.stopReason,
       generation: record.generation,
     })
+  }
+
+  #resolveStart(record) {
+    if (record.startSettled) return
+    record.startSettled = true
+    const resolve = record.startResolve
+    record.startResolve = null
+    record.startReject = null
+    if (resolve) resolve()
+  }
+
+  #rejectStart(record, code) {
+    if (record.startSettled) return
+    record.startSettled = true
+    const reject = record.startReject
+    record.startResolve = null
+    record.startReject = null
+    if (reject) reject(safeError(code))
   }
 
   #resolveStatusRequest(record) {
@@ -562,15 +615,79 @@ function snapshotClientOptions(options) {
   // Keep unknown fields in the snapshot too.  The native client's own
   // validation must still reject a typo such as `reconect`; silently dropping
   // it here would turn a useful INVALID_CONFIG into a misleading start.
-  const fields = new Set([...CLIENT_OPTION_FIELDS, ...Object.keys(options)])
+  let fields
+  try {
+    fields = new Set([...CLIENT_OPTION_FIELDS, ...Object.keys(options)])
+  } catch {
+    throw safeError('CREDENTIAL_PREFLIGHT_FAILED')
+  }
   for (const field of fields) {
     try {
-      if (options[field] !== undefined) snapshot[field] = options[field]
+      const value = options[field]
+      if (value !== undefined) {
+        // `defineProperty` keeps a hostile-but-plain `__proto__` key as an
+        // own option so validation rejects it instead of changing the
+        // snapshot's prototype.
+        Object.defineProperty(snapshot, field, {
+          configurable: true,
+          enumerable: true,
+          value,
+          writable: true,
+        })
+      }
     } catch {
       throw safeError('CREDENTIAL_PREFLIGHT_FAILED')
     }
   }
   return snapshot
+}
+
+function normalizeTimerOption(value, fallback) {
+  if (value === undefined) return fallback
+  if (!Number.isSafeInteger(value) || value < 0) return fallback
+  return Math.min(value, MAX_TIMER_MS)
+}
+
+function normalizeStopOptions(options, defaultBound) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    return { ok: false, error: safeError('INVALID_CONFIG') }
+  }
+  try {
+    const boundMs = options.boundMs === undefined ? defaultBound : options.boundMs
+    if (!Number.isSafeInteger(boundMs) || boundMs < 0 || boundMs > MAX_TIMER_MS) {
+      return { ok: false, error: safeError('INVALID_CONFIG') }
+    }
+    return {
+      ok: true,
+      value: {
+        boundMs,
+        reason: options.reason === undefined ? 'shutdown' : safeReason(options.reason),
+      },
+    }
+  } catch {
+    return { ok: false, error: safeError('INVALID_CONFIG') }
+  }
+}
+
+function validateClientOptions(options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) throw safeError('INVALID_CONFIG')
+  for (const key of Object.keys(options)) {
+    if (!CLIENT_OPTION_FIELDS.includes(key)) throw safeError('INVALID_CONFIG')
+  }
+  for (const field of ['profileToml', 'certificatePem', 'privateKeyPem', 'serverCaPem']) {
+    const value = options[field]
+    if (typeof value !== 'string' || value.length === 0 || value.length > 1_048_576) {
+      throw safeError('INVALID_CONFIG')
+    }
+  }
+  if (options.reconnect !== undefined && typeof options.reconnect !== 'boolean') {
+    throw safeError('INVALID_CONFIG')
+  }
+  return options
+}
+
+function clientOptionsError() {
+  return safeError('INVALID_CONFIG')
 }
 
 function safePid(pid) {
@@ -620,6 +737,7 @@ module.exports = {
   DEFAULT_KILL_GRACE_MS,
   DEFAULT_STOP_BOUND_MS,
   DEFAULT_STATUS_TIMEOUT_MS,
+  MAX_TIMER_MS,
   EmbeddedClientHost: ClientHost,
   createElectronClientHost,
   preflightCredentials,

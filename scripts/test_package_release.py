@@ -351,6 +351,21 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("examples/m1-client.toml", windows)
         self.assertFalse([path for path in windows if "relay" in path or "catalog" in path], windows)
 
+    def test_pinned_example_links_refer_to_shipped_files_or_directories(self):
+        # A source directory link can lose its trailing slash when pinned.
+        # Check the same text a reader and the native archive verifier use.
+        documents = release_documents(ROOT)
+        target = next(t for t in TARGETS if not t.endswith("windows-msvc"))
+        files = set(release_examples(ROOT, target))
+        staged = [package_release.staged_document(ROOT, document, set(documents), self.sha)
+                  for document in documents]
+        for example in package_release.named_examples(staged):
+            with self.subTest(example=example):
+                if example.endswith("/"):
+                    self.assertTrue(any(name.startswith(example) for name in files))
+                else:
+                    self.assertIn(example, files)
+
     def test_an_additional_target_is_a_full_archive_and_is_published(self):
         # docs/tasks.md E1-77: published with every release, full binary set,
         # not advertised.  The real manifest declares one.

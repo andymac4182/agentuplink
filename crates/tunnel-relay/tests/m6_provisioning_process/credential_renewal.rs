@@ -13,6 +13,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 
 const HANDOFF_OVERLAP: ChronoDuration = ChronoDuration::seconds(10);
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(120);
+const INCUMBENT_EXPIRY_BOUND: Duration = Duration::from_secs(20);
 
 struct Session {
     id: String,
@@ -175,6 +176,10 @@ fn issue_certificate(
 }
 
 fn prepare_successor(fixture: &Provisioned) -> (PathBuf, PathBuf) {
+    prepare_successor_named(fixture, "successor.csr")
+}
+
+fn prepare_successor_named(fixture: &Provisioned, csr_name: &str) -> (PathBuf, PathBuf) {
     let dir = fixture
         .client_config
         .parent()
@@ -186,9 +191,49 @@ fn prepare_successor(fixture: &Provisioned) -> (PathBuf, PathBuf) {
         Command::new(&fixture.client_bin)
             .args(["credentials", "renew", "--config"])
             .arg(&fixture.client_config)
-            .args(["--csr-out", "successor.csr"]),
+            .args(["--csr-out", csr_name]),
     );
-    (dir.clone(), dir.join("successor.csr"))
+    (dir.clone(), dir.join(csr_name))
+}
+
+fn save_incumbent_profile(fixture: &Provisioned, ipc: &Workdir) -> PathBuf {
+    let dir = fixture
+        .client_config
+        .parent()
+        .expect("profile directory")
+        .to_owned();
+    let credentials = dir.join("credentials");
+    fs::copy(
+        credentials.join("device-key.pem"),
+        credentials.join("device-key.pem.incumbent"),
+    )
+    .expect("save incumbent private key");
+    fs::copy(
+        credentials.join("device-cert-chain.pem"),
+        credentials.join("device-cert-chain.pem.incumbent"),
+    )
+    .expect("save incumbent certificate");
+
+    let profile = fs::read_to_string(&fixture.client_config).expect("incumbent profile");
+    let source_ipc = format!("ipc_path = {}", toml_string(&ipc.0.join("s")));
+    let incumbent_ipc = format!("ipc_path = {}", toml_string(&ipc.0.join("i")));
+    let profile = profile
+        .replace(
+            "credentials/device-key.pem",
+            "credentials/device-key.pem.incumbent",
+        )
+        .replace(
+            "credentials/device-cert-chain.pem",
+            "credentials/device-cert-chain.pem.incumbent",
+        )
+        .replace(&source_ipc, &incumbent_ipc);
+    assert!(
+        profile.contains(&incumbent_ipc),
+        "incumbent profile must use its distinct IPC path"
+    );
+    let config = dir.join("incumbent.toml");
+    fs::write(&config, profile).expect("write incumbent profile");
+    config
 }
 
 fn start_connector(fixture: &Provisioned, config: &Path, log: &Path) -> Running {
@@ -278,6 +323,33 @@ async fn echo_until_ready(fixture: &Provisioned, token: &str, payload: &str) -> 
     }
 }
 
+async fn echo_once(fixture: &Provisioned, token: &str, payload: &str) -> Vec<u8> {
+    let path = format!(
+        "/v1/devices/{}/services/{}/echo",
+        fixture.device, fixture.service
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        consumer_post(
+            fixture.consumer,
+            &fixture.pki.ca_pem,
+            &path,
+            token,
+            payload.as_bytes(),
+        ),
+    )
+    .await
+    .expect("near-deadline echo request");
+    let (status, body) = result.expect("near-deadline echo transport");
+    assert_eq!(
+        status,
+        200,
+        "incumbent must remain live near the overlap deadline: {}",
+        String::from_utf8_lossy(&body)
+    );
+    body
+}
+
 async fn stop_connector(fixture: &Provisioned, config: &Path, process: &mut Running) {
     command_output(
         fixture,
@@ -298,6 +370,36 @@ async fn stop_connector(fixture: &Provisioned, config: &Path, process: &mut Runn
             "disconnect left connector running"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_for_expired_incumbent(process: &mut Running, log: &Path) {
+    let deadline = Instant::now() + INCUMBENT_EXPIRY_BOUND;
+    loop {
+        if let Some(status) = process.0.try_wait().expect("poll expired incumbent") {
+            assert_eq!(
+                status.code(),
+                Some(3),
+                "expired incumbent must stop with a credential refusal: {}",
+                fs::read_to_string(log).unwrap_or_default()
+            );
+            let output = fs::read_to_string(log).expect("expired incumbent log");
+            assert!(
+                output.contains("\"code\":\"CREDENTIAL_ERROR\""),
+                "expired incumbent must publish CREDENTIAL_ERROR: {output}"
+            );
+            assert!(
+                output.contains("refused this device's identity"),
+                "expired incumbent must name the identity refusal: {output}"
+            );
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "incumbent did not stop within {INCUMBENT_EXPIRY_BOUND:?}: {}",
+            fs::read_to_string(log).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -638,12 +740,139 @@ async fn drill() {
         Some("1"),
         "successor remains active after old credential expiry"
     );
+
+    // Keep the first successor live while publishing a second successor. This
+    // exercises the incumbent path: its pinned old key must be closed by the
+    // relay after the predecessor deadline, and its automatic reconnect with
+    // that same key must become the terminal identity refusal. The first
+    // rotation above deliberately retains the explicit orderly stop/start
+    // handoff; this second rotation covers expiry-driven retirement as well.
+    let incumbent_config = save_incumbent_profile(&fixture, &ipc);
+    let incumbent_log = fixture.work.join("same-device-incumbent.log");
+    let mut incumbent_process = start_connector(&fixture, &incumbent_config, &incumbent_log);
+    let incumbent_session = ready(
+        &fixture,
+        &mut incumbent_process,
+        &incumbent_log,
+        Some(&new_session),
+    )
+    .await;
+    let incumbent_payload = format!("m6c56-incumbent-{}", fixture.nonce);
+    let incumbent_body = echo_until_ready(&fixture, &token, &incumbent_payload).await;
+    assert_eq!(
+        String::from_utf8_lossy(&incumbent_body),
+        format!("{}{incumbent_payload}", CANARY),
+        "the incumbent successor must retain the original grant before expiry"
+    );
+
+    let (successor_two_dir, csr_two) = prepare_successor_named(&fixture, "successor-2.csr");
+    // Use the configured external issuer for the real successor, matching the
+    // first handoff's trust boundary while retaining a distinct key.
+    let trusted_successor_two_certificate = successor_two_dir.join("trusted-cert-2.pem");
+    issue_certificate(
+        &fixture,
+        &csr_two,
+        &fixture.device_ca,
+        &fixture.device_ca_key,
+        &trusted_successor_two_certificate,
+        "trusted second successor",
+    );
+    let successor_two_credential = Uuid::new_v4();
+    let overlap_until_two = Utc::now() + HANDOFF_OVERLAP;
+    assert!(
+        overlap_until_two > overlap_until,
+        "the incumbent regression must use a later predecessor deadline"
+    );
+    let record_two = successor_two_dir.join("credential-2.toml");
+    write_credential_record(
+        &record_two,
+        tenant,
+        fixture.device,
+        owner,
+        successor_credential,
+        successor_two_credential,
+        "trusted-cert-2.pem",
+        overlap_until_two,
+    );
+    command_output(
+        &fixture,
+        "add second credential",
+        &mut add_credential_command(&fixture, &record_two, false),
+    );
+    command_output(
+        &fixture,
+        "install the second registered successor",
+        Command::new(&fixture.client_bin)
+            .args(["credentials", "renew", "--config"])
+            .arg(&fixture.client_config)
+            .args(["--certificate", "trusted-cert-2.pem"]),
+    );
+    let during_second_overlap = echo_until_ready(
+        &fixture,
+        &token,
+        &format!("m6c56-during-second-overlap-{}", fixture.nonce),
+    )
+    .await;
+    assert!(String::from_utf8_lossy(&during_second_overlap).starts_with(CANARY));
+
+    let near_deadline_wait = (overlap_until_two - Utc::now())
+        .num_milliseconds()
+        .saturating_sub(2_000)
+        .max(0) as u64;
+    tokio::time::sleep(Duration::from_millis(near_deadline_wait)).await;
+    let near_deadline_payload = format!("m6c56-near-second-deadline-{}", fixture.nonce);
+    let near_deadline_body = echo_once(&fixture, &token, &near_deadline_payload).await;
+    assert_eq!(
+        String::from_utf8_lossy(&near_deadline_body),
+        format!("{}{near_deadline_payload}", CANARY)
+    );
+    let wait_ms = (overlap_until_two - Utc::now()).num_milliseconds().max(0) as u64 + 500;
+    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    wait_for_expired_incumbent(&mut incumbent_process, &incumbent_log).await;
+
+    // The old successor is now the predecessor of the second rotation. Its
+    // persisted pair must still be refused on a fresh reconnect, while the
+    // current profile (same device ID, new key) claims a strictly newer epoch.
+    expect_identity_refusal(
+        "incumbent credential after second overlap",
+        &fixture.client_bin,
+        &incumbent_config,
+    );
+    let fresh_log = fixture.work.join("same-device-fresh-after-incumbent.log");
+    let mut fresh_process = start_connector(&fixture, &fixture.client_config, &fresh_log);
+    let fresh_session = ready(
+        &fixture,
+        &mut fresh_process,
+        &fresh_log,
+        Some(&incumbent_session),
+    )
+    .await;
+    assert!(
+        fresh_session.epoch > incumbent_session.epoch,
+        "fresh same-device session must claim a higher epoch after expiry retirement"
+    );
+    let fresh_payload = format!("m6c56-fresh-after-incumbent-{}", fixture.nonce);
+    let fresh_body = echo_until_ready(&fixture, &token, &fresh_payload).await;
+    assert_eq!(
+        String::from_utf8_lossy(&fresh_body),
+        format!("{}{fresh_payload}", CANARY),
+        "the second successor must retain the original service grant"
+    );
+    stop_connector(&fixture, &fixture.client_config, &mut fresh_process).await;
     println!(
         "m6c56-same-device ok nonce={} namespace={} preflight_untrusted=true \
          owner_authorized=true same_device=true fresh_key=true old_session={} \
          new_session={} epoch={} original_grant=true old_deadline_crossed=true \
-         old_refused=true",
-        fixture.nonce, fixture.namespace, old_session.id, new_session.id, new_session.epoch
+         old_refused=true incumbent_expired=true incumbent_session={} \
+         fresh_session={} fresh_epoch={} second_old_refused=true",
+        fixture.nonce,
+        fixture.namespace,
+        old_session.id,
+        new_session.id,
+        new_session.epoch,
+        incumbent_session.id,
+        fresh_session.id,
+        fresh_session.epoch
     );
 }
 

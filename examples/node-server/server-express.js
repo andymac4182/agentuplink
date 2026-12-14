@@ -47,8 +47,8 @@ const log = (event, fields = {}) => console.log(JSON.stringify({ at: new Date().
 // host.  The sample's DEMO_USERS path is explicit and never a fallback when
 // a provider is installed.
 let consumerAuth = null
-function authenticate(req) {
-  return consumerAuth ? consumerAuth.forRequest(req) : null
+function authenticate(req, context) {
+  return consumerAuth ? consumerAuth.forRequest(req, context) : null
 }
 
 // ConsumerAuth returns a request-bound result; only its relay options cross

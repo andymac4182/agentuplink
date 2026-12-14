@@ -9,10 +9,18 @@ const { main } = require(process.argv[2])
 const users = JSON.parse(process.env.DEMO_USERS)
 delete process.env.DEMO_USERS
 
+const shortLived = principal => ({
+  ...principal,
+  // The short-lived synthetic path exercises relay enforcement while keeping
+  // the ordinary sample login and its 60-second token untouched.
+  hostExpiresAt: Date.now() / 1_000 + 3,
+})
+
 async function login(request) {
   const id = request.headers['x-demo-user']
   if (id && Object.hasOwn(users, id)) return users[id]
   // The SDK requests a fresh login independently for GET and upgrade.
+  if (/^Bearer sample-short-login-[12]$/.test(request.headers.authorization)) return shortLived(users.alice)
   if (/^Bearer sample-login-[12]$/.test(request.headers.authorization)) return users.alice
   return null
 }

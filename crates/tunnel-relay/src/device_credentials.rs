@@ -6,7 +6,7 @@
 use std::sync::Weak;
 
 use chrono::{DateTime, Utc};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{Catalog, CatalogError, RedisCatalog};
 use uuid::Uuid;
@@ -77,6 +77,8 @@ fn id(value: &str) -> Result<Uuid, CredentialError> {
         .ok_or(CredentialError::Invalid)
 }
 
+const MAX_OPERATIONS: u32 = 4;
+
 /// Bound to the startup CA and catalog. A stale JS handle cannot keep the
 /// database connection open after its relay goes away.
 pub struct DeviceCredentials {
@@ -95,9 +97,44 @@ impl DeviceCredentials {
         Self {
             catalog,
             ca_pem,
-            stopped,
-            operations: Semaphore::new(4),
+            // Stop credential admission independently of the relay's ordered
+            // drain. Parent cancellation still covers unexpected failures.
+            stopped: stopped.child_token(),
+            operations: Semaphore::new(MAX_OPERATIONS as usize),
         }
+    }
+
+    /// Close admission immediately, without cancelling the actor or aborting
+    /// a catalog operation which may already have committed.
+    pub fn begin_shutdown(&self) {
+        self.stopped.cancel();
+    }
+
+    /// Only the owning relay waits here. No new host request queues behind
+    /// the drain. Already admitted operations hold their permits through the
+    /// bounded catalog reply, including an explicit unknown write outcome.
+    pub(crate) async fn drain(&self) {
+        self.begin_shutdown();
+        let _all = self.operations.acquire_many(MAX_OPERATIONS).await;
+    }
+
+    fn ensure_running(&self) -> Result<(), CredentialError> {
+        if self.stopped.is_cancelled() {
+            Err(CredentialError::Stopped)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn admit(&self) -> Result<SemaphorePermit<'_>, CredentialError> {
+        self.ensure_running()?;
+        let permit = self
+            .operations
+            .try_acquire()
+            .map_err(|_| CredentialError::Busy)?;
+        // A stop may have raced the first check and acquired all permits.
+        self.ensure_running()?;
+        Ok(permit)
     }
 
     /// Confirm an active registration after an uncertain result. A different
@@ -110,11 +147,8 @@ impl DeviceCredentials {
         credential: &str,
         certificate_pem: &[u8],
     ) -> Result<bool, CredentialError> {
-        use CredentialError::{Busy, Invalid, Stopped, Unavailable};
-        if self.stopped.is_cancelled() {
-            return Err(Stopped);
-        }
-        let _permit = self.operations.try_acquire().map_err(|_| Busy)?;
+        use CredentialError::{Invalid, Stopped, Unavailable};
+        let _permit = self.admit()?;
         let catalog = self.catalog.upgrade().ok_or(Stopped)?;
         let (tenant, owner, device, credential) =
             (id(tenant)?, id(owner)?, id(device)?, id(credential)?);
@@ -125,6 +159,7 @@ impl DeviceCredentials {
             Utc::now(),
         )
         .map_err(|_| Invalid)?;
+        self.ensure_running()?;
         let active = catalog
             .resolve_device(&cert.spki_fingerprint, Utc::now())
             .await
@@ -149,11 +184,8 @@ impl DeviceCredentials {
         &self,
         update: CredentialUpdate<'_>,
     ) -> Result<CredentialReceipt, CredentialError> {
-        use CredentialError::{Busy, Invalid, Stopped};
-        if self.stopped.is_cancelled() {
-            return Err(Stopped);
-        }
-        let _permit = self.operations.try_acquire().map_err(|_| Busy)?;
+        use CredentialError::{Invalid, Stopped};
+        let _permit = self.admit()?;
         let catalog = self.catalog.upgrade().ok_or(Stopped)?;
         let until = DateTime::parse_from_rfc3339(update.overlap_until).map_err(|_| Invalid)?;
         let plan = plan_add_credential_from_pem(
@@ -170,9 +202,7 @@ impl DeviceCredentials {
             Utc::now(),
         )
         .map_err(|_| Invalid)?;
-        if self.stopped.is_cancelled() {
-            return Err(Stopped);
-        }
+        self.ensure_running()?;
         catalog
             .add_credential(
                 plan.owner_user_id,
@@ -187,5 +217,48 @@ impl DeviceCredentials {
             expires_at: plan.credential.expires_at,
             overlap_until: plan.overlap_until,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_refuses_preflight_and_joins_already_dispatched_operations() {
+        let relay = CancellationToken::new();
+        let credentials = DeviceCredentials::new(Weak::new(), vec![], relay.clone());
+        let mut in_flight = (0..MAX_OPERATIONS)
+            .map(|_| credentials.admit().unwrap())
+            .collect::<Vec<_>>();
+        assert!(matches!(credentials.admit(), Err(CredentialError::Busy)));
+
+        credentials.begin_shutdown();
+        assert!(!relay.is_cancelled());
+        assert!(matches!(credentials.admit(), Err(CredentialError::Stopped)));
+        // A request still in certificate validation must fail its final
+        // pre-dispatch check. A dispatched write must finish before drain.
+        assert_eq!(credentials.ensure_running(), Err(CredentialError::Stopped));
+        in_flight.truncate(1);
+        let drain = credentials.drain();
+        tokio::pin!(drain);
+        tokio::select! {
+            biased;
+            () = &mut drain => panic!("drain completed while a write was in flight"),
+            () = std::future::ready(()) => {}
+        }
+        drop(in_flight);
+        drain.await;
+        assert!(matches!(credentials.admit(), Err(CredentialError::Stopped)));
+        assert!(!relay.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn relay_failure_also_closes_credential_admission() {
+        let relay = CancellationToken::new();
+        let credentials = DeviceCredentials::new(Weak::new(), vec![], relay.clone());
+        relay.cancel();
+        assert!(matches!(credentials.admit(), Err(CredentialError::Stopped)));
+        credentials.drain().await;
     }
 }

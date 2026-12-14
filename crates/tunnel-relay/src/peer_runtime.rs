@@ -1842,6 +1842,27 @@ impl PeerRuntime {
         now: DateTime<Utc>,
     ) -> Result<OwnerRoute, PeerRuntimeError> {
         let (route, observed_at) = self.router.resolve_observed(scope, now, None).await?;
+        self.bind_observed_route(scope, route, observed_at).await
+    }
+
+    /// Recheck the directory for every authenticated device socket. During a
+    /// handover an ingress can still cache its former local owner epoch while
+    /// the new owner has already issued a ticket for this very data socket.
+    pub(crate) async fn resolve_device_ingress(
+        &self,
+        scope: OwnerScope,
+        now: DateTime<Utc>,
+    ) -> Result<OwnerRoute, PeerRuntimeError> {
+        let (route, observed_at) = self.router.lookup_observed(scope, now, None).await?;
+        self.bind_observed_route(scope, route, observed_at).await
+    }
+
+    async fn bind_observed_route(
+        &self,
+        scope: OwnerScope,
+        route: OwnerRoute,
+        observed_at: DateTime<Utc>,
+    ) -> Result<OwnerRoute, PeerRuntimeError> {
         let OwnerRoute::Remote { owner, .. } = &route else {
             return Ok(route);
         };

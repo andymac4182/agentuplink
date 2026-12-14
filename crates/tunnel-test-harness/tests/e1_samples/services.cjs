@@ -5,17 +5,50 @@
 const assert = require('node:assert/strict')
 const http = require('node:http')
 const http2 = require('node:http2')
-const { base, mcp, acp, fs, ports, owner, changedRevision } = JSON.parse(process.argv[2])
+const nodeFs = require('node:fs')
+const path = require('node:path')
+const { createRequire } = require('node:module')
+const { pathToFileURL } = require('node:url')
+const { base, mcp, acp, fs: fsService, ports, owner, changedRevision, mcpWorkspace } = JSON.parse(process.argv[2])
 const mcpPath = base + '/' + mcp + '/http/mcp'
 const acpPath = base + '/' + acp + '/http/acp'
-const fsPath = base + '/' + fs + '/fs'
+const fsPath = base + '/' + fsService + '/fs'
 const jsonHeaders = { 'content-type': 'application/json', accept: 'application/json' }
 const login = { 'x-demo-user': 'alice' }
 const version = '2025-11-25'
 const rpc = (method, params, id) => JSON.stringify({ jsonrpc: '2.0', method, params, id })
+const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))
 
 let step = 'startup'
 let lastStatus
+
+async function loadFilesystemClient() {
+  if (!process.env.E1_FS_SDK) return import('../../../../packages/client/src/index.ts')
+  const packageRequire = createRequire(path.join(process.env.E1_FS_SDK, 'package.json'))
+  const entry = packageRequire.resolve('@agent-tunnel/client')
+  return import(pathToFileURL(entry).href)
+}
+
+function fixtureInvocationCount(tool) {
+  try {
+    return nodeFs.readFileSync(path.join(mcpWorkspace, 'invocations.log'), 'utf8')
+      .split(/\r?\n/u).filter(line => line === tool).length
+  } catch (error) {
+    if (error.code === 'ENOENT') return 0
+    throw error
+  }
+}
+
+async function waitForFixtureInvocation(tool, expected) {
+  const deadline = Date.now() + 2_000
+  for (;;) {
+    const count = fixtureInvocationCount(tool)
+    if (count >= expected) return count
+    if (Date.now() >= deadline) return count
+    await delay(25)
+  }
+}
+
 function collect(res, resolve, reject, status = res.statusCode, headers = res.headers) {
   lastStatus = status
   let body = ''
@@ -30,7 +63,7 @@ function collect(res, resolve, reject, status = res.statusCode, headers = res.he
 
 function send(port, path, method, headers, body) {
   step = (path.endsWith('/mcp') ? 'MCP' : path.endsWith('/acp') ? 'ACP' : 'FS')
-    + ' ' + (body ? JSON.parse(body).method : method) + ' ' + (headers.origin ? 'origin' : headers['x-amzn-trace-id'] ? 'trace' : headers['x-demo-user'] ? 'login' : 'anonymous')
+    + ' ' + (body ? JSON.parse(body).method : method) + ' ' + (headers.origin ? 'origin' : headers['x-amzn-trace-id'] ? 'trace' : headers['x-demo-user'] ? 'login' : headers.authorization ? 'bearer' : 'anonymous')
   lastStatus = undefined
   return new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, path, method, headers: { host: 'localhost', ...headers } },
@@ -38,6 +71,62 @@ function send(port, path, method, headers, body) {
     req.on('error', reject)
     req.end(body)
   })
+}
+
+async function freshMcpEcho(port, label) {
+  const headers = { ...jsonHeaders, accept: 'application/json, text/event-stream', ...login, traceparent: 'fixture-fresh' }
+  const init = rpc('initialize', {
+    protocolVersion: version, clientInfo: { name: 'fixture-fresh', version: '1' }, capabilities: {},
+  }, 101)
+  const started = await send(port, mcpPath, 'POST', headers, init)
+  assert.equal(started.status, 200, 'fresh MCP initialize after expiry')
+  assert.ok(started.headers['mcp-session-id'], 'fresh MCP session after expiry')
+  headers['mcp-session-id'] = started.headers['mcp-session-id']
+  headers['mcp-protocol-version'] = version
+  const post = body => send(port, mcpPath, 'POST', headers, body)
+  assert.equal((await post(rpc('notifications/initialized', {}))).status, 202)
+  const result = await post(rpc('tools/call', { name: 'echo', arguments: { message: label } }, 102))
+  assert.equal(result.status, 200, 'fresh MCP tool after expiry')
+  assert.ok(result.body.includes(label), 'fresh MCP tool returned the wrong result')
+  assert.equal((await send(port, mcpPath, 'DELETE', headers)).status, 204)
+}
+
+async function checkMcpExpiry(port, index) {
+  const headers = {
+    ...jsonHeaders,
+    accept: 'application/json, text/event-stream',
+    authorization: 'Bearer sample-short-login-' + (index + 1),
+    traceparent: 'fixture-expiry',
+  }
+  const init = rpc('initialize', {
+    protocolVersion: version, clientInfo: { name: 'fixture-expiry', version: '1' }, capabilities: {},
+  }, 91)
+  const started = await send(port, mcpPath, 'POST', headers, init)
+  assert.equal(started.status, 200, 'short-lived MCP initialize')
+  assert.ok(started.headers['mcp-session-id'], 'short-lived MCP session')
+  headers['mcp-session-id'] = started.headers['mcp-session-id']
+  headers['mcp-protocol-version'] = version
+  const post = body => send(port, mcpPath, 'POST', headers, body)
+  assert.equal((await post(rpc('notifications/initialized', {}))).status, 202)
+  const before = fixtureInvocationCount('sleep')
+  const expired = await post(rpc(
+    'tools/call',
+    { name: 'sleep', arguments: { label: 'e1-expiry-' + (index + 1) } },
+    92,
+  ))
+  assert.ok(expired.status === 502 || expired.status === 504, 'MCP expiry must be a gateway error')
+  const body = JSON.parse(expired.body)
+  const error = body.error || body
+  assert.ok(
+    error.code === 'HTTP_DEADLINE_EXCEEDED' || error.code === 'HTTP_STREAM_INTERRUPTED',
+    'MCP expiry must preserve an explicit gateway code',
+  )
+  assert.equal(error.execution, 'unknown', 'expired MCP call must not claim completion')
+  assert.equal(await waitForFixtureInvocation('sleep', before + 1), before + 1,
+    'expired MCP call must reach the fixture exactly once')
+  await freshMcpEcho(port, 'e1-fresh-after-expiry-' + (index + 1))
+  assert.equal(fixtureInvocationCount('sleep'), before + 1,
+    'fresh MCP admission must not replay the expired sleep call')
 }
 
 async function checkMcp(port) {
@@ -120,7 +209,7 @@ function upgradeStatus(port, revision) {
 }
 
 async function checkFs() {
-  const { connectFilesystem } = await import('../../../../packages/client/src/index.ts')
+  const { connectFilesystem } = await loadFilesystemClient()
   const granted = []
   let owners = 0
   for (const [port] of ports) {
@@ -161,11 +250,46 @@ async function checkFs() {
   // Explicitly split discovery and upgrade, as a load balancer can.
   assert.equal(await upgradeStatus(ports[1 - owner][0], granted[owner]), 503)
   assert.equal(await upgradeStatus(ports[owner][0], granted[1 - owner]), 101)
+
+  const endpoint = 'http://127.0.0.1:' + ports[owner][0] + fsPath
+  let shortTokens = 0
+  const shortClient = await connectFilesystem({
+    endpoint,
+    allowInsecureLoopback: true,
+    token: () => 'sample-short-login-' + (++shortTokens),
+  })
+  // The relay closes a live filesystem session at the host token's absolute
+  // expiry. Wait beyond the synthetic three-second authority window, then make
+  // exactly one operation against that closed session and retain AUTH_EXPIRED.
+  await delay(3_500)
+  step = 'filesystem expired read'
+  await assert.rejects(shortClient.readFile('/probe.txt'), error => {
+    assert.equal(error.code, 'AUTH_EXPIRED')
+    assert.equal(error.closeCode, 1008)
+    assert.equal(error.outcome, 'not_started')
+    return true
+  })
+  await shortClient.close()
+  assert.equal(shortTokens, 2, 'short-lived filesystem connect uses fresh logins')
+
+  let freshTokens = 0
+  const freshClient = await connectFilesystem({
+    endpoint,
+    allowInsecureLoopback: true,
+    token: () => 'sample-login-' + (++freshTokens),
+  })
+  try {
+    assert.equal(Buffer.from(await freshClient.readFile('/probe.txt')).toString(), 'e1 filesystem probe')
+  } finally {
+    await freshClient.close()
+  }
+  assert.equal(freshTokens, 2, 'fresh filesystem admission uses fresh logins')
 }
 
 async function main() {
-  for (const [port, h2Port] of ports) {
+  for (const [index, [port, h2Port]] of ports.entries()) {
     await checkMcp(port)
+    await checkMcpExpiry(port, index)
     await checkAcp(port, h2Port)
   }
   await checkFs()

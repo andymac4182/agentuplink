@@ -63,8 +63,8 @@ const log = (event, fields = {}) => console.log(JSON.stringify({ at: new Date().
 // The stub trusts an `x-demo-user` header.  Never ship that.
 // ---------------------------------------------------------------------------
 let consumerAuth = null
-function authenticate(req) {
-  return consumerAuth ? consumerAuth.forRequest(req) : null
+function authenticate(req, context) {
+  return consumerAuth ? consumerAuth.forRequest(req, context) : null
 }
 
 // ---------------------------------------------------------------------------

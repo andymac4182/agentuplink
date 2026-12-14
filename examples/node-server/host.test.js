@@ -9,6 +9,7 @@ const {
   assertRelayMount,
   createHostDispatcher,
   createUpgradeTracker,
+  listen,
   membershipCategory,
   normalizePublicOrigin,
   refuseUpgrade,
@@ -108,7 +109,7 @@ test('metadata and relay probes are public, while consumer HTTP awaits async log
   assert.equal(consumer.calls.length, 1)
   assert.deepEqual(consumer.calls[0].options, {
     headers: { authorization: 'Bearer alice' },
-    removeHeaders: ['cookie', 'x-user'],
+    removeHeaders: [...require('./consumer-auth').DEFAULT_CREDENTIAL_HEADERS, 'x-user'],
   })
   assert.deepEqual(loginCalls, ['/tunnel/v1/devices/x', '/tunnel/v1/devices/x'])
 })
@@ -229,6 +230,123 @@ test('unrelated upgrades go to the application and relay upgrades await async lo
   dispatcher.handleUpgrade(request('/tunnel/v1/consumer'), socket, Buffer.alloc(0))
   await settle()
   assert.equal(socket.upgrade.options.headers.authorization, 'Bearer relay')
+})
+
+test('an error while login is pending cancels the provider and releases stream listeners', async () => {
+  for (const upgrade of [false, true]) {
+    let signal
+    const dispatcher = createHostDispatcher({
+      relay: relayShape(),
+      authenticate: (_request, context) => {
+        signal = context.signal
+        return new Promise(() => {})
+      },
+    })
+    const req = Object.assign(new EventEmitter(), request('/tunnel/v1/devices'))
+    const res = Object.assign(new EventEmitter(), response())
+    const socket = new EventEmitter()
+    const operation = upgrade
+      ? dispatcher.handleUpgrade(req, socket, Buffer.alloc(0))
+      : dispatcher.handleRequest(req, res)
+    await new Promise(resolve => setImmediate(resolve))
+    const input = upgrade ? socket : req
+    input.emit('error', new Error('synthetic disconnect'))
+    await operation
+    assert.ok(signal.aborted)
+    assert.equal(res.calls.length, 0)
+    assert.equal(socket.upgrade, undefined)
+    assert.equal(input.listenerCount('error'), 0)
+    assert.equal(req.listenerCount('aborted'), 0)
+    assert.equal((upgrade ? socket : res).listenerCount('close'), 0)
+  }
+})
+
+test('host authentication has one cancellable deadline across both callbacks', async () => {
+  let signal
+  const dispatcher = createHostDispatcher({
+    relay: relayShape(),
+    authTimeoutMs: 15,
+    authenticate: () => ({ id: 'alice' }),
+    consumerOptions: (_user, _request, context) => {
+      signal = context.signal
+      return new Promise(() => {})
+    },
+  })
+  const res = response()
+  const keepAlive = setTimeout(() => {}, 1000)
+  try {
+    await dispatcher.handleRequest(request('/tunnel/v1/devices'), res)
+    assert.equal(res.status, 503)
+    assert.ok(signal.aborted)
+    assert.equal(res.calls.length, 0)
+  } finally {
+    clearTimeout(keepAlive)
+  }
+})
+
+test('missing credential edits never forward the application bearer', async () => {
+  for (const edits of [undefined, {}, { headers: { authorization: '' } }]) {
+    const dispatcher = createHostDispatcher({
+      relay: relayShape(),
+      authenticate: () => ({ options: edits }),
+    })
+    const res = response()
+    dispatcher.handleRequest(request('/tunnel/v1/devices', { authorization: 'Bearer caller' }), res)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(res.status, 503)
+    assert.equal(res.calls.length, 0)
+  }
+})
+
+test('draining or replacing a relay during login refuses both HTTP and upgrades', async () => {
+  for (const replace of [false, true]) {
+    let state = 'ready'
+    let relay = relayShape()
+    let finishLogin
+    const login = new Promise(resolve => { finishLogin = resolve })
+    const dispatcher = createHostDispatcher({
+      getRelay: () => relay,
+      getState: () => state,
+      authenticate: () => login,
+    })
+    const res = response()
+    const socket = new EventEmitter()
+    socket.end = value => { socket.refusal = value; socket.emit('close') }
+    dispatcher.handleRequest(request('/tunnel/v1/devices'), res)
+    dispatcher.handleUpgrade(request('/tunnel/v1/devices/a/echo'), socket, Buffer.alloc(0))
+    await new Promise(resolve => setImmediate(resolve))
+    if (replace) relay = relayShape()
+    else state = 'stopped'
+    finishLogin({ options: { headers: { authorization: 'Bearer relay' } } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(res.status, 503)
+    assert.equal(res.calls.length, 0)
+    assert.match(socket.refusal, /^HTTP\/1\.1 503/u)
+    assert.equal(socket.upgrade, undefined)
+  }
+})
+
+test('partial startup closes bound listeners and releases bind error handlers', async t => {
+  const first = net.createServer()
+  const second = net.createServer()
+  const options = { host: '127.0.0.1', port: 0 }
+  try {
+    const address = await listen(first, options)
+    await assert.rejects(listen(second, { ...options, port: address.port }), { code: 'EADDRINUSE' })
+    await assert.rejects(listen(first, options), { code: 'ERR_SERVER_ALREADY_LISTEN' })
+    for (const server of [first, second]) {
+      assert.equal(server.listenerCount('listening'), 0)
+      assert.equal(server.listenerCount('error'), 0)
+    }
+  } catch (error) {
+    if (error.code !== 'EPERM') throw error
+    t.skip('loopback sockets are unavailable in this sandbox')
+  } finally {
+    const result = await shutdownHost({ servers: [first, second], graceMs: 1000 })
+    assert.equal(result.forced, false)
+    assert.equal(first.listening, false)
+    assert.equal(second.listening, false)
+  }
 })
 
 test('membership retry is bounded, logs a safe category, and stops cleanly', async () => {

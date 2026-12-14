@@ -136,7 +136,13 @@ async function handleRequest(host, request) {
     }
   }
   const onEvent = (event) => {
-    if (newGeneration !== null && event?.type === 'ready') freshReady = safeReady(event)
+    // The previous ingress has a warm local route. A retry after its cache
+    // TTL must not hide a missed handshake on the new owner's data ticket.
+    if (newGeneration === null || freshReady) return
+    if (event?.type === 'disconnected' && event.code === 'DEADLINE_EXCEEDED') {
+      newFailure = 'HANDOFF_DEADLINE_EXCEEDED'
+    }
+    if (event?.type === 'ready') freshReady = safeReady(event)
   }
   const onWorkerError = (event) => {
     if (newGeneration !== null && !freshReady) newFailure = safeCode(event?.code, 'WORKER_ERROR')

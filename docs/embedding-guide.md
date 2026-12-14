@@ -282,96 +282,66 @@ Keys of the same document that an embedded relay must not or need not carry:
 
 ### 3.4 Wiring into `node:http`
 
-This is the shape of [`examples/node-server/server.js`](../examples/node-server/server.js), which the samples gate runs unmodified; read that file for the complete server.
+For an existing web server, copy [`host.js`](../examples/node-server/host.js) and
+[`consumer-auth.js`](../examples/node-server/consumer-auth.js) into your backend.
+These helpers leave process signals and exit decisions with your application.
+[`server.js`](../examples/node-server/server.js) is a complete executable example
+that owns its listeners, signals and process lifetime.
+
+Pass a `login` callback as described in section 3.6. Supply your existing
+request and upgrade handlers for paths outside the tunnel prefix.
 
 ```js
 const http = require('node:http')
-const { EmbeddedRelay, initLogging } = require('@agentuplink/relay-napi')
+const { EmbeddedRelay } = require('@agentuplink/relay-napi')
+const { createConsumerAuthFromEnv } = require('./consumer-auth')
+const {
+  assertRelayMount, createHostDispatcher, shutdownHost, startRelayWithRetry,
+} = require('./host')
 
-const pathOf = (req) => req.url.split('?')[0]
-
-async function startRelay(configPath) {
-  // Only MEMBERSHIP_NOT_READY is worth retrying at once (section 4.5).
-  const deadline = Date.now() + 90_000
-  for (;;) {
-    try {
-      return await EmbeddedRelay.start(configPath)
-    } catch (error) {
-      if (error.code !== 'MEMBERSHIP_NOT_READY' || Date.now() > deadline) throw error
-      await new Promise((resolve) => setTimeout(resolve, 2_000))
-    }
+async function createServer({ configPath, login, applicationRequest, applicationUpgrade }) {
+  if (typeof login !== 'function') throw new TypeError('login is required')
+  const auth = createConsumerAuthFromEnv({ login })
+  const relay = await startRelayWithRetry({ start: EmbeddedRelay.start, configPath })
+  const error = assertRelayMount(relay)
+  if (error) {
+    await relay.shutdown()
+    throw error
   }
-}
-
-async function main() {
-  initLogging()                                // optional: relay logs as JSON lines on stderr (section 5.5)
-  const relay = await startRelay('/etc/agentuplink/relay.toml')
-  const prefix = relay.pathPrefix              // '/tunnel': what [embedded].path_prefix says
-  const deviceSockets = new Set([`${prefix}/v1/tunnel/control`, `${prefix}/v1/tunnel/data`])
-
-  const server = http.createServer(async (req, res) => {
-    const route = pathOf(req)
-    const probe = route === `${prefix}/livez` || route === `${prefix}/readyz`
-    const metadata = route === relay.wellKnownPath || route.startsWith(`${relay.wellKnownPath}/`)
-    if (route === '/readyz') {                 // YOUR health route (section 5.2)
-      const ready = !draining && (await relay.ready())
-      res.writeHead(ready ? 200 : 503).end()
-    } else if (probe || metadata) {
-      // These relay-owned paths are public.  Dispatch them before the
-      // generic prefix authentication branch below.
-      relay.handleRequest(req, res)
-    } else if (route === prefix || route.startsWith(`${prefix}/`)) {
-      const user = authenticate(req)           // YOUR login check
-      if (!user) {
-        res.writeHead(401, { 'www-authenticate': 'Bearer realm="agentuplink"' }).end()
-        return
-      }
-      relay.handleRequest(req, res, asConsumer(user))   // section 3.6
-    } else {
-      yourOwnRoutes(req, res)
-    }
-  })
-
-  server.on('upgrade', (req, socket, head) => {
-    const route = pathOf(req)
-    if (deviceSockets.has(route)) {
-      // A device socket: no login here. The device proves its key to the relay.
-      relay.handleUpgrade(req, socket, head)
-    } else if (route === `${prefix}/livez` || route === `${prefix}/readyz` || route === relay.wellKnownPath || route.startsWith(`${relay.wellKnownPath}/`)) {
-      // Probes and metadata are HTTP routes, never authenticated upgrades.
-      socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n')
-    } else if (route.startsWith(`${prefix}/`)) {
-      const user = authenticate(req)           // a consumer WebSocket
-      if (!user) {
-        socket.end('HTTP/1.1 401 Unauthorized\r\nwww-authenticate: Bearer realm="agentuplink"\r\nconnection: close\r\ncontent-length: 0\r\n\r\n')
-        return
-      }
-      relay.handleUpgrade(req, socket, head, asConsumer(user))
-    } else {
-      yourOwnUpgrades(req, socket, head)
-    }
-  })
-
-  relay.stopped.then(({ reason, error }) => {
-    if (reason === 'failed') { console.error('relay stopped itself:', { code: error?.code || 'START_FAILED' }); process.exit(1) }
-  })
-
   let draining = false
-  const stop = async () => {
-    if (draining) return
-    draining = true
-    server.close()
-    server.closeIdleConnections()
-    try { await relay.shutdown(); process.exit(0) } catch { process.exit(1) }
+  const dispatcher = createHostDispatcher({
+    relay,
+    getState: () => draining ? 'stopped' : 'ready',
+    authenticate: (req, context) => auth.forRequest(req, context),
+    publicOrigin: process.env.CONSUMER_AUTH_PUBLIC_ORIGIN,
+    applicationRequest,
+    applicationUpgrade,
+  })
+  const server = http.createServer(dispatcher.handleRequest)
+  server.on('upgrade', dispatcher.handleUpgrade)
+  return {
+    server, relay,
+    ready: async () => !draining && await relay.ready(),
+    close() {
+      draining = true
+      return shutdownHost({ servers: [server], relay, tracker: dispatcher.tracker })
+    },
   }
-  process.on('SIGTERM', stop)
-  process.on('SIGINT', stop)
-  server.listen(3000)
 }
-main().catch((error) => { console.error('relay start failed:', { code: error?.code || 'START_FAILED' }); process.exit(1) })
 ```
 
-The production samples listen before the relay has started, so `/healthz` answers at once and `/readyz` stays unready while startup is pending; the listing above starts the relay first to stay short. Keep the retry finite (the samples use a 90-second deadline), retry only `MEMBERSHIP_NOT_READY`, and exit with an allowlisted code/category when the deadline expires. Validate the signer key, issuer and audience before publishing readiness, and do not leave a process liveness-green and readiness-red forever on a permanent authority, inventory or Redis error.
+Call `server.listen` with the application's bind settings. Use `ready()` for the
+load balancer, monitor `relay.stopped` for a failed instance and await `close()`
+before exiting or if binding fails. A `forced` result means the grace period
+elapsed. Reconcile in-flight operations before retrying them. To listen during
+startup, follow the sample's `getRelay` and `getState` callbacks. The public
+probes and metadata bypass login. The two device upgrades use key proof.
+Each HTTP consumer request and consumer upgrade runs `login` independently.
+Use a distinct, non-empty prefix such as `/tunnel` on a shared server.
+
+The helper retries only `MEMBERSHIP_NOT_READY` within 90 seconds. Validate the
+signing key, issuer and audience before advertising readiness. Keep error logs
+to allowlisted codes and categories.
 
 **`EmbeddedRelay.start` rejects with an `Error` that has a `code`.** Decide on the code; the message is `CODE: reason` and the reason is for a person.
 
@@ -418,29 +388,19 @@ bounded queues; do not buffer an entire exchange in application middleware.
 
 ### 3.5 Wiring into Express
 
-This is the shape of [`examples/node-server/server-express.js`](../examples/node-server/server-express.js) (Express 5), which the samples gate runs unmodified beside `server.js`.
+For Express 5, use the same dispatcher from section 3.4. Omit the
+`applicationRequest` option so unrelated requests call `next()`. Replace
+the server construction with the following lines. See the complete
+[Express sample](../examples/node-server/server-express.js).
 
 ```js
+const express = require('express')
 const app = express()
-
-// 1. The relay FIRST, before any body parser. No mount path: the relay says which paths are its own.
-app.use((req, res, next) => {
-  const metadata = req.path === relay.wellKnownPath || req.path.startsWith(`${relay.wellKnownPath}/`) // public; only needed for MCP
-  const probe = req.path === `${relay.pathPrefix}/livez` || req.path === `${relay.pathPrefix}/readyz`
-  const tunnel = req.path === relay.pathPrefix || req.path.startsWith(`${relay.pathPrefix}/`)
-  if (!metadata && !probe && !tunnel) return next()
-  if (metadata || probe) return void relay.handleRequest(req, res)
-  const user = authenticate(req)
-  if (!user) return res.status(401).set('WWW-Authenticate', 'Bearer realm="agentuplink"').end()
-  relay.handleRequest(req, res, asConsumer(user))
-})
-
-// 2. Your body parsers and routes after it.
+app.use(dispatcher.handleRequest)
 app.use(express.json())
-// ...
-
+// Register application routes here.
 const server = http.createServer(app)
-server.on('upgrade', /* exactly as in section 3.4 */)
+server.on('upgrade', dispatcher.handleUpgrade)
 ```
 
 - **Order relative to body parsers.** `handleRequest` streams the body from the request object. If `express.json()` (or any parser) ran first and read the body to its end, the relay is given an **empty body**, not the parsed one. A body read in part reaches the relay without the part already read. Mount the relay before every body-reading middleware, or scope those middlewares to your own paths.
@@ -451,33 +411,33 @@ server.on('upgrade', /* exactly as in section 3.4 */)
 
 ### 3.6 Consumer authentication
 
-The relay does not know your users' sessions. Your server authenticates the caller however it already does, then **replaces the caller's credentials with a token it signs itself**:
+Supply this callback to `createServer` in section 3.4. Implement
+`verifySession` with your application's identity provider. It must accept
+the current cookie or bearer on both requests and WebSocket handshakes.
+Use the verifier's trusted subject, scopes and expiry. Return `null` for an
+invalid login and throw on a provider outage.
 
 ```js
-const crypto = require('node:crypto')
-const jwtKey = crypto.createPrivateKey(fs.readFileSync('/etc/agentuplink/consumer-jwt.key'))
-const b64 = (value) => Buffer.from(value).toString('base64url')
-
-function mintConsumerToken(user) {
-  const now = Math.floor(Date.now() / 1000)
-  const header = b64(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'app-1' }))
-  const claims = b64(JSON.stringify({
-    iss: 'https://app.example.com/',   // = oidc_issuer, exactly
-    aud: 'agentuplink',                // one of oidc_audience
-    sub: user.tunnelSubject,           // = the catalog user's oidc_subject
-    scope: 'echo:invoke',              // space-separated operations this user may ask for
-    exp: now + 60,
-  }))
-  const signature = crypto.sign('RSA-SHA256', Buffer.from(`${header}.${claims}`), jwtKey)
-  return `${header}.${claims}.${b64(signature)}`
+async function login(req, { signal }) {
+  const session = await verifySession(req, { signal })
+  if (!session) return null
+  return {
+    sub: session.catalogSubject,
+    scope: session.allowedScopes,
+    hostExpiresAt: session.expiresAtSeconds,
+  }
 }
-
-// The caller's own credentials out, the relay's token in: the options of both handlers (section 3.4).
-const asConsumer = (user) => ({
-  headers: { authorization: `Bearer ${mintConsumerToken(user)}` },
-  removeHeaders: ['cookie'],
-})
 ```
+
+Set [the sample's signer variables](../examples/node-server/README.md#consumer-login-and-refresh)
+on the server. Keep `DEMO_USERS` unset outside isolated demos.
+`auth.forRequest(req)` mints a new RS256 token with a unique `jti`, scoped to
+the verified principal and capped by the earlier of the host expiry and the
+configured lifetime. The dispatcher supplies only the result's `options` to
+the relay, replacing authorization and stripping caller credentials.
+The host owns session refresh. The relay never receives a refresh token.
+Use `refreshAt` and `expiresAt` (Unix seconds) to plan a fresh admission.
+A new login cannot change the deadline of an open WebSocket.
 
 What the relay checks, read from its verifier (`crates/tunnel-catalog/src/oidc.rs`) and JWKS loader:
 
@@ -491,7 +451,7 @@ What the relay checks, read from its verifier (`crates/tunnel-catalog/src/oidc.r
 - Required claims: `iss` (equal to `oidc_issuer`), `aud` (one of `oidc_audience`), `sub`, `exp`. `exp` is strict: a token is refused at the instant it expires. `nbf`, if present, is honoured with 60 s of leeway. `scope` is a space-separated list; a route refuses a token without its operation's scope (`403`).
 - **No other claim is read.** The user is found in the catalog by (`iss`, `sub`); the tenant comes from that record, not from the token. A `tenant_id` or `iat` claim is harmless and ignored.
 - The JWKS file is read once, at start. To rotate the signing key, add the new public key to the file under a new `kid`, restart every instance, then switch the signer.
-- The samples mint `exp = now + 60` tokens. Treat that as a bounded admission and operation window, not as permission for an indefinite stream: the relay enforces expiry on active consumer streams, filesystem (9P) sessions and forwarded HTTP. Define the maximum operation time within your host session's authority and reauthenticate explicitly before expiry, minting a fresh token and reopening the request or socket. Do not silently extend an existing token or replay a mutation after a disconnect; keep revocation effective and reconcile an application operation ID (or surface an unknown outcome) before retrying.
+- The default consumer lifetime is at most 60 seconds. Treat that as a bounded admission and operation window, not as permission for an indefinite stream: the relay enforces expiry on active consumer streams, filesystem (9P) sessions and forwarded HTTP. Define the maximum operation time within your host session's authority and reauthenticate explicitly before expiry, minting a fresh token and reopening the request or socket. Do not silently extend an existing token or replay a mutation after a disconnect; keep revocation effective and reconcile an application operation ID (or surface an unknown outcome) before retrying.
 - Retry only an operation whose explicit outcome is safe to retry, and honour `Retry-After` on a refusal. A lost response is not proof that a write was not dispatched.
 
 Authorization is the catalog's: a valid token for a user with no grant on the requested service is refused.
@@ -708,7 +668,7 @@ Per relay instance, with the defaults:
 | Limit | Value | When it is reached |
 |---|---|---|
 | Connections in their HTTP phase (plain requests in flight plus upgrades not yet upgraded) | `2 × listener_max_connections` = 128 | `503` `CONNECTION_LIMIT`, `Retry-After: 1`, not queued. An upgraded socket no longer counts. A plain request holds its permit until its response is complete. |
-| Device sockets | 2 × 1024 devices (`max_devices` is not a configuration key) | Close `1013 SOCKET_LIMIT` after the key proof; the device retries. |
+| Device sockets | 2 × 1024 steady slots plus 8 shared data slots during overlap. `max_devices` is fixed. | Close `1013 SOCKET_LIMIT` after proof if the role cannot be admitted. The device retries. |
 | Sockets still in their key proof | 32, each for at most the 10 s proof deadline | `429 SOCKET_LIMIT` before the upgrade; the device retries with backoff. |
 | In-flight consumer operations | 128 per relay, 64 per (tenant, device) (`max_pending_operations_per_owner`) | `429` or `503` with a retry hint; nothing dispatched. |
 | Devices per user | 16 (`max_devices_per_user`) | The device's registration is refused. |
@@ -748,65 +708,47 @@ Backpressure is end to end and every queue is bounded: a consumer that does not 
 
 ### 6.1 Run it in a `utilityProcess`
 
-Run the client in a utility process, not the main process: it then cannot stall the UI, and a fault in it cannot take the application down.
+Keep the native client in an Electron utility process. Copy
+[`client-host.js`](../examples/electron-app/client-host.js),
+[`client-diagnostics.js`](../examples/electron-app/client-diagnostics.js) and
+[`tunnel-worker.js`](../examples/electron-app/tunnel-worker.js) together. The
+[headless application](../examples/electron-app/main.js) shows how to take the
+single-instance lock before reading credentials and how to handle `--quit` on
+either launch. In an existing app, reuse its single-instance and quit handlers.
 
 ```js
-// main.js (main process)
-const { app, utilityProcess, powerMonitor } = require('electron')
-const path = require('node:path')
+// Main process, only in the primary instance.
+const { app, powerMonitor } = require('electron')
+const { createElectronClientHost } = require('./client-host')
+const host = createElectronClientHost()
 
-if (!app.requestSingleInstanceLock()) { app.quit(); return }   // section 6.6
-
-let child = null, childExited = false, stopRequested = false
-const stopInOrder = () => {                    // every stop goes through this one guard
-  if (stopRequested || !child || childExited) return
-  stopRequested = true
-  child.postMessage({ type: 'stop' })
+host.on('event', event => {
+  if (event.type === 'ready') console.log('Tunnel connected at epoch', event.epoch)
+})
+host.on('worker-error', ({ code }) => console.error('Tunnel worker failed', code))
+async function connect(loadClientOptions) {
+  await app.whenReady()
+  powerMonitor.on('resume', () => host.reconnectNow('resume'))
+  await host.start(await loadClientOptions())
 }
 
-app.whenReady().then(async () => {
-  child = utilityProcess.fork(path.join(__dirname, 'tunnel-worker.js'), [], { serviceName: 'tunnel client' })
-  child.on('spawn', async () => child.postMessage({ type: 'start', options: await loadClientOptions() }))
-  child.on('message', (message) => { /* events and status for your UI */ })
-  child.on('exit', (code) => { childExited = true /* code 0: stopped in order; else a terminal cause */ })
-  powerMonitor.on('resume', () => { if (child && !childExited && !stopRequested) child.postMessage({ type: 'reconnect-now' }) })
-})
-
-app.on('before-quit', (event) => {             // section 6.6
-  if (!child || childExited) return
+let stopping = false
+app.on('before-quit', event => {
+  if (!host.hasWorker && !host.isReplacing) return
   event.preventDefault()
-  stopInOrder()
-  setTimeout(() => { if (!childExited) child.kill() }, 5000)
-})
-// when the utility process has exited: app.quit() again (now it is not prevented)
-```
-
-```js
-// tunnel-worker.js (utility process)
-const { startClient } = require('@agentuplink/client-napi')
-const port = process.parentPort
-let client = null
-
-port.on('message', ({ data }) => {
-  if (data.type === 'start') {
-    if (client) { port.postMessage({ type: 'start_refused' }); return }   // a Client is single-use; this process runs one
-    client = startClient(data.options, (event) => port.postMessage({ type: 'event', event }))
-    client.wait().then(
-      () => { port.postMessage({ type: 'ended', ok: true }); process.exit(0) },
-      (error) => { port.postMessage({ type: 'ended', ok: false, code: error.code }); process.exit(3) },
-    )
-  } else if (data.type === 'stop') {
-    if (client) client.stop(); else process.exit(0)
-  } else if (data.type === 'reconnect-now') {
-    if (client) client.reconnectNow()
-  } else if (data.type === 'status') {
-    const status = client ? client.status() : null
-    port.postMessage({ type: 'status', status: status === null ? null : JSON.parse(status) })
-  }
+  if (stopping) return
+  stopping = true
+  host.close().then(() => app.quit(), () => app.exit(1))
 })
 ```
 
-`process.exit()` after `wait()` settles is required: a utility process does not exit by itself when it has nothing left to do (measured with Electron 45.6.1 on macOS; [embedding.md](embedding.md#lifecycle)).
+Call `connect` with your protected credential reader. Catch failures without
+logging the options. `start` resolves on worker startup. Wait for its `ready`
+event before submitting work. Call `await host.refreshStatus()` for a new
+snapshot. The controller serializes replacement, bounds stop and keeps worker
+IPC separate from the renderer. The worker handles exactly one native client,
+rejects a duplicate start with `INVALID_COMMAND`, and exits explicitly after
+`client.wait()` settles. Subscribe to `exit` for the terminal outcome.
 
 `startClient(options, onEvent)` takes exactly these options; any other key is refused with `INVALID_CONFIG`:
 
@@ -911,8 +853,12 @@ To remove a device: `tunnel-relay revoke-device --config relay.toml --tenant <te
 
    This is a trusted operator call on the existing `EmbeddedRelay` instance. Never mount the method directly as a public endpoint. It uses that instance's startup CA and Redis namespace. One atomic catalog change registers the new key and shortens the previous credential's lifetime. It preserves the device's service IDs and grants. The receipt contains `credentialId`, `spkiSha256`, `expiresAt` and `overlapUntil`. Keep the new ID for the next renewal.
 
-3. Deliver the public certificate to the device. In Electron's main process, use the [sample controller](../examples/electron-app/client-host.js) to call `await host.replaceCredentials({ profileToml, certificatePem, privateKeyPem, serverCaPem })`. Stop submitting work first. The old worker drains and exits before the next starts. Wait for a **new `ready` event** before marking the new pair current. The returned promise covers worker startup, and relay admission happens afterwards. Retire the old material when the transition is confirmed. `reconnectNow()` only shortens backoff for the current pair.
-4. On `CREDENTIAL_OUTCOME_UNKNOWN` or a host crash, use the saved update with `await relay.isDeviceCredentialActive(update)`. A `true` result confirms the current tenant, owner, device, ID and key. A negative result means that combination is not currently active. A rejected lookup gives no answer. Resolve the registration with the operator before another write. Never replay a write or a user operation whose outcome is unknown. A `CREDENTIAL_CONFLICT` can mean stale ownership, an unusable predecessor, a duplicate key or an overlap already in progress.
+3. Deliver the public certificate to the device. In Electron's main process, use the [sample controller](../examples/electron-app/client-host.js) to call `await host.replaceCredentials({ profileToml, certificatePem, privateKeyPem, serverCaPem })`. Keep `profileToml` identical to the running profile. To change profiles, stop the host and start the new configuration explicitly. Stop submitting work first. The old worker drains and exits before the next starts. Wait for a **new `ready` event** before marking the new pair current. The returned promise covers worker startup, and relay admission happens afterwards. Retire the old material when the transition is confirmed. `reconnectNow()` only shortens backoff for the current pair.
+4. In TypeScript, narrow a caught error with `EmbeddedRelay.isDeviceCredentialError(error)`. On `CREDENTIAL_OUTCOME_UNKNOWN` or a host crash, use the saved update with `await relay.isDeviceCredentialActive(update)`. A `true` result confirms the current tenant, owner, device, ID and key. A negative result means that combination is not currently active. A rejected lookup gives no answer. Resolve the registration with the operator before another write. Never replay a write or a user operation whose outcome is unknown. A `CREDENTIAL_CONFLICT` can mean stale ownership, an unusable predecessor, a duplicate key or an overlap already in progress.
+
+Treat the overlap as a delivery window. New registrations with the old key fail at the catalog deadline. A live session closes when the owner next checks its credential. The normal maintenance interval is 500 ms, with at most 64 sessions checked per tick. Stop the old worker deliberately before the deadline. A certificate change cannot undo an operation already admitted.
+
+Each relay accepts up to four credential reads and writes combined. Schedule fairly across tenants in the trusted host and back off on `CREDENTIAL_BUSY`. Calling `shutdown()` closes admission and waits for outstanding credential replies. Keep the saved ID until you have recorded the result. Count all registrations in your device inventory, including expired and revoked credentials. The default catalog limit is 1,024 per device. Plan [re-enrolment](operator.md#21-device-credentials) before reaching it.
 
 If the old key was lost, compromised, revoked or has already expired, use the [operator's revocation and replacement procedure](operator.md#21-device-credentials). For the standalone Unix CLI, use [two-stage renewal](runtime.md#credential-renewal) and the same catalog operation via `tunnel-relay add-credential`. The CLI never needs the user's browser refresh token.
 
@@ -1218,9 +1164,9 @@ Not provided at all:
 
 ## 11. Samples and publishing
 
-- [`examples/node-server/`](../examples/node-server/): `server.js` (with `node:http` only; read this one) and `server-express.js` (the same server for Express 5), `relay.example.toml` with every field explained, and a README. Both servers retry the start on its code, swap credentials through the handlers' options, route on `relay.pathPrefix`, answer `/readyz` from `relay.ready()` and serve `relay.metrics()` on a loopback listener.
-- [`examples/electron-app/`](../examples/electron-app/): `main.js` and `tunnel-worker.js`, a minimal Electron application running the client in a `utilityProcess`, with PEM credentials passed over the message port, an ordered stop on quit and the single-instance lock; `client.example.toml`.
-- [`scripts/napi-samples-verify.sh`](../scripts/napi-samples-verify.sh) installs both tarballs into separate copies of the samples with `scripts/napi-install.cjs`; that installer records the vendor archives and runs a clean locked `npm ci --ignore-scripts` before the gate runs them unmodified. `--relay-tarball PATH --client-tarball PATH` runs both servers as a cluster with the real authority and the Electron sample through both; `--client-only --client-tarball PATH` runs the Electron sample alone (the mode for Windows). Pass `--checksums SHA256SUMS` to verify a workflow artifact. [examples/README.md](../examples/README.md) lists what it asserts.
+- [`examples/node-server/README.md`](../examples/node-server/README.md): `server.js` (with `node:http` only; read this one) and `server-express.js` (the same server for Express 5), `relay.example.toml` with every field explained, and a README. Both servers retry the start on its code, swap credentials through the handlers' options, route on `relay.pathPrefix`, answer `/readyz` from `relay.ready()` and serve `relay.metrics()` on a loopback listener.
+- [`examples/electron-app/README.md`](../examples/electron-app/README.md): `main.js` and `tunnel-worker.js`, a minimal Electron application running the client in a `utilityProcess`, with PEM credentials passed over the message port, an ordered stop on quit and the single-instance lock; `client.example.toml`.
+- [`scripts/napi-samples-verify.sh`](../scripts/napi-samples-verify.sh) installs both tarballs into separate copies of the samples with `scripts/napi-install.cjs`; that installer records the vendor archives and runs a clean locked `npm ci --ignore-scripts` before the test wrappers exercise both entry points with synthetic logins and credential changes. `--relay-tarball PATH --client-tarball PATH` runs both servers as a cluster with the real authority and the Electron sample through both; `--client-only --client-tarball PATH` runs the Electron sample alone (the mode for Windows). Pass `--checksums SHA256SUMS` to verify a workflow artifact. [examples/README.md](../examples/README.md) lists what it asserts.
 - `scripts/napi-pack.cjs` makes the tarballs (section 2); [npm-publishing.md](npm-publishing.md): the release tag form and the publish step.
 - [embedding.md](embedding.md): the behavioural reference and the verification gates.
 
@@ -1481,7 +1427,12 @@ In a real deployment the run id is one you verified independently, not one read 
 
 ```sh
 mkdir "$W/app" && cd "$W/app"
-cp /path/to/agentuplink/examples/node-server/{server.js,server-express.js,host.js,consumer-auth.js,package.json,package-lock.json} .
+cp /path/to/agentuplink/examples/node-server/server.js \
+   /path/to/agentuplink/examples/node-server/server-express.js \
+   /path/to/agentuplink/examples/node-server/host.js \
+   /path/to/agentuplink/examples/node-server/consumer-auth.js \
+   /path/to/agentuplink/examples/node-server/package.json \
+   /path/to/agentuplink/examples/node-server/package-lock.json .
 node /path/to/agentuplink/scripts/napi-install.cjs --project . \
   --relay-tarball /path/to/agentuplink-relay-napi-0.1.0.tgz \
   --checksums /path/to/SHA256SUMS
@@ -1515,7 +1466,12 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:3000/metrics       # 404: not
 
 ```sh
 mkdir "$W/desktop" && cd "$W/desktop"
-cp /path/to/agentuplink/examples/electron-app/{main.js,tunnel-worker.js,client-host.js,client-diagnostics.js,package.json,package-lock.json} .
+cp /path/to/agentuplink/examples/electron-app/main.js \
+   /path/to/agentuplink/examples/electron-app/tunnel-worker.js \
+   /path/to/agentuplink/examples/electron-app/client-host.js \
+   /path/to/agentuplink/examples/electron-app/client-diagnostics.js \
+   /path/to/agentuplink/examples/electron-app/package.json \
+   /path/to/agentuplink/examples/electron-app/package-lock.json .
 node /path/to/agentuplink/scripts/napi-install.cjs --project . \
   --client-tarball /path/to/agentuplink-client-napi-0.1.0.tgz \
   --checksums /path/to/SHA256SUMS

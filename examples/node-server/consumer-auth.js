@@ -34,6 +34,7 @@ const DEFAULT_CREDENTIAL_HEADERS = Object.freeze([
 
 const VERIFIED_PRINCIPAL = Symbol('verified consumer principal')
 const LOGIN_UNAVAILABLE = Symbol('consumer login unavailable')
+const LOGIN_CANCELLED = Symbol('consumer login cancelled')
 
 class ConsumerAuthConfigError extends TypeError {
   constructor(message) {
@@ -61,6 +62,13 @@ const refusal = (code, status = 401, retryable = false) =>
   Object.freeze({ ok: false, code, status, retryable })
 
 const isObject = (value) => value !== null && typeof value === 'object'
+
+const isAbortSignal = (value) => value === undefined || (
+  isObject(value)
+  && typeof value.aborted === 'boolean'
+  && typeof value.addEventListener === 'function'
+  && typeof value.removeEventListener === 'function'
+)
 
 const safeString = (value, field, { required = true, max = 512 } = {}) => {
   if (typeof value !== 'string') {
@@ -283,11 +291,31 @@ class ConsumerAuth {
 
   async #runLogin(request, context = {}) {
     if (requestIsClosed(request)) return null
+    const outerSignal = context.signal
+    if (outerSignal?.aborted) return LOGIN_CANCELLED
     if (this.loginProvider) {
+      const controller = new AbortController()
+      let timer
+      let onAbort
+      let resolveCancelled
+      const cancellation = new Promise((resolve) => {
+        resolveCancelled = resolve
+      })
       try {
-        const controller = new AbortController()
-        let timer
-        const promise = Promise.resolve().then(() => this.loginProvider(request, { ...context, signal: controller.signal }))
+        onAbort = () => {
+          controller.abort()
+          resolveCancelled(LOGIN_CANCELLED)
+        }
+        outerSignal?.addEventListener('abort', onAbort, { once: true })
+        if (outerSignal?.aborted) onAbort()
+
+        const promise = Promise.resolve().then(() => {
+          // The outer signal can be aborted between the first check above and
+          // this microtask. Do not invoke a provider after that cancellation.
+          if (outerSignal?.aborted) return LOGIN_CANCELLED
+          return this.loginProvider(request, { ...context, signal: controller.signal })
+        })
+          .then((value) => value, () => LOGIN_UNAVAILABLE)
         const timeout = new Promise((resolve) => {
           timer = setTimeout(() => {
             controller.abort()
@@ -295,8 +323,10 @@ class ConsumerAuth {
           }, this.loginTimeoutMs)
           timer.unref?.()
         })
-        const value = await Promise.race([promise.catch(() => LOGIN_UNAVAILABLE), timeout])
-        clearTimeout(timer)
+        const pending = [promise, timeout]
+        if (outerSignal) pending.push(cancellation)
+        const value = await Promise.race(pending)
+        if (value === LOGIN_CANCELLED || outerSignal?.aborted) return LOGIN_CANCELLED
         if (value === LOGIN_UNAVAILABLE) return LOGIN_UNAVAILABLE
         if (value === null || value === undefined || requestIsClosed(request)) return null
         try {
@@ -306,11 +336,15 @@ class ConsumerAuth {
         }
       } catch {
         return LOGIN_UNAVAILABLE
+      } finally {
+        clearTimeout(timer)
+        if (outerSignal && onAbort) outerSignal.removeEventListener('abort', onAbort)
       }
     }
 
     // The demo path exists only when DEMO_USERS was explicitly configured.
     // It is never a fallback when a real host login provider is installed.
+    if (outerSignal?.aborted) return LOGIN_CANCELLED
     const name = request && request.headers && request.headers['x-demo-user']
     if (this.demoUsers && typeof name === 'string' && Object.hasOwn(this.demoUsers, name)) {
       return this.demoUsers[name]
@@ -326,6 +360,8 @@ class ConsumerAuth {
     if (!isObject(request)) return refusal('INVALID_REQUEST', 400)
     if (requestIsClosed(request)) return refusal('REQUEST_CLOSED', 499)
     if (!isObject(operation)) return refusal('INVALID_OPERATION', 400)
+    if (!isAbortSignal(operation.signal)) return refusal('INVALID_OPERATION', 400)
+    if (operation.signal?.aborted) return refusal('REQUEST_CLOSED', 499)
 
     let principal
     if (operation.verifiedPrincipal !== undefined) {
@@ -337,6 +373,7 @@ class ConsumerAuth {
     } else {
       principal = await this.#runLogin(request, operation)
     }
+    if (principal === LOGIN_CANCELLED || operation.signal?.aborted) return refusal('REQUEST_CLOSED', 499)
     if (principal === LOGIN_UNAVAILABLE) return refusal('AUTHENTICATION_UNAVAILABLE', 503, true)
     if (!principal) return refusal('UNAUTHENTICATED', 401)
 
@@ -345,6 +382,7 @@ class ConsumerAuth {
 
   #issuePrincipal(principal, operation = {}) {
     if (!isObject(operation)) return refusal('INVALID_OPERATION', 400)
+    if (operation.signal?.aborted) return refusal('REQUEST_CLOSED', 499)
     let operationScopes
     try {
       if (operation.scope !== undefined && operation.scopes !== undefined) return refusal('INVALID_OPERATION', 400)
@@ -384,6 +422,10 @@ class ConsumerAuth {
 
     const refreshLead = clampRefreshLead(exp - now, operation.refreshLeadSeconds ?? this.refreshLeadSeconds)
     if (refreshLead === null) return refusal('INVALID_OPERATION', 400)
+    // Operation fields can be supplied by host code with getters. Re-check
+    // after all validation and immediately before signing so a cancellation
+    // observed during validation can never produce a relay token.
+    if (operation.signal?.aborted) return refusal('REQUEST_CLOSED', 499)
 
     const claims = {
       iss: this.issuer,

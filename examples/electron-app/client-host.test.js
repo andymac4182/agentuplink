@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
 const test = require('node:test')
 
-const { ClientHost, preflightCredentials } = require('./client-host')
+const { ClientHost, MAX_TIMER_MS, preflightCredentials } = require('./client-host')
 const { sanitizeEvent, sanitizeStatus } = require('./client-diagnostics')
 
 class FakeWorker extends EventEmitter {
@@ -64,9 +64,9 @@ class FakeFactory {
   }
 }
 
-function options(marker) {
+function options(marker, profileMarker = marker) {
   return {
-    profileToml: `profile-${marker}`,
+    profileToml: `profile-${profileMarker}`,
     certificatePem: `cert-${marker}`,
     privateKeyPem: `secret-${marker}`,
     serverCaPem: `ca-${marker}`,
@@ -154,7 +154,7 @@ test('starts, reports status/reconnect commands, and replaces credentials in ord
   assert.equal(status.sessionId, 'session-1')
   assert.equal(Object.hasOwn(status, 'last_error_message'), false)
 
-  const replacementOptions = options('two')
+  const replacementOptions = options('two', 'one')
   const replacement = host.replaceCredentials(replacementOptions)
   // The trusted main-process snapshot must be independent of a mutable
   // caller-owned object while preflight and worker shutdown are in flight.
@@ -172,7 +172,7 @@ test('starts, reports status/reconnect commands, and replaces credentials in ord
   assert.ok(workerTwo)
   workerTwo.emit('spawn')
   await replacement
-  assert.deepEqual(workerTwo.messages[0], { type: 'start', options: options('two') })
+  assert.deepEqual(workerTwo.messages[0], { type: 'start', options: options('two', 'one') })
   assert.equal(host.workerRecord.startOptions, null)
   assert.equal(host.hasWorker, true)
   assert.equal(events.at(-1).type, 'stopped')
@@ -195,7 +195,7 @@ test('credential preflight runs before the old worker is drained', async () => {
   const worker = factory.workers[0]
   worker.emit('spawn')
   await start
-  await assert.rejects(host.replaceCredentials(options('bad')), { code: 'CERTIFICATE_KEY_MISMATCH' })
+  await assert.rejects(host.replaceCredentials(options('bad', 'one')), { code: 'CERTIFICATE_KEY_MISMATCH' })
   assert.deepEqual(worker.messages, [{ type: 'start', options: options('one') }])
   assert.equal(host.hasWorker, true)
   assert.equal(host.state, 'running')
@@ -220,6 +220,96 @@ test('worker shutdown is bounded and kill remains independent of IPC', async () 
   assert.equal(worker.killed, true)
 })
 
+test('stop and close settle a start that has not spawned yet', async () => {
+  const stopFactory = new FakeFactory({ stopExits: false })
+  const stopping = hostFor(stopFactory)
+  const pendingStopStart = stopping.start(options('one'))
+  const stopWorker = stopFactory.workers[0]
+  const stop = stopping.stop()
+  await assert.rejects(pendingStopStart, { code: 'CANCELLED' })
+  stopWorker.emit('spawn')
+  stopWorker.emit('exit', 0, null)
+  await stop
+  assert.equal(stopping.state, 'stopped')
+
+  const closeFactory = new FakeFactory({ stopExits: false })
+  const closing = hostFor(closeFactory)
+  const pendingCloseStart = closing.start(options('one'))
+  const closeWorker = closeFactory.workers[0]
+  const close = closing.close()
+  await assert.rejects(pendingCloseStart, { code: 'HOST_CLOSED' })
+  closeWorker.emit('spawn')
+  closeWorker.emit('exit', 0, null)
+  await close
+  assert.equal(closing.state, 'closed')
+})
+
+test('public stop always cancels replacement and validates command bounds', async () => {
+  const factory = new FakeFactory()
+  const host = hostFor(factory, {
+    credentialPreflight: async () => {
+      await tick()
+      return { ok: true }
+    },
+  })
+  const start = host.start(options('one'))
+  const worker = factory.workers[0]
+  worker.emit('spawn')
+  await start
+
+  const replacement = host.replaceCredentials(options('two', 'one'))
+  const stop = host.stop({ reason: 'credential-replacement' })
+  await stop
+  await assert.rejects(replacement, { code: 'REPLACEMENT_UNAVAILABLE' })
+  assert.equal(factory.workers.length, 1)
+
+  const freshFactory = new FakeFactory()
+  const fresh = hostFor(freshFactory)
+  const freshStart = fresh.start(options('one'))
+  const freshWorker = freshFactory.workers[0]
+  freshWorker.emit('spawn')
+  await freshStart
+  await assert.rejects(fresh.command('stop', { boundMs: MAX_TIMER_MS + 1 }), { code: 'INVALID_CONFIG' })
+  await assert.rejects(fresh.command('stop', { boundMs: -1 }), { code: 'INVALID_CONFIG' })
+  await fresh.close()
+})
+
+test('constructor timer options are finite and capped', () => {
+  const factory = new FakeFactory()
+  const host = hostFor(factory, {
+    stopBoundMs: MAX_TIMER_MS + 1,
+    killGraceMs: MAX_TIMER_MS + 1,
+    statusTimeoutMs: Number.POSITIVE_INFINITY,
+  })
+  assert.equal(host.stopBoundMs, MAX_TIMER_MS)
+  assert.equal(host.killGraceMs, MAX_TIMER_MS)
+  assert.equal(host.statusTimeoutMs, 2000)
+})
+
+test('replacement validates the profile and known options before draining', async () => {
+  const factory = new FakeFactory()
+  const host = hostFor(factory)
+  const start = host.start(options('one'))
+  const worker = factory.workers[0]
+  worker.emit('spawn')
+  await start
+
+  await assert.rejects(host.replaceCredentials(options('two', 'different-profile')), { code: 'INVALID_CONFIG' })
+  await assert.rejects(host.replaceCredentials({ ...options('two', 'one'), unexpected: true }), { code: 'INVALID_CONFIG' })
+  await assert.rejects(host.replaceCredentials({ ...options('two', 'one'), reconnect: 'yes' }), { code: 'INVALID_CONFIG' })
+  await assert.rejects(host.replaceCredentials({ ...options('two', 'one'), privateKeyPem: '' }), { code: 'INVALID_CONFIG' })
+  assert.deepEqual(worker.messages, [{ type: 'start', options: options('one') }])
+  assert.equal(host.state, 'running')
+
+  await host.stop()
+  const restarted = host.start(options('two', 'different-profile'))
+  const replacementWorker = factory.workers[1]
+  replacementWorker.emit('spawn')
+  await restarted
+  assert.deepEqual(replacementWorker.messages[0], { type: 'start', options: options('two', 'different-profile') })
+  await host.close()
+})
+
 test('a replacement starts with a fresh status snapshot', async () => {
   const factory = new FakeFactory()
   const host = hostFor(factory)
@@ -230,7 +320,7 @@ test('a replacement starts with a fresh status snapshot', async () => {
   await host.refreshStatus()
   assert.equal(host.status().sessionId, 'session-1')
 
-  const replacement = host.replaceCredentials(options('two'))
+  const replacement = host.replaceCredentials(options('two', 'one'))
   await tick()
   await tick()
   const second = factory.workers[1]
@@ -279,7 +369,7 @@ test('closed, failed, and forced-drain hosts reject replacement', async () => {
   await failedStart
   failedWorker.emit('error', Object.assign(new Error('native-marker'), { code: 'SUPERVISOR_FAILED' }))
   await tick()
-  await assert.rejects(failed.replaceCredentials(options('new')), { code: 'REPLACEMENT_UNAVAILABLE' })
+  await assert.rejects(failed.replaceCredentials(options('new', 'failed')), { code: 'REPLACEMENT_UNAVAILABLE' })
 
   const forcedFactory = new FakeFactory({ stopExits: false })
   const forced = hostFor(forcedFactory, { stopBoundMs: 5, killGraceMs: 0 })
@@ -287,7 +377,7 @@ test('closed, failed, and forced-drain hosts reject replacement', async () => {
   const forcedWorker = forcedFactory.workers[0]
   forcedWorker.emit('spawn')
   await forcedStart
-  await assert.rejects(forced.replaceCredentials(options('new')), { code: 'REPLACEMENT_UNAVAILABLE' })
+  await assert.rejects(forced.replaceCredentials(options('new', 'forced')), { code: 'REPLACEMENT_UNAVAILABLE' })
   assert.equal(forcedFactory.workers.length, 1)
 })
 

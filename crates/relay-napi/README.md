@@ -46,7 +46,10 @@ with the tenant, owner, device, predecessor and a saved fresh credential ID,
 the issued certificate and a bounded overlap deadline. The private key stays
 on the device. On `CREDENTIAL_OUTCOME_UNKNOWN`, reconcile the saved ID and
 public certificate via `await relay.isDeviceCredentialActive(update)` before
-any retry. Keep these methods off public routes.
+any retry. Keep these methods off public routes. Limit each tenant's
+concurrency in the host. A relay accepts four credential reads or writes at
+a time and rejects excess calls with `CREDENTIAL_BUSY`. Shutdown closes
+admission immediately and waits for outstanding credential replies.
 See [same-device renewal](https://github.com/andymac4182/agentuplink/blob/main/docs/embedding-guide.md#renew-the-same-device-before-expiry).
 
 ## Supported platforms

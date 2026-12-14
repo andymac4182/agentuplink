@@ -313,7 +313,7 @@ function refuseRawUpgrade(socket) {
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const credentialErrors = new Set([
-  'INVALID_CREDENTIAL', 'CREDENTIAL_CONFLICT', 'CREDENTIAL_BUSY', 'RELAY_STOPPED', 'CREDENTIAL_UNAVAILABLE',
+  'INVALID_CREDENTIAL', 'CREDENTIAL_CONFLICT', 'CREDENTIAL_BUSY', 'RELAY_STOPPED', 'CREDENTIAL_OUTCOME_UNKNOWN', 'CREDENTIAL_UNAVAILABLE',
 ])
 
 // Snapshot the documented fields once. Never copy credentials, a CA or a
@@ -337,6 +337,16 @@ function credentialInput(input, writing) {
 }
 
 class EmbeddedRelay {
+  #closing = false
+  #credentialOperations = new Set()
+
+  /** Narrow a caught rejection without exposing the underlying native error. */
+  static isDeviceCredentialError(error) {
+    if (!(error instanceof Error) || !credentialErrors.has(error.code)) return false
+    if (error.credentialId === undefined) return error.code === 'INVALID_CREDENTIAL'
+    return typeof error.credentialId === 'string' && uuidPattern.test(error.credentialId)
+  }
+
   /**
    * Start a relay from a ServeConfig file with an `[embedded]` table.
    * Rejects with an Error whose `code` says what to do and whose message is
@@ -743,8 +753,16 @@ class EmbeddedRelay {
    * itself, with the reason.  From the call on, requests and upgrades are
    * answered 503.
    */
-  shutdown() {
-    return this.relay.shutdown()
+  async shutdown() {
+    // Close admission in the same JS turn, even before the native shutdown
+    // future is polled. Deliver outstanding replies on either shutdown path.
+    this.#closing = true
+    const drained = Promise.allSettled(this.#credentialOperations)
+    try {
+      return await this.relay.shutdown()
+    } finally {
+      await drained
+    }
   }
 
   /**
@@ -760,11 +778,25 @@ class EmbeddedRelay {
     return this.relay.metrics()
   }
 
+  // Bound outstanding JS promises and PEM copies before crossing N-API.
+  // Rust independently enforces this limit for every native caller.
+  async #credentialOperation(method, request) {
+    if (this.#closing) throw new Error('RELAY_STOPPED')
+    if (this.#credentialOperations.size >= 4) throw new Error('CREDENTIAL_BUSY')
+    const operation = Promise.resolve(this.relay[method](request))
+    this.#credentialOperations.add(operation)
+    try {
+      return await operation
+    } finally {
+      this.#credentialOperations.delete(operation)
+    }
+  }
+
   /** Trusted host operation. Reconcile an unknown outcome by credential ID before retrying. */
   async addDeviceCredential(input) {
     const update = credentialInput(input, true)
     try {
-      return await this.relay.addDeviceCredential(update)
+      return await this.#credentialOperation('addDeviceCredential', update)
     } catch (error) {
       // Only fixed native codes may leave this boundary. Treat an unexpected
       // rejection as ambiguous and expose the public ID for reconciliation.
@@ -781,10 +813,15 @@ class EmbeddedRelay {
   async isDeviceCredentialActive(input) {
     const key = credentialInput(input, false)
     try {
-      return await this.relay.isDeviceCredentialActive(key)
+      return await this.#credentialOperation('isDeviceCredentialActive', key)
     } catch (error) {
       const code = credentialErrors.has(error?.message) ? error.message : 'CREDENTIAL_UNAVAILABLE'
-      throw loadError(code, 'Could not verify the device credential')
+      const failure = loadError(code, 'Could not verify the device credential')
+      // The lookup is dispatched only after credentialInput has accepted the
+      // request. Keep the public ID for correlation without carrying any PEM
+      // or backend diagnostic across the boundary.
+      failure.credentialId = key.credentialId
+      throw failure
     }
   }
 

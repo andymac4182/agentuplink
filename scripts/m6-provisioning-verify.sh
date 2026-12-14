@@ -139,7 +139,7 @@ cargo test -p tunnel-relay --test m6_provisioning_process --locked -- --ignored 
   --test-threads=1 --skip m6c65_ --skip m6c67_ --skip m8_acp_demo > "$scratch/e2e.log" 2>&1 || { cat "$scratch/e2e.log" >&2; exit 1; }
 cat "$scratch/e2e.log"
 require "end-to-end gate" "$scratch/e2e.log" "test result: ok. 11 passed" "e1-92-embedded-order ok namespace=" "m6c21-e2e ok nonce=" "last_seen_listed=true" \
-  "m6c56-same-device ok nonce=" "preflight_untrusted=true" "old_deadline_crossed=true" "old_refused=true" \
+  "m6c56-same-device ok nonce=" "preflight_untrusted=true" "old_deadline_crossed=true" "old_refused=true" "incumbent_expired=true" \
   "m6c34-serve-before-provisioning ok exit=1 class=unprovisioned keys=2" \
   "m6c57-mcp ok nonce=" "tools_call=200 marker_echoed=true" \
   "backend_invocations=1 stranger_status=401" "stock_client_headers=200 unlisted_header_named=400" \

@@ -44,6 +44,18 @@ export interface DeviceCredentialReceipt {
 export type DeviceCredentialErrorCode = 'INVALID_CREDENTIAL' | 'CREDENTIAL_CONFLICT'
   | 'CREDENTIAL_BUSY' | 'RELAY_STOPPED' | 'CREDENTIAL_OUTCOME_UNKNOWN' | 'CREDENTIAL_UNAVAILABLE'
 
+/**
+ * JavaScript input checks can fail before a valid public ID is available.
+ * Native refusals, including invalid certificates, preserve the submitted ID.
+ * Use EmbeddedRelay.isDeviceCredentialError to narrow an unknown rejection.
+ */
+export type DeviceCredentialError =
+  | (Error & { readonly code: 'INVALID_CREDENTIAL'; readonly credentialId?: string })
+  | (Error & {
+      readonly code: Exclude<DeviceCredentialErrorCode, 'INVALID_CREDENTIAL'>
+      readonly credentialId: string
+    })
+
 /** What `EmbeddedRelay.start` rejects with: an `Error` carrying one of these as `code`. */
 export type StartErrorCode =
   /** Cluster membership is not ready. Normal for up to about 20 s after a restart: retry. */
@@ -79,6 +91,7 @@ export interface ForwardOptions {
 export class EmbeddedRelay {
   /** Instances are created by `EmbeddedRelay.start`; direct construction is not supported. */
   private constructor()
+  static isDeviceCredentialError(error: unknown): error is DeviceCredentialError
   /**
    * Start from a relay ServeConfig file that has an `[embedded]` table.
    *
@@ -164,7 +177,9 @@ export class EmbeddedRelay {
    * relay stopped: every call gets the same answer.  Rejects if the shutdown
    * failed, and if the relay had already stopped itself, with the reason.
    * From the call on, requests and upgrades are answered 503, and what is
-   * still in flight when the relay has stopped is cut.
+   * still in flight when the relay has stopped is cut. New credential
+   * operations fail immediately. Shutdown waits for pending credential
+   * operations, including any uncertain write result.
    */
   shutdown(): Promise<void>
   /**
@@ -183,11 +198,17 @@ export class EmbeddedRelay {
    * Register a fresh public key for an existing device and shorten its old
    * credential's lifetime atomically. Invoke only from a trusted host after
    * authorizing the operator. Never expose this directly as a public route.
-   * Rejections carry a DeviceCredentialErrorCode as code. On
-   * CREDENTIAL_OUTCOME_UNKNOWN, reconcile error.credentialId before retrying.
+   * On `CREDENTIAL_OUTCOME_UNKNOWN`, reconcile `error.credentialId` before
+   * retrying. A JavaScript validation error may omit the ID. Four reads
+   * and writes combined may be in flight per relay. Further calls reject
+   * with `CREDENTIAL_BUSY`.
    */
   addDeviceCredential(input: DeviceCredentialUpdate): Promise<DeviceCredentialReceipt>
-  /** Trusted host lookup. A failed lookup rejects and must never be treated as false. */
+  /**
+   * Trusted host lookup. A failed lookup rejects and must never be treated as
+   * false. Preflight `INVALID_CREDENTIAL` has no ID; a post-dispatch
+   * rejection carries the input ID in `DeviceCredentialError.credentialId`.
+   */
   isDeviceCredentialActive(input: DeviceCredentialLookup): Promise<boolean>
   /**
    * Stage the successor peer identity the configuration names

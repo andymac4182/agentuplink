@@ -6,6 +6,8 @@
 // shutdown behaviour.  This module deliberately has no dependency on the
 // native addon; the unit tests can drive it with a small fake relay.
 
+const { DEFAULT_CREDENTIAL_HEADERS } = require('./consumer-auth')
+
 const DEFAULT_AUTH_TIMEOUT_MS = 5_000
 const DEFAULT_START_TIMEOUT_MS = 90_000
 const DEFAULT_START_RETRY_MS = 2_000
@@ -134,22 +136,6 @@ function safeErrorFields(error) {
   }
 }
 
-function withTimeout(task, milliseconds, code, message) {
-  if (!Number.isFinite(milliseconds) || milliseconds <= 0) return Promise.resolve().then(task)
-  let timer
-  return Promise.race([
-    Promise.resolve().then(task),
-    new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        const error = new Error(message)
-        error.code = code
-        reject(error)
-      }, milliseconds)
-      if (typeof timer.unref === 'function') timer.unref()
-    }),
-  ]).finally(() => clearTimeout(timer))
-}
-
 /**
  * Start a relay, retrying only the one explicitly transient startup code.
  * `shouldStop` is checked before and after each bounded wait so a shutdown
@@ -217,6 +203,7 @@ function listen(server, options) {
       if (settled) return
       settled = true
       server.removeListener('listening', onListening)
+      server.removeListener('error', onError)
       reject(error)
     }
     const onListening = () => {
@@ -228,8 +215,7 @@ function listen(server, options) {
     server.once('error', onError)
     server.once('listening', onListening)
     try {
-      if (typeof options === 'number') server.listen(options)
-      else server.listen(options)
+      server.listen(options)
     } catch (error) {
       onError(error)
     }
@@ -439,43 +425,18 @@ function createHostDispatcher(options = {}) {
   const getRelay = typeof options.getRelay === 'function' ? options.getRelay : () => options.relay
   const getState = typeof options.getState === 'function' ? options.getState : () => options.state || 'ready'
   const authenticate = typeof options.authenticate === 'function' ? options.authenticate : async () => null
-  const consumerOptions = typeof options.consumerOptions === 'function' ? options.consumerOptions : async () => ({})
+  const consumerOptions = typeof options.consumerOptions === 'function' ? options.consumerOptions : (auth) => auth?.options
   const applicationRequest = typeof options.applicationRequest === 'function'
     ? options.applicationRequest
     : (request, response, next) => (typeof next === 'function' ? next() : response.writeHead(404).end())
   const applicationUpgrade = options.applicationUpgrade
   const tracker = options.upgradeTracker || createUpgradeTracker()
-  const authTimeoutMs = Number.isFinite(Number(options.authTimeoutMs))
-    ? Number(options.authTimeoutMs)
-    : DEFAULT_AUTH_TIMEOUT_MS
+  const budget = Number(options.authTimeoutMs)
+  const authTimeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : DEFAULT_AUTH_TIMEOUT_MS
   const log = typeof options.log === 'function' ? options.log : () => {}
   const challenge = options.challenge
   const publicOrigin = options.publicOrigin
   const unavailable = typeof options.unavailable === 'function' ? options.unavailable : defaultUnavailable
-
-  const authenticateRequest = (request, relay, route) => withTimeout(
-    () => authenticate(request),
-    authTimeoutMs,
-    'HOST_AUTH_TIMEOUT',
-    'host authentication timed out',
-  ).then((user) => ({ user, relay, route }))
-
-  const prepareConsumer = ({ user, relay, route }, request) => withTimeout(
-    () => consumerOptions(user, request),
-    authTimeoutMs,
-    'HOST_AUTH_TIMEOUT',
-    'consumer credential preparation timed out',
-  ).then((edits) => {
-    // A successful host verifier must produce explicit relay edits. Passing
-    // null/undefined here would accidentally forward the caller's bearer or
-    // cookie unchanged, which is never a safe default.
-    if (!edits || typeof edits !== 'object' || Array.isArray(edits)) {
-      const error = new Error('host authentication did not produce relay credential edits')
-      error.code = 'HOST_AUTH_ERROR'
-      throw error
-    }
-    return { relay, route, edits }
-  })
 
   const handleFailure = (error, request, response, socket) => {
     // Authentication can finish before the relay has taken ownership of the
@@ -491,6 +452,84 @@ function createHostDispatcher(options = {}) {
     log('consumer_auth_failed', { code: safeErrorFields(error).code })
     if (response) return hostAuthFailure(response, undefined, 503, 'authentication unavailable\n')
     refuseUpgrade(socket, '503 Service Unavailable', { 'retry-after': '1' })
+  }
+
+  // Cover the entire paused interval with one deadline. Node no longer
+  // supplies an HTTP error handler for a socket after its upgrade event.
+  const dispatchConsumer = async (relay, route, request, response, socket, head) => {
+    const input = socket || request
+    const output = socket || response
+    const controller = new AbortController()
+    const context = { signal: controller.signal }
+    let disconnected = false
+    let rejectLogin
+    const cancelled = new Promise((resolve, reject) => { rejectLogin = reject })
+    const disconnect = () => {
+      disconnected = true
+      rejectLogin(new Error('caller disconnected'))
+      controller.abort()
+    }
+    const onError = () => {
+      disconnect()
+      input.destroy?.()
+    }
+    const timer = setTimeout(() => {
+      const error = new Error('host authentication timed out')
+      error.code = 'HOST_AUTH_TIMEOUT'
+      rejectLogin(error)
+      controller.abort()
+    }, authTimeoutMs)
+    timer.unref?.()
+    input.once?.('error', onError)
+    request.once?.('aborted', disconnect)
+    output.once?.('close', disconnect)
+    try {
+      const prepare = Promise.resolve().then(async () => {
+        if (context.signal.aborted) return null
+        const user = await authenticate(request, context)
+        if (!user || context.signal.aborted) return null
+        const edits = await consumerOptions(user, request, context)
+        // A missing replacement must never fall through to the caller's
+        // original bearer. Always strip host credentials, even with a custom
+        // token provider. The bridge applies header replacements last.
+        const authorization = edits?.headers?.authorization
+        if (typeof authorization !== 'string' || !/^Bearer \S+$/u.test(authorization) ||
+            (edits.removeHeaders !== undefined && !Array.isArray(edits.removeHeaders))) {
+          const error = new Error('host authentication did not produce relay credential edits')
+          error.code = 'HOST_AUTH_ERROR'
+          throw error
+        }
+        const removeHeaders = [...new Set([...DEFAULT_CREDENTIAL_HEADERS, ...(edits.removeHeaders || [])])]
+        return { ...edits, removeHeaders }
+      })
+      const pending = Promise.race([prepare, cancelled])
+      pauseStream(input)
+      if (input.destroyed || output.destroyed || request.aborted) disconnect()
+      const edits = await pending
+      if (disconnected || output.destroyed || output.writableEnded) return
+      if (!edits) {
+        const value = challengeFor({ challenge, publicOrigin }, request, relay, route)
+        if (socket) return refuseUpgrade(socket, '401 Unauthorized', refusalHeaders(value))
+        resumeStream(input)
+        return hostAuthFailure(response, value)
+      }
+      if (getState() !== 'ready' || getRelay() !== relay) {
+        if (socket) return refuseUpgrade(socket, '503 Service Unavailable', { 'retry-after': '1' })
+        resumeStream(input)
+        return unavailable(response)
+      }
+      const handled = socket
+        ? relay.handleUpgrade(request, socket, head, edits)
+        : relay.handleRequest(request, response, edits)
+      handled?.catch?.(error => handleFailure(error, request, response, socket))
+    } catch (error) {
+      if (!disconnected) handleFailure(error, request, response, socket)
+    } finally {
+      clearTimeout(timer)
+      input.off?.('error', onError)
+      request.off?.('aborted', disconnect)
+      output.off?.('close', disconnect)
+    }
   }
 
   const handleRequest = (request, response, next) => {
@@ -510,35 +549,7 @@ function createHostDispatcher(options = {}) {
         return handleFailure(error, request, response)
       }
     }
-    // Consumer routes need the host's principal before the relay sees either
-    // the request head or its body. IncomingMessage stays paused until the
-    // native bridge receives it, so an async verifier cannot lose bytes.
-    pauseStream(request)
-    Promise.resolve()
-      .then(() => authenticateRequest(request, relay, route))
-      .then(({ user, relay: currentRelay }) => {
-        if (!user) {
-          resumeStream(request)
-          hostAuthFailure(response, challengeFor({ challenge, publicOrigin }, request, currentRelay, route))
-          return null
-        }
-        return prepareConsumer({ user, relay: currentRelay, route }, request)
-      })
-      .then((prepared) => {
-        if (!prepared || response.destroyed || response.writableEnded) {
-          resumeStream(request)
-          return
-        }
-        try {
-          const handled = prepared.relay.handleRequest(request, response, prepared.edits)
-          if (handled && typeof handled.catch === 'function') {
-            handled.catch((error) => handleFailure(error, request, response))
-          }
-        } catch (error) {
-          handleFailure(error, request, response)
-        }
-      })
-      .catch((error) => handleFailure(error, request, response))
+    return dispatchConsumer(relay, route, request, response)
   }
 
   const handleUpgrade = (request, socket, head) => {
@@ -559,30 +570,7 @@ function createHostDispatcher(options = {}) {
         return refuseUpgrade(socket, '503 Service Unavailable', { 'retry-after': '1' })
       }
     }
-    // An upgrade event has no Express middleware chain; explicitly await the
-    // same host verifier used for plain requests before handing it over.
-    pauseStream(socket)
-    Promise.resolve()
-      .then(() => authenticateRequest(request, relay, route))
-      .then(({ user, relay: currentRelay }) => {
-        if (!user) {
-          refuseUpgrade(socket, '401 Unauthorized', refusalHeaders(challengeFor({ challenge, publicOrigin }, request, currentRelay, route)))
-          return null
-        }
-        return prepareConsumer({ user, relay: currentRelay, route }, request)
-      })
-      .then((prepared) => {
-        if (!prepared || socket.destroyed) return
-        try {
-          const handled = prepared.relay.handleUpgrade(request, socket, head, prepared.edits)
-          if (handled && typeof handled.catch === 'function') {
-            handled.catch((error) => handleFailure(error, request, null, socket))
-          }
-        } catch (error) {
-          handleFailure(error, request, null, socket)
-        }
-      })
-      .catch((error) => handleFailure(error, request, null, socket))
+    return dispatchConsumer(relay, route, request, null, socket, head)
   }
 
   return {

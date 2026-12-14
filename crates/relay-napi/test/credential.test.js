@@ -35,7 +35,9 @@ test('invalid inputs are refused without dispatch or disclosure', async () => {
   for (const change of [{ deviceId: 'canary' }, { certificatePem: 'canary PRIVATE KEY' },
     { credentialId: undefined }, { certificatePem: 'a'.repeat(256 * 1024 + 1) }, { credentialId: null }, { overlapUntil: 123 }]) {
     await assert.rejects(relay.addDeviceCredential({ ...input(), ...change }), error => {
+      assert.equal(EmbeddedRelay.isDeviceCredentialError(error), true)
       assert.equal(error.code, 'INVALID_CREDENTIAL')
+      assert.equal('credentialId' in error, false)
       assert.doesNotMatch(error.message, /canary/)
       return true
     })
@@ -50,6 +52,7 @@ test('typed refusals and unknown write outcomes preserve the ID without replay',
     const relay = new EmbeddedRelay({ async addDeviceCredential() { ++calls; throw new Error(message) } })
     const credentialId = randomUUID()
     await assert.rejects(relay.addDeviceCredential({ ...input(), credentialId }), error => {
+      assert.equal(EmbeddedRelay.isDeviceCredentialError(error), true)
       assert.equal(error.code, message === 'private canary' ? 'CREDENTIAL_OUTCOME_UNKNOWN' : message)
       assert.equal(error.credentialId, credentialId)
       assert.doesNotMatch(error.message, /canary/)
@@ -57,6 +60,34 @@ test('typed refusals and unknown write outcomes preserve the ID without replay',
     })
     assert.equal(calls, 1)
   }
+})
+
+test('lookup keeps the saved ID only after dispatch and never leaks a backend error', async () => {
+  const update = input()
+  let calls = 0
+  const relay = new EmbeddedRelay({
+    isDeviceCredentialActive(value) {
+      ++calls
+      assert.equal(value.credentialId, update.credentialId)
+      throw new Error('private canary')
+    },
+  })
+
+  await assert.rejects(relay.isDeviceCredentialActive(update), error => {
+    assert.equal(error.code, 'CREDENTIAL_UNAVAILABLE')
+    assert.equal(error.credentialId, update.credentialId)
+    assert.doesNotMatch(error.message, /canary/)
+    return true
+  })
+  assert.equal(calls, 1)
+
+  await assert.rejects(relay.isDeviceCredentialActive({ ...update, credentialId: undefined }), error => {
+    assert.equal(error.code, 'INVALID_CREDENTIAL')
+    assert.equal('credentialId' in error, false)
+    assert.doesNotMatch(error.message, /canary/)
+    return true
+  })
+  assert.equal(calls, 1)
 })
 
 test('reconciliation uses the recorded identity and never treats a failed read as a refusal', async () => {
@@ -80,4 +111,57 @@ test('reconciliation uses the recorded identity and never treats a failed read a
     return true
   })
   assert.equal(reads, 3)
+})
+
+test('narrowing a credential failure requires a known code and an ID for uncertain writes', () => {
+  const uncertain = Object.assign(new Error(), { code: 'CREDENTIAL_OUTCOME_UNKNOWN' })
+  assert.equal(EmbeddedRelay.isDeviceCredentialError(null), false)
+  assert.equal(EmbeddedRelay.isDeviceCredentialError(new Error()), false)
+  assert.equal(EmbeddedRelay.isDeviceCredentialError(uncertain), false)
+  uncertain.credentialId = randomUUID()
+  assert.equal(EmbeddedRelay.isDeviceCredentialError(uncertain), true)
+})
+
+test('shutdown closes admission synchronously and joins uncertain writes', async () => {
+  const update = input()
+  let fail
+  let calls = 0
+  const relay = new EmbeddedRelay({
+    shutdown() {},
+    addDeviceCredential() {
+      ++calls
+      return new Promise((resolve, reject) => { fail = reject })
+    },
+    isDeviceCredentialActive() { ++calls },
+  })
+  const write = assert.rejects(relay.addDeviceCredential(update), {
+    code: 'CREDENTIAL_OUTCOME_UNKNOWN', credentialId: update.credentialId,
+  })
+  let stopped = false
+  const stop = relay.shutdown().then(() => { stopped = true })
+  const refusal = { code: 'RELAY_STOPPED', credentialId: update.credentialId }
+  await assert.rejects(relay.addDeviceCredential(update), refusal)
+  await assert.rejects(relay.isDeviceCredentialActive(update), refusal)
+  assert.equal(stopped, false)
+  fail(new Error('CREDENTIAL_OUTCOME_UNKNOWN'))
+  await Promise.all([write, stop])
+  await relay.shutdown()
+  assert.equal(calls, 1)
+})
+
+test('credential reads and writes share a bounded admission limit and recover capacity', async () => {
+  const pending = []
+  const relay = new EmbeddedRelay({
+    isDeviceCredentialActive() { return new Promise(resolve => pending.push(resolve)) },
+    addDeviceCredential(value) { return { credentialId: value.credentialId } },
+  })
+  const reads = Array.from({ length: 4 }, () => relay.isDeviceCredentialActive(input()))
+  const update = input()
+  await assert.rejects(relay.addDeviceCredential(update), {
+    code: 'CREDENTIAL_BUSY', credentialId: update.credentialId,
+  })
+  assert.equal(pending.length, 4)
+  for (const resolve of pending) resolve(true)
+  assert.deepEqual(await Promise.all(reads), [true, true, true, true])
+  assert.deepEqual(await relay.addDeviceCredential(update), { credentialId: update.credentialId })
 })

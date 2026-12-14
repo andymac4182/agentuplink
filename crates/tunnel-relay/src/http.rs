@@ -3262,7 +3262,7 @@ async fn remote_device_route(
         })?
         .ok_or(DeviceRouteError::UnknownCredential)?;
     let route = match peer
-        .resolve(
+        .resolve_device_ingress(
             OwnerScope::new(device.tenant_id, device.device_id),
             Utc::now(),
         )

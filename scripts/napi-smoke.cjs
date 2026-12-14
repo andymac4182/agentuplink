@@ -17,6 +17,7 @@ const crypto = require('node:crypto')
 const fs = require('node:fs')
 const { createRequire } = require('node:module')
 const path = require('node:path')
+const { pathToFileURL } = require('node:url')
 
 // Resolve from the project in the working directory, not from this file.
 const project = createRequire(path.join(process.cwd(), 'napi-smoke.cjs'))
@@ -42,8 +43,9 @@ async function native(name, loaded) {
     const csr = loaded.createDeviceCsr('11111111-1111-4111-8111-111111111111')
     assert.strictEqual(typeof csr.privateKeyPem, 'string')
     assert.strictEqual(typeof csr.csrPem, 'string')
-    assert.match(csr.privateKeyPem, /BEGIN PRIVATE KEY/)
-    assert.match(csr.csrPem, /BEGIN CERTIFICATE REQUEST/)
+    // Failure output must not include the generated key or CSR.
+    assert.ok(csr.privateKeyPem.includes('BEGIN PRIVATE KEY'), 'expected a PEM key')
+    assert.ok(csr.csrPem.includes('BEGIN CERTIFICATE REQUEST'), 'expected a PEM CSR')
     crypto.createPrivateKey(csr.privateKeyPem)
     // Options that pass the JavaScript checks and are refused by the native
     // client: the profile is not a profile.
@@ -64,7 +66,16 @@ async function main() {
     assert.deepStrictEqual(Object.keys(loaded).sort(), EXPORTS[name])
     assert.strictEqual(loaded.version, version)
 
-    const directory = path.dirname(project.resolve(`@agentuplink/${name}`))
+    // Node discovers named ESM exports statically. Compare them with the
+    // actual CommonJS package installed for this platform and Node version.
+    const entry = project.resolve(`@agentuplink/${name}`)
+    const esm = await import(pathToFileURL(entry).href)
+    for (const key of EXPORTS[name]) {
+      assert.ok(Object.hasOwn(esm, key), `missing named ESM export ${key}`)
+      assert.strictEqual(esm[key], loaded[key])
+    }
+    const directory = path.dirname(entry)
+    assert.ok(fs.statSync(path.join(directory, 'index.d.ts')).isFile())
     assert.strictEqual(JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8')).version, version)
     // A published package has no library beside index.js: only prebuilds.
     assert.ok(!fs.existsSync(path.join(directory, `${name}.node`)), 'no library beside index.js')

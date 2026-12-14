@@ -140,6 +140,7 @@ function main(): void {
     // that importing its adapter subpaths does not load those frameworks.
     run('npm', [
       'install',
+      '--package-lock-only',
       '--offline',
       '--ignore-scripts',
       '--no-audit',
@@ -148,8 +149,9 @@ function main(): void {
       join(scratch, archive.filename),
     ], consumer);
 
+    run('npm', ['ci', '--offline', '--ignore-scripts', '--no-audit', '--no-fund', '--omit=peer'], consumer);
     const installed = resolve(consumer, 'node_modules/@agent-tunnel/client');
-    if (!existsSync(join(installed, 'package.json'))) fail('npm install did not create the package');
+    if (!existsSync(join(installed, 'package.json'))) fail('npm ci did not create the package');
     const importScript = [
       'const names = ["@agent-tunnel/client", "@agent-tunnel/client/ninep", "@agent-tunnel/client/files-sdk", "@agent-tunnel/client/mastra", "@agent-tunnel/client/just-bash", "@agent-tunnel/client/ai-sdk"];',
       'for (const name of names) { const module = await import(name); if (Object.keys(module).length === 0) throw new Error(`empty export: ${name}`); }',

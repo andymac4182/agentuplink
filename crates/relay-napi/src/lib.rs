@@ -293,7 +293,7 @@ impl Life {
 pub struct Relay {
     ingress: EmbeddedIngress,
     life: Life,
-    credentials: DeviceCredentials,
+    credentials: Arc<DeviceCredentials>,
     /// The relay's private metrics router (`GET /metrics` only): what the
     /// executable serves on `metrics_bind`.  Never routed from a request.
     metrics: axum::Router,
@@ -585,6 +585,7 @@ impl Relay {
     /// the relay had already stopped itself, with why.
     #[napi]
     pub async fn shutdown(&self) -> Result<()> {
+        self.credentials.begin_shutdown();
         self.life.shutdown().await
     }
 

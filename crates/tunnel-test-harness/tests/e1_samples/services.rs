@@ -1,7 +1,11 @@
 //! Additional services on the same installed Electron client. Each backing
 //! executable is a repository fixture and each workspace is disposable.
 
-use std::{env, fs, path::Path, time::Duration};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use serde_json::json;
 use tokio::{process::Command, time::timeout};
@@ -16,6 +20,7 @@ pub(super) struct Services {
     mcp: Uuid,
     acp: Uuid,
     fs: Uuid,
+    mcp_workspace: Option<PathBuf>,
     pub(super) fs_grant: GrantSpec,
 }
 
@@ -60,10 +65,11 @@ impl Services {
             mcp,
             acp,
             fs,
+            mcp_workspace: None,
         })
     }
 
-    pub(super) fn exports(&self, work: &Path) -> Gate<String> {
+    pub(super) fn exports(&mut self, work: &Path) -> Gate<String> {
         // In particular, never expose Electron's credential or user-data
         // directory to a fixture or the consumer.
         let directory = |name: &str| -> Gate<_> {
@@ -73,6 +79,9 @@ impl Services {
         };
         let root = directory("scratch")?;
         fs::write(root.join("probe.txt"), b"e1 filesystem probe").map_err(|e| e.to_string())?;
+        let mcp_workspace = directory("mcp")?;
+        let acp_workspace = directory("acp")?;
+        self.mcp_workspace = Some(mcp_workspace.clone());
         Ok(format!(
             r#"
 [exports."{mcp}"]
@@ -103,8 +112,8 @@ capabilities = ["read", "list"]
             fs = self.fs,
             mcp_cmd = toml_path(&built("tunnel-mcp-fixture")?),
             acp_cmd = toml_path(&built("tunnel-acp-fixture")?),
-            mcp_dir = toml_path(&directory("mcp")?),
-            acp_dir = toml_path(&directory("acp")?),
+            mcp_dir = toml_path(&mcp_workspace),
+            acp_dir = toml_path(&acp_workspace),
             root = toml_path(&root),
         ))
     }
@@ -116,12 +125,17 @@ capabilities = ["read", "list"]
         changed_revision: Option<u64>,
     ) -> Gate {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e1_samples/services.cjs");
+        let mcp_workspace = self
+            .mcp_workspace
+            .as_ref()
+            .ok_or("MCP workspace was not rendered before verification")?;
         let mut command = Command::new(env::var_os("NODE_BIN").unwrap_or_else(|| "node".into()));
         command.kill_on_drop(true).arg(script).arg(
             json!({
                 "base": format!("{PREFIX}/v1/devices/{}/services", self.device),
                 "mcp": self.mcp, "acp": self.acp, "fs": self.fs, "ports": ports,
                 "owner": owner, "changedRevision": changed_revision,
+                "mcpWorkspace": mcp_workspace.display().to_string(),
             })
             .to_string(),
         );
@@ -141,7 +155,7 @@ capabilities = ["read", "list"]
             "missing sample services success marker",
         )?;
         eprintln!(
-            "e1-samples: MCP discovery, session and tool, ACP HTTP versions, filesystem owner and non-owner verified"
+            "e1-samples: MCP discovery/expiry/fresh admission, ACP HTTP versions, filesystem owner/non-owner and expiry/fresh admission verified"
         );
         Ok(())
     }

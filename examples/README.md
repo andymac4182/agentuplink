@@ -40,12 +40,21 @@ node scripts/napi-pack.cjs --package client-napi \
   --prebuild "$target=target/release/${prefix}client_napi.$suffix" --out /tmp/napi
 (cd /tmp/napi && if command -v sha256sum >/dev/null; then sha256sum -- *.tgz; else shasum -a 256 *.tgz; fi > SHA256SUMS)
 
-# 2. Run the gate.
+# 2. Pack the private filesystem SDK for the isolated consumer.
+mkdir -p /tmp/napi/sdk
+(cd packages/client && npm ci --ignore-scripts && npm pack --pack-destination /tmp/napi/sdk)
+
+# 3. Run the gate.
 TEST_REDIS_URL=redis://127.0.0.1:6379 scripts/napi-samples-verify.sh \
   --relay-tarball /tmp/napi/agentuplink-relay-napi-0.1.0.tgz \
   --client-tarball /tmp/napi/agentuplink-client-napi-0.1.0.tgz \
-  --checksums /tmp/napi/SHA256SUMS
+  --checksums /tmp/napi/SHA256SUMS \
+  --sdk-tarball /tmp/napi/sdk/agent-tunnel-client-0.0.0.tgz
 ```
+
+With `--sdk-tarball`, the test installs the local SDK with an offline lockfile
+and `npm ci`. Omitting that flag runs the same requests against the checkout’s
+TypeScript sources. The CI sample jobs use the archive for both Node 24 and 26.
 
 On Windows, build and pack only `client-napi` as
 `win32-x64=target/release/client_napi.dll`, then use the `--client-only`
