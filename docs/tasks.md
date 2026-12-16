@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-16T18:35:12+10:00
+Last updated: 2026-12-16T18:42:44+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2344,3 +2344,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-16T18:18:28+10:00 | M0-27 | verification in progress | The [interactive page](../site/docs/http-proxy.html) shows all eight steps, four source configurations and three refusal scenarios. Local Chrome checks passed for desktop, 390 and 320 pixel widths, both themes, keyboard, reduced motion, links, no JavaScript and clipboard refusal. Verify the published page independently. |
 | 2026-12-16T18:35:12+10:00 | M0-24 and M0-25 | verification update | EC-019 first-probe trust expiry reproduced twice under build load. The fixture starts the short owner lease after both initial probes and keeps the old signed record valid for a bounded eight seconds. One focused and six repeated trials passed. No runtime trust deadline changed. A separate filesystem stress run saw only 20 swaps and a repeat saw 16, below the required 101. Rerun the complete workspace with fewer simultaneous workers. Local format, strict Clippy, M1, M2, both MASQUE five-minute rotation runs, all nine AWS helper checks and the release packaging suite passed. |
 | 2026-12-16T18:35:12+10:00 | M0-28 | new scope | Use an HTTPS phone tester with a public QR link and an operator-approved session. Keep reusable secrets, device keys and bearer tokens out of the page, QR and URLs. |
+| 2026-12-16T18:42:44+10:00 | M0-24 and M0-25 | verification update | The combined local workspace rerun passed 3,753 tests with 156 ignored. EC-019 passed six consecutive additional runs. Both MASQUE carriers also passed 3,404 replies each across three real rotations, with two steady sockets and no replay. Hosted CI on `da880ad2` found that the ACP configuration test still matched the former unknown-profile diagnostic. Update that text and preserve the refusal assertion. The six local anchor sweeps passed all 955 matches. |
+| 2026-12-16T18:42:44+10:00 | M0-26 and M0-27 | deployment update | CloudFormation completed the distribution update with no validation events. CloudFront reports deployed, viewer passthrough, dedicated client certificate at the HTTPS-only origin, disabled caching and the ticket and certificate headers. The registration role no longer has DNS or certificate permissions. Both device chains verified. Public Chrome checks against the [walkthrough](https://agentuplink.dev/docs/http-proxy) passed on the main push `da880ad2`. Release installation and live authenticated service tests remain pending. |
