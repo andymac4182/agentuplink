@@ -526,6 +526,12 @@ CloudFront origin, including incorrect pairs and revoked access.
 In progress. Completed at —. Verify device selection, negative controls,
 the local HTTP backend and the standard remote-owner regression suite.
 
+## HTTP client groups (M0-29)
+
+Extend EC-003, EC-019, EC-023 and EC-025. A group selects an online member only from the authenticated tenant and matching service. Check two independent certificates, grants, revocation, wrong group, no owner, recovery and exact owner fencing. Do not retry an ambiguous dispatch.
+
+In progress. Completed at —. See [M0-29](tasks.md).
+
 ## M7 completion rule
 
 The matrix is complete only when every applicable row has a concrete test or
@@ -671,3 +677,4 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-16T17:31:31+10:00 — Revised [M0-25](tasks.md) to require both device and service headers. Device configuration fixes each upstream. This supersedes the proposal to supply a destination in the request.
 - 2026-12-16T18:18:28+10:00 — The combined M0-24/M0-25 rerun stopped in the EC-019 live membership replacement integration test. Investigate and rerun before marking the new scope complete. This leaves prior dated evidence unchanged.
 - 2026-12-16T18:35:12+10:00 — The EC-019 fixture used its 1.5 s trust window during setup. The revised owner probe starts after both initial responses. Six repeats passed with real lease expiry followed by signed trust expiry and sibling continuity. Full M7 remains in progress.
+- 2026-12-16T18:59:14+10:00 — New scope for [M0-29](#http-client-groups-m0-29), covering active-active selection with distinct device credentials. The E1-33 full-suite timeout remains under review after two isolated passes.

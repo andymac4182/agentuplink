@@ -191,6 +191,18 @@ function render() {
     <nav class="hp-progress" aria-label="Walkthrough steps" hidden>${steps.map((s, i) => `<button type="button" aria-controls="step-${i+1}" aria-label="Step ${i+1}. ${s.title}"><b>${i+1}</b><span>${s.label}</span></button>`).join('')}</nav>
     <ol class="hp-steps">${steps.map(step).join('')}</ol>
   </section>
+  <h2 id="phone">Try it from a phone</h2>
+  <div class="hp-phone">
+    <img src="/phone-qr.png" width="156" height="156" alt="QR code for https://demo.agentuplink.dev/">
+    <div>
+      <p><a href="https://demo.agentuplink.dev/">Open the live tester ↗</a> or scan the code. The QR opens the page. Only the demo operator can approve a phone.</p>
+      <ol>
+        <li>Tap <strong>Pair this phone</strong>. Enter the eight digits in <strong>Approve phone.command</strong> on the operator’s Mac.</li>
+        <li>Select <strong>Hosted client</strong> and tap <strong>Run request</strong>. Check the HTTP status and returned path.</li>
+      </ol>
+      <p>Each session lasts up to ten minutes. This pilot uses synthetic status services.</p>
+    </div>
+  </div>
   <h2>Try the request on your relay</h2>
   <p>This walkthrough runs entirely in your browser. The example below needs a running relay, an enrolled client and a token with <code>http:invoke</code>. Set <code>TOKEN</code> in your shell, replace the relay hostname and use your catalog IDs.</p>
   <div class="hp-command"><button type="button" hidden>Copy curl</button><pre><code>${escape(curl)}</code></pre></div>

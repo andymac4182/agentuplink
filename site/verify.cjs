@@ -28,6 +28,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     files['/deployments.js'] = 'deployments.js';
     files['/http-proxy.css'] = 'http-proxy.css';
     files['/http-proxy.js'] = 'http-proxy.js';
+    files['/phone-qr.png'] = 'phone-qr.png';
     const doc = route.match(/^\/docs(?:\/(index|downloads|join|setup|architecture|http-proxy|mcp|acp|cua|filesystems|support))?\/?$/);
     if (doc) files[route] = `docs/${doc[1] || 'index'}.html`;
     if (!files[route]) { res.writeHead(404).end(); return; }
@@ -99,6 +100,8 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert.equal(await page.locator('script[src="/http-proxy.js"]').count(), 1);
         assert.equal(await page.locator('.hp-step').count(), 8);
         assert.equal(await page.locator('.hp-files dt').count(), 4);
+        assert.equal(await page.locator('.hp-phone a').getAttribute('href'), 'https://demo.agentuplink.dev/');
+        assert(await page.locator('.hp-phone img').evaluate(img => img.complete && img.naturalWidth === 468 && img.naturalHeight === 468));
         assert.equal(await background(page), TOKENS[colorScheme]);
         assert(await fits(page), 'HTTP proxy page overflows at ' + width + 'px');
         const layout = await httpProxyLayout(page);

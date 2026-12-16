@@ -3,6 +3,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{Extension, Router, routing::get};
+use futures_util::FutureExt;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, SanType};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::{
@@ -192,9 +193,9 @@ async fn assert_not_routed(address: SocketAddr, config: Arc<rustls::ClientConfig
         .write_all(b"GET /origin HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await;
     let mut bytes = [0_u8; 256];
-    let read = timeout(Duration::from_secs(5), tls.read(&mut bytes)).await;
+    let read = timeout(Duration::from_secs(5), tls.read(&mut bytes)).await?;
     assert!(
-        matches!(read, Ok(Ok(0)) | Ok(Err(_)) | Err(_)),
+        matches!(read, Ok(0) | Err(_)),
         "origin certificate reached the router"
     );
     Ok(())
@@ -237,26 +238,27 @@ async fn origin_pin_count_is_rejected_before_accepting() -> TestResult {
         Some(pki.ca_pem.as_bytes()),
         &[b"http/1.1"],
     )?;
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let address = listener.local_addr()?;
-    let error = serve_with_pinned_origin(
-        listener,
-        Router::new(),
-        config,
-        CancellationToken::new(),
-        AcceptedSocketOptions::default(),
-        Arc::<[SpkiSha256]>::from(Vec::new()),
-    )
-    .await
-    .expect_err("an empty pin set must be rejected");
-    assert!(matches!(
-        error,
-        tunnel_transport::TransportError::InvalidOriginPins { count: 0 }
-    ));
-    let connection = timeout(Duration::from_secs(1), TcpStream::connect(address)).await?;
-    assert!(
-        connection.is_err(),
-        "the invalid listener remained reachable"
-    );
+    for count in [0, 3] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let address = listener.local_addr()?;
+        let error = serve_with_pinned_origin(
+            listener,
+            Router::new(),
+            config.clone(),
+            CancellationToken::new(),
+            AcceptedSocketOptions::default(),
+            vec![pki.client_pin; count].into(),
+        )
+        .now_or_never()
+        .expect("invalid pins must fail before waiting for a connection")
+        .expect_err("expected one or two origin pins");
+        assert!(matches!(
+            error,
+            tunnel_transport::TransportError::InvalidOriginPins { count: n } if n == count
+        ));
+        // Check release directly. A connection to a closed port can take
+        // several seconds to report refusal on Windows.
+        let _rebound = TcpListener::bind(address).await?;
+    }
     Ok(())
 }

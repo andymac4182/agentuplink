@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Send a test HTTP request through Agent Uplink to an enrolled client.">
+  <title>Phone tester | Agent Uplink</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="page-shell">
+    <header class="topbar">
+      <a class="brand" href="https://agentuplink.dev/">
+        <span class="brand-mark" aria-hidden="true">↗</span>Agent Uplink
+      </a>
+      <a class="guide-link" href="https://agentuplink.dev/docs/http-proxy">How it works <span aria-hidden="true">↗</span></a>
+    </header>
+
+    <main class="content-grid">
+      <section class="intro" aria-labelledby="page-title">
+        <p class="eyebrow">HTTP PROXY / LIVE DEMO</p>
+        <h1 id="page-title">Test the tunnel</h1>
+        <p class="lede">Choose a client and send a GET request to its local HTTP service.</p>
+        <ol class="route-note" aria-label="Request path">
+          <li>Phone</li><li>Relay</li><li>CloudFront</li><li>Client</li><li>Service</li>
+        </ol>
+      </section>
+
+      <section class="workspace" aria-labelledby="workspace-title">
+        <div class="workspace-heading">
+          <h2 id="workspace-title">Phone session</h2>
+          <span id="session-badge" class="session-badge" role="status">Checking</span>
+        </div>
+        <div id="signed-out-view">
+          <p>Pair this phone for up to 10 minutes. You’ll need the Mac that holds the demo signing key.</p>
+          <button id="pair-button" class="button button-primary button-wide" type="button" disabled>Pair this phone</button>
+          <noscript><p class="error-text">Enable JavaScript to pair your phone.</p></noscript>
+        </div>
+        <div id="pending-view" hidden>
+          <p>On the Mac, open <strong>Approve phone.command</strong> and enter these digits.</p>
+          <output id="pair-code" class="pair-code" aria-label="Pairing code"></output>
+          <p class="helper-text">Only approve your own phone. Keep this page open while you pair.</p>
+        </div>
+        <div id="ready-view" hidden>
+          <form id="run-form">
+            <label for="client-select">Client</label>
+            <select id="client-select" name="client" aria-describedby="client-help" required></select>
+            <p id="client-help" class="helper-text"></p>
+            <label for="path-select">Request path</label>
+            <select id="path-select" name="path">
+              <option>/status?detail=1</option><option>/status</option><option>/</option>
+            </select>
+            <button id="run-button" class="button button-primary button-wide" type="submit">Run request</button>
+          </form>
+          <section id="response-panel" aria-labelledby="response-title" aria-live="polite" hidden>
+            <div class="response-heading">
+              <h3 id="response-title">Response</h3>
+              <span id="response-status" class="response-badge"></span>
+              <span id="response-elapsed"></span>
+            </div>
+            <pre id="response-body" tabindex="0" aria-label="Response body"></pre>
+          </section>
+          <details id="routing">
+            <summary>Routing headers</summary>
+            <dl class="header-list">
+              <dt>X-Client-ID</dt><dd id="client-id-value"></dd>
+              <dt>X-Service-ID</dt><dd id="service-id-value"></dd>
+            </dl>
+            <p class="helper-text">The relay checks both IDs. The client supplies the destination.</p>
+          </details>
+        </div>
+        <p id="error" class="error-text" role="alert" hidden></p>
+        <div id="session-controls" class="ready-footer" hidden>
+          <span id="expiry"></span>
+          <button id="signout" class="button button-secondary" type="button">Sign out</button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">This demo uses a temporary session cookie. Your relay token stays on the server.</footer>
+  </div>
+</body>
+</html>

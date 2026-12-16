@@ -16,7 +16,7 @@ sed -Ei 's@http://([a-z0-9-]+\.ec2\.)?ports\.ubuntu\.com/ubuntu-ports/?@https://
 echo 'demo packages starting'
 systemctl mask redis-server.service >mask.log 2>&1
 apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update >apt-update.log 2>&1 || { echo 'demo apt update failed'; exit 10; }
-apt-get -o Acquire::Retries=3 -y --no-install-recommends install ca-certificates openssl certbot python3-boto3 redis-server redis-tools curl >packages.log 2>&1 || { echo 'demo apt install failed'; exit 11; }
+apt-get -o Acquire::Retries=3 -y --no-install-recommends install ca-certificates openssl certbot python3-boto3 redis-server redis-tools curl nodejs >packages.log 2>&1 || { echo 'demo apt install failed'; exit 11; }
 systemctl disable --now certbot.timer >certbot-timer.log 2>&1
 getent passwd redis >/dev/null
 python3 -c 'import boto3,tomllib'
