@@ -8,7 +8,7 @@
 //! wrote for a permission outcome.
 //!
 //! **Not covered here, and not implied anywhere:** HTTP, SSE, the tunnel, a
-//! relay, and any real ACP client. macOS is the only host this has run on.
+//! relay, and any real ACP client. These tests use Unix process semantics.
 
 #![cfg(unix)]
 
@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use tunnel_acp::lifecycle::{ChildLifecycle, Direction, LifecycleRule, PermissionOutcome};
 use tunnel_acp::message::AcpRule;
 use tunnel_acp_export::{
-    AgentEvent, ChildConfig, ChildEnd, ConnectionScope, Supervisor, SupervisorConfig,
+    AgentEvent, ChildConfig, ChildEnd, ConnectionScope, Diagnostics, Supervisor, SupervisorConfig,
     SupervisorError,
 };
 use tunnel_acp_fixture::{PERMISSION_OUTCOME_FILE, PERMIT_OPTION, marker_file};
@@ -346,36 +346,29 @@ async fn a_permission_timeout_resolves_as_cancelled_never_approved() {
 
 // -------------------------------------------------- pathological child output
 
-async fn child_output_ends_with(directive: &str, message_limit: u64) -> (ChildEnd, u64) {
+async fn child_output_ends_with(directive: &str, message_limit: u64) -> (ChildEnd, Diagnostics) {
     let workspace = tempfile::tempdir().expect("workspace");
     let mut config = config(workspace.path());
     config.child.message_limit = message_limit;
+    // A refusal wakes the stdin writer and the reaper independently. The
+    // ordinary agent can exit on EOF before the reaper gets to signal it.
+    // Only these three tests need a child that stays alive after stdin closes.
+    config.child.args.push("--hold-after-eof".into());
     let (supervisor, mut events, session) = ready(config).await;
     let _ticket = supervisor
         .prompt(&session, directive)
         .await
         .expect("prompt");
     loop {
-        match next_event(&mut events).await {
-            AgentEvent::Ended(end) => {
-                within(supervisor.wait_exited()).await;
-                let diagnostics = supervisor.diagnostics();
-                assert!(
-                    diagnostics.group_kills >= 1,
-                    "every end of life signals the process group"
-                );
-                // The supervisor *killed* it, rather than the child happening
-                // to exit on its own when the writer dropped stdin. Without
-                // this the group-kill counter alone would not distinguish the
-                // two, and a refusal that never killed anything would pass.
-                assert_eq!(
-                    diagnostics.killed, 1,
-                    "the refusal cancelled the child, it did not wait for EOF"
-                );
-                assert_eq!(supervisor.lifecycle(), ChildLifecycle::Failed);
-                return (end, diagnostics.invalid_output);
-            }
-            _ => continue,
+        if let AgentEvent::Ended(end) = next_event(&mut events).await {
+            within(supervisor.wait_exited()).await;
+            let diagnostics = supervisor.diagnostics();
+            assert!(diagnostics.group_kills >= 1, "signal the process group");
+            assert_eq!(diagnostics.killed, 1, "the supervisor must stop the child");
+            assert_eq!(diagnostics.exited, 1);
+            assert_eq!(diagnostics.invalid_output, 1);
+            assert_eq!(supervisor.lifecycle(), ChildLifecycle::Failed);
+            return (end, diagnostics);
         }
     }
 }
@@ -383,45 +376,32 @@ async fn child_output_ends_with(directive: &str, message_limit: u64) -> (ChildEn
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_oversized_stdout_line_kills_the_child_rather_than_being_reassembled() {
     // 64 KiB of filler with no newline in it, against a 4 KiB limit.
-    let (end, invalid) = child_output_ends_with("oversized:65536", 4096).await;
+    let (end, diagnostics) = child_output_ends_with("oversized:65536", 4096).await;
     assert_eq!(end, ChildEnd::OversizedLine);
-    assert_eq!(invalid, 1);
+    assert_eq!(diagnostics.oversized_output, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_malformed_stdout_line_kills_the_child_for_being_malformed() {
-    let (end, invalid) = child_output_ends_with("malformed", 1 << 20).await;
+    let (end, diagnostics) = child_output_ends_with("malformed", 1 << 20).await;
     // The rule, not merely "it ended": a malformed line must not be reported
     // as a batch, and a batch must not be reported as malformed.
     assert_eq!(end, ChildEnd::InvalidLine(AcpRule::NotStrictJson));
-    assert_eq!(invalid, 1);
+    assert_eq!(diagnostics.batch_output, 0);
 }
 
 /// M8-C02: the pinned SDK preserves JSON-RPC batch frames, the pinned RFD
 /// revision answers 501, and this profile refuses. A child that deliberately
 /// emits one meets the disagreement instead of avoiding it.
 ///
-/// This is the **stdio** half only. The row's acceptance is about the SSE
-/// stream, which this chunk does not have, so M8-C02 stays open.
+/// This covers stdio. The bridge tests cover HTTP rejection and prove the
+/// SSE stream ends without forwarding a batch (M8-C02, M8-C34).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_line_from_the_child_is_refused_for_being_a_batch() {
-    let workspace = tempfile::tempdir().expect("workspace");
-    let (supervisor, mut events, session) = ready(config(workspace.path())).await;
-    let _ticket = supervisor.prompt(&session, "batch").await.expect("prompt");
-    loop {
-        if let AgentEvent::Ended(end) = next_event(&mut events).await {
-            assert_eq!(end, ChildEnd::InvalidLine(AcpRule::BatchNotSupported));
-            assert_eq!(AcpRule::BatchNotSupported.status(), 501);
-            within(supervisor.wait_exited()).await;
-            let diagnostics = supervisor.diagnostics();
-            assert_eq!(diagnostics.batch_output, 1);
-            assert_eq!(
-                diagnostics.killed, 1,
-                "the batch cancelled the child, it did not wait for EOF"
-            );
-            return;
-        }
-    }
+    let (end, diagnostics) = child_output_ends_with("batch", 1 << 20).await;
+    assert_eq!(end, ChildEnd::InvalidLine(AcpRule::BatchNotSupported));
+    assert_eq!(AcpRule::BatchNotSupported.status(), 501);
+    assert_eq!(diagnostics.batch_output, 1);
 }
 
 // ------------------------------------------------------------ a stderr flood

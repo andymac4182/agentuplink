@@ -2,6 +2,7 @@
 //! The synthetic ACP agent fixture binary.
 //!
 //! * `tunnel-acp-fixture agent` serves the deterministic v1 agent on stdio.
+//!   With `--hold-after-eof` it stays alive on stdin closure for forced-stop tests.
 //! * `tunnel-acp-fixture detached <pid-file>` is the descendant that calls
 //!   `setsid` and deliberately outlives its process group.
 //! * `tunnel-acp-fixture helper <pid-file>` is the in-group control: the same
@@ -19,8 +20,21 @@ use tunnel_acp_fixture::{AGENT_MODE, DETACHED_MODE, HELPER_MODE, SUPERVISE_MODE,
 async fn main() -> std::process::ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     match arguments.first().map(String::as_str) {
-        Some(mode) if mode == AGENT_MODE && arguments.len() == 1 => {
+        Some(mode) if mode == AGENT_MODE => {
+            let hold = match &arguments[1..] {
+                [] => false,
+                [option] if option == "--hold-after-eof" => true,
+                _ => return std::process::ExitCode::from(2),
+            };
             tunnel_acp_fixture::run_agent().await;
+            if hold {
+                // The supervisor must stop this child. Keep the fixture bounded
+                // even if its parent disappears without cleaning it up.
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    tunnel_acp_fixture::DETACHED_LIFETIME_SECONDS,
+                ))
+                .await;
+            }
             std::process::ExitCode::SUCCESS
         }
         Some(mode) if mode == DETACHED_MODE && arguments.len() == 2 => {
