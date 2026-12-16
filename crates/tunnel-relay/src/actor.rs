@@ -4475,6 +4475,13 @@ enum Command {
     RecordConsumerResponseTimeout {
         scope: ConsumerWriteScope,
     },
+    /// Read-only owner-session eligibility for an active-active HTTP group.
+    /// The actor checks the exact token and live M2 carrier state without
+    /// allocating any stream or queue capacity.
+    HttpGroupMemberReady {
+        owner: OwnerToken,
+        response: oneshot::Sender<bool>,
+    },
     Snapshot {
         response: oneshot::Sender<RelaySnapshot>,
     },
@@ -4528,9 +4535,9 @@ impl Command {
             Self::InboundData { carrier, .. } | Self::DisconnectData(carrier) => {
                 HttpMaintenanceScope::Session(carrier.session.scope())
             }
-            Self::Snapshot { .. } | Self::RecordConsumerResponseTimeout { .. } => {
-                HttpMaintenanceScope::None
-            }
+            Self::Snapshot { .. }
+            | Self::RecordConsumerResponseTimeout { .. }
+            | Self::HttpGroupMemberReady { .. } => HttpMaintenanceScope::None,
             #[cfg(test)]
             Self::TestMutate(_) => HttpMaintenanceScope::None,
             Self::RegisterControl { .. }
@@ -5560,6 +5567,21 @@ impl RelayHandle {
         self.reply(receiver).await.ok_or(RelayError::Shutdown)
     }
 
+    /// Read whether `owner` still names a locally usable M2 HTTP session.
+    /// This is only a group-selection hint; the eventual HTTP admission
+    /// repeats the complete authorization and stream checks on the actor.
+    pub(crate) async fn http_group_member_ready(
+        &self,
+        owner: tunnel_catalog::OwnerToken,
+    ) -> Result<bool, RelayError> {
+        let (response, receiver) = oneshot::channel();
+        self.tx
+            .send(Command::HttpGroupMemberReady { owner, response })
+            .await
+            .map_err(|_| RelayError::Shutdown)?;
+        self.reply(receiver).await.ok_or(RelayError::Shutdown)
+    }
+
     /// The actor's load counters and its command queue's occupancy, read
     /// without a round trip through the actor.
     pub(crate) fn actor_load(&self) -> ActorLoadSnapshot {
@@ -6496,6 +6518,9 @@ impl RelayActor {
             }
             Command::RecordConsumerResponseTimeout { scope } => {
                 self.consumer_write_diagnostics.record_timeout(scope);
+            }
+            Command::HttpGroupMemberReady { owner, response } => {
+                let _ = response.send(self.http_group_member_ready(&owner));
             }
             Command::Snapshot { response } => {
                 let _ = response.send(self.snapshot());
@@ -9280,6 +9305,56 @@ impl RelayActor {
                     | RotationPhase::Recovering
             )
         })
+    }
+
+    /// Whether the exact owner selected for an active-active HTTP group still
+    /// has a usable local M2 session.  This is deliberately a pure read: the
+    /// final HTTP admission repeats its own authorization, stream, rotation
+    /// and queue checks after this hint, so this method grants no permission
+    /// and reserves no state.
+    fn http_group_member_ready(&self, owner: &OwnerToken) -> bool {
+        if self.node_fence.is_fenced() {
+            return false;
+        }
+        let scope = DeviceScope::new(owner.tenant_id, owner.device_id);
+        let Some(session) = self.sessions.get(&scope) else {
+            return false;
+        };
+        if session.closed
+            || session.key.tenant_id != owner.tenant_id
+            || session.key.device_id != owner.device_id
+            || session.identity.tenant_id != owner.tenant_id
+            || session.identity.device_id != owner.device_id
+            || !session.owner.eq(owner)
+            || !session.profile.supports_rotation()
+            || !session.owner_fencing.is_settled()
+            || session.lease_maintenance.is_outcome_unknown()
+            || session.last_lease_renewal.elapsed() >= self.options.owner_lease
+            || session.control_tx.is_closed()
+        {
+            return false;
+        }
+        let Some(carrier) = session.active_carrier.as_ref() else {
+            return false;
+        };
+        if carrier.tx.is_closed()
+            || carrier.context.session_id != session.key.session_id
+            || carrier.context.epoch != session.key.epoch
+            || carrier.context.generation != session.generation
+            || carrier.context.connection_id != session.connection_id
+        {
+            return false;
+        }
+        // A retained recovery freezes admission until a successor carrier is
+        // activated.  Treat even a stalled/incomplete recovery as unavailable
+        // so group selection cannot send work into a session that cannot
+        // admit it now.
+        if session.rotation.as_ref().is_some_and(|rotation| {
+            rotation.recovery.is_some() || rotation.state.phase() == RotationPhase::Recovering
+        }) {
+            return false;
+        }
+        true
     }
 
     /// Build, sequence and queue one relay->connector terminal frame on the
@@ -32460,6 +32535,10 @@ mod cancel_tests;
 #[cfg(test)]
 #[path = "actor_owner_write_tests.rs"]
 mod owner_write_tests;
+
+#[cfg(test)]
+#[path = "actor_http_group_tests.rs"]
+mod http_group_tests;
 
 #[cfg(test)]
 #[path = "actor_stranded_reply_tests.rs"]

@@ -307,6 +307,7 @@ impl AbandonedUpgradeStage {
             oidc: Some(oidc),
             limits: limits.clone(),
             admission: admission.clone(),
+            group_turns: Arc::default(),
             scoped_admission: ScopedAdmission::new(
                 limits.max_pending_operations_per_owner,
                 limits.max_pending_operations,

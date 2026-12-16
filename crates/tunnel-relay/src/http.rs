@@ -534,8 +534,9 @@ use crate::{
     wire::{self, MAX_BODY_BYTES, MAX_CONTROL_BYTES},
 };
 
-/// Key proof in protocol on the device routes (task row E1-04).
+mod client_group;
 pub(crate) mod cloudfront;
+/// Key proof in protocol on the device routes (task row E1-04).
 pub(crate) mod device_proof;
 pub(crate) mod forward;
 /// The filesystem endpoint: descriptor, WSS upgrade and byte pump.
@@ -748,6 +749,9 @@ pub(crate) struct HttpState {
     /// contradicts the multi-user isolation requirement in AGENTS.md and the
     /// tenant-scoped invariants in docs/cluster.md.
     pub(crate) scoped_admission: Arc<ScopedAdmission>,
+    /// Per-ingress scheduling hints only. Membership and grants are read on
+    /// every request from the authenticated tenant's catalog.
+    group_turns: Arc<client_group::Turns>,
     /// Optional cluster forwarding context.  `None` preserves the local M1/M2
     /// listener behavior for single-relay deployments and existing tests.
     pub(crate) peer: Option<Arc<PeerRuntime>>,
@@ -868,6 +872,7 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
         catalog: Some(catalog),
         oidc: Some(oidc),
         admission: Arc::new(Semaphore::new(limits.max_pending_operations)),
+        group_turns: Arc::default(),
         scoped_admission: ScopedAdmission::new(
             limits.max_pending_operations_per_owner,
             limits.max_pending_operations,
@@ -1096,6 +1101,7 @@ fn device_routes_and_state(
         catalog,
         oidc: None,
         admission,
+        group_turns: Arc::default(),
         // Device sockets authenticate with their own mTLS identity and are
         // already bounded per device by the actor; the consumer-side per-owner
         // bound is carried here only so both routers share one state type.

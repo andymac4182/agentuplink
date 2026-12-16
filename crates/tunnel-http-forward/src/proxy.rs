@@ -20,6 +20,9 @@ pub const DEFAULT_RESPONSE_BYTES: u64 = 16 << 20;
 pub const SERVICE_ID: &str = "x-service-id";
 /// Relay-consumed device identifier; never admitted as a forwarded header.
 pub const CLIENT_ID: &str = "x-client-id";
+/// Relay-consumed active-active client-group identifier; never admitted as a
+/// forwarded header.
+pub const CLIENT_GROUP_ID: &str = "x-client-group-id";
 
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -242,6 +245,7 @@ mod tests {
         for name in [
             SERVICE_ID,
             CLIENT_ID,
+            CLIENT_GROUP_ID,
             "x-destination-host",
             "x-destination-scheme",
         ] {

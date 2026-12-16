@@ -140,3 +140,64 @@
     });
   }
 })();
+
+// The active-active panel is a local simulation. It never opens a tunnel or
+// sends the sample request. Its static outcome list remains visible without JS.
+(() => {
+  const root = document.querySelector('.hp-ha');
+  if (!root) return;
+  const controls = root.querySelector('.hp-ha-controls');
+  const presence = root.querySelector('#hp-ha-presence');
+  const send = root.querySelector('.hp-ha-send');
+  const status = root.querySelector('.hp-ha-status');
+  const link = root.querySelector('.hp-ha-link');
+  const members = new Map([...root.querySelectorAll('[data-member]')].map(member => [member.dataset.member, member]));
+  const state = { request: 0, next: 'a' };
+
+  function onlineMembers() {
+    return {
+      a: presence.value !== 'a-offline' && presence.value !== 'none',
+      b: presence.value !== 'b-offline' && presence.value !== 'none',
+    };
+  }
+
+  function applyPresence(reset = true) {
+    const online = onlineMembers();
+    if (reset) {
+      state.request = 0;
+      state.next = online.a ? 'a' : online.b ? 'b' : null;
+    }
+    for (const [key, member] of members) {
+      const available = online[key];
+      member.dataset.online = String(available);
+      member.classList.remove('is-selected');
+      member.querySelector('.hp-ha-member-state').textContent = available ? 'Online' : 'Offline';
+    }
+    link.classList.toggle('is-active', online.a || online.b);
+    send.disabled = !online.a && !online.b;
+    if (!online.a && !online.b) {
+      status.textContent = 'Neither client is available. The relay returns HTTP 503 before dispatch.';
+    } else if (online.a && online.b) {
+      status.textContent = 'Both clients are online. Requests alternate between Client A and Client B. No request is replayed after dispatch.';
+    } else {
+      const label = online.a ? 'Client A' : 'Client B';
+      status.textContent = `${label} is the only online member. It will handle the next request. No request is replayed after dispatch.`;
+    }
+  }
+
+  send.addEventListener('click', () => {
+    const online = onlineMembers();
+    if (!online.a && !online.b) return applyPresence(false);
+    const selected = online.a && online.b ? state.next : online.a ? 'a' : 'b';
+    const member = members.get(selected);
+    state.request += 1;
+    state.next = online.a && online.b ? (selected === 'a' ? 'b' : 'a') : selected;
+    for (const [key, item] of members) item.classList.toggle('is-selected', key === selected);
+    const label = member.querySelector('strong').textContent;
+    const nextLabel = online.a && online.b ? ` Next request will use Client ${state.next.toUpperCase()}.` : '';
+    status.textContent = `Request ${state.request} dispatched to ${label}.${nextLabel} The relay will not replay this request.`;
+  });
+  presence.addEventListener('change', () => applyPresence());
+  controls.hidden = false;
+  applyPresence();
+})();

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synthetic loopback service. Serve no files and record no requests."""
+"""Synthetic loopback services. Serve no files and record no requests."""
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import sys
@@ -35,7 +35,22 @@ class Service(HTTPServer):
         return sock, addr
 
 
-if __name__ == "__main__":
-    with Service(("127.0.0.1", 19485), Status) as server:
-        server.label = "aws-demo" if sys.argv[1:] == ["--hosted"] else "local-demo"
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    if not args:
+        port, label = 19485, "local-demo"
+    elif args == ["--hosted"]:
+        port, label = 19485, "aws-demo"
+    elif args == ["--replica"]:
+        port, label = 19486, "aws-demo-replica"
+    else:
+        print("usage: status.py [--hosted | --replica]", file=sys.stderr)
+        return 2
+    with Service(("127.0.0.1", port), Status) as server:
+        server.label = label
         server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,6 +1,8 @@
 # Device for the HTTP-only CloudFront demo. Replace the distribution name
 # and credential files. Paths are relative to this TOML file.
 # Match the two IDs to examples/m6-catalog-proxy.toml.
+# A second group member keeps the same export ID but has its own
+# device_id, key, certificate and grant. The relay manages membership.
 device_id = "33333333-3333-4333-8333-333333333333"
 relay_url = "wss://dexample.cloudfront.net/v1/tunnel/control"
 

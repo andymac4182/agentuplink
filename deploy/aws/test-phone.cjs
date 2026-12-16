@@ -2,6 +2,8 @@
 'use strict';
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const {Readable} = require('node:stream');
 const {createTester} = require('./phone-server.cjs');
 
@@ -11,19 +13,27 @@ const targets = ['1', '2'].map(n => ({
   service: n + '0000000-0000-4000-8000-000000000002',
 }));
 const sample = {device: targets[1].device, service: targets[1].service, path: '/status?detail=1'};
+const groupTargets = [
+  {name: 'Hosted group', group: '77777777-7777-4777-8777-777777777777', service: '88888888-8888-4888-8888-888888888888'},
+  {name: 'Hosted A', device: '33333333-3333-4333-8333-333333333333', service: '88888888-8888-4888-8888-888888888888'},
+  {name: 'Hosted B', device: '44444444-4444-4444-8444-444444444444', service: '88888888-8888-4888-8888-888888888888'},
+  {name: 'Local Mac', device: '55555555-5555-4555-8555-555555555555', service: '99999999-9999-4999-8999-999999999999'},
+];
+const groupSample = {group: groupTargets[0].group, service: groupTargets[0].service, path: '/status?detail=1'};
 
-function fixture() {
+function fixture(configuredTargets = targets, responder) {
   let now = 10_000;
   const calls = [];
   const token = 'fixture.' + Buffer.from(JSON.stringify({exp: 610})).toString('base64url') + '.test';
   const auth = {authorization: 'Bearer ' + token};
   let wait;
   const app = createTester({
-    domain, targets, assets: new Map(), now: () => now,
+    domain, targets: configuredTargets, assets: new Map(), now: () => now,
     dispatch: async (server, bearer, target, route) => {
       assert.equal(server, domain);
       calls.push({target, route});
       if (wait) await wait;
+      if (responder) return responder(server, bearer, target, route);
       return {status: bearer === token ? 200 : 401, elapsed_ms: 23, body: 'ok'};
     },
   });
@@ -117,4 +127,66 @@ test('new pairings are bounded and a pending cookie reuses the same challenge', 
   assert.equal((await send('pair', {})).status, 429);
   advance(60001);
   assert.equal((await send('pair', {})).status, 200);
+});
+
+test('group sessions route with one group selector and expose the responding client', async () => {
+  const {send, auth, calls} = fixture(groupTargets, async (_server, _bearer, target, route) => ({
+    status: 200, elapsed_ms: 17,
+    body: JSON.stringify({client: target.group ? 'hosted-a' : target.name, route}),
+  }));
+  const pair = await send('pair', {});
+  const cookie = pair.cookie.split(';')[0];
+  assert.equal((await send('approve', {code: pair.data.code}, '', auth)).status, 200);
+  const session = (await send('session', null, cookie)).data;
+  assert.deepEqual(session.targets, groupTargets);
+  const reply = await send('run', groupSample, cookie);
+  assert.equal(reply.status, 200);
+  assert.equal(reply.data.client, 'hosted-a');
+  assert.equal(JSON.parse(reply.data.body).client, 'hosted-a');
+  assert.deepEqual(calls.map(call => ({target: call.target, route: call.route})), [
+    {target: groupTargets[0], route: '/status'},
+    {target: groupTargets[0], route: groupSample.path},
+  ]);
+  const direct = {device: groupTargets[3].device, service: groupTargets[3].service, path: '/status'};
+  assert.equal((await send('run', direct, cookie)).status, 200);
+  assert.deepEqual(calls.at(-1), {target: groupTargets[3], route: '/status'});
+});
+
+test('group run requests reject mixed selectors, non-canonical UUIDs and unknown pairs', async () => {
+  const {send, auth} = fixture(groupTargets);
+  const pair = await send('pair', {});
+  const cookie = pair.cookie.split(';')[0];
+  assert.equal((await send('approve', {code: pair.data.code}, '', auth)).status, 200);
+  const invalid = [
+    {...groupSample, device: groupTargets[1].device},
+    {...groupSample, extra: 'not allowed'},
+    {...groupSample, group: '00000000-0000-0000-0000-000000000000'},
+    {...groupSample, group: '77777777-7777-4777-8777-77777777777A'},
+    {...groupSample, group: '77777777-7777-4777-8777-777777777776'},
+    {device: groupTargets[1].device, service: groupTargets[3].service, path: '/status'},
+    {device: '00000000-0000-0000-0000-000000000001', service: groupTargets[3].service, path: '/status'},
+  ];
+  for (const [index, request] of invalid.entries()) {
+    assert.equal((await send('run', request, cookie)).status, 400, `${index} ${JSON.stringify(request)}`);
+  }
+});
+
+test('target configuration accepts only the direct pair or the ordered group shape', () => {
+  assert.doesNotThrow(() => createTester({domain, targets: groupTargets, assets: new Map()}));
+  assert.throws(() => createTester({domain, targets: [groupTargets[0], groupTargets[1]], assets: new Map()}), /two direct clients|four-target/);
+  assert.throws(() => createTester({domain, targets: [...groupTargets.slice(0, 3), {...groupTargets[3], service: groupTargets[0].service}], assets: new Map()}), /distinct services/);
+  assert.throws(() => createTester({domain, targets: [{...targets[0], device: '00000000-0000-0000-0000-000000000000'}, targets[1]], assets: new Map()}), /two direct clients|four-target/);
+  assert.throws(() => createTester({domain, targets: [{...targets[0], role: 'client'}, targets[1]], assets: new Map()}), /two direct clients|four-target/);
+});
+
+test('phone UI keeps numeric target selection, selector labels and text-only responses', () => {
+  const directory = path.join(__dirname, 'phone');
+  const html = fs.readFileSync(path.join(directory, 'index.html'), 'utf8');
+  const source = fs.readFileSync(path.join(directory, 'app.js'), 'utf8');
+  assert.match(html, /id="selector-label"/);
+  assert.match(html, /id="response-client"/);
+  assert.match(source, /new Option\(t\.name, String\(i\)\)/);
+  assert.match(source, /const selector = target\.group \? \{group: target\.group\} : \{device: target\.device\}/);
+  assert.match(source, /ALLOWED_PATHS\.has\(path\.value\)/);
+  assert.doesNotMatch(source, /innerHTML/);
 });

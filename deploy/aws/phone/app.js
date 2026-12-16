@@ -1,6 +1,9 @@
 'use strict';
 
 const byId = id => document.getElementById(id);
+const ALLOWED_PATHS = new Set(['/', '/status', '/status?detail=1']);
+const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+const NIL_UUID = /^0{8}-0{4}-0{4}-0{4}-0{12}$/;
 const pair = byId('pair-button');
 const signout = byId('signout');
 const client = byId('client-select');
@@ -13,6 +16,41 @@ let until = 0;
 let poll;
 let generation = 0;
 let busy = false;
+
+function canonicalUuid(value) {
+  return typeof value === 'string' && UUID.test(value) && !NIL_UUID.test(value);
+}
+
+function exactKeys(value, expected) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const actual = Object.keys(value).sort();
+  const keys = [...expected].sort();
+  return actual.length === keys.length && actual.every((key, index) => key === keys[index]);
+}
+
+function validTarget(target, group) {
+  const keys = group ? ['group', 'name', 'service'] : ['device', 'name', 'service'];
+  const selector = group ? target?.group : target?.device;
+  return exactKeys(target, keys) && typeof target.name === 'string' && target.name.length > 0 &&
+    target.name.length <= 128 && canonicalUuid(selector) && canonicalUuid(target.service);
+}
+
+function sessionTargets(value) {
+  if (!Array.isArray(value)) return null;
+  if (value.length === 2 && value.every(target => validTarget(target, false))) return value;
+  if (value.length !== 4 || !validTarget(value[0], true) ||
+      !value.slice(1).every(target => validTarget(target, false))) return null;
+  const [group, clientA, clientB, local] = value;
+  if (clientA.service !== group.service || clientB.service !== group.service ||
+      local.service === group.service ||
+      new Set([clientA.device, clientB.device, local.device]).size !== 3) return null;
+  return value;
+}
+
+function selectedTarget() {
+  const index = client.selectedIndex;
+  return Number.isInteger(index) && index >= 0 && index < targets.length ? targets[index] : null;
+}
 
 function error(message = '') {
   byId('error').textContent = message;
@@ -28,18 +66,24 @@ function buttons(pending) {
 
 function clearResponse() {
   byId('response-panel').hidden = true;
-  for (const id of ['response-body', 'response-status', 'response-elapsed']) byId(id).textContent = '';
+  for (const id of ['response-body', 'response-status', 'response-elapsed', 'response-client']) {
+    byId(id).textContent = '';
+  }
+  byId('response-client').hidden = true;
   error();
 }
 
 function showTarget() {
   clearResponse();
-  const target = targets[client.selectedIndex];
-  byId('client-id-value').textContent = target?.device || '';
+  const target = selectedTarget();
+  const group = Boolean(target?.group);
+  byId('selector-label').textContent = group ? 'X-Client-Group-ID' : 'X-Client-ID';
+  byId('target-kind').textContent = group ? 'Group' : 'Client';
+  byId('client-id-value').textContent = group ? target.group : target?.device || '';
   byId('service-id-value').textContent = target?.service || '';
-  byId('client-help').textContent = !target ? '' : client.selectedIndex === 0
-    ? 'The hosted client runs in AWS.'
-    : 'Start the local demo client on the Mac before calling it.';
+  byId('client-help').textContent = !target ? '' : group
+    ? 'The group selector lets the relay choose an authorized online client.'
+    : 'The client selector routes to one enrolled client.';
 }
 
 function tick() {
@@ -60,8 +104,10 @@ function scheduleCheck() {
 }
 
 function show(data) {
-  const ready = data.state === 'ready' && data.targets?.length === 2;
-  const pending = data.state === 'pending' && /^\d{4}-\d{4}$/.test(data.code);
+  const readyTargets = sessionTargets(data.targets);
+  const ready = data.state === 'ready' && readyTargets && Number.isFinite(data.expires_in) && data.expires_in > 0;
+  const pending = data.state === 'pending' && /^\d{4}-\d{4}$/.test(data.code) &&
+    Number.isFinite(data.expires_in) && data.expires_in > 0;
   const previous = phase;
   phase = ready ? 'ready' : pending ? 'pending' : 'signed_out';
   ++generation;
@@ -77,7 +123,7 @@ function show(data) {
   until = ready || pending ? Date.now() + data.expires_in * 1000 : 0;
   error();
   if (!ready || previous !== 'ready') {
-    targets = ready ? data.targets : [];
+    targets = ready ? readyTargets : [];
     client.replaceChildren(...targets.map((t, i) => new Option(t.name, String(i))));
     path.selectedIndex = 0;
     byId('routing').open = false;
@@ -131,12 +177,18 @@ byId('run-form').addEventListener('submit', async event => {
   event.preventDefault();
   if (busy || phase !== 'ready' || Date.now() >= until) return tick();
   const id = ++generation;
-  const {device, service} = targets[client.selectedIndex];
+  const target = selectedTarget();
+  const selectedPath = ALLOWED_PATHS.has(path.value) ? path.value : null;
+  if (!target || !selectedPath) {
+    error('Choose a configured client and path before sending a request.');
+    return;
+  }
   clearResponse();
   buttons(true);
   run.textContent = 'Running…';
   try {
-    const data = await request('run', {device, service, path: path.value});
+    const selector = target.group ? {group: target.group} : {device: target.device};
+    const data = await request('run', {...selector, service: target.service, path: selectedPath});
     if (id !== generation) return;
     if (data.state === 'signed_out' || data.status === 401) {
       show({state:'signed_out'});
@@ -147,11 +199,22 @@ byId('run-form').addEventListener('submit', async event => {
     status.textContent = 'HTTP ' + data.status;
     status.className = 'response-badge ' + (data.status === 200 ? 'is-success' : 'is-error');
     byId('response-elapsed').textContent = data.elapsed_ms + ' ms';
-    let body = data.body;
-    try { body = JSON.stringify(JSON.parse(body), null, 2); } catch { /* Display plain text. */ }
+    let body = typeof data.body === 'string' ? data.body : '';
+    let payload;
+    try {
+      payload = JSON.parse(body);
+      body = JSON.stringify(payload, null, 2);
+    } catch { /* Display plain text. */ }
+    const responder = typeof data.client === 'string' && data.client.length <= 128
+      ? data.client : typeof payload?.client === 'string' && payload.client.length <= 128
+        ? payload.client : '';
+    byId('response-client').textContent = responder ? 'Answered by ' + responder : '';
+    byId('response-client').hidden = !responder;
     byId('response-body').textContent = body || '(empty response)';
     byId('response-panel').hidden = false;
-    if (data.status !== 200 && client.selectedIndex === 1) error('Check that the local client is connected on your Mac.');
+    if (data.status !== 200) error(target.group
+      ? 'The group did not return a successful response. Check its enrolled clients.'
+      : 'The selected client did not return a successful response.');
     byId('response-panel').scrollIntoView({block: 'nearest'});
   } catch (cause) {
     if (id === generation) error(cause.message === 'busy' ? 'Busy. Try again in a minute.' : 'The relay did not answer. Try again.');

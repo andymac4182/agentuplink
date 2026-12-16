@@ -15,16 +15,19 @@
       <a class="brand" href="https://agentuplink.dev/">
         <span class="brand-mark" aria-hidden="true">↗</span>Agent Uplink
       </a>
-      <a class="guide-link" href="https://agentuplink.dev/docs/http-proxy">How it works <span aria-hidden="true">↗</span></a>
+      <div class="topbar-meta">
+        <span class="live-label"><span class="live-dot" aria-hidden="true"></span>Live demo</span>
+        <a class="guide-link" href="https://agentuplink.dev/docs/http-proxy">How it works <span aria-hidden="true">↗</span></a>
+      </div>
     </header>
 
     <main class="content-grid">
       <section class="intro" aria-labelledby="page-title">
         <p class="eyebrow">HTTP PROXY / LIVE DEMO</p>
-        <h1 id="page-title">Test the tunnel</h1>
+        <h1 id="page-title">Test the HTTP tunnel</h1>
         <p class="lede">Choose a client and send a GET request to its local HTTP service.</p>
         <ol class="route-note" aria-label="Request path">
-          <li>Phone</li><li>Relay</li><li>CloudFront</li><li>Client</li><li>Service</li>
+          <li>Phone</li><li>CloudFront</li><li>Relay</li><li>Client</li><li>Service</li>
         </ol>
       </section>
 
@@ -60,12 +63,13 @@
               <span id="response-status" class="response-badge"></span>
               <span id="response-elapsed"></span>
             </div>
+            <p id="response-client" class="response-client" hidden></p>
             <pre id="response-body" tabindex="0" aria-label="Response body"></pre>
           </section>
           <details id="routing">
-            <summary>Routing headers</summary>
+            <summary>Routing headers <span id="target-kind" class="target-kind">Client</span></summary>
             <dl class="header-list">
-              <dt>X-Client-ID</dt><dd id="client-id-value"></dd>
+              <dt id="selector-label">X-Client-ID</dt><dd id="client-id-value"></dd>
               <dt>X-Service-ID</dt><dd id="service-id-value"></dd>
             </dl>
             <p class="helper-text">The relay checks both IDs. The client supplies the destination.</p>

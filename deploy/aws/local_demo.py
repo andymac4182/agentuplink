@@ -1,0 +1,791 @@
+#!/usr/bin/env python3
+"""Run the disposable local active-active HTTP proxy demo.
+
+The demo is deliberately self-contained.  It generates a full synthetic
+bundle with ``prepare.py``, replaces the CloudFront listener with direct
+loopback TLS, starts a temporary Redis server and two independent clients,
+then exercises the proxy through the real relay and catalog.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import uuid
+
+sys.dont_write_bytecode = True
+
+import prepare  # noqa: E402
+from status import Service, Status  # noqa: E402
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PREPARE = Path(__file__).with_name("prepare.py").resolve()
+RELAY_BINARY = REPO_ROOT / "target/debug/tunnel-relay"
+CLIENT_BINARY = REPO_ROOT / "target/debug/tunnel-client"
+HTTP_METHOD = "http-proxy-v1"
+CLIENT_GROUP_HEADER = "X-Client-Group-ID"
+CLIENT_ID_HEADER = "X-Client-ID"
+SERVICE_ID_HEADER = "X-Service-ID"
+
+
+class DemoError(RuntimeError):
+    """A safe, user-facing local demo failure."""
+
+
+def _fail(message: str) -> None:
+    raise DemoError(message)
+
+
+def _replace_once(text: str, pattern: str, replacement: str, *, label: str) -> str:
+    updated, count = re.subn(pattern, replacement, text, count=1, flags=re.MULTILINE)
+    if count != 1:
+        _fail(f"could not update generated {label}")
+    return updated
+
+
+def _free_port(used: set[int]) -> int:
+    for _ in range(20):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        if port not in used:
+            used.add(port)
+            return port
+    _fail("could not allocate isolated loopback ports")
+
+
+def _run_silent(
+    args: list[str],
+    *,
+    cwd: Path,
+    timeout: float = 60,
+) -> None:
+    try:
+        result = subprocess.run(
+            args,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=timeout,
+        )
+    except FileNotFoundError as error:
+        _fail(f"required executable is unavailable: {args[0]}")
+        raise AssertionError from error
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise DemoError(f"local demo command failed: {Path(args[0]).name}") from error
+    if result.returncode != 0:
+        _fail(f"local demo command failed: {Path(args[0]).name}")
+
+
+def _spawn(name: str, args: list[str], *, cwd: Path) -> "Child":
+    environment = os.environ.copy()
+    environment.setdefault("RUST_LOG", "warn")
+    try:
+        process = subprocess.Popen(
+            args,
+            cwd=cwd,
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except (OSError, ValueError) as error:
+        raise DemoError(f"could not start {name}") from error
+    return Child(name, process)
+
+
+@dataclass
+class Child:
+    name: str
+    process: subprocess.Popen[bytes]
+
+    def stop(self) -> None:
+        if self.process.poll() is not None:
+            return
+        try:
+            os.killpg(self.process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        try:
+            self.process.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+class StatusFixture:
+    """A loopback Status service with an isolated label."""
+
+    def __init__(self, port: int, label: str) -> None:
+        try:
+            self.server = Service(("127.0.0.1", port), Status)
+        except OSError as error:
+            raise DemoError(f"could not bind status service {label}") from error
+        self.server.label = label
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            name=f"status-{label}",
+            daemon=True,
+        )
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
+@dataclass(frozen=True)
+class Layout:
+    root: Path
+    consumer_port: int
+    device_port: int
+    redis_port: int
+    status_a_port: int
+    status_b_port: int
+    relay_ca: Path
+    service_id: str
+    client_a_id: str
+    client_b_id: str
+    group_id: str
+    client_a_config: Path
+    client_b_config: Path
+    records: Path
+    add_device: Path
+    add_service: Path
+    set_grant: Path
+
+
+def _write_server_tls(root: Path, scratch: Path) -> Path:
+    """Create a local relay CA and two server leaves with an IP SAN."""
+    private = root / "private-ca"
+    relay_credentials = root / "relay/credentials"
+    ca_key = private / "local-relay-ca-key.pem"
+    ca_certificate = private / "local-relay-ca.pem"
+    prepare._ca(ca_key, ca_certificate, "Agent Uplink local relay CA")
+    for name in ("device-server", "consumer-server"):
+        key = relay_credentials / f"{name}-key.pem"
+        csr = scratch / f"{name}.csr"
+        certificate = scratch / f"{name}.pem"
+        prepare._issue_leaf(
+            key,
+            csr,
+            certificate,
+            "127.0.0.1",
+            ca_certificate,
+            ca_key,
+            scratch,
+            "server",
+            "IP:127.0.0.1",
+        )
+        prepare._write(
+            relay_credentials / f"{name}-chain.pem",
+            certificate.read_bytes() + ca_certificate.read_bytes(),
+        )
+    return ca_certificate
+
+
+def _rewrite_relay_config(
+    root: Path,
+    *,
+    consumer_port: int,
+    device_port: int,
+    redis_port: int,
+) -> None:
+    path = root / "relay/relay.toml"
+    text = path.read_text(encoding="utf-8")
+    text = _replace_once(
+        text,
+        r'^consumer_bind = "[^"]+"$',
+        f'consumer_bind = "127.0.0.1:{consumer_port}"',
+        label="consumer bind",
+    )
+    text = _replace_once(
+        text,
+        r'^device_bind = "[^"]+"$',
+        f'device_bind = "127.0.0.1:{device_port}"',
+        label="device bind",
+    )
+    text = _replace_once(
+        text,
+        r'^redis_url = "rediss://127\.0\.0\.1:[0-9]+/0"$',
+        f'redis_url = "rediss://127.0.0.1:{redis_port}/0"',
+        label="Redis URL",
+    )
+    replacements = {
+        'relay/operator-supplied/device-server-fullchain.pem': "relay/credentials/device-server-chain.pem",
+        'relay/operator-supplied/device-server-key.pem': "relay/credentials/device-server-key.pem",
+        'relay/operator-supplied/consumer-server-fullchain.pem': "relay/credentials/consumer-server-chain.pem",
+        'relay/operator-supplied/consumer-server-key.pem': "relay/credentials/consumer-server-key.pem",
+    }
+    for old, new in replacements.items():
+        if text.count(old) != 1:
+            _fail("could not update generated relay TLS paths")
+        text = text.replace(old, new)
+    marker = "\n[cloudfront]\n"
+    if marker not in text:
+        _fail("generated relay configuration did not contain the CloudFront table")
+    text = text.split(marker, 1)[0].rstrip() + "\n"
+    prepare._write(path, text)
+
+
+def _rewrite_client_config(
+    path: Path,
+    *,
+    device_id: str,
+    device_port: int,
+    upstream_port: int,
+    relay_ca_name: str = "relay-server-ca.pem",
+) -> None:
+    text = path.read_text(encoding="utf-8")
+    text = _replace_once(
+        text,
+        r'^device_id = "[^"]+"$',
+        f'device_id = "{device_id}"',
+        label="device ID",
+    )
+    text = _replace_once(
+        text,
+        r'^relay_url = "[^"]+"$',
+        f'relay_url = "wss://127.0.0.1:{device_port}/v1/tunnel/control"',
+        label="device relay URL",
+    )
+    text = _replace_once(
+        text,
+        r'^server_ca = "[^"]+"$',
+        f'server_ca = "credentials/{relay_ca_name}"',
+        label="device server CA",
+    )
+    text = _replace_once(
+        text,
+        r'^upstream = "[^"]+"$',
+        f'upstream = "http://127.0.0.1:{upstream_port}"',
+        label="fixed origin",
+    )
+    prepare._write(path, text)
+
+
+def _prepare_second_client(
+    root: Path,
+    *,
+    client_a_config: Path,
+    device_id: str,
+    device_port: int,
+    upstream_port: int,
+    relay_ca: Path,
+    scratch: Path,
+) -> Path:
+    device = root / "device-b"
+    credentials = device / "credentials"
+    prepare._mkdir(device)
+    prepare._mkdir(credentials)
+    config = device / "client.toml"
+    prepare._write(config, client_a_config.read_text(encoding="utf-8"))
+    _rewrite_client_config(
+        config,
+        device_id=device_id,
+        device_port=device_port,
+        upstream_port=upstream_port,
+    )
+    csr = prepare._make_device_key(device, config)
+    device_ca_key = root / "private-ca/device-ca-key.pem"
+    device_ca_certificate = root / "private-ca/device-ca.pem"
+    certificate = credentials / "device-cert.pem"
+    prepare._sign(
+        csr,
+        device_ca_certificate,
+        device_ca_key,
+        certificate,
+        prepare._extensions("client", f"URI:urn:agent-tunnel:device:{device_id}"),
+        scratch,
+    )
+    prepare._write(credentials / "device-cert-chain.pem", certificate.read_bytes() + device_ca_certificate.read_bytes())
+    prepare._copy(device_ca_certificate, credentials / "device-ca.pem")
+    prepare._copy(relay_ca, credentials / "relay-server-ca.pem")
+    prepare._copy(certificate, root / "relay/credentials/device-b-cert.pem")
+    return config
+
+
+def _write_catalog_changes(
+    root: Path,
+    *,
+    tenant_id: str,
+    user_id: str,
+    service_id: str,
+    client_b_id: str,
+    group_id: str,
+) -> tuple[Path, Path, Path]:
+    records = root / "relay/records.toml"
+    text = records.read_text(encoding="utf-8")
+    marker = 'http_forward_profile = "http-proxy-v1"\n'
+    if text.count(marker) != 1:
+        _fail("generated catalog did not contain one HTTP proxy service")
+    text = text.replace(marker, marker + f'client_group_id = "{group_id}"\n')
+    prepare._write(records, text)
+
+    add_device = root / "relay/add-device-b.toml"
+    prepare._write(
+        add_device,
+        f'''[device]
+tenant = "{tenant_id}"
+owner = "{user_id}"
+id = "{client_b_id}"
+display_name = "Local demo B"
+certificate = "credentials/device-b-cert.pem"
+''',
+    )
+    add_service = root / "relay/add-service-b.toml"
+    prepare._write(
+        add_service,
+        f'''[service]
+tenant = "{tenant_id}"
+device = "{client_b_id}"
+id = "{service_id}"
+type = "http-forward"
+display_name = "Local demo B status"
+operations = ["http:invoke"]
+http_forward_profile = "{HTTP_METHOD}"
+client_group_id = "{group_id}"
+''',
+    )
+    set_grant = root / "relay/set-grant-b.toml"
+    prepare._write(
+        set_grant,
+        f'''[grant]
+tenant = "{tenant_id}"
+user = "{user_id}"
+device = "{client_b_id}"
+service = "{service_id}"
+operations = ["http:invoke"]
+''',
+    )
+    return add_device, add_service, set_grant
+
+
+def _build_layout(root: Path) -> Layout:
+    if os.name != "posix":
+        _fail("the local demo requires a Mac or Unix process environment")
+    for binary in (RELAY_BINARY, CLIENT_BINARY):
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            _fail(f"build {binary.name} before running the local demo")
+    for executable in ("openssl", "redis-server", "curl"):
+        if shutil.which(executable) is None:
+            _fail(f"{executable} is required for the local demo")
+
+    bundle = root / "bundle"
+    _run_silent(
+        [sys.executable, "-B", "-P", str(PREPARE), "--role", "full", "--output", str(bundle)],
+        cwd=REPO_ROOT,
+        timeout=120,
+    )
+    records = tomllib.loads((bundle / "relay/records.toml").read_text(encoding="utf-8"))
+    tenant_id = records["tenant"]["id"]
+    user_id = records["user"]["id"]
+    client_a_id = records["device"]["id"]
+    service_id = records["service"]["id"]
+    client_b_id = str(uuid.uuid4())
+    group_id = str(uuid.uuid4())
+
+    used: set[int] = set()
+    consumer_port = _free_port(used)
+    device_port = _free_port(used)
+    redis_port = _free_port(used)
+    status_a_port = _free_port(used)
+    status_b_port = _free_port(used)
+    with tempfile.TemporaryDirectory(dir=bundle / "private-ca") as temporary:
+        scratch = Path(temporary)
+        relay_ca = _write_server_tls(bundle, scratch)
+        _rewrite_relay_config(
+            bundle,
+            consumer_port=consumer_port,
+            device_port=device_port,
+            redis_port=redis_port,
+        )
+        client_a_config = bundle / "device/client.toml"
+        _rewrite_client_config(
+            client_a_config,
+            device_id=client_a_id,
+            device_port=device_port,
+            upstream_port=status_a_port,
+        )
+        prepare._copy(relay_ca, bundle / "device/credentials/relay-server-ca.pem")
+        client_b_config = _prepare_second_client(
+            bundle,
+            client_a_config=client_a_config,
+            device_id=client_b_id,
+            device_port=device_port,
+            upstream_port=status_b_port,
+            relay_ca=relay_ca,
+            scratch=scratch,
+        )
+        add_device, add_service, set_grant = _write_catalog_changes(
+            bundle,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            service_id=service_id,
+            client_b_id=client_b_id,
+            group_id=group_id,
+        )
+    return Layout(
+        root=bundle,
+        consumer_port=consumer_port,
+        device_port=device_port,
+        redis_port=redis_port,
+        status_a_port=status_a_port,
+        status_b_port=status_b_port,
+        relay_ca=relay_ca,
+        service_id=service_id,
+        client_a_id=client_a_id,
+        client_b_id=client_b_id,
+        group_id=group_id,
+        client_a_config=client_a_config,
+        client_b_config=client_b_config,
+        records=bundle / "relay/records.toml",
+        add_device=add_device,
+        add_service=add_service,
+        set_grant=set_grant,
+    )
+
+
+def _redis_ping(port: int, root: Path) -> bool:
+    context = ssl.create_default_context(cafile=str(root / "relay/redis/redis-ca.pem"))
+    try:
+        context.load_cert_chain(
+            str(root / "relay/redis/redis-client-cert.pem"),
+            str(root / "relay/redis/redis-client-key.pem"),
+        )
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5) as raw:
+            with context.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
+                tls.sendall(b"*1\r\n$4\r\nPING\r\n")
+                return tls.recv(32).startswith(b"+PONG")
+    except (OSError, ssl.SSLError):
+        return False
+
+
+def _wait_for(predicate, *, timeout: float, message: str) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.1)
+    _fail(message)
+
+
+class LocalDemo:
+    def __init__(self, layout: Layout) -> None:
+        self.layout = layout
+        self.redis: Child | None = None
+        self.relay: Child | None = None
+        self.clients: dict[str, Child] = {}
+        self.status: dict[str, StatusFixture] = {}
+
+    def _relay_command(self, command: str, records: Path | None = None, *, dry_run: bool = False) -> None:
+        args = [str(RELAY_BINARY), command, "--config", "relay/relay.toml"]
+        if records is not None:
+            args.extend(["--records", str(records.relative_to(self.layout.root))])
+        if dry_run:
+            args.append("--dry-run")
+        _run_silent(args, cwd=self.layout.root, timeout=60)
+
+    def _provision_catalog(self) -> None:
+        self._relay_command("check-serve-config")
+        self._relay_command("activate-first-incarnation")
+        self._relay_command("provision-catalog", self.layout.records, dry_run=True)
+        self._relay_command("provision-catalog", self.layout.records)
+        self._relay_command("add-device", self.layout.add_device, dry_run=True)
+        self._relay_command("add-device", self.layout.add_device)
+        self._relay_command("add-service", self.layout.add_service, dry_run=True)
+        self._relay_command("add-service", self.layout.add_service)
+        self._relay_command("set-grant", self.layout.set_grant, dry_run=True)
+        self._relay_command("set-grant", self.layout.set_grant)
+
+    def start(self) -> None:
+        self.status["a"] = StatusFixture(self.layout.status_a_port, "local-demo-a")
+        self.status["b"] = StatusFixture(self.layout.status_b_port, "local-demo-b")
+        self.redis = _spawn(
+            "Redis",
+            ["redis-server", "redis.conf", "--tls-port", str(self.layout.redis_port)],
+            cwd=self.layout.root / "relay/redis",
+        )
+        _wait_for(
+            lambda: _redis_ping(self.layout.redis_port, self.layout.root),
+            timeout=15,
+            message="Redis did not become ready",
+        )
+        self._provision_catalog()
+        self.relay = _spawn(
+            "relay",
+            [str(RELAY_BINARY), "serve", "--config", "relay/relay.toml"],
+            cwd=self.layout.root,
+        )
+        _wait_for(self._consumer_tls_ready, timeout=20, message="relay did not become ready")
+        self.start_client("a")
+        self.start_client("b")
+        self._wait_for_direct("a")
+        self._wait_for_direct("b")
+
+    def _consumer_tls_ready(self) -> bool:
+        context = ssl.create_default_context(cafile=str(self.layout.relay_ca))
+        try:
+            with socket.create_connection(("127.0.0.1", self.layout.consumer_port), timeout=0.5) as raw:
+                with context.wrap_socket(raw, server_hostname="127.0.0.1"):
+                    return True
+        except (OSError, ssl.SSLError):
+            return False
+
+    def start_client(self, name: str) -> None:
+        if name in self.clients and self.clients[name].process.poll() is None:
+            return
+        config = self.layout.client_a_config if name == "a" else self.layout.client_b_config
+        directory = config.parent
+        self.clients[name] = _spawn(
+            f"client {name}",
+            [str(CLIENT_BINARY), "connect", "--config", "client.toml"],
+            cwd=directory,
+        )
+
+    def stop_client(self, name: str) -> None:
+        child = self.clients.pop(name, None)
+        if child is not None:
+            child.stop()
+
+    def _fresh_token(self) -> bytes:
+        try:
+            result = subprocess.run(
+                [sys.executable, "-B", "-P", str(PREPARE), "token", "--bundle", str(self.layout.root), "--ttl", "120"],
+                cwd=REPO_ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=20,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise DemoError("could not mint the local demo token") from error
+        if result.returncode != 0 or not result.stdout.strip():
+            _fail("could not mint the local demo token")
+        return result.stdout.strip()
+
+    def probe(self, selector: str) -> str | None:
+        token = self._fresh_token()
+        if selector == "a":
+            selector_header = (CLIENT_ID_HEADER, self.layout.client_a_id)
+        elif selector == "b":
+            selector_header = (CLIENT_ID_HEADER, self.layout.client_b_id)
+        elif selector == "group":
+            selector_header = (CLIENT_GROUP_HEADER, self.layout.group_id)
+        else:
+            raise ValueError(selector)
+        headers = (
+            f"{selector_header[0]}: {selector_header[1]}",
+            f"{SERVICE_ID_HEADER}: {self.layout.service_id}",
+        )
+        url = f"https://127.0.0.1:{self.layout.consumer_port}/status?detail=1"
+        try:
+            result = subprocess.run(
+                [
+                    "curl",
+                    "--silent",
+                    "--show-error",
+                    "--http1.1",
+                    "--connect-timeout",
+                    "2",
+                    "--max-time",
+                    "6",
+                    "--cacert",
+                    str(self.layout.relay_ca),
+                    "-H",
+                    "@-",
+                    "-H",
+                    headers[0],
+                    "-H",
+                    headers[1],
+                    "--write-out",
+                    "\n%{http_code}",
+                    url,
+                ],
+                input=b"Authorization: Bearer " + token + b"\n",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            if isinstance(error, FileNotFoundError):
+                raise DemoError("curl is required for the local demo") from error
+            return None
+        if result.returncode != 0:
+            return None
+        lines = result.stdout.splitlines()
+        if not lines:
+            return None
+        try:
+            status = int(lines[-1])
+            payload = json.loads(b"\n".join(lines[:-1]))
+        except (ValueError, json.JSONDecodeError):
+            return None
+        if status != 200 or payload.get("status") != "ok":
+            return None
+        client = payload.get("client")
+        return client if isinstance(client, str) else None
+
+    def _wait_for_direct(self, name: str) -> None:
+        expected = "local-demo-a" if name == "a" else "local-demo-b"
+
+        def ready() -> bool:
+            child = self.clients.get(name)
+            return child is not None and child.process.poll() is None and self.probe(name) == expected
+
+        _wait_for(ready, timeout=25, message=f"client {name} did not connect")
+
+    def _group_labels(self, duration: float = 6) -> set[str]:
+        labels: set[str] = set()
+        deadline = time.monotonic() + duration
+        while time.monotonic() < deadline:
+            label = self.probe("group")
+            if label is not None:
+                labels.add(label)
+            if labels == {"local-demo-a", "local-demo-b"}:
+                break
+            time.sleep(0.15)
+        return labels
+
+    def _only_group_label(self, expected: str, duration: float = 5) -> bool:
+        deadline = time.monotonic() + duration
+        seen = False
+        while time.monotonic() < deadline:
+            label = self.probe("group")
+            if label is not None:
+                if label != expected:
+                    return False
+                seen = True
+            if seen:
+                time.sleep(0.15)
+                if self.probe("group") != expected:
+                    return False
+            else:
+                time.sleep(0.15)
+        return seen
+
+    def check(self) -> None:
+        if self.probe("a") != "local-demo-a" or self.probe("b") != "local-demo-b":
+            _fail("direct device routing did not return both status labels")
+        if self._group_labels() != {"local-demo-a", "local-demo-b"}:
+            _fail("client-group routing did not alternate across both clients")
+        self.stop_client("a")
+        if self.probe("b") != "local-demo-b" or not self._only_group_label("local-demo-b"):
+            _fail("client-group routing did not fail over to client B")
+        self.start_client("a")
+        self._wait_for_direct("a")
+        if self._group_labels() != {"local-demo-a", "local-demo-b"}:
+            _fail("client-group routing did not restore both clients")
+        print("local active-active HTTP proxy check passed")
+
+    def interactive(self) -> None:
+        print("local active-active HTTP proxy is ready")
+        print("Enter group, a/b direct, 1/2 toggle clients, q exits")
+        while True:
+            try:
+                command = input("> ").strip().lower()
+            except EOFError:
+                return
+            if command in {"q", "quit", "exit"}:
+                return
+            if command == "":
+                print(self.probe("group") or "unavailable")
+            elif command in {"a", "b"}:
+                print(self.probe(command) or "unavailable")
+            elif command in {"1", "2"}:
+                name = "a" if command == "1" else "b"
+                if name in self.clients:
+                    self.stop_client(name)
+                    print(f"stopped client {name}")
+                else:
+                    self.start_client(name)
+                    self._wait_for_direct(name)
+                    print(f"started client {name}")
+            else:
+                print("use Enter, a, b, 1, 2, or q")
+
+    def cleanup(self) -> None:
+        for name in tuple(self.clients):
+            self.stop_client(name)
+        if self.relay is not None:
+            self.relay.stop()
+            self.relay = None
+        if self.redis is not None:
+            self.redis.stop()
+            self.redis = None
+        for fixture in self.status.values():
+            fixture.stop()
+        self.status.clear()
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="run the local active-active HTTP proxy demo")
+    parser.add_argument("--check", action="store_true", help="run the noninteractive acceptance check")
+    parser.add_argument("--interactive", action="store_true", help="keep the demo open with a small terminal menu")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(sys.argv[1:] if argv is None else argv)
+    if args.check and args.interactive:
+        _parser().error("choose --check or --interactive")
+    mode = "interactive" if args.interactive else "check"
+    demo: LocalDemo | None = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="agent-uplink-local-demo-", dir="/tmp") as temporary:
+            try:
+                layout = _build_layout(Path(temporary))
+                demo = LocalDemo(layout)
+                demo.start()
+                if mode == "interactive":
+                    demo.interactive()
+                else:
+                    demo.check()
+            finally:
+                if demo is not None:
+                    demo.cleanup()
+                    demo = None
+        return 0
+    except DemoError as error:
+        print(f"local_demo.py: {error}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("local_demo.py: interrupted", file=sys.stderr)
+        return 130
+    finally:
+        if demo is not None:
+            demo.cleanup()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

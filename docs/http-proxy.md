@@ -42,7 +42,7 @@ The origin is an absolute `http` or `https` origin with authority and no credent
 
 ## Selectors, headers, and paths
 
-Every request contains exactly one of each selector
+Send one service ID and exactly one client or client group. A direct call uses
 
 ```text
 X-Client-ID: 33333333-3333-4333-8333-333333333333
@@ -74,6 +74,86 @@ unset TOKEN
 ```
 
 The token needs the configured tenant OIDC issuer and audience and the `http:invoke` scope. `/status?detail=1` reaches the fixed `https://api.example.com` origin. A non-success origin status streams back and a redirect is not followed.
+
+## Active-active client groups
+
+Give A and B separate [device identities](device-certificate-lifecycle.md).
+For the same logical service, each device exports the same service UUID.
+The two exports can point to different instances of the same application.
+Each device maintains its own control and data sockets and rotates them
+independently. The relay controls group membership through service records.
+
+| Device | Catalog device UUID | Service UUID | Eligible when |
+| --- | --- | --- | --- |
+| A | `33333333-3333-4333-8333-333333333333` | `88888888-8888-4888-8888-888888888888` | A is online and this caller can invoke the service on A |
+| B | `44444444-4444-4444-8444-444444444444` | `88888888-8888-4888-8888-888888888888` | B is online and this caller can invoke the service on B |
+
+Under `[service]` in each catalog record, use the same group UUID
+
+```toml
+type = "http-forward"
+id = "88888888-8888-4888-8888-888888888888"
+http_forward_profile = "http-proxy-v1"
+client_group_id = "77777777-7777-4777-8777-777777777777"
+operations = ["http:invoke"]
+```
+
+For the first device, uncomment the group in the [bootstrap example](../examples/m6-catalog-proxy.toml).
+For each additional member, use `add-device` with its own certificate, then
+`add-service` with the tenant, that device, a display name and the fields
+above. Use `set-grant` separately for each user, device and service. A group
+never grants access. An existing direct-only service can stay in place while
+you register a new shared service on each client.
+
+Replace the direct client header in the curl example with the group header
+
+```sh
+read -r -s TOKEN
+printf '\n'
+curl 'https://relay.example.test:8443/status?detail=1' \
+  -H 'X-Client-Group-ID: 77777777-7777-4777-8777-777777777777' \
+  -H 'X-Service-ID: 88888888-8888-4888-8888-888888888888' \
+  -H @- <<EOF
+Authorization: Bearer $TOKEN
+EOF
+unset TOKEN
+```
+
+Each ingress relay rotates through authorized, eligible devices in UUID order
+for this tenant, caller, group and service. The relay checks fresh ownership,
+uses its local session state or a verified peer route, and rechecks the
+selected service and grant before opening a stream. A remote lease may still
+be converging on a disconnect. A last-moment disconnect can therefore fail
+one call. The next request makes a fresh selection. No accepted request is
+replayed on a sibling. A group balances new requests and never migrates an
+in-flight response.
+
+- With one eligible member, all new calls go to that member. With no eligible
+  online member, an authorized caller receives HTTP 503 before dispatch.
+- With no visible authorized member, the relay returns HTTP 404. Mixed or
+  duplicate selectors are rejected. Direct calls never fall over to a sibling.
+- The relay checks at most 32 visible members per request. Larger groups are
+  refused before dispatch. An authority failure or timeout also fails closed.
+  Each relay keeps up to 1,024 independent round-robin positions. A restart
+  or eviction resets the position. Sessions, grants and bearer tokens are
+  never cached in that table.
+
+Try the [interactive group walkthrough](https://agentuplink.dev/docs/http-proxy#groups).
+For a disposable local run on a Unix host with Python 3.11+, OpenSSL 3, curl
+and a TLS-enabled Redis server, run
+
+```sh
+cargo build --locked -p tunnel-client -p tunnel-relay
+python3 -B deploy/aws/local_demo.py --check
+python3 -B deploy/aws/local_demo.py --interactive
+```
+
+The local demo creates fresh test keys and uses direct loopback mTLS. It
+starts a relay, private Redis, two clients and two synthetic services. Press
+Enter to call the group, `a` or `b` to call a client directly, `1` or `2`
+to toggle a client and `q` to stop.
+The [AWS demo](../deploy/aws/README.md) adds CloudFront in front of the device
+listener.
 
 ## Provisioning
 

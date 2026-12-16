@@ -70,7 +70,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       const rect = element.getBoundingClientRect();
       return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
     };
-    const labels = [...document.querySelectorAll('.hp :where(h3, h4, p, strong, small, dt, dd, code)')];
+    const labels = [...document.querySelectorAll('.hp :where(h3, h4, p, strong, small, dt, dd, code), .hp-ha :where(h2, h3, p, strong, small, dt, dd, code)')];
     const clipped = labels
       .filter(visible)
       .filter(element => {
@@ -78,7 +78,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         return rect.left < -1 || rect.right > innerWidth + 1;
       })
       .map(element => element.textContent.trim().slice(0, 80));
-    const containers = [...document.querySelectorAll('.hp, .hp-map, .hp-progress, .hp-step, .hp-story, .hp-config, .hp-files')];
+    const containers = [...document.querySelectorAll('.hp, .hp-map, .hp-progress, .hp-step, .hp-story, .hp-config, .hp-files, .hp-ha, .hp-ha-flow, .hp-ha-member, .hp-ha-records, .hp-ha-outcomes')];
     const overflow = containers
       .filter(visible)
       .filter(element => element.scrollWidth > element.clientWidth + 1)
@@ -100,6 +100,11 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert.equal(await page.locator('script[src="/http-proxy.js"]').count(), 1);
         assert.equal(await page.locator('.hp-step').count(), 8);
         assert.equal(await page.locator('.hp-files dt').count(), 4);
+        assert.equal(await page.locator('.hp-ha').count(), 1);
+        const walkthroughText = await page.locator('.hp-ha').innerText();
+        assert.match(walkthroughText, /X-Client-Group-ID/);
+        assert.match(walkthroughText, /client_group_id/);
+        assert.match(walkthroughText, /simulated/i);
         assert.equal(await page.locator('.hp-phone a').getAttribute('href'), 'https://demo.agentuplink.dev/');
         assert(await page.locator('.hp-phone img').evaluate(img => img.complete && img.naturalWidth === 468 && img.naturalHeight === 468));
         assert.equal(await background(page), TOKENS[colorScheme]);
@@ -137,6 +142,9 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       assert.equal(await page.locator('.hp-progress:visible').count(), 0);
       assert.equal(await page.locator('.hp-command button:visible').count(), 0);
       assert.equal(await page.locator('.hp-files dt:visible').count(), 4);
+      assert.equal(await page.locator('.hp-ha-controls:visible').count(), 0);
+      assert.equal(await page.locator('.hp-ha-outcomes dd:visible').count(), 4);
+      assert.match(await page.locator('.hp-ha').innerText(), /exact per-device Redis grant/);
       assert(await fits(page), 'no-JavaScript HTTP proxy page overflows');
       const layout = await httpProxyLayout(page);
       assert.deepEqual(layout.clipped, [], 'no-JavaScript HTTP proxy labels are clipped');
@@ -204,6 +212,49 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       assert.deepEqual(failures, []);
       await context.close();
       console.log('PASS HTTP proxy controls: steps, keyboard, refusal scenarios, visible config and hash restore');
+    }
+
+    // The active-active panel is a local, accessible simulation of group
+    // rotation and failover. It never makes a network request.
+    {
+      const { context, page, failures } = await open({ viewport: { width: 1440, height: 1000 }, colorScheme: 'light' });
+      await page.goto(url('/docs/http-proxy'), { waitUntil: 'networkidle' });
+      const panel = page.locator('.hp-ha');
+      const presence = panel.locator('#hp-ha-presence');
+      const send = panel.locator('.hp-ha-send');
+      const status = panel.locator('.hp-ha-status');
+      assert.equal(await panel.getByText('This browser-only example is simulated.', { exact: false }).count(), 1);
+      assert.equal(await presence.isVisible(), true);
+      assert.equal(await send.isVisible(), true);
+      assert.equal(await panel.locator('[data-member]').count(), 2);
+
+      await send.click();
+      assert.match(await status.innerText(), /Request 1 dispatched to Client A/);
+      await send.click();
+      assert.match(await status.innerText(), /Request 2 dispatched to Client B/);
+      assert.equal(await panel.locator('[data-member="b"].is-selected').count(), 1);
+
+      await presence.selectOption('a-offline');
+      assert.equal(await panel.locator('[data-member="a"][data-online="false"]').count(), 1);
+      await send.click();
+      assert.match(await status.innerText(), /dispatched to Client B/);
+      assert.match(await status.innerText(), /not replay/);
+
+      await presence.selectOption('b-offline');
+      await send.click();
+      assert.match(await status.innerText(), /dispatched to Client A/);
+
+      await presence.focus();
+      await page.keyboard.press('Tab');
+      assert.equal(await send.evaluate(button => document.activeElement === button), true);
+      await page.keyboard.press('Enter');
+      assert.match(await status.innerText(), /Request 2 dispatched to Client A/);
+      await presence.selectOption('none');
+      assert.equal(await send.isDisabled(), true);
+      assert.match(await status.innerText(), /Neither client is available/);
+      assert.deepEqual(failures, []);
+      await context.close();
+      console.log('PASS HTTP proxy active-active: A/B rotation, offline failover, unavailable state and keyboard controls');
     }
 
     // Reduced motion removes packet animations while preserving highlighted state.

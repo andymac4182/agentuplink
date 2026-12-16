@@ -16,6 +16,10 @@ diagnostics the binaries have today. **Where the alpha cannot do something,
 this guide says "not supported in this alpha" and names the task row, instead of
 describing a procedure the code does not have.**
 
+For first enrollment, see [device approval and certificate renewal](device-certificate-lifecycle.md).
+For two independent devices serving the same HTTP endpoint, see
+[active-active groups](http-proxy.md#active-active-client-groups).
+
 > **Same-device credential replacement (M6-C56).** The earlier limitation was
 > deferred by owner decision on 2026-09-25; it is superseded by the operator
 > `tunnel-relay add-credential` flow. This is not self-service enrollment.

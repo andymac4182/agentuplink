@@ -14,6 +14,7 @@ const MAX_CALLS = 12;
 const MAX_BYTES = 16_384;
 const ALLOWED_PATHS = ['/', '/status', '/status?detail=1'];
 const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+const NIL_UUID = /^0{8}-0{4}-0{4}-0{4}-0{12}$/;
 const policy = [
   "default-src 'none'", "script-src 'self'", "style-src 'self'",
   "img-src 'self' data:", "connect-src 'self'", "base-uri 'none'",
@@ -27,6 +28,84 @@ function pages(directory) {
     ['/app.css', ['text/css; charset=utf-8', read('app.css')]],
     ['/app.js', ['text/javascript; charset=utf-8', read('app.js')]],
   ]);
+}
+
+function canonicalUuid(value) {
+  return typeof value === 'string' && UUID.test(value) && !NIL_UUID.test(value);
+}
+
+function exactKeys(value, expected) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const actual = Object.keys(value).sort();
+  const keys = [...expected].sort();
+  return actual.length === keys.length && actual.every((key, index) => key === keys[index]);
+}
+
+function validName(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128;
+}
+
+function validDirectTarget(target) {
+  return exactKeys(target, ['name', 'device', 'service']) && validName(target.name) &&
+    canonicalUuid(target.device) && canonicalUuid(target.service);
+}
+
+function validGroupTarget(target) {
+  return exactKeys(target, ['name', 'group', 'service']) && validName(target.name) &&
+    canonicalUuid(target.group) && canonicalUuid(target.service);
+}
+
+function validateTargets(targets) {
+  if (!Array.isArray(targets)) throw new Error('Configure demo targets as an array');
+
+  if (targets.length === 2 && targets.every(validDirectTarget)) {
+    if (targets[0].device === targets[1].device || targets[0].service === targets[1].service) {
+      throw new Error('Configure two distinct enrolled demo clients');
+    }
+    return targets.map(target => Object.freeze({...target}));
+  }
+
+  const grouped = targets.length === 4 && validGroupTarget(targets[0]) &&
+    targets.slice(1).every(validDirectTarget);
+  if (!grouped) throw new Error('Configure two direct clients or one four-target client group');
+
+  const [group, clientA, clientB, local] = targets;
+  if (clientA.service !== group.service || clientB.service !== group.service ||
+      local.service === group.service ||
+      new Set([clientA.device, clientB.device, local.device]).size !== 3) {
+    throw new Error('Configure group members and the local client with distinct services');
+  }
+  return targets.map(target => Object.freeze({...target}));
+}
+
+function validateRunRequest(data) {
+  const direct = exactKeys(data, ['device', 'service', 'path']);
+  const grouped = exactKeys(data, ['group', 'service', 'path']);
+  if (!direct && !grouped) return null;
+  if (typeof data.path !== 'string' || !ALLOWED_PATHS.includes(data.path) ||
+      !canonicalUuid(data.service)) return null;
+  if (direct && !canonicalUuid(data.device)) return null;
+  if (grouped && !canonicalUuid(data.group)) return null;
+  return grouped
+    ? {kind: 'group', group: data.group, service: data.service, path: data.path}
+    : {kind: 'device', device: data.device, service: data.service, path: data.path};
+}
+
+function clientFromBody(body) {
+  if (typeof body !== 'string') return undefined;
+  try {
+    const parsed = JSON.parse(body);
+    return typeof parsed.client === 'string' && parsed.client.length <= 128 ? parsed.client : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function withClient(response) {
+  if (!response || typeof response !== 'object' || Array.isArray(response)) return response;
+  if (typeof response.client === 'string' && response.client.length <= 128) return response;
+  const client = clientFromBody(response.body);
+  return client ? {...response, client} : response;
 }
 
 function reply(res, status, body = {}, type = 'application/json') {
@@ -63,7 +142,8 @@ function callRelay(domain, token, target, route) {
       method: 'GET', agent: false, minVersion: 'TLSv1.3', signal: AbortSignal.timeout(15000),
       headers: {
         Host: domain + ':8443', Authorization: 'Bearer ' + token,
-        'X-Client-ID': target.device, 'X-Service-ID': target.service, Accept: 'application/json',
+        ...(target.group ? {'X-Client-Group-ID': target.group} : {'X-Client-ID': target.device}),
+        'X-Service-ID': target.service, Accept: 'application/json',
       },
     }, response => {
       const chunks = [];
@@ -74,10 +154,10 @@ function callRelay(domain, token, target, route) {
         if (count > MAX_BYTES) return response.destroy(new Error('Demo response too large'));
         chunks.push(chunk);
       });
-      response.on('end', () => resolve({
+      response.on('end', () => resolve(withClient({
         status: response.statusCode, elapsed_ms: Math.round(performance.now() - started),
         body: Buffer.concat(chunks).toString('utf8'),
-      }));
+      })));
     });
     outgoing.on('error', reject);
     outgoing.end();
@@ -85,11 +165,8 @@ function callRelay(domain, token, target, route) {
 }
 
 function createTester({domain, targets, assets, dispatch = callRelay, now = Date.now}) {
-  if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain) || targets.length !== 2 ||
-      targets.some(t => !UUID.test(t.device) || !UUID.test(t.service)) ||
-      targets[0].device === targets[1].device || targets[0].service === targets[1].service) {
-    throw new Error('Configure two distinct enrolled demo clients');
-  }
+  if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) throw new Error('Configure a public demo domain');
+  const configuredTargets = validateTargets(targets);
   const sessions = new Map();
   const buckets = new Map();
   let inFlight = 0;
@@ -112,7 +189,7 @@ function createTester({domain, targets, assets, dispatch = callRelay, now = Date
   function describe(s) {
     if (!s) return {state: 'signed_out'};
     const expires_in = Math.ceil((s.until - now()) / 1000);
-    return s.token ? {state: 'ready', expires_in, targets}
+    return s.token ? {state: 'ready', expires_in, targets: configuredTargets}
       : {state: 'pending', expires_in, code: s.code};
   }
   function setCookie(res, id, seconds) {
@@ -175,7 +252,8 @@ function createTester({domain, targets, assets, dispatch = callRelay, now = Date
       const pending = [...sessions.values()].find(p => p.code === data.code);
       if (!pending || pending.busy) return reply(res, 403);
       const token = auth.slice(7);
-      const checked = await run(pending, token, targets[0], '/status');
+      const approvalTarget = configuredTargets.find(target => target.group) || configuredTargets[0];
+      const checked = await run(pending, token, approvalTarget, '/status');
       if (!checked) return reply(res, 429);
       if (checked.status !== 200) return reply(res, checked.status >= 500 ? 503 : 403);
       expire();
@@ -189,16 +267,21 @@ function createTester({domain, targets, assets, dispatch = callRelay, now = Date
     }
     if (route !== '/api/run') return reply(res, 404);
     if (!s?.token) return reply(res, 401);
-    const target = targets.find(t => t.device === data.device && t.service === data.service);
-    if (!target || !ALLOWED_PATHS.includes(data.path) || Object.keys(data).length !== 3) {
+    const requested = validateRunRequest(data);
+    const target = requested?.kind === 'group'
+      ? configuredTargets.find(t => t.group === requested.group && t.service === requested.service)
+      : requested?.kind === 'device'
+        ? configuredTargets.find(t => t.device === requested.device && t.service === requested.service)
+        : null;
+    if (!target) {
       return reply(res, 400);
     }
     if (!admitted(ip, 'run', 40)) return reply(res, 429);
-    const response = await run(s, s.token, target, data.path);
+    const response = await run(s, s.token, target, requested.path);
     if (!response) return reply(res, 429);
     expire();
     if (sessions.get(s.id) !== s) return reply(res, 401);
-    return reply(res, 200, response);
+    return reply(res, 200, withClient(response));
   }
   return {
     expire,

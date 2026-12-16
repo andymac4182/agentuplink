@@ -269,6 +269,8 @@ struct NewService {
     #[serde(default)]
     http_forward_profile: Option<String>,
     #[serde(default)]
+    client_group_id: Option<String>,
+    #[serde(default)]
     fs_case_sensitivity: Option<String>,
 }
 
@@ -604,6 +606,7 @@ impl ServicePlan {
         );
         for capability in [
             crate::http::forward::HTTP_FORWARD_PROFILE_CAPABILITY,
+            crate::provisioning::CLIENT_GROUP_ID_CAPABILITY,
             crate::FS_CASE_SENSITIVITY_CAPABILITY,
         ] {
             if let Some(value) = self
@@ -641,6 +644,7 @@ pub fn plan_add_service(
         display_name: service.display_name.clone(),
         operations: service.operations.clone(),
         http_forward_profile: service.http_forward_profile,
+        client_group_id: service.client_group_id,
         fs_case_sensitivity: service.fs_case_sensitivity,
     };
     let capabilities = service_capabilities(&section, &operations, served_profiles)?;
@@ -1527,6 +1531,36 @@ mod tests {
         assert!(
             plan.summary()
                 .contains("http_forward_profile=mcp-2025-11-25")
+        );
+        let group = "6f1d7a3e-0b0c-4c1e-9f55-1a2b3c4d5e05";
+        let proxy = write(
+            &dir.0,
+            "proxy.toml",
+            &format!(
+                "{base}type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
+                 http_forward_profile = \"http-proxy-v1\"\nclient_group_id = \"{group}\"\n"
+            ),
+        );
+        let plan =
+            plan_add_service(&proxy, &["http-proxy-v1".to_owned()]).expect("proxy group service");
+        assert_eq!(
+            plan.service.capabilities[crate::provisioning::CLIENT_GROUP_ID_CAPABILITY],
+            serde_json::Value::String(group.into())
+        );
+        assert!(plan.summary().contains(&format!("client_group_id={group}")));
+        let invalid_profile = write(
+            &dir.0,
+            "invalid-group-profile.toml",
+            &format!(
+                "{base}type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
+                 http_forward_profile = \"mcp-2025-11-25\"\nclient_group_id = \"{group}\"\n"
+            ),
+        );
+        assert!(
+            plan_add_service(&invalid_profile, &["mcp-2025-11-25".to_owned()])
+                .expect_err("group on non-proxy profile")
+                .to_string()
+                .contains("applies only")
         );
         let files = write(
             &dir.0,

@@ -2,6 +2,8 @@
 // the active path in travel order. The browser only selects existing content.
 const repo = 'https://github.com/andymac4182/agentuplink/blob/main/';
 const device = '33333333-3333-4333-8333-333333333333';
+const deviceB = '44444444-4444-4444-8444-444444444444';
+const group = '77777777-7777-4777-8777-777777777777';
 const service = '88888888-8888-4888-8888-888888888888';
 const client = 'examples/http-proxy-client.toml';
 const relay = 'examples/cloudfront-relay.toml';
@@ -198,7 +200,7 @@ function render() {
       <p><a href="https://demo.agentuplink.dev/">Open the live tester ↗</a> or scan the code. The QR opens the page. Only the demo operator can approve a phone.</p>
       <ol>
         <li>Tap <strong>Pair this phone</strong>. Enter the eight digits in <strong>Approve phone.command</strong> on the operator’s Mac.</li>
-        <li>Select <strong>Hosted client</strong> and tap <strong>Run request</strong>. Check the HTTP status and returned path.</li>
+        <li>Select <strong>Hosted group</strong> and tap <strong>Run request</strong> twice. The response names the client that handled each call.</li>
       </ol>
       <p>Each session lasts up to ten minutes. This pilot uses synthetic status services.</p>
     </div>
@@ -207,6 +209,57 @@ function render() {
   <p>This walkthrough runs entirely in your browser. The example below needs a running relay, an enrolled client and a token with <code>http:invoke</code>. Set <code>TOKEN</code> in your shell, replace the relay hostname and use your catalog IDs.</p>
   <div class="hp-command"><button type="button" hidden>Copy curl</button><pre><code>${escape(curl)}</code></pre></div>
   <p>The relay consumes both headers. The device chooses the origin from its service configuration. With this example, the service receives <code>GET https://api.example.com${target}</code>. To use another service, register it, grant access and configure its export on the client.</p>
+  <section id="groups" class="hp-ha" aria-labelledby="hp-ha-title">
+    <div class="hp-ha-head">
+      <div>
+        <p class="hp-ha-kicker">ACTIVE-ACTIVE &nbsp;·&nbsp; SIMULATED</p>
+        <h2 id="hp-ha-title">One group, two authorized clients</h2>
+        <p>Replace <code>X-Client-ID</code> with <code>X-Client-Group-ID</code>. Keep the same <code>X-Service-ID</code>. The relay chooses an authorized online client for each new request.</p>
+      </div>
+      <div class="hp-ha-controls" hidden>
+        <label for="hp-ha-presence">Online members</label>
+        <select id="hp-ha-presence">
+          <option value="both">Client A + Client B</option>
+          <option value="a-offline">Client B only</option>
+          <option value="b-offline">Client A only</option>
+          <option value="none">Neither client</option>
+        </select>
+        <button type="button" class="hp-ha-send">Send request</button>
+      </div>
+    </div>
+    <p class="hp-ha-note">This browser-only example is simulated. Change which clients are online, then send a request.</p>
+    <div class="hp-ha-flow" role="group" aria-label="Simulated relay dispatch to active-active client members">
+      <div class="hp-ha-relay"><span class="hp-ha-icon" aria-hidden="true">↔</span><strong>Relay</strong><small>round robin</small></div>
+      <div class="hp-ha-link" aria-hidden="true"><i></i></div>
+      <div class="hp-ha-members">
+        <article class="hp-ha-member" data-member="a" aria-label="Client A">
+          <div><strong>Client A</strong><span class="hp-ha-member-state">Online</span></div>
+          <small>own certificate · own ID · two sockets</small>
+          <code>${device}</code>
+        </article>
+        <article class="hp-ha-member" data-member="b" aria-label="Client B">
+          <div><strong>Client B</strong><span class="hp-ha-member-state">Online</span></div>
+          <small>own certificate · own ID · two sockets</small>
+          <code>${deviceB}</code>
+        </article>
+      </div>
+    </div>
+    <p class="hp-ha-status" role="status" aria-live="polite">Both clients are online. Requests alternate between Client A and Client B. No request is replayed after dispatch.</p>
+    <div class="hp-ha-records">
+      <h3>Same group and service, separate trust records</h3>
+      <p>Give each client its own ID, mTLS key and certificate, and an exact per-device Redis grant for <code>http:invoke</code>. Register the same service on both devices. Add the following group ID to each <code>[service]</code> section.</p>
+      <pre><code>client_group_id = "${group}"</code></pre>
+      <p>Each device opens its own two sockets to the relay. Its export maps the shared service ID to its own configured origin.</p>
+      <pre><code>${escape(curl.replace('X-Client-ID: ' + device, 'X-Client-Group-ID: ' + group))}</code></pre>
+      <p>See ${link('docs/http-proxy.md#active-active-client-groups', 'group registration and failure behavior')} and ${link('docs/device-certificate-lifecycle.md', 'how each key binds to one device')}.</p>
+    </div>
+    <dl class="hp-ha-outcomes" aria-label="Active-active outcomes without JavaScript">
+      <div><dt>Both online</dt><dd>New requests alternate between A and B.</dd></div>
+      <div><dt>Client A offline</dt><dd>Client B receives the next request. An already dispatched request is never replayed.</dd></div>
+      <div><dt>Client B offline</dt><dd>Client A receives the next request. The group and service headers do not change.</dd></div>
+      <div><dt>Neither online</dt><dd>The relay returns HTTP 503 before dispatch.</dd></div>
+    </dl>
+  </section>
   <h2>Match the four configurations</h2>
   <dl class="hp-files">${[
     [client, 'The client connects to the distribution. Each service UUID maps to one fixed HTTP or HTTPS origin.'],

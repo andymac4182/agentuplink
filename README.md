@@ -50,7 +50,7 @@ Hosted verification: [CI runs on `main`](https://github.com/andymac4182/agentupl
 
 - An Axum relay cluster serving multiple users, with multiple connected devices and concurrent host/agent consumers per user.
 - A Rust client CLI authenticating with mTLS on both connections to the direct device listener. WebSockets are the default. [MASQUE](docs/device-transports.md) adds HTTP/3 over UDP and HTTP/2 over TCP on the same relay, with optional automatic selection.
-- A dedicated [HTTP proxy](docs/http-proxy.md) that routes by `X-Client-ID` and `X-Service-ID`. The client sets the upstream in its service configuration. [Follow a request](https://agentuplink.dev/docs/http-proxy) or [deploy the single-host AWS demo](deploy/aws/README.md).
+- A dedicated [HTTP proxy](docs/http-proxy.md) that routes by `X-Service-ID` and either `X-Client-ID` or `X-Client-Group-ID`. Each client sets its own upstream. [Try active-active routing](https://agentuplink.dev/docs/http-proxy#groups) or [deploy the single-host AWS demo](deploy/aws/README.md).
 - One control socket and one data socket per M1 device session. A transport failure closes the pair and requires a fresh session; M1 has no data-socket rotation or retained replay.
 - M1 catalog authority uses Redis for tenant, user, membership, device, service, grant, and credential records. Its persistence, restore, and fail-closed behavior are explicit deployment requirements.
 - A private HTTP/3 mutual-TLS peer transport with signed Redis membership/key approval, owner routing/fencing, dynamic pins, and a three-relay synthetic acceptance harness. Automatic Redis promotion and HA recovery remain outside the supported profile.
@@ -96,6 +96,7 @@ restoration of arbitrary backups.
 | [CloudFront device connections](docs/cloudfront.md) | Authenticate a device over WebSockets through a pinned CloudFront origin |
 | [HTTP proxy](docs/http-proxy.md) | Pass an ordinary path and query to a fixed device service using two routing headers |
 | [Device transports](docs/device-transports.md) | Choose WebSocket, MASQUE over UDP or TCP, or automatic selection |
+| [Device certificates](docs/device-certificate-lifecycle.md) | Approve a first device, bind its key to one identity and renew or revoke access |
 | [Runtime and client CLI](docs/runtime.md) | Axum listeners, device mTLS, commands, debug surfaces |
 | [M1 acceptance harness](docs/m1-harness.md) | Redis-backed real-socket verification, credentials, fixtures, and evidence |
 | [M2 verification](docs/m2-verification.md) | Rotation implementation status and required recovery/real-socket evidence |

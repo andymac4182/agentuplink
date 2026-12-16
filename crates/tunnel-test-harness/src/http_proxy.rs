@@ -77,7 +77,7 @@ pub async fn verify() -> Result<()> {
     match (result, cleanup) {
         (Ok(()), Ok(())) => {
             println!(
-                "HTTP proxy acceptance passed: fixed_upstreams=true two_devices=true authorization=true identity_isolation=true request_shape=true header_stripping=true no_redirects=true unavailable_upstream=true cloudfront_origin=true"
+                "HTTP proxy acceptance passed: fixed_upstreams=true two_devices=true authorization=true identity_isolation=true request_shape=true header_stripping=true no_redirects=true unavailable_upstream=true cloudfront_origin=true group_routing=true"
             );
             Ok(())
         }
@@ -150,7 +150,11 @@ async fn run_scenario(harness: &RunningHarness) -> Result<()> {
         let client_a = connect_device(
             harness,
             &harness.topology.devices_a[0],
-            &[(services.a, upstream_a), (services.b, upstream_b)],
+            &[
+                (services.a, upstream_a),
+                (services.b, upstream_b),
+                (services.group_service_id, upstream_a),
+            ],
             edge_addr,
         )
         .await?;
@@ -158,7 +162,7 @@ async fn run_scenario(harness: &RunningHarness) -> Result<()> {
         let client_b = connect_device(
             harness,
             &harness.topology.devices_a[1],
-            &[(services.c, upstream_b)],
+            &[(services.c, upstream_b), (services.group_service_id, upstream_b)],
             edge_addr,
         )
         .await?;
@@ -201,6 +205,8 @@ struct ProxyServices {
     a: Uuid,
     b: Uuid,
     c: Uuid,
+    group_id: Uuid,
+    group_service_id: Uuid,
 }
 
 async fn seed_proxy_services(harness: &RunningHarness) -> Result<ProxyServices> {
@@ -250,10 +256,48 @@ async fn seed_proxy_services(harness: &RunningHarness) -> Result<ProxyServices> 
             .map_err(|error| HarnessError::Redis(format!("adding HTTP proxy grant: {error}")))?;
         ids[index] = service_id;
     }
+    let group_id = Uuid::new_v4();
+    let group_service_id = Uuid::new_v4();
+    for (index, device) in [&devices[0], &devices[1]].iter().enumerate() {
+        let service = ServiceSpec {
+            tenant_id: device.tenant_id,
+            device_id: device.id,
+            service_id: group_service_id,
+            service_type: "http-forward".to_owned(),
+            display_name: format!("Synthetic HTTP proxy group member {}", index + 1),
+            capabilities: serde_json::json!({
+                "operations": ["http:invoke"],
+                "http_forward_profile": PROXY_PROFILE,
+                "client_group_id": group_id.to_string(),
+            }),
+            version: 1,
+            active: true,
+        };
+        catalog.add_service(&service).await.map_err(|error| {
+            HarnessError::Redis(format!("adding HTTP proxy group service: {error}"))
+        })?;
+        let grant = GrantSpec {
+            tenant_id: device.tenant_id,
+            principal_id: principal.id,
+            device_id: device.id,
+            service_id: group_service_id,
+            permissions: PermissionSet {
+                operations: BTreeSet::from(["http:invoke".to_owned()]),
+            },
+            constraints: serde_json::json!({}),
+            expires_at: None,
+            active: true,
+        };
+        catalog.upsert_grant(&grant).await.map_err(|error| {
+            HarnessError::Redis(format!("adding HTTP proxy group grant: {error}"))
+        })?;
+    }
     Ok(ProxyServices {
         a: ids[0],
         b: ids[1],
         c: ids[2],
+        group_id,
+        group_service_id,
     })
 }
 
@@ -281,8 +325,8 @@ async fn exercise_proxy(
         consumer_addr,
         &authorized.name,
         ProxyRequest {
-            device_id: devices[0].id,
-            service_id: services.a,
+            selector: ProxySelector::Device(devices[0].id),
+            service_id: Some(services.a),
             method: Method::POST,
             target: REQUEST_TARGET,
             body: REQUEST_BODY,
@@ -491,6 +535,8 @@ async fn exercise_proxy(
         )));
     }
 
+    exercise_group_proxy(harness, resources, services, consumer_addr).await?;
+
     // Stop accepting the configured upstream and prove the device reports an
     // unavailable origin without redirecting or retrying another destination.
     resources
@@ -518,6 +564,255 @@ async fn exercise_proxy(
         ));
     }
 
+    Ok(())
+}
+
+async fn exercise_group_proxy(
+    harness: &RunningHarness,
+    resources: &mut ProxyResources,
+    services: ProxyServices,
+    consumer_addr: SocketAddr,
+) -> Result<()> {
+    let devices = harness.topology.devices_a.get(..2).ok_or_else(|| {
+        HarnessError::InvalidInput("HTTP proxy fixture needs two group devices".to_owned())
+    })?;
+    let authorized = harness.topology.consumers_a.first().ok_or_else(|| {
+        HarnessError::InvalidInput("HTTP proxy fixture has no group caller".to_owned())
+    })?;
+    let same_tenant_wrong = harness.topology.consumers_a.get(1).ok_or_else(|| {
+        HarnessError::InvalidInput("HTTP proxy fixture has no group sibling caller".to_owned())
+    })?;
+    let other_tenant = harness.topology.consumers_b.first().ok_or_else(|| {
+        HarnessError::InvalidInput("HTTP proxy fixture has no group tenant-B caller".to_owned())
+    })?;
+
+    // The same service UUID is exported by both devices under one active-active
+    // group. Two sequential requests must reach both independent fixed origins,
+    // while retaining the exact public path and stripping all selectors and
+    // credentials before the backend.
+    let first = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::group_get(services.group_id, services.group_service_id, REQUEST_TARGET),
+    )
+    .await?;
+    require_status(&first, StatusCode::OK, "group first response")?;
+    require_safe_response_headers(&first, "group first response")?;
+    require_group_body(&first)?;
+    let second = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::group_get(services.group_id, services.group_service_id, REQUEST_TARGET),
+    )
+    .await?;
+    require_status(&second, StatusCode::OK, "group second response")?;
+    require_safe_response_headers(&second, "group second response")?;
+    require_group_body(&second)?;
+
+    let observed_a = resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("group backend A disappeared".to_owned()))?
+        .next()
+        .await?;
+    let observed_b = resources
+        .backend_b
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("group backend B disappeared".to_owned()))?
+        .next()
+        .await?;
+    assert_observed(&observed_a, "proxy-a", "GET", REQUEST_TARGET, &[])?;
+    assert_observed(&observed_b, "proxy-b", "GET", REQUEST_TARGET, &[])?;
+    if resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("group backend A disappeared".to_owned()))?
+        .has_pending()
+        || resources
+            .backend_b
+            .as_mut()
+            .ok_or_else(|| HarnessError::Process("group backend B disappeared".to_owned()))?
+            .has_pending()
+    {
+        return Err(HarnessError::Http(
+            "group routing produced an unexpected extra backend request".to_owned(),
+        ));
+    }
+
+    let wrong_group = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::group_get(Uuid::new_v4(), services.group_service_id, REQUEST_TARGET),
+    )
+    .await?;
+    require_not_success(&wrong_group, "wrong client group")?;
+    let wrong_tenant = request_once(
+        harness,
+        consumer_addr,
+        &other_tenant.name,
+        ProxyRequest::group_get(services.group_id, services.group_service_id, REQUEST_TARGET),
+    )
+    .await?;
+    require_not_success(&wrong_tenant, "wrong tenant group caller")?;
+    let wrong_group_caller = request_once(
+        harness,
+        consumer_addr,
+        &same_tenant_wrong.name,
+        ProxyRequest::group_get(services.group_id, services.group_service_id, REQUEST_TARGET),
+    )
+    .await?;
+    require_not_success(&wrong_group_caller, "unauthorized group caller")?;
+
+    // Supplying both selector forms is ambiguous and must not silently prefer
+    // one. The reverse combination is checked too, as is a missing service.
+    let device_header = devices[0].id.to_string();
+    let group_header = services.group_id.to_string();
+    let mixed_group = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest {
+            extra_headers: &[("x-client-id", device_header.as_str())],
+            ..ProxyRequest::group_get(services.group_id, services.group_service_id, REQUEST_TARGET)
+        },
+    )
+    .await?;
+    require_not_success(&mixed_group, "mixed group and device selectors")?;
+    let mixed_device = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest {
+            extra_headers: &[("x-client-group-id", group_header.as_str())],
+            ..ProxyRequest::get(devices[0].id, services.group_service_id, REQUEST_TARGET)
+        },
+    )
+    .await?;
+    require_not_success(&mixed_device, "mixed device and group selectors")?;
+    let missing_service = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest {
+            service_id: None,
+            ..ProxyRequest::group_get(services.group_id, services.group_service_id, REQUEST_TARGET)
+        },
+    )
+    .await?;
+    require_not_success(&missing_service, "missing group service selector")?;
+    let unauthorized_service = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::group_get(services.group_id, services.a, REQUEST_TARGET),
+    )
+    .await?;
+    require_not_success(&unauthorized_service, "unauthorized group service")?;
+    if resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("group backend A disappeared".to_owned()))?
+        .has_pending()
+        || resources
+            .backend_b
+            .as_mut()
+            .ok_or_else(|| HarnessError::Process("group backend B disappeared".to_owned()))?
+            .has_pending()
+    {
+        return Err(HarnessError::Http(
+            "rejected group selectors reached a backend".to_owned(),
+        ));
+    }
+
+    // Stop the second device through its normal connection handle. The first
+    // member remains eligible and must serve the group alone.
+    let disconnected = resources
+        .devices
+        .pop()
+        .ok_or_else(|| HarnessError::Process("group device B disappeared".to_owned()))?;
+    disconnected.shutdown().await?;
+    let failover = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::group_get(services.group_id, services.group_service_id, REQUEST_TARGET),
+    )
+    .await?;
+    require_status(&failover, StatusCode::OK, "group remaining member response")?;
+    require_safe_response_headers(&failover, "group remaining member response")?;
+    if failover.body.as_slice() != RESPONSE_A {
+        return Err(HarnessError::Http(
+            "group remaining member did not serve its fixed origin".to_owned(),
+        ));
+    }
+    let observed_failover = resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("group backend A disappeared".to_owned()))?
+        .next()
+        .await?;
+    assert_observed(&observed_failover, "proxy-a", "GET", REQUEST_TARGET, &[])?;
+    if resources
+        .backend_b
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("group backend B disappeared".to_owned()))?
+        .has_pending()
+    {
+        return Err(HarnessError::Http(
+            "group disconnected member received a request".to_owned(),
+        ));
+    }
+
+    // Revoking the remaining member leaves an empty group. A subsequent group
+    // request must fail before opening either configured backend.
+    let catalog = harness.production_catalog()?;
+    catalog
+        .revoke_grant(
+            devices[0].tenant_id,
+            authorized.id,
+            devices[0].id,
+            services.group_service_id,
+            Utc::now(),
+        )
+        .await
+        .map_err(|error| {
+            HarnessError::Redis(format!("revoking HTTP proxy group grant: {error}"))
+        })?;
+    let empty = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::group_get(services.group_id, services.group_service_id, REQUEST_TARGET),
+    )
+    .await?;
+    require_not_success(&empty, "empty client group")?;
+    if resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("group backend A disappeared".to_owned()))?
+        .has_pending()
+        || resources
+            .backend_b
+            .as_mut()
+            .ok_or_else(|| HarnessError::Process("group backend B disappeared".to_owned()))?
+            .has_pending()
+    {
+        return Err(HarnessError::Http(
+            "empty client group reached a backend".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn require_group_body(response: &ConsumerResponse) -> Result<()> {
+    if response.body.as_slice() != RESPONSE_A && response.body.as_slice() != RESPONSE_B {
+        return Err(HarnessError::Http(
+            "group response did not come from a configured member".to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -571,9 +866,15 @@ fn require_not_success(response: &ConsumerResponse, context: &str) -> Result<()>
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ProxySelector {
+    Device(Uuid),
+    Group(Uuid),
+}
+
 struct ProxyRequest<'a> {
-    device_id: Uuid,
-    service_id: Uuid,
+    selector: ProxySelector,
+    service_id: Option<Uuid>,
     method: Method,
     target: &'a str,
     body: &'a [u8],
@@ -583,8 +884,19 @@ struct ProxyRequest<'a> {
 impl<'a> ProxyRequest<'a> {
     fn get(device_id: Uuid, service_id: Uuid, target: &'a str) -> Self {
         Self {
-            device_id,
-            service_id,
+            selector: ProxySelector::Device(device_id),
+            service_id: Some(service_id),
+            method: Method::GET,
+            target,
+            body: &[],
+            extra_headers: &[],
+        }
+    }
+
+    fn group_get(group_id: Uuid, service_id: Uuid, target: &'a str) -> Self {
+        Self {
+            selector: ProxySelector::Group(group_id),
+            service_id: Some(service_id),
             method: Method::GET,
             target,
             body: &[],
@@ -618,7 +930,7 @@ async fn request_with_auth(
     request: ProxyRequest<'_>,
 ) -> Result<ConsumerResponse> {
     let ProxyRequest {
-        device_id,
+        selector,
         service_id,
         method,
         target,
@@ -639,20 +951,33 @@ async fn request_with_auth(
             })?,
         );
     }
-    headers.insert(
-        tunnel_http_forward::proxy::CLIENT_ID,
-        device_id
-            .to_string()
-            .parse()
-            .map_err(|error| HarnessError::Http(format!("consumer client header: {error}")))?,
-    );
-    headers.insert(
-        tunnel_http_forward::proxy::SERVICE_ID,
-        service_id
-            .to_string()
-            .parse()
-            .map_err(|error| HarnessError::Http(format!("consumer service header: {error}")))?,
-    );
+    match selector {
+        ProxySelector::Device(device_id) => {
+            headers.insert(
+                tunnel_http_forward::proxy::CLIENT_ID,
+                device_id.to_string().parse().map_err(|error| {
+                    HarnessError::Http(format!("consumer client header: {error}"))
+                })?,
+            );
+        }
+        ProxySelector::Group(group_id) => {
+            headers.insert(
+                "x-client-group-id",
+                group_id.to_string().parse().map_err(|error| {
+                    HarnessError::Http(format!("consumer group header: {error}"))
+                })?,
+            );
+        }
+    }
+    if let Some(service_id) = service_id {
+        headers.insert(
+            tunnel_http_forward::proxy::SERVICE_ID,
+            service_id
+                .to_string()
+                .parse()
+                .map_err(|error| HarnessError::Http(format!("consumer service header: {error}")))?,
+        );
+    }
     for (name, value) in extra_headers {
         headers.insert(
             http::header::HeaderName::from_bytes(name.as_bytes())
@@ -993,6 +1318,7 @@ async fn serve_backend_connection(
             let forbidden_names: HashSet<&str> = [
                 "authorization",
                 "x-client-id",
+                "x-client-group-id",
                 "x-service-id",
                 "x-destination-host",
                 "x-destination-scheme",

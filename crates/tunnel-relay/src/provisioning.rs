@@ -190,6 +190,11 @@ pub struct ServiceSection {
     /// `[http_forward] profiles` must list it (task row M6-C57).
     #[serde(default)]
     pub http_forward_profile: Option<String>,
+    /// Optional only for the standalone `http-proxy-v1` profile.  A shared
+    /// value lets separately registered device services form one active-active
+    /// HTTP group without changing their device-scoped service keys.
+    #[serde(default)]
+    pub client_group_id: Option<String>,
     /// Required on an `fs` service, refused on any other: the export host's
     /// case behaviour, `sensitive` or `insensitive-preserving`.  The relay
     /// reports it and never guesses it (M6-C57).
@@ -230,6 +235,7 @@ impl ProvisioningPlan {
         let mut summary = format!("service_type={}", service.service_type);
         for capability in [
             crate::http::forward::HTTP_FORWARD_PROFILE_CAPABILITY,
+            CLIENT_GROUP_ID_CAPABILITY,
             crate::FS_CASE_SENSITIVITY_CAPABILITY,
         ] {
             if let Some(value) = service
@@ -336,6 +342,9 @@ const FS_OPERATIONS: &[&str] = &[
 /// The filesystem case behaviours the relay's descriptor can report.
 const FS_CASE_SENSITIVITIES: &[&str] = &["sensitive", "insensitive-preserving"];
 
+/// Catalog capability carrying the shared active-active HTTP proxy group.
+pub(crate) const CLIENT_GROUP_ID_CAPABILITY: &str = "client_group_id";
+
 fn refuse_field(service_type: &str, field: &str) -> ProvisioningError {
     ProvisioningError::Records(format!(
         "service.{field} does not apply to a service of type {service_type:?}"
@@ -358,6 +367,26 @@ fn require_known_operations(
         )));
     }
     Ok(())
+}
+
+fn validated_client_group_id(profile: &str, value: &str) -> Result<String, ProvisioningError> {
+    if profile != tunnel_http_forward::proxy::PROFILE_ID {
+        return Err(ProvisioningError::Records(
+            "service.client_group_id applies only when service.http_forward_profile is \"http-proxy-v1\""
+                .into(),
+        ));
+    }
+    let id = Uuid::parse_str(value).map_err(|_| {
+        ProvisioningError::Records(
+            "service.client_group_id must be a non-nil canonical lowercase hyphenated UUID".into(),
+        )
+    })?;
+    if id.is_nil() || id.hyphenated().to_string() != value {
+        return Err(ProvisioningError::Records(
+            "service.client_group_id must be a non-nil canonical lowercase hyphenated UUID".into(),
+        ));
+    }
+    Ok(value.to_owned())
 }
 
 /// The catalog capabilities of the one provisioned service: everything the
@@ -384,6 +413,9 @@ pub(crate) fn service_capabilities(
         crate::ECHO_SERVICE_TYPE => {
             if service.http_forward_profile.is_some() {
                 return Err(refuse_field(service_type, "http_forward_profile"));
+            }
+            if service.client_group_id.is_some() {
+                return Err(refuse_field(service_type, "client_group_id"));
             }
             if service.fs_case_sensitivity.is_some() {
                 return Err(refuse_field(service_type, "fs_case_sensitivity"));
@@ -413,6 +445,11 @@ pub(crate) fn service_capabilities(
                      the relay serves mcp-2025-11-25, mcp-2026-07-28, acp-http-v1, computer-v1 or http-proxy-v1"
                 )));
             }
+            let client_group_id = service
+                .client_group_id
+                .as_deref()
+                .map(|value| validated_client_group_id(profile, value))
+                .transpose()?;
             if !served_profiles.iter().any(|served| served == profile) {
                 return Err(ProvisioningError::Records(format!(
                     "service.http_forward_profile {profile:?} is not served by this relay: \
@@ -422,10 +459,17 @@ pub(crate) fn service_capabilities(
             }
             capabilities[crate::http::forward::HTTP_FORWARD_PROFILE_CAPABILITY] =
                 serde_json::Value::String(profile.to_owned());
+            if let Some(client_group_id) = client_group_id {
+                capabilities[CLIENT_GROUP_ID_CAPABILITY] =
+                    serde_json::Value::String(client_group_id);
+            }
         }
         crate::FS_SERVICE_TYPE => {
             if service.http_forward_profile.is_some() {
                 return Err(refuse_field(service_type, "http_forward_profile"));
+            }
+            if service.client_group_id.is_some() {
+                return Err(refuse_field(service_type, "client_group_id"));
             }
             require_known_operations(service_type, FS_OPERATIONS, service_operations)?;
             let Some(case) = service.fs_case_sensitivity.as_deref() else {
@@ -1296,6 +1340,76 @@ mod tests {
             capabilities,
             serde_json::json!({"operations": ["echo:invoke"]})
         );
+    }
+
+    #[test]
+    fn proxy_group_capability_requires_a_canonical_non_nil_uuid() {
+        let dir = scratch();
+        let group = "6f1d7a3e-0b0c-4c1e-9f55-1a2b3c4d5e05";
+        let fields = format!(
+            "type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
+             http_forward_profile = \"http-proxy-v1\"\nclient_group_id = \"{group}\""
+        );
+        let (plan, _) = plan_with(
+            &dir.0,
+            Some(&format!("urn:agent-tunnel:device:{DEVICE}")),
+            &records_for(&fields, "[\"http:invoke\"]"),
+        );
+        let plan = plan.expect("proxy group plans");
+        assert_eq!(
+            plan.records.services[0].capabilities[CLIENT_GROUP_ID_CAPABILITY],
+            serde_json::Value::String(group.into())
+        );
+        assert!(
+            plan.summary()
+                .contains(&format!("{CLIENT_GROUP_ID_CAPABILITY}={group}"))
+        );
+
+        for invalid in [
+            "00000000-0000-0000-0000-000000000000".to_owned(),
+            group.to_ascii_uppercase(),
+            group.replace('-', ""),
+        ] {
+            let fields = format!(
+                "type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
+                 http_forward_profile = \"http-proxy-v1\"\nclient_group_id = \"{invalid}\""
+            );
+            let (plan, _) = plan_with(
+                &dir.0,
+                Some(&format!("urn:agent-tunnel:device:{DEVICE}")),
+                &records_for(&fields, "[\"http:invoke\"]"),
+            );
+            let error = plan.expect_err("invalid proxy group");
+            assert!(
+                error
+                    .to_string()
+                    .contains("canonical lowercase hyphenated UUID"),
+                "{invalid}: {error}"
+            );
+        }
+
+        let fields = format!(
+            "type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
+             http_forward_profile = \"mcp-2025-11-25\"\nclient_group_id = \"{group}\""
+        );
+        let (plan, _) = plan_with(
+            &dir.0,
+            Some(&format!("urn:agent-tunnel:device:{DEVICE}")),
+            &records_for(&fields, "[\"http:invoke\"]"),
+        );
+        let error = plan.expect_err("group on non-proxy profile");
+        assert!(error.to_string().contains("applies only"), "{error}");
+
+        let fields = format!(
+            "type = \"echo\"\noperations = [\"echo:invoke\"]\nclient_group_id = \"{group}\""
+        );
+        let (plan, _) = plan_with(
+            &dir.0,
+            Some(&format!("urn:agent-tunnel:device:{DEVICE}")),
+            &records_for(&fields, "[\"echo:invoke\"]"),
+        );
+        let error = plan.expect_err("group on echo");
+        assert!(error.to_string().contains("does not apply"), "{error}");
     }
 
     /// M6-C57: the dry run refuses every service the relay could not serve,

@@ -2010,15 +2010,22 @@ fn gateway_error(status: StatusCode, code: &'static str, execution: &'static str
 
 /// The public target shape accepted by one consumer router.  Normal
 /// `http-forward/1` routes carry the device and service in the path; the
-/// HTTP-only proxy profile carries both exact catalog identifiers in headers.
+/// HTTP-only proxy profile carries a service and either an exact device or an
+/// active-active client-group identifier in headers.
 enum PublicForwardTarget {
     ServicePath { device: String, service: String },
     HttpProxy,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HttpProxySelector {
+    Client(Uuid),
+    Group(Uuid),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct HttpProxyTarget {
-    device_id: Uuid,
+    selector: HttpProxySelector,
     service_id: Uuid,
     /// The origin-form path and query, preserved byte-for-byte from the
     /// consumer request target.
@@ -2048,6 +2055,7 @@ pub(crate) fn is_http_proxy_only(exports: &HttpForwardExports) -> bool {
 pub(crate) fn has_http_proxy_headers(headers: &http::HeaderMap) -> bool {
     [
         tunnel_http_forward::proxy::CLIENT_ID,
+        tunnel_http_forward::proxy::CLIENT_GROUP_ID,
         tunnel_http_forward::proxy::SERVICE_ID,
         // These names were never a supported relay target.  Keep them in the
         // proxy-header gate so an attempted override cannot accidentally make
@@ -2125,20 +2133,60 @@ fn parse_http_proxy_target(
     {
         return Err(HttpProxyTargetError::InvalidTarget);
     }
-    let client_id = singleton_proxy_header(headers, tunnel_http_forward::proxy::CLIENT_ID)?
-        .ok_or(HttpProxyTargetError::MissingHeader)?;
-    let device_id = parse_uuid(client_id).map_err(|()| HttpProxyTargetError::MalformedHeader)?;
     if headers.contains_key("x-destination-host") || headers.contains_key("x-destination-scheme") {
         return Err(HttpProxyTargetError::InvalidTarget);
     }
     let service_id = singleton_proxy_header(headers, tunnel_http_forward::proxy::SERVICE_ID)?
         .ok_or(HttpProxyTargetError::MissingHeader)?;
     let service_id = parse_uuid(service_id).map_err(|()| HttpProxyTargetError::MalformedHeader)?;
+    let client_id = singleton_proxy_header(headers, tunnel_http_forward::proxy::CLIENT_ID)?;
+    let client_group_id =
+        singleton_proxy_header(headers, tunnel_http_forward::proxy::CLIENT_GROUP_ID)?;
+    let selector = match (client_id, client_group_id) {
+        (Some(_), Some(_)) => return Err(HttpProxyTargetError::InvalidTarget),
+        (None, None) => return Err(HttpProxyTargetError::MissingHeader),
+        (Some(client_id), None) => HttpProxySelector::Client(
+            parse_uuid(client_id).map_err(|()| HttpProxyTargetError::MalformedHeader)?,
+        ),
+        (None, Some(client_group_id)) => {
+            let client_group_id =
+                parse_uuid(client_group_id).map_err(|()| HttpProxyTargetError::MalformedHeader)?;
+            if client_group_id.is_nil() {
+                return Err(HttpProxyTargetError::InvalidTarget);
+            }
+            HttpProxySelector::Group(client_group_id)
+        }
+    };
     Ok(HttpProxyTarget {
-        device_id,
+        selector,
         service_id,
         path_and_query: origin_path_and_query(version, uri)?,
     })
+}
+
+fn strip_proxy_selectors(headers: &mut http::HeaderMap) {
+    for name in [
+        tunnel_http_forward::proxy::CLIENT_ID,
+        tunnel_http_forward::proxy::CLIENT_GROUP_ID,
+        tunnel_http_forward::proxy::SERVICE_ID,
+    ] {
+        headers.remove(name);
+    }
+}
+
+pub(super) fn proxy_group_capability_matches(
+    capabilities: &serde_json::Value,
+    group_id: Uuid,
+) -> bool {
+    let expected_group_id = group_id.to_string();
+    capabilities
+        .get(crate::provisioning::CLIENT_GROUP_ID_CAPABILITY)
+        .and_then(serde_json::Value::as_str)
+        == Some(expected_group_id.as_str())
+        && capabilities
+            .get(HTTP_FORWARD_PROFILE_CAPABILITY)
+            .and_then(serde_json::Value::as_str)
+            == Some(tunnel_http_forward::proxy::PROFILE_ID)
 }
 
 /// The health-router middleware used by proxy-only mode.  A request without
@@ -2241,32 +2289,48 @@ async fn http_forward_route_inner(
         }
     };
     let bearer_token = forwarded_bearer_token(headers).to_owned();
-    let (device, service, proxy_path) = match target {
-        PublicForwardTarget::ServicePath { device, service } => (device, service, None),
+    let (device_id, service, proxy_path, group) = match target {
+        PublicForwardTarget::ServicePath { device, service } => {
+            let Ok(id) = parse_uuid(&device) else {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "NOT_FOUND",
+                    "not found",
+                    "not_dispatched",
+                );
+            };
+            (id, service, None, None)
+        }
         PublicForwardTarget::HttpProxy => {
-            let target = match parse_http_proxy_target(
+            let Ok(target) = parse_http_proxy_target(
                 request.method(),
                 request.version(),
                 request.uri(),
                 headers,
-            ) {
-                Ok(target) => target,
-                Err(_) => return proxy_target_error(),
+            ) else {
+                return proxy_target_error();
+            };
+            let (device_id, group) = match target.selector {
+                HttpProxySelector::Client(id) => (id, None),
+                HttpProxySelector::Group(group_id) => match super::client_group::select_device(
+                    &state,
+                    &validated.consumer,
+                    group_id,
+                    target.service_id,
+                )
+                .await
+                {
+                    Ok(id) => (id, Some(group_id)),
+                    Err(response) => return response,
+                },
             };
             (
-                target.device_id.to_string(),
+                device_id,
                 target.service_id.to_string(),
                 Some(target.path_and_query),
+                group,
             )
         }
-    };
-    let Ok(device_id) = parse_uuid(&device) else {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            "not found",
-            "not_dispatched",
-        );
     };
     let (service_id, mut grant, capabilities) = match service_and_grant_of_type(
         &state,
@@ -2280,6 +2344,14 @@ async fn http_forward_route_inner(
         Ok(value) => value,
         Err(response) => return response,
     };
+    if group.is_some_and(|id| !proxy_group_capability_matches(&capabilities, id)) {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "not found",
+            "not_dispatched",
+        );
+    }
     let now = Utc::now();
     if !grant.permissions.allows(crate::HTTP_FORWARD_OPERATION)
         || grant.valid_until <= now
@@ -2354,8 +2426,7 @@ async fn http_forward_route_inner(
     parts.uri = uri;
     strip_public_credentials(&mut parts.headers);
     if is_http_proxy {
-        parts.headers.remove(tunnel_http_forward::proxy::CLIENT_ID);
-        parts.headers.remove(tunnel_http_forward::proxy::SERVICE_ID);
+        strip_proxy_selectors(&mut parts.headers);
     }
     strip_default_client_headers(&mut parts.headers, &export.profile.request.headers);
     // M3-04: the device cannot see the authenticated principal, so the
@@ -4140,6 +4211,19 @@ mod tests {
         headers
     }
 
+    fn proxy_group_headers(group_id: Uuid, service_id: Uuid) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            tunnel_http_forward::proxy::CLIENT_GROUP_ID,
+            http::HeaderValue::from_str(&group_id.to_string()).unwrap(),
+        );
+        headers.insert(
+            tunnel_http_forward::proxy::SERVICE_ID,
+            http::HeaderValue::from_str(&service_id.to_string()).unwrap(),
+        );
+        headers
+    }
+
     #[test]
     fn http_proxy_target_requires_exact_ids_and_preserves_path_query() {
         let client_id = Uuid::from_u128(0x1111);
@@ -4151,9 +4235,24 @@ mod tests {
             &proxy_headers(client_id, service_id),
         )
         .expect("valid proxy target");
-        assert_eq!(target.device_id, client_id);
+        assert_eq!(target.selector, HttpProxySelector::Client(client_id));
         assert_eq!(target.service_id, service_id);
         assert_eq!(target.path_and_query, "/original/path?foo=bar&foo=baz");
+    }
+
+    #[test]
+    fn http_proxy_target_accepts_one_group_selector() {
+        let group_id = Uuid::from_u128(0x1111);
+        let service_id = Uuid::from_u128(0x2222);
+        let target = parse_http_proxy_target(
+            &http::Method::GET,
+            http::Version::HTTP_11,
+            &http::Uri::from_static("/original/path"),
+            &proxy_group_headers(group_id, service_id),
+        )
+        .expect("valid group proxy target");
+        assert_eq!(target.selector, HttpProxySelector::Group(group_id));
+        assert_eq!(target.service_id, service_id);
     }
 
     #[test]
@@ -4318,6 +4417,60 @@ mod tests {
     }
 
     #[test]
+    fn http_proxy_target_rejects_group_selector_conflicts_duplicates_and_nil() {
+        let client_id = Uuid::from_u128(0x1111);
+        let group_id = Uuid::from_u128(0x2222);
+        let service_id = Uuid::from_u128(0x3333);
+        let uri = http::Uri::from_static("/");
+
+        let mut both = proxy_headers(client_id, service_id);
+        both.insert(
+            tunnel_http_forward::proxy::CLIENT_GROUP_ID,
+            http::HeaderValue::from_str(&group_id.to_string()).unwrap(),
+        );
+        assert_eq!(
+            parse_http_proxy_target(&http::Method::GET, http::Version::HTTP_11, &uri, &both),
+            Err(HttpProxyTargetError::InvalidTarget)
+        );
+
+        let mut duplicate_group = proxy_group_headers(group_id, service_id);
+        duplicate_group.append(
+            tunnel_http_forward::proxy::CLIENT_GROUP_ID,
+            http::HeaderValue::from_str(&group_id.to_string()).unwrap(),
+        );
+        assert_eq!(
+            parse_http_proxy_target(
+                &http::Method::GET,
+                http::Version::HTTP_11,
+                &uri,
+                &duplicate_group,
+            ),
+            Err(HttpProxyTargetError::DuplicateHeader)
+        );
+
+        let mut malformed_group = proxy_group_headers(group_id, service_id);
+        malformed_group.insert(
+            tunnel_http_forward::proxy::CLIENT_GROUP_ID,
+            http::HeaderValue::from_static("not-a-uuid"),
+        );
+        assert_eq!(
+            parse_http_proxy_target(
+                &http::Method::GET,
+                http::Version::HTTP_11,
+                &uri,
+                &malformed_group,
+            ),
+            Err(HttpProxyTargetError::MalformedHeader)
+        );
+
+        let nil_group = proxy_group_headers(Uuid::nil(), service_id);
+        assert_eq!(
+            parse_http_proxy_target(&http::Method::GET, http::Version::HTTP_11, &uri, &nil_group,),
+            Err(HttpProxyTargetError::InvalidTarget)
+        );
+    }
+
+    #[test]
     fn http_proxy_mode_is_exactly_one_profile_and_headers_are_detected() {
         let proxy = HttpForwardExports::new()
             .with_profile(tunnel_http_forward::proxy::PROFILE_ID, export())
@@ -4340,10 +4493,53 @@ mod tests {
         assert!(has_http_proxy_headers(&proxy_headers(
             client_id, service_id
         )));
+        assert!(has_http_proxy_headers(&proxy_group_headers(
+            Uuid::from_u128(0x3333),
+            service_id,
+        )));
         assert!(!has_http_proxy_headers(&http::HeaderMap::new()));
         let mut old_override = http::HeaderMap::new();
         old_override.insert("x-destination-host", http::HeaderValue::from_static("host"));
         assert!(has_http_proxy_headers(&old_override));
+    }
+
+    #[test]
+    fn proxy_selectors_are_removed_before_normalization() {
+        let mut headers = proxy_headers(Uuid::from_u128(0x1111), Uuid::from_u128(0x2222));
+        headers.insert(
+            tunnel_http_forward::proxy::CLIENT_GROUP_ID,
+            http::HeaderValue::from_static("33333333-3333-4333-8333-333333333333"),
+        );
+        strip_proxy_selectors(&mut headers);
+        assert!(!headers.contains_key(tunnel_http_forward::proxy::CLIENT_ID));
+        assert!(!headers.contains_key(tunnel_http_forward::proxy::CLIENT_GROUP_ID));
+        assert!(!headers.contains_key(tunnel_http_forward::proxy::SERVICE_ID));
+    }
+
+    #[test]
+    fn group_selector_requires_matching_group_and_proxy_profile_capabilities() {
+        let group_id = Uuid::from_u128(0x1111);
+        let capabilities = serde_json::json!({
+            "client_group_id": group_id.to_string(),
+            "http_forward_profile": tunnel_http_forward::proxy::PROFILE_ID,
+        });
+        assert!(proxy_group_capability_matches(&capabilities, group_id));
+
+        let wrong_group = serde_json::json!({
+            "client_group_id": Uuid::from_u128(0x2222).to_string(),
+            "http_forward_profile": tunnel_http_forward::proxy::PROFILE_ID,
+        });
+        assert!(!proxy_group_capability_matches(&wrong_group, group_id));
+
+        let wrong_profile = serde_json::json!({
+            "client_group_id": group_id.to_string(),
+            "http_forward_profile": "mcp-2026-07-28",
+        });
+        assert!(!proxy_group_capability_matches(&wrong_profile, group_id));
+        assert!(!proxy_group_capability_matches(
+            &serde_json::json!({}),
+            group_id
+        ));
     }
 
     #[test]

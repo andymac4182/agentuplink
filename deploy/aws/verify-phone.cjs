@@ -12,13 +12,17 @@ const {chromium} = (() => { try { return require('playwright'); } catch { return
 const {createTester, pages} = require('./phone-server.cjs');
 
 const domain = 'demo.example.test';
-const targets = ['Hosted client', 'Local client'].map((name, i) => ({
-  name, device: i + '0000000-0000-4000-8000-000000000001',
-  service: i + '0000000-0000-4000-8000-000000000002',
-}));
+const service = '88888888-8888-4888-8888-888888888888';
+const targets = [
+  {name: 'Hosted group', group: '77777777-7777-4777-8777-777777777777', service},
+  {name: 'Hosted A', device: '33333333-3333-4333-8333-333333333333', service},
+  {name: 'Hosted B', device: '44444444-4444-4444-8444-444444444444', service},
+  {name: 'Local client', device: '55555555-5555-4555-8555-555555555555',
+    service: '99999999-9999-4999-8999-999999999999'},
+];
 let now = Date.now();
 const dispatch = async (_domain, _token, t, route) => ({
-  status: 200, elapsed_ms: 20, body: JSON.stringify({name: t.name, route, text: '<strong>text only</strong>'}),
+  status: 200, elapsed_ms: 20, body: JSON.stringify({name: t.name, route, client: 'demo-a', text: '<strong>text only</strong>'}),
 });
 const app = createTester({domain, targets, assets: pages(path.join(__dirname, 'phone')), dispatch, now: () => now});
 
@@ -60,11 +64,12 @@ async function verify(browser, base, width, height, colorScheme) {
   await el('run-button').waitFor();
   await fits('ready', 'run-button');
   assert.equal(await el('pair-code').textContent(), '');
-  for (const [index, route] of [[0, '/status?detail=1'], [1, '/status'], [0, '/']]) {
+  for (const [index, route] of [[0, '/status?detail=1'], [1, '/status'], [2, '/'], [3, '/status'], [0, '/']]) {
     await el('client-select').selectOption(String(index));
     await el('path-select').selectOption(route);
     assert(await el('response-panel').isHidden());
-    assert.equal(await el('client-id-value').textContent(), targets[index].device);
+    assert.equal(await el('client-id-value').textContent(), targets[index].device || targets[index].group);
+    assert.equal(await el('selector-label').textContent(), index === 0 ? 'X-Client-Group-ID' : 'X-Client-ID');
     assert.equal(await el('service-id-value').textContent(), targets[index].service);
     await el('run-button').click();
     await el('response-body').waitFor();
@@ -72,6 +77,7 @@ async function verify(browser, base, width, height, colorScheme) {
     const response = JSON.parse(await el('response-body').textContent());
     assert.equal(response.name, targets[index].name);
     assert.equal(response.route, route);
+    assert.equal(await el('response-client').textContent(), 'Answered by demo-a');
     assert.equal(await el('response-body').locator('strong').count(), 0);
   }
   await page.locator('summary').click();
@@ -89,7 +95,7 @@ async function verify(browser, base, width, height, colorScheme) {
   assert.equal((await (await context.request.get(base + '/api/session')).json()).state, 'signed_out');
   assert.deepEqual(errors, []);
   await context.close();
-  console.log('PASS ' + width + 'px ' + colorScheme + ' pairing, both clients, paths, cleanup and layout');
+  console.log('PASS ' + width + 'px ' + colorScheme + ' pairing, group and three clients, paths, cleanup and layout');
 }
 
 (async () => {
