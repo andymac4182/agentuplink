@@ -49,6 +49,7 @@ The deployment they are built for:
 - Both addons use Node-API version 8, so one binary serves every Node and Electron version that provides it; nothing is rebuilt for Electron.
 - `package.json` declares `"engines": { "node": ">=20" }`.
 - CI checks native installation and loading on Node 20 and 24. The installed samples run with Electron 45.7.0 and Node 24 on Linux and macOS, plus Node 26 on Linux. Windows runs the client sample on Node 24. Use Node 24 or later for the separate filesystem SDK.
+- The native addon generates and uses ML-DSA-65 keys through AWS-LC. Node 20 can load that addon even though its own `node:crypto` cannot parse the generated key. Pass the PEM directly to the addon and protect it in the trusted process. See the [verification procedure](npm-publishing.md#what-the-workflow-builds-and-what-is-not-covered).
 
 ### Versioning
 
@@ -129,7 +130,7 @@ The relay needs seven things from outside your server. The project ships command
 
 **Linux arm64 (Graviton, Ampere, arm containers).** The relay addon has a `linux-arm64` prebuild, and the release workflow now builds the same four executables for `aarch64-unknown-linux-gnu`, checks the unpacked archive on an arm64 runner with the checks the x86-64 Linux archive gets, attests it and publishes it beside the others (task row E1-77). Three things to know:
 
-- **Releases cut before that change have no Linux arm64 archive**, and at the time this was written no release containing one had been published. Look for the `aarch64-unknown-linux-gnu` asset on the release you are using; if it is not there, use a later release or build from source as below.
+- Look for the `aarch64-unknown-linux-gnu` asset on your selected release. If the archive is missing from an older release, choose a newer release or build from source.
 - It is an *additional* asset, not one of the advertised targets: the downloads page shows a release whether or not it has this archive, and lists the arm64 download only when the release carries it.
 - **Its glibc requirement is the Linux x86-64 archive's, not the addon's.** Both Linux archives are built on Ubuntu 24.04 (glibc 2.39) and promise only that baseline (the archive's `README.txt` says so); the addons are built against glibc 2.28. On an older distribution that can load the addon (RHEL 8 or 9, Amazon Linux 2023, Debian 12) the published executables may not start. Run them on a host or container at the Ubuntu 24.04 baseline (provisioning does not have to happen on the machine that runs the relay), or build them from source on the system you have.
 
@@ -144,10 +145,10 @@ The archives are development builds: the macOS executables are not code-signed o
 | # | Prerequisite | What it is | Produced with | Detail |
 |---|---|---|---|---|
 | 1 | Redis over TLS | One Redis primary that every instance and the authority reach with a `rediss://` URL. It is the only shared store: the catalog (tenants, users, devices, services, grants) and the short-lived coordination records. | Your Redis. Durability settings the design asks for: `appendonly yes`, `appendfsync always`, `no-appendfsync-on-rewrite no`, `maxmemory-policy noeviction`. | [redis-tls.md](redis-tls.md), [operator.md section 2.4](operator.md#24-redis-credentials), [cluster.md](cluster.md#redis-durability-backup-and-recovery) |
-| 2 | Device certificate authority | The CA that signs device certificates. The relay verifies every key proof against its public certificate. | Your issuer. Each device certificate must be X.509 v3 with client-authentication usage and the URI SAN `urn:agent-tunnel:device:<device UUID>`. | [operator.md section 2.1](operator.md#21-device-credentials) |
-| 3 | Relay peer certificates | One certificate and key per instance for the private peer listener, plus the CA they chain to. | Your issuer. This repository's own fixtures issue them with the URI SAN `urn:agent-tunnel:peer:<node_id>`, a DNS or IP SAN matching the instance's `server_name` in the authority inventory, and both server and client authentication usage. | [cluster.md](cluster.md#relay-trust-bootstrap-and-redis-key-distribution) |
-| 4 | Membership authority | A separate process, `tunnel-authority serve`, on a separate host. It signs each relay's membership record into Redis every 20 s and answers each starting relay with a signed checkpoint over HTTPS with mutual TLS. | `tunnel-authority generate-key --purpose membership`, `initialize-membership`, `check-config`, `serve` | [authority.md](authority.md) |
-| 5 | Consumer token key | An RSA key pair owned by your server. Your server signs a short-lived token for each tunnel request; the relay verifies it with the public half, read from a JWKS file. | `openssl genrsa` or Node's `crypto.generateKeyPair`; the JWKS file is the public key as JSON (section 3.6). | Section 3.6 |
+| 2 | Device certificate authority | An ML-DSA-65 CA that signs each exit node’s ML-DSA-65 certificate. The relay verifies every key proof against the approved device chain. | Your issuer. Each device certificate must be X.509 v3 with client-authentication usage and the URI SAN `urn:agent-tunnel:device:<device UUID>`. | [operator.md section 2.1](operator.md#21-device-credentials) |
+| 3 | Relay peer certificates | One ML-DSA-65 certificate and key per instance for private HTTP/3, plus the ML-DSA-65 CA they chain to. | Your issuer. This repository's own fixtures issue them with the URI SAN `urn:agent-tunnel:peer:<node_id>`, a DNS or IP SAN matching the instance's `server_name` in the authority inventory, and both server and client authentication usage. | [cluster.md](cluster.md#relay-trust-bootstrap-and-redis-key-distribution) |
+| 4 | Membership authority | A separate process, `tunnel-authority serve`, on a separate host. It signs each relay's membership record into Redis every 20 s and answers each starting relay with a signed checkpoint over HTTPS with hybrid TLS 1.3 and ML-DSA-65 mutual authentication. | `tunnel-authority generate-key --purpose membership`, `initialize-membership`, `check-config`, `serve` | [authority.md](authority.md) |
+| 5 | Consumer token key | An RSA key pair owned by your server. Your server signs a short-lived token for each tunnel request; the relay verifies it against the configured local or HTTPS JWKS. | `openssl genrsa` or Node's `crypto.generateKeyPair`; the JWKS file is the public key as JSON (section 3.6). | Section 3.6 |
 | 6 | Catalog records | The tenant, users, devices, services and grants the relay authorizes against, in Redis. | `tunnel-relay activate-first-incarnation`, `provision-catalog`, then `add-user`, `add-device`, `add-service`, `set-grant` | [operator.md sections 2.3 and 2.5](operator.md#23-tenant-scoped-authorization-and-the-first-incarnation) |
 | 7 | Local relay state | One small file per instance that records the highest membership version the instance has accepted. It must survive restarts and must never be reset or restored from an older copy. | `tunnel-relay initialize --config relay.toml` | [operator.md section 3.3](operator.md#33-a-cluster) |
 
@@ -192,7 +193,7 @@ openssl x509 -in relay-a-peer.pem -noout -pubkey \
 # --- Consumer tokens (section 3.6) -------------------------------------------
 oidc_issuer = "https://app.example.com/"         # required. Must equal the token's `iss` exactly.
 oidc_audience = ["agentuplink"]                  # required, at least one. The token's `aud` must be one of them.
-oidc_jwks_path = "/etc/agentuplink/jwks.json"    # required. RSA public keys, read once at start.
+oidc_jwks_path = "/etc/agentuplink/jwks.json"    # local RSA keys read at startup, or use 1–8 HTTPS URLs
 
 # --- Redis (the only shared store) --------------------------------------------
 redis_url = "rediss://redis.internal:6379/0"   # required. Only rediss:// is accepted. Credentials: see redis-tls.md.
@@ -451,7 +452,7 @@ contract](filesystem-api.md) and the [Node example](../examples/node-server/READ
 
 What the relay checks, read from its verifier (`crates/tunnel-catalog/src/oidc.rs`) and JWKS loader:
 
-- The header must carry a `kid` that names a key in the JWKS file, and `alg` `RS256`. The JWKS file accepts RSA keys only (`"kty": "RSA"`, `alg` absent or `RS256`), modulus 2048 to 4096 bits:
+- The header must carry a `kid` that names a key in the active JWKS, and `alg` `RS256`. The local JWKS file accepts RSA keys only (`"kty": "RSA"`, `alg` absent or `RS256`), modulus 2048 to 4096 bits:
 
   ```json
   { "keys": [ { "kid": "app-1", "kty": "RSA", "alg": "RS256", "n": "<base64url modulus>", "e": "AQAB" } ] }
@@ -460,7 +461,8 @@ What the relay checks, read from its verifier (`crates/tunnel-catalog/src/oidc.r
   Node prints it: `crypto.createPublicKey(pem).export({ format: 'jwk' })` gives `n` and `e`.
 - Required claims: `iss` (equal to `oidc_issuer`), `aud` (one of `oidc_audience`), `sub`, `exp`. `exp` is strict: a token is refused at the instant it expires. `nbf`, if present, is honoured with 60 s of leeway. `scope` is a space-separated list; a route refuses a token without its operation's scope (`403`).
 - **No other claim is read.** The user is found in the catalog by (`iss`, `sub`); the tenant comes from that record, not from the token. A `tenant_id` or `iat` claim is harmless and ignored.
-- The JWKS file is read once, at start. To rotate the signing key, add the new public key to the file under a new `kid`, restart every instance, then switch the signer.
+- The local JWKS file is read once at startup. To rotate it, add the new key under a new `kid`, restart every instance, then switch the signer.
+- For remote rotation, `oidc_jwks_path` also accepts one HTTPS URL or an array of up to eight distinct HTTPS URLs for the configured issuer. The relay fetches the complete set at startup, refreshes every five minutes and keeps the last complete set for up to 15 minutes if refresh fails. Publish both keys until all instances have refreshed and the old tokens have expired. See [the operator guide](operator.md).
 - The default consumer lifetime is at most 60 seconds. Treat that as a bounded admission and operation window, not as permission for an indefinite stream: the relay enforces expiry on active consumer streams, filesystem (9P) sessions and forwarded HTTP. Define the maximum operation time within your host session's authority and reauthenticate explicitly before expiry, minting a fresh token and reopening the request or socket. Do not silently extend an existing token or replay a mutation after a disconnect; keep revocation effective and reconcile an application operation ID (or surface an unknown outcome) before retrying.
 - Retry only an operation whose explicit outcome is safe to retry, and honour `Retry-After` on a refusal. A lost response is not proof that a write was not dispatched.
 
@@ -829,8 +831,8 @@ device_canary = "my-device"
 
 A device needs its private key, its certificate chain and the CA bundle for the load balancer. **The only trust roots used to verify the relay are the ones in `serverCaPem`.** Include the relevant root even when a public CA signed the load balancer certificate. The device CA and the load balancer CA may be different. Your application authenticates the device owner and obtains certificates from an external issuer.
 
-1. **Generate a key and certificate signing request (CSR) on the device.** In a trusted utility process use `const { privateKeyPem, csrPem } = require('@agentuplink/client-napi').createDeviceCsr(deviceId)`. The addon returns both strings in memory. Send only `csrPem` to your issuer. Store the pending key under a new entry in the OS credential store and keep the current pair available until the new connection succeeds. The separate Unix CLI uses `tunnel-exit-node credentials create --config client.toml --csr-out device.csr` for first enrolment.
-2. **Sign the CSR with your device CA.** The certificate must be X.509 v3 and carry `extendedKeyUsage = clientAuth` and `subjectAltName = URI:urn:agent-tunnel:device:<device UUID>`. [operator.md section 2.1](operator.md#21-device-credentials) shows a complete `openssl` rehearsal.
+1. **Generate a key and certificate signing request (CSR) on the device.** In a trusted utility process use `const { privateKeyPem, csrPem } = require('@agentuplink/client-napi').createDeviceCsr(deviceId)`. The addon returns a new ML-DSA-65 key and CSR in memory. Send only `csrPem` to your issuer. Store the pending key under a new entry in the OS credential store and keep the current pair available until the new connection succeeds. The separate Unix CLI uses `tunnel-exit-node credentials create --config client.toml --csr-out device.csr` for first enrolment.
+2. **Sign the CSR with your ML-DSA-65 device CA.** The certificate must be X.509 v3 and carry `extendedKeyUsage = clientAuth` and `subjectAltName = URI:urn:agent-tunnel:device:<device UUID>`. [operator.md section 2.1](operator.md#21-device-credentials) shows a complete `openssl` rehearsal.
 3. **Register the device in the catalog** so the relay will admit it, from a host that has the relay configuration:
 
    ```sh
@@ -863,7 +865,7 @@ To remove a device: `tunnel-relay revoke-device --config relay.toml --tenant <te
 
    This is a trusted operator call on the existing `EmbeddedRelay` instance. Never mount the method directly as a public endpoint. It uses that instance's startup CA and Redis namespace. One atomic catalog change registers the new key and shortens the previous credential's lifetime. It preserves the device's service IDs and grants. The receipt contains `credentialId`, `spkiSha256`, `expiresAt` and `overlapUntil`. Keep the new ID for the next renewal.
 
-3. Deliver the public certificate to the device. In Electron's main process, use the [sample controller](../examples/electron-app/client-host.js) to call `await host.replaceCredentials({ profileToml, certificatePem, privateKeyPem, serverCaPem })`. Keep `profileToml` identical to the running profile. To change profiles, stop the host and start the new configuration explicitly. Stop submitting work first. The old worker drains and exits before the next starts. Wait for a **new `ready` event** before marking the new pair current. The returned promise covers worker startup, and relay admission happens afterwards. Retire the old material when the transition is confirmed. `reconnectNow()` only shortens backoff for the current pair.
+3. Deliver the public certificate to the device. In Electron's main process, use the [sample controller](../examples/electron-app/client-host.js) to call `await host.replaceCredentials({ profileToml, certificatePem, privateKeyPem, serverCaPem })`. Keep `profileToml` identical to the running profile. To change profiles, stop the host and start the new configuration explicitly. Stop submitting work first. The running utility process uses `client.preflightCredentials` to check the candidate in memory. A failed or timed-out check leaves the active worker intact. On success the old worker drains and exits before the next starts. Wait for a **new `ready` event** before marking the new pair current. The returned promise covers worker startup, and relay admission happens afterwards. Retire the old material when the transition is confirmed. `reconnectNow()` only shortens backoff for the current pair.
 4. In TypeScript, narrow a caught error with `EmbeddedRelay.isDeviceCredentialError(error)`. On `CREDENTIAL_OUTCOME_UNKNOWN` or a host crash, use the saved update with `await relay.isDeviceCredentialActive(update)`. A `true` result confirms the current tenant, owner, device, ID and key. A negative result means that combination is not currently active. A rejected lookup gives no answer. Resolve the registration with the operator before another write. Never replay a write or a user operation whose outcome is unknown. A `CREDENTIAL_CONFLICT` can mean stale ownership, an unusable predecessor, a duplicate key or an overlap already in progress.
 
 Treat the overlap as a delivery window. New registrations with the old key fail at the catalog deadline. A live session closes when the owner next checks its credential. The normal maintenance interval is 500 ms, with at most 64 sessions checked per tick. Stop the old worker deliberately before the deadline. A certificate change cannot undo an operation already admitted.
@@ -1056,7 +1058,7 @@ What the relay trusts, and nothing else:
 |---|---|
 | The device CA (`device_tls_client_ca`) | Which keys are devices. Every device socket carries a key proof: a signature over a relay-chosen nonce, the relay host name from configuration, the socket role, the protocol major and the attachment ticket. |
 | The catalog in Redis | Which device, user, service and grant exist and are not revoked. Looked up on every connection and request; nothing is cached across them. |
-| The JWKS file (`oidc_jwks_path`) | Which key may sign consumer tokens. **Whoever holds the private half can act as any user in the catalog.** |
+| The local file or HTTPS JWKS sources (`oidc_jwks_path`) | Which key may sign consumer tokens. **Whoever holds the private half can act as any user in the catalog.** |
 | The membership signer's public key and the peer CA | Which processes are relays of this deployment. Redis only distributes signed records; a key that merely appears in Redis is not trusted. |
 | Its own configuration | The public host names (`relay_hostnames`) and the prefix. Never the `Host` header, never a forwarded certificate header. |
 

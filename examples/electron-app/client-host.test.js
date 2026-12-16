@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
 const test = require('node:test')
 
-const { ClientHost, MAX_TIMER_MS, preflightCredentials } = require('./client-host')
+const { ClientHost, MAX_TIMER_MS } = require('./client-host')
 const { sanitizeEvent, sanitizeStatus } = require('./client-diagnostics')
 
 class FakeWorker extends EventEmitter {
@@ -476,15 +476,77 @@ test('closed, failed, and forced-drain hosts reject replacement', async () => {
   assert.equal(forcedFactory.workers.length, 1)
 })
 
-test('real preflight rejects malformed credentials without exposing details', () => {
-  assert.throws(
-    () => preflightCredentials({
-      certificatePem: 'certificate-marker',
-      privateKeyPem: 'private-key-marker',
-      serverCaPem: 'ca-marker',
-    }),
-    (error) => error.code === 'CERTIFICATE_INVALID' && !error.message.includes('marker'),
-  )
+async function startNativeHost(overrides = {}) {
+  const factory = new FakeFactory()
+  const host = new ClientHost({ workerFactory: factory, workerPath: '/fake/tunnel-worker.js', ...overrides })
+  const ready = host.start(options('first'))
+  const worker = factory.workers[0]
+  worker.emit('spawn')
+  await ready
+  return { factory, host, worker }
+}
+
+test('only the active worker can approve the matching immutable replacement', async () => {
+  const { factory, host, worker } = await startNativeHost()
+  await host.refreshStatus()
+  const rejected = host.replaceCredentials(options('bad', 'first'))
+  await tick()
+  const { requestId } = worker.messages.at(-1)
+  assert.equal(worker.messages.at(-1).type, 'preflight')
+  worker.emit('message', { type: 'preflight', requestId, ok: false, code: 'CERTIFICATE_INVALID', message: 'private-marker' })
+  await assert.rejects(rejected, (e) => e.code === 'CERTIFICATE_INVALID' && !e.message.includes('marker'))
+  assert.equal(host.status().sessionId, 'session-1')
+  assert.equal(host.state, 'running')
+  const next = options('next', 'first')
+  const replacing = host.replaceCredentials(next)
+  next.privateKeyPem = 'mutated'
+  await tick()
+  const check = worker.messages.at(-1)
+  assert.notEqual(check.requestId, requestId)
+  assert.deepEqual(check.options, options('next', 'first'))
+  worker.emit('message', { type: 'preflight', requestId, ok: true })
+  await tick()
+  assert.equal(factory.workers.length, 1)
+  assert.equal(worker.messages.some(({ type }) => type === 'stop'), false)
+  worker.emit('message', { type: 'preflight', requestId: check.requestId, ok: true })
+  await tick()
+  assert.equal(worker.messages.at(-1).type, 'stop')
+  factory.workers[1].emit('spawn')
+  await replacing
+  assert.deepEqual(factory.workers[1].messages[0], { type: 'start', options: options('next', 'first') })
+  await host.close()
+})
+
+test('a stalled worker cannot accumulate new key checks or authorize a late replacement', async () => {
+  const { host, worker } = await startNativeHost({ statusTimeoutMs: 5 })
+  await assert.rejects(host.replaceCredentials(options('timeout', 'first')), { code: 'CREDENTIAL_PREFLIGHT_FAILED' })
+  await assert.rejects(host.replaceCredentials(options('new', 'first')), { code: 'REPLACEMENT_BUSY' })
+  assert.equal(worker.messages.filter((m) => m.type === 'preflight').length, 1)
+  worker.emit('message', { type: 'preflight', requestId: worker.messages.at(-1).requestId, ok: true })
+  assert.equal(host.state, 'running')
+  assert.equal(worker.messages.some((m) => m.type === 'stop'), false)
+  worker.postMessage = () => { throw new Error('private-marker') }
+  await assert.rejects(host.replaceCredentials(options('third', 'first')), { code: 'IPC_UNAVAILABLE' })
+  assert.equal(host.hasWorker, true)
+  delete worker.postMessage
+  await host.close()
+})
+
+test('shutdown or loss of the worker cancels an outstanding native check', async () => {
+  for (const why of ['close', 'stop', 'exit', 'error']) {
+    const { host, worker, factory } = await startNativeHost()
+    const replacing = host.replaceCredentials(options('next', 'first'))
+    await tick()
+    const { requestId } = worker.messages.at(-1)
+    const rejected = assert.rejects(replacing, { code: why === 'close' ? 'HOST_CLOSED' : 'REPLACEMENT_UNAVAILABLE' })
+    if (why === 'exit') worker.emit('exit', 1, null)
+    else if (why === 'error') worker.emit('error', new Error('private-marker'))
+    else await host[why]()
+    worker.emit('message', { type: 'preflight', requestId, ok: true })
+    await rejected
+    assert.equal(factory.workers.length, 1)
+    assert.equal(host.hasWorker, false)
+  }
 })
 
 test('worker failures expose only stable codes', async () => {

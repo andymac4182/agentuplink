@@ -24,7 +24,7 @@ use std::{
         Arc,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use napi::{
@@ -36,8 +36,8 @@ use napi_derive::napi;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tunnel_exit_node::{
-    ClientError, ConnectConfig,
-    credentials::{CredentialError, PinnedCredentials},
+    ClientError, ConnectConfig, DeviceAuth, certificate_validity,
+    credentials::{self, CredentialError, PinnedCredentials},
     supervisor::{
         self, Cause, Event, Observer, OfflineStop, ReconnectNow, Resilience, StopChannel,
         StopHandle, SupervisorError, SupervisorIpcMode, SupervisorOptions,
@@ -393,23 +393,44 @@ pub fn create_device_csr(device_id: String) -> Result<DeviceCsr, CauseCode> {
     })
 }
 
+// Both paths pin the exact input, regardless of any paths in the profile.
+fn pinned_config(
+    profile: &str,
+    certificate: &str,
+    private_key: String,
+    server_ca: &str,
+) -> std::result::Result<ConnectConfig, ClientError> {
+    let mut config = ConnectConfig::parse(profile)?;
+    config.credentials.pinned = Some(
+        // The key's buffer is handed over, not copied: it becomes the
+        // pinned copy, which is wiped when the client is done with it.
+        PinnedCredentials::from_pem_owning_key(
+            certificate.as_bytes(),
+            private_key.into_bytes(),
+            server_ca.as_bytes(),
+        )
+        .map_err(ClientError::Credential)?,
+    );
+    Ok(config)
+}
+
+// Keep diagnostics stable and independent of parser text or credential input.
+fn preflight_error(code: &'static str) -> Error<CauseCode> {
+    Error::new(CauseCode(code), code)
+}
+
 /// Start the supervised client.  `onEvent(error, json)` receives one JSON
 /// document per supervisor event; the client keeps running, reconnecting as
 /// its profile says, until `stop()` or a terminal cause.
 #[napi]
 pub fn start_client(options: ClientOptions, on_event: EventCallback) -> Result<Client, CauseCode> {
-    let mut config = ConnectConfig::parse(&options.profile_toml)
-        .map_err(|error| refused(ClientError::Config(error)))?;
-    config.credentials.pinned = Some(
-        // The key's buffer is handed over, not copied: it becomes the
-        // pinned copy, which is wiped when the client is done with it.
-        PinnedCredentials::from_pem_owning_key(
-            options.certificate_pem.as_bytes(),
-            options.private_key_pem.into_bytes(),
-            options.server_ca_pem.as_bytes(),
-        )
-        .map_err(|error| refused(ClientError::Credential(error)))?,
-    );
+    let config = pinned_config(
+        &options.profile_toml,
+        &options.certificate_pem,
+        options.private_key_pem,
+        &options.server_ca_pem,
+    )
+    .map_err(refused)?;
     let (stop, mut stops) = StopChannel::new();
     let reconnect_now = ReconnectNow::default();
     let (ended, outcome) = watch::channel(None);
@@ -481,6 +502,82 @@ pub fn start_client(options: ClientOptions, on_event: EventCallback) -> Result<C
 
 #[napi]
 impl Client {
+    /// Validate an in-memory replacement before the host drains this client.
+    /// Only a real connection can establish relay trust and enrollment.
+    #[napi]
+    pub fn preflight_credentials(&self, options: ClientOptions) -> Result<(), CauseCode> {
+        let ca = options.server_ca_pem.as_bytes();
+        let config = pinned_config(
+            &options.profile_toml,
+            &options.certificate_pem,
+            options.private_key_pem,
+            &options.server_ca_pem,
+        )
+        .map_err(|error| {
+            preflight_error(match error {
+                ClientError::Config(_) => "INVALID_CONFIG",
+                ClientError::Credential(CredentialError::KeyMismatch(_)) => {
+                    "CERTIFICATE_KEY_MISMATCH"
+                }
+                // Only disambiguate a PEM failure after the library's size checks.
+                ClientError::Credential(CredentialError::InvalidPem(_))
+                    if tunnel_identity::require_root_certificates(ca).is_err() =>
+                {
+                    "SERVER_CA_INVALID"
+                }
+                ClientError::Credential(_) => "CERTIFICATE_INVALID",
+                _ => "CREDENTIAL_PREFLIGHT_FAILED",
+            })
+        })?;
+        let invalid = || preflight_error("CERTIFICATE_INVALID");
+        let chain = config
+            .credentials
+            .pinned
+            .as_ref()
+            .ok_or_else(invalid)?
+            .certificate_chain()
+            .map_err(|_| invalid())?;
+        credentials::verify_device_role(chain.first().ok_or_else(invalid)?, &config.device_id)
+            .map_err(|_| invalid())?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .ok_or_else(|| preflight_error("CREDENTIAL_PREFLIGHT_FAILED"))?;
+        for certificate in &chain {
+            let (before, after) = certificate_validity::validity(certificate.as_ref())
+                .filter(|(start, end)| start < end)
+                .ok_or_else(invalid)?;
+            if now < before {
+                return Err(preflight_error("CERTIFICATE_NOT_YET_VALID"));
+            }
+            if now >= after {
+                return Err(preflight_error("CERTIFICATE_EXPIRED"));
+            }
+        }
+        // Use the runtime's own policy for direct mTLS, the explicit
+        // CloudFront exception and the embedded key-proof transport.
+        let auth = config.connection.device_auth;
+        match auth {
+            DeviceAuth::Mtls => credentials::load_client_config_for_profile(&config),
+            DeviceAuth::KeyProof => credentials::load_key_proof_client_config_for_profile(&config),
+        }
+        .map(|_| ())
+        .map_err(|_| {
+            let roots = if auth == DeviceAuth::Mtls && !config.is_cloudfront_compatibility_profile()
+            {
+                tunnel_identity::require_ml_dsa_65_root_certificates(ca)
+            } else {
+                tunnel_identity::require_root_certificates(ca)
+            };
+            if roots.is_err() {
+                preflight_error("SERVER_CA_INVALID")
+            } else {
+                invalid()
+            }
+        })
+    }
+
     /// Ask the client to stop in order.  Idempotent: only the first call
     /// asks, so two callers reacting to the same quit are one ordered stop.
     #[napi]

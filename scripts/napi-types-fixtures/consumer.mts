@@ -15,6 +15,7 @@ const eventHandler = (event: ClientEvent): void => {
 }
 
 const client: Client = startClient(options, eventHandler)
+client.preflightCredentials(options)
 const relay: Promise<EmbeddedRelay> = EmbeddedRelay.start('relay.toml')
 const csr: DeviceCsr = createDeviceCsr('11111111-1111-4111-8111-111111111111')
 

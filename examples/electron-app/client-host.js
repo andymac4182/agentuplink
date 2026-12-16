@@ -1,9 +1,7 @@
 'use strict'
 
 const { EventEmitter } = require('node:events')
-const crypto = require('node:crypto')
 const path = require('node:path')
-const tls = require('node:tls')
 
 const { errorCode, sanitizeEvent, sanitizeStatus, safeCode } = require('./client-diagnostics')
 
@@ -61,7 +59,7 @@ class ClientHost extends EventEmitter {
     this.setTimeout = setTimeoutFn
     this.clearTimeout = clearTimeoutFn
     this.logger = typeof logger === 'function' ? logger : noop
-    this.credentialPreflight = typeof credentialPreflight === 'function' ? credentialPreflight : preflightCredentials
+    this.credentialPreflight = typeof credentialPreflight === 'function' ? credentialPreflight : null
     this.nowFn = typeof nowFn === 'function' ? nowFn : Date.now
 
     this.worker = null
@@ -136,8 +134,9 @@ class ClientHost extends EventEmitter {
     this.replacementCancelled = false
     this.state = 'replacing'
     const operation = Promise.resolve()
-      .then(() => this.#runCredentialPreflight(replacementOptions))
+      .then(() => this.#runCredentialPreflight(current, replacementOptions))
       .then(() => {
+        this.#requireActiveWorker(current)
         // Once the new credentials are known to be usable, the old snapshot
         // is no longer a truthful view of the generation being installed.
         this.lastStatus = null
@@ -197,6 +196,7 @@ class ClientHost extends EventEmitter {
     // generation's promise callbacks run. Each worker owns its own stop.
     if (record.stopPromise) return record.stopPromise
     record.stopRequested = true
+    this.#finishPreflight(record, this.closed ? 'HOST_CLOSED' : 'REPLACEMENT_UNAVAILABLE')
     record.stopReason = safeReason(reason)
     record.replacementDrain = replacementDrain === true
     record.startOptions = null
@@ -287,7 +287,15 @@ class ClientHost extends EventEmitter {
     return this.#requestStop(options, true)
   }
 
-  #runCredentialPreflight(options) {
+  #requireActiveWorker(record) {
+    if (this.closed) throw safeError('HOST_CLOSED')
+    if (this.replacementCancelled || this.failed || record !== this.workerRecord ||
+        record.stopRequested || record.exited || record.ended) throw safeError('REPLACEMENT_UNAVAILABLE')
+  }
+
+  #runCredentialPreflight(record, options) {
+    this.#requireActiveWorker(record)
+    if (!this.credentialPreflight) return this.#checkInWorker(record, options)
     let result
     try {
       result = this.credentialPreflight(options, { now: this.nowFn() })
@@ -305,6 +313,37 @@ class ClientHost extends EventEmitter {
         throw preflightError(error)
       },
     )
+  }
+
+  #checkInWorker(record, options) {
+    if (record.preflight) throw safeError('REPLACEMENT_BUSY')
+    const requestId = ++record.nextPreflightId
+    return new Promise((resolve, reject) => {
+      const timer = this.setTimeout(() => {
+        if (record.preflight?.requestId !== requestId) return
+        // Leave just the identifier until the worker replies or exits. A
+        // stalled worker must not accumulate queued credential messages.
+        record.preflight = { requestId }
+        reject(safeError('CREDENTIAL_PREFLIGHT_FAILED'))
+      }, this.statusTimeoutMs)
+      record.preflight = {
+        requestId,
+        finish: (code) => {
+          this.#clearTimer(timer)
+          if (code) reject(safeError(code))
+          else resolve()
+        },
+      }
+      if (!this.#post(record, { type: 'preflight', requestId, options }, 'preflight')) {
+        this.#finishPreflight(record, 'IPC_UNAVAILABLE')
+      }
+    })
+  }
+
+  #finishPreflight(record, code) {
+    const pending = record.preflight
+    record.preflight = null
+    pending?.finish?.(code)
   }
 
   #spawn(options) {
@@ -329,6 +368,9 @@ class ClientHost extends EventEmitter {
       generation,
       worker,
       exited: false,
+      ended: false,
+      nextPreflightId: 0,
+      preflight: null,
       spawned: false,
       stopRequested: false,
       stopSent: false,
@@ -398,6 +440,13 @@ class ClientHost extends EventEmitter {
   #message(record, message) {
     if (record.exited || !message || typeof message !== 'object') return
     const type = message.type
+    if (type === 'preflight') {
+      if (!record.preflight || record.preflight.requestId !== message.requestId) return
+      const code = message.ok === true && message.code === undefined
+        ? null : safeCode(message.code, 'CREDENTIAL_PREFLIGHT_FAILED')
+      this.#finishPreflight(record, code)
+      return
+    }
     if (type === 'event') {
       const event = sanitizeEvent(message.event)
       this.lastEvent = event
@@ -414,6 +463,8 @@ class ClientHost extends EventEmitter {
       return
     }
     if (type === 'ended') {
+      record.ended = true
+      this.#finishPreflight(record, 'REPLACEMENT_UNAVAILABLE')
       const ended = {
         ok: message.ok === true,
         ...(message.ok === true ? {} : { code: safeCode(message.code, 'WORKER_ERROR') }),
@@ -441,6 +492,7 @@ class ClientHost extends EventEmitter {
 
   #workerError(record, error) {
     if (record.exited) return
+    this.#finishPreflight(record, 'REPLACEMENT_UNAVAILABLE')
     this.failed = true
     const diagnostic = { code: errorCode(error, 'WORKER_ERROR') }
     this.emit('worker-error', diagnostic)
@@ -466,6 +518,7 @@ class ClientHost extends EventEmitter {
   #exit(record, code, signal) {
     if (record.exited) return
     record.exited = true
+    this.#finishPreflight(record, 'REPLACEMENT_UNAVAILABLE')
     this.#clearTimer(record.stopTimer)
     this.#clearTimer(record.killTimer)
     record.startOptions = null
@@ -543,66 +596,6 @@ class ClientHost extends EventEmitter {
       return false
     }
   }
-}
-
-/**
- * Validate replacement credentials before stopping the currently connected
- * client.  This intentionally returns only stable codes: neither a PEM nor a
- * parser/OpenSSL diagnostic belongs in an application log or a renderer
- * error.  `credentialPreflight` is injectable for tests and for hosts that
- * obtain a credential from a platform keystore abstraction.
- */
-function preflightCredentials(options, { now = Date.now() } = {}) {
-  if (!options || typeof options !== 'object') throw safeError('CREDENTIAL_PREFLIGHT_FAILED')
-  const certificatePem = firstCertificatePem(options.certificatePem)
-  if (!certificatePem) throw safeError('CERTIFICATE_INVALID')
-
-  let certificate
-  try {
-    certificate = new crypto.X509Certificate(certificatePem)
-  } catch {
-    throw safeError('CERTIFICATE_INVALID')
-  }
-
-  let privateKey
-  try {
-    privateKey = crypto.createPrivateKey(options.privateKeyPem)
-  } catch {
-    throw safeError('CERTIFICATE_KEY_MISMATCH')
-  }
-  try {
-    if (!certificate.checkPrivateKey(privateKey)) throw safeError('CERTIFICATE_KEY_MISMATCH')
-  } catch (error) {
-    if (error && error.code === 'CERTIFICATE_KEY_MISMATCH') throw error
-    throw safeError('CERTIFICATE_KEY_MISMATCH')
-  }
-
-  const notBefore = Date.parse(certificate.validFrom)
-  const notAfter = Date.parse(certificate.validTo)
-  if (!Number.isFinite(notBefore) || !Number.isFinite(notAfter) || notAfter <= notBefore) {
-    throw safeError('CERTIFICATE_INVALID')
-  }
-  const nowMs = typeof now === 'number' && Number.isFinite(now) ? now : Date.now()
-  if (nowMs < notBefore) throw safeError('CERTIFICATE_NOT_YET_VALID')
-  if (nowMs >= notAfter) throw safeError('CERTIFICATE_EXPIRED')
-
-  const serverCaPem = firstCertificatePem(options.serverCaPem)
-  if (!serverCaPem) {
-    throw safeError('SERVER_CA_INVALID')
-  }
-  try {
-    new crypto.X509Certificate(serverCaPem)
-    tls.createSecureContext({ ca: options.serverCaPem })
-  } catch {
-    throw safeError('SERVER_CA_INVALID')
-  }
-  return { certificateExpiresAt: notAfter }
-}
-
-function firstCertificatePem(value) {
-  if (typeof value !== 'string') return null
-  const match = value.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/)
-  return match ? match[0] : null
 }
 
 const CLIENT_OPTION_FIELDS = [
@@ -749,7 +742,6 @@ module.exports = {
   MAX_TIMER_MS,
   EmbeddedClientHost: ClientHost,
   createElectronClientHost,
-  preflightCredentials,
   safeError,
 }
 

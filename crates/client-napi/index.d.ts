@@ -42,6 +42,12 @@ export type ClientCauseCode =
   | 'INVALID_CONFIG'
   | 'CONFIG_ERROR'
   | 'CREDENTIAL_ERROR'
+  | 'CREDENTIAL_PREFLIGHT_FAILED'
+  | 'CERTIFICATE_INVALID'
+  | 'CERTIFICATE_KEY_MISMATCH'
+  | 'CERTIFICATE_NOT_YET_VALID'
+  | 'CERTIFICATE_EXPIRED'
+  | 'SERVER_CA_INVALID'
   | 'AUTHORIZATION_STALE'
   | 'TRANSPORT_ERROR'
   | 'SESSION_CLOSED'
@@ -116,6 +122,13 @@ export interface Client {
    * up because the relay's keepalive stopped arriving.
    */
   status(): string | null
+  /**
+   * Synchronously check a prospective in-memory credential pair and server
+   * trust for this profile without connecting or changing the running client.
+   * Throws on failure. The relay checks enrollment, trust and revocation
+   * when the replacement connects.
+   */
+  preflightCredentials(options: ClientOptions): void
 }
 
 /**

@@ -294,7 +294,7 @@ jobs:
                 exit 1
               fi
             done
-            echo "napi glibc floor ok: ${library} needs glibc ${need}; libraries: $(echo $needed)"
+            echo "napi glibc floor ok: ${library} needs glibc ${need}; libraries: ${needed//$'\n'/ }"
           done
       - name: Upload the prebuild
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -335,6 +335,8 @@ jobs:
         run: node --test examples/electron-app/*.test.js examples/node-server/*.test.js
       - name: Verify locked local tarball installation
         run: node --test scripts/napi-install.test.cjs
+      - name: Test the ML-DSA-65 smoke verifier
+        run: node --test scripts/napi-smoke.test.cjs
       - name: Run the pack tool tests
         # Not on Windows: the test lists tarballs with `tar`, and the `tar`
         # first on a Windows runner's PATH reads `C:\...` as a remote host.
@@ -461,12 +463,22 @@ jobs:
       run:
         shell: bash
     steps:
-      # Only for scripts/napi-smoke.cjs: the packages come from the tarballs.
+      # Only for the smoke scripts. The packages come from the tarballs.
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
           path: source
+      # The addon uses AWS-LC. Node 20's own crypto cannot parse ML-DSA.
+      # Keep the verifier separate from the runtime under test.
+      - name: Install the ML-DSA key verifier
+        if: matrix.node == '20'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+      - name: Remember the verifier executable
+        if: matrix.node == '20'
+        run: node -p '"NAPI_SMOKE_KEY_CHECK_NODE=" + process.execPath' >> "$GITHUB_ENV"
       - name: Install Node ${{ matrix.node }}
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -479,10 +491,18 @@ jobs:
       - name: Install the tarballs into an empty project and load them
         run: |
           set -euo pipefail
-          (cd tarballs && sha256sum -c SHA256SUMS 2> /dev/null || shasum -a 256 -c SHA256SUMS)
+          (
+            cd tarballs
+            if command -v sha256sum >/dev/null; then
+              sha256sum -c SHA256SUMS
+            else
+              shasum -a 256 -c SHA256SUMS
+            fi
+          )
           client=$(ls "$PWD"/tarballs/agentuplink-client-napi-*.tgz)
           version=${client##*/agentuplink-client-napi-}
           version=${version%.tgz}
+          test "$(node -p 'process.versions.node.split(".")[0]')" = "${{ matrix.node }}"
           test "$(node -p 'process.platform + "-" + process.arch')" = "${{ matrix.prebuild }}"
           install=()
           for package in ${{ matrix.packages }}; do
@@ -630,7 +650,7 @@ jobs:
             brew install redis
           fi
           redis-server --port 6379 --bind 127.0.0.1 --save "" --appendonly no --daemonize yes
-          for attempt in $(seq 1 30); do
+          for _ in {1..30}; do
             if redis-cli -p 6379 ping | grep -q PONG; then break; fi
             sleep 1
           done

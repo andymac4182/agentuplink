@@ -272,6 +272,12 @@ class Client {
   status() {
     return this.#native.status()
   }
+
+  // Parse with the same AWS-LC implementation as startClient. Electron's
+  // crypto backend may reject an ML-DSA encoding that the addon accepts.
+  preflightCredentials(options) {
+    this.#native.preflightCredentials(validated(options))
+  }
 }
 
 /**

@@ -92,3 +92,38 @@ test('worker turns synchronous native startup errors into stable diagnostics', (
   assert.equal(processStub.exitCode, 1)
   assert.equal(JSON.stringify(port.sent).includes('credential-marker'), false)
 })
+
+test('the worker checks the next key without stopping the current client or returning any input', () => {
+  let stopped = false
+  const client = {
+    wait: () => new Promise(() => {}),
+    stop() { stopped = true },
+    abort() { stopped = true },
+    preflightCredentials(options) {
+      if (options.privateKeyPem !== 'valid-marker') {
+        throw Object.assign(new Error('private-marker'), { code: options.privateKeyPem })
+      }
+    },
+  }
+  const { port, processStub } = loadWorker({ startClient: () => client })
+  function check(requestId, privateKeyPem) {
+    port.emit('message', { data: { type: 'preflight', requestId, options: { privateKeyPem } } })
+  }
+  check(0, 'invalid-marker')
+  check(1, 'no-client')
+  port.emit('message', { data: { type: 'start', options: {} } })
+  check(2, 'CERTIFICATE_KEY_MISMATCH')
+  check(3, 'private-marker')
+  check(4, 'valid-marker')
+  delete client.preflightCredentials
+  check(5, 'missing-method')
+  assert.deepEqual(JSON.parse(JSON.stringify(port.sent)), [
+    { type: 'preflight', requestId: 1, ok: false, code: 'CREDENTIAL_PREFLIGHT_FAILED' },
+    { type: 'preflight', requestId: 2, ok: false, code: 'CERTIFICATE_KEY_MISMATCH' },
+    { type: 'preflight', requestId: 3, ok: false, code: 'CREDENTIAL_PREFLIGHT_FAILED' },
+    { type: 'preflight', requestId: 4, ok: true },
+    { type: 'preflight', requestId: 5, ok: false, code: 'CREDENTIAL_PREFLIGHT_FAILED' },
+  ])
+  assert.equal(stopped, false)
+  assert.equal(processStub.exitCode, null)
+})

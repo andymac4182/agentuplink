@@ -37,6 +37,14 @@ key exchange only. CloudFront viewer/origin passthrough is the explicit
 classical-mTLS WebSocket/HTTP/1.1 compatibility exception; it is not the
 direct-device or private-peer profile.
 
+In this embedded deployment, the [exit node](../crates/tunnel-exit-node/src/credentials.rs)
+proves possession of its ML-DSA-65 key inside each WebSocket. The separate
+TLS 1.3 connection to your load balancer can use classical key exchange and
+a classical server certificate. If you require hybrid key exchange, enforce
+it at the load balancer and check the negotiated group on both sockets,
+including after rotation. Protect the separate hop to Node as well. See the
+[connection inventory](aws-pqc-compatibility.md#other-connections-to-account-for).
+
 ## Relay configuration
 
 An embedded relay reads the same `ServeConfig` file as `tunnel-relay serve`, with an `[embedded]` table and without listener TLS material:

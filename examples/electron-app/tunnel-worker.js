@@ -4,11 +4,13 @@
 //
 // The main process owns credentials and sends them over process.parentPort:
 //   in   { type: 'start', options }
+//        { type: 'preflight', requestId, options }
 //        { type: 'stop' }
 //        { type: 'abort' }
 //        { type: 'status' }
 //        { type: 'reconnect-now', reason }
 //   out  { type: 'event', event }       safe event fields only
+//        { type: 'preflight', requestId, ok, code? }
 //        { type: 'status', status }     safe status fields only
 //        { type: 'ended', ok, code }    no human-readable error text
 //        { type: 'failed', code }       no human-readable error text
@@ -110,6 +112,23 @@ function status() {
   }
 }
 
+// Refusing a candidate must never abort the active client or forward a
+// parser diagnostic containing input. Validation is synchronous and local.
+function preflight({ requestId, options }) {
+  if (!Number.isSafeInteger(requestId) || requestId < 1) return
+  const response = { type: 'preflight', requestId }
+  try {
+    if (!client || typeof client.preflightCredentials !== 'function') {
+      post({ ...response, ok: false, code: 'CREDENTIAL_PREFLIGHT_FAILED' })
+      return
+    }
+    client.preflightCredentials(options)
+    post({ ...response, ok: true })
+  } catch (error) {
+    post({ ...response, ok: false, code: errorCode(error, 'CREDENTIAL_PREFLIGHT_FAILED') })
+  }
+}
+
 function handleMessage(data) {
   if (!data || typeof data !== 'object') {
     reportFailed('INVALID_COMMAND')
@@ -118,6 +137,8 @@ function handleMessage(data) {
   try {
     if (data.type === 'start') {
       start(data.options)
+    } else if (data.type === 'preflight') {
+      preflight(data)
     } else if (data.type === 'status') {
       status()
     } else if (data.type === 'reconnect-now' || data.type === 'reconnect') {

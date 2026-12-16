@@ -388,6 +388,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tunnel-exit-node",
+ "tunnel-identity",
 ]
 
 [[package]]

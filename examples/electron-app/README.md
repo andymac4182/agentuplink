@@ -12,7 +12,7 @@ only has to start it, hand it the device's credentials, and stop it in order.
 | `client-diagnostics.js` | The allowlist for worker messages and log fields. |
 | `tunnel-worker.js` | The utility process: the client and nothing else. |
 | `client.example.toml` | The client profile, every field explained. |
-| `package.json`, `package-lock.json` | Electron 45.6.1, pinned. The manifest pins the client's exact workspace version; the unpublished client is added to a copy of the lock by `scripts/napi-install.cjs`. |
+| `package.json`, `package-lock.json` | Electron 45.7.0, pinned. The manifest pins the client's exact workspace version; the unpublished client is added to a copy of the lock by `scripts/napi-install.cjs`. |
 
 The sample opens no window. `main.js` marks where yours goes.
 
@@ -128,7 +128,9 @@ async function connect({ profileToml, certificatePem, privateKeyPem, serverCaPem
 }
 ```
 
-Before expiry, generate a fresh key on the device using `createDeviceCsr(deviceId)` in a trusted utility process. Send only the CSR to your issuer and wait for your Node server to confirm [the new registration](../../docs/embedding-guide.md#renew-the-same-device-before-expiry). The controller checks the certificate lifetime and key match before draining a healthy worker. A second replacement while one is running fails with `REPLACEMENT_BUSY`.
+Before expiry, generate a fresh key on the device using `createDeviceCsr(deviceId)` in a trusted utility process. Send only the CSR to your issuer and wait for your Node server to confirm [the new registration](../../docs/embedding-guide.md#renew-the-same-device-before-expiry).
+
+The controller asks the active worker to run `client.preflightCredentials(nextOptions)`. The native client checks the candidate in memory using the same cryptography as the tunnel. Electron's built-in crypto can reject valid ML-DSA-65 key encodings. Only a matching approval allows the controller to drain the current worker. An invalid pair or a missing reply leaves the current worker in place. The check uses the status timeout (two seconds by default). A second check returns `REPLACEMENT_BUSY` until the previous worker reply arrives or that worker exits. A late reply cannot switch credentials.
 
 Keep `profileToml` unchanged for a credential switch. For a different profile, stop the existing worker and start the new configuration explicitly. Pause new work and call `await host.replaceCredentials(nextOptions)`. This stops the old worker before starting the new one. Wait for a fresh `ready` event to confirm admission. A timeout or unexpected disconnect can leave application work with an unknown outcome. Confirm the result before resubmitting any operation with side effects.
 

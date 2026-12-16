@@ -40,12 +40,20 @@ proxies use WebSocket. For a local Cargo build, enable `client-napi/masque`.
 
 ## Device credentials
 
-In the trusted utility process, `createDeviceCsr(deviceId)` returns
+In the trusted utility process, `createDeviceCsr(deviceId)` generates
+an ML-DSA-65 key and returns
 `{ privateKeyPem, csrPem }`. Protect the pending key on the device and
 send only the CSR to your authenticated issuer. Register the issued
-certificate on the relay before switching. Stop the client, await its
+certificate on the relay before switching. Run
+`client.preflightCredentials(nextOptions)` in the trusted utility process
+to check the replacement locally. A failure throws and leaves the client
+running. Stop the client, await its
 exit and start a fresh one with the new pair. A new `ready` event confirms
 admission. See the [Electron sample](https://github.com/andymac4182/agentuplink/tree/main/examples/electron-app#rotate-device-credentials).
+
+The native addon handles the key through AWS-LC. Node 20 can load the
+addon even though its own `node:crypto` cannot parse the ML-DSA-65 key.
+Keep the key in the trusted process and pass its PEM directly to the addon.
 
 ## Supported platforms
 

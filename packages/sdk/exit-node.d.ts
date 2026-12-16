@@ -33,6 +33,8 @@ export interface ExitNodeHandle {
   reconnectNow(): void
   wait(): Promise<void>
   status(): string | null
+  /** Check the next credential pair locally before stopping the current host. */
+  preflightCredentials(options: ExitNodeOptions): void
 }
 
 export function startExitNode(options: ExitNodeOptions, onEvent?: (event: ExitNodeEvent) => void | Promise<void>): ExitNodeHandle

@@ -98,10 +98,14 @@ request. The group controls key exchange independently of the certificate.
 
 ## Exit node
 
+Run this in a trusted worker. Your application supplies `issueAndRegister`,
+which sends only the CSR to the issuer and returns the registered certificate.
+
 ```js
 const { startExitNode, createExitNodeCsr } = require('@agentuplink/sdk/exit-node')
 
 const { privateKeyPem, csrPem } = createExitNodeCsr(deviceId)
+const certificatePem = await issueAndRegister(csrPem)
 const exitNode = startExitNode({ profileToml, certificatePem, privateKeyPem, serverCaPem }, event => {
   // identifiers, phases and counters; do not log credential inputs
   if (event.type === 'ready') console.log('ready')
@@ -111,8 +115,10 @@ await exitNode.wait()
 
 `startClient` and `createDeviceCsr` are compatibility aliases. If the optional
 native package is absent, invocation fails with `NATIVE_CLIENT_UNAVAILABLE`.
-The native package's `stop`, `abort`, `wait`, status and event ordering remain
-unchanged.
+For rotation, call `exitNode.preflightCredentials(nextOptions)` with the new
+pair in the same trusted worker. The native check is synchronous and leaves
+the running client unchanged. If it succeeds, stop the old client, start
+the new one and wait for its `ready` event before reporting success.
 
 ## Embedded relay
 

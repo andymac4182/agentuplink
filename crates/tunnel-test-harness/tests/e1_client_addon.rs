@@ -41,7 +41,9 @@ use tokio_tungstenite::tungstenite::{
     Message,
     handshake::server::{Request, Response},
 };
-use tunnel_test_harness::{FixturePki, FixtureTopology, node_addon::install_client_addon_package};
+use tunnel_test_harness::{
+    CertificateProfile, FixturePki, FixtureTopology, node_addon::install_client_addon_package,
+};
 
 /// The bound on one scenario; `kill_on_drop` ends a node that outlives it.
 const SCENARIO_BOUND: Duration = Duration::from_secs(90);
@@ -253,6 +255,29 @@ async fn run_scenario(
     let certificate = write("device-cert.pem", &device.certificate.certificate_pem);
     let key = write("device-key.pem", &device.certificate.private_key_pem);
     let server_ca = write("server-ca.pem", &pki.server_ca.certificate_pem);
+    if scenario == "preflight" {
+        let edge = FixturePki::new_classical().expect("CloudFront compatibility PKI");
+        write("edge-ca.pem", &edge.server_ca.certificate_pem);
+        let mut future = CertificateProfile::device(device.tenant_id, device.id);
+        future.validity.not_before += time::Duration::minutes(10);
+        for (name, material) in [
+            ("edge", edge.issue_device(device.tenant_id, device.id)),
+            ("next", pki.issue_device(device.tenant_id, device.id)),
+            (
+                "expired",
+                pki.issue_expired_device(device.tenant_id, device.id),
+            ),
+            ("future", pki.issue(future)),
+            (
+                "wrong-role",
+                pki.issue_wrong_role_device(device.tenant_id, device.id),
+            ),
+        ] {
+            let material = material.expect("replacement fixture");
+            write(&format!("{name}-cert.pem"), &material.certificate_pem);
+            write(&format!("{name}-key.pem"), &material.private_key_pem);
+        }
+    }
 
     let mut command = Command::new(env::var("NODE_BIN").unwrap_or_else(|_| "node".to_owned()));
     command
@@ -504,6 +529,12 @@ async fn reconnect_now_during_a_connect_attempt_does_nothing() {
 #[ignore = "needs node and a built client-napi; see the top of this file"]
 async fn invalid_options_are_refused_as_invalid_config_naming_the_key() {
     run_scenario("validation", Relay::Refusing, 60_000, &[], &[]).await;
+}
+
+#[tokio::test]
+#[ignore = "needs node and a built client-napi; see the top of this file"]
+async fn native_preflight_checks_replacement_credentials_before_shutdown() {
+    run_scenario("preflight", Relay::Refusing, 60_000, &[], &[]).await;
 }
 
 /// Malformed and semantically invalid profile TOML crosses the native addon

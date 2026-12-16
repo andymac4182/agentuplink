@@ -156,7 +156,9 @@ use the same boundary; a Rust binary is usually simpler for a headless host.
 The `@agentuplink/sdk` package itself requires Node 22 or later; the optional
 native binding has its own release compatibility matrix.
 
-The wrapper's role-specific names are `startExitNode` and `createExitNodeCsr`:
+The wrapper exposes `startExitNode` and `createExitNodeCsr`. Your application
+provides `issueAndRegister` to get a matching certificate from the issuer
+and confirm registration with the relay.
 
 ```js
 const {
@@ -165,7 +167,7 @@ const {
 } = require('@agentuplink/sdk/exit-node')
 
 const { privateKeyPem, csrPem } = createExitNodeCsr(deviceId)
-// Send csrPem to the company's issuer; keep privateKeyPem on this host.
+const certificatePem = await issueAndRegister(csrPem)
 const exitNode = startExitNode(
   { profileToml, certificatePem, privateKeyPem, serverCaPem },
   event => {
@@ -181,9 +183,12 @@ await exitNode.wait()
 subpath, and existing applications may continue to call those names from the
 optional `@agentuplink/client-napi` package. The SDK wrapper reports
 `NATIVE_CLIENT_UNAVAILABLE` if that optional binding is not installed. Keep
-private keys and issued certificates outside the repository, and stop and join
-the old client before replacing a device credential; the next `ready` event is
-the admission signal. See the [device credential lifecycle
+private keys and issued certificates outside the repository. Before stopping
+the old process, call `exitNode.preflightCredentials(nextOptions)` in the
+trusted worker to check the proposed credential pair locally. A thrown
+error leaves the old process running. On success, stop and join the old
+client, start its replacement and wait for a fresh `ready` event to confirm
+admission. See the [device credential lifecycle
 reference](embedding.md#device-credential-renewal).
 
 ## Standalone and embedded relays

@@ -10,14 +10,15 @@
 // the process mapped is the package's own prebuild for this platform and no
 // other; and a call that needs the native code is answered by it.  Prints
 // one `napi smoke ok` line per package, which the caller should require.
-// Used by .github/workflows/napi.yml; Node built-ins only.
+// Used by .github/workflows/napi.yml; Node built-ins only. On Node 20 set
+// NAPI_SMOKE_KEY_CHECK_NODE to a Node 24.6+ executable for the ML-DSA check.
 
 const assert = require('node:assert')
-const crypto = require('node:crypto')
 const fs = require('node:fs')
 const { createRequire } = require('node:module')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { checkGeneratedKey } = require('./napi-test-support/check-generated-key.cjs')
 
 // Resolve from the project in the working directory, not from this file.
 const project = createRequire(path.join(process.cwd(), 'napi-smoke.cjs'))
@@ -46,7 +47,7 @@ async function native(name, loaded) {
     // Failure output must not include the generated key or CSR.
     assert.ok(csr.privateKeyPem.includes('BEGIN PRIVATE KEY'), 'expected a PEM key')
     assert.ok(csr.csrPem.includes('BEGIN CERTIFICATE REQUEST'), 'expected a PEM CSR')
-    crypto.createPrivateKey(csr.privateKeyPem)
+    checkGeneratedKey(csr.privateKeyPem)
     // Options that pass the JavaScript checks and are refused by the native
     // client: the profile is not a profile.
     const text = { profileToml: 'not = [a profile', certificatePem: 'x', privateKeyPem: 'x', serverCaPem: 'x' }

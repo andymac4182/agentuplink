@@ -22,5 +22,8 @@ const { csrPem }: { csrPem: string } = createExitNodeCsr('device')
 const exitNode = startExitNode(profile, (event) => {
   if (event.type === 'ready') event.sessionId.toLowerCase()
 })
+exitNode.preflightCredentials(profile)
+// @ts-expect-error The candidate must include the profile and all PEMs.
+exitNode.preflightCredentials({ profileToml: profile.profileToml })
 const stopped: Promise<void> = exitNode.stop()
 const started: Promise<EmbeddedRelay> = startRelay('relay.toml')

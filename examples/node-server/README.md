@@ -15,7 +15,8 @@ your server hands it requests and WebSocket upgrades.
 | `package.json`, `package-lock.json` | The manifest pins the relay's exact workspace version and the lock pins Express's tree. The unpublished relay is added to a copy of the lock by `scripts/napi-install.cjs`. |
 
 Supported: macOS (arm64, x64) and Linux with glibc 2.28 or later (x64,
-arm64), Node 20 or later. The relay does not run on Windows or on Alpine
+arm64), Node 24 or later for the sample application. The underlying native
+relay addon supports Node 20 or later. The relay does not run on Windows or on Alpine
 (musl).
 
 The reference for everything here is [docs/embedding.md](../../docs/embedding.md).
