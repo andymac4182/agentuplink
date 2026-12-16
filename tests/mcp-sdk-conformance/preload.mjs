@@ -10,6 +10,7 @@
 //   any other origin, and requests that already carry Authorization, are
 //   left untouched.  The token is never printed.
 import net from 'node:net';
+import { orderReferenceFetch } from './reference-order.mjs';
 
 if (process.env.AGENTUPLINK_LOOPBACK_ONLY === '1') {
   const listen = net.Server.prototype.listen;
@@ -57,4 +58,10 @@ if (origin && token) {
     }
     return inner(input, { ...init, headers });
   };
+}
+
+// M3-55. Apply the same startup ordering to both reference-suite runs.
+// Ordinary SDK clients and the separate SEP-1699 probe do not install it.
+if (process.env.AGENTUPLINK_REFERENCE_URL) {
+  globalThis.fetch = orderReferenceFetch(globalThis.fetch, process.env.AGENTUPLINK_REFERENCE_URL);
 }

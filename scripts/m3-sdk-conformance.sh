@@ -32,7 +32,8 @@
 # Every client goes client -> relay consumer listener (HTTPS + bearer token)
 # -> device WebSocket (mTLS) -> tunnel-exit-node -> MCP server.  Nothing
 # bypasses the relay.  The conformance suite also runs directly against the
-# reference server, so a relay-only failure is attributable.
+# reference server. In both runs, reference tools that require the standalone
+# SSE stream wait for its in-flight GET head (M3-55).
 #
 # Exit status 0 only if every SDK case passed, every conformance scenario
 # passed directly, and every conformance scenario passed through the relay
@@ -452,13 +453,16 @@ cat "$results" >> "$log"
 # 9. The conformance suite: directly against the reference server, then
 #    through the relay (the preload adds the bearer token for the relay origin).
 conformance="$suite/node_modules/@modelcontextprotocol/conformance/dist/index.js"
-say "conformance suite 0.1.16 (--spec-version 2025-11-25), direct"
-(cd "$work" && node "$conformance" server --suite active --url "http://127.0.0.1:$ref_port/mcp" --spec-version 2025-11-25 \
+node --test "$suite/reference-order.test.mjs"
+direct_url="http://127.0.0.1:$ref_port/mcp"
+say "conformance suite 0.1.16 (--spec-version 2025-11-25), direct and relayed with reference SSE ordering"
+(cd "$work" && AGENTUPLINK_REFERENCE_URL="$direct_url" NODE_OPTIONS="--import $suite/preload.mjs" \
+  node "$conformance" server --suite active --url "$direct_url" --spec-version 2025-11-25 \
   -o "$work/conformance-direct") >"$work/logs/conformance-direct.log" 2>&1 || true
 say "conformance suite through the relay"
 (cd "$work" && AGENTUPLINK_RELAY_ORIGIN="$reference_origin" AGENTUPLINK_TOKEN="$token" \
   NODE_EXTRA_CA_CERTS="$work/consumer-ca.pem" NODE_OPTIONS="--import $suite/preload.mjs" \
-  AGENTUPLINK_SEP1699=stock node "$conformance" server --suite active --url "$reference_url" --spec-version 2025-11-25 \
+  AGENTUPLINK_REFERENCE_URL="$reference_url" AGENTUPLINK_SEP1699=stock node "$conformance" server --suite active --url "$reference_url" --spec-version 2025-11-25 \
   -o "$work/conformance-relay") >"$work/logs/conformance-relay.log" 2>&1 || true
 
 # M3-54. Keep the stock run intact. Exercise concurrent streams again with

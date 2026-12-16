@@ -46,13 +46,13 @@
 
 use crate::config::{CredentialConfig, DeviceKeyPolicy, RuntimeConfig};
 use crate::credentials::{
-    CredentialError, MAX_CERTIFICATE_PEM_BYTES, load_certificates, load_signing_key, read_bounded,
+    CredentialError, key_file_is_ml_dsa65, load_certificates, load_signing_key,
     verify_certificate_signing_key,
 };
 #[cfg(unix)]
 use crate::credentials::{
-    certificates_from_pem, check_import_validity, ensure_parent,
-    generate_cloudfront_request_with_policy, generate_request_with_policy, key_file_is_ml_dsa65,
+    MAX_CERTIFICATE_PEM_BYTES, certificates_from_pem, check_import_validity, ensure_parent,
+    generate_cloudfront_request_with_policy, generate_request_with_policy, read_bounded,
     sync_parent, verify_device_role, write_new,
 };
 #[cfg(unix)]

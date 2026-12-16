@@ -3,8 +3,7 @@
 Current dependency update (2026-12-17): the test-only official TypeScript SDK
 pin is now **1.32.2**, with Zod **4.6.7**, and the official conformance suite is
 **0.1.16**, in `tests/mcp-sdk-conformance/package.json`. A local run passed all 74 SDK cases through the relay. See the two stock
-suite incompatibilities and the ongoing investigation of intermittent
-elicitation timeouts below. See
+suite incompatibilities and reference stream ordering below. See
 `production-readiness.md` for candidate validation.
 
 Status: M3-01 (pins), M3-02 (device exports over `http-forward/1`) and M3-03 (a real cloud-side client across relays and rotations) are **verified local at `db1da30`, 2026-09-16**, each through `verify-m3-mcp-cloud-client`, which passed 7 of 7 runs at that revision — 3 inside `scripts/m3-harness-verify.sh` and 4 standalone. M3-01 and M3-02 have no gate of their own and rest on that gate plus their unit tests. M3-04 (isolation, correlation, unknown outcomes and revocation) is **verified local at `fc5dde3`, 2026-09-25**, on branch `m3-reliability`: `verify-m3-mcp-isolation` passed in every one of 10 consecutive `scripts/m3-harness-verify.sh` runs at that revision, 10 of 10 standalone on a hosted Linux runner at the same revision, and 20 of 20 standalone under CPU load at two earlier revisions of the branch. The peer-trust flake that held it back is closed on this gate by M7-C89's re-sign pin wait rather than by the M7-C86 retention, which stays an open M7 row; the suite's other intermittents were diagnosed and fixed there (M3-20, M3-21/M3-24, M3-23, M3-27, M3-29, M3-30). The suite was held off hosted CI by M3-31 (the real-path gate's OPEN-journal peak on hosted Linux); branch `m3-features` explains that row (the retained entry was an earlier-phase entry still in flight, not a leak) and adds an `m3-acceptance` job to `ci.yml`. See the M3-04 and M3-25 rows in [tasks.md](tasks.md). Gate 5 of the forwarding contract is verified local for MCP only; no ACP or CUA profile exists, and those stay in M8 and M5. The M3 gates exercise both profiles against the currently pinned rmcp 3.15.0 client and the deterministic fixture server. **M3-17** adds off-the-shelf coverage for the `mcp-2025-11-25` profile. Its current test-only pins are the TypeScript SDK (1.32.2), the Python SDK (2.2.0) and the stable conformance suite (0.1.16); the stable suite results and limitations are below. See [Off-the-shelf clients (M3-17)](#off-the-shelf-clients-m3-17). See [Pinned in code](#pinned-in-code-m3-01-and-m3-02), [Pinned in code (M3-03)](#pinned-in-code-m3-03) and [Pinned in code (M3-04)](#pinned-in-code-m3-04). MCP compatibility is separate from the tunnel wire protocol. The tunnel's control and data WebSockets do not require an external MCP client to support a custom transport.
@@ -428,11 +427,35 @@ The device exports three `mcp-2025-11-25` services, each on its own relay and na
 | Cancellation: an abort **after** the fixture logged the call reaches the device's server (`cancelled-<label>` marker), and the session stays usable | fixture | fixture (and the close after it is clean: M3-48, fixed) |
 | Session `DELETE` | all | all |
 
-A local run of the stable **0.1.16** suite passed **30 of 30 active scenarios** directly and **28 of 30** through the relay. Two pending scenarios are excluded by `--suite active --spec-version 2025-11-25`. The gate requires all 30 to run and treats stale exceptions as failures. A separate intermittent timeout during elicitation (M3-55) is still under investigation.
+A local run of the stable **0.1.16** suite passed **30 of 30 active scenarios** directly and **28 of 30** through the relay. Two pending scenarios are excluded by `--suite active --spec-version 2025-11-25`. The gate requires all 30 to run and treats stale exceptions as failures. Both runs use the same reference stream ordering described below.
 
 The stock `server-sse-multiple-streams` scenario (M3-54) negotiates `2025-11-25` and then hardcodes `2025-03-26` on three concurrent POSTs. All three must return HTTP 400 with JSON-RPC error `-32022` and their matching request IDs. A separate run of this single scenario changes only those three headers to the negotiated version. All three returned HTTP 200 and the scenario passed. The second run does not enter the stock totals. The relay checks the version on every request.
 
 The second exception is `dns-rebinding-protection` (M3-49). That scenario covers only unauthenticated plain-HTTP localhost servers. Its raw request path cannot carry the bearer token, and it sends `Host: evil.example.com` as the TLS server name. The relay's own answer to a rebinding request is checked instead: a request that carries `Origin` gets `400 HTTP_INVALID_HEAD` with `header: origin`. The suite carries no credential option, so a Node `--import` preload (`preload.mjs`) adds the bearer to `fetch` calls for the relay's origin only.
+
+### Reference stream ordering (M3-55)
+
+The [reference server](https://github.com/modelcontextprotocol/conformance/blob/21a9a2febd7100d7c17ac1021ee7f2ed9f66a1e0/examples/servers/typescript/everything-server.ts)
+delivers its sampling and elicitation requests over a standalone event stream.
+SDK 1.32.2 starts that GET in the background. A concurrent tool POST can
+reach the backend first, leaving no stream for the server’s request. One
+of 24 relayed trials timed out in that order. Delaying the GET in a direct
+control reproduced the timeout with no tunnel. All 50 ordinary direct
+trials had the GET first.
+
+Both reference-suite runs use a [test-only fetch wrapper](../tests/mcp-sdk-conformance/reference-order.mjs).
+When that exact endpoint and session already have a GET in flight, four
+reference tools wait up to five seconds for the successful SSE response
+headers. An unsuccessful wait fails the call. The wrapper neither creates
+a GET nor changes a request body, response or timeout verdict. No requests
+are retried. The separate TypeScript and Python client exercises run
+without this wrapper.
+
+For integration, arrange for the receiver to be listening before asking a
+server to send a message on it. The [Streamable HTTP specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+also allows the server to send related messages on the originating POST's
+event stream. Standalone GETs are optional. Production routing does not
+serialize independent requests.
 
 ### Incompatibilities found
 

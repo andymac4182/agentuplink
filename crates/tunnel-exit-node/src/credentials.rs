@@ -203,6 +203,7 @@ fn generate_software_request(
 /// path is intentionally reachable only through this explicitly named helper;
 /// [`generate_request_with_policy`] never falls back from direct ML-DSA-65 to
 /// a classical software key.
+#[cfg(any(unix, test))]
 pub(crate) fn generate_cloudfront_request_with_policy(
     device_id: &str,
     policy: DeviceKeyPolicy,
@@ -838,9 +839,8 @@ impl PinnedCredentials {
         Ok(pinned)
     }
 
-    /// The pinned key, loaded for signing key proofs. Software DER is wiped
-    /// before this returns; hardware callers share the provider-backed signer.
-    #[cfg(test)]
+    /// Exercise the platform P-256 signer in the Unix hardware renewal test.
+    #[cfg(all(test, unix))]
     pub(crate) fn key_proof_signer(
         &self,
     ) -> Result<tunnel_identity::KeyProofSigner, CredentialError> {
@@ -848,9 +848,7 @@ impl PinnedCredentials {
             .map_err(|error| CredentialError::Tls(error.to_string()))
     }
 
-    /// Load the direct-device key-proof signer and require ML-DSA-65.  The
-    /// generic [`Self::key_proof_signer`] remains available only for the
-    /// explicitly named CloudFront/protocol compatibility path.
+    /// Load the direct-device key-proof signer and require ML-DSA-65.
     pub(crate) fn direct_key_proof_signer(
         &self,
     ) -> Result<tunnel_identity::KeyProofSigner, CredentialError> {
@@ -1038,7 +1036,6 @@ pub(crate) fn key_file_is_hardware(path: impl AsRef<Path>) -> Result<bool, Crede
 /// Whether a software key file is an ML-DSA-65 key.  Hardware references are
 /// intentionally reported as false: platform providers currently expose a
 /// P-256 key and are handled by the separate hardware policy path.
-#[cfg(unix)]
 pub(crate) fn key_file_is_ml_dsa65(path: impl AsRef<Path>) -> Result<bool, CredentialError> {
     let bytes = zeroize::Zeroizing::new(read_bounded(
         path.as_ref(),

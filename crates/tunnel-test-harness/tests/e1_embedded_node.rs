@@ -2631,13 +2631,18 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
         deployment.hosts[owner.0].process.is_some()
     })
     .await?;
+    // The preceding echoes run sequentially. They can each succeed before
+    // the last restarted peer has converged on all three readiness probes.
+    // Establish the positive control in one pass and recheck the owner before
+    // starting the fault clock. Do not relax either post-kill deadline.
+    deployment
+        .wait_relays(&[0, 1, 2], 200, STEP, "all relays ready before the kill")
+        .await?;
+    require(
+        owner_node(catalog, &device).await?.as_ref() == Some(&settled),
+        "control: owner changed while establishing pre-kill readiness",
+    )?;
     let survivors: Vec<usize> = (0..3).filter(|index| *index != settled.0).collect();
-    for instance in 0..3 {
-        require(
-            deployment.relay_ready(instance).await? == 200,
-            format!("control: relay {instance} is not ready before the kill"),
-        )?;
-    }
     let kill_from = deployment.device_events().len();
     deployment.kill_host(settled.0).await?;
     let killed_at = Instant::now();
