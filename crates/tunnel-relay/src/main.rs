@@ -2,6 +2,13 @@
 // everything it would have called is unused there rather than wrong.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
+#[cfg(unix)]
+mod demo_catalog;
+#[cfg(unix)]
+mod demo_certificate;
+#[cfg(unix)]
+mod demo_enrollment;
+
 use std::{
     env,
     error::Error,
@@ -309,6 +316,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
         {
             print_help()
         }
+        #[cfg(unix)]
+        [command, flag, path]
+            if command == OsStr::new("demo-enrollment") && flag == OsStr::new("--settings") =>
+        {
+            run_to_completion("demo-enrollment", demo_enrollment::run(Path::new(path))).await?;
+        }
         [command] if command == OsStr::new("check-config") => {
             RelayConfig::default().validate()?;
             println!("Default relay configuration is valid.");
@@ -436,7 +449,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         _ => {
             return Err(
-                "usage: tunnel-relay [--help | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH | recover --config PATH --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH]".into(),
+                "usage: tunnel-relay [--help | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH | recover --config PATH --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH]".into(),
             );
         }
     }
@@ -1147,7 +1160,8 @@ impl ClusterServing {
 }
 
 /// Every subcommand `run` dispatches, for the subcommand `--help` arm.
-const RELAY_SUBCOMMANDS: [&str; 18] = [
+const RELAY_SUBCOMMANDS: [&str; 19] = [
+    "demo-enrollment",
     "check-config",
     "check-serve-config",
     "serve",
@@ -1171,8 +1185,10 @@ const RELAY_SUBCOMMANDS: [&str; 18] = [
 fn print_help() {
     println!(
         "tunnel-relay — authenticated multi-user Agent Tunnel relay\n\n\
-         Usage: tunnel-relay [--help | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH | recover --config PATH --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH]\n\n\
+         Usage: tunnel-relay [--help | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH | recover --config PATH --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH]\n\n\
          check-config [PATH]       Validate legacy relay TOML without opening listeners.\n\
+         demo-enrollment --settings PATH\n\
+                                  Handle one HTTP demo approval over the private service socket.\n\
          check-serve-config --config PATH\n\
                                   Dry-run the configuration serve uses: full validation,\n\
                                   no socket, no Redis connection, no credential read.\n\

@@ -16,6 +16,18 @@ let until = 0;
 let poll;
 let generation = 0;
 let busy = false;
+let lastGroupAnswer = '';
+
+function step(index) {
+  byId('workspace-title').textContent = [
+    'Get started', 'Pair this browser', 'Send a request', 'Check the reply',
+  ][index];
+  document.querySelectorAll('.progress li').forEach((item, i) => {
+    if (i === index) item.setAttribute('aria-current', 'step');
+    else item.removeAttribute('aria-current');
+    item.classList.toggle('done', i < index);
+  });
+}
 
 function canonicalUuid(value) {
   return typeof value === 'string' && UUID.test(value) && !NIL_UUID.test(value);
@@ -66,7 +78,8 @@ function buttons(pending) {
 
 function clearResponse() {
   byId('response-panel').hidden = true;
-  for (const id of ['response-body', 'response-status', 'response-elapsed', 'response-client']) {
+  if (phase === 'ready') step(2);
+  for (const id of ['response-body', 'response-status', 'response-elapsed', 'response-client', 'next-test']) {
     byId(id).textContent = '';
   }
   byId('response-client').hidden = true;
@@ -82,8 +95,10 @@ function showTarget() {
   byId('client-id-value').textContent = group ? target.group : target?.device || '';
   byId('service-id-value').textContent = target?.service || '';
   byId('client-help').textContent = !target ? '' : group
-    ? 'The group selector lets the relay choose an authorized online client.'
-    : 'The client selector routes to one enrolled client.';
+    ? 'Start here. Leave the path as it is and run twice to see which client answers.'
+    : target.name === 'Local client'
+      ? 'Open Start local client.command on the operator’s Mac first. Keep its window open.'
+      : 'This sends the request to just this client. Look for HTTP 200 and its name below.';
 }
 
 function tick() {
@@ -110,6 +125,8 @@ function show(data) {
     Number.isFinite(data.expires_in) && data.expires_in > 0;
   const previous = phase;
   phase = ready ? 'ready' : pending ? 'pending' : 'signed_out';
+  if (!ready) lastGroupAnswer = '';
+  step(ready ? 2 : pending ? 1 : 0);
   ++generation;
   byId('signed-out-view').hidden = ready || pending;
   byId('pending-view').hidden = !pending;
@@ -212,9 +229,20 @@ byId('run-form').addEventListener('submit', async event => {
     byId('response-client').hidden = !responder;
     byId('response-body').textContent = body || '(empty response)';
     byId('response-panel').hidden = false;
-    if (data.status !== 200) error(target.group
-      ? 'The group did not return a successful response. Check its enrolled clients.'
-      : 'The selected client did not return a successful response.');
+    if (data.status === 200) {
+      step(3);
+      let message = 'That client answered. Choose the hosted group to try load balancing.';
+      if (target.group) {
+        message = !lastGroupAnswer ? 'Success. Run again without changing the path. Compare the client names.'
+          : lastGroupAnswer === responder
+            ? 'The same client answered again. Try each hosted client directly to see which are online.'
+            : 'Both clients answered the same request in turn. You can change the path or select just one client.';
+        lastGroupAnswer = responder;
+      }
+      byId('next-test').textContent = message;
+    } else error(target.group
+      ? 'The group did not answer. Select a hosted client to check its connection, or ask the operator to reconnect it.'
+      : 'This client did not answer. Check that it is connected, then try again or choose the hosted group.');
     byId('response-panel').scrollIntoView({block: 'nearest'});
   } catch (cause) {
     if (id === generation) error(cause.message === 'busy' ? 'Busy. Try again in a minute.' : 'The relay did not answer. Try again.');

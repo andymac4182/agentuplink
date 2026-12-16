@@ -11,7 +11,7 @@ const path = require('node:path');
 const { chromium } = (() => { try { return require('playwright'); } catch { return require('playwright-core'); } })();
 
 const TOKENS = { light: 'rgb(245, 246, 245)', dark: 'rgb(20, 25, 22)' };
-const DOCS = ['', 'downloads', 'join', 'setup', 'architecture', 'http-proxy', 'mcp', 'acp', 'cua', 'filesystems', 'support'];
+const DOCS = ['', 'downloads', 'join', 'setup', 'architecture', 'http-proxy', 'configure', 'mcp', 'acp', 'cua', 'filesystems', 'support'];
 const shots = process.env.SITE_SHOTS || os.tmpdir();
 
 (async () => {
@@ -28,8 +28,9 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     files['/deployments.js'] = 'deployments.js';
     files['/http-proxy.css'] = 'http-proxy.css';
     files['/http-proxy.js'] = 'http-proxy.js';
+    for (const asset of ['configure.js', 'configure.css', 'configure-model.js']) files['/' + asset] = asset;
     files['/phone-qr.png'] = 'phone-qr.png';
-    const doc = route.match(/^\/docs(?:\/(index|downloads|join|setup|architecture|http-proxy|mcp|acp|cua|filesystems|support))?\/?$/);
+    const doc = route.match(/^\/docs(?:\/(index|downloads|join|setup|architecture|http-proxy|configure|mcp|acp|cua|filesystems|support))?\/?$/);
     if (doc) files[route] = `docs/${doc[1] || 'index'}.html`;
     if (!files[route]) { res.writeHead(404).end(); return; }
     for (const { key, value } of headers) res.setHeader(key, value);
@@ -297,8 +298,63 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     }
   }
 
+  async function verifyConfigure() {
+    for (const width of [320, 390, 1440]) {
+      const { context, page, failures } = await open({ viewport: {width, height: 850}, colorScheme: width === 390 ? 'dark' : 'light' });
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', {value: {writeText: async text => { window.copiedSample = text; }}});
+      });
+      const response = await page.goto(url('/docs/configure'), {waitUntil: 'networkidle'});
+      assert.equal(response.status(), 200);
+      const activity = [];
+      page.on('request', request => { if (!request.url().startsWith('blob:')) activity.push(request.method()); });
+      const get = id => page.locator('#cfg-' + id);
+      assert(await get('demo').isChecked());
+      assert(await get('echo-enabled').isDisabled());
+      assert(await get('http-upstream').isDisabled());
+      assert.equal(await get('http-upstream').inputValue(), 'http://127.0.0.1:19485');
+      await get('server-host').fill('dexample.cloudfront.net');
+      await page.locator('[data-generate="group"]').click();
+      const group = await get('http-group').inputValue();
+      assert.match(group, /^[a-f0-9-]{36}$/);
+      const client = await get('client-output').textContent();
+      assert.match(client, /wss:\/\/dexample\.cloudfront\.net/);
+      assert.match(client, /transport = "websocket"/);
+      assert.match(client, /device_auth = "mtls"/);
+      assert.doesNotMatch(client, /masque|BEGIN .*KEY/i);
+      assert(!client.includes(group));
+      assert((await get('service-http-output').textContent()).includes(`client_group_id = "${group}"`));
+      assert(!(await get('grant-http-output').textContent()).includes(group));
+      await page.locator('[data-copy="client"]').click();
+      assert.equal(await page.evaluate(() => window.copiedSample), client);
+      for (const kind of ['client', 'service-http', 'grant-http']) {
+        const [download] = await Promise.all([
+          page.waitForEvent('download'),
+          page.locator(`[data-download="${kind}"]`).click(),
+        ]);
+        assert.equal(await fs.readFile(await download.path(), 'utf8'), await get(kind + '-output').textContent());
+      }
+      await get('server-host').fill('https://invalid.example/');
+      assert(await page.locator('[data-download="client"]').isDisabled());
+      await get('server-host').fill('relay.example');
+      await get('demo').uncheck();
+      await get('echo-enabled').check();
+      assert.match(await get('client-output').textContent(), /type = "echo"/);
+      assert.equal(await page.locator('#cfg-owner-output [data-output]').count(), 4);
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+      await get('demo').check();
+      assert(!(await get('echo-enabled').isChecked()));
+      assert.deepEqual(activity, []);
+      assert.deepEqual(failures, []);
+      await context.close();
+      console.log(`PASS local configuration at ${width}px including copy, files, group, invalid host and service selection`);
+    }
+  }
+
   try {
     browser = await chromium.launch({ headless: true, channel: 'chrome' });
+    if (process.env.SITE_ONLY !== 'http-proxy') await verifyConfigure();
+    if (process.env.SITE_ONLY === 'configure') return;
     await verifyHttpProxy();
     if (process.env.SITE_ONLY === 'http-proxy') return;
 

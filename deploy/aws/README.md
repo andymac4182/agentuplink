@@ -7,8 +7,9 @@ volume, a public IPv4 address and your existing Route 53 public zone. The
 relay listens for callers on HTTPS 8443. It accepts device WebSockets
 only from CloudFront on 9443, with a dedicated origin mTLS identity.
 Redis runs on loopback with TLS, mandatory client certificates and AOF.
-There is no public admin listener, SSH rule, inbound device port, load
-balancer or NAT gateway.
+The optional phone app serves the guided test and a password-protected
+enrollment page on HTTPS 443. The registration command accepts only a
+local socket. No SSH rule, load balancer or NAT gateway is needed.
 
 The hosted example and the operator’s computer each have their own device
 certificate and service UUID. Both can expose a small local status endpoint.
@@ -16,6 +17,39 @@ Only the service configured on that device receives the request. The
 hosted client connects out through the distribution just like the external
 client. Running that fixture on the same host saves a second instance.
 It does not establish high availability or isolation between machines.
+
+## Try the guided demo
+
+Open the stack’s `PhoneUrl` in a browser on a phone or laptop. The QR code
+on the walkthrough contains only the demo URL. The relay and both clients
+are the standard release binaries. The profile chooses the HTTP-only
+consumer listener and WebSocket mTLS through CloudFront. Every client
+initiates its own outbound connections, including those on the demo host.
+
+- **Try the hosted clients.** The browser displays a code for three minutes.
+  The operator opens `Approve phone.command` on the prepared Mac and types
+  the eight digits. Approval tests the hosted service before activating the
+  session. Send the same request twice to the hosted group and compare the
+  responding clients. The group can use one member if the other is offline.
+  Select a specific client to check it independently. Sign out when done.
+  The browser has at most ten minutes, bounded by the test token lifetime.
+- **Connect my own device.** Open `/enroll` on the admin phone. On the
+  prepared Mac, open `Copy enrollment password.command` and paste the
+  password only on the trusted admin page. Sign in and create an invitation.
+  Choose **This client only** or **Join test group**. On the prepared Mac,
+  open `Enroll a new client.command`. On another Mac or Linux computer use
+  **Already have an invitation?** for the verified client download and the
+  Python 3.11 helper. Enter the one-time code at the terminal prompt.
+  The key stays on the computer. Compare its ID and public-key fingerprint
+  with the admin display before approving the matching code. Leave the
+  terminal running, test the client, then stop it with Control-C and revoke
+  access. Repeat with two invitations to exercise a fresh test group.
+
+The hosted group and the enrollment test group use different service IDs
+and different principals. An invitation never adds an unknown computer to
+the hosted group. The browser can request only the predefined status test.
+To configure a separate deployment, use the [configuration generator](https://agentuplink.dev/docs/configure).
+It generates TOML locally and never submits it to the demo.
 
 ## Budget and lifetime
 
@@ -139,7 +173,8 @@ python3 -B source/deploy/aws/pair.py host public dexample.cloudfront.net
 
 Use the Linux Arm64 archive built from the chosen commit by the main
 release workflow. Check the [release provenance](../../docs/operator.md)
-and the adjacent SHA-256 checksum. Extract only the relay and client.
+and the adjacent SHA-256 checksum. The installer pins those inputs and
+extracts the relay, client and deadman.
 Verify `release.json` names the expected source commit. The single-service
 configuration dedicates the consumer listener to `http-proxy-v1`.
 
@@ -175,6 +210,67 @@ the other device’s service ID must also fail. No destination header is
 valid. To reach a different service, configure an export on that client
 and add its service and grant to the catalog. See [HTTP proxy](../../docs/http-proxy.md).
 If the tunnel breaks after dispatch, treat side effects as unknown.
+
+## Install a second hosted client and enrollment
+
+Run these steps only on the dedicated host from `/root/agentuplink-setup`.
+First stage the checked source under `source/deploy/aws/` and the
+matching examples under `source/examples/`. Set `DEMO_DOMAIN` to the
+public origin name and `EDGE_DOMAIN` to the distribution hostname with
+no scheme or path. For initial activation supply the attestation-verified
+`RELEASE_TAG`, `SOURCE_SHA` and `ARCHIVE_SHA256` as environment variables.
+
+```sh
+export DEMO_DOMAIN EDGE_DOMAIN RELEASE_TAG SOURCE_SHA ARCHIVE_SHA256
+sh source/deploy/aws/install-services.sh
+sh source/deploy/aws/install-release.sh
+sh source/deploy/aws/start-relay.sh
+python3 -B source/deploy/aws/replica.py --bundle host --edge-domain "$EDGE_DOMAIN" --demo-domain "$DEMO_DOMAIN"
+sh source/deploy/aws/install-replica.sh
+```
+
+Use `X-Client-Group-ID` in place of `X-Client-ID` with the shared service
+ID from the first entry in `host/replica/phone/tester.json`. Keep both the
+tenant and principal the same. The two clients run as separate OS accounts
+with independent identities and status services. They share the EC2 failure
+domain. For a high-availability deployment, place them on separate hosts.
+
+On the operator Mac, run `python3 -B deploy/aws/operator.py --bundle "$B" --domain "$DEMO_DOMAIN"`.
+Use `--bin` to select a verified release's `bin` folder. It writes the
+launchers and a random enrollment password into the private bundle.
+Transfer **only** `enrollment-verifier.json` from that bundle to the
+setup directory on the host as root, mode 0600. Keep the password,
+private keys and Mac client profile out of AWS commands and logs.
+
+```sh
+export ENROLLMENT_VERIFIER="$PWD/enrollment-verifier.json"
+python3 -B source/deploy/aws/prepare-enrollment.py --bundle host --edge-domain "$EDGE_DOMAIN"
+sh source/deploy/aws/install-enrollment.sh
+```
+
+The optional installer adds a dedicated test user and two new public trust
+entries. Only the separate local issuer account and the root setup directory
+hold signing keys. Redis remains authoritative for grants, ownership and
+revocation. See [first enrollment](../../docs/device-certificate-lifecycle.md#guided-demo-enrollment)
+for the trust boundaries. The first activation, replica registration and
+enrollment setup are one-shot operations. If a marker exists after an error,
+inspect its local operation result and reconcile the catalog before
+continuing. Never reset the namespace or replay ambiguous writes.
+
+### Verify before sharing
+
+With a locked debug build of the client, relay and deadman, run the
+disposable real-Redis test and browser fixtures. The browser checks need
+Node, Playwright, Chrome and OpenSSL. None of these tests uses the AWS
+account or the operator's keys.
+
+```sh
+python3 -I -B deploy/aws/verify-enrollment.py
+python3 -I -B deploy/aws/test-enroll.py
+node --test deploy/aws/test-phone.cjs deploy/aws/test-enrollment.cjs
+node deploy/aws/verify-phone.cjs
+node deploy/aws/verify-enrollment.cjs
+```
 
 ## Operations and cleanup
 

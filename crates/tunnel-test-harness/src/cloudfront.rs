@@ -1031,7 +1031,16 @@ fn rewrite_request(
 
 fn append_viewer_header(request: &mut Vec<u8>, der: &[u8]) {
     request.extend_from_slice(b"client-cert: :");
-    request.extend_from_slice(base64_standard(der).as_bytes());
+    // The live passthrough edge percent-escapes only the base64 data.
+    // Pooled-origin requests separately exercise plain RFC 9440 fields.
+    for byte in base64_standard(der).bytes() {
+        match byte {
+            b'+' => request.extend_from_slice(b"%2B"),
+            b'/' => request.extend_from_slice(b"%2F"),
+            b'=' => request.extend_from_slice(b"%3D"),
+            _ => request.push(byte),
+        }
+    }
     request.extend_from_slice(b":\r\n");
 }
 

@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Admin enrollment for the Agent Uplink private HTTP proxy demo.">
+  <title>Enroll a client | Agent Uplink</title>
+  <link rel="stylesheet" href="/enroll.css">
+  <script src="/enroll.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <div class="page-shell">
+    <header class="topbar">
+      <a class="brand" href="https://agentuplink.dev/">
+        <span class="brand-mark" aria-hidden="true">↗</span>Agent Uplink
+      </a>
+      <div class="topbar-meta">
+        <span class="admin-label">Admin enrollment</span>
+        <a class="guide-link" href="/">Back to demo</a>
+      </div>
+    </header>
+
+    <main id="main" class="content-grid">
+      <section class="intro" aria-labelledby="page-title">
+        <p class="eyebrow">HTTP PROXY / DEVICE SETUP</p>
+        <h1 id="page-title">Connect your computer</h1>
+        <p class="lede">Try a request to a sample service running on your own Mac or Linux computer. Its private key stays on that computer.</p>
+        <details class="prerequisites" id="computer-setup">
+          <summary>Already have an invitation?</summary>
+          <p>Start here on the computer you want to connect. You only need your one-time code. Leave the admin sign-in to the person who invited you.</p>
+          <ol>
+            <li>On the prepared demo Mac, open <strong>Enroll a new client.command</strong> and skip to step 4.</li>
+            <li>On another computer, install Python 3.11 or newer and OpenSSL. <a href="https://agentuplink.dev/docs/downloads">Download and verify the client</a> for your system. Extract it and open a terminal in the folder containing <code>bin/tunnel-client</code>.</li>
+            <li><a href="/agentuplink-enroll.pyz" download>Download the enrollment helper</a> to Downloads. Run the command below.</li>
+            <li>Enter the one-time code in the terminal. Compare the device ID and verification code with the admin before they approve.</li>
+            <li>Keep that terminal open. Ask the admin to test the client, then press Control-C to stop. A new invitation is needed after an hour.</li>
+          </ol>
+          <div id="guest-command"></div>
+          <p>Expired or already used? Ask the admin for a fresh invitation. Never send the private key or the profile folder.</p>
+        </details>
+        <section class="journey" aria-labelledby="journey-title">
+          <h2 id="journey-title">How it works</h2>
+          <ol id="journey-steps" class="journey-list">
+            <li data-journey-step="prepare"><span>01</span><div><strong>Sign in</strong><p>Use the demo admin password here.</p></div></li>
+            <li data-journey-step="invite"><span>02</span><div><strong>Invite</strong><p>Name a client and choose who can handle requests.</p></div></li>
+            <li data-journey-step="verify"><span>03</span><div><strong>Verify</strong><p>Check that the device ID and code match the terminal.</p></div></li>
+            <li data-journey-step="test"><span>04</span><div><strong>Test</strong><p>Send a request and look for the client that replied.</p></div></li>
+          </ol>
+          <p id="journey-next" class="journey-next" role="status" aria-live="polite">Sign in to invite a device.</p>
+        </section>
+      </section>
+
+      <section id="login-view" class="workspace" aria-labelledby="login-title">
+        <div class="workspace-heading">
+          <div>
+            <p class="eyebrow">ACCESS</p>
+            <h2 id="login-title">Admin sign in</h2>
+          </div>
+          <span id="login-badge" class="session-badge">Signed out</span>
+        </div>
+        <p class="panel-copy">Sign in to invite a computer and approve its key. On the prepared Mac, open <strong>Copy enrollment password.command</strong> and paste the password here.</p>
+        <form id="login-form" novalidate>
+          <label for="password-input">Password</label>
+          <input id="password-input" name="password" type="password" autocomplete="current-password" required>
+          <button id="login-button" class="button button-primary button-wide" type="submit">Sign in</button>
+        </form>
+        <p id="login-error" class="error-text" role="alert" hidden></p>
+        <p class="helper-text">Only share the one-time invitation. Keep the admin password private.</p>
+      </section>
+
+      <section id="admin-view" class="workspace" aria-labelledby="admin-title" hidden>
+        <div class="workspace-heading">
+          <div>
+            <p class="eyebrow">DEVICE SETUP</p>
+            <h2 id="admin-title">Invite a client</h2>
+          </div>
+          <span id="admin-badge" class="session-badge is-ready">Ready</span>
+        </div>
+
+        <form id="invite-form" class="invite-form" novalidate>
+          <fieldset>
+            <legend>New invitation</legend>
+            <label for="name-input">Client name</label>
+            <input id="name-input" name="name" type="text" placeholder="Office Mac" maxlength="32" autocomplete="off" pattern="[A-Za-z0-9 _-]{1,32}" required>
+            <p class="helper-text">Choose a name you’ll recognize, like Office Mac.</p>
+
+            <span class="field-label">Access scope</span>
+            <div class="scope-options">
+              <label class="scope-option">
+                <input type="radio" name="grouped" value="false" checked>
+                <span><strong>This client only</strong><small>Route to this enrolled device</small></span>
+              </label>
+              <label class="scope-option">
+                <input type="radio" name="grouped" value="true">
+                <span><strong>Join test group</strong><small>Let the relay choose an authorized member</small></span>
+              </label>
+            </div>
+            <p class="helper-text">Each invitation reserves a new client ID for the sample status service. To try load balancing, invite two clients to the same test group.</p>
+            <button id="invite-button" class="button button-primary button-wide" type="submit">Create invitation</button>
+          </fieldset>
+        </form>
+        <p id="invite-error" class="error-text" role="alert" hidden></p>
+
+        <section id="invite-notices" class="invite-notices" aria-live="polite" aria-label="New invitations"></section>
+
+        <section class="client-section" aria-labelledby="clients-title">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">DEVICE INVENTORY</p>
+              <h3 id="clients-title">Clients</h3>
+            </div>
+            <span id="client-count" class="count-label">0</span>
+          </div>
+          <div id="client-list" class="client-list">
+            <div class="empty-state">
+              <span class="empty-mark" aria-hidden="true">+</span>
+              <p>No clients yet. Create an invitation to begin.</p>
+            </div>
+          </div>
+        </section>
+
+        <details class="prerequisites">
+          <summary>Connection settings and manual configuration</summary>
+        <div class="scope-summary" aria-label="Demo scope">
+          <div>
+            <span class="meta-label">Test group</span>
+            <code id="group-summary">Not configured</code>
+          </div>
+          <div>
+            <span class="meta-label">HTTP service</span>
+            <code id="service-summary">Not configured</code>
+          </div>
+          <div>
+            <span class="meta-label">CloudFront edge</span>
+            <code id="edge-summary">Not configured</code>
+          </div>
+        </div>
+
+            <label for="port-input">Local test port</label>
+            <input id="port-input" name="port" type="number" min="1024" max="65535" value="19485" inputmode="numeric">
+            <p class="helper-text">The helper chooses its own available port. This value is for the manual config preview only.</p>
+
+          <a href="https://agentuplink.dev/docs/configure">Build a configuration for your own relay</a>
+        </details>
+        <div class="admin-footer">
+          <span id="session-expiry" class="helper-text">Session expires in 10 minutes</span>
+          <button id="logout-button" class="button button-secondary" type="button">Sign out</button>
+        </div>
+        <p id="admin-error" class="error-text" role="alert" hidden></p>
+      </section>
+
+      <noscript><p class="error-text noscript-note">JavaScript is required to manage enrollment.</p></noscript>
+    </main>
+
+    <footer class="footer">Private demo access · one-hour device certificates · no automatic renewal</footer>
+  </div>
+</body>
+</html>

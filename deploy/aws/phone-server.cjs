@@ -21,12 +21,21 @@ const policy = [
   "frame-ancestors 'none'", "form-action 'none'", "object-src 'none'",
 ].join('; ');
 
-function pages(directory) {
+function pages(directory, enrollment = false) {
   const read = name => fs.readFileSync(path.join(directory, name));
+  const home = read('index.html');
   return new Map([
-    ['/', ['text/html; charset=utf-8', read('index.html')]],
+    ['/', ['text/html; charset=utf-8', enrollment ? home : Buffer.from(
+      home.toString('utf8').replace('<div class="other-path">', '<div class="other-path" hidden>'))]],
     ['/app.css', ['text/css; charset=utf-8', read('app.css')]],
     ['/app.js', ['text/javascript; charset=utf-8', read('app.js')]],
+    ...(enrollment ? [
+      ['/enroll', ['text/html; charset=utf-8', read('enroll.html')]],
+      ['/enroll.css', ['text/css; charset=utf-8', read('enroll.css')]],
+      ['/enroll.js', ['text/javascript; charset=utf-8', read('enroll.js')]],
+      ...(fs.existsSync(path.join(directory, 'agentuplink-enroll.pyz')) ?
+        [['/agentuplink-enroll.pyz', ['application/octet-stream', read('agentuplink-enroll.pyz')]]] : []),
+    ] : []),
   ]);
 }
 
@@ -120,9 +129,10 @@ function reply(res, status, body = {}, type = 'application/json') {
   res.end(Buffer.isBuffer(body) ? body : JSON.stringify(body));
 }
 
-async function readBody(req) {
+async function readBody(req, limit = 999) {
   if (req.headers['content-type']?.split(';')[0] !== 'application/json' ||
-      req.headers['transfer-encoding'] || !/^[0-9]{1,3}$/.test(req.headers['content-length'] || '')) {
+      req.headers['transfer-encoding'] || !/^[0-9]{1,4}$/.test(req.headers['content-length'] || '') ||
+      Number(req.headers['content-length']) > limit) {
     throw new Error('Expected a small JSON object');
   }
   let raw = '';
@@ -164,13 +174,17 @@ function callRelay(domain, token, target, route) {
   });
 }
 
-function createTester({domain, targets, assets, dispatch = callRelay, now = Date.now}) {
+function createTester({domain, targets, assets, dispatch = callRelay, now = Date.now, enrollment}) {
   if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) throw new Error('Configure a public demo domain');
   const configuredTargets = validateTargets(targets);
   const sessions = new Map();
   const buckets = new Map();
+  const registrar = enrollment && require('./enrollment.cjs').createEnrollment({
+    domain, reply, readBody, dispatch, admitted, now, config: enrollment,
+  });
   let inFlight = 0;
   function expire() {
+    registrar?.expire();
     for (const [key, s] of sessions) if (s.until <= now()) sessions.delete(key);
     for (const [key, b] of buckets) if (b.until <= now()) buckets.delete(key);
   }
@@ -210,10 +224,14 @@ function createTester({domain, targets, assets, dispatch = callRelay, now = Date
     const get = req.method === 'GET';
     if (get && assets.has(route)) {
       const [type, bytes] = assets.get(route);
+      if (route === '/agentuplink-enroll.pyz') {
+        res.setHeader('Content-Disposition', 'attachment; filename="agentuplink-enroll.pyz"');
+      }
       return reply(res, 200, bytes, type);
     }
     if (get && route === '/favicon.ico') return reply(res, 204);
     expire();
+    if (registrar && route.startsWith('/api/enroll/')) return registrar.handle(req, res);
     if (get && route === '/api/session') return reply(res, 200, describe(current(req)));
     if (req.method !== 'POST') return reply(res, 404);
     if (req.headers.origin !== 'https://' + domain) return reply(res, 403);
@@ -293,7 +311,9 @@ module.exports = {createTester, pages};
 if (require.main === module) {
   const root = process.argv[2];
   const config = JSON.parse(fs.readFileSync(path.join(root, 'tester.json'), 'utf8'));
-  const tester = createTester({...config, assets: pages(path.join(__dirname, 'phone'))});
+  const enrollmentPath = path.join(root, 'enrollment.json');
+  const enrollment = fs.existsSync(enrollmentPath) && JSON.parse(fs.readFileSync(enrollmentPath, 'utf8'));
+  const tester = createTester({...config, enrollment, assets: pages(path.join(__dirname, 'phone'), !!enrollment)});
   setInterval(tester.expire, 5000).unref();
   const server = https.createServer({
     key: fs.readFileSync(path.join(root, 'key.pem')),

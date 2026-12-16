@@ -79,6 +79,12 @@ in one or more `Client-Cert-Chain` fields. The combined limit is four
 certificates and 32 KiB of encoded certificate headers. A previous
 viewer on the same origin connection cannot authorize the next request.
 
+The live CloudFront distribution percent-encodes `+`, `/` and `=` inside
+the base64 data. The relay recognizes only those three escapes, once,
+after checking the original header sizes and the list and byte-sequence
+delimiters. Plain RFC 9440 byte sequences remain valid. Both forms
+require the same pinned origin, trusted chain and device authorization.
+
 ## Check the deployment
 
 ```sh

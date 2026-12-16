@@ -511,8 +511,10 @@ ticket-bound data and the existing owner checks. Keep the direct, embedded
 and private peer trust paths independent. This expands the admission and
 identity checks alongside EC-019, EC-023 and EC-025.
 
-In progress. Completed at —. Local origin and cluster tests pending.
-Hosted AWS distribution checks are separate from local verification.
+In progress. Completed at —. The simulated origin now models the escaped
+base64 observed at the real edge. Keep both the plain and escaped forms
+in regression coverage. The corrected cluster rerun and hosted acceptance
+remain separate checks.
 
 ## HTTP proxy routing (M0-25)
 
@@ -679,3 +681,4 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-16T18:35:12+10:00 — The EC-019 fixture used its 1.5 s trust window during setup. The revised owner probe starts after both initial responses. Six repeats passed with real lease expiry followed by signed trust expiry and sibling continuity. Full M7 remains in progress.
 - 2026-12-16T18:59:14+10:00 — New scope for [M0-29](#http-client-groups-m0-29), covering active-active selection with distinct device credentials. The E1-33 full-suite timeout remains under review after two isolated passes.
 - 2026-12-16T19:31:50+10:00 — M0-29 local verification in progress. The HTTP proxy harness exercised group membership, tenant isolation, independent grants, service matching, header stripping, round-robin dispatch, disconnect and revocation. A two-process client test verified restoration. Re-run the complete cluster and payload checks and confirm the deployed client group before closing the row.
+- 2026-12-16T20:21:20+10:00 — M0-24 and M0-29. The 91-step local M7 run completed for the group changes. A live CloudFront upgrade exposed percent-escaped base64 in the leaf and chain. The updated local origin and HTTP proxy gates and payload scans passed. Repeat M7 on the integrated revision and verify both clients through the signed hosted release.

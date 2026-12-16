@@ -234,7 +234,8 @@ curl -q -fsS --noproxy '*' --max-time 5 --retry 8 --retry-connrefused \
     "https://$DEMO_DOMAIN:8443/readyz" -o "$incoming/readyz"
 
 systemctl enable --now agentuplink-status-replica.service
-curl -q -fsS --noproxy '*' --max-time 5 http://127.0.0.1:19486/status \
+curl -q -fsS --noproxy '*' --max-time 5 --retry 8 --retry-connrefused --retry-delay 1 \
+    http://127.0.0.1:19486/status \
     -o "$incoming/status.json"
 python3 -I - "$incoming/status.json" <<'PY'
 import json
@@ -249,7 +250,7 @@ PY
 systemctl restart agentuplink-device.service
 systemctl enable --now agentuplink-replica.service
 systemctl restart agentuplink-phone.service
-curl -q -fsS --noproxy '*' --max-time 5 \
+curl -q -fsS --noproxy '*' --max-time 5 --retry 8 --retry-connrefused --retry-delay 1 \
     --resolve "$DEMO_DOMAIN:443:127.0.0.1" "https://$DEMO_DOMAIN/" \
     -o "$incoming/phone.html"
 

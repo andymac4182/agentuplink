@@ -94,6 +94,7 @@ restoration of arbitrary backups.
 | [Operator guide](docs/operator.md) | Download, verify, credentials, deployment, readiness and diagnostics, executed by a docs check; what the alpha cannot do yet |
 | [Production deployment goal](docs/production-readiness.md) | Current readiness review, release-blocking work, candidate checks and deployment completion criteria |
 | [CloudFront device connections](docs/cloudfront.md) | Authenticate a device over WebSockets through a pinned CloudFront origin |
+| [Guided AWS demo](deploy/aws/README.md#try-the-guided-demo) | Try the hosted group, enroll your own computer and test a fixed HTTP service |
 | [HTTP proxy](docs/http-proxy.md) | Pass an ordinary path and query to a fixed device service using two routing headers |
 | [Device transports](docs/device-transports.md) | Choose WebSocket, MASQUE over UDP or TCP, or automatic selection |
 | [Device certificates](docs/device-certificate-lifecycle.md) | Approve a first device, bind its key to one identity and renew or revoke access |

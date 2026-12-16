@@ -1,5 +1,10 @@
 # Operator guide (private alpha)
 
+For the optional single-host HTTP demo, see the
+[guided enrollment procedure](device-certificate-lifecycle.md#guided-demo-enrollment)
+before issuing or revoking a demo certificate. Phone pairing and admin
+approval grant different permissions.
+
 Status: written for task row M6-02 on 2026-09-23 against `origin/main` at
 `dd12b1c`; section 2.3 (catalog provisioning and first incarnation activation)
 added for task row M6-C21 on 2026-09-23 against `0da55ac`; sections 3.1 and

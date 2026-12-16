@@ -56,6 +56,42 @@ Keep the device issuer, peer trust, origin identity and public web certificates
 separate. The phone tester's code authorizes a brief test session only. It
 cannot issue certificates, enroll clients, or grant services.
 
+## Guided demo enrollment
+
+The [AWS walkthrough](../deploy/aws/README.md#try-the-guided-demo) adds a
+separate admin session on the phone site. A random operator password
+authenticates a 15-minute session. The normal phone test and the QR code
+confer no enrollment rights. Keep the password on the operator side.
+
+1. The admin reserves a random device UUID for the configured tenant,
+   test user and HTTP service. Group membership is established when the
+   invitation is created. The server stores a digest of a single-use
+   code with a ten-minute deadline. The enrolling user needs only this
+   invitation, never the admin password.
+2. The helper consumes the invitation over HTTPS. It generates a local
+   P-256 key and submits only the signed CSR for the assigned UUID.
+   Compare the full public-key fingerprint and ID independently. The
+   short matching code is a prompt to check the intended computer.
+3. On approval, a separate local instance of `tunnel-relay demo-enrollment`
+   verifies the CSR again. The pinned public key can be registered only
+   once in this demo, even across different invitations. The issuer limits
+   the leaf lifetime to one hour and creates a device record and an
+   equally bounded HTTP grant. The private device key never travels to it.
+   Redis authorizes each actual service request. Local receipts record
+   decisions and prevent duplicate issuance after a restart.
+4. The client imports the certificate, connects via CloudFront and serves
+   only the sample HTTP service on loopback. A short test token stays on
+   the server. The admin can revoke the client and test other members.
+   A failed or ambiguous issuance must be reconciled before another try.
+
+An issued certificate is distinct from an online tunnel. If the terminal
+is closed, reopen the private profile with the helper's `--resume` option
+before expiry. After expiry enroll again with a fresh key. There is no
+unattended hourly renewal here. Pre-provisioned hosted clients and the
+operator's original test client use the separate fixed demo credentials.
+This single-host password flow is for the demo. The production design
+below requires stronger approval and separation of signing authority.
+
 ## A separate approval path for automated enrollment
 
 **Proposal.** Keep the device tunnel mTLS-only. Add an HTTPS enrollment

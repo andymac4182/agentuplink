@@ -3635,6 +3635,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.30.0",
@@ -3658,6 +3659,8 @@ dependencies = [
  "tunnel-transport",
  "uuid",
  "winapi-util",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -4155,6 +4158,7 @@ dependencies = [
  "lazy_static",
  "nom",
  "oid-registry",
+ "ring",
  "rusticata-macros",
  "thiserror",
  "time",

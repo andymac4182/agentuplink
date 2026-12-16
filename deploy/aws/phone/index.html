@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta name="description" content="Send a test HTTP request through Agent Uplink to an enrolled client.">
-  <title>Phone tester | Agent Uplink</title>
+  <title>Try the tunnel | Agent Uplink</title>
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
 </head>
@@ -25,26 +25,36 @@
       <section class="intro" aria-labelledby="page-title">
         <p class="eyebrow">HTTP PROXY / LIVE DEMO</p>
         <h1 id="page-title">Test the HTTP tunnel</h1>
-        <p class="lede">Choose a client and send a GET request to its local HTTP service.</p>
+        <p class="lede">Ask a computer for its status from this browser. Each computer runs a client that connects out through CloudFront.</p>
         <ol class="route-note" aria-label="Request path">
-          <li>Phone</li><li>CloudFront</li><li>Relay</li><li>Client</li><li>Service</li>
+          <li>Browser</li><li>Relay</li><li>CloudFront</li><li>Client</li><li>Service</li>
+        </ol>
+        <ol class="progress" aria-label="Hosted client test">
+          <li aria-current="step">Choose</li>
+          <li>Pair</li>
+          <li>Send</li>
+          <li>Compare</li>
         </ol>
       </section>
 
       <section class="workspace" aria-labelledby="workspace-title">
         <div class="workspace-heading">
-          <h2 id="workspace-title">Phone session</h2>
+          <h2 id="workspace-title">Get started</h2>
           <span id="session-badge" class="session-badge" role="status">Checking</span>
         </div>
         <div id="signed-out-view">
-          <p>Pair this phone for up to 10 minutes. You’ll need the Mac that holds the demo signing key.</p>
-          <button id="pair-button" class="button button-primary button-wide" type="button" disabled>Pair this phone</button>
+          <p>Two clients are already set up. You’ll need the demo operator to approve your browser for 10 minutes.</p>
+          <button id="pair-button" class="button button-primary button-wide" type="button" disabled>Try the hosted clients</button>
+          <div class="other-path">
+            <p>Have an admin password or an invitation? Use a Mac or Linux computer to run a new client.</p>
+            <a class="button button-secondary button-wide" href="/enroll">Connect my own device <span aria-hidden="true">→</span></a>
+          </div>
           <noscript><p class="error-text">Enable JavaScript to pair your phone.</p></noscript>
         </div>
         <div id="pending-view" hidden>
-          <p>On the Mac, open <strong>Approve phone.command</strong> and enter these digits.</p>
+          <p>On the operator’s Mac, open <strong>Approve phone.command</strong> and enter the eight digits below.</p>
           <output id="pair-code" class="pair-code" aria-label="Pairing code"></output>
-          <p class="helper-text">Only approve your own phone. Keep this page open while you pair.</p>
+          <p class="helper-text">Keep this page open. The request form appears automatically after approval. If the code expires, start again.</p>
         </div>
         <div id="ready-view" hidden>
           <form id="run-form">
@@ -64,6 +74,7 @@
               <span id="response-elapsed"></span>
             </div>
             <p id="response-client" class="response-client" hidden></p>
+            <p id="next-test" class="helper-text"></p>
             <pre id="response-body" tabindex="0" aria-label="Response body"></pre>
           </section>
           <details id="routing">

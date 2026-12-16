@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Install demo shortcuts and an enrollment password in a private Mac bundle."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+
+from prepare import REPO_ROOT, _validate_host
+
+HEADER = """#!/bin/zsh -f
+set -euo pipefail
+umask 077
+cd -- "${0:A:h}"
+export PATH="$PWD/app/target/debug:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+export PYTHONDONTWRITEBYTECODE=1
+scripts="$PWD/app/deploy/aws"
+"""
+
+
+def _put(path, data, mode):
+    tmp = path.with_name("." + path.name + "." + secrets.token_hex(8))
+    with open(tmp, "x", encoding="utf-8") as output:
+        os.fchmod(output.fileno(), mode)
+        output.write(data)
+    os.replace(tmp, path)
+
+
+def setup(root, domain, binary_dir):
+    base = root.expanduser().resolve(strict=True)
+    if base.is_relative_to(REPO_ROOT) or base.stat().st_uid != os.getuid() or base.stat().st_mode & 0o077:
+        raise ValueError("Use your private operator bundle outside the repository")
+    domain = _validate_host(domain)
+    for item in ("device/client.toml", "relay/records.toml", "private-ca/oidc-issuer-key.pem"):
+        if not (base / item).is_file():
+            raise ValueError("Prepare a device and offline signing bundle first")
+    app = base / "app"
+    scripts, examples, binaries = app / "deploy/aws", app / "examples", app / "target/debug"
+    for directory in (scripts, examples, binaries):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for script in ("enroll.py", "prepare.py", "status.py", "approve.py", "local_demo.py", "viewer_roots.py"):
+        _put(scripts / script, Path(__file__).with_name(script).read_text(), 0o600)
+    subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).with_name("package-enrollment.py")),
+                    str(scripts / "agentuplink-enroll.pyz")], check=True, stdout=subprocess.DEVNULL)
+    for example in ("cloudfront-relay.toml", "m6-catalog-proxy.toml", "http-proxy-client.toml"):
+        _put(examples / example, (REPO_ROOT / "examples" / example).read_text(), 0o600)
+    for name in ("tunnel-client", "tunnel-deadman", "tunnel-relay"):
+        src = binary_dir / name
+        if not os.access(src, os.X_OK):
+            raise ValueError("Expected executable " + name)
+        incoming = binaries / ("." + name + "." + secrets.token_hex(8))
+        shutil.copyfile(src, incoming)
+        incoming.chmod(0o700)
+        os.replace(incoming, binaries / name)
+    account = base / "enrollment-password.txt"
+    verifier = base / "enrollment-verifier.json"
+    if not account.exists() and not verifier.exists():
+        password = secrets.token_urlsafe(24)
+        salt = secrets.token_bytes(16)
+        key = hashlib.scrypt(password.encode("ascii"), salt=salt, n=16384, r=8, p=1, dklen=32)
+        _put(account, password, 0o600)
+        _put(verifier, json.dumps(dict(salt=salt.hex(), verifier=key.hex())), 0o600)
+    for p in (account, verifier):
+        if (p.is_symlink() or not p.is_file() or p.stat().st_uid != os.getuid()
+                or stat.S_IMODE(p.stat().st_mode) != 0o600):
+            raise ValueError("Check the private enrollment password and verifier files")
+    shortcuts = {
+        "Approve phone": f'exec python3 -I -B "$scripts/approve.py" --domain {domain} --bundle "$PWD"\n',
+        "Copy enrollment password": f"""echo 'This copies the admin password for https://{domain}/enroll.'
+echo 'Paste it only on that page, then clear the clipboard.'
+/usr/bin/pbcopy < enrollment-password.txt
+echo 'Password copied.'
+""",
+        "Enroll a new client": f'exec python3 -I -B "$scripts/agentuplink-enroll.pyz" --server https://{domain} --client "$PWD/app/target/debug/tunnel-client"\n',
+        "Test two clients locally": 'exec python3 -B "$scripts/local_demo.py" --interactive\n',
+        "Start local client": """python3 -I -B "$scripts/status.py" &
+backend=$!
+trap 'kill "$backend" 2>/dev/null || true' EXIT
+sleep 1
+kill -0 "$backend" || { echo 'Could not start the local test service.'; exit 1; }
+echo 'Keep this window open. Press Control-C to take the local client offline.'
+tunnel-client connect --config "$PWD/device/client.toml"
+""",
+    }
+    for label, body in shortcuts.items():
+        dest = base / (label + ".command")
+        _put(dest, HEADER + body, 0o700)
+        subprocess.run(["/bin/zsh", "-n", str(dest)], check=True)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument("--domain", required=True)
+    parser.add_argument("--bin", type=Path, default=REPO_ROOT / "target/debug")
+    args = parser.parse_args()
+    try:
+        setup(args.bundle, args.domain, args.bin)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        sys.exit("Check the private bundle, server hostname and required binaries.")
+    print("Installed private demo shortcuts. Only enrollment-verifier.json goes to the demo host.")

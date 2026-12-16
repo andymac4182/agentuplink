@@ -65,6 +65,12 @@ test-hooks = []
 [target.'cfg(unix)'.dependencies]
 # M6-C155: read the soft open-file limit at startup; no unsafe code.
 rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
+# The separate socket-activated demo enrollment command issues only signed
+# P-256 CSRs for its configured test scope. No HTTP enrollment route in serve.
+rcgen = "0.13"
+time = "0.3"
+x509-parser = { version = "0.17", features = ["verify"] }
+zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"

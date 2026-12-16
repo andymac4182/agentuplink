@@ -164,10 +164,33 @@ fn decode_certificate(value: &[u8]) -> Result<Vec<u8>, ()> {
     if value.len() < 2 || value[0] != b':' || value[value.len() - 1] != b':' {
         return Err(());
     }
-    let encoded = &value[1..value.len() - 1];
-    if encoded.is_empty() || encoded.contains(&b':') {
+    let field = &value[1..value.len() - 1];
+    if field.is_empty() {
         return Err(());
     }
+    // CloudFront escapes non-alphanumeric base64 characters inside each
+    // byte sequence. Keep framing and the size budget on the wire bytes.
+    // A generic URL decoder could change '+' or accept nested delimiters.
+    let mut normalized = Vec::new();
+    let encoded = if field.contains(&b'%') {
+        normalized.reserve_exact(field.len());
+        let mut bytes = field.iter().copied();
+        while let Some(byte) = bytes.next() {
+            normalized.push(if byte == b'%' {
+                match (bytes.next(), bytes.next()) {
+                    (Some(b'2'), Some(b'B' | b'b')) => b'+',
+                    (Some(b'2'), Some(b'F' | b'f')) => b'/',
+                    (Some(b'3'), Some(b'D' | b'd')) => b'=',
+                    _ => return Err(()),
+                }
+            } else {
+                byte
+            });
+        }
+        normalized.as_slice()
+    } else {
+        field
+    };
     let der = STANDARD
         .decode(encoded)
         .or_else(|_| STANDARD_NO_PAD.decode(encoded))
@@ -200,6 +223,44 @@ mod tests {
             decode_certificate(wrapped(&der, false).as_bytes()).unwrap(),
             der
         );
+    }
+
+    #[test]
+    fn cloudfront_escapes_base64_in_leaf_and_chain_without_changing_framing() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CLIENT_CERT, HeaderValue::from_static(":%2B%2F8%3D:"));
+        headers.append(
+            CLIENT_CERT_CHAIN,
+            HeaderValue::from_static(":%2b%2f8%3d:, :+/8:"),
+        );
+        headers.append(CLIENT_CERT_CHAIN, HeaderValue::from_static(":MAA%3D:"));
+        let certs = certificate_chain(&headers).unwrap();
+        assert_eq!(certs.len(), 4);
+        for cert in &certs[..3] {
+            assert_eq!(cert.as_ref(), &[0xfb, 0xff]);
+        }
+        assert_eq!(certs[3].as_ref(), &[0x30, 0]);
+        headers.append(CLIENT_CERT_CHAIN, HeaderValue::from_static(":MAA%3D:"));
+        assert!(certificate_chain(&headers).is_err());
+    }
+
+    #[test]
+    fn rejects_escaped_framing_alphabet_controls_and_double_encoding() {
+        for input in [
+            "%3AMAA%3D%3A",
+            ":MAA%3D%3A%2C%20%3AMAA%3D:",
+            ":MAA%253D:",
+            ":%4DAA%3D:",
+            ":MAA%0A:",
+            ":MAA%00:",
+            ":MAA%:",
+            ":MAA%3:",
+            ":MAA%XX:",
+            ":MAA%3D%3D:",
+            ":MAA%3D;param:",
+        ] {
+            assert!(decode_certificate(input.as_bytes()).is_err(), "{input}");
+        }
     }
 
     #[test]
