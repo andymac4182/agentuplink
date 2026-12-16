@@ -319,6 +319,30 @@ impl HttpHandlers {
         self
     }
 
+    /// Register every configured fixed-destination HTTP proxy export. The
+    /// proxy backend owns the upstream handler; this registry only binds it
+    /// to the configured service identifier in the same way as MCP/ACP/CUA.
+    pub fn with_proxy_exports(
+        mut self,
+        config: &crate::RuntimeConfig,
+    ) -> Result<Self, &'static str> {
+        for (service_id, export) in &config.exports {
+            let Some(proxy) = &export.proxy else { continue };
+            if export.kind != crate::ExportKind::HttpForward {
+                return Err("a proxy table is only valid on an http-forward export");
+            }
+            if export.mcp.is_some()
+                || export.acp.is_some()
+                || export.cua.is_some()
+                || export.fs.is_some()
+            {
+                return Err("an export carries one of a proxy, mcp, acp or cua table, never two");
+            }
+            self.exports.insert(service_id.clone(), proxy.export()?);
+        }
+        Ok(self)
+    }
+
     pub(crate) fn export(&self, service_id: &str) -> Option<&HttpExport> {
         self.exports.get(service_id)
     }
@@ -855,5 +879,56 @@ mod stranded_reply_tests {
             matches!(event, CarrierEvent::Closed),
             "a stranded read must report the carrier closed"
         );
+    }
+}
+
+#[cfg(test)]
+mod proxy_registration_tests {
+    use super::HttpHandlers;
+
+    #[test]
+    fn registers_a_configured_http_proxy_export() {
+        let mut config = crate::RuntimeConfig::default();
+        config.exports.insert(
+            "44444444-4444-4444-8444-444444444444".to_owned(),
+            crate::ExportConfig {
+                kind: crate::ExportKind::HttpForward,
+                device_canary: None,
+                mcp: None,
+                acp: None,
+                fs: None,
+                cua: None,
+                proxy: Some(crate::HttpProxyConfig {
+                    upstream: "https://api.example.com".to_owned(),
+                }),
+            },
+        );
+        let handlers = HttpHandlers::new()
+            .with_proxy_exports(&config)
+            .expect("proxy export registration");
+        assert!(handlers.contains("44444444-4444-4444-8444-444444444444"));
+    }
+
+    #[test]
+    fn refuses_a_proxy_table_on_a_non_http_export() {
+        let mut config = crate::RuntimeConfig::default();
+        config.exports.insert(
+            "echo-proxy".to_owned(),
+            crate::ExportConfig {
+                kind: crate::ExportKind::Echo,
+                device_canary: Some("fixture".to_owned()),
+                mcp: None,
+                acp: None,
+                fs: None,
+                cua: None,
+                proxy: Some(crate::HttpProxyConfig {
+                    upstream: "https://api.example.com".to_owned(),
+                }),
+            },
+        );
+        let error = HttpHandlers::new()
+            .with_proxy_exports(&config)
+            .expect_err("proxy table on echo export");
+        assert!(error.contains("only valid on an http-forward export"));
     }
 }

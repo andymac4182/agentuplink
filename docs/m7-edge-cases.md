@@ -502,6 +502,30 @@ completion dates. The inter-relay protocol and trust remain separate.
 
 In progress. Completed at —. Mixed traffic, quiet sockets, fallback, the three-relay path and seven TCP faults passed locally. Verify default-interval rotations and the combined M7 rerun.
 
+## CloudFront device ingress (M0-24)
+
+Use a separate authenticated origin connection to the device listener.
+Every WebSocket upgrade needs a freshly verified viewer certificate.
+Test missing, untrusted, malformed and mismatched credentials, control,
+ticket-bound data and the existing owner checks. Keep the direct, embedded
+and private peer trust paths independent. This expands the admission and
+identity checks alongside EC-019, EC-023 and EC-025.
+
+In progress. Completed at —. Local origin and cluster tests pending.
+Hosted AWS distribution checks are separate from local verification.
+
+## HTTP proxy routing (M0-25)
+
+The consumer sends `X-Client-ID` and `X-Service-ID`. Match the exact pair,
+tenant and `http:invoke` grant on every request. The client selects the
+configured upstream for that export. Keep the caller's path and query and
+strip the selectors and bearer token before forwarding. Reject destination
+overrides. Exercise two devices and multiple services behind a simulated
+CloudFront origin, including incorrect pairs and revoked access.
+
+In progress. Completed at —. Verify device selection, negative controls,
+the local HTTP backend and the standard remote-owner regression suite.
+
 ## M7 completion rule
 
 The matrix is complete only when every applicable row has a concrete test or
@@ -641,3 +665,9 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-16T16:01:58+10:00 — Reopened the M4-81 SDK check after two zero-exchange timeouts. M0-23 and M2-08 now include a silent UDP path, idle heartbeat coverage and a split ingress over the existing private link.
 - 2026-12-16T16:26:46+10:00 — [M4-76 and M4-81](tasks.md) passed the full M4 rerun and the SDK case passed 47 repeats. Hosted M7 passed on `f9f6b6dd`. Earlier intermittent ledger waits remain unexplained. For M0-23 and M2-08 the split route, 33-second idle check, all seven TCP faults and three diagnostic scans passed locally. Added a three-rotation default-interval run on both MASQUE carriers. The complete M7 rerun is pending.
 - 2026-12-16T16:35:23+10:00 — [M2-08](tasks.md) first local completion. Each carrier passed 3,522 authenticated records over three 300-second rotations. Both returned to two steady sockets with zero replay and closed with no sessions left. The [split route](../crates/tunnel-test-harness/src/production_cluster/masque.rs) and all three scanner gates also passed. M0-23 awaits the full M7 run.
+- 2026-12-16T17:01:48+10:00 — New scope for [M0-24](tasks.md) covers CloudFront device connections. Preserve the original 98 case dates and the direct and embedded device paths.
+- 2026-12-16T17:01:48+10:00 — M0-23 verification update. On `c510256c` the C11 diagnostic pass repeated FP-05 after 89 commands. A sibling tenant received HTTP 503 with an unknown outcome during owner loss. All 15 isolated FP-05 trials, then the C11 and OG-02 commands, passed. Cause unconfirmed. Keep the original isolation assertion and repeat the full sequence after M0-24.
+- 2026-12-16T17:22:53+10:00 — New [M0-25](tasks.md) scope adds authenticated header-selected HTTP proxying through the client. The existing EC-019, EC-023, EC-025 and other cases retain their original completion times.
+- 2026-12-16T17:31:31+10:00 — Revised [M0-25](tasks.md) to require both device and service headers. Device configuration fixes each upstream. This supersedes the proposal to supply a destination in the request.
+- 2026-12-16T18:18:28+10:00 — The combined M0-24/M0-25 rerun stopped in the EC-019 live membership replacement integration test. Investigate and rerun before marking the new scope complete. This leaves prior dated evidence unchanged.
+- 2026-12-16T18:35:12+10:00 — The EC-019 fixture used its 1.5 s trust window during setup. The revised owner probe starts after both initial responses. Six repeats passed with real lease expiry followed by signed trust expiry and sibling continuity. Full M7 remains in progress.

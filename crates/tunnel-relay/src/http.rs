@@ -535,6 +535,7 @@ use crate::{
 };
 
 /// Key proof in protocol on the device routes (task row E1-04).
+pub(crate) mod cloudfront;
 pub(crate) mod device_proof;
 pub(crate) mod forward;
 /// The filesystem endpoint: descriptor, WSS upgrade and byte pump.
@@ -879,39 +880,60 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
         http_forward,
         device_key_proof: None,
     };
-    Router::new()
-        .merge(health::router::<HttpState>(state.peer.clone(), readiness))
-        .route("/v1/devices", get(list_devices))
-        .route("/v1/devices/{device}/services", get(list_services))
-        .route("/v1/devices/{device}/services/{service}/echo", post(echo))
-        .route(
-            "/v1/devices/{device}/services/{service}/stream",
-            get(echo_stream),
-        )
-        .route(
-            "/v1/devices/{device}/services/{service}/http/{*path}",
-            axum::routing::any(crate::http::forward::http_forward_route),
-        )
-        // M3-11: RFC 9728 protected-resource metadata for every
-        // `http-forward` route, at the path-inserted well-known location.
-        .route(
-            "/.well-known/oauth-protected-resource/v1/devices/{device}/services/{service}/http/{*path}",
-            get(crate::http::forward::authorization::protected_resource_metadata_route),
-        )
-        // One URL for the descriptor and the upgrade, registered for every
-        // method so the 405 is this route's own typed answer rather than the
-        // router's fallback: the contract requires the filesystem error body
-        // there too.
-        .route(
-            "/v1/devices/{device}/services/{service}/fs",
-            axum::routing::any(crate::http::fs::fs_route),
-        )
-        // A known path with an unserved method is a typed not-dispatched
-        // rejection, so a GET/HEAD/OPTIONS shape at the POST-only echo route
-        // is proven never to select, reselect or dispatch to an owner.
-        .method_not_allowed_fallback(method_not_allowed)
-        .with_state(state)
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+    let proxy_only = state
+        .http_forward
+        .as_ref()
+        .is_some_and(crate::http::forward::is_http_proxy_only);
+    let health = health::router::<HttpState>(state.peer.clone(), readiness);
+    let health = if proxy_only {
+        health.layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::http::forward::http_proxy_health_gate,
+        ))
+    } else {
+        health
+    };
+    if proxy_only {
+        Router::new()
+            .merge(health)
+            .fallback(crate::http::forward::http_proxy_route)
+            .with_state(state)
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+    } else {
+        Router::new()
+            .merge(health)
+            .route("/v1/devices", get(list_devices))
+            .route("/v1/devices/{device}/services", get(list_services))
+            .route("/v1/devices/{device}/services/{service}/echo", post(echo))
+            .route(
+                "/v1/devices/{device}/services/{service}/stream",
+                get(echo_stream),
+            )
+            .route(
+                "/v1/devices/{device}/services/{service}/http/{*path}",
+                axum::routing::any(crate::http::forward::http_forward_route),
+            )
+            // M3-11: RFC 9728 protected-resource metadata for every
+            // `http-forward` route, at the path-inserted well-known location.
+            .route(
+                "/.well-known/oauth-protected-resource/v1/devices/{device}/services/{service}/http/{*path}",
+                get(crate::http::forward::authorization::protected_resource_metadata_route),
+            )
+            // One URL for the descriptor and the upgrade, registered for every
+            // method so the 405 is this route's own typed answer rather than the
+            // router's fallback: the contract requires the filesystem error body
+            // there too.
+            .route(
+                "/v1/devices/{device}/services/{service}/fs",
+                axum::routing::any(crate::http::fs::fs_route),
+            )
+            // A known path with an unserved method is a typed not-dispatched
+            // rejection, so a GET/HEAD/OPTIONS shape at the POST-only echo route
+            // is proven never to select, reselect or dispatch to an owner.
+            .method_not_allowed_fallback(method_not_allowed)
+            .with_state(state)
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+    }
 }
 
 pub fn device_router(handle: RelayHandle, limits: RelayLimits) -> Router {

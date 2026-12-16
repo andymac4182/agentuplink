@@ -6,7 +6,7 @@ use crate::error::CodecError;
 use crate::json::{self, Json};
 use crate::record::{MAX_HEAD_PAYLOAD_LEN, RecordKind, encode_record};
 use crate::validate::{
-    RequestPolicy, ResponsePolicy, header_error, validate_headers, validate_path, validate_query,
+    RequestPolicy, ResponsePolicy, header_error, validate_headers, validate_query,
 };
 
 /// Methods representable in v1.  Routes restrict them further.
@@ -248,7 +248,9 @@ pub fn parse_request_head(
     let headers = parse_headers(headers)?;
     let body_length = parse_body_length(body_length)?;
 
-    validate_path(path).map_err(CodecError::InvalidPath)?;
+    policy
+        .validate_request_path(path)
+        .map_err(CodecError::InvalidPath)?;
     if !policy.route_allowed(method, path) {
         return Err(CodecError::RouteNotAllowed);
     }

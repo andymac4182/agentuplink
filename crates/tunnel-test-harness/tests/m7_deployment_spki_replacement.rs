@@ -2474,6 +2474,7 @@ fn write_client_config(
                 acp: None,
                 cua: None,
                 fs: None,
+                proxy: None,
             },
         )]),
         limits: LimitsConfig::default(),

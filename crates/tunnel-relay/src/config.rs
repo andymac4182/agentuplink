@@ -713,6 +713,10 @@ pub struct ServeConfig {
     /// Requires the relay's own mTLS listener.
     #[serde(default)]
     pub device_masque: bool,
+    /// Opt in to CloudFront viewer mTLS passthrough on the device listener.
+    /// The origin connection uses a second, pinned client identity.
+    #[serde(default)]
+    pub cloudfront: Option<crate::CloudFrontConfig>,
     pub oidc_issuer: String,
     pub oidc_audience: Vec<String>,
     pub oidc_jwks_path: PathBuf,
@@ -733,7 +737,7 @@ pub struct ServeConfig {
     pub device_tls_private_key: PathBuf,
     /// The device certificate authority.  Always required: the mTLS listener
     /// uses it as its client CA, and an embedded relay verifies key proofs
-    /// against it.
+    /// against it. With `[cloudfront]` it verifies each viewer chain.
     pub device_tls_client_ca: PathBuf,
     /// The consumer listener's certificate chain; as `device_tls_cert_chain`.
     #[serde(default)]
@@ -1027,13 +1031,15 @@ fn metrics_address_is_private(address: &SocketAddr) -> bool {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct HttpForwardServeConfig {
-    /// For example `["mcp-2026-07-28", "mcp-2025-11-25"]`.
+    /// For example `["mcp-2026-07-28", "mcp-2025-11-25"]`. Serving only
+    /// `["http-proxy-v1"]` dedicates the consumer listener to HTTP proxying.
     pub profiles: Vec<String>,
-    /// Cumulative request body limit (default 1 MiB, at most 16 MiB).
+    /// Cumulative request body limit. The HTTP proxy permits up to its
+    /// default of 1 MiB. Other profiles allow up to 16 MiB.
     #[serde(default)]
     pub request_body_bytes: Option<u64>,
-    /// Cumulative response body limit, the SSE limit (default 64 MiB, at
-    /// most 1 GiB).
+    /// Cumulative response body limit. The HTTP proxy permits up to its
+    /// default of 16 MiB. The SSE default is 64 MiB, at most 1 GiB.
     #[serde(default)]
     pub response_body_bytes: Option<u64>,
     /// Absolute exchange deadline in seconds (default 300, at most 86400).
@@ -1060,18 +1066,6 @@ impl HttpForwardServeConfig {
                 "http_forward.profiles must name at least one profile",
             ));
         }
-        let defaults = tunnel_mcp::McpLimits::default();
-        let response = self
-            .response_body_bytes
-            .unwrap_or(defaults.sse_response_body());
-        let request_body = self.request_body_bytes.unwrap_or(defaults.request_body());
-        let json_response = response.min(defaults.json_response_body());
-        let limits =
-            tunnel_mcp::McpLimits::new(request_body, json_response, response).map_err(|_| {
-                ConfigError::Invalid(
-                    "http_forward body limits must be 1..=16MiB (request) and 1..=1GiB (response)",
-                )
-            })?;
         let mut bridge = tunnel_http_bridge::BridgeConfig::default();
         if let Some(seconds) = self.deadline_seconds {
             bridge = bridge
@@ -1084,11 +1078,47 @@ impl HttpForwardServeConfig {
         if let Some(url) = &self.public_url {
             exports = exports.with_public_url(url).map_err(ConfigError::Invalid)?;
         }
+        // A dedicated reverse proxy accepts arbitrary service paths. It must
+        // not shadow other routes, and cannot exceed the device's body limits.
+        use tunnel_http_forward::proxy;
+        if self.profiles.iter().any(|id| id == proxy::PROFILE_ID) {
+            if self.profiles.len() != 1 {
+                return Err(ConfigError::Invalid(
+                    "http-proxy-v1 requires a dedicated consumer listener with no other profiles",
+                ));
+            }
+            let request = self
+                .request_body_bytes
+                .unwrap_or(proxy::DEFAULT_REQUEST_BYTES);
+            let response = self
+                .response_body_bytes
+                .unwrap_or(proxy::DEFAULT_RESPONSE_BYTES);
+            if request > proxy::DEFAULT_REQUEST_BYTES || response > proxy::DEFAULT_RESPONSE_BYTES {
+                return Err(ConfigError::Invalid(
+                    "http-proxy-v1 permits at most 1 MiB per request and 16 MiB per response",
+                ));
+            }
+            let policies = proxy::policies(request, response).map_err(ConfigError::Invalid)?;
+            return exports
+                .with_profile(
+                    proxy::PROFILE_ID,
+                    crate::HttpForwardExport::new(Arc::new(policies), bridge),
+                )
+                .map_err(ConfigError::Invalid);
+        }
+        let defaults = tunnel_mcp::McpLimits::default();
+        let response = self
+            .response_body_bytes
+            .unwrap_or(defaults.sse_response_body());
+        let request_body = self.request_body_bytes.unwrap_or(defaults.request_body());
+        let json_response = response.min(defaults.json_response_body());
+        let limits =
+            tunnel_mcp::McpLimits::new(request_body, json_response, response).map_err(|_| {
+                ConfigError::Invalid(
+                    "http_forward body limits must be 1..=16MiB (request) and 1..=1GiB (response)",
+                )
+            })?;
         for id in &self.profiles {
-            // Two pinned application profiles live in this repository and each
-            // owns its own tables: MCP's in `tunnel-mcp`, ACP's in
-            // `tunnel-acp`.  A name is resolved against each in turn and a
-            // name neither owns is refused; there is no prefix rule.
             let (selected_id, policies) = if let Some(profile) =
                 tunnel_mcp::McpProfile::parse_id(id)
             {
@@ -1136,7 +1166,7 @@ impl HttpForwardServeConfig {
                 )
             } else {
                 return Err(ConfigError::Invalid(
-                    "http_forward.profiles may name only mcp-2026-07-28, mcp-2025-11-25, acp-http-v1 and computer-v1",
+                    "http_forward.profiles may name only mcp-2026-07-28, mcp-2025-11-25, acp-http-v1, computer-v1 or standalone http-proxy-v1",
                 ));
             };
             exports = exports
@@ -1159,6 +1189,7 @@ impl ServeConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.cloudfront_pins()?;
         if self.device_masque && self.embedded.is_some() {
             return Err(ConfigError::Invalid(
                 "device_masque requires the relay's own mTLS device listener",
@@ -1298,6 +1329,16 @@ impl ServeConfig {
             validate_redis_endpoint(selected_url)?;
         }
         if let Some(http_forward) = &self.http_forward {
+            if self.embedded.is_some()
+                && http_forward
+                    .profiles
+                    .iter()
+                    .any(|id| id == tunnel_http_forward::proxy::PROFILE_ID)
+            {
+                return Err(ConfigError::Invalid(
+                    "http-proxy-v1 requires a dedicated consumer listener and cannot use [embedded]",
+                ));
+            }
             http_forward.exports()?;
         }
         if let Some(seconds) = self.redis_restart_continuity_seconds {
@@ -1413,8 +1454,16 @@ impl ServeConfig {
     /// expressed in configuration.
     ///
     /// # Errors
-    /// An invalid `[http_forward]` table.
+    /// An invalid `[http_forward]` table or, for a CloudFront origin only,
+    /// an invalid pin set or unreadable device CA bundle.
     pub fn listener_options(&self) -> Result<crate::ListenerSocketOptions, ConfigError> {
+        Ok(crate::ListenerSocketOptions {
+            cloudfront: self.cloudfront_options()?,
+            ..self.base_listener_options()?
+        })
+    }
+
+    fn base_listener_options(&self) -> Result<crate::ListenerSocketOptions, ConfigError> {
         let capacity = self.listener_capacity();
         Ok(crate::ListenerSocketOptions {
             device_masque: self.device_masque,
@@ -1519,7 +1568,7 @@ impl ServeConfig {
             device_tls,
             peer,
             peer_runtime,
-            self.listener_options()
+            self.base_listener_options()
                 .map_err(|error| crate::RelayError::Config(error.to_string()))?,
         )
         .await
@@ -1542,9 +1591,19 @@ impl ServeConfig {
         listener_options: crate::ListenerSocketOptions,
     ) -> Result<crate::RunningRelay, crate::RelayError> {
         let mut listener_options = listener_options;
+        // The explicit-options path is used by cluster callers too. Only
+        // the serving configuration chooses which proxy to trust.
+        if self.cloudfront.is_none() && listener_options.cloudfront.is_some() {
+            return Err(crate::RelayError::Config(
+                "CloudFront options require [cloudfront] in the serving configuration".into(),
+            ));
+        }
+        listener_options.cloudfront = self
+            .cloudfront_options()
+            .map_err(|error| crate::RelayError::Config(error.to_string()))?;
         if listener_options.http_forward.is_none() {
             listener_options.http_forward = self
-                .listener_options()
+                .base_listener_options()
                 .map_err(|error| crate::RelayError::Config(error.to_string()))?
                 .http_forward;
         }
@@ -2102,6 +2161,58 @@ consumer_tls_private_key = "consumer-key.pem"
         assert!(rejected.to_string().contains("device_masque"));
     }
 
+    fn origin_profile(pins: &str) -> String {
+        format!(
+            "\n[cloudfront]\norigin_client_ca = \"edge-ca.pem\"\norigin_client_spki_sha256 = [{pins}]\n"
+        )
+    }
+
+    #[test]
+    fn cloudfront_profile_is_explicit_file_free_and_websocket_only() {
+        let direct = ServeConfig::parse(valid_toml()).unwrap();
+        assert!(direct.cloudfront.is_none());
+        assert!(direct.listener_options().unwrap().cloudfront.is_none());
+        let pin_a = "ab".repeat(32);
+        let pin_b = "cd".repeat(32);
+        let profile = origin_profile(&format!(r#""{pin_a}", "{pin_b}""#));
+        for base in [valid_toml().to_owned(), valid_cluster_toml().to_owned()] {
+            let config = ServeConfig::parse(&format!("{base}{profile}")).unwrap();
+            let pins = config.cloudfront_pins().unwrap().unwrap();
+            assert_eq!(pins[0].as_bytes(), &[0xab; 32]);
+            assert_eq!(pins[1].as_bytes(), &[0xcd; 32]);
+            // Only startup requires concrete CA files.
+            assert!(config.listener_options().is_err());
+        }
+        let embedded = embedded_toml("relay_hostnames = [\"relay.example.test\"]");
+        for base in [embedded, format!("device_masque = true\n{}", valid_toml())] {
+            let error = ServeConfig::parse(&format!("{base}{profile}")).unwrap_err();
+            assert!(error.to_string().contains("[cloudfront]"));
+        }
+    }
+
+    #[test]
+    fn cloudfront_requires_a_separate_issuer_and_bounded_distinct_pins() {
+        let pin = format!("\"{}\"", "ad".repeat(32));
+        let valid = origin_profile(&pin);
+        let base = valid_toml();
+        assert!(ServeConfig::parse(&format!("{base}{valid}")).is_ok());
+        for malformed in [
+            origin_profile(""),
+            origin_profile("\"bad-pin-value\""),
+            origin_profile(&pin.to_ascii_uppercase()),
+            origin_profile(&format!("{pin}, {pin}")),
+            origin_profile(&format!("{pin}, {pin}, {pin}")),
+            valid.replace("edge-ca.pem", ""),
+            valid.replace("edge-ca.pem", "device-ca.pem"),
+            valid.replace("origin_client_ca", "unknown_ca"),
+            valid.replace("origin_client_spki_sha256", "server_pin"),
+            format!("{valid}allow_untrusted_headers = true\n"),
+        ] {
+            let error = ServeConfig::parse(&format!("{base}{malformed}")).unwrap_err();
+            assert!(!error.to_string().contains("bad-pin-value"));
+        }
+    }
+
     #[test]
     fn an_embedded_table_needs_no_listener_tls_material() {
         let config = ServeConfig::parse(&embedded_toml(
@@ -2469,6 +2580,45 @@ consumer_tls_private_key = "consumer-key.pem"
         ] {
             let input = format!("{}\n{broken}", valid_toml());
             assert!(ServeConfig::parse(&input).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn proxy_uses_a_dedicated_consumer_listener() {
+        let profile = r#"[http_forward]
+profiles = ["http-proxy-v1"]
+"#;
+        let configured = format!("{}\n{profile}", valid_toml());
+        let config = ServeConfig::parse(&configured).unwrap();
+        let exports = config.listener_options().unwrap().http_forward.unwrap();
+        let proxy = exports
+            .select(&serde_json::json!({"http_forward_profile": "http-proxy-v1"}))
+            .unwrap();
+        assert_eq!(
+            proxy.profile.request.body_limit(),
+            tunnel_http_forward::proxy::DEFAULT_REQUEST_BYTES
+        );
+        assert_eq!(
+            proxy.profile.response.body_limit(),
+            tunnel_http_forward::proxy::DEFAULT_RESPONSE_BYTES
+        );
+        assert!(
+            exports
+                .select(&serde_json::json!({"http_forward_profile": "mcp-2025-11-25"}))
+                .is_none()
+        );
+        for incompatible in [
+            configured.replace("http-proxy-v1", "http-proxy-v1\", \"acp-http-v1"),
+            configured.replace("http-proxy-v1", "http-proxy-v2"),
+            format!("{configured}request_body_bytes = 1048577\n"),
+            format!("{configured}response_body_bytes = 16777217\n"),
+            format!("{configured}request_body_bytes = 0\n"),
+            format!(
+                "{}\n{profile}",
+                embedded_toml("relay_hostnames = [\"relay.example.test\"]")
+            ),
+        ] {
+            assert!(ServeConfig::parse(&incompatible).is_err());
         }
     }
 

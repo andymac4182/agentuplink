@@ -1,0 +1,23 @@
+# Device for the HTTP-only CloudFront demo. Replace the distribution name
+# and credential files. Paths are relative to this TOML file.
+# Match the two IDs to examples/m6-catalog-proxy.toml.
+device_id = "33333333-3333-4333-8333-333333333333"
+relay_url = "wss://dexample.cloudfront.net/v1/tunnel/control"
+
+[connection]
+transport = "websocket"
+device_auth = "mtls"
+
+[credentials]
+client_certificate = "credentials/device-cert-chain.pem"
+client_key = "credentials/device-key.pem"
+# This bundle verifies the CloudFront viewer hostname.
+server_ca = "credentials/viewer-server-roots.pem"
+
+# The service maps to one HTTP or HTTPS origin on this device.
+# For a local test server use http://127.0.0.1:8080 instead.
+[exports."88888888-8888-4888-8888-888888888888"]
+type = "http-forward"
+
+[exports."88888888-8888-4888-8888-888888888888".proxy]
+upstream = "https://api.example.com"

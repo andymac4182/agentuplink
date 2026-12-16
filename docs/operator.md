@@ -145,7 +145,7 @@ The same check also compares the client exit-code table in
 Read this first. With the release bundle, a Redis server that speaks TLS, an
 identity issuer and a certificate issuer, an outside tester can bring up **one
 relay and one device** and serve one service through them: the synthetic echo,
-an MCP server, an ACP agent or a filesystem export (sections 2 and 3). Further
+an MCP server, an ACP agent, a fixed HTTP origin or a filesystem export. Further
 users, devices, services and grants are added to that relay, and revoked,
 while it runs (section 2.5). Anything larger is not supported yet:
 
@@ -155,7 +155,7 @@ while it runs (section 2.5). Anything larger is not supported yet:
 | Device key, CSR, certificate import, local `doctor` | Supported | — |
 | Relay and cluster configuration dry runs, local state initialization | Supported | — |
 | Creating one tenant, user, device, credential record, service and grant in the Redis catalog | Supported, once per namespace, with `tunnel-relay provision-catalog` (section 2.3) | M6-C21 |
-| Service types `provision-catalog` can create | The synthetic echo (`echo`), an MCP server or an ACP agent (`http-forward`, by `http_forward_profile`), and a filesystem export (`fs`), one per namespace (section 2.3); any other type is refused by the dry run | M6-C57 |
+| Service types `provision-catalog` can create | The synthetic echo (`echo`), an MCP server, an ACP agent or a fixed HTTP origin (`http-forward`, by `http_forward_profile`), and a filesystem export (`fs`), one per namespace (section 2.3); any other type is refused by the dry run | M6-C57 |
 | First activation of a deployment incarnation in a new Redis namespace | Supported with `tunnel-relay activate-first-incarnation` (section 2.3) | M6-C21 |
 | Adding users, devices, services and grants after the first provisioning, replacing a grant, replacing a device credential, and revoking a grant, device or credential | Supported while `serve` runs, with `add-user`, `add-device`, `add-credential`, `add-service`, `set-grant`, `revoke-grant`, `revoke-device` and `revoke-credential` (section 2.5); a second tenant, and changing or deactivating a user or service, are **not supported in this alpha** | M6-C31, M6-C56 |
 | Cluster membership publishing and the HTTPS checkpoint authority | Separate `tunnel-authority serve` with independent durable approval and mandatory mTLS; deployment and recovery acceptance remain open | M6-C22, M6-C234 |
@@ -312,7 +312,12 @@ relay's listener identities and the Redis credentials are files you supply.
 WebSocket is the default transport. A relay terminating device mTLS can
 also accept [MASQUE over UDP and TCP](device-transports.md) on its device
 port. Enable the relay before choosing `transport = "auto"` under
-`[connection]` in the client profile. Keep WebSocket for embedded relays.
+`[connection]` in the client profile. Keep WebSocket for embedded relays
+and [CloudFront](cloudfront.md). For the [HTTP proxy](http-proxy.md), use
+`examples/http-proxy-client.toml` on the device, `examples/cloudfront-relay.toml`
+on the relay and `examples/m6-catalog-proxy.toml` for provisioning. These three
+examples replace the echo setup below. They need real certificates and an
+issuer. Each HTTP service fixes its origin in the device configuration.
 
 The device creates its private key locally and never sends it anywhere. Your
 issuer signs a certificate signing request (CSR), and the client imports the
@@ -580,7 +585,9 @@ of these types that the relay could not serve, naming the field:
 * `type = "echo"`, operation `echo:invoke`: the synthetic echo above.
 * `type = "http-forward"`, operation `http:invoke`, with `http_forward_profile`
   naming the application protocol: `mcp-2025-11-25` or `mcp-2026-07-28` for an
-  MCP server, `acp-http-v1` for an ACP agent. The relay configuration given
+  MCP server, `acp-http-v1` for an ACP agent, or `http-proxy-v1` for a fixed
+  HTTP origin. The last profile requires its own consumer listener with
+  no other profiles. The relay configuration given
   with `--config` must list the same profile in `[http_forward] profiles`,
   because the relay answers a service whose profile it does not serve with
   `404`, so the dry run refuses it.
@@ -645,7 +652,7 @@ $ tunnel-relay provision-catalog --config trial/relay.toml --records trial/m6-ca
 Provisioning records are valid for namespace agent-tunnel-m1: ... service=77777777-7777-4777-8777-777777777777 service_type=fs fs_case_sensitivity=insensitive-preserving spki_sha256=... grant_operations=fs:connect,fs:list,fs:read. This dry run contacted no Redis authority and wrote nothing.
 $ sed 's/^type = "echo"/type = "files"/' trial/catalog.toml > trial/unsupported.toml
 $ tunnel-relay provision-catalog --config trial/relay.toml --records trial/unsupported.toml --dry-run; echo "exit=$?"
-tunnel-relay: invalid provisioning records: service.type "files" is not a type provision-catalog can create; it creates echo, http-forward (MCP and ACP, selected by http_forward_profile) and fs
+tunnel-relay: invalid provisioning records: service.type "files" is not a type provision-catalog can create; it creates echo, http-forward (selected by http_forward_profile) and fs
 exit=1
 ```
 
@@ -747,6 +754,11 @@ and have `echo:invoke` in its `scope`. The reply is the export's
 The other types use other routes on the same listener, with the same token
 rules, and each needs its own operation in the token's `scope`:
 
+* **HTTP proxy** on a dedicated listener. Send both `X-Client-ID` and
+  `X-Service-ID` and a bearer token with `http:invoke`. The URL carries
+  the upstream path and query. For additional services use `add-service`,
+  `set-grant` and a matching device export. Use `add-device` and its own
+  credential before provisioning another device.
 * **MCP**: `/v1/devices/<device.id>/services/<service.id>/http/mcp`, scope
   `http:invoke`, speaking MCP's Streamable HTTP. The relay drops a request's
   `User-Agent`, `Accept-Encoding`, `Accept-Language` and `Sec-Fetch-Mode`
@@ -1260,9 +1272,11 @@ What a load balancer should do:
   failures.
 - Health checks prove nothing about the private HTTP/3 peer path, which runs
   over UDP between relays ([runtime.md](runtime.md#debugging-and-deployment-contract)).
-- The device listener needs direct TLS termination in the relay or layer-4
-  passthrough. An HTTP proxy in front of it strips the device's client
-  certificate. [deploy-fly.md](deploy-fly.md) does this on Fly.io with TCP
+- The default device listener requires direct TLS or layer-4 passthrough.
+  The separate [CloudFront profile](cloudfront.md) authenticates the origin
+  peer and verifies the device certificate on every upgrade. A generic
+  HTTP proxy cannot supply this proof. [deploy-fly.md](deploy-fly.md)
+  uses layer-4 passthrough on Fly.io with TCP
   services that have no handlers, for the consumer listener as well, because
   the relay terminates consumer TLS itself.
 

@@ -259,6 +259,8 @@ class PackagingTests(unittest.TestCase):
         # longer in the repository, goes red here before a release does.
         documents = release_documents(ROOT)
         self.assertIn(GUIDE, documents)
+        self.assertIn("docs/cloudfront.md", documents)
+        self.assertIn("docs/http-proxy.md", documents)
         self.assertGreaterEqual(len(documents), 7)
         staged = self.root / "real"
         self.assertEqual(stage_documents(ROOT, staged, self.sha), documents)
@@ -345,7 +347,9 @@ class PackagingTests(unittest.TestCase):
         unix = release_examples(ROOT, next(t for t in TARGETS if not t.endswith("windows-msvc")))
         for required in ("examples/m6-catalog.toml", "examples/m6-catalog-mcp.toml",
                          "examples/m6-catalog-acp.toml", "examples/m6-catalog-fs.toml",
-                         "examples/m7-cluster-relay.toml", "examples/m1-relay.toml"):
+                         "examples/m7-cluster-relay.toml", "examples/m1-relay.toml",
+                         "examples/cloudfront-relay.toml", "examples/http-proxy-client.toml",
+                         "examples/m6-catalog-proxy.toml"):
             self.assertIn(required, unix)
         windows = release_examples(ROOT, next(t for t in TARGETS if t.endswith("windows-msvc")))
         self.assertIn("examples/m1-client.toml", windows)

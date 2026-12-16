@@ -822,6 +822,7 @@ async fn run(
                 capabilities: vec!["read".to_owned(), "list".to_owned()],
                 features: Vec::new(),
             }),
+            proxy: None,
         },
     );
     device_profile

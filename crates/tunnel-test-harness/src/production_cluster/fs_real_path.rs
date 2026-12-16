@@ -846,6 +846,7 @@ async fn run(
                     // gates a primitive refuses it before the host.
                     features: Vec::new(),
                 }),
+                proxy: None,
             },
         );
     }

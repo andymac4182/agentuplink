@@ -24,7 +24,9 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::sync::CancellationToken;
 
-use crate::tls::{TlsIdentity, TlsIdentityError, parse_leaf_identity};
+use crate::tls::{
+    SpkiSha256, TlsIdentity, TlsIdentityError, parse_leaf_identity, spki_sha256_from_der,
+};
 
 /// Maximum number of TLS handshakes and HTTP connections supervised at once.
 ///
@@ -389,6 +391,22 @@ pub type AuthenticatedH2 = std::sync::Arc<
         + Sync,
 >;
 
+/// A request extension proving that the listener authenticated a generic
+/// CloudFront/origin client certificate against its configured SPKI pin set.
+///
+/// The field and constructor are private so callers can only receive this
+/// marker from [`serve_with_pinned_origin`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VerifiedOrigin {
+    private: (),
+}
+
+impl VerifiedOrigin {
+    fn new() -> Self {
+        Self { private: () }
+    }
+}
+
 /// Resolves when `token` is cancelled; never, without one.
 async fn stop_accepting_requested(token: Option<&CancellationToken>) {
     match token {
@@ -453,6 +471,12 @@ pub enum TransportError {
         field: &'static str,
         /// Bounded explanation; it never contains connection data.
         reason: &'static str,
+    },
+    /// An origin listener was given zero or more than two pins.
+    #[error("origin pin set contains {count} pins; expected 1..=2")]
+    InvalidOriginPins {
+        /// Number of pins supplied to the origin listener.
+        count: usize,
     },
 }
 
@@ -534,14 +558,46 @@ pub async fn serve_with_authenticated_h2(
     socket_options: AcceptedSocketOptions,
     h2: Option<AuthenticatedH2>,
 ) -> Result<(), TransportError> {
-    serve_with_listener_options_and_h2(
+    serve_with_listener_options_and_mode(
         listener,
         router,
         config,
         cancel,
         socket_options,
         ListenerTimeouts::default(),
-        h2,
+        ListenerRouteMode::Direct(h2),
+    )
+    .await
+}
+
+/// Serve a pinned CloudFront/origin mTLS listener over HTTP/1.1 only.
+///
+/// The TLS handshake must verify a client certificate against the supplied
+/// client CA, and the leaf certificate's SPKI must match one of the one or two
+/// supplied pins.  The generic edge certificate is not parsed as an Agent
+/// Uplink [`TlsIdentity`], so it does not need an Agent Uplink URI SAN.  A
+/// successful pinned handshake adds [`VerifiedOrigin`] to request extensions;
+/// no identity is added and no request header can create the marker.
+///
+/// A missing peer certificate, malformed leaf, or pin mismatch closes the
+/// connection before HTTP routing.  Invalid pin counts fail before the
+/// listener accepts a socket.
+pub async fn serve_with_pinned_origin(
+    listener: TcpListener,
+    router: Router,
+    config: Arc<rustls::ServerConfig>,
+    cancel: CancellationToken,
+    socket_options: AcceptedSocketOptions,
+    pins: Arc<[crate::SpkiSha256]>,
+) -> Result<(), TransportError> {
+    serve_with_listener_options_and_mode(
+        listener,
+        router,
+        config,
+        cancel,
+        socket_options,
+        ListenerTimeouts::default(),
+        ListenerRouteMode::PinnedOrigin(pins),
     )
     .await
 }
@@ -562,29 +618,38 @@ pub async fn serve_with_listener_options(
     socket_options: AcceptedSocketOptions,
     timeouts: ListenerTimeouts,
 ) -> Result<(), TransportError> {
-    serve_with_listener_options_and_h2(
+    serve_with_listener_options_and_mode(
         listener,
         router,
         config,
         cancel,
         socket_options,
         timeouts,
-        None,
+        ListenerRouteMode::Direct(None),
     )
     .await
 }
 
-async fn serve_with_listener_options_and_h2(
+#[derive(Clone)]
+enum ListenerRouteMode {
+    Direct(Option<AuthenticatedH2>),
+    PinnedOrigin(Arc<[SpkiSha256]>),
+}
+
+async fn serve_with_listener_options_and_mode(
     listener: TcpListener,
     router: Router,
     config: Arc<rustls::ServerConfig>,
     cancel: CancellationToken,
     socket_options: AcceptedSocketOptions,
     timeouts: ListenerTimeouts,
-    h2: Option<AuthenticatedH2>,
+    route_mode: ListenerRouteMode,
 ) -> Result<(), TransportError> {
     validate_socket_options(&socket_options)?;
     timeouts.validate()?;
+    if let ListenerRouteMode::PinnedOrigin(pins) = &route_mode {
+        validate_origin_pins(pins)?;
+    }
     let capacity = socket_options.capacity;
     capacity.validate()?;
     let turnover = socket_options.turnover;
@@ -694,7 +759,7 @@ async fn serve_with_listener_options_and_h2(
         match slot {
             Slot::Serve(permit) => {
                 let router = router.clone();
-                let h2 = h2.clone();
+                let route_mode = route_mode.clone();
                 let turnover = turnover.map(|policy| {
                     crate::fairness::ConnectionTurnover::new(policy, pressure.clone())
                 });
@@ -703,7 +768,7 @@ async fn serve_with_listener_options_and_h2(
                     if let Err(error) = serve_connection(
                         stream,
                         acceptor,
-                        AuthenticatedRoutes { router, h2 },
+                        AuthenticatedRoutes { router, route_mode },
                         connection_cancel,
                         timeouts,
                         listener_name,
@@ -725,7 +790,7 @@ async fn serve_with_listener_options_and_h2(
                 let router = router.clone();
                 let pressure = pressure.clone();
                 let diagnostics = socket_options.diagnostics.clone();
-                let h2 = h2.clone();
+                let route_mode = route_mode.clone();
                 tasks.spawn(async move {
                     if let Some((policy, permits)) = handoff {
                         let permit = tokio::select! {
@@ -743,7 +808,7 @@ async fn serve_with_listener_options_and_h2(
                             if let Err(error) = serve_connection(
                                 stream,
                                 acceptor,
-                                AuthenticatedRoutes {router,h2},
+                                AuthenticatedRoutes { router, route_mode },
                                 connection_cancel,
                                 timeouts,
                                 listener_name,
@@ -976,6 +1041,31 @@ fn validate_socket_options(options: &AcceptedSocketOptions) -> Result<(), Transp
     Ok(())
 }
 
+fn validate_origin_pins(pins: &[SpkiSha256]) -> Result<(), TransportError> {
+    if !(1..=2).contains(&pins.len()) {
+        return Err(TransportError::InvalidOriginPins { count: pins.len() });
+    }
+    Ok(())
+}
+
+fn verify_origin_peer_pin<S>(
+    stream: &TlsStream<S>,
+    pins: &[SpkiSha256],
+) -> Result<(), &'static str> {
+    let Some(certificates) = stream.get_ref().1.peer_certificates() else {
+        return Err("peer_certificate_missing");
+    };
+    let Some(leaf) = certificates.first() else {
+        return Err("peer_certificate_missing");
+    };
+    let presented = spki_sha256_from_der(leaf.as_ref()).map_err(|_| "peer_certificate_invalid")?;
+    if pins.contains(&presented) {
+        Ok(())
+    } else {
+        Err("peer_spki_pin_mismatch")
+    }
+}
+
 /// Disable Nagle's algorithm on an accepted socket (task row M6-C124).
 ///
 /// Both listeners carry request/reply traffic in small TLS records: a
@@ -1121,7 +1211,7 @@ where
 
 struct AuthenticatedRoutes {
     router: Router,
-    h2: Option<AuthenticatedH2>,
+    route_mode: ListenerRouteMode,
 }
 
 async fn serve_connection(
@@ -1133,7 +1223,7 @@ async fn serve_connection(
     listener: &'static str,
     turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
 ) -> Result<(), TransportError> {
-    let AuthenticatedRoutes { router, h2 } = routes;
+    let AuthenticatedRoutes { router, route_mode } = routes;
     let handshake = timeout(timeouts.handshake_timeout, acceptor.accept(stream));
     let tls_stream = match tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
@@ -1158,38 +1248,58 @@ async fn serve_connection(
         }
     };
 
-    let identity = verified_identity(&tls_stream)?;
-    if tls_stream
-        .get_ref()
-        .1
-        .alpn_protocol()
-        .is_some_and(|protocol| protocol == &b"h2"[..])
-        && let Some(handler) = h2
-    {
-        let Some(identity) = identity.filter(|identity| identity.role().is_device()) else {
-            tracing::debug!(
-                "closing opted-in HTTP/2 device connection without a verified device identity"
-            );
-            return Ok(());
-        };
-        let callback = async move { handler(tls_stream, identity).await };
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {}
-            _ = callback => {}
+    match route_mode {
+        ListenerRouteMode::PinnedOrigin(pins) => {
+            if let Err(reason) = verify_origin_peer_pin(&tls_stream, &pins) {
+                tracing::debug!(reason, "origin TLS peer rejected before HTTP serving");
+                return Ok(());
+            }
+            serve_authenticated_io(
+                tls_stream,
+                router,
+                HttpPeer::PinnedOrigin(VerifiedOrigin::new()),
+                cancel,
+                timeouts,
+                turnover,
+                ServeIoOptions::default(),
+            )
+            .await
         }
-        return Ok(());
+        ListenerRouteMode::Direct(h2) => {
+            let identity = verified_identity(&tls_stream)?;
+            if tls_stream
+                .get_ref()
+                .1
+                .alpn_protocol()
+                .is_some_and(|protocol| protocol == &b"h2"[..])
+                && let Some(handler) = h2
+            {
+                let Some(identity) = identity.filter(|identity| identity.role().is_device()) else {
+                    tracing::debug!(
+                        "closing opted-in HTTP/2 device connection without a verified device identity"
+                    );
+                    return Ok(());
+                };
+                let callback = async move { handler(tls_stream, identity).await };
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {}
+                    _ = callback => {}
+                }
+                return Ok(());
+            }
+            serve_authenticated_io(
+                tls_stream,
+                router,
+                HttpPeer::Direct(identity),
+                cancel,
+                timeouts,
+                turnover,
+                ServeIoOptions::default(),
+            )
+            .await
+        }
     }
-    serve_authenticated_io(
-        tls_stream,
-        router,
-        identity,
-        cancel,
-        timeouts,
-        turnover,
-        ServeIoOptions::default(),
-    )
-    .await
 }
 
 /// Serve an Axum router over one already-established byte stream.
@@ -1261,13 +1371,29 @@ where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     timeouts.validate()?;
-    serve_authenticated_io(io, router, identity, cancel, timeouts, None, options).await
+    serve_authenticated_io(
+        io,
+        router,
+        HttpPeer::Direct(identity),
+        cancel,
+        timeouts,
+        None,
+        options,
+    )
+    .await
+}
+
+// A pinned intermediary authenticates the origin hop only. Its identity
+// must never be installed as a device identity on a pooled connection.
+enum HttpPeer {
+    Direct(Option<TlsIdentity>),
+    PinnedOrigin(VerifiedOrigin),
 }
 
 async fn serve_authenticated_io<IO>(
     io: IO,
     router: Router,
-    identity: Option<TlsIdentity>,
+    peer: HttpPeer,
     cancel: CancellationToken,
     timeouts: ListenerTimeouts,
     turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
@@ -1277,9 +1403,10 @@ where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let io = TokioIo::new(io);
-    let router = match identity {
-        Some(identity) => router.layer(Extension(identity)),
-        None => router,
+    let (router, http1_only) = match peer {
+        HttpPeer::Direct(Some(identity)) => (router.layer(Extension(identity)), false),
+        HttpPeer::Direct(None) => (router, false),
+        HttpPeer::PinnedOrigin(origin) => (router.layer(Extension(origin)), true),
     };
     let router = if options.single_request {
         router.layer(axum::middleware::map_response(close_unless_upgraded))
@@ -1312,11 +1439,10 @@ where
         .timer(TokioTimer::new())
         .max_concurrent_streams(DEFAULT_MAX_HTTP2_STREAMS)
         .max_header_list_size(DEFAULT_MAX_HTTP2_HEADER_LIST_BYTES);
-    if options.single_request {
-        // One answer, then close.  Hyper's HTTP/1 server is used directly
-        // because one HTTP/2 connection carries any number of requests, and
-        // the version-detecting builder serves HTTP/2 on an upgradeable
-        // connection even when told `http1_only`.  Keep-alive is ended by
+    if options.single_request || http1_only {
+        // Hyper's HTTP/1 server is used directly when the caller requests a
+        // single request or when the origin listener must not speak HTTP/2.
+        // In single-request mode, keep-alive is ended by
         // `close_unless_upgraded` on the response, not by the builder's
         // `keep_alive(false)`, which would also put `Connection: close` on a
         // `101` and break the upgrade.

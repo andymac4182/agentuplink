@@ -195,12 +195,25 @@ impl HeaderPolicy {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct QueryPolicy {
     rules: Vec<NameRule>,
+    allow_any_noncredential: bool,
 }
 
 impl QueryPolicy {
     #[must_use]
     pub const fn new() -> Self {
-        Self { rules: Vec::new() }
+        Self {
+            rules: Vec::new(),
+            allow_any_noncredential: false,
+        }
+    }
+
+    /// Allow literal query keys other than the fixed credential-bearing set.
+    ///
+    /// This is reserved for the HTTP proxy profile.  Values are still
+    /// validated by [`validate_query`], and credential-shaped keys remain
+    /// rejected regardless of this setting.
+    pub(crate) fn allow_any_noncredential(&mut self) {
+        self.allow_any_noncredential = true;
     }
 
     /// Allow a literal query key.
@@ -238,6 +251,8 @@ impl QueryPolicy {
 pub struct RequestPolicy {
     routes: Vec<Route>,
     http_versions: Vec<HttpVersion>,
+    origin_form: bool,
+    origin_form_methods: Vec<Method>,
     pub query: QueryPolicy,
     pub headers: HeaderPolicy,
     body_limit: u64,
@@ -256,6 +271,8 @@ impl RequestPolicy {
         Ok(Self {
             routes: Vec::new(),
             http_versions: Vec::new(),
+            origin_form: false,
+            origin_form_methods: Vec::new(),
             query: QueryPolicy::new(),
             headers: HeaderPolicy::new(),
             body_limit,
@@ -289,15 +306,41 @@ impl RequestPolicy {
         }
     }
 
+    /// Permit origin-form paths for the supplied methods.
+    ///
+    /// This is crate-private because only a built-in profile with an explicit
+    /// path policy may opt out of exact route matching.  Existing callers that
+    /// construct policies continue to use [`Self::allow_route`].
+    pub(crate) fn allow_origin_form_methods(&mut self, methods: &[Method]) {
+        self.origin_form = true;
+        for method in methods {
+            if !self.origin_form_methods.contains(method) {
+                self.origin_form_methods.push(*method);
+            }
+        }
+    }
+
     #[must_use]
     pub const fn body_limit(&self) -> u64 {
         self.body_limit
     }
 
     pub(crate) fn route_allowed(&self, method: Method, path: &str) -> bool {
-        self.routes
-            .iter()
-            .any(|route| route.method == method && route.path == path)
+        if self.origin_form {
+            self.origin_form_methods.contains(&method)
+        } else {
+            self.routes
+                .iter()
+                .any(|route| route.method == method && route.path == path)
+        }
+    }
+
+    pub(crate) fn validate_request_path(&self, path: &str) -> Result<(), PathRule> {
+        if self.origin_form {
+            validate_origin_form_path(path)
+        } else {
+            validate_path(path)
+        }
     }
 
     pub(crate) fn version_allowed(&self, version: HttpVersion) -> bool {
@@ -372,6 +415,89 @@ pub fn validate_path(path: &str) -> Result<(), PathRule> {
     Ok(())
 }
 
+/// Validate an origin-form path for the HTTP proxy profile.
+///
+/// The raw path is retained on the wire.  Percent escapes are inspected once
+/// only to reject bytes that could become a delimiter, traversal segment,
+/// backslash, or control character for a downstream HTTP implementation.
+/// Safe escaped octets remain untouched by the caller.
+pub(crate) fn validate_origin_form_path(path: &str) -> Result<(), PathRule> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() {
+        return Err(PathRule::Empty);
+    }
+    if bytes.len() > MAX_PATH_LEN {
+        return Err(PathRule::TooLong);
+    }
+    if bytes[0] != b'/' {
+        return Err(PathRule::MissingLeadingSlash);
+    }
+    // A second leading slash is authority-form-like and is never accepted as
+    // an origin-form path.  The split check below rejects interior doubles.
+    if bytes.get(1) == Some(&b'/') {
+        return Err(PathRule::EmptySegment);
+    }
+    if path == "/" {
+        return Ok(());
+    }
+
+    let segments: Vec<&str> = path[1..].split('/').collect();
+    for (index, segment) in segments.iter().enumerate() {
+        // A single trailing slash is normal origin-form syntax.  Empty
+        // interior segments, including the one before a second trailing slash,
+        // are ambiguous and remain forbidden.
+        if segment.is_empty() {
+            if index + 1 == segments.len() {
+                continue;
+            }
+            return Err(PathRule::EmptySegment);
+        }
+        let mut decoded = Vec::with_capacity(segment.len());
+        let segment_bytes = segment.as_bytes();
+        let mut offset = 0;
+        while offset < segment_bytes.len() {
+            let byte = segment_bytes[offset];
+            if byte == b'%' {
+                let (Some(high), Some(low)) = (
+                    segment_bytes
+                        .get(offset + 1)
+                        .and_then(|byte| hex_value(*byte)),
+                    segment_bytes
+                        .get(offset + 2)
+                        .and_then(|byte| hex_value(*byte)),
+                ) else {
+                    return Err(PathRule::PercentEscape);
+                };
+                let decoded_byte = (high << 4) | low;
+                match decoded_byte {
+                    b'/' => return Err(PathRule::PercentEscape),
+                    b'\\' => return Err(PathRule::Backslash),
+                    b'?' | b'#' => return Err(PathRule::QueryOrFragmentDelimiter),
+                    0 => return Err(PathRule::Nul),
+                    0x01..=0x1f | 0x7f => return Err(PathRule::DisallowedCharacter),
+                    _ => decoded.push(decoded_byte),
+                }
+                offset += 3;
+                continue;
+            }
+            match byte {
+                b'-' | b'.' | b'_' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => {
+                    decoded.push(byte);
+                }
+                b'\\' => return Err(PathRule::Backslash),
+                b'?' | b'#' => return Err(PathRule::QueryOrFragmentDelimiter),
+                0 => return Err(PathRule::Nul),
+                _ => return Err(PathRule::DisallowedCharacter),
+            }
+            offset += 1;
+        }
+        if decoded == b"." || decoded == b".." {
+            return Err(PathRule::DotSegment);
+        }
+    }
+    Ok(())
+}
+
 /// Validate a query against its policy, decoding percent escapes exactly once
 /// for the policy decision.  Returns the decoded pairs; forwarding must use
 /// the original query bytes, never these values.
@@ -385,7 +511,7 @@ pub fn validate_query(
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    if policy.rules.is_empty() {
+    if policy.rules.is_empty() && !policy.allow_any_noncredential {
         return Err(QueryRule::NotPermitted);
     }
     if query.len() > MAX_QUERY_LEN {
@@ -421,11 +547,20 @@ pub fn validate_query(
         if is_credential_parameter(&key) {
             return Err(QueryRule::CredentialParameter);
         }
-        let Some(occurrence) = policy.occurrence(&key) else {
-            return Err(QueryRule::UnrecognizedKey);
-        };
-        if occurrence == Occurrence::Singleton && pairs.iter().any(|(seen, _)| *seen == key) {
-            return Err(QueryRule::DuplicateKey);
+        if policy.allow_any_noncredential {
+            // The proxy's open key set is deliberately still bounded by the
+            // same raw query grammar and credential denylist.  Repeated
+            // ordinary keys are preserved as repeatable query pairs.
+            if !key.bytes().all(is_literal_query_key_byte) {
+                return Err(QueryRule::UnrecognizedKey);
+            }
+        } else {
+            let Some(occurrence) = policy.occurrence(&key) else {
+                return Err(QueryRule::UnrecognizedKey);
+            };
+            if occurrence == Occurrence::Singleton && pairs.iter().any(|(seen, _)| *seen == key) {
+                return Err(QueryRule::DuplicateKey);
+            }
         }
         pairs.push((key, value));
     }

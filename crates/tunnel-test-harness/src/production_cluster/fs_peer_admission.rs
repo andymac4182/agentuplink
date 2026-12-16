@@ -727,6 +727,7 @@ async fn start_connector(
                     .collect(),
                 features: Vec::new(),
             }),
+            proxy: None,
         },
     );
     profile

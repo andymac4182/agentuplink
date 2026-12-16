@@ -27,7 +27,6 @@ use tunnel_relay::{
     redis_connection::RedisTlsMaterialPaths,
     startup::{self, ClusterListeners, ClusterRelay},
 };
-use tunnel_transport::load_server_config_from_pem;
 
 /// How long `main` waits, after the command has returned, for work still
 /// running on the runtime's **blocking** pool before exiting anyway.
@@ -489,6 +488,11 @@ fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
         );
         return Ok(());
     }
+    if config.cloudfront.is_some() {
+        println!(
+            "Device transport uses CloudFront viewer mTLS passthrough over WebSocket with a pinned origin client."
+        );
+    }
     println!(
         "Relay serving configuration is valid: consumer_bind={} device_bind={} cluster={} recovery={}. \
          This command validated the configuration document only; it opened no socket, contacted no Redis authority, and read no credential material.",
@@ -857,10 +861,7 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
         &consumer_key,
         consumer_ca.as_deref(),
     )?;
-    let device_cert = fs::read(&config.device_tls_cert_chain)?;
-    let device_key = fs::read(&config.device_tls_private_key)?;
-    let device_ca = fs::read(&config.device_tls_client_ca)?;
-    let device_tls = load_server_config_from_pem(&device_cert, &device_key, Some(&device_ca))?;
+    let device_tls = startup::device_listener_tls(&config).map_err(boxed)?;
     if let Some(cluster) = &config.cluster {
         let relay = startup::start_cluster(
             &config,

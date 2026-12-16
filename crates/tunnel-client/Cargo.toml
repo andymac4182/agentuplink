@@ -31,6 +31,14 @@ tunnel-masque = { path = "../tunnel-masque", optional = true }
 bytes = "1"
 http = "1"
 http-body-util = "0.1"
+# The HTTP proxy dials a policy-approved socket directly. Its HTTP and TLS
+# drivers never consult ambient proxy settings or follow redirects.
+http-body = "1"
+tunnel-http-forward = { path = "../tunnel-http-forward" }
+hyper = { version = "1.7", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+webpki-roots = "1"
 tunnel-identity = { path = "../tunnel-identity" }
 # M6-C25: `credentials import` reads the certificate version itself, so a v1
 # certificate is reported as one instead of as a key mismatch.
@@ -76,8 +84,6 @@ tokio = { version = "1.47", features = ["test-util"] }
 # M6-C25: signs a genuine X.509 v1 certificate at test time; no v1 generator
 # in the tree can, and no key material is committed.
 ring = "0.17.14"
-# M4-71: an in-crate test builds an http-forward/1 profile to admit an OPEN.
-tunnel-http-forward = { path = "../tunnel-http-forward" }
 
 # `reconnect_cli.rs` resets a connection mid-handshake (`SO_LINGER` 0).
 [target.'cfg(unix)'.dev-dependencies]

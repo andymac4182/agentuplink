@@ -422,6 +422,23 @@ impl KeyProofVerifier {
         Ok(leaf)
     }
 
+    /// Verify a device certificate chain and return its parsed identity.
+    ///
+    /// This applies the same issuer, validity and client-authentication checks
+    /// as the device mTLS listener, then requires the device URI role marker.
+    /// It does **not** prove possession of the leaf private key; callers using
+    /// an HTTP header transport must obtain that proof from their trusted
+    /// transport boundary separately.
+    pub fn verify_device_certificate_chain(
+        &self,
+        chain: &[CertificateDer<'_>],
+        now: std::time::SystemTime,
+    ) -> Result<TlsIdentity, KeyProofError> {
+        validate_certificate_chain_der(chain)?;
+        self.verify_chain(chain, now)?;
+        device_identity(chain)
+    }
+
     /// Verify a device's key proof and return its identity.
     ///
     /// `chain` is leaf first.  `scheme` is the TLS `SignatureScheme` code
@@ -457,6 +474,22 @@ impl KeyProofVerifier {
     }
 }
 
+fn validate_certificate_chain_der(chain: &[CertificateDer<'_>]) -> Result<(), KeyProofError> {
+    if chain.len() > MAX_KEY_PROOF_CHAIN {
+        return Err(KeyProofError::ChainTooLong);
+    }
+    for certificate in chain {
+        let (remainder, _) = parse_x509_certificate(certificate.as_ref())
+            .map_err(|error| KeyProofError::Chain(error.to_string()))?;
+        if !remainder.is_empty() {
+            return Err(KeyProofError::Chain(
+                "certificate DER contains trailing data".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn device_identity(chain: &[CertificateDer<'_>]) -> Result<TlsIdentity, KeyProofError> {
     let identity = parse_leaf_identity(chain)?;
     if !identity.role().is_device() {
@@ -479,8 +512,7 @@ pub fn verify_device_certificate_chain_pem(
         .map_err(|_| KeyProofError::Chain("invalid device certificate PEM".into()))?;
     let verifier = KeyProofVerifier::from_client_ca_pem(ca_pem)
         .map_err(|_| KeyProofError::Chain("invalid device CA bundle".into()))?;
-    verifier.verify_chain(&chain, std::time::SystemTime::now())?;
-    device_identity(&chain)
+    verifier.verify_device_certificate_chain(&chain, std::time::SystemTime::now())
 }
 
 /// A device private key loaded once for signing key proofs.

@@ -432,6 +432,7 @@ impl Fixture {
                     acp: None,
                     fs: None,
                     cua: None,
+                    proxy: None,
                 },
             )]),
             limits: LimitsConfig::default(),

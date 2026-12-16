@@ -1,0 +1,303 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: One temporary Agent Uplink relay host and an uncached CloudFront WebSocket distribution for device mTLS.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    ref:
+      - at: deploy/aws/README.md
+        has: Certificate preparation, relay setup, verification, costs and teardown.
+    must:
+      - Keep consumer HTTPS separate from the CloudFront device origin.
+      - Never put a private key, token, payload or Redis credential in this stack.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PublicSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public subnet in that VPC with a route to an internet gateway.
+  ConsumerCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: The phone tester and bearer-authenticated HTTPS are public by default. Optionally restrict both to one IPv4 /32.
+    AllowedPattern: '0\.0\.0\.0/0|((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/32'
+  CloudFrontPrefixListId:
+    Type: String
+    AllowedPattern: 'pl-[0-9a-f]{8,17}'
+    Description: Regional AWS-managed com.amazonaws.global.cloudfront.origin-facing IPv4 prefix list ID.
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: Public Route 53 zone for the new, unused origin name.
+  OriginDomain:
+    Type: String
+    MinLength: 3
+    MaxLength: 253
+    AllowedPattern: '([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}'
+    Description: Unused public hostname to create in the specified Route 53 zone.
+  OriginClientCertificateArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '(|arn:aws:acm:us-east-1:[0-9]{12}:certificate/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
+    Description: Leave blank for initial host setup. Set to the dedicated us-east-1 origin client certificate ARN to enable CloudFront.
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id
+
+Conditions:
+  Bootstrap: !Equals [!Ref OriginClientCertificateArn, '']
+  ReadyForEdge: !Not [!Condition Bootstrap]
+
+Resources:
+  HostRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Systems Manager registers this instance and transports management commands. A separate temporary policy covers certificate issuance.
+        must:
+          - Do not grant the relay access to stored account parameters or other hosts.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SessionChannels
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:UpdateInstanceInformation
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+
+  HostProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref HostRole]
+
+  CertificateBootstrap:
+    Type: AWS::IAM::Policy
+    Condition: Bootstrap
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Generate the origin key on the host and issue the server certificate by DNS challenge without opening port 80.
+        must:
+          - Limit DNS changes to the challenge TXT record. Remove this policy when the distribution is enabled.
+    Properties:
+      PolicyName: IssueDemoCertificates
+      Roles: [!Ref HostRole]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ImportTaggedOriginClient
+            Effect: Allow
+            Action: [acm:ImportCertificate, acm:AddTagsToCertificate]
+            Resource: !Sub 'arn:${AWS::Partition}:acm:us-east-1:${AWS::AccountId}:certificate/*'
+            Condition:
+              StringEquals:
+                aws:RequestTag/AgentUplinkDemo: !Ref AWS::StackName
+          - Sid: OnlyTheCertificateChallenge
+            Effect: Allow
+            Action: route53:ChangeResourceRecordSets
+            Resource: !Sub 'arn:${AWS::Partition}:route53:::hostedzone/${HostedZoneId}'
+            Condition:
+              ForAllValues:StringEquals:
+                route53:ChangeResourceRecordSetsNormalizedRecordNames:
+                  - !Sub '_acme-challenge.${OriginDomain}'
+                route53:ChangeResourceRecordSetsRecordTypes: [TXT]
+                route53:ChangeResourceRecordSetsActions: [CREATE, DELETE]
+              'Null':
+                route53:ChangeResourceRecordSetsNormalizedRecordNames: 'false'
+                route53:ChangeResourceRecordSetsRecordTypes: 'false'
+                route53:ChangeResourceRecordSetsActions: 'false'
+          - Sid: CheckPropagation
+            Effect: Allow
+            Action: route53:GetChange
+            Resource: !Sub 'arn:${AWS::Partition}:route53:::change/*'
+
+  RelaySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Two TLS listeners on one host keep the caller and device trust paths distinct. Management uses outbound SSM.
+        must:
+          - Public calls require a bearer token and exact service grant. Only CloudFront can reach the device port.
+          - This group belongs only to the demo host. Keep Redis on loopback.
+          - Port 443 serves the phone tester. Only an operator-approved session may call the two synthetic services.
+    Properties:
+      GroupDescription: Authenticated HTTPS and CloudFront HTTPS origin only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: HTTPS phone tester with short-lived operator approval
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref ConsumerCidr
+        - Description: Bearer-authenticated HTTP proxy
+          IpProtocol: tcp
+          FromPort: 8443
+          ToPort: 8443
+          CidrIp: !Ref ConsumerCidr
+        - Description: Device WebSockets from CloudFront
+          IpProtocol: tcp
+          FromPort: 9443
+          ToPort: 9443
+          SourcePrefixListId: !Ref CloudFrontPrefixListId
+      SecurityGroupEgress:
+        - Description: HTTPS for SSM and software installation
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+
+  Relay:
+    Type: AWS::EC2::Instance
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: A single Arm host runs the relay and local TLS Redis. Standard credits cap burst costs. Replacement discards the demo catalog.
+        must:
+          - Install the relay and credentials separately over an authenticated management channel.
+          - Use a public server certificate matching OriginDomain on the origin listener.
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: t4g.micro
+      IamInstanceProfile: !Ref HostProfile
+      CreditSpecification:
+        CPUCredits: standard
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 8
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      SubnetId: !Ref PublicSubnetId
+      SecurityGroupIds:
+        - !GetAtt RelaySecurityGroup.GroupId
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-relay'
+
+  OriginAddress:
+    Type: AWS::EC2::EIP
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Keep the origin DNS target stable if the temporary host stops and restarts. Stack deletion releases this address.
+        must:
+          - Remove the public A record before releasing the address.
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref Relay
+
+  OriginRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref OriginDomain
+      Type: A
+      TTL: '60'
+      ResourceRecords: [!Ref OriginAddress]
+
+  DeviceUpgradePolicy:
+    Type: AWS::CloudFront::OriginRequestPolicy
+    Condition: ReadyForEdge
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: The device origin needs the viewer certificate fields, WebSocket negotiation and the one-use data ticket. CloudFront sets the origin host.
+        must:
+          - Keep Client-Cert and Client-Cert-Chain under CloudFront control.
+          - Forward Authorization for data socket upgrades.
+    Properties:
+      OriginRequestPolicyConfig:
+        Name: !Join ['-', ['agentuplink-device', !Select [2, !Split ['/', !Ref 'AWS::StackId']]]]
+        CookiesConfig:
+          CookieBehavior: none
+        QueryStringsConfig:
+          QueryStringBehavior: none
+        HeadersConfig:
+          HeaderBehavior: whitelist
+          Headers:
+            - Client-Cert
+            - Client-Cert-Chain
+            - Authorization
+            - Sec-WebSocket-Key
+            - Sec-WebSocket-Version
+            - Sec-WebSocket-Protocol
+            - Sec-WebSocket-Accept
+            - Sec-WebSocket-Extensions
+
+  DeviceDistribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: ReadyForEdge
+    DependsOn: OriginRecord
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: The device connects outbound over WSS. CloudFront proves viewer key possession and authenticates separately to the origin. The relay checks each forwarded chain.
+        must:
+          - Passthrough requires managed CachingDisabled on every behavior, no viewer trust store, no Origin Shield and no Lambda at the edge.
+          - Keep HTTP/3 off for viewer mTLS. The WebSocket handshake uses HTTP/1.1.
+          - Only point this distribution at the pinned device listener.
+    Properties:
+      DistributionConfig:
+        Comment: Agent Uplink device WebSockets
+        Enabled: true
+        HttpVersion: http2
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+        ViewerMtlsConfig:
+          Mode: passthrough
+        Origins:
+          - Id: DeviceOrigin
+            DomainName: !Ref OriginDomain
+            CustomOriginConfig:
+              HTTPSPort: 9443
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginMtlsConfig:
+                ClientCertificateArn: !Ref OriginClientCertificateArn
+        DefaultCacheBehavior:
+          TargetOriginId: DeviceOrigin
+          ViewerProtocolPolicy: https-only
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: false
+          # AWS managed CachingDisabled
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: !Ref DeviceUpgradePolicy
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 502
+            ErrorCachingMinTTL: 0
+
+Outputs:
+  InstanceId:
+    Value: !Ref Relay
+  RelayIPv4:
+    Description: Address of the demo origin A record.
+    Value: !Ref OriginAddress
+  ConsumerUrl:
+    Value: !Sub 'https://${OriginDomain}:8443'
+  PhoneUrl:
+    Value: !Sub 'https://${OriginDomain}/'
+  DeviceUrl:
+    Condition: ReadyForEdge
+    Value: !Sub 'wss://${DeviceDistribution.DomainName}/v1/tunnel/control'
+  DistributionId:
+    Condition: ReadyForEdge
+    Value: !Ref DeviceDistribution

@@ -1603,6 +1603,7 @@ fn write_client_config(
                 acp: None,
                 fs: None,
                 cua: None,
+                proxy: None,
             },
         )]),
         limits: LimitsConfig::default(),

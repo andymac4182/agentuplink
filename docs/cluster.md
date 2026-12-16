@@ -220,7 +220,7 @@ The device catalog, certificate registry, and grant versions are durable authori
 
 The data attachment ticket additionally binds the validated device SPKI digest, tenant/device, owner token, data generation, audience, one-use nonce, and expiry. A device with a different valid certificate cannot consume it. Existing sessions freeze their authenticated key binding: key renewal requiring a changed SPKI starts a new control session and invalidates previous attachments after the documented handover.
 
-Terminate device mTLS in the Rust device listener in the initial deployment. A public load balancer passes TLS through to that listener. External TLS termination requires a separately reviewed authenticated identity-forwarding deployment profile; plain forwarded certificate headers from the internet are never trusted. Separate hostnames/listeners may be needed for ordinary consumer HTTPS and mandatory device mTLS.
+Terminate device mTLS in the Rust device listener in the initial deployment. A public load balancer passes TLS through to that listener. The [CloudFront WebSocket profile](cloudfront.md) terminates viewer TLS at CloudFront. Each receiving relay authenticates the pinned origin key and independently verifies the viewer certificate before each upgrade. Ordinary forwarded headers carry no authority. Separate hostnames/listeners may be needed for ordinary consumer HTTPS and mandatory device mTLS.
 
 ### Embedded profile: TLS ends before the relay
 

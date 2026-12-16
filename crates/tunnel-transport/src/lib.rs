@@ -47,9 +47,9 @@ pub use server::{
     DEFAULT_MAX_HTTP1_HEADERS, DEFAULT_MAX_HTTP2_HEADER_LIST_BYTES, DEFAULT_MAX_HTTP2_STREAMS,
     DEFAULT_PRE_REQUEST_TIMEOUT, DEFAULT_REFUSAL_MARGIN, DEFAULT_REFUSAL_TIMEOUT, ListenerCapacity,
     ListenerTimeouts, MAX_LISTENER_CONNECTIONS, MAX_REFUSAL_BODY_BYTES, MAX_REFUSAL_MARGIN,
-    ServeIoOptions, TransportError, accept_error_backoff, log_tls_refusal, serve, serve_io,
-    serve_io_with_options, serve_with_authenticated_h2, serve_with_listener_options,
-    serve_with_socket_options, transient_accept_error,
+    ServeIoOptions, TransportError, VerifiedOrigin, accept_error_backoff, log_tls_refusal, serve,
+    serve_io, serve_io_with_options, serve_with_authenticated_h2, serve_with_listener_options,
+    serve_with_pinned_origin, serve_with_socket_options, transient_accept_error,
 };
 pub use tls::{
     CertificateRole, ClientTlsConfigError, KeyProofError, KeyProofSigner, KeyProofVerifier,

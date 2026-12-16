@@ -13,6 +13,7 @@ mod actor;
 mod authority_readiness;
 pub mod catalog_changes;
 mod clock_offset;
+mod cloudfront;
 mod config;
 mod consumer_framing;
 mod consumer_write_diagnostics;
@@ -45,6 +46,7 @@ pub use actor::{
     EmbeddedIngress, EmbeddedOptions, EmbeddedRequest, EmbeddedServeError, ListenerSocketOptions,
     OwnershipSurrenderCheck, PeerListenerConfig, Relay, RelayError, RelayHandle, RunningRelay,
 };
+pub use cloudfront::{CloudFrontConfig, CloudFrontOptions};
 pub use config::{
     ClusterConfig, DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER, EmbeddedConfig,
     HttpForwardServeConfig, MAX_PENDING_OPERATIONS_PER_OWNER_CEILING, PrivateEndpointPolicyConfig,

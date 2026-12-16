@@ -13,6 +13,11 @@ or **HTTP/2 over TCP** on the same relay. The optional `tunnel-masque`
 client feature handles CONNECT-UDP. The private link between relays always
 uses separate peer identities and a separate listener.
 
+[Follow a request through CloudFront](https://agentuplink.dev/docs/http-proxy)
+to see the [HTTP-only profile](http-proxy.md). The device initiates both
+sockets. An authorized request travels back over the open data socket.
+The [CloudFront listener](cloudfront.md) is independent of the peer link.
+
 ![Requests descend from the consumer through the session owner to a device export. Replies return along the same path. A separate control socket coordinates the session. Redis supplies authorization and lease state.](crate-data-flow.svg)
 
 [Open the full-size diagram](crate-data-flow.svg) · [Compare Cargo dependencies](reusable-crates.md)

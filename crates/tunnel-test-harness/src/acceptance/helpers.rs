@@ -191,6 +191,7 @@ pub(crate) fn write_device_profile(
                 acp: None,
                 cua: None,
                 fs: None,
+                proxy: None,
             },
         )]
         .into_iter()

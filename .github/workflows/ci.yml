@@ -468,6 +468,10 @@ jobs:
         run: rustup toolchain install 1.95.0 --profile minimal
       - name: Build the device transport harness
         run: cargo +1.95.0 build --locked -p tunnel-test-harness --features masque
+      - name: Verify CloudFront viewer and origin mTLS on local device WebSockets
+        run: target/debug/tunnel-test-harness verify-cloudfront
+      - name: Route HTTP by client and service across two authenticated connections
+        run: target/debug/tunnel-test-harness verify-http-proxy
       - name: Check mixed devices, idle heartbeats and fallback
         run: target/debug/tunnel-test-harness verify-masque
       - name: Check device routing across separate relay ingresses
@@ -475,7 +479,7 @@ jobs:
       - name: Verify replay, cancellation and revocation over HTTP/2
         run: target/debug/tunnel-test-harness verify-masque-faults
       - name: Check diagnostics with planted witnesses
-        run: python3 scripts/m0-payload-scan.py --gate verify-masque --gate verify-masque-split --gate verify-masque-faults
+        run: python3 scripts/m0-payload-scan.py --gate verify-cloudfront --gate verify-http-proxy --gate verify-masque --gate verify-masque-split --gate verify-masque-faults
       - name: Verify three five-minute rotations on both MASQUE transports
         run: target/debug/tunnel-test-harness verify-masque-default
 

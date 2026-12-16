@@ -87,6 +87,10 @@ const OWNER_USER_ID: Uuid = Uuid::from_u128(0x3000_0000_0000_0000_0000_0000_0000
 const SERVICE_ID: Uuid = Uuid::from_u128(0x4000_0000_0000_0000_0000_0000_0000_0019);
 const RESPONSE_BOUND: Duration = Duration::from_secs(2);
 const EXPIRY_BOUND: Duration = Duration::from_secs(3);
+// The old signed membership must outlive fixture setup, both initial
+// exchanges and the owner-only refusal. The original 1.5 s window could
+// expire during the first exchange, before the test reached owner fencing.
+const OLD_MEMBERSHIP_LIFETIME: Duration = Duration::from_secs(8);
 
 #[derive(Clone)]
 struct DirectoryState {
@@ -248,7 +252,7 @@ impl ReplacementFixture {
             MembershipIssuer::generate(PUBLISHER_KEY_ID).expect("membership issuer");
         let issuer = Arc::new(issuer);
         let now = Utc::now();
-        let old_membership_expires = now + ChronoDuration::milliseconds(1_500);
+        let old_membership_expires = now + OLD_MEMBERSHIP_LIFETIME;
         let source_record = signed_record(
             &issuer,
             SOURCE_NODE,
@@ -388,7 +392,7 @@ impl ReplacementFixture {
                 node_id: DESTINATION_NODE.to_owned(),
                 boot_id: DESTINATION_OLD_BOOT.to_owned(),
                 session_id: "ec019-old-session".to_owned(),
-                lease_expires_at: now + ChronoDuration::milliseconds(750),
+                lease_expires_at: now + ChronoDuration::seconds(30),
             })
             .await
             .expect("old owner claim");
@@ -685,6 +689,19 @@ async fn exercise_replacement(fixture: &ReplacementFixture) -> Result<(), String
         );
     }
 
+    // Start the short lease only after both real probes have succeeded.
+    // Keep the exact owner token and wait for actual catalog expiration.
+    let renewed = fixture
+        .catalog
+        .renew_owner(
+            fixture.destination_old_route.owner_token(),
+            Utc::now() + ChronoDuration::milliseconds(750),
+        )
+        .await
+        .map_err(|error| format!("old owner renewal failed: {error}"))?;
+    if !renewed {
+        return Err("old owner changed before the expiry probe".to_owned());
+    }
     wait_async(EXPIRY_BOUND, || async {
         Ok(fixture
             .catalog
@@ -725,7 +742,7 @@ async fn exercise_replacement(fixture: &ReplacementFixture) -> Result<(), String
         return Err("stale owner request reached the production callback".to_owned());
     }
 
-    wait_async(EXPIRY_BOUND, || async {
+    wait_async(OLD_MEMBERSHIP_LIFETIME + EXPIRY_BOUND, || async {
         Ok(fixture
             .membership
             .verified_peer_binding(&MembershipPeerIdentity::new(
@@ -869,15 +886,15 @@ async fn open_health(
             health_envelope(route.owner_token().clone(), request_id),
         )
         .await
-        .map_err(|error| format!("peer open failed: {error}"))?;
+        .map_err(|error| format!("{request_id}: peer open failed: {error}"))?;
     let (mut send, mut recv) = exchange.split();
     send.finish()
         .await
-        .map_err(|error| format!("peer health finish failed: {error}"))?;
+        .map_err(|error| format!("{request_id}: peer health finish failed: {error}"))?;
     timeout(RESPONSE_BOUND, recv.accept_response())
         .await
-        .map_err(|_| "peer response headers timed out".to_owned())?
-        .map_err(|error| format!("peer response headers failed: {error}"))?;
+        .map_err(|_| format!("{request_id}: peer response headers timed out"))?
+        .map_err(|error| format!("{request_id}: peer response headers failed: {error}"))?;
     Ok(())
 }
 
@@ -906,7 +923,7 @@ where
             if predicate().await? {
                 return Ok(());
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await

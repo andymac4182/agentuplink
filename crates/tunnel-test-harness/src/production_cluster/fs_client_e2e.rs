@@ -848,6 +848,7 @@ fn fs_device_profile(
                     ],
                     features: Vec::new(),
                 }),
+                proxy: None,
             },
         );
     }

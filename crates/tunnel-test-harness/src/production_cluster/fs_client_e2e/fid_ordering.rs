@@ -531,6 +531,7 @@ async fn run(
                 ],
                 features: Vec::new(),
             }),
+            proxy: None,
         },
     );
     profile

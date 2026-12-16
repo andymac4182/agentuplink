@@ -606,6 +606,7 @@ async fn run(
                     // prove is reachable on a real write.
                     features: vec!["atomicRename".to_owned(), "exclusiveCreate".to_owned()],
                 }),
+                proxy: None,
             },
         );
     }

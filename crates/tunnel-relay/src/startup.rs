@@ -39,6 +39,34 @@ use crate::{
 /// typed cause (the executable's exit codes) can still downcast to it.
 pub type StartupError = Box<dyn Error + Send + Sync>;
 
+/// Build the device listener's TLS profile. A direct relay authenticates
+/// devices here. A CloudFront origin authenticates the edge here, then the
+/// device router verifies the forwarded viewer certificate on every request.
+/// Both profiles require client authentication and disable resumption.
+pub fn device_listener_tls(
+    config: &ServeConfig,
+) -> Result<Arc<rustls::ServerConfig>, StartupError> {
+    config.cloudfront_pins()?;
+    let certificate = fs::read(&config.device_tls_cert_chain)?;
+    let key = fs::read(&config.device_tls_private_key)?;
+    if let Some(edge) = &config.cloudfront {
+        let origin_ca = fs::read(&edge.origin_client_ca)
+            .map_err(|_| "cannot read CloudFront origin client CA bundle")?;
+        return Ok(tunnel_transport::load_server_config_from_pem_with_alpn(
+            &certificate,
+            &key,
+            Some(&origin_ca),
+            &[b"http/1.1"],
+        )?);
+    }
+    let device_ca = fs::read(&config.device_tls_client_ca)?;
+    Ok(tunnel_transport::load_server_config_from_pem(
+        &certificate,
+        &key,
+        Some(&device_ca),
+    )?)
+}
+
 /// What a cluster relay serves its public routes on.
 pub enum ClusterListeners {
     /// The relay's own consumer and device TLS listeners.
@@ -867,7 +895,7 @@ fn decode_public_key(bytes: &[u8]) -> Result<[u8; 32], StartupError> {
     Ok(key)
 }
 
-fn decode_hex_digest(value: &str) -> Option<[u8; 32]> {
+pub(crate) fn decode_hex_digest(value: &str) -> Option<[u8; 32]> {
     if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }

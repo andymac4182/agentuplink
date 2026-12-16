@@ -20,11 +20,15 @@ pub mod asar;
 #[cfg(unix)]
 mod c11_capture;
 #[cfg(unix)]
+pub mod cloudfront;
+#[cfg(unix)]
 pub mod cluster_acceptance;
 #[cfg(unix)]
 pub mod cluster_fixture;
 #[cfg(unix)]
 pub mod cluster_transport;
+#[cfg(unix)]
+pub mod http_proxy;
 /// The gate-4 owner-relay fixture hold (harness only, gate 5).
 #[cfg(unix)]
 pub mod http_relay_hold;

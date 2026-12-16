@@ -11919,6 +11919,7 @@ mod tests {
                 acp: None,
                 cua: None,
                 fs: None,
+                proxy: None,
             },
         );
         let profile = tunnel_http_bridge::Profile {

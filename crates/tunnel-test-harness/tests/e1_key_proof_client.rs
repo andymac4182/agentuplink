@@ -232,6 +232,7 @@ impl Deployment {
                     acp: None,
                     cua: None,
                     fs: None,
+                    proxy: None,
                 },
             )]
             .into_iter()

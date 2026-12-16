@@ -22,6 +22,7 @@ mod device_transport;
 /// The device half of the filesystem endpoint (M4 gate 4).
 pub mod fs_export;
 pub mod http_forward;
+mod http_proxy;
 mod m2_runtime;
 pub mod renewal;
 mod rotation_hooks;
@@ -35,6 +36,7 @@ pub use config::FsExportSettings;
 use config::{ExportConfig, ExportKind, RuntimeConfig};
 use credentials::CredentialError;
 use futures_util::{SinkExt, StreamExt};
+pub use http_proxy::HttpProxyConfig;
 use std::{
     collections::{BTreeMap, VecDeque},
     error::Error,
@@ -948,7 +950,10 @@ pub async fn connect_with_http_handlers(
 /// return a handle for the running session actor.
 pub async fn connect(options: ConnectOptions) -> Result<ConnectionHandle, ClientError> {
     if options.profile == TransportProfile::M2 {
-        return m2_runtime::connect_m2(options, http_forward::HttpHandlers::default()).await;
+        let handlers = http_forward::HttpHandlers::new()
+            .with_proxy_exports(&options.config)
+            .map_err(|error| ClientError::Config(config::RuntimeConfigError::Invalid(error)))?;
+        return m2_runtime::connect_m2(options, handlers).await;
     }
     options.config.validate()?;
     if options.cancellation.is_cancelled() {

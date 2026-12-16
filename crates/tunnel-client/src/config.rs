@@ -225,6 +225,23 @@ impl RuntimeConfig {
                     "an http-forward export has no device_canary",
                 ));
             }
+            if let Some(proxy) = &export.proxy {
+                if export.kind != ExportKind::HttpForward {
+                    return Err(RuntimeConfigError::Invalid(
+                        "a proxy table is only valid on an http-forward export",
+                    ));
+                }
+                if export.mcp.is_some()
+                    || export.acp.is_some()
+                    || export.cua.is_some()
+                    || export.fs.is_some()
+                {
+                    return Err(RuntimeConfigError::Invalid(
+                        "an export carries one of a proxy, mcp, acp or cua table, never two",
+                    ));
+                }
+                proxy.validate().map_err(RuntimeConfigError::Invalid)?;
+            }
             if let Some(mcp) = &export.mcp {
                 if export.kind != ExportKind::HttpForward {
                     return Err(RuntimeConfigError::Invalid(
@@ -598,6 +615,11 @@ pub struct ExportConfig {
     /// when `AGENT_TUNNEL_CUA_LANE_B=1` is set** (see
     /// [`crate::http_forward::HttpHandlers::with_cua_exports`]).
     pub cua: Option<CuaExportSettings>,
+    /// A fixed-destination HTTP proxy export. Only valid on `http-forward`
+    /// exports and mutually exclusive with MCP, ACP, CUA and filesystem
+    /// tables.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<crate::HttpProxyConfig>,
 }
 
 /// The pinned `computer.v1` profile identifier. Kept here, rather than read
@@ -783,6 +805,7 @@ impl Default for ExportConfig {
             acp: None,
             fs: None,
             cua: None,
+            proxy: None,
         }
     }
 }
@@ -1269,6 +1292,66 @@ device_canary = "fixture-one"
         assert!(
             !serialized.contains("connection"),
             "the default profile changed its serialized shape: {serialized}"
+        );
+        assert!(
+            !serialized.contains("\"proxy\""),
+            "the default export gained a proxy field: {serialized}"
+        );
+    }
+
+    #[test]
+    fn http_proxy_export_accepts_a_fixed_upstream() {
+        let input = format!(
+            "{}\n[exports.44444444-4444-4444-8444-444444444444]\ntype = \"http-forward\"\n\n[exports.44444444-4444-4444-8444-444444444444.proxy]\nupstream = \"https://api.example.com\"\n",
+            valid_toml()
+        );
+        let config = RuntimeConfig::parse(&input).expect("fixed HTTP proxy export");
+        let proxy = config.exports["44444444-4444-4444-8444-444444444444"]
+            .proxy
+            .as_ref()
+            .expect("proxy settings");
+        assert_eq!(proxy.upstream, "https://api.example.com");
+    }
+
+    #[test]
+    fn http_proxy_export_requires_a_fixed_upstream() {
+        let input = format!(
+            "{}\n[exports.55555555-5555-4555-8555-555555555555]\ntype = \"http-forward\"\n\n[exports.55555555-5555-4555-8555-555555555555.proxy]\n",
+            valid_toml()
+        );
+        assert!(
+            RuntimeConfig::parse(&input).is_err(),
+            "a proxy without a fixed upstream must be rejected"
+        );
+    }
+
+    #[test]
+    fn http_proxy_export_is_not_allowed_on_other_export_kinds() {
+        let input = format!(
+            "{}\n[exports.echo.proxy]\nupstream = \"https://api.example.com\"\n",
+            valid_toml()
+        );
+        let error = RuntimeConfig::parse(&input).expect_err("proxy on echo export");
+        assert!(
+            error
+                .to_string()
+                .contains("only valid on an http-forward export"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn http_proxy_export_cannot_share_an_application_table() {
+        let input = format!(
+            "{}\n[exports.66666666-6666-4666-8666-666666666666]\ntype = \"http-forward\"\n\n[exports.66666666-6666-4666-8666-666666666666.proxy]\nupstream = \"https://api.example.com\"\n\n[exports.66666666-6666-4666-8666-666666666666.fs]\nroot = \"/srv/synthetic\"\ncapabilities = [\"read\"]\n",
+            valid_toml()
+        );
+        let error = RuntimeConfig::parse(&input).expect_err("proxy + fs table");
+        assert!(
+            error
+                .to_string()
+                .contains("one of a proxy, mcp, acp or cua"),
+            "unexpected error: {error}"
         );
     }
 

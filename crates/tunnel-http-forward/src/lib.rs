@@ -13,6 +13,7 @@ pub mod error;
 pub mod head;
 mod json;
 pub mod progress;
+pub mod proxy;
 pub mod reader;
 pub mod record;
 pub mod tracker;

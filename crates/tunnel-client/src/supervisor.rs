@@ -2098,6 +2098,12 @@ async fn run_one_session<S: StopSource, O: Observer>(
     // was parsed and validated and then never registered would be an export
     // the operator configured and the binary silently refused.
     let handlers = crate::http_forward::HttpHandlers::new()
+        .with_proxy_exports(config)
+        .map_err(|error| SupervisorError {
+            cause: Cause::ConfigError,
+            message: error.to_owned(),
+            retryable: false,
+        })?
         .with_mcp_exports(config)
         .map_err(|error| SupervisorError {
             cause: Cause::ConfigError,

@@ -255,6 +255,7 @@ async fn run(
                             vec!["read".into(), "list".into()]
                         },
                     }),
+                    proxy: None,
                 },
             );
         }

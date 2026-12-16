@@ -39,6 +39,8 @@ enum ExampleParser {
 /// classification fails both tests.
 const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
     ("client.toml", ExampleParser::ClientLegacy),
+    ("cloudfront-relay.toml", ExampleParser::Relay),
+    ("http-proxy-client.toml", ExampleParser::ClientRuntime),
     ("m1-client.toml", ExampleParser::ClientRuntime),
     ("m1-relay.toml", ExampleParser::Relay),
     // The relay's provisioning records document (task row M6-C21); the relay
@@ -49,6 +51,7 @@ const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
     ("m6-catalog-cua.toml", ExampleParser::Relay),
     ("m6-catalog-fs.toml", ExampleParser::Relay),
     ("m6-catalog-mcp.toml", ExampleParser::Relay),
+    ("m6-catalog-proxy.toml", ExampleParser::Relay),
     ("m7-cluster-relay.toml", ExampleParser::Relay),
     ("relay.toml", ExampleParser::Relay),
 ];

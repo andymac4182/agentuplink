@@ -21151,6 +21151,9 @@ pub struct ListenerSocketOptions {
     /// Admit the MASQUE device carriers over HTTP/3 and HTTP/2 on the mTLS
     /// device listener's address. WebSockets remain available on TCP.
     pub device_masque: bool,
+    /// Require a pinned CloudFront TLS peer and authenticate the viewer
+    /// certificate on every device WebSocket request.
+    pub cloudfront: Option<crate::CloudFrontOptions>,
     /// Options applied to each accepted public consumer TCP socket.
     pub consumer: tunnel_transport::AcceptedSocketOptions,
     /// Options applied to each accepted device TCP socket. Empty in
@@ -21343,16 +21346,41 @@ impl Relay {
         options
             .validate()
             .map_err(|error| RelayError::Config(error.to_string()))?;
-        if listener_options
-            .http_forward
-            .as_ref()
-            .is_some_and(crate::http::forward::HttpForwardExports::is_empty)
-        {
-            return Err(RelayError::Config(
-                "an http-forward export set must serve at least one profile".to_owned(),
-            ));
+        if let Some(exports) = &listener_options.http_forward {
+            if exports.is_empty() {
+                return Err(RelayError::Config(
+                    "an http-forward export set must serve at least one profile".to_owned(),
+                ));
+            }
+            // Library callers can supply an export set without ServeConfig.
+            // Refuse an ambiguous catch-all before taking an owner fence.
+            if exports
+                .profile_ids()
+                .any(|id| id == tunnel_http_forward::proxy::PROFILE_ID)
+                && (!http::forward::is_http_proxy_only(exports)
+                    || matches!(&listeners, PublicListeners::Embedded(_)))
+            {
+                return Err(RelayError::Config(
+                    "http-proxy-v1 requires a dedicated consumer listener with no other profiles"
+                        .into(),
+                ));
+            }
         }
         let mut listener_options = listener_options;
+        if listener_options.cloudfront.is_some() {
+            let PublicListeners::Sockets { device_tls, .. } = &listeners else {
+                return Err(RelayError::Config(
+                    "CloudFront requires a dedicated device listener".into(),
+                ));
+            };
+            if listener_options.device_masque
+                || device_tls.alpn_protocols.as_slice() != [b"http/1.1"]
+            {
+                return Err(RelayError::Config(
+                    "CloudFront requires an HTTP/1.1 WebSocket origin without device_masque".into(),
+                ));
+            }
+        }
         if let PublicListeners::Embedded(embedded) = &listeners {
             if listener_options.device_masque {
                 return Err(RelayError::Config(
@@ -21631,6 +21659,17 @@ impl Relay {
                 });
                 let stop_masque = stop_accepting.clone();
                 let device_task = spawn_transport_listener(cancel.clone(), async move {
+                    if let Some(origin) = listener_options.cloudfront {
+                        return tunnel_transport::serve_with_pinned_origin(
+                            device_listener,
+                            http::cloudfront::with_cloudfront_viewer(device_router, origin.viewer),
+                            device_tls,
+                            device_cancel,
+                            device_socket_options,
+                            origin.pins,
+                        )
+                        .await;
+                    }
                     let h2 = masque_server.as_ref().map(|_| {
                         let handler = masque_handler.clone();
                         let serve: tunnel_transport::AuthenticatedH2 =

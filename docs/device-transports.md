@@ -12,6 +12,10 @@ one temporary replacement on that same transport.
 | `masque-h2` | CONNECT-UDP over HTTP/2 and TLS on TCP | Direct mTLS where UDP is unavailable and Extended CONNECT works |
 | `auto` | Try HTTP/3, then HTTP/2, then WebSocket | Direct mTLS on networks where reachability varies |
 
+For a [CloudFront distribution](cloudfront.md) use `websocket` and
+`device_auth = "mtls"`. Its device origin accepts HTTP/1.1 upgrades only.
+The MASQUE choices below are for direct connections.
+
 **Recommendation.** Enable the relay first. Use `auto` on direct clients
 that move between networks. Keep the explicit settings for diagnosis or
 networks with a known policy. For a site that always drops UDP, choosing

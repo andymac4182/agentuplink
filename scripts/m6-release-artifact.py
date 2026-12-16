@@ -210,6 +210,12 @@ BUNDLE_EXAMPLES = (
     "relay.toml",
     "m1-client.toml",
     "m1-relay.toml",
+    # The CloudFront relay profile is the serving example named by
+    # docs/cloudfront.md; keep it in the offline artifact bundle alongside
+    # the direct-device transport documentation.
+    "cloudfront-relay.toml",
+    "http-proxy-client.toml",
+    "m6-catalog-proxy.toml",
     # The cluster serving example: `cli` dry-runs it with every other
     # `*-relay.toml`, and docs/operator.md runs `initialize` and
     # `recovery-initialize` against it (M6-02).

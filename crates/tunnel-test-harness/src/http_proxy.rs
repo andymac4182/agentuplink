@@ -1,0 +1,1049 @@
+//! Bounded real-socket coverage for the HTTP-only fixed-upstream proxy.
+//!
+//! The fixture deliberately keeps the authority in Redis and the upstream in
+//! each device profile.  A consumer supplies only the enrolled device and
+//! service UUIDs; the relay authorizes that pair and the device forwards to
+//! its own configured loopback origin.
+
+use std::{
+    collections::{BTreeSet, HashSet},
+    convert::Infallible,
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
+
+use bytes::Bytes;
+use chrono::Utc;
+use http::{HeaderMap, Method, Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    body::Incoming, client::conn::http1, server::conn::http1 as server_http1, service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
+use tempfile::TempDir;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+    time::timeout,
+};
+use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
+use tunnel_catalog::{Catalog, GrantSpec, PermissionSet, ServiceSpec};
+use tunnel_client::{
+    ConnectConfig, ConnectOptions, ConnectionHandle, CredentialConfig, HttpProxyConfig,
+    LimitsConfig, LocalExport, LocalExportKind,
+};
+use tunnel_relay::{HttpForwardServeConfig, RunningRelay};
+use uuid::Uuid;
+
+use crate::{Harness, HarnessError, HarnessOptions, OidcTokenOptions, Result, RunningHarness};
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const SCENARIO_TIMEOUT: Duration = Duration::from_secs(120);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const BACKEND_BODY_LIMIT: usize = 2 * 1024 * 1024;
+const RESPONSE_BODY_LIMIT: usize = 2 * 1024 * 1024;
+const PROXY_PROFILE: &str = "http-proxy-v1";
+const REQUEST_TARGET: &str = "/status?foo=bar&repeat=one&repeat=two";
+const REQUEST_BODY: &[u8] = b"http-proxy-request-body-8c3f2d91";
+const RESPONSE_A: &[u8] = b"http-proxy-backend-a-response-1e5a7c20";
+const RESPONSE_B: &[u8] = b"http-proxy-backend-b-response-4f8b2a76";
+const REDIRECT_BODY: &[u8] = b"http-proxy-redirect-response-63de9b10";
+
+/// Run the HTTP-only proxy acceptance gate.
+pub async fn verify() -> Result<()> {
+    let options = HarnessOptions::from_env()?;
+    let harness = timeout(STARTUP_TIMEOUT, Harness::start(options))
+        .await
+        .map_err(|_| HarnessError::Timeout("HTTP proxy harness startup timed out".to_owned()))??;
+
+    let result = timeout(SCENARIO_TIMEOUT, run_scenario(&harness)).await;
+    let result = match result {
+        Ok(result) => result,
+        Err(_) => Err(HarnessError::Timeout(
+            "HTTP proxy acceptance exceeded its bounded scenario timeout".to_owned(),
+        )),
+    };
+    let cleanup = timeout(CLEANUP_TIMEOUT, harness.shutdown()).await;
+    let cleanup = match cleanup {
+        Ok(result) => result,
+        Err(_) => Err(HarnessError::Timeout(
+            "HTTP proxy harness cleanup exceeded its bounded timeout".to_owned(),
+        )),
+    };
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => {
+            println!(
+                "HTTP proxy acceptance passed: fixed_upstreams=true two_devices=true authorization=true identity_isolation=true request_shape=true header_stripping=true no_redirects=true unavailable_upstream=true cloudfront_origin=true"
+            );
+            Ok(())
+        }
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => Err(HarnessError::Process(format!(
+            "{error}; HTTP proxy harness cleanup also failed: {cleanup}"
+        ))),
+    }
+}
+
+async fn run_scenario(harness: &RunningHarness) -> Result<()> {
+    let mut resources = ProxyResources::default();
+    let result = async {
+        let backend_a = Backend::start("proxy-a", RESPONSE_A).await?;
+        let backend_b = Backend::start("proxy-b", RESPONSE_B).await?;
+        let upstream_a = backend_a.address();
+        let upstream_b = backend_b.address();
+        resources.backend_a = Some(backend_a);
+        resources.backend_b = Some(backend_b);
+
+        crate::c11_capture::record_payload_sentinel(REQUEST_BODY)?;
+        crate::c11_capture::record_payload_sentinel(RESPONSE_A)?;
+        crate::c11_capture::record_payload_sentinel(RESPONSE_B)?;
+        crate::c11_capture::record_payload_sentinel(REDIRECT_BODY)?;
+
+        let services = seed_proxy_services(harness).await?;
+        let exports = HttpForwardServeConfig {
+            profiles: vec![PROXY_PROFILE.to_owned()],
+            request_body_bytes: None,
+            response_body_bytes: None,
+            deadline_seconds: Some(60),
+            public_url: None,
+        }
+        .exports()
+        .map_err(|error| HarnessError::InvalidInput(format!("HTTP proxy exports: {error}")))?;
+
+        let origin_server = harness.pki.issue_server("http-proxy-origin")?;
+        let origin_client = harness.pki.issue_peer("http-proxy-origin-client")?;
+        let origin_pin = tunnel_transport::spki_sha256_from_der(&origin_client.certificate_der)
+            .map_err(|error| HarnessError::Pki(format!("HTTP proxy origin SPKI: {error}")))?;
+        let origin_client_chain = format!(
+            "{}{}",
+            origin_client.certificate_pem, harness.pki.peer_ca.certificate_pem
+        );
+        let relay = crate::cloudfront::start_synthetic_relay_with_http_forward(
+            harness,
+            &origin_server,
+            origin_pin,
+            exports,
+        )
+        .await?;
+        let consumer_addr = relay.consumer_addr;
+        let relay_device_addr = relay.device_addr;
+        resources.relay = Some(relay);
+        let edge = crate::cloudfront::SyntheticCloudFront::open(
+            harness,
+            relay_device_addr,
+            &origin_client_chain,
+            &origin_client.private_key_pem,
+        )
+        .await?;
+        resources.edge = Some(edge);
+        let edge_addr = resources
+            .edge
+            .as_ref()
+            .map(crate::cloudfront::SyntheticCloudFront::local_addr)
+            .ok_or_else(|| HarnessError::Process("HTTP proxy edge disappeared".to_owned()))?;
+
+        let client_a = connect_device(
+            harness,
+            &harness.topology.devices_a[0],
+            &[(services.a, upstream_a), (services.b, upstream_b)],
+            edge_addr,
+        )
+        .await?;
+        resources.devices.push(client_a);
+        let client_b = connect_device(
+            harness,
+            &harness.topology.devices_a[1],
+            &[(services.c, upstream_b)],
+            edge_addr,
+        )
+        .await?;
+        resources.devices.push(client_b);
+
+        exercise_proxy(harness, &mut resources, services, consumer_addr).await?;
+        let relay = resources
+            .relay
+            .as_ref()
+            .ok_or_else(|| HarnessError::Process("HTTP proxy relay disappeared".to_owned()))?;
+        let snapshot = relay
+            .snapshot()
+            .await
+            .map_err(|error| HarnessError::Process(format!("HTTP proxy relay snapshot: {error}")))?;
+        let snapshot = format!(
+            "phase=http_proxy sessions={} application_dispatches={} consumer_chunk_reads={} stream_terminal_events={} http_writer_parks={} http_writer_reparks={}",
+            snapshot.sessions.len(),
+            snapshot.lifetime_application_dispatches,
+            snapshot.lifetime_consumer_chunk_reads,
+            snapshot.stream_terminal_events.len(),
+            snapshot.http_writer_parks,
+            snapshot.http_writer_reparks,
+        );
+        crate::c11_capture::record_snapshot("http-proxy-relay", snapshot.as_bytes())
+    }
+    .await;
+    let cleanup = resources.shutdown().await;
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => Err(HarnessError::Process(format!(
+            "{error}; HTTP proxy resource cleanup: {cleanup}"
+        ))),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ProxyServices {
+    a: Uuid,
+    b: Uuid,
+    c: Uuid,
+}
+
+async fn seed_proxy_services(harness: &RunningHarness) -> Result<ProxyServices> {
+    let principal = harness.topology.consumers_a.first().ok_or_else(|| {
+        HarnessError::InvalidInput("HTTP proxy fixture has no consumer".to_owned())
+    })?;
+    let devices = harness.topology.devices_a.get(..2).ok_or_else(|| {
+        HarnessError::InvalidInput("HTTP proxy fixture needs two tenant-A devices".to_owned())
+    })?;
+    let catalog = harness.production_catalog()?;
+    let mut ids = [Uuid::nil(); 3];
+    let service_devices = [&devices[0], &devices[0], &devices[1]];
+    for (index, device) in service_devices.iter().enumerate() {
+        let service_id = Uuid::new_v4();
+        let service = ServiceSpec {
+            tenant_id: device.tenant_id,
+            device_id: device.id,
+            service_id,
+            service_type: "http-forward".to_owned(),
+            display_name: format!("Synthetic HTTP proxy {}", index + 1),
+            capabilities: serde_json::json!({
+                "operations": ["http:invoke"],
+                "http_forward_profile": PROXY_PROFILE,
+            }),
+            version: 1,
+            active: true,
+        };
+        catalog
+            .add_service(&service)
+            .await
+            .map_err(|error| HarnessError::Redis(format!("adding HTTP proxy service: {error}")))?;
+        let grant = GrantSpec {
+            tenant_id: device.tenant_id,
+            principal_id: principal.id,
+            device_id: device.id,
+            service_id,
+            permissions: PermissionSet {
+                operations: BTreeSet::from(["http:invoke".to_owned()]),
+            },
+            constraints: serde_json::json!({}),
+            expires_at: None,
+            active: true,
+        };
+        catalog
+            .upsert_grant(&grant)
+            .await
+            .map_err(|error| HarnessError::Redis(format!("adding HTTP proxy grant: {error}")))?;
+        ids[index] = service_id;
+    }
+    Ok(ProxyServices {
+        a: ids[0],
+        b: ids[1],
+        c: ids[2],
+    })
+}
+
+async fn exercise_proxy(
+    harness: &RunningHarness,
+    resources: &mut ProxyResources,
+    services: ProxyServices,
+    consumer_addr: SocketAddr,
+) -> Result<()> {
+    let devices = harness.topology.devices_a.get(..2).ok_or_else(|| {
+        HarnessError::InvalidInput("HTTP proxy fixture needs two devices".to_owned())
+    })?;
+    let authorized = harness.topology.consumers_a.first().ok_or_else(|| {
+        HarnessError::InvalidInput("HTTP proxy fixture has no consumer".to_owned())
+    })?;
+    let same_tenant_wrong = harness.topology.consumers_a.get(1).ok_or_else(|| {
+        HarnessError::InvalidInput("HTTP proxy fixture has no sibling consumer".to_owned())
+    })?;
+    let other_tenant = harness.topology.consumers_b.first().ok_or_else(|| {
+        HarnessError::InvalidInput("HTTP proxy fixture has no other tenant".to_owned())
+    })?;
+
+    let response_a = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest {
+            device_id: devices[0].id,
+            service_id: services.a,
+            method: Method::POST,
+            target: REQUEST_TARGET,
+            body: REQUEST_BODY,
+            extra_headers: &[],
+        },
+    )
+    .await?;
+    require_status(&response_a, StatusCode::OK, "device A proxy response")?;
+    require_safe_response_headers(&response_a, "device A proxy response")?;
+    if response_a.body.as_slice() != RESPONSE_A {
+        return Err(HarnessError::Http(
+            "device A proxy response body was not fixed-upstream content".to_owned(),
+        ));
+    }
+    let observed_a = resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("backend A disappeared".to_owned()))?
+        .next()
+        .await?;
+    assert_observed(&observed_a, "proxy-a", "POST", REQUEST_TARGET, REQUEST_BODY)?;
+
+    let response_b = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest {
+            extra_headers: &[("accept", "text/plain")],
+            ..ProxyRequest::get(devices[0].id, services.b, REQUEST_TARGET)
+        },
+    )
+    .await?;
+    require_status(
+        &response_b,
+        StatusCode::OK,
+        "device A second service response",
+    )?;
+    require_safe_response_headers(&response_b, "device A second service response")?;
+    if response_b.body.as_slice() != RESPONSE_B {
+        return Err(HarnessError::Http(
+            "device B proxy response body was not fixed-upstream content".to_owned(),
+        ));
+    }
+    let observed_b = resources
+        .backend_b
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("backend B disappeared".to_owned()))?
+        .next()
+        .await?;
+    assert_observed(&observed_b, "proxy-b", "GET", REQUEST_TARGET, &[])?;
+
+    let catalog = harness.production_catalog()?;
+    catalog
+        .revoke_grant(
+            devices[0].tenant_id,
+            authorized.id,
+            devices[0].id,
+            services.b,
+            Utc::now(),
+        )
+        .await
+        .map_err(|error| HarnessError::Redis(format!("revoking HTTP proxy grant: {error}")))?;
+    let revoked = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::get(devices[0].id, services.b, REQUEST_TARGET),
+    )
+    .await?;
+    require_not_success(&revoked, "revoked service grant")?;
+    if resources
+        .backend_b
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("backend B disappeared".to_owned()))?
+        .has_pending()
+    {
+        return Err(HarnessError::Http(
+            "revoked service grant reached the backend".to_owned(),
+        ));
+    }
+
+    // The second enrolled device uses its own service identifier but the same
+    // public path, proving that the device selector is not inferred from the
+    // service label and that both clients can share one relay.
+    let response_c = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::get(devices[1].id, services.c, REQUEST_TARGET),
+    )
+    .await?;
+    require_status(&response_c, StatusCode::OK, "device B proxy response")?;
+    require_safe_response_headers(&response_c, "device B proxy response")?;
+    if response_c.body.as_slice() != RESPONSE_B {
+        return Err(HarnessError::Http(
+            "device B proxy response body was not fixed-upstream content".to_owned(),
+        ));
+    }
+    let observed_c = resources
+        .backend_b
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("backend B disappeared".to_owned()))?
+        .next()
+        .await?;
+    assert_observed(&observed_c, "proxy-b", "GET", REQUEST_TARGET, &[])?;
+
+    // A redirect status is returned as-is. The device never follows it and
+    // therefore never creates a second backend request.
+    let redirect = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::get(devices[0].id, services.a, "/redirect"),
+    )
+    .await?;
+    require_status(&redirect, StatusCode::FOUND, "proxy redirect response")?;
+    require_safe_response_headers(&redirect, "proxy redirect response")?;
+    if redirect.body.as_slice() != REDIRECT_BODY {
+        return Err(HarnessError::Http(
+            "proxy redirect response body changed unexpectedly".to_owned(),
+        ));
+    }
+    let observed_redirect = resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("backend A disappeared".to_owned()))?
+        .next()
+        .await?;
+    assert_observed(&observed_redirect, "proxy-a", "GET", "/redirect", &[])?;
+    if resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("backend A disappeared".to_owned()))?
+        .has_pending()
+    {
+        return Err(HarnessError::Http(
+            "proxy followed a redirect or retried the backend request".to_owned(),
+        ));
+    }
+
+    // A same-tenant caller without the service grant and a different-tenant
+    // caller are both rejected before the fixed-origin backend sees bytes.
+    let sibling = request_once(
+        harness,
+        consumer_addr,
+        &same_tenant_wrong.name,
+        ProxyRequest::get(devices[0].id, services.a, "/status"),
+    )
+    .await?;
+    require_not_success(&sibling, "same-tenant unauthorized caller")?;
+    let other = request_once(
+        harness,
+        consumer_addr,
+        &other_tenant.name,
+        ProxyRequest::get(devices[0].id, services.a, "/status"),
+    )
+    .await?;
+    require_not_success(&other, "cross-tenant unauthorized caller")?;
+    let invalid_auth = request_with_auth(
+        harness,
+        consumer_addr,
+        Some("Bearer invalid-http-proxy-token"),
+        ProxyRequest::get(devices[0].id, services.a, "/status"),
+    )
+    .await?;
+    require_not_success(&invalid_auth, "invalid bearer token")?;
+
+    // Exact service/device binding is required. Neither cross-device service
+    // selection nor the reverse pairing may reach either backend.
+    let crossed = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::get(devices[0].id, services.c, "/status"),
+    )
+    .await?;
+    require_not_success(&crossed, "cross-device service identity")?;
+    let crossed_reverse = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::get(devices[1].id, services.a, "/status"),
+    )
+    .await?;
+    require_not_success(&crossed_reverse, "reverse device service identity")?;
+
+    // Routing metadata and destination overrides are relay-consumed or
+    // forbidden. Sending an override must fail before the device/backend.
+    let override_response = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest {
+            extra_headers: &[
+                ("x-destination-host", "127.0.0.1:9"),
+                ("x-destination-scheme", "http"),
+            ],
+            ..ProxyRequest::get(devices[0].id, services.a, "/status")
+        },
+    )
+    .await?;
+    if override_response.status != StatusCode::BAD_REQUEST {
+        return Err(HarnessError::Http(format!(
+            "destination override received {}, expected 400",
+            override_response.status
+        )));
+    }
+
+    // Stop accepting the configured upstream and prove the device reports an
+    // unavailable origin without redirecting or retrying another destination.
+    resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("backend A disappeared".to_owned()))?
+        .stop_accepting()
+        .await?;
+    let unavailable = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::get(devices[0].id, services.a, "/status"),
+    )
+    .await?;
+    require_not_success(&unavailable, "unavailable fixed upstream")?;
+    if resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("backend A disappeared".to_owned()))?
+        .has_pending()
+    {
+        return Err(HarnessError::Http(
+            "unavailable upstream unexpectedly produced a backend retry".to_owned(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn assert_observed(
+    observed: &ObservedRequest,
+    backend: &str,
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> Result<()> {
+    if observed.backend != backend
+        || observed.method != method
+        || observed.target != target
+        || observed.body != body
+        || observed.forbidden_headers
+    {
+        return Err(HarnessError::Http(format!(
+            "backend observation mismatch for {backend}: shape_or_policy_mismatch"
+        )));
+    }
+    Ok(())
+}
+
+fn require_status(response: &ConsumerResponse, expected: StatusCode, context: &str) -> Result<()> {
+    if response.status != expected {
+        return Err(HarnessError::Http(format!(
+            "{context} received {}, expected {expected}",
+            response.status
+        )));
+    }
+    Ok(())
+}
+
+fn require_safe_response_headers(response: &ConsumerResponse, context: &str) -> Result<()> {
+    if response.headers.contains_key(header::LOCATION)
+        || response.headers.contains_key(header::SET_COOKIE)
+    {
+        return Err(HarnessError::Http(format!(
+            "{context} exposed redirect or cookie metadata"
+        )));
+    }
+    Ok(())
+}
+
+fn require_not_success(response: &ConsumerResponse, context: &str) -> Result<()> {
+    if response.status.is_success() {
+        return Err(HarnessError::Http(format!(
+            "{context} unexpectedly received success"
+        )));
+    }
+    Ok(())
+}
+
+struct ProxyRequest<'a> {
+    device_id: Uuid,
+    service_id: Uuid,
+    method: Method,
+    target: &'a str,
+    body: &'a [u8],
+    extra_headers: &'a [(&'a str, &'a str)],
+}
+
+impl<'a> ProxyRequest<'a> {
+    fn get(device_id: Uuid, service_id: Uuid, target: &'a str) -> Self {
+        Self {
+            device_id,
+            service_id,
+            method: Method::GET,
+            target,
+            body: &[],
+            extra_headers: &[],
+        }
+    }
+}
+
+async fn request_once(
+    harness: &RunningHarness,
+    consumer_addr: SocketAddr,
+    subject: &str,
+    request: ProxyRequest<'_>,
+) -> Result<ConsumerResponse> {
+    let token = harness.oidc.issue_with(
+        subject,
+        OidcTokenOptions {
+            expires_in: SCENARIO_TIMEOUT + Duration::from_secs(30),
+            scope: Some("echo:invoke http:invoke".to_owned()),
+            ..OidcTokenOptions::default()
+        },
+    )?;
+    let authorization = format!("Bearer {token}");
+    request_with_auth(harness, consumer_addr, Some(&authorization), request).await
+}
+
+async fn request_with_auth(
+    harness: &RunningHarness,
+    consumer_addr: SocketAddr,
+    authorization: Option<&str>,
+    request: ProxyRequest<'_>,
+) -> Result<ConsumerResponse> {
+    let ProxyRequest {
+        device_id,
+        service_id,
+        method,
+        target,
+        body,
+        extra_headers,
+    } = request;
+    let (mut sender, task) =
+        connect_consumer(consumer_addr, &harness.pki.server_ca.certificate_der).await?;
+    let mut builder = Request::builder().method(method).uri(target);
+    let headers = builder
+        .headers_mut()
+        .ok_or_else(|| HarnessError::Http("consumer request headers unavailable".to_owned()))?;
+    if let Some(authorization) = authorization {
+        headers.insert(
+            header::AUTHORIZATION,
+            authorization.parse().map_err(|error| {
+                HarnessError::Http(format!("consumer authorization header: {error}"))
+            })?,
+        );
+    }
+    headers.insert(
+        tunnel_http_forward::proxy::CLIENT_ID,
+        device_id
+            .to_string()
+            .parse()
+            .map_err(|error| HarnessError::Http(format!("consumer client header: {error}")))?,
+    );
+    headers.insert(
+        tunnel_http_forward::proxy::SERVICE_ID,
+        service_id
+            .to_string()
+            .parse()
+            .map_err(|error| HarnessError::Http(format!("consumer service header: {error}")))?,
+    );
+    for (name, value) in extra_headers {
+        headers.insert(
+            http::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|error| HarnessError::Http(format!("consumer header name: {error}")))?,
+            http::HeaderValue::from_str(value)
+                .map_err(|error| HarnessError::Http(format!("consumer header value: {error}")))?,
+        );
+    }
+    let request = builder
+        .body(Full::new(Bytes::copy_from_slice(body)))
+        .map_err(|error| HarnessError::Http(format!("building consumer request: {error}")))?;
+    let response = timeout(IO_TIMEOUT, sender.send_request(request))
+        .await
+        .map_err(|_| HarnessError::Timeout("HTTP proxy consumer request timed out".to_owned()))?
+        .map_err(|error| HarnessError::Http(format!("HTTP proxy consumer request: {error}")))?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = timeout(
+        IO_TIMEOUT,
+        Limited::new(response.into_body(), RESPONSE_BODY_LIMIT).collect(),
+    )
+    .await
+    .map_err(|_| HarnessError::Timeout("HTTP proxy response timed out".to_owned()))?
+    .map_err(|error| HarnessError::Http(format!("reading HTTP proxy response: {error}")))?
+    .to_bytes()
+    .to_vec();
+    task.abort();
+    let _ = task.await;
+    Ok(ConsumerResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+async fn connect_consumer(
+    address: SocketAddr,
+    ca_der: &[u8],
+) -> Result<(
+    hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    JoinHandle<()>,
+)> {
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(ca_der.to_vec()))
+        .map_err(|error| HarnessError::Http(format!("consumer CA: {error}")))?;
+    let config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| HarnessError::Http(format!("consumer TLS versions: {error}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    let tcp = TcpStream::connect(address)
+        .await
+        .map_err(HarnessError::Io)?;
+    let name = rustls::pki_types::ServerName::try_from("localhost".to_owned())
+        .map_err(|error| HarnessError::Http(format!("consumer server name: {error}")))?;
+    let tls = TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await
+        .map_err(|error| HarnessError::Http(format!("consumer TLS handshake: {error}")))?;
+    let (sender, connection) = http1::handshake(TokioIo::new(tls))
+        .await
+        .map_err(|error| HarnessError::Http(format!("consumer HTTP handshake: {error}")))?;
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok((sender, task))
+}
+
+async fn connect_device(
+    harness: &RunningHarness,
+    device: &crate::DeviceFixture,
+    services: &[(Uuid, SocketAddr)],
+    edge_addr: SocketAddr,
+) -> Result<ConnectedDevice> {
+    let directory = tempfile::tempdir().map_err(HarnessError::Io)?;
+    let certificate = directory.path().join("device-cert.pem");
+    let key = directory.path().join("device-key.pem");
+    let server_ca = directory.path().join("server-ca.pem");
+    std::fs::write(&certificate, &device.certificate.certificate_pem).map_err(HarnessError::Io)?;
+    std::fs::write(&key, &device.certificate.private_key_pem).map_err(HarnessError::Io)?;
+    std::fs::write(&server_ca, &harness.pki.server_ca.certificate_pem).map_err(HarnessError::Io)?;
+    for path in [&certificate, &key, &server_ca] {
+        crate::c11_capture::record_sentinel("filesystem_path", path.to_string_lossy().as_bytes())?;
+    }
+    let mut exports = std::collections::BTreeMap::new();
+    for (service_id, upstream) in services {
+        exports.insert(
+            service_id.to_string(),
+            LocalExport {
+                kind: LocalExportKind::HttpForward,
+                device_canary: None,
+                mcp: None,
+                acp: None,
+                cua: None,
+                fs: None,
+                proxy: Some(HttpProxyConfig {
+                    upstream: format!("http://{upstream}"),
+                }),
+            },
+        );
+    }
+    let config = ConnectConfig {
+        device_id: device.id.to_string(),
+        relay_url: format!("wss://localhost:{}/v1/tunnel/control", edge_addr.port()),
+        credentials: CredentialConfig {
+            client_certificate: certificate,
+            client_key: key,
+            server_ca,
+            pinned: None,
+        },
+        exports,
+        limits: LimitsConfig::default(),
+        rotation: Default::default(),
+        reconnect: Default::default(),
+        supervisor: Default::default(),
+        connection: Default::default(),
+    };
+    config.validate().map_err(|error| {
+        HarnessError::InvalidInput(format!("HTTP proxy device config: {error}"))
+    })?;
+    let mut handle = timeout(
+        STARTUP_TIMEOUT,
+        tunnel_client::connect(ConnectOptions::new(config)),
+    )
+    .await
+    .map_err(|_| HarnessError::Timeout("HTTP proxy device startup timed out".to_owned()))?
+    .map_err(|error| HarnessError::Process(format!("HTTP proxy device startup: {error}")))?;
+    timeout(STARTUP_TIMEOUT, handle.wait_ready())
+        .await
+        .map_err(|_| HarnessError::Timeout("HTTP proxy device readiness timed out".to_owned()))?
+        .map_err(|error| HarnessError::Process(format!("HTTP proxy device readiness: {error}")))?;
+    Ok(ConnectedDevice {
+        handle,
+        _directory: directory,
+    })
+}
+
+#[derive(Default)]
+struct ProxyResources {
+    backend_a: Option<Backend>,
+    backend_b: Option<Backend>,
+    relay: Option<RunningRelay>,
+    edge: Option<crate::cloudfront::SyntheticCloudFront>,
+    devices: Vec<ConnectedDevice>,
+}
+
+impl ProxyResources {
+    async fn shutdown(&mut self) -> Result<()> {
+        let mut errors = Vec::new();
+        while let Some(device) = self.devices.pop() {
+            if let Err(error) = device.shutdown().await {
+                errors.push(error.to_string());
+            }
+        }
+        if let Some(edge) = self.edge.take() {
+            match timeout(CLEANUP_TIMEOUT, edge.shutdown()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => errors.push(error.to_string()),
+                Err(_) => errors.push("HTTP proxy CloudFront edge cleanup timed out".to_owned()),
+            }
+        }
+        if let Some(relay) = self.relay.take() {
+            let endpoints = [relay.device_addr, relay.consumer_addr];
+            if let Err(error) = relay.shutdown().await {
+                errors.push(format!("HTTP proxy relay cleanup: {error}"));
+            }
+            for endpoint in endpoints {
+                let _ = crate::c11_capture::retire_sentinel(
+                    "private_endpoint",
+                    endpoint.to_string().as_bytes(),
+                );
+            }
+        }
+        for backend in [&mut self.backend_a, &mut self.backend_b] {
+            if let Some(backend) = backend.as_mut()
+                && let Err(error) = backend.shutdown().await
+            {
+                errors.push(error.to_string());
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(HarnessError::Process(errors.join("; ")))
+        }
+    }
+}
+
+struct ConnectedDevice {
+    handle: ConnectionHandle,
+    _directory: TempDir,
+}
+
+impl ConnectedDevice {
+    async fn shutdown(self) -> Result<()> {
+        timeout(STARTUP_TIMEOUT, self.handle.stop())
+            .await
+            .map_err(|_| HarnessError::Timeout("HTTP proxy device cleanup timed out".to_owned()))?
+            .map_err(|error| HarnessError::Process(format!("HTTP proxy device cleanup: {error}")))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ObservedRequest {
+    backend: &'static str,
+    method: String,
+    target: String,
+    body: Vec<u8>,
+    forbidden_headers: bool,
+}
+
+struct Backend {
+    address: SocketAddr,
+    cancel: CancellationToken,
+    task: Option<JoinHandle<()>>,
+    observations: tokio::sync::mpsc::Receiver<ObservedRequest>,
+}
+
+impl Backend {
+    async fn start(backend: &'static str, response_body: &'static [u8]) -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(HarnessError::Io)?;
+        let address = listener.local_addr().map_err(HarnessError::Io)?;
+        crate::c11_capture::record_sentinel("private_endpoint", address.to_string().as_bytes())?;
+        let (sender, observations) = tokio::sync::mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_backend(
+            listener,
+            backend,
+            response_body,
+            sender,
+            cancel.clone(),
+        ));
+        Ok(Self {
+            address,
+            cancel,
+            task: Some(task),
+            observations,
+        })
+    }
+
+    fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    async fn next(&mut self) -> Result<ObservedRequest> {
+        timeout(IO_TIMEOUT, self.observations.recv())
+            .await
+            .map_err(|_| {
+                HarnessError::Timeout("HTTP proxy backend did not receive request".to_owned())
+            })?
+            .ok_or_else(|| {
+                HarnessError::Http("HTTP proxy backend stopped before request".to_owned())
+            })
+    }
+
+    fn has_pending(&mut self) -> bool {
+        self.observations.try_recv().is_ok()
+    }
+
+    async fn stop_accepting(&mut self) -> Result<()> {
+        self.cancel.cancel();
+        self.join().await
+    }
+
+    async fn shutdown(&mut self) -> Result<()> {
+        self.cancel.cancel();
+        let result = self.join().await;
+        let _ = crate::c11_capture::retire_sentinel(
+            "private_endpoint",
+            self.address.to_string().as_bytes(),
+        );
+        result
+    }
+
+    async fn join(&mut self) -> Result<()> {
+        let Some(mut task) = self.task.take() else {
+            return Ok(());
+        };
+        match timeout(CLEANUP_TIMEOUT, &mut task).await {
+            Ok(_) => Ok(()),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                Err(HarnessError::Timeout(
+                    "HTTP proxy backend cleanup timed out".to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn run_backend(
+    listener: TcpListener,
+    backend: &'static str,
+    response_body: &'static [u8],
+    observations: tokio::sync::mpsc::Sender<ObservedRequest>,
+    cancel: CancellationToken,
+) {
+    loop {
+        let accepted = tokio::select! {
+            () = cancel.cancelled() => break,
+            result = listener.accept() => result,
+        };
+        let Ok((stream, _)) = accepted else { break };
+        serve_backend_connection(stream, backend, response_body, observations.clone()).await;
+    }
+}
+
+async fn serve_backend_connection(
+    stream: TcpStream,
+    backend: &'static str,
+    response_body: &'static [u8],
+    observations: tokio::sync::mpsc::Sender<ObservedRequest>,
+) {
+    let service = service_fn(move |request: Request<Incoming>| {
+        let observations = observations.clone();
+        async move {
+            let (parts, body) = request.into_parts();
+            let target = parts
+                .uri
+                .path_and_query()
+                .map(|path| path.as_str().to_owned())
+                .unwrap_or_else(|| "/".to_owned());
+            let method = parts.method.to_string();
+            let forbidden_names: HashSet<&str> = [
+                "authorization",
+                "x-client-id",
+                "x-service-id",
+                "x-destination-host",
+                "x-destination-scheme",
+                "x-agent-tunnel-owner",
+                "x-agent-tunnel-principal-binding",
+            ]
+            .into_iter()
+            .collect();
+            let forbidden_headers = parts
+                .headers
+                .keys()
+                .any(|name| forbidden_names.contains(name.as_str()));
+            let body = match Limited::new(body, BACKEND_BODY_LIMIT).collect().await {
+                Ok(body) => body.to_bytes().to_vec(),
+                Err(_) => {
+                    let mut response =
+                        Response::new(Full::new(Bytes::from_static(b"body too large")));
+                    *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+                    return Ok::<_, Infallible>(response);
+                }
+            };
+            let _ = observations
+                .send(ObservedRequest {
+                    backend,
+                    method,
+                    target: target.clone(),
+                    body,
+                    forbidden_headers,
+                })
+                .await;
+            let (status, bytes) = if target == "/redirect" {
+                (StatusCode::FOUND, REDIRECT_BODY)
+            } else {
+                (StatusCode::OK, response_body)
+            };
+            let mut response = Response::new(Full::new(Bytes::from_static(bytes)));
+            *response.status_mut() = status;
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                http::HeaderValue::from_static("text/plain"),
+            );
+            Ok::<_, Infallible>(response)
+        }
+    });
+    let _ = server_http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
+}
+
+struct ConsumerResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}

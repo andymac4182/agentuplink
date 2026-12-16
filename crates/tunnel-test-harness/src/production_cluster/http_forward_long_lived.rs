@@ -436,6 +436,7 @@ async fn run(
             acp: None,
             cua: None,
             fs: None,
+            proxy: None,
         },
     );
     device_profile

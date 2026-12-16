@@ -2008,11 +2008,177 @@ fn gateway_error(status: StatusCode, code: &'static str, execution: &'static str
     error_response(status, code, "http forwarding is unavailable", execution)
 }
 
+/// The public target shape accepted by one consumer router.  Normal
+/// `http-forward/1` routes carry the device and service in the path; the
+/// HTTP-only proxy profile carries both exact catalog identifiers in headers.
+enum PublicForwardTarget {
+    ServicePath { device: String, service: String },
+    HttpProxy,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct HttpProxyTarget {
+    device_id: Uuid,
+    service_id: Uuid,
+    /// The origin-form path and query, preserved byte-for-byte from the
+    /// consumer request target.
+    path_and_query: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HttpProxyTargetError {
+    MissingHeader,
+    DuplicateHeader,
+    MalformedHeader,
+    InvalidTarget,
+}
+
+/// Whether the configured export set is exactly the HTTP-only proxy profile.
+/// Mixed profiles deliberately do not enter this router mode; startup rejects
+/// those combinations, while this predicate keeps library callers fail-closed
+/// without changing normal profile routing.
+pub(crate) fn is_http_proxy_only(exports: &HttpForwardExports) -> bool {
+    let mut profiles = exports.profile_ids();
+    profiles.next() == Some(tunnel_http_forward::proxy::PROFILE_ID) && profiles.next().is_none()
+}
+
+/// Whether a request carries one of the proxy-only routing headers.  Health
+/// endpoints use this to distinguish an ordinary health probe from a request
+/// that should be dispatched through the proxy fallback.
+pub(crate) fn has_http_proxy_headers(headers: &http::HeaderMap) -> bool {
+    [
+        tunnel_http_forward::proxy::CLIENT_ID,
+        tunnel_http_forward::proxy::SERVICE_ID,
+        // These names were never a supported relay target.  Keep them in the
+        // proxy-header gate so an attempted override cannot accidentally make
+        // a health request look like an ordinary probe.
+        "x-destination-host",
+        "x-destination-scheme",
+    ]
+    .into_iter()
+    .any(|name| headers.contains_key(name))
+}
+
+fn singleton_proxy_header<'a>(
+    headers: &'a http::HeaderMap,
+    name: &str,
+) -> Result<Option<&'a str>, HttpProxyTargetError> {
+    let mut values = headers.get_all(name).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(HttpProxyTargetError::DuplicateHeader);
+    }
+    value
+        .to_str()
+        .map(Some)
+        .map_err(|_| HttpProxyTargetError::MalformedHeader)
+}
+
+fn proxy_target_error() -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        "HTTP_INVALID_HEAD",
+        "invalid request target",
+        "not_dispatched",
+    )
+}
+
+fn origin_path_and_query(
+    version: http::Version,
+    uri: &http::Uri,
+) -> Result<String, HttpProxyTargetError> {
+    // Hyper represents HTTP/2's :scheme and :authority pseudo-fields on the
+    // request URI.  They identify the consumer-facing request, not the
+    // upstream: the selected device service owns that configuration, so both
+    // fields are intentionally ignored before the device head is built.  In
+    // HTTP/1, however, scheme/authority means absolute-form, which is not a
+    // valid public proxy target.
+    if version != http::Version::HTTP_2 && (uri.scheme().is_some() || uri.authority().is_some()) {
+        return Err(HttpProxyTargetError::InvalidTarget);
+    }
+    let path = uri
+        .path_and_query()
+        .map(http::uri::PathAndQuery::as_str)
+        .ok_or(HttpProxyTargetError::InvalidTarget)?;
+    if !path.starts_with('/') || path == "*" {
+        return Err(HttpProxyTargetError::InvalidTarget);
+    }
+    Ok(path.to_owned())
+}
+
+fn parse_http_proxy_target(
+    method: &http::Method,
+    version: http::Version,
+    uri: &http::Uri,
+    headers: &http::HeaderMap,
+) -> Result<HttpProxyTarget, HttpProxyTargetError> {
+    if *method == http::Method::CONNECT
+        || headers.contains_key(http::header::UPGRADE)
+        || headers
+            .get_all(http::header::CONNECTION)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+    {
+        return Err(HttpProxyTargetError::InvalidTarget);
+    }
+    let client_id = singleton_proxy_header(headers, tunnel_http_forward::proxy::CLIENT_ID)?
+        .ok_or(HttpProxyTargetError::MissingHeader)?;
+    let device_id = parse_uuid(client_id).map_err(|()| HttpProxyTargetError::MalformedHeader)?;
+    if headers.contains_key("x-destination-host") || headers.contains_key("x-destination-scheme") {
+        return Err(HttpProxyTargetError::InvalidTarget);
+    }
+    let service_id = singleton_proxy_header(headers, tunnel_http_forward::proxy::SERVICE_ID)?
+        .ok_or(HttpProxyTargetError::MissingHeader)?;
+    let service_id = parse_uuid(service_id).map_err(|()| HttpProxyTargetError::MalformedHeader)?;
+    Ok(HttpProxyTarget {
+        device_id,
+        service_id,
+        path_and_query: origin_path_and_query(version, uri)?,
+    })
+}
+
+/// The health-router middleware used by proxy-only mode.  A request without
+/// proxy routing headers reaches the existing redacted health handler.  A
+/// request with any proxy header is dispatched through the same fallback as
+/// every other path, so `/readyz` and `/livez` cannot become an adapter bypass.
+pub(crate) async fn http_proxy_health_gate(
+    State(state): State<HttpState>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if has_http_proxy_headers(request.headers()) {
+        return http_proxy_route(State(state), request).await;
+    }
+    next.run(request).await
+}
+
 /// `ANY /v1/devices/{device}/services/{service}/http/{*path}`.
 pub(crate) async fn http_forward_route(
     State(state): State<HttpState>,
     Path((device, service, _path)): Path<(String, String, String)>,
     request: Request,
+) -> Response {
+    http_forward_route_inner(
+        state,
+        request,
+        PublicForwardTarget::ServicePath { device, service },
+    )
+    .await
+}
+
+/// `ANY /*path` in the HTTP-only proxy router.
+pub(crate) async fn http_proxy_route(State(state): State<HttpState>, request: Request) -> Response {
+    http_forward_route_inner(state, request, PublicForwardTarget::HttpProxy).await
+}
+
+async fn http_forward_route_inner(
+    state: HttpState,
+    request: Request,
+    target: PublicForwardTarget,
 ) -> Response {
     if let Some(response) = cluster_unready_response(&state) {
         return response;
@@ -2025,6 +2191,15 @@ pub(crate) async fn http_forward_route(
             "not_dispatched",
         );
     };
+    let proxy_only = is_http_proxy_only(&exports);
+    if proxy_only != matches!(&target, PublicForwardTarget::HttpProxy) {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "not found",
+            "not_dispatched",
+        );
+    }
     let Ok(permit) = state.admission.clone().try_acquire_owned() else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
@@ -2066,6 +2241,25 @@ pub(crate) async fn http_forward_route(
         }
     };
     let bearer_token = forwarded_bearer_token(headers).to_owned();
+    let (device, service, proxy_path) = match target {
+        PublicForwardTarget::ServicePath { device, service } => (device, service, None),
+        PublicForwardTarget::HttpProxy => {
+            let target = match parse_http_proxy_target(
+                request.method(),
+                request.version(),
+                request.uri(),
+                headers,
+            ) {
+                Ok(target) => target,
+                Err(_) => return proxy_target_error(),
+            };
+            (
+                target.device_id.to_string(),
+                target.service_id.to_string(),
+                Some(target.path_and_query),
+            )
+        }
+    };
     let Ok(device_id) = parse_uuid(&device) else {
         return error_response(
             StatusCode::NOT_FOUND,
@@ -2131,17 +2325,23 @@ pub(crate) async fn http_forward_route(
     // Verified: remove the public credentials and map the public target onto
     // the export's own path before anything is normalized or forwarded.
     let (mut parts, body) = request.into_parts();
-    let Some(path) = export_path(&parts.uri) else {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            "not found",
-            "not_dispatched",
-        );
-    };
-    let target = match parts.uri.query() {
-        Some(query) => format!("{path}?{query}"),
-        None => path,
+    let is_http_proxy = proxy_path.is_some();
+    let target = match proxy_path {
+        Some(path_and_query) => path_and_query,
+        None => {
+            let Some(path) = export_path(&parts.uri) else {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "NOT_FOUND",
+                    "not found",
+                    "not_dispatched",
+                );
+            };
+            match parts.uri.query() {
+                Some(query) => format!("{path}?{query}"),
+                None => path,
+            }
+        }
     };
     let Ok(uri) = http::Uri::try_from(target) else {
         return error_response(
@@ -2153,6 +2353,10 @@ pub(crate) async fn http_forward_route(
     };
     parts.uri = uri;
     strip_public_credentials(&mut parts.headers);
+    if is_http_proxy {
+        parts.headers.remove(tunnel_http_forward::proxy::CLIENT_ID);
+        parts.headers.remove(tunnel_http_forward::proxy::SERVICE_ID);
+    }
     strip_default_client_headers(&mut parts.headers, &export.profile.request.headers);
     // M3-04: the device cannot see the authenticated principal, so the
     // ingress — the only endpoint that verified the consumer credential —
@@ -3921,6 +4125,225 @@ mod tests {
         assert_eq!(export_path(&encoded).as_deref(), Some("/a%2Fb"));
         let other = http::Uri::from_static("/v1/devices/d/services/s/httpx/upload");
         assert_eq!(export_path(&other), None);
+    }
+
+    fn proxy_headers(client_id: Uuid, service_id: Uuid) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            tunnel_http_forward::proxy::CLIENT_ID,
+            http::HeaderValue::from_str(&client_id.to_string()).unwrap(),
+        );
+        headers.insert(
+            tunnel_http_forward::proxy::SERVICE_ID,
+            http::HeaderValue::from_str(&service_id.to_string()).unwrap(),
+        );
+        headers
+    }
+
+    #[test]
+    fn http_proxy_target_requires_exact_ids_and_preserves_path_query() {
+        let client_id = Uuid::from_u128(0x1111);
+        let service_id = Uuid::from_u128(0x2222);
+        let target = parse_http_proxy_target(
+            &http::Method::GET,
+            http::Version::HTTP_11,
+            &http::Uri::from_static("/original/path?foo=bar&foo=baz"),
+            &proxy_headers(client_id, service_id),
+        )
+        .expect("valid proxy target");
+        assert_eq!(target.device_id, client_id);
+        assert_eq!(target.service_id, service_id);
+        assert_eq!(target.path_and_query, "/original/path?foo=bar&foo=baz");
+    }
+
+    #[test]
+    fn http2_proxy_target_ignores_pseudo_field_authority_and_scheme() {
+        let client_id = Uuid::from_u128(0x1111);
+        let service_id = Uuid::from_u128(0x2222);
+        let target = parse_http_proxy_target(
+            &http::Method::GET,
+            http::Version::HTTP_2,
+            &http::Uri::from_static("https://relay.example/original/path?foo=bar"),
+            &proxy_headers(client_id, service_id),
+        )
+        .expect("HTTP/2 pseudo-fields are not an upstream override");
+        assert_eq!(target.path_and_query, "/original/path?foo=bar");
+    }
+
+    #[test]
+    fn http_proxy_target_rejects_missing_duplicate_and_malformed_ids() {
+        let client_id = Uuid::from_u128(0x1111);
+        let service_id = Uuid::from_u128(0x2222);
+        let uri = http::Uri::from_static("/");
+
+        let mut missing = http::HeaderMap::new();
+        missing.insert(
+            tunnel_http_forward::proxy::CLIENT_ID,
+            http::HeaderValue::from_str(&client_id.to_string()).unwrap(),
+        );
+        assert_eq!(
+            parse_http_proxy_target(&http::Method::GET, http::Version::HTTP_11, &uri, &missing),
+            Err(HttpProxyTargetError::MissingHeader)
+        );
+
+        let mut duplicate_client = proxy_headers(client_id, service_id);
+        duplicate_client.append(
+            tunnel_http_forward::proxy::CLIENT_ID,
+            http::HeaderValue::from_str(&client_id.to_string()).unwrap(),
+        );
+        assert_eq!(
+            parse_http_proxy_target(
+                &http::Method::GET,
+                http::Version::HTTP_11,
+                &uri,
+                &duplicate_client,
+            ),
+            Err(HttpProxyTargetError::DuplicateHeader)
+        );
+
+        let mut duplicate_service = proxy_headers(client_id, service_id);
+        duplicate_service.append(
+            tunnel_http_forward::proxy::SERVICE_ID,
+            http::HeaderValue::from_str(&service_id.to_string()).unwrap(),
+        );
+        assert_eq!(
+            parse_http_proxy_target(
+                &http::Method::GET,
+                http::Version::HTTP_11,
+                &uri,
+                &duplicate_service,
+            ),
+            Err(HttpProxyTargetError::DuplicateHeader)
+        );
+
+        let mut malformed_client = proxy_headers(client_id, service_id);
+        malformed_client.insert(
+            tunnel_http_forward::proxy::CLIENT_ID,
+            http::HeaderValue::from_static("not-a-uuid"),
+        );
+        assert_eq!(
+            parse_http_proxy_target(
+                &http::Method::GET,
+                http::Version::HTTP_11,
+                &uri,
+                &malformed_client,
+            ),
+            Err(HttpProxyTargetError::MalformedHeader)
+        );
+
+        let mut malformed_service = proxy_headers(client_id, service_id);
+        malformed_service.insert(
+            tunnel_http_forward::proxy::SERVICE_ID,
+            http::HeaderValue::from_static("not-a-uuid"),
+        );
+        assert_eq!(
+            parse_http_proxy_target(
+                &http::Method::GET,
+                http::Version::HTTP_11,
+                &uri,
+                &malformed_service,
+            ),
+            Err(HttpProxyTargetError::MalformedHeader)
+        );
+    }
+
+    #[test]
+    fn http_proxy_target_rejects_destination_overrides_and_non_origin_requests() {
+        let client_id = Uuid::from_u128(0x1111);
+        let service_id = Uuid::from_u128(0x2222);
+        let uri = http::Uri::from_static("/");
+
+        for name in ["x-destination-host", "x-destination-scheme"] {
+            let mut headers = proxy_headers(client_id, service_id);
+            headers.insert(name, http::HeaderValue::from_static("override"));
+            assert_eq!(
+                parse_http_proxy_target(&http::Method::GET, http::Version::HTTP_11, &uri, &headers,),
+                Err(HttpProxyTargetError::InvalidTarget),
+                "unsupported override {name} must be rejected"
+            );
+        }
+
+        let mut upgrade = proxy_headers(client_id, service_id);
+        upgrade.insert(
+            http::header::UPGRADE,
+            http::HeaderValue::from_static("websocket"),
+        );
+        assert_eq!(
+            parse_http_proxy_target(&http::Method::GET, http::Version::HTTP_11, &uri, &upgrade,),
+            Err(HttpProxyTargetError::InvalidTarget)
+        );
+
+        let mut connection_upgrade = proxy_headers(client_id, service_id);
+        connection_upgrade.insert(
+            http::header::CONNECTION,
+            http::HeaderValue::from_static("keep-alive, Upgrade"),
+        );
+        assert_eq!(
+            parse_http_proxy_target(
+                &http::Method::GET,
+                http::Version::HTTP_11,
+                &uri,
+                &connection_upgrade,
+            ),
+            Err(HttpProxyTargetError::InvalidTarget)
+        );
+
+        assert_eq!(
+            parse_http_proxy_target(
+                &http::Method::CONNECT,
+                http::Version::HTTP_11,
+                &uri,
+                &proxy_headers(client_id, service_id),
+            ),
+            Err(HttpProxyTargetError::InvalidTarget)
+        );
+        assert_eq!(
+            parse_http_proxy_target(
+                &http::Method::GET,
+                http::Version::HTTP_11,
+                &http::Uri::from_static("http://upstream.example/path"),
+                &proxy_headers(client_id, service_id),
+            ),
+            Err(HttpProxyTargetError::InvalidTarget)
+        );
+        assert_eq!(
+            parse_http_proxy_target(
+                &http::Method::GET,
+                http::Version::HTTP_11,
+                &http::Uri::from_static("*"),
+                &proxy_headers(client_id, service_id),
+            ),
+            Err(HttpProxyTargetError::InvalidTarget)
+        );
+    }
+
+    #[test]
+    fn http_proxy_mode_is_exactly_one_profile_and_headers_are_detected() {
+        let proxy = HttpForwardExports::new()
+            .with_profile(tunnel_http_forward::proxy::PROFILE_ID, export())
+            .expect("valid proxy profile");
+        assert!(is_http_proxy_only(&proxy));
+
+        let normal = HttpForwardExports::new()
+            .with_profile("mcp-2026-07-28", export())
+            .expect("valid normal profile");
+        assert!(!is_http_proxy_only(&normal));
+
+        let mixed = HttpForwardExports::new()
+            .with_profile(tunnel_http_forward::proxy::PROFILE_ID, export())
+            .and_then(|exports| exports.with_profile("mcp-2026-07-28", export()))
+            .expect("valid mixed profile set");
+        assert!(!is_http_proxy_only(&mixed));
+
+        let client_id = Uuid::from_u128(0x1111);
+        let service_id = Uuid::from_u128(0x2222);
+        assert!(has_http_proxy_headers(&proxy_headers(
+            client_id, service_id
+        )));
+        assert!(!has_http_proxy_headers(&http::HeaderMap::new()));
+        let mut old_override = http::HeaderMap::new();
+        old_override.insert("x-destination-host", http::HeaderValue::from_static("host"));
+        assert!(has_http_proxy_headers(&old_override));
     }
 
     #[test]

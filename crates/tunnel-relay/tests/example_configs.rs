@@ -54,6 +54,8 @@ enum ExampleParser {
 /// example without classifying it fails here rather than shipping unvalidated.
 const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
     ("client.toml", ExampleParser::Client),
+    ("cloudfront-relay.toml", ExampleParser::RelayServe),
+    ("http-proxy-client.toml", ExampleParser::Client),
     ("m1-client.toml", ExampleParser::Client),
     ("m1-relay.toml", ExampleParser::RelayServe),
     ("m6-catalog.toml", ExampleParser::CatalogRecords),
@@ -63,6 +65,7 @@ const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
     ("m6-catalog-cua.toml", ExampleParser::CatalogRecords),
     ("m6-catalog-fs.toml", ExampleParser::CatalogRecords),
     ("m6-catalog-mcp.toml", ExampleParser::CatalogRecords),
+    ("m6-catalog-proxy.toml", ExampleParser::CatalogRecords),
     ("m7-cluster-relay.toml", ExampleParser::RelayServe),
     ("relay.toml", ExampleParser::RelayLegacy),
 ];

@@ -1,0 +1,248 @@
+//! CloudFront viewer-certificate passthrough for an explicitly trusted origin.
+//!
+//! CloudFront's passthrough mode terminates viewer TLS and forwards the viewer
+//! certificate as RFC 9440 structured-field headers.  This middleware is an
+//! opt-in boundary: [`tunnel_transport::VerifiedOrigin`] must already have
+//! been inserted by the trusted origin transport, and the certificate chain
+//! is verified afresh for every request against the relay's configured device
+//! CA.  The headers do not prove possession of the private key themselves.
+
+use std::{sync::Arc, time::SystemTime};
+
+use axum::{
+    Router,
+    extract::Request,
+    http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+};
+use rustls::pki_types::CertificateDer;
+use tunnel_transport::{KeyProofVerifier, TlsIdentity};
+
+const CLIENT_CERT: &str = "client-cert";
+const CLIENT_CERT_CHAIN: &str = "client-cert-chain";
+
+/// The CloudFront passthrough limit is four certificates including the leaf.
+const MAX_CHAIN_CERTIFICATES: usize = tunnel_transport::MAX_KEY_PROOF_CHAIN;
+
+/// Bound all raw certificate-header bytes before decoding any value.  This is
+/// deliberately below the listener header-list limits and keeps one request's
+/// temporary DER and base64 buffers bounded even when a proxy is misconfigured.
+const MAX_ENCODED_CERTIFICATE_BYTES: usize = 32 * 1024;
+
+/// Add the viewer-certificate middleware to a router.
+///
+/// The caller must arrange for the private [`tunnel_transport::VerifiedOrigin`]
+/// marker to be inserted only after authenticating the CloudFront-to-origin
+/// transport.  Requests without that marker, requests carrying an existing
+/// [`TlsIdentity`], malformed certificate headers, and certificates that do
+/// not verify all receive the same static `403` response.
+pub(crate) fn with_cloudfront_viewer(router: Router, verifier: Arc<KeyProofVerifier>) -> Router {
+    router.layer(middleware::from_fn(move |request: Request, next: Next| {
+        let verifier = Arc::clone(&verifier);
+        async move { verify_viewer(request, next, verifier).await }
+    }))
+}
+
+async fn verify_viewer(
+    mut request: Request,
+    next: Next,
+    verifier: Arc<KeyProofVerifier>,
+) -> Response {
+    if request
+        .extensions()
+        .get::<tunnel_transport::VerifiedOrigin>()
+        .is_none()
+        || request.extensions().get::<TlsIdentity>().is_some()
+    {
+        return forbidden();
+    }
+
+    let chain = match certificate_chain(request.headers()) {
+        Ok(chain) => chain,
+        Err(()) => return forbidden(),
+    };
+    let identity = match verifier.verify_device_certificate_chain(&chain, SystemTime::now()) {
+        Ok(identity) => identity,
+        Err(_) => return forbidden(),
+    };
+
+    request.headers_mut().remove(CLIENT_CERT);
+    request.headers_mut().remove(CLIENT_CERT_CHAIN);
+    request.extensions_mut().insert(identity);
+    next.run(request).await
+}
+
+fn forbidden() -> Response {
+    StatusCode::FORBIDDEN.into_response()
+}
+
+fn certificate_chain(headers: &HeaderMap) -> Result<Vec<CertificateDer<'static>>, ()> {
+    let mut values = headers.get_all(CLIENT_CERT).iter();
+    let leaf = values.next().ok_or(())?;
+    if values.next().is_some() {
+        return Err(());
+    }
+
+    let mut encoded_total = 0usize;
+    add_encoded_bytes(&mut encoded_total, leaf.as_bytes())?;
+    let leaf = trim_ows(leaf.as_bytes());
+    if leaf.is_empty() {
+        return Err(());
+    }
+    let mut chain = Vec::with_capacity(MAX_CHAIN_CERTIFICATES);
+    chain.push(CertificateDer::from(decode_certificate(leaf)?));
+
+    for value in headers.get_all(CLIENT_CERT_CHAIN).iter() {
+        add_encoded_bytes(&mut encoded_total, value.as_bytes())?;
+        for_each_chain_item(value.as_bytes(), |item| {
+            if chain.len() == MAX_CHAIN_CERTIFICATES {
+                return Err(());
+            }
+            chain.push(CertificateDer::from(decode_certificate(item)?));
+            Ok(())
+        })?;
+    }
+    Ok(chain)
+}
+
+fn add_encoded_bytes(total: &mut usize, bytes: &[u8]) -> Result<(), ()> {
+    *total = total.checked_add(bytes.len()).ok_or(())?;
+    if *total > MAX_ENCODED_CERTIFICATE_BYTES {
+        Err(())
+    } else {
+        Ok(())
+    }
+}
+
+fn for_each_chain_item(
+    value: &[u8],
+    mut visit: impl FnMut(&[u8]) -> Result<(), ()>,
+) -> Result<(), ()> {
+    if value.is_empty() {
+        return Err(());
+    }
+    let mut start = 0usize;
+    loop {
+        let relative_end = value[start..]
+            .iter()
+            .position(|byte| *byte == b',')
+            .unwrap_or(value.len() - start);
+        let end = start + relative_end;
+        let item = trim_ows(&value[start..end]);
+        if item.is_empty() {
+            return Err(());
+        }
+        visit(item)?;
+        if end == value.len() {
+            return Ok(());
+        }
+        start = end + 1;
+        if start == value.len() {
+            return Err(());
+        }
+    }
+}
+
+fn trim_ows(value: &[u8]) -> &[u8] {
+    let start = value
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t'))
+        .unwrap_or(value.len());
+    let end = value
+        .iter()
+        .rposition(|byte| !matches!(byte, b' ' | b'\t'))
+        .map_or(start, |index| index + 1);
+    &value[start..end]
+}
+
+fn decode_certificate(value: &[u8]) -> Result<Vec<u8>, ()> {
+    if value.len() < 2 || value[0] != b':' || value[value.len() - 1] != b':' {
+        return Err(());
+    }
+    let encoded = &value[1..value.len() - 1];
+    if encoded.is_empty() || encoded.contains(&b':') {
+        return Err(());
+    }
+    let der = STANDARD
+        .decode(encoded)
+        .or_else(|_| STANDARD_NO_PAD.decode(encoded))
+        .map_err(|_| ())?;
+    Ok(der)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderValue, header};
+
+    fn wrapped(der: &[u8], padded: bool) -> String {
+        let encoded = if padded {
+            STANDARD.encode(der)
+        } else {
+            STANDARD_NO_PAD.encode(der)
+        };
+        format!(":{encoded}:")
+    }
+
+    #[test]
+    fn accepts_padded_and_unpadded_rfc_byte_sequences() {
+        let der = [0x30, 0x00];
+        assert_eq!(
+            decode_certificate(wrapped(&der, true).as_bytes()).unwrap(),
+            der
+        );
+        assert_eq!(
+            decode_certificate(wrapped(&der, false).as_bytes()).unwrap(),
+            der
+        );
+    }
+
+    #[test]
+    fn rejects_parameters_junk_and_non_der() {
+        assert!(decode_certificate(b":MAA=;foo:").is_err());
+        assert!(decode_certificate(b":MAA=\0:").is_err());
+        assert!(decode_certificate(b"MAA=:").is_err());
+        assert!(decode_certificate(b":MAA=:").is_ok());
+    }
+
+    #[test]
+    fn preserves_chain_list_order_and_rejects_duplicate_leaf() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::HeaderName::from_static(CLIENT_CERT),
+            HeaderValue::from_static(":MAA=:"),
+        );
+        headers.append(
+            header::HeaderName::from_static(CLIENT_CERT_CHAIN),
+            HeaderValue::from_static(":MAA=:, :MAA=:"),
+        );
+        let chain = certificate_chain(&headers).unwrap();
+        assert_eq!(chain.len(), 3);
+
+        headers.append(
+            header::HeaderName::from_static(CLIENT_CERT),
+            HeaderValue::from_static(":MAA=:"),
+        );
+        assert!(certificate_chain(&headers).is_err());
+    }
+
+    #[test]
+    fn bounds_encoded_headers_before_decoding() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::HeaderName::from_static(CLIENT_CERT),
+            HeaderValue::from_static(":MAA=:"),
+        );
+        let oversized = ":".to_owned() + &"A".repeat(MAX_ENCODED_CERTIFICATE_BYTES) + ":";
+        headers.insert(
+            header::HeaderName::from_static(CLIENT_CERT_CHAIN),
+            HeaderValue::try_from(oversized).unwrap(),
+        );
+        assert!(certificate_chain(&headers).is_err());
+    }
+}
