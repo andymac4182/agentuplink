@@ -69,8 +69,8 @@ test-hooks = []
 [target.'cfg(unix)'.dependencies]
 # M6-C155: read the soft open-file limit at startup; no unsafe code.
 rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
-# The separate socket-activated demo enrollment command issues only signed
-# P-256 CSRs for its configured test scope. No HTTP enrollment route in serve.
+# The socket-activated demo issuer validates the CSR for its configured
+# certificate profile. There is no HTTP enrollment route in serve.
 rcgen.workspace = true
 time = "0.3.55"
 x509-parser = { version = "0.18.1", features = ["verify-aws"] }
@@ -83,7 +83,11 @@ async-trait = "0.1.92"
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http-body-util = "0.1.5"
+# The provisioning process tests issue and inspect ML-DSA certificates on
+# every target, including targets without the Unix enrollment command.
 rcgen.workspace = true
+time = "0.3.55"
+x509-parser = "0.18.1"
 tokio = { version = "1.54.2", features = ["test-util"] }
 # M6-C57: the provisioning gate's filesystem consumer opens the relay's 9P
 # WebSocket, as tunnel-test-harness's does, with the version already locked.

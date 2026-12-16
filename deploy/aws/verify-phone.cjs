@@ -59,7 +59,7 @@ const enhancedApp = createTester({
   dispatch: enhancedDispatch, now: () => enhancedNow,
   gateway: {services: gatewayServices, key: gatewayKeyPair.privateKey},
   live: role => ({...liveFixtures[role], observed: Math.floor(enhancedNow / 1000),
-    expires: Math.floor(enhancedNow / 1000) + 180}),
+    expires: Math.floor(enhancedNow / 1000) + (role === 'device' ? 40 * 86400 + 1800 : 5400)}),
 });
 
 async function verify(browser, base, width, height, colorScheme) {
@@ -203,6 +203,12 @@ async function verifyEnhanced(browser, base, shotDir) {
     assert.match(await el('live-node-a-generation').textContent(), /^7$/);
     assert.match(await el('live-node-b-rotations').textContent(), /^4$/);
     const liveText = await el('live-anchor').innerText();
+    assert.match(liveText, /control WebSocket stays open/i);
+    assert.match(liveText, /300 seconds by default/);
+    assert.match(liveText, /same certificate\. Renew it separately/);
+    assert.equal(await el('live-node-a-expires').textContent(), '40d 0h');
+    assert.match(await el('live-node-b-expires').textContent(), /^1h (29|30)m$/);
+    assert.match(await el('live-expiry-summary').textContent(), /^First certificate expires in 1h (29|30)m$/);
     for (const identifier of [targets[0].group, targets[1].device, targets[2].device,
       ...Object.values(gatewayServices)]) assert(!liveText.includes(identifier), 'live display must not expose raw IDs');
     assert.doesNotMatch(await pageText(), new RegExp(token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
@@ -289,6 +295,7 @@ async function verifyEnhanced(browser, base, shotDir) {
     await page.waitForFunction(() => document.querySelector('#live-state')?.textContent === 'Stale', null, {timeout: 10000});
     assert.equal(await el('live-node-a-badge').textContent(), 'Stale');
     assert.equal(await el('live-node-b-badge').textContent(), 'Unavailable');
+    assert.match(await el('live-node-a-expires').textContent(), /^2:\d\d$/);
     assert.match(await el('live-updated').textContent(), /Stale/);
     await page.screenshot({path: path.join(shotDir, 'phone-live-stale.png'), fullPage: true});
 

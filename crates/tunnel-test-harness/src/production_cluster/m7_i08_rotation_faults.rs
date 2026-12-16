@@ -25,8 +25,8 @@ use tunnel_relay::{RelaySessionSnapshot, RelaySnapshot};
 use uuid::Uuid;
 
 use crate::{
-    FanoutProxyDiagnostics, Harness, HarnessError, HarnessOptions, ManagedProcess,
-    OidcTokenOptions, Result, RunningHarness,
+    FanoutConnection, FanoutProxyDiagnostics, FanoutProxyHandle, Harness, HarnessError,
+    HarnessOptions, ManagedProcess, OidcTokenOptions, Result, RunningHarness,
 };
 
 use super::{
@@ -1324,6 +1324,54 @@ fn assert_route_correlation(correlation: RouteCorrelation<'_>) -> Result<()> {
     Ok(())
 }
 
+// Both endpoints can acknowledge retirement before the test proxy observes
+// EOF. Only that one exact three-socket transition may still be in flight.
+fn awaiting_planned_eof(
+    diagnostics: &FanoutProxyDiagnostics,
+    control: SocketAddr,
+    successor: FanoutConnection,
+    retiring: SocketAddr,
+) -> bool {
+    let expected = [
+        FanoutConnection {
+            index: CONTROL_ROUTE_INDEX,
+            target: control,
+        },
+        FanoutConnection {
+            index: successor.index - 1,
+            target: retiring,
+        },
+        successor,
+    ];
+    diagnostics.accepted == successor.index + 1
+        && diagnostics.open.len() == expected.len()
+        && expected
+            .iter()
+            .all(|route| diagnostics.open.contains(route))
+}
+
+async fn wait_for_planned_route_close(
+    fanout: &FanoutProxyHandle,
+    control: SocketAddr,
+    successor: FanoutConnection,
+    retiring: SocketAddr,
+    deadline: Instant,
+) -> FanoutProxyDiagnostics {
+    loop {
+        let sample = fanout.diagnostics();
+        if !awaiting_planned_eof(&sample, control, successor, retiring)
+            || Instant::now() >= deadline
+        {
+            // Always pass the sample that ended the wait to the strict assertion.
+            return sample;
+        }
+        tokio::time::sleep_until(tokio::time::Instant::from_std(
+            deadline.min(Instant::now() + POLL),
+        ))
+        .await;
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PostFaultObservation {
     owner_snapshot_observed: bool,
@@ -1707,11 +1755,17 @@ async fn run_scenario(
                     "I08 rotation {expected} changed the catalog owner token"
                 )));
             }
-            let (data_index, data_target, closed_indices) = match expected {
-                1 => (FIRST_REPLACEMENT_ROUTE_INDEX, relay_c_addr, vec![INITIAL_DATA_ROUTE_INDEX]),
+            let (data_index, data_target, retiring, closed_indices) = match expected {
+                1 => (
+                    FIRST_REPLACEMENT_ROUTE_INDEX,
+                    relay_c_addr,
+                    relay_b_addr,
+                    vec![INITIAL_DATA_ROUTE_INDEX],
+                ),
                 2 => (
                     SECOND_REPLACEMENT_ROUTE_INDEX,
                     relay_b_addr,
+                    relay_c_addr,
                     vec![INITIAL_DATA_ROUTE_INDEX, FIRST_REPLACEMENT_ROUTE_INDEX],
                 ),
                 _ => {
@@ -1720,9 +1774,21 @@ async fn run_scenario(
                     )));
                 }
             };
+            let stage = format!("planned rotation {expected}");
+            let diagnostics = wait_for_planned_route_close(
+                &cluster.device_fanout,
+                relay_a_addr,
+                FanoutConnection {
+                    index: data_index,
+                    target: data_target,
+                },
+                retiring,
+                deadline,
+            )
+            .await;
             assert_route_correlation(RouteCorrelation {
-                diagnostics: &cluster.device_fanout.diagnostics(),
-                stage: &format!("planned rotation {expected}"),
+                diagnostics: &diagnostics,
+                stage: &stage,
                 expected_accepted: expected + 2,
                 control_target: relay_a_addr,
                 data_index,
@@ -2342,6 +2408,40 @@ mod tests {
     use super::{
         I08RotationFaultEvidence, parse_recovery_trigger, validate_i08_rotation_fault_evidence,
     };
+
+    #[test]
+    fn only_the_exact_retiring_route_can_delay_a_planned_sample() {
+        use super::{FanoutConnection, FanoutProxyDiagnostics, awaiting_planned_eof};
+        let route = |index, port| FanoutConnection {
+            index,
+            target: ([127, 0, 0, 1], port).into(),
+        };
+        let control = route(0, 1000);
+        for (old, next) in [
+            (route(1, 1001), route(2, 1002)),
+            (route(2, 1002), route(3, 1001)),
+        ] {
+            let pending = |accepted, open| {
+                awaiting_planned_eof(
+                    &FanoutProxyDiagnostics {
+                        accepted,
+                        open,
+                        ..Default::default()
+                    },
+                    control.target,
+                    next,
+                    old.target,
+                )
+            };
+            let count = next.index + 1;
+            assert!(pending(count, vec![old, next, control]));
+            assert!(!pending(count, vec![control, next]));
+            assert!(!pending(count + 1, vec![control, old, next]));
+            assert!(!pending(count, vec![control, route(old.index, 1099), next]));
+            assert!(!pending(count, vec![control, old, route(next.index, 1099)]));
+            assert!(!pending(count, vec![next, old, next]));
+        }
+    }
 
     #[test]
     fn recovery_trigger_requires_exact_active_generation_metadata() {

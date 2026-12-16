@@ -205,6 +205,8 @@ function formatAge(seconds) {
 function formatCountdown(seconds) {
   const value = Math.ceil(seconds);
   if (value <= 0) return 'Expired';
+  if (value >= 86400) return Math.floor(value / 86400) + 'd ' + Math.floor(value % 86400 / 3600) + 'h';
+  if (value >= 3600) return Math.floor(value / 3600) + 'h ' + Math.floor(value % 3600 / 60) + 'm';
   return Math.floor(value / 60) + ':' + String(value % 60).padStart(2, '0');
 }
 
@@ -274,9 +276,10 @@ function renderLiveClock() {
     ? 'Live probe unavailable · last update ' + lastUpdate
     : stale ? 'Stale · last update ' + lastUpdate : 'Updated ' + lastUpdate;
   const expiries = live.snapshot.nodes.filter(node => node?.expires > 0).map(node => node.expires);
-  byId('live-expiry-summary').textContent = expiries.length
-    ? 'Next certificate in ' + formatCountdown(Math.min(...expiries) - liveClockNow())
-    : 'Certificate countdown unavailable';
+  const remaining = Math.min(...expiries) - liveClockNow();
+  byId('live-expiry-summary').textContent = !expiries.length
+    ? 'Certificate expiry unavailable'
+    : remaining <= 0 ? 'Certificate expired' : 'First certificate expires in ' + formatCountdown(remaining);
   live.snapshot.nodes.forEach((node, index) => renderLiveNode(node, index));
 }
 

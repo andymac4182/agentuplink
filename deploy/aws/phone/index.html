@@ -86,7 +86,7 @@
               </div>
               <span id="live-state" class="live-badge" role="status">Checking</span>
             </div>
-            <p class="live-explainer">Control keeps a 300-second WSS session; data rotations roll an independent certificate as they change.</p>
+            <p class="live-explainer">The control WebSocket stays open. Every 300 seconds by default, a new data WebSocket takes over after the old one drains. Both use the same certificate. Renew it separately and restart one exit node at a time.</p>
             <div class="live-meta" aria-live="polite">
               <span id="live-updated">Waiting for update</span>
               <span id="live-expiry-summary">Certificate countdown unavailable</span>
