@@ -48,7 +48,7 @@ pub mod message;
 pub mod pin;
 pub mod terminal;
 
-use tunnel_http_bridge::Profile;
+use tunnel_http_forward::Profile;
 use tunnel_http_forward::{
     HttpVersion, Method, Occurrence, PolicyError, RequestPolicy, ResponsePolicy,
 };

@@ -190,6 +190,9 @@ mod fs_data_recovery;
 /// rather than a case inside gate 8 because the event it drives replaces the
 /// device connector, which gate 8's fixture deliberately keeps alive.
 mod fs_epoch_change;
+/// M4-80: hold a remote filesystem upgrade after private peer admission and
+/// race owner and grant changes before the public `101` boundary.
+mod fs_peer_admission;
 /// M4 filesystem gate 10.  Its own module rather than a case inside gate 9
 /// because the event it drives is the death of a real operating-system
 /// process, which needs a child-process connector and a journal that outlives
@@ -231,6 +234,10 @@ pub use fs_data_recovery::{
 pub use fs_epoch_change::{
     EpochChangeObservation, FsEpochChangeEvidence, validate_fs_epoch_change_evidence,
     verify as verify_fs_epoch_change,
+};
+pub use fs_peer_admission::{
+    FsPeerAdmissionEvidence, validate_fs_peer_admission_evidence,
+    verify as verify_fs_peer_admission,
 };
 pub use fs_process_restart::{
     FsProcessRestartEvidence, ProcessRestartObservation, validate_fs_process_restart_evidence,

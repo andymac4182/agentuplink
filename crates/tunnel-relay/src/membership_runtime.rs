@@ -1131,7 +1131,7 @@ impl PeerAdmissionCancellation {
     }
 
     /// The reason latched for this edge, if any.  It may be read before the
-    /// token is cancelled (see [`AdmissionEdgeState::Invalidating`]).
+    /// token is cancelled (see `AdmissionEdgeState::Invalidating`).
     #[must_use]
     pub fn reason(&self) -> Option<PeerInvalidationReason> {
         self.edge.reason()

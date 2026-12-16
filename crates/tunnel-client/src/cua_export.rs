@@ -4,7 +4,7 @@
 //! `POST /computer` that supervises one real CUA backend (the pinned
 //! `cua-computer-server` 0.3.46, started through an operator-named wrapper),
 //! negotiates the operations it will serve, and answers each consumer request
-//! through [`tunnel_cua_fixture::client::SessionFacade`] — the device-side
+//! through [`tunnel_cua_device::SessionFacade`] — the device-side
 //! facade the Lane A tests judge against the fixture's ledger. The ordering
 //! (schema, capability, lease, capture, dispatch) is `tunnel_cua::plan`'s and
 //! is not re-derived here.
@@ -67,8 +67,8 @@ use tunnel_cua::lease::{LeaseGrant, SessionId, TargetSession};
 use tunnel_cua::outcome::{Completion, Dispatch, FailureCode, InputRefusal, NotDispatched};
 use tunnel_cua::schema::{Response as CuaResponse, validate_request};
 use tunnel_cua::{CuaLimits, CuaProfile, Operation};
+use tunnel_cua_device::{DeviceState, Dispatcher, SessionFacade, read_commands, request_body};
 use tunnel_cua_export::{BackendProcess, Health, Supervisor};
-use tunnel_cua_fixture::client::{DeviceState, Dispatcher, SessionFacade, read_commands};
 
 use crate::config::{CUA_PROFILE_ID, CuaExportSettings};
 use crate::http_forward::HttpBody;
@@ -642,7 +642,7 @@ impl Owner {
 
         // Health: a dispatched, succeeded, read-only, OS-gated probe --
         // `screen_info`, never a click. Retried while the backend comes up.
-        let probe_body = tunnel_cua_fixture::client::request_body("screen_info", json!({}));
+        let probe_body = request_body("screen_info", json!({}));
         let probe_request = validate_request(&probe_body, self.shared.limits.request_body())
             .map_err(|_| "the startup probe is not a valid computer.v1 request")?;
         let prober = SessionFacade::new(

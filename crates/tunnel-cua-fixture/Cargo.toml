@@ -39,6 +39,10 @@ tokio = { version = "1.48", features = [
     "time",
 ] }
 tunnel-cua = { path = "../tunnel-cua" }
+# The reusable device-side dispatcher and registries. The synthetic backend
+# remains in this fixture crate; this dependency is only the compatibility
+# surface used by the fixture tests.
+tunnel-cua-device = { path = "../tunnel-cua-device" }
 # The supervisor under test. The end-to-end supervision evidence lives here
 # rather than in the export crate because only the crate that defines the
 # fixture binary can exec it.

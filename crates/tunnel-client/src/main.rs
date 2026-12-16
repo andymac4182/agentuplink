@@ -192,11 +192,11 @@ async fn async_main() -> ExitCode {
     // the whole dependency graph (task row M8-C09). An error means something
     // installed one before this line, which is fatal: whatever that is has
     // decided this process's cryptography.
-    if let Err(error) = tunnel_transport::install_process_crypto_provider() {
+    if let Err(error) = tunnel_identity::install_process_crypto_provider() {
         eprintln!("tunnel: {error}");
         return ExitCode::FAILURE;
     }
-    debug_assert!(tunnel_transport::process_provider_is_ring());
+    debug_assert!(tunnel_identity::process_provider_is_ring());
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     let command = match parse_command(&args) {
         Ok(command) => command,

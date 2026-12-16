@@ -957,7 +957,7 @@ pub enum RuntimeConfigError {
     /// The TOML crate retains the complete source document in its error.  A
     /// profile is host-controlled input and may contain private paths or
     /// operator secrets, so this public error never retains that source or
-    /// exposes parser text.  See [`TomlErrorSummary`].
+    /// exposes parser text.  See `TomlErrorSummary`.
     Parse(TomlErrorSummary),
     Rotation(CoreConfigError),
     Invalid(&'static str),

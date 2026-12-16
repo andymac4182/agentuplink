@@ -16,15 +16,16 @@ The current M1 Redis layout keeps owner fields and their expiry in durable devic
 - The single authoritative Redis deployment is the only shared storage authority. Its durable catalog namespace stores tenants, memberships, identities, grants, device certificate registrations and revocation versions; separate ephemeral namespaces store signed-directory cache state, presence, owner leases and one-use tickets. Redis never carries private keys, file contents, screenshots, MCP/ACP bodies, or tunnel replay buffers.
 - Relay serving configuration must use an authenticated `rediss://` Redis URL. The low-level catalog API remains transport-agnostic only so the disposable local test harness can use loopback plaintext Redis; `redis://` is rejected at the `tunnel-relay serve` configuration boundary and is not a production profile.
 - Durable catalog records have no lease TTL and remain independent of deployment incarnation. Ephemeral ownership/presence/ticket records are TTL-bound and incarnation-scoped. There is no second shared storage service or per-node local catalog dependency in the supported profile.
-- One relay owns a device connection epoch. Any public ingress can forward to that owner over HTTP/3. The owner alone pairs control/data attachments, admits streams, and coordinates rotation.
+- One relay owns a device connection epoch. Public ingress forwards echo, HTTP services, 9P sessions and device sockets directly to that owner over HTTP/3. The owner alone pairs control/data attachments, admits streams, and coordinates rotation.
 - Multiple relays, users, devices, and consumers are an initial product requirement. A single relay is a development configuration using the same interfaces.
 - Initially support one authoritative Redis primary without automatic promotion. Relay failure is recoverable through fresh device sessions; transparent coordination-store failover is a separate safety gate.
 - Cluster membership is operator authority. Device enrollment and user/service authorization are separate authorities; a relay certificate cannot enroll a device or substitute for a consumer grant.
 
 ```mermaid
 flowchart LR
-    C[Consumer: VFS / MCP / ACP / computer API] -->|HTTPS or WSS| A[Axum ingress A]
+    C[Consumer: echo / MCP / ACP / computer API] -->|HTTPS or WSS| A[Axum ingress A]
     D[Device CLI] -->|mTLS control WSS| B[Axum relay B: owner]
+    F[Filesystem consumer] -->|9P over WSS| A
     D -->|mTLS data WSS| E[Axum ingress C]
     A <-->|Private mTLS HTTP/3| B
     E <-->|Private mTLS HTTP/3: forwarded data socket| B
@@ -33,7 +34,12 @@ flowchart LR
     E --- R
 ```
 
-The device still has two steady-state WebSockets and at most one replacement data socket during bounded rotation. HTTP/3 peer connections are shared infrastructure between servers. They do not add device sockets. Two peer segments can exist in an end-to-end operation: consumer ingress to owner, and device ingress to owner. Each segment routes directly to the owner; recursive forwarding is forbidden.
+A can serve discovery and terminate the public 9P WebSocket. It opens a
+private stream to B before answering the upgrade. C independently carries
+the device's data socket to B. Both paths terminate at the exact owner
+named by the lease. See the [crate and data-flow diagram](crate-data-flow.md).
+
+The device still has two steady-state WebSockets and at most one replacement data socket during bounded rotation. HTTP/3 peer connections are shared infrastructure between servers. They do not add device sockets. Two peer segments can exist in an end-to-end operation, one between each ingress and the owner. Each segment routes directly to the owner. Recursive forwarding is forbidden.
 
 ## Identity types and ownership
 
@@ -267,11 +273,19 @@ HTTP/3 requests use reliable QUIC streams. Request and response bodies carry bou
 
 | Private route | Purpose |
 | --- | --- |
-| `GET /internal/v1/health` | Authenticated version/readiness metadata, bounded response. |
+| `GET /internal/v1/health` | [Authenticated reachability probe](../crates/tunnel-relay/src/peer_runtime.rs#L1746). Success currently has an empty body. |
 | `POST /internal/v1/device/control` | Forward an authenticated control WebSocket to its selected owner. |
 | `POST /internal/v1/device/data` | Forward one ticket-bound active or candidate data WebSocket. |
-| `POST /internal/v1/streams` | Open and stream an authorized consumer service conversation to the device owner. |
-| `POST /internal/v1/operations/status` | Resolve a scoped operation outcome without retrying its invocation. |
+| `POST /internal/v1/streams` | Forward echo, HTTP services and [9P sessions](crate-data-flow.md#9p-forwarding) to the owner. |
+| `POST /internal/v1/operations/status` | Reserved for scoped outcome lookup. The [current handler](../crates/tunnel-relay/src/http.rs#L4012) returns an empty `200`. It cannot confirm the outcome of a dispatched operation. |
+
+For `fs:connect`, the envelope carries the ASCII bytes `9P/1` followed by the
+unsigned 64-bit grant revision in network byte order. The owner must return
+`200` and exactly one `x-agent-tunnel-stream-profile: 9P/1` header. The ingress
+rechecks the grant and complete owner token before it returns `101`. The
+private profile header never comes from the client. Upgrade the cluster as
+a unit. An old owner cannot acknowledge this profile, so admission fails
+before any 9P request crosses the peer link.
 
 These are transport bridge routes, not arbitrary HTTP proxies. The request envelope has a version, request ID, source node/boot identity, destination owner token, tenant/device/service scope, principal and grant version, deadline, remaining hop count, and adapter metadata. Derive source identity from mTLS and compare it to the envelope. Reject a requested destination different from this authenticated owner.
 

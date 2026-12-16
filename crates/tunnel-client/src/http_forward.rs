@@ -9,7 +9,7 @@
 //! anything else.
 //!
 //! Each admitted stream runs the gate-2 bridge [`tunnel_http_bridge::serve`]
-//! over two handoffs.  [`DeviceWriter`] and [`DeviceReader`] carry the
+//! over two handoffs.  `DeviceWriter` and `DeviceReader` carry the
 //! handoff frames to the connector actor, which keeps the logical stream's
 //! sequence, credit and authorization state authoritative: received DATA is
 //! released to the reader (and its WINDOW_UPDATE issued) only when the
@@ -131,7 +131,7 @@ pub struct DeviceHttpExchangeRecord {
 /// A published snapshot: a writer replaces the bounded ring whole, and every
 /// clone samples the latest ring.  The session actor serving these handlers
 /// is the only writer there is, but nothing here depends on that: see
-/// [`DeviceHttpDiagnostics::record`].
+/// `DeviceHttpDiagnostics::record`.
 #[derive(Clone, Debug)]
 pub struct DeviceHttpDiagnostics {
     records: tokio::sync::watch::Sender<Arc<VecDeque<DeviceHttpExchangeRecord>>>,

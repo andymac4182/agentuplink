@@ -67,3 +67,44 @@ pub use path::{
 pub const fn admits_session(grant: CapabilitySet) -> bool {
     !grant.is_empty()
 }
+
+/// The limits an export serves under when an operator configures nothing.
+///
+/// The contract's initial table, unreduced. Negotiation only ever reduces, so
+/// this is the ceiling an operator narrows from and never a value a consumer can
+/// raise.
+///
+/// # Panics
+///
+/// Never: the values are the contract's own and satisfy every cross-field rule
+/// gate 1 enforces. The `expect` is the assertion that they still do.
+#[must_use]
+pub fn default_limits() -> Limits {
+    Limits::new([
+        65_536,     // maxMessageBytes
+        64,         // maxInflightRequests
+        256,        // maxFids
+        1_048_576,  // maxQueuedBytes
+        16_777_216, // maxBufferedFileBytes
+        33_554_432, // maxTotalBufferedBytes
+        4_096,      // maxPathBytes
+        256,        // maxPathComponents
+        10_000,     // maxTraversalEntries
+        64,         // maxTraversalDepth
+        30,         // requestTimeoutSeconds
+        300,        // defaultOperationTimeoutSeconds
+        3_600,      // maxOperationTimeoutSeconds
+        300,        // sessionIdleSeconds
+    ])
+    .expect("the contract's own initial limits satisfy gate 1's cross-field rules")
+}
+
+/// Why the provider closed a consumer socket, as a bounded sanitized token.
+///
+/// The contract: "Close reasons contain only bounded sanitized identifiers."
+/// This is that identifier, and it is gate 1's own vocabulary rather than a
+/// second one invented here.
+#[must_use]
+pub const fn close_reason(code: SessionErrorCode) -> &'static str {
+    code.as_str()
+}

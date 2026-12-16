@@ -89,12 +89,27 @@ a reason to retry mutations, force rotation, or accelerate the policy.
    fails. That control sends no 9P attach or data and is closed before teardown.
    The ambiguous outputs are neither retried nor rolled back.
 
-The non-owner consumer path remains a **refusal**: 503
-`BACKEND_UNAVAILABLE` with `DEVICE_NOT_OWNED_HERE`. This gate implements no
-filesystem peer forwarding. It also does not close three-rotation framework
-compatibility, multi-user isolation or M4-21's complete boundary suite.
+Before the rotation workload, one raw 9P session and all four installed
+adapters must read through a non-owner relay. The checker verifies the bytes,
+closes those five sessions and requires five completed exchanges with exactly
+4,096 bytes written. That one upload prepares the AI reference in `/ai/probe`.
+The rotation workload prepares its own reference in `/ai/read`. The checker
+subtracts the measured first five exchanges from the cumulative totals, then
+checks the eight rotation sessions independently. A missing report or extra
+upload fails the gate.
+
+The 300-second rotation and revocation checks above keep their owner-local
+sessions. Three-rotation framework compatibility, multi-user isolation and
+M4-21's complete boundary suite have separate gates.
 
 ## Evidence so far
+
+On 2026-12-16 the local full M4 run passed with forwarding enabled. The
+five non-owner sessions accounted for 4,096 bytes. All four adapters then
+completed the owner-local workload across one scheduled 300-second rotation,
+with eight more exchanges, 20,480 additional bytes and no replay. The
+revocation check refused new admission without allocating a stream. The
+older runs below predate non-owner forwarding.
 
 At the source implementation stage on 2026-10-31, official Node 24.21.0 passed
 the full package check: lint, strict typecheck, build, distribution lint,

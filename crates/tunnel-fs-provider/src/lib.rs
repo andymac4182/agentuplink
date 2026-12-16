@@ -41,12 +41,12 @@
 //!
 //! 1. **`Tlopen` is re-classified with the resolver's kind**, not with the flags
 //!    and not with the qid the session recorded at walk time —
-//!    [`Provider::open_primitives_now`].
+//!    `Provider::open_primitives_now`.
 //! 2. **A reply whose tag the dispatcher flushed is dropped**, never fed to
 //!    `Session::complete`, which cannot tell it from an invented tag —
 //!    [`Provider::step`].
 //! 3. **The resolved-descriptor cache is keyed by fid *generation***, not by fid
-//!    number — [`Provider::cached`] and [`Provider::prune`].
+//!    number — `Provider::cached` and `Provider::prune`.
 //! 4. **The outward `OsStr` refusal** is taken where an `OsStr` becomes a
 //!    `String`, which is `tunnel_fs_host::DirReader::next_entry`; this crate is
 //!    what turns it into a failed `Treaddir` rather than a skipped entry.
@@ -61,8 +61,8 @@
 //! # Payload-free
 //!
 //! Nothing here owns a path, a name or file content beyond the reply it is
-//! building. [`ProviderStats`] is counters. Every error is a gate-1 [`FsError`]
-//! or a [`SessionErrorCode`], both `Copy` over field-free enums.
+//! building. [`ProviderStats`] is counters. Every error is a gate-1 [`FsError`](tunnel_fs_core::FsError)
+//! or a [`SessionErrorCode`](tunnel_fs_core::SessionErrorCode), both `Copy` over field-free enums.
 
 // Deliberately **not** `cfg(unix)`: `tunnel-client` names these on every
 // host, including one that serves no filesystem export.
@@ -71,7 +71,7 @@ mod authority;
 mod provider;
 // Deliberately **not** `cfg(unix)`: the relay decodes this framing too, and a
 // relay is not required to be a host that can serve a filesystem export.
-pub mod record;
+pub use tunnel_fs_ninep::record;
 
 pub use authority::{Authority, Authorization, ProviderStats};
 #[cfg(unix)]
@@ -81,50 +81,9 @@ pub use record::{
     RecordError, encode_close, encode_message,
 };
 
-use tunnel_fs_core::{Limits, SessionErrorCode};
+pub use tunnel_fs_core::{close_reason, default_limits};
 
 /// The WebSocket subprotocol a consumer must offer, and the relay must select.
 pub use tunnel_fs_core::TRANSPORT_SUBPROTOCOL as SUBPROTOCOL;
 /// The 9P dialect this profile speaks.
 pub use tunnel_fs_ninep::DIALECT;
-
-/// The limits an export serves under when an operator configures nothing.
-///
-/// The contract's initial table, unreduced. Negotiation only ever reduces, so
-/// this is the ceiling an operator narrows from and never a value a consumer can
-/// raise.
-///
-/// # Panics
-///
-/// Never: the values are the contract's own and satisfy every cross-field rule
-/// gate 1 enforces. The `expect` is the assertion that they still do.
-#[must_use]
-pub fn default_limits() -> Limits {
-    Limits::new([
-        65_536,     // maxMessageBytes
-        64,         // maxInflightRequests
-        256,        // maxFids
-        1_048_576,  // maxQueuedBytes
-        16_777_216, // maxBufferedFileBytes
-        33_554_432, // maxTotalBufferedBytes
-        4_096,      // maxPathBytes
-        256,        // maxPathComponents
-        10_000,     // maxTraversalEntries
-        64,         // maxTraversalDepth
-        30,         // requestTimeoutSeconds
-        300,        // defaultOperationTimeoutSeconds
-        3_600,      // maxOperationTimeoutSeconds
-        300,        // sessionIdleSeconds
-    ])
-    .expect("the contract's own initial limits satisfy gate 1's cross-field rules")
-}
-
-/// Why the provider closed a consumer socket, as a bounded sanitized token.
-///
-/// The contract: "Close reasons contain only bounded sanitized identifiers."
-/// This is that identifier, and it is gate 1's own vocabulary rather than a
-/// second one invented here.
-#[must_use]
-pub const fn close_reason(code: SessionErrorCode) -> &'static str {
-    code.as_str()
-}

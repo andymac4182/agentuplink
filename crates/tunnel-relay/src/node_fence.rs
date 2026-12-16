@@ -8,17 +8,17 @@
 //!
 //! - **At startup**, before it can claim anything, a relay sets its node's
 //!   fence in the catalog to its own boot identifier
-//!   ([`NodeFence::establish`]).  The write is unconditional: the last
+//!   (`NodeFence::establish`).  The write is unconditional: the last
 //!   process of a node to start holds the fence.
 //! - **The catalog's owner scripts** let the boot the fence names take over
 //!   a live record written by an earlier boot of the same node, and refuse
 //!   every owner write by a boot the fence does not name.
 //! - **While it runs**, the relay extends its fence every
-//!   [`NODE_FENCE_REFRESH`] ([`NodeFence::spawn_refresh`]).  The refresh
+//!   [`NODE_FENCE_REFRESH`] (`NodeFence::spawn_checks`).  The refresh
 //!   never replaces another boot's fence; it is also how a relay with no
 //!   session to renew learns that a newer process started.
 //! - **A relay that learns it is fenced** -- from a refused claim, a refused
-//!   renewal or a refresh -- ends its sessions with [`NODE_FENCED`], answers
+//!   renewal or a refresh -- ends its sessions with `NODE_FENCED`, answers
 //!   `/readyz` not ready and refuses device registrations for as long as the
 //!   fence names another boot.  It keeps running: a process that exited
 //!   would be restarted by its service manager, take the fence back, and the

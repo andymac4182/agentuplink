@@ -101,8 +101,9 @@ What it does:
      again and opens fresh connections,
    - checks MCP discovery, challenge, Origin handling and a tool invocation,
      and checks ACP over HTTP/2 and its refusal over HTTP/1.1,
-   - reads a file through the SDK at the device owner, checks non-owner
-     refusal and rejects a stale filesystem grant revision,
+   - reads the same file through both relay instances using the SDK,
+     splits discovery and upgrade across hosts in both directions,
+     and rejects a stale grant revision after an owner change,
    - registers a new device key, switches the Electron worker, checks the
      higher owner epoch and tests the old credential after the overlap,
    - quits the Electron sample with a second launch and `--quit`, and

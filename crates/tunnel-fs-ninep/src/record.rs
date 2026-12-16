@@ -53,7 +53,7 @@ pub const RECORD_HEADER_LEN: usize = 5;
 ///
 /// The absolute 9P message ceiling, which is also the largest thing a record can
 /// legitimately carry. A close record carries one byte.
-pub const MAX_RECORD_BYTES: usize = tunnel_fs_ninep::MAX_MESSAGE_BYTES as usize;
+pub const MAX_RECORD_BYTES: usize = crate::MAX_MESSAGE_BYTES as usize;
 
 /// One record read off the device→relay stream.
 #[derive(Clone, Debug, Eq, PartialEq)]

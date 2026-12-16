@@ -37,8 +37,8 @@ pub const MAX_KEYS: usize = MAX_KEYS_PER_NODE;
 /// The maximum validity period of signed membership/checkpoint records.
 pub const MAX_RECORD_LIFETIME: Duration = Duration::seconds(60);
 /// The maximum clock skew accepted by this policy: the one cluster-internal
-/// bound ([`tunnel_catalog::clock`], M7-C173).
-pub const MAX_CLOCK_SKEW: Duration = tunnel_catalog::clock::MAX_CLUSTER_CLOCK_SKEW_WALL;
+/// bound ([`tunnel_authority_core::clock`], M7-C173).
+pub const MAX_CLOCK_SKEW: Duration = tunnel_authority_core::clock::MAX_CLUSTER_CLOCK_SKEW_WALL;
 const MAX_IDENTIFIER_BYTES: usize = 128;
 const MAX_SERVER_NAME_BYTES: usize = 255;
 const MAX_ENDPOINT_BYTES: usize = 255;

@@ -23,7 +23,7 @@ use std::{
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
 use tokio_rustls::TlsAcceptor;
 use tunnel_catalog::{CatalogError, RedisMembershipPublisher};
-use tunnel_transport::{CertificateRole, leaf_identity_from_der};
+use tunnel_identity::{CertificateRole, leaf_identity_from_der};
 
 const CONNECTION_LIMIT: usize = 64;
 const REQUEST_BUDGET: Duration = Duration::from_secs(2);

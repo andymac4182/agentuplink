@@ -517,7 +517,7 @@ pub fn command_payload(
 ///
 /// `version` is the only one this chunk issues, and it is issued during
 /// capability discovery rather than on behalf of a consumer request — so it
-/// has no [`Request`] and cannot go through [`plan`]. It is a separate,
+/// has no [`Request`](crate::schema::Request) and cannot go through [`plan`]. It is a separate,
 /// narrower entry point rather than a hole in `plan`'s ordering.
 ///
 /// # Errors
@@ -710,7 +710,7 @@ mod tests {
     }
 
     /// The operation a `Params` belongs to. Test-only: production code always
-    /// has the validated [`Request`], which carries both.
+    /// has the validated [`Request`](crate::schema::Request), which carries both.
     fn operation_of(params: &Params) -> Operation {
         match params {
             Params::Describe => Operation::Describe,

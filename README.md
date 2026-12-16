@@ -86,6 +86,8 @@ restoration of arbitrary backups.
 | Document | Purpose |
 | --- | --- |
 | [Architecture](docs/architecture.md) | Components, users/devices, routing, trust boundaries, scaling |
+| [Crates and data flow](docs/crate-data-flow.md) | Follow requests and replies through the owner, including HTTP/3 forwarding for 9P sessions |
+| [Reusable Rust crates](docs/reusable-crates.md) | Which libraries to use today, dependency costs and independent build checks |
 | [Tunnel protocol](docs/protocol.md) | Pairing, rotation, replay, failure semantics, limits |
 | [Join an existing relay](docs/join-relay.md) | Testers: download a release, get a device certificate from an operator, connect, and call the echo |
 | [Operator guide](docs/operator.md) | Download, verify, credentials, deployment, readiness and diagnostics, executed by a docs check; what the alpha cannot do yet |
@@ -112,7 +114,7 @@ restoration of arbitrary backups.
 
 The relay and the device client are also packaged as native Node addons: `@agentuplink/relay-napi` runs the relay inside your own Node web server behind a TLS-terminating load balancer, and `@agentuplink/client-napi` runs the device client inside an Electron application.
 
-**Start with one Node instance configured as a cluster member and an Electron utility process.** Use [matched tarballs and the locked installer](examples/README.md) until the packages are published. The samples exercise both hosts, consumer expiry, and [same-device key renewal](docs/embedding-guide.md#renew-the-same-device-before-expiry). If you use filesystem exports, direct each upgrade to the current device owner. The [integration review](docs/electron-node-integration-review.md) records the original failure cases and deployment limits.
+**Start with one Node instance configured as a cluster member and an Electron utility process.** Use [matched tarballs and the locked installer](examples/README.md) until the packages are published. The samples exercise both hosts, consumer expiry, and [same-device key renewal](docs/embedding-guide.md#renew-the-same-device-before-expiry). Any ready relay can accept a filesystem upgrade when all members support the [private 9P profile](docs/crate-data-flow.md#9p-forwarding). The [integration review](docs/electron-node-integration-review.md) records the original failure cases and deployment limits.
 
 - [Integration guide](docs/embedding-guide.md): from nothing to a working deployment, including prerequisites, configuration, cluster mode, load balancer requirements, Electron packaging and signing, troubleshooting and known limits.
 - [Reference](docs/embedding.md): handler, lifecycle and event behaviour, and the verification gates.

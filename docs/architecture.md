@@ -1,8 +1,14 @@
 # Architecture
 
-Status: revised implementation design, 2026-09-09. M1's authenticated multi-user echo tunnel and real-socket harness are implemented and locally verified; see [M1 evidence](m1-harness.md). Rotation, remote service adapters and multi-relay routing below remain planned. Normative tunnel/drain details live in [protocol.md](protocol.md), cluster trust/ownership in [cluster.md](cluster.md), and filesystem consumer semantics in [filesystem-api.md](filesystem-api.md).
+This design dates from 2026-09-09. The [component map](#components-and-language-boundaries)
+reflects the [December crate review](reusable-crates.md). For current
+implementation and verification status, see the [task tracker](tasks.md).
+The normative contracts cover [protocol and drain](protocol.md),
+[cluster trust and ownership](cluster.md) and [filesystem semantics](filesystem-api.md).
 
-Redis holds all M1 shared authorization and ownership state. The current device hash stores logically expiring owner fields without a TTL; distinct ephemeral lease namespaces are a target cluster layout. Same-dataset AOF restart is tested. Arbitrary backup rollback verification and automatic promotion require later recovery gates.
+Redis holds shared authorization and ownership state. The [original M1
+baseline](m1-harness.md) used logically expiring fields on a device hash.
+The cluster separates durable catalog data from incarnation-scoped leases.
 
 ## Product boundary
 
@@ -13,8 +19,8 @@ The inspiration is a cloud agent with access to several enrolled machines ([sour
 ```mermaid
 flowchart LR
     A[Agent in the cloud] -->|HTTPS MCP, ACP or computer API| R[Agent Tunnel Server: Axum ingress]
-    B[Files SDK, Mastra, AI SDK, just-bash] -->|Shared client: WSS and 9P2000.L| R
     R <-->|Peer HTTP/3 with mTLS| O[Owning relay]
+    B[Files SDK, Mastra, AI SDK, just-bash] -->|9P2000.L over WSS| R
     R --- K[(Single authoritative Redis: trust, durable catalog and leases)]
     O --- K
     D1[User 1 desktop CLI] -->|Outbound control WSS with mTLS| O
@@ -31,20 +37,22 @@ The two-socket requirement applies to each device-to-relay tunnel. Consumers, a 
 
 ## Components and language boundaries
 
-| Component | Responsibility | Planned implementation |
-| --- | --- | --- |
-| `tunnel-core` | Validated configuration today; shared invariants, identifiers, errors later | Rust library |
-| `tunnel-protocol` | Versioned framing, logical streams, credits, deterministic rotation machine | Future Rust crate |
-| `tunnel-relay` | Axum ingress, mTLS device listener, HTTP/3 peers, enrollment, grants, routing, quotas | Rust binary; config-only today |
-| `tunnel-client` | mTLS device identity, CLI, outbound reconnect, local policy, service/agent supervision | Rust binary; config-only today |
-| `tunnel-mcp` | MCP HTTP/stdio bridge with explicit version profiles | Future Rust crate using RMCP |
-| `tunnel-vfs` | 9P2000.L server, directory-handle-confined mount operations and bytes | Future Rust crate |
-| `tunnel-cua` | Typed, authorized local CUA operations and desktop leases | Future Rust crate |
-| `tunnel-http` / `tunnel-acp` | Bounded HTTP forwarding and CLI ACP HTTP-to-stdio lifecycle bridge | Future Rust modules/crates |
-| `packages/client` | Shared filesystem endpoint/9P client with scoped lifecycle and errors | TypeScript package; **the codec, the descriptor, the authenticated upgrade, the session and the API exist** (task rows M4-10 and M4-13), and none of it has been run against an actual relay or device socket |
-| `packages/files-sdk`, `packages/mastra`, `packages/just-bash`, `packages/ai-sdk` | Native framework adapters over one client API | Future TypeScript packages |
+The [data-flow diagram](crate-data-flow.md) follows a request through the
+crates, including the optional private HTTP/3 links. The [crate review](reusable-crates.md)
+maps dependencies and independent build checks. See [runtime.md](runtime.md)
+for listener roles and actor ownership, and [tasks.md](tasks.md) for verification status.
 
-Start with a small workspace and split crates only when their milestone starts. Axum is the selected public HTTP/WebSocket server. Tokio, tokio-tungstenite, rustls and tracing are planned supporting libraries; HTTP/3 peers use a dedicated QUIC/H3 integration sharing typed services with Axum, not an assumption that Axum natively serves H3. See [runtime.md](runtime.md) for listener roles, TLS identity propagation, CLI commands, actor ownership and debugging. Pin and test the actual dependency combination before claiming support.
+| Component | Current responsibility |
+| --- | --- |
+| `tunnel-core`, `tunnel-protocol` | Bootstrap configuration and rotation settings in core. Frames, control messages, sequencing, credit, replay and handover in protocol. |
+| `tunnel-identity`, `tunnel-authority-core` | Certificate identity and key proofs in identity. Consumer and owner values, clock bounds and offline recovery proofs in authority-core. |
+| `tunnel-transport`, `tunnel-relay` | Axum listeners and private HTTP/3 transport. The relay owns admission, device sessions and routing. |
+| `tunnel-catalog`, `tunnel-cluster`, `tunnel-authority` | Redis authorization and coordination, signed membership verification and operator publication. |
+| `tunnel-client` | Device identity, outbound connections, local policy, export supervision and CLI. |
+| HTTP and service crates | `tunnel-http-forward` defines profiles, the record format and validation. `tunnel-http-bridge` runs exchanges. MCP, ACP and CUA have separate policy and export crates. The optional `tunnel-cua-device` owns backend dispatch and per-device registries. |
+| Filesystem crates | `tunnel-fs-core` defines the contract, `tunnel-fs-ninep` handles 9P messages and device reply records, and the provider and host implement device operations. |
+| `client-napi`, `relay-napi` | Native bindings to the Rust runtimes for [Node and Electron](embedding.md). |
+| `packages/client` | Independent TypeScript filesystem client and adapter subpaths for Files SDK, Mastra, just-bash and AI SDK. |
 
 ## Identity and multi-user model
 
@@ -97,7 +105,7 @@ GET  /v1/operations/{operation_id}
 
 Every route derives tenant from authenticated context, then checks the grant for the addressed device/service. Operation status lookup is scoped to the original principal and grant. Directory enumeration and errors must not disclose another tenant's identifiers. Presence updates use a separate authenticated consumer event feed if needed; they do not add a third permanent device socket.
 
-Filesystem consumers use the shared API client and native SDK adapters specified in [filesystem-api.md](filesystem-api.md) and [filesystem-adapters.md](filesystem-adapters.md). GET `/fs` without Upgrade returns the authenticated capability descriptor; upgrading that same URL with `agent-tunnel.9p.v1` starts binary 9P2000.L. Each session binds to one granted export and logical stream. Separate framework interfaces do not require separate filesystem wire protocols. The native Files SDK HTTP gateway is a distinct optional compatibility surface, not this WebSocket URL.
+Filesystem consumers use the shared API client and native SDK adapters specified in [filesystem-api.md](filesystem-api.md) and [filesystem-adapters.md](filesystem-adapters.md). GET `/fs` without Upgrade returns the authenticated capability descriptor. [Any ready relay can handle discovery and forward the upgrade to the session owner](crate-data-flow.md#what-crosses-the-private-link-today). Upgrading the same path with `agent-tunnel.9p.v1` starts binary 9P2000.L. Each session binds to one granted export and logical stream. The adapters share this protocol. The native Files SDK HTTP gateway is a separate optional compatibility surface.
 
 Authenticate Node filesystem consumers at discovery/upgrade using Authorization headers. Browser-cookie transport is a separately gated future profile; device CLI mTLS requirements do not make browser consumers present device certificates. 9P attach names and numeric user IDs cannot establish identity or change the root. Endpoint limits, capability revisions and paths follow the filesystem API contract.
 

@@ -1,0 +1,28 @@
+[package]
+name = "tunnel-cua-device"
+description = "Reusable device-side CUA dispatcher, session facade and registries"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# This crate owns the production device-side dispatcher. It opens the
+# configured loopback backend socket, while `tunnel-cua-export` remains the
+# socket-free lifecycle and health supervisor. The synthetic backend and its
+# process fixture stay in `tunnel-cua-fixture`.
+[dependencies]
+serde_json = "1.0"
+tokio = { version = "1.48", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "sync",
+    "time",
+] }
+tunnel-cua = { path = "../tunnel-cua" }
+tunnel-cua-export = { path = "../tunnel-cua-export" }
+
+[lints]
+workspace = true

@@ -140,7 +140,7 @@ impl fmt::Display for PathRule {
 /// every host, not only Windows, so one export's namespace does not change
 /// meaning when the device that serves it changes operating system.
 ///
-/// Two details this list and [`is_reserved_device_stem`] exist to get right:
+/// Two details this list and `is_reserved_device_stem` exist to get right:
 ///
 /// * `ntdll` strips trailing spaces from the stem before its own comparison,
 ///   so `CON .txt` and `con   .log` open the console device even though their

@@ -15,7 +15,7 @@
 //! (record lifetime plus skew), so five seconds is the limit. It is well
 //! above what NTP-disciplined hosts drift, and small against every window
 //! it widens. Consumer OIDC tokens are *not* cluster-internal and use their
-//! own leeway ([`crate::DEFAULT_OIDC_LEEWAY_SECONDS`]).
+//! own leeway (`tunnel_catalog::DEFAULT_OIDC_LEEWAY_SECONDS`).
 
 use std::time::Duration;
 

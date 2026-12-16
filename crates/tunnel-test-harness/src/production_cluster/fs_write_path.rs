@@ -1,6 +1,6 @@
 //! Implementation gate 5 of `docs/filesystem-api.md` over the real cluster:
 //! **write grants and partial failure**, through a consumer WSS 9P2000.L
-//! session, the owning relay's public route, the owner actor, the device data
+//! session, a remote ingress, the owner actor and a separately forwarded device data
 //! WebSocket and `tunnel-client`'s filesystem export.
 //!
 //! Gate 4's sibling gate proved the endpoint and the read path, and refused
@@ -562,19 +562,15 @@ async fn run(
         .ok_or_else(|| HarnessError::InvalidInput("the device has no primary service".into()))?;
     let fixtures = build_fixtures(harness)?;
 
-    let owner_relay = cluster.relay("relay-a")?;
-    let owner_device_addr = owner_relay
-        .running
-        .as_ref()
-        .map(|running| running.device_addr)
-        .ok_or_else(|| HarnessError::Process("relay-a is not running".into()))?;
+    // The device opens control to A and data to B. Consumer sessions arrive at C.
+    let fanout = super::fs_real_path::split_fixture(cluster).await?;
     let profile_directory = tempfile::tempdir().map_err(HarnessError::Io)?;
     let mut device_profile = write_device_profile(
         profile_directory.path(),
         device.id,
         echo_service,
         "m4-fs-write-canary",
-        owner_device_addr,
+        fanout.local_addr(),
         &device.certificate.certificate_pem,
         &device.certificate.private_key_pem,
         &harness.pki.server_ca.certificate_pem,
@@ -663,8 +659,12 @@ async fn run(
     {
         let _ = set_mode(&writable.directory.path().join("locked"), 0o700);
     }
+    let routes = fanout.diagnostics();
     let stop = timeout(CLEANUP_TIMEOUT, client.stop()).await;
+    let stopped = fanout.shutdown().await;
     scenario?;
+    stopped?;
+    super::fs_real_path::check_split(&routes, 2)?;
     match stop {
         Ok(Ok(())) => Ok(evidence),
         Ok(Err(error)) => Err(HarnessError::Process(format!("device stop: {error}"))),
@@ -700,8 +700,10 @@ async fn exercise(
             .ok_or_else(|| HarnessError::InvalidInput(format!("fixture {label} is missing")))
     };
     let writable = fixture("write-full")?;
+    // Keep discovery at the owner and send every 9P session through relay-c.
+    let ingress_addr = cluster.relay("relay-c")?.consumer_addr()?;
     let target = |service: Uuid| Target {
-        consumer_addr: owner_addr,
+        consumer_addr: ingress_addr,
         device_id,
         service: service.to_string(),
     };
@@ -752,7 +754,83 @@ async fn exercise(
         evidence,
     )
     .await?;
+    reply_loss(cluster, &target(writable.service_id), &ca, &token, writable).await?;
     Ok(())
+}
+
+/// Remove only the owner-to-consumer leg after create succeeds. A consumer
+/// cannot infer that a write failed merely because it did not see Rwrite.
+async fn reply_loss(
+    cluster: &ProductionCluster,
+    target: &Target,
+    ca: &[u8],
+    token: &str,
+    fixture: &Fixture,
+) -> Result<()> {
+    let mut client = open_session(target, ca, token).await?;
+    client.version(OFFERED_MSIZE).await?;
+    client.attach(0).await?;
+    expect_walk(client.walk(0, 1, &[]).await?, 0)?;
+    let name = "reply-lost.bin";
+    match client
+        .call(Message::Tlcreate {
+            fid: 1,
+            name: name.to_owned(),
+            flags: O_WRONLY,
+            mode: 0o644,
+            gid: 0,
+        })
+        .await?
+    {
+        Message::Rlcreate { .. } => {}
+        other => return Err(unexpected("Rlcreate", &other)),
+    }
+    let proxy = cluster
+        .peer_proxies
+        .get("relay-a")
+        .ok_or_else(|| HarnessError::Process("missing owner proxy".into()))?;
+    let source = cluster.relay("relay-c")?.peer_source_addr;
+    let block = synthetic_bytes(128);
+    let before = proxy.suppress_replies(Some(source));
+    let start = Instant::now();
+    let result = async {
+        client
+            .send(Message::Twrite {
+                fid: 1,
+                offset: 0,
+                data: block.clone(),
+            })
+            .await?;
+        client.recv_event().await
+    }
+    .await;
+    let suppressed = proxy.suppress_replies(None).saturating_sub(before);
+    let bytes = std::fs::read(fixture.directory.path().join(name)).map_err(HarnessError::Io)?;
+    if bytes != block || suppressed == 0 {
+        return Err(HarnessError::Process(format!(
+            "reply loss inconclusive: host_bytes={} suppressed={suppressed}",
+            bytes.len()
+        )));
+    }
+    match result? {
+        wire::Event::Close(Some(1011)) => {
+            println!(
+                "Reply loss: host_bytes={} matched=true acknowledged_bytes=0 close=1011 suppressed_datagrams={suppressed} elapsed_ms={}",
+                bytes.len(),
+                start.elapsed().as_millis()
+            );
+            Ok(())
+        }
+        wire::Event::Close(code) => {
+            Err(HarnessError::Process(format!("reply loss close {code:?}")))
+        }
+        wire::Event::Ended => Err(HarnessError::Process(
+            "reply loss ended with no close".into(),
+        )),
+        wire::Event::Frame(_) => Err(HarnessError::Process(
+            "reply arrived during reply loss".into(),
+        )),
+    }
 }
 
 /// The descriptor a write grant produces.

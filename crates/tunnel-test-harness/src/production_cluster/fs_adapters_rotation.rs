@@ -1,7 +1,7 @@
 //! M4-68: installed framework reads/writes across the first actual 300 s
 //! scheduled rotation. Host effects precede the earliest possible freeze;
 //! immutable per-stream fences, rather than elapsed time, prove overlap.
-//! Non-owner filesystem admission remains an explicit negative control.
+//! Non-owner filesystem admission is exercised through the ingress relay.
 
 mod driver;
 mod evidence;
@@ -440,7 +440,7 @@ async fn exercise(
         device_id: device.id,
         service: service.to_string(),
     };
-    e.non_owner_refused = refused(&non_owner, ca, &token, 503, "DEVICE_NOT_OWNED_HERE").await?;
+    e.non_owner_served = served(&non_owner, ca, &token).await?;
     let mut canary = NinepClient::connect(&control_target, ca, &token, Some(SUBPROTOCOL))
         .await
         .map_err(|_| fail("independent control admission failed"))?;
@@ -453,11 +453,17 @@ async fn exercise(
 
     let ca_path = private.join("node-ca.pem");
     std::fs::write(&ca_path, &harness.pki.server_ca.certificate_pem).map_err(HarnessError::Io)?;
+    let non_owner_endpoint = format!(
+        "https://127.0.0.1:{}/v1/devices/{}/services/{service}/fs",
+        non_owner.consumer_addr.port(),
+        device.id
+    );
     for adapter in ADAPTERS {
         let plan = private.join(format!("{adapter}.json"));
         write_private(&plan, &serde_json::to_vec(&serde_json::json!({
             "adapter": adapter, "token": token,
             "endpoint": format!("https://127.0.0.1:{}/v1/devices/{}/services/{service}/fs", owner_addr.port(), device.id),
+            "nonOwnerEndpoint": non_owner_endpoint,
         })).map_err(HarnessError::Json)?)?;
         let mut driver = Driver::start(adapter, &plan, &ca_path).await?;
         let ready = driver.event("ready", Instant::now() + WAIT).await;
@@ -476,6 +482,30 @@ async fn exercise(
         e.versions = ready.versions;
         e.node = ready.node;
     }
+    // Use the same bounded NDJSON protocol and pinned processes for both
+    // topologies. The AI SDK creates a provider reference by uploading its
+    // read fixture, so each topology needs its own exact host image.
+    let probes = all(
+        drivers,
+        "probe_non_owner",
+        "non_owner_read",
+        Instant::now() + WAIT,
+    )
+    .await?;
+    for (adapter, probe) in ADAPTERS.into_iter().zip(probes) {
+        if probe.adapter != adapter || !probe.read_matches || probe.probe.attaches != 1 {
+            return Err(fail("installed adapter non-owner read did not match"));
+        }
+        e.non_owner_adapter_reads.insert(adapter.into(), true);
+    }
+    // One raw canary and four installed clients ran before the original
+    // rotation matrix. Only the AI SDK uploads its own 4096-byte read image.
+    let ingress = await_ledger(client, 5, Instant::now() + WAIT).await?;
+    e.ingress_exchanges = ingress.exchanges;
+    e.ingress_bytes_written = ingress.bytes_written;
+    if ingress.exchanges != 5 || ingress.bytes_written != 4096 {
+        return Err(fail("unexpected non-owner exchange or upload count"));
+    }
     for driver in drivers.iter_mut() {
         for role in ["read", "write"] {
             let id = open_one(cluster, bracket, driver, role).await?;
@@ -485,6 +515,13 @@ async fn exercise(
                 stream_id: id,
                 ..StreamProof::default()
             });
+        }
+    }
+    // Verify each preparation independently before the five-minute wait.
+    for role in ["probe", "read"] {
+        let path = host_path(root, "ai", role)?;
+        if std::fs::read(path).map_err(HarnessError::Io)? != fixture_text("ai", "read") {
+            return Err(fail("AI read preparation differed across ingress paths"));
         }
     }
     // Both the 300 s idle bound and the 300 s public-operation budget remain
@@ -645,9 +682,12 @@ async fn exercise(
     e.host_after_rotation = true;
     e.host_negative_red = host_negative_control(root)?;
     all(drivers, "close_rotation", "closed", Instant::now() + WAIT).await?;
-    let ledger = await_ledger(client, 8, Instant::now() + WAIT).await?;
-    e.completed_exchanges = ledger.exchanges;
-    e.completed_bytes_written = ledger.bytes_written;
+    let ledger = await_ledger(client, ingress.exchanges + 8, Instant::now() + WAIT).await?;
+    e.completed_exchanges = ledger.exchanges - ingress.exchanges;
+    e.completed_bytes_written = ledger
+        .bytes_written
+        .checked_sub(ingress.bytes_written)
+        .ok_or_else(|| fail("device write counter moved backwards"))?;
 
     let mut last_revoked_stream_id = 0;
     for driver in drivers.iter_mut() {
@@ -954,6 +994,29 @@ async fn refused(
     }
 }
 
+/// Admit and read one synthetic file through a relay that is not the current
+/// owner.  This is intentionally a real 9P exchange rather than a status-only
+/// probe: an HTTP 101 followed by a forwarded `Rread` is the useful boundary
+/// for the installed-client route, while an old owner-only 503 is represented
+/// by `false` and fails the independent evidence validator.
+async fn served(target: &Target, ca: &[u8], token: &str) -> Result<bool> {
+    let mut client = match NinepClient::connect(target, ca, token, Some(SUBPROTOCOL)).await {
+        Ok(client) => client,
+        Err(UpgradeFailure::Status { .. }) => return Ok(false),
+        Err(UpgradeFailure::Harness(error)) => return Err(error),
+    };
+    client.version(65_536).await?;
+    client.attach(0).await?;
+    client.walk(0, 1, &["control.txt"]).await?;
+    client.lopen(1, O_RDONLY).await?;
+    let read = client.read(1, 0, 64).await?;
+    client.close().await;
+    match read {
+        Message::Rread { data } => Ok(data == b"independent-grant-canary"),
+        _ => Ok(false),
+    }
+}
+
 fn refusal_matches(status: u16, body: Option<&[u8]>, expected: u16, label: &str) -> bool {
     let observed = refusal_diagnostic(status, body);
     let (code, reason) = if label == "DEVICE_NOT_OWNED_HERE" {
@@ -1101,7 +1164,7 @@ fn seed(root: &Path) -> Result<()> {
         )
         .map_err(HarnessError::Io)?;
     }
-    for role in ["read", "write", "revoked"] {
+    for role in ["probe", "read", "write", "revoked"] {
         std::fs::create_dir(root.join("ai").join(role)).map_err(HarnessError::Io)?;
     }
     std::fs::write(root.join("control.txt"), b"independent-grant-canary").map_err(HarnessError::Io)
@@ -1160,14 +1223,19 @@ fn host_exact(root: &Path, role: &str) -> Result<()> {
             expected.insert(host_path(root, adapter, role)?, fixture_text(adapter, role));
         }
     }
-    expected.insert(host_path(root, "ai", "read")?, fixture_text("ai", "read"));
+    for preparation in ["probe", "read"] {
+        expected.insert(
+            host_path(root, "ai", preparation)?,
+            fixture_text("ai", "read"),
+        );
+    }
     let mut actual = BTreeSet::new();
     let mut directories = vec![root.to_path_buf()];
     let mut actual_directories = BTreeSet::from([root.to_path_buf()]);
     let mut expected_directories = BTreeSet::from([root.to_path_buf()]);
     expected_directories.extend(ADAPTERS.map(|adapter| root.join(adapter)));
     expected_directories
-        .extend(["read", "write", "revoked"].map(|role| root.join("ai").join(role)));
+        .extend(["probe", "read", "write", "revoked"].map(|role| root.join("ai").join(role)));
     let mut entries = 0;
     while let Some(directory) = directories.pop() {
         for entry in std::fs::read_dir(directory).map_err(HarnessError::Io)? {
@@ -1417,11 +1485,13 @@ mod tests {
     fn written_fixture() -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();
         seed(directory.path()).unwrap();
-        std::fs::write(
-            directory.path().join("ai/read/opaque"),
-            fixture_text("ai", "read"),
-        )
-        .unwrap();
+        for preparation in ["probe", "read"] {
+            std::fs::write(
+                directory.path().join("ai").join(preparation).join("opaque"),
+                fixture_text("ai", "read"),
+            )
+            .unwrap();
+        }
         for adapter in ADAPTERS {
             let path = if adapter == "ai" {
                 directory.path().join("ai/write/opaque")
@@ -1443,7 +1513,12 @@ mod tests {
 
     #[test]
     fn fs_adapters_rotation_host_oracle_rejects_extra_effects() {
-        for relative in ["unexpected.txt", "ai/write/extra"] {
+        for relative in [
+            "unexpected.txt",
+            "ai/write/extra",
+            "ai/read/extra",
+            "ai/probe/extra",
+        ] {
             let directory = written_fixture();
             std::fs::write(directory.path().join(relative), b"extra").unwrap();
             assert!(

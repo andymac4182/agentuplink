@@ -14,7 +14,6 @@ publish.workspace = true
 base64 = "0.22"
 http = "1"
 serde_json = "1.0"
-tunnel-http-bridge = { path = "../tunnel-http-bridge" }
 tunnel-http-forward = { path = "../tunnel-http-forward" }
 
 [lints]

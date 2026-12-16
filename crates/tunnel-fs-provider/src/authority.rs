@@ -94,9 +94,9 @@ pub struct ProviderStats {
     /// could make about *every* refusal it produced and gate 5 can no longer.
     ///
     /// **Both refusal points, since task row M4-16.** A mutation refused after
-    /// the queue wait is counted in [`crate::Provider::fail_queued`]; one refused at
+    /// the queue wait is counted in `crate::Provider::fail_queued`; one refused at
     /// *admission*, by the session inside [`crate::Provider::accept`], is counted by
-    /// [`crate::Provider::note_refused_mutation`]. The second is the common case and
+    /// `crate::Provider::note_refused_mutation`. The second is the common case and
     /// was missing: every capability refusal under a read-only grant is taken
     /// there, so an export being hammered by an unauthorized consumer used to
     /// read zero here.

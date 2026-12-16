@@ -8,6 +8,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
+tunnel-identity = { path = "../tunnel-identity", features = ["peer-support"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio", "ws"] }
 bytes = "1.10.1"
 h3 = "0.0.8"
@@ -17,24 +18,19 @@ hyper = { version = "1.8.1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1.20", features = ["server-auto", "service", "tokio"] }
 quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23.44", default-features = false, features = ["ring", "std"] }
-rustls-pki-types = { version = "1.14.0", features = ["std"] }
-sha2 = "0.10.9"
 socket2 = "0.6.5"
 thiserror = "2.0.17"
 tokio = { version = "1.47.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring"] }
 tokio-util = { version = "0.7.16", features = ["rt"] }
 tracing = "0.1.41"
-# Key proof in protocol: verify a device's signature against its leaf
-# certificate with the verifier rustls itself uses (already in Cargo.lock).
-webpki = { package = "rustls-webpki", version = "0.103.16", default-features = false, features = ["std"] }
-x509-parser = "0.17.0"
 
 [target.'cfg(unix)'.dependencies]
 # Errno classification of `accept` errors (M6-C155); no unsafe code.
 rustix = { version = "1.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+rustls-pki-types = { version = "1.14.0", features = ["std"] }
 # HTTP/2 client, streamed bodies and body collection for the M6-C193
 # turnover tests; all already in Cargo.lock.
 futures-util = "0.3"

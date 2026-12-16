@@ -8258,7 +8258,7 @@ impl RelayActor {
             // A filesystem upgrade is also waited on by the client's own
             // handshake budget, the descriptor's `requestTimeoutSeconds`.
             let fs_handshake = fs.then(|| {
-                Duration::from_secs(tunnel_fs_provider::default_limits().request_timeout_seconds())
+                Duration::from_secs(tunnel_fs_core::default_limits().request_timeout_seconds())
             });
             return self.hold_request(
                 scope,
@@ -20902,7 +20902,7 @@ impl RunningRelay {
     /// with the public consumer or device listeners.  The caller decides the
     /// address; `serve` accepts only a loopback or private one.  Connections
     /// are capped, and each has a request-head and a lifetime deadline
-    /// ([`crate::metrics::serve_bounded`]).
+    /// (`crate::metrics::serve_bounded`).
     pub fn serve_metrics(&self, listener: TcpListener) -> JoinHandle<Result<(), std::io::Error>> {
         let router = self.metrics_router();
         let cancel = self.cancel.child_token();
@@ -21169,13 +21169,13 @@ pub struct ListenerSocketOptions {
     pub http_forward: Option<crate::http::forward::HttpForwardExports>,
     /// Task row M6-C67: follow the Redis authority in `/readyz` on a relay
     /// without a peer runtime.  A bounded background check
-    /// ([`crate::authority_readiness`]) publishes the authority's state and
+    /// (`crate::authority_readiness`) publishes the authority's state and
     /// `/readyz` reads it.  `ServeConfig` sets it for every relay without
     /// `[cluster]`; a relay with a peer runtime ignores it, so cluster
     /// readiness is unchanged.  Library callers default to `false`.
     pub authority_readiness: bool,
     /// Task row M7-C175: measure this relay's wall-clock offset from the
-    /// Redis server clock in the background ([`crate::clock_offset`]),
+    /// Redis server clock in the background (`crate::clock_offset`),
     /// publish it on the metrics listener, warn above 2 s and answer
     /// `/readyz` not ready above the cluster clock-skew bound.  `ServeConfig`
     /// sets it for every relay, with or without `[cluster]`.  Library callers

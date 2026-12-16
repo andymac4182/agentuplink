@@ -358,15 +358,20 @@ Public consumer admission uses two layered permit bounds, not one. `max_pending_
 
 Supervise tasks in owned groups; a reader/writer panic or unexpected exit becomes an actor event and fails the affected scope. Shutdown first stops admission, then requests adapter-specific cancellation/drain, records terminal or unknown outcomes, closes data/control, and joins tasks within a deadline. Avoid global mutable registries except bounded routing indexes whose entries point to actor handles.
 
+For dependency costs, current consumers and independent build checks,
+see [Reusable Rust crates](reusable-crates.md).
+
 | Boundary | Responsibility |
 | --- | --- |
-| `tunnel-core` | IDs, configuration, policy values, typed domain errors |
+| `tunnel-core` | Bootstrap configuration, rotation settings and socket counts |
 | `tunnel-protocol` | Codec, limits, pure state transitions and model fixtures |
-| `tunnel-identity` (future) | TLS identity extraction, trust/credential contracts; no business routing |
+| `tunnel-identity` | TLS configuration, certificate identity and key proofs |
+| `tunnel-authority-core` | Owner and consumer values, clock bounds and recovery proofs |
+| `tunnel-transport` | Axum listeners and private HTTP/3 |
 | `tunnel-relay` | Axum listeners, authentication middleware, request admission, actor supervision |
-| `tunnel-cluster` (future) | Private HTTP/3 adapter, approved peer directory and fenced owner routing |
+| `tunnel-cluster`, `tunnel-catalog` | Verified membership, peer messages and retry policy in cluster. Tenant authorization and atomic coordination in catalog. |
 | `tunnel-client` | CLI, local credential store, device lifecycle, export supervision and IPC |
-| `tunnel-vfs`, `tunnel-mcp`, `tunnel-cua`, `tunnel-acp` (future) | Typed adapter operations with independent local policy and failure semantics |
+| `tunnel-fs-*`, `tunnel-mcp`, `tunnel-cua`, `tunnel-acp` and their adapters | Typed operations with independent local policy and failure semantics |
 
 Create crates at their implementation milestone; keep narrowly used helpers as modules until separation improves ownership or testing. Domain services accept typed authenticated principals and bounded request objects, not Axum request bodies or raw headers. Use typed errors in libraries and contextual cause chains at binary boundaries; a single error conversion table maps them to HTTP, WebSocket, peer, and CLI responses.
 

@@ -65,6 +65,8 @@ interface Plan {
     revision: string;
     unknown: string;
     adapter: string;
+    /** A different relay's consumer listener; the owner is selected by the catalog. */
+    nonOwner: string;
   };
   token: string;
   read: { path: string; bytes: number; checksum: string };
@@ -73,6 +75,8 @@ interface Plan {
   readOnlyCase: { readPath: string; bytes: number; writePath: string; renameTo: string };
   unknownCase: { path: string; writes: number; chunkBytes: number };
   adapterCase: { readPath: string; bytes: number; writePath: string; writeBytes: number; listing: string[] };
+  nonOwnerCase: { readPath: string; bytes: number; listing: string[] };
+  handoffCase: { readPath: string; bytes: number; checksum: string };
 }
 
 /**
@@ -196,6 +200,11 @@ interface Report {
   adapterListingNames: number;
   adapterStatSizeMatches: boolean;
   adapterAppendRefused: string;
+  // (k) the same public SDK through a non-owner ingress relay.
+  nonOwnerReadBytes: number;
+  nonOwnerReadChecksumMatches: boolean;
+  nonOwnerListingNames: number;
+  nonOwnerPublicEntryPointUsed: boolean;
   // Anything the driver could not carry out. Empty on a clean run; the
   // validator refuses a report that names one, so a case that silently did
   // not run cannot be read as a case that passed.
@@ -253,6 +262,10 @@ function blankReport(): Report {
     adapterListingNames: 0,
     adapterStatSizeMatches: false,
     adapterAppendRefused: '',
+    nonOwnerReadBytes: 0,
+    nonOwnerReadChecksumMatches: false,
+    nonOwnerListingNames: 0,
+    nonOwnerPublicEntryPointUsed: false,
     failures: [],
   };
 }
@@ -976,6 +989,43 @@ async function adapterCase(plan: Plan, report: Report): Promise<void> {
   }
 }
 
+/**
+ * (k) A consumer session through a relay that does not own the device.
+ *
+ * The endpoint is deliberately different from the owner-local cases above.
+ * `connectFilesystem` still performs fresh discovery and one upgrade, but the
+ * relay must forward that admitted 9P session to the current owner.  There is
+ * no reconnect or application-operation retry here: one session, one read and
+ * one bounded listing are the complete witness.
+ */
+async function nonOwnerCase(plan: Plan, report: Report): Promise<void> {
+  const remote = await connectFilesystem({
+    endpoint: plan.endpoints.nonOwner,
+    token: token(plan),
+  });
+  report.nonOwnerPublicEntryPointUsed = true;
+  try {
+    const bytes = await remote.readFile(plan.nonOwnerCase.readPath);
+    report.nonOwnerReadBytes = bytes.byteLength;
+    report.nonOwnerReadChecksumMatches = equalBytes(
+      bytes,
+      syntheticBytes(plan.nonOwnerCase.bytes),
+    );
+    const names: string[] = [];
+    for await (const entry of remote.readDirectory('/')) {
+      names.push(entry.name);
+    }
+    const expected = [...plan.nonOwnerCase.listing].sort();
+    const observed = [...names].sort();
+    report.nonOwnerListingNames =
+      observed.length === expected.length && observed.every((name, index) => name === expected[index])
+        ? observed.length
+        : -1;
+  } finally {
+    await remote.close();
+  }
+}
+
 /* ------------------------------------------------------------------ *
  * Main
  * ------------------------------------------------------------------ */
@@ -1016,6 +1066,30 @@ async function tlsProbe(plan: Plan): Promise<void> {
   });
 }
 
+/**
+ * Probe used after Rust has moved the device connector to another relay.
+ * Keeping this as a separate child mode prevents a stale live session from
+ * making the post-handoff read look like a routed upgrade.
+ */
+async function handoffProbe(plan: Plan): Promise<void> {
+  const remote = await connectFilesystem({
+    endpoint: plan.endpoints.nonOwner,
+    token: token(plan),
+  });
+  try {
+    const bytes = await remote.readFile(plan.handoffCase.readPath);
+    emit({
+      event: 'handoff-probe',
+      bytes: bytes.byteLength,
+      checksumMatches: equalBytes(bytes, syntheticBytes(plan.handoffCase.bytes)) &&
+        fnv1a(bytes) === BigInt(plan.handoffCase.checksum),
+      publicEntryPointUsed: true,
+    });
+  } finally {
+    await remote.close();
+  }
+}
+
 async function main(): Promise<void> {
   const planPath = process.argv[2];
   if (planPath === undefined) {
@@ -1025,6 +1099,10 @@ async function main(): Promise<void> {
   const plan = JSON.parse(await readFile(planPath, 'utf8')) as Plan;
   if (process.argv[3] === '--tls-probe') {
     await tlsProbe(plan);
+    return;
+  }
+  if (process.argv[3] === '--handoff-probe') {
+    await handoffProbe(plan);
     return;
   }
   const report = blankReport();
@@ -1056,6 +1134,7 @@ async function main(): Promise<void> {
     ['read-write', () => readWriteCase(plan, report)],
     ['read-only', () => readOnlyCase(plan, report, lines)],
     ['adapter', () => adapterCase(plan, report)],
+    ['non-owner', () => nonOwnerCase(plan, report)],
   ];
   for (const [name, run] of cases) {
     try {

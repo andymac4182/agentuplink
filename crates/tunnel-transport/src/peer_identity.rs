@@ -21,151 +21,20 @@ use std::{fmt, sync::Arc};
 use rustls::{
     SignatureScheme,
     client::ResolvesClientCert,
-    crypto::CryptoProvider,
-    pki_types::{CertificateDer, UnixTime},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
-
 use tokio::sync::watch;
+use tunnel_identity::peer::{self, PeerCredential};
+pub use tunnel_identity::peer::{PeerIdentityError, StagedPeerIdentity};
 
 use crate::tls::{
-    SanName, SpkiSha256, TlsConfigError, TlsIdentity, disable_server_resumption,
-    load_quinn_client_config, load_quinn_server_config, parse_certificates, parse_leaf_identity,
-    parse_private_key, require_client_ca_with_provider, require_root_certificates, ring_provider,
+    SanName, SpkiSha256, TlsConfigError, TlsIdentity, load_quinn_client_config,
+    load_quinn_server_config,
 };
 
-/// Why a candidate peer identity was refused before it could be staged.
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum PeerIdentityError {
-    /// The PEM input, key, or chain was not a usable TLS identity.
-    #[error("peer identity is not a usable TLS identity: {0}")]
-    Unusable(String),
-    /// The private key does not match the leaf certificate's public key, or
-    /// the match could not be established.
-    #[error("peer identity private key does not match its certificate")]
-    KeyMismatch,
-    /// The configured startup identity was refused by rustls; the text is
-    /// rustls' own typed error, kept in the wording relays printed before the
-    /// identity became replaceable.
-    #[error("rustls configuration error: {0}")]
-    StartupConfiguration(String),
-    /// The leaf certificate does not carry a relay peer role URI SAN.
-    #[error("peer identity certificate is not a relay peer certificate")]
-    NotPeerRole,
-    /// The leaf certificate names a different relay node than the identity
-    /// it would replace.  A rotation never changes which node this is.
-    #[error("peer identity certificate names a different relay node")]
-    DifferentNode,
-    /// The leaf certificate drops a DNS/IP name the current identity serves,
-    /// so peers dialing the approved server name would refuse it.
-    #[error("peer identity certificate does not cover the current server names")]
-    ServerNamesNarrowed,
-    /// The identity currently served has no parseable relay peer role, so no
-    /// successor can be proven to be the same node; rotation is refused.
-    #[error("the served peer identity has no relay peer role, so it cannot be rotated")]
-    CurrentIdentityUnverifiable,
-    /// The leaf certificate does not chain to the operator-provisioned relay
-    /// peer CA, or is outside its validity window, or lacks client usage.
-    #[error("peer identity certificate does not verify against the peer CA: {0}")]
-    Untrusted(String),
-}
-
-/// A validated peer identity that is not yet serving.
-///
-/// Holding one proves only that the certificate chains to the local peer CA,
-/// matches its private key, and names the same relay node.  It says nothing
-/// about membership approval, which the relay must check separately against
-/// the signed record before calling [`RotatingPeerIdentity::install`].
-pub struct StagedPeerIdentity {
-    certified: Arc<CertifiedKey>,
-    identity: TlsIdentity,
-}
-
-impl fmt::Debug for StagedPeerIdentity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("StagedPeerIdentity")
-            .field("node", &self.identity.role_id())
-            .field("spki_sha256", &self.identity.spki_sha256().to_hex())
-            .finish_non_exhaustive()
-    }
-}
-
-impl StagedPeerIdentity {
-    /// Parse and validate a certificate chain and private key.
-    ///
-    /// `peer_ca_pem` is the relay peer CA bundle the listeners already trust;
-    /// the leaf must verify against it as a client certificate at `now`.
-    pub fn from_pem(
-        certificate_pem: &[u8],
-        private_key_pem: &[u8],
-        peer_ca_pem: &[u8],
-    ) -> Result<Self, PeerIdentityError> {
-        let chain = parse_certificates(certificate_pem, "peer certificate")
-            .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
-        let key = parse_private_key(private_key_pem)
-            .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
-        let provider = ring_provider();
-        let signing_key = provider
-            .key_provider
-            .load_private_key(key)
-            .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
-        let certified = CertifiedKey::new(chain.clone(), signing_key);
-        // Strict: an "unknown" consistency result is refused as well.  A
-        // staged identity that cannot prove key/certificate agreement would
-        // fail at the first handshake instead of here.
-        certified
-            .keys_match()
-            .map_err(|_| PeerIdentityError::KeyMismatch)?;
-        let identity = parse_leaf_identity(&chain)
-            .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
-        if !identity.role().is_peer() {
-            return Err(PeerIdentityError::NotPeerRole);
-        }
-        verify_against_peer_ca(&chain, peer_ca_pem, &provider)?;
-        Ok(Self {
-            certified: Arc::new(certified),
-            identity,
-        })
-    }
-
-    /// The staged leaf's public SPKI digest.
-    #[must_use]
-    pub fn spki_sha256(&self) -> SpkiSha256 {
-        self.identity.spki_sha256()
-    }
-
-    /// The staged leaf's parsed public identity.
-    #[must_use]
-    pub fn identity(&self) -> &TlsIdentity {
-        &self.identity
-    }
-}
-
-fn verify_against_peer_ca(
-    chain: &[CertificateDer<'static>],
-    peer_ca_pem: &[u8],
-    provider: &Arc<CryptoProvider>,
-) -> Result<(), PeerIdentityError> {
-    let verifier = require_client_ca_with_provider(peer_ca_pem, provider.clone())
-        .map_err(|error| PeerIdentityError::Untrusted(error.to_string()))?;
-    let (leaf, intermediates) = chain
-        .split_first()
-        .ok_or_else(|| PeerIdentityError::Unusable("empty certificate chain".into()))?;
-    verifier
-        .verify_client_cert(leaf, intermediates, UnixTime::now())
-        .map_err(|error| PeerIdentityError::Untrusted(error.to_string()))?;
-    Ok(())
-}
-
 struct IdentitySlot {
-    certified: Arc<CertifiedKey>,
-    spki: SpkiSha256,
-    /// `None` only for a startup certificate whose role SAN did not parse,
-    /// which `with_single_cert` used to accept; such a slot serves but can
-    /// never be rotated.
-    identity: Option<TlsIdentity>,
+    credential: PeerCredential,
     generation: u64,
 }
 
@@ -179,7 +48,7 @@ struct IdentitySlot {
 /// The slot is a published snapshot: the relay's rotation step is its one
 /// logical writer, and every handshake -- including the synchronous rustls
 /// certificate resolvers below -- samples the latest immutable
-/// [`IdentitySlot`] without waiting for it.
+/// `IdentitySlot` without waiting for it.
 pub struct RotatingPeerIdentity {
     slot: watch::Sender<Arc<IdentitySlot>>,
 }
@@ -190,7 +59,7 @@ impl fmt::Debug for RotatingPeerIdentity {
         formatter
             .debug_struct("RotatingPeerIdentity")
             .field("generation", &slot.generation)
-            .field("spki_sha256", &slot.spki.to_hex())
+            .field("spki_sha256", &slot.credential.spki_sha256().to_hex())
             .finish_non_exhaustive()
     }
 }
@@ -199,11 +68,13 @@ impl RotatingPeerIdentity {
     /// Start with `initial` as generation 1.
     #[must_use]
     pub fn new(initial: StagedPeerIdentity) -> Arc<Self> {
+        Self::start(initial.into())
+    }
+
+    fn start(credential: PeerCredential) -> Arc<Self> {
         Arc::new(Self {
             slot: watch::Sender::new(Arc::new(IdentitySlot {
-                certified: initial.certified,
-                spki: initial.identity.spki_sha256(),
-                identity: Some(initial.identity),
+                credential,
                 generation: 1,
             })),
         })
@@ -222,28 +93,7 @@ impl RotatingPeerIdentity {
         certificate_pem: &[u8],
         private_key_pem: &[u8],
     ) -> Result<Arc<Self>, PeerIdentityError> {
-        let chain = parse_certificates(certificate_pem, "peer certificate")
-            .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
-        let key = parse_private_key(private_key_pem)
-            .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
-        // The startup diagnostic keeps the wording `with_single_cert` produced
-        // ("rustls configuration error: ...KeyMismatch..."), which operators
-        // and the M7 deployment failure gate already match on.
-        let certified = CertifiedKey::from_der(chain.clone(), key, &ring_provider())
-            .map_err(|error| PeerIdentityError::StartupConfiguration(format!("{error:?}")))?;
-        let leaf = chain
-            .first()
-            .ok_or_else(|| PeerIdentityError::Unusable("empty certificate chain".into()))?;
-        let spki = crate::tls::spki_sha256_from_der(leaf.as_ref())
-            .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
-        Ok(Arc::new(Self {
-            slot: watch::Sender::new(Arc::new(IdentitySlot {
-                certified: Arc::new(certified),
-                spki,
-                identity: parse_leaf_identity(&chain).ok(),
-                generation: 1,
-            })),
-        }))
+        PeerCredential::from_pem_at_startup(certificate_pem, private_key_pem).map(Self::start)
     }
 
     /// Validate and start from PEM files with the strict staging checks.
@@ -262,7 +112,7 @@ impl RotatingPeerIdentity {
     /// The SPKI digest new handshakes present.
     #[must_use]
     pub fn current_spki(&self) -> SpkiSha256 {
-        self.current_slot().spki
+        self.current_slot().credential.spki_sha256()
     }
 
     /// The generation new handshakes present.  It starts at 1 and increases
@@ -275,7 +125,7 @@ impl RotatingPeerIdentity {
     /// The public identity new handshakes present, when its role parsed.
     #[must_use]
     pub fn current_identity(&self) -> Option<TlsIdentity> {
-        self.current_slot().identity.clone()
+        self.current_slot().credential.identity().cloned()
     }
 
     /// Check that `staged` may replace the current identity: same relay node,
@@ -283,15 +133,15 @@ impl RotatingPeerIdentity {
     pub fn check_replacement(&self, staged: &StagedPeerIdentity) -> Result<(), PeerIdentityError> {
         let slot = self.current_slot();
         let current = slot
-            .identity
-            .as_ref()
+            .credential
+            .identity()
             .ok_or(PeerIdentityError::CurrentIdentityUnverifiable)?;
-        if staged.identity.role_id() != current.role_id() {
+        if staged.identity().role_id() != current.role_id() {
             return Err(PeerIdentityError::DifferentNode);
         }
         let covers = |name: &SanName| {
             !matches!(name, SanName::Dns(_) | SanName::Ip(_))
-                || staged.identity.subject_alt_names().contains(name)
+                || staged.identity().subject_alt_names().contains(name)
         };
         if !current.subject_alt_names().iter().all(covers) {
             return Err(PeerIdentityError::ServerNamesNarrowed);
@@ -303,7 +153,6 @@ impl RotatingPeerIdentity {
     /// generation.  Established connections keep what they negotiated.
     pub fn install(&self, staged: StagedPeerIdentity) -> Result<u64, PeerIdentityError> {
         self.check_replacement(&staged)?;
-        let spki = staged.identity.spki_sha256();
         let mut generation = 0;
         // Publish the successor as one new snapshot.  The generation is
         // derived from the snapshot being replaced inside the publication
@@ -311,9 +160,7 @@ impl RotatingPeerIdentity {
         self.slot.send_modify(|slot| {
             generation = slot.generation.saturating_add(1);
             *slot = Arc::new(IdentitySlot {
-                certified: staged.certified,
-                spki,
-                identity: Some(staged.identity),
+                credential: staged.into(),
                 generation,
             });
         });
@@ -326,15 +173,8 @@ impl RotatingPeerIdentity {
         self: &Arc<Self>,
         peer_ca_pem: &[u8],
     ) -> Result<quinn::ServerConfig, TlsConfigError> {
-        let provider = ring_provider();
-        let mut config = rustls::ServerConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(TlsConfigError::Rustls)?
-            .with_client_cert_verifier(require_client_ca_with_provider(peer_ca_pem, provider)?)
-            .with_cert_resolver(Arc::new(ServerResolver(self.clone())));
-        config.alpn_protocols = vec![b"h3".to_vec()];
-        disable_server_resumption(&mut config);
-        load_quinn_server_config(Arc::new(config))
+        let tls = peer::server_config(peer_ca_pem, Arc::new(ServerResolver(self.clone())))?;
+        load_quinn_server_config(tls)
     }
 
     /// Build the private HTTP/3 client configuration resolving its client
@@ -343,16 +183,8 @@ impl RotatingPeerIdentity {
         self: &Arc<Self>,
         server_ca_pem: &[u8],
     ) -> Result<quinn::ClientConfig, TlsConfigError> {
-        let roots = require_root_certificates(server_ca_pem)?;
-        let mut config = rustls::ClientConfig::builder_with_provider(ring_provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(TlsConfigError::Rustls)?
-            .with_root_certificates(roots)
-            .with_client_cert_resolver(Arc::new(ClientResolver(self.clone())));
-        config.alpn_protocols = vec![b"h3".to_vec()];
-        config.resumption = rustls::client::Resumption::disabled();
-        config.enable_early_data = false;
-        load_quinn_client_config(Arc::new(config))
+        let tls = peer::client_config(server_ca_pem, Arc::new(ClientResolver(self.clone())))?;
+        load_quinn_client_config(tls)
     }
 }
 
@@ -368,8 +200,8 @@ impl fmt::Debug for ServerResolver {
 }
 
 impl ResolvesServerCert for ServerResolver {
-    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.0.current_slot().certified.clone())
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        ResolvesServerCert::resolve(self.0.current_slot().credential.resolver(), client_hello)
     }
 }
 
@@ -387,10 +219,14 @@ impl fmt::Debug for ClientResolver {
 impl ResolvesClientCert for ClientResolver {
     fn resolve(
         &self,
-        _root_hint_subjects: &[&[u8]],
-        _sigschemes: &[SignatureScheme],
+        root_hint_subjects: &[&[u8]],
+        sigschemes: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        Some(self.0.current_slot().certified.clone())
+        ResolvesClientCert::resolve(
+            self.0.current_slot().credential.resolver(),
+            root_hint_subjects,
+            sigschemes,
+        )
     }
 
     fn has_certs(&self) -> bool {

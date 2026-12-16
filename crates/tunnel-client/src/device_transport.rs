@@ -77,7 +77,7 @@ struct KeyProofIdentity {
     chain: Vec<Vec<u8>>,
     /// The device key, loaded once: neither its PEM nor its DER is kept
     /// here or re-parsed for a proof.
-    signer: tunnel_transport::KeyProofSigner,
+    signer: tunnel_identity::KeyProofSigner,
 }
 
 /// The mTLS profile over a direct connection.  Used by tests that build

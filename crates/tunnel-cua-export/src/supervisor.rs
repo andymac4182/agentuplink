@@ -86,9 +86,8 @@ pub trait InputAuthority {
 /// A [`LifecycleEpoch`] a dispatcher can read while the supervisor owning it
 /// is busy elsewhere.
 ///
-/// **Shared by clone, published by exactly one writer.** The supervisor is the
-/// only holder that ever calls [`LifecycleEpochHandle::disturb`]; every other
-/// holder reads.
+/// The supervisor alone publishes epoch changes through
+/// `LifecycleEpochHandle::disturb`. Every clone can observe the current epoch.
 ///
 /// The store is `Release` and the loads `Acquire`, which is the conservative
 /// choice rather than a load-bearing one, and **the earlier note here

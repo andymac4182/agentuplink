@@ -24,10 +24,13 @@ gate() {
 gate "build locked workspace binaries" \
   cargo build --locked --workspace --bins
 
-gate "M4 filesystem gate 4: descriptor, refusal matrix, 9P session, capability matrix and refused mutations" \
+gate "M4 filesystem gate 4: split owner/data/consumer relays, descriptor and refusal matrix, 9P session, capability matrix and refused mutations" \
   cargo run --locked -p tunnel-test-harness -- verify-m4-fs-real-path
 
-gate "M4 filesystem gate 5: write grants, the hard-link write rule, an interrupted write and partial failure" \
+gate "M4-80: private peer-admission race held before 101, owner fencing, grant revision, typed refusals and cleanup" \
+  cargo run --locked -p tunnel-test-harness -- verify-m4-fs-peer-admission
+
+gate "M4 filesystem gate 5: split owner/data/consumer relays, write grants, hard-link rule, interrupted write and reply-path loss with unknown outcome" \
   cargo run --locked -p tunnel-test-harness -- verify-m4-fs-write-path
 
 gate "M4 filesystem gate 6: the real TypeScript client against real relay and device sockets" \
@@ -45,7 +48,7 @@ gate "M6-C200: the real TypeScript client against a real relay listener at its c
 gate "M6-C244: real endpoint fid ownership until walk and clunk confirmation" \
   cargo run --locked -p tunnel-test-harness -- verify-m6-ts-fid-ordering
 
-gate "M4 filesystem gate 7: a live 9P session across a real scheduled rotation, with the exchange in flight" \
+gate "M4 filesystem gate 7: split owner/data/consumer relays and a live 9P session across a real scheduled rotation" \
   cargo run --locked -p tunnel-test-harness -- verify-m4-fs-rotation
 
 gate "M4 filesystem gate 8: a 9P session lost with a request outstanding, and a replacement session that restores no fids" \
@@ -57,7 +60,7 @@ gate "M4 filesystem gate 9: a 9P session held across a real control-epoch change
 gate "M4 filesystem gate 10: a 9P mutation outstanding while the connector's real process is killed and replaced" \
   cargo run --locked -p tunnel-test-harness -- verify-m4-fs-process-restart
 
-gate "M4 filesystem gate 11: a 9P session held across the replacement of a failed data socket, resumed by retained recovery (M4-29)" \
+gate "M4 filesystem gate 11: split owner/data/consumer relays, failed data-socket replacement and retained 9P recovery (M4-29)" \
   cargo run --locked -p tunnel-test-harness -- verify-m4-fs-data-recovery
 
 gate "M4 filesystem gate 11b: the same failure while the device's reply is parked for credit, so its ACK for the held Tread is lost (M6-C163)" \

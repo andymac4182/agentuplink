@@ -49,6 +49,9 @@ pub struct FsAdaptersRotationEvidence {
     pub(super) host_before_freeze: bool,
     pub(super) host_after_rotation: bool,
     pub(super) host_negative_red: bool,
+    pub(super) ingress_exchanges: u64,
+    pub(super) ingress_bytes_written: u64,
+    /// Rotation matrix deltas after the five non-owner probes completed.
     pub(super) completed_exchanges: u64,
     pub(super) completed_bytes_written: u64,
     pub(super) native_rotation: BTreeMap<String, Event>,
@@ -56,7 +59,10 @@ pub struct FsAdaptersRotationEvidence {
     pub(super) host_before_revocation: bool,
     pub(super) host_after_revocation: bool,
     pub(super) revocation_in_ms: u64,
-    pub(super) non_owner_refused: bool,
+    /// A real 9P read succeeded through a non-owner ingress relay.
+    pub(super) non_owner_served: bool,
+    /// Every installed framework completed its own read through that ingress.
+    pub(super) non_owner_adapter_reads: BTreeMap<String, bool>,
     pub(super) revoked_admission_refused: bool,
     pub(super) revoked_admission_no_stream_opened: bool,
     pub(super) last_revoked_stream_id: u64,
@@ -251,6 +257,10 @@ pub fn validate_fs_adapters_rotation_evidence(e: &FsAdaptersRotationEvidence) ->
         "two steady sockets and one bounded rotation candidate",
     )?;
     require(
+        e.ingress_exchanges == 5 && e.ingress_bytes_written == 4096,
+        "five non-owner sessions with only the AI SDK reference upload",
+    )?;
+    require(
         e.host_after_rotation
             && e.host_negative_red
             && e.completed_exchanges == 8
@@ -324,7 +334,14 @@ pub fn validate_fs_adapters_rotation_evidence(e: &FsAdaptersRotationEvidence) ->
         e.host_before_revocation
             && e.host_after_revocation
             && e.revocation_in_ms < 20_000
-            && e.non_owner_refused
+            && e.non_owner_served
+            && e.non_owner_adapter_reads.len() == ADAPTERS.len()
+            && ADAPTERS.iter().all(|adapter| {
+                e.non_owner_adapter_reads
+                    .get(*adapter)
+                    .copied()
+                    .unwrap_or(false)
+            })
             && e.revoked_admission_refused
             && e.revoked_admission_no_stream_opened
             && e.last_revoked_stream_id > 0
@@ -376,12 +393,18 @@ mod tests {
             host_before_freeze: true,
             host_after_rotation: true,
             host_negative_red: true,
+            ingress_exchanges: 5,
+            ingress_bytes_written: 4096,
             completed_exchanges: 8,
             completed_bytes_written: 20_480,
             host_before_revocation: true,
             host_after_revocation: true,
             revocation_in_ms: 700,
-            non_owner_refused: true,
+            non_owner_served: true,
+            non_owner_adapter_reads: ADAPTERS
+                .into_iter()
+                .map(|adapter| (adapter.into(), true))
+                .collect(),
             revoked_admission_refused: true,
             revoked_admission_no_stream_opened: true,
             last_revoked_stream_id: 13,
@@ -556,6 +579,8 @@ mod tests {
                     .tag = Some(8)
             }),
             ("unbounded resumption", |e| e.resumed_in_ms = 30_000),
+            ("missing non-owner report", |e| e.ingress_exchanges -= 1),
+            ("duplicate probe upload", |e| e.ingress_bytes_written *= 2),
             ("same-offset duplicate host write", |e| {
                 e.completed_bytes_written += 4096
             }),
@@ -599,8 +624,11 @@ mod tests {
             ("collateral grant loss", |e| {
                 e.independent_grant_survived = false
             }),
-            ("non-owner secretly forwarded", |e| {
-                e.non_owner_refused = false
+            ("non-owner ingress was not served", |e| {
+                e.non_owner_served = false
+            }),
+            ("an installed adapter skipped non-owner ingress", |e| {
+                e.non_owner_adapter_reads.insert("files".into(), false);
             }),
             ("fresh revoked admission allowed", |e| {
                 e.revoked_admission_refused = false

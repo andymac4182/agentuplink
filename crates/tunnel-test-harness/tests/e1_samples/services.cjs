@@ -211,7 +211,6 @@ function upgradeStatus(port, revision) {
 async function checkFs() {
   const { connectFilesystem } = await loadFilesystemClient()
   const granted = []
-  let owners = 0
   for (const [port] of ports) {
     const descriptor = await send(port, fsPath, 'GET', login)
     assert.equal(descriptor.status, 200)
@@ -227,28 +226,19 @@ async function checkFs() {
     let tokens = 0
     const connect = token => connectFilesystem({ endpoint, allowInsecureLoopback: true, token })
     await assert.rejects(connect(() => 'not-logged-in'), { code: 'UNAUTHENTICATED' })
+    const client = await connect(() => 'sample-login-' + ++tokens)
     try {
-      const client = await connect(() => 'sample-login-' + ++tokens)
-      try {
-        assert.equal(port, ports[owner][0], 'filesystem opened at a non-owner')
-        step = 'filesystem read'
-        assert.equal(Buffer.from(await client.readFile('/probe.txt')).toString(), 'e1 filesystem probe')
-        owners++
-      } finally {
-        await client.close()
-      }
-    } catch (error) {
-      if (error.code !== 'BACKEND_UNAVAILABLE') throw error
-      assert.notEqual(port, ports[owner][0], 'filesystem unavailable at the owner')
-      assert.equal(error.outcome, 'not_started')
+      step = port === ports[owner][0] ? 'owner filesystem read' : 'forwarded filesystem read'
+      assert.equal(Buffer.from(await client.readFile('/probe.txt')).toString(), 'e1 filesystem probe')
+    } finally {
+      await client.close()
     }
     assert.equal(tokens, 2, 'separate descriptor and upgrade logins')
   }
   assert.ok(granted[0])
   assert.equal(granted[0], granted[1])
-  assert.equal(owners, 1, 'only the device owner accepts 9P')
   // Explicitly split discovery and upgrade, as a load balancer can.
-  assert.equal(await upgradeStatus(ports[1 - owner][0], granted[owner]), 503)
+  assert.equal(await upgradeStatus(ports[1 - owner][0], granted[owner]), 101)
   assert.equal(await upgradeStatus(ports[owner][0], granted[1 - owner]), 101)
 
   const endpoint = 'http://127.0.0.1:' + ports[owner][0] + fsPath

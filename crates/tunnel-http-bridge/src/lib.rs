@@ -63,15 +63,7 @@ pub use tunnel_http_forward::{RecordPosition, RecordTracker, TrackerSnapshot};
 
 use std::time::Duration;
 
-use tunnel_http_forward::{RequestPolicy, ResponsePolicy};
-
-/// The selected application profile's policies.  Both endpoints validate
-/// against their own copy; per-profile ACP/MCP allowlists are gate-5 work.
-#[derive(Clone, Debug)]
-pub struct Profile {
-    pub request: RequestPolicy,
-    pub response: ResponsePolicy,
-}
+pub use tunnel_http_forward::Profile;
 
 /// The default absolute application deadline for one exchange.
 pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(300);

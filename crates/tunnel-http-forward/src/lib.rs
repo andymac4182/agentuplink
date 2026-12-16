@@ -41,3 +41,11 @@ pub use validate::{
     RequestPolicy, ResponsePolicy, Route, UNSUPPORTED_HEADERS, validate_headers, validate_path,
     validate_query,
 };
+
+/// The selected application profile's policies.  Both endpoints validate
+/// against their own copy; per-profile ACP/MCP allowlists are gate-5 work.
+#[derive(Clone, Debug)]
+pub struct Profile {
+    pub request: RequestPolicy,
+    pub response: ResponsePolicy,
+}

@@ -42,7 +42,7 @@ pub(crate) struct ReadinessChecks {
 
 /// A read-only handle on the one readiness decision of a running relay:
 /// exactly what its `GET /readyz` answers and its admission of public work
-/// reads ([`relay_ready`]).  For a host that embeds the relay and reports
+/// reads (`relay_ready`).  For a host that embeds the relay and reports
 /// readiness on a route of its own without an HTTP round trip through the
 /// relay's router.  Cloning is cheap; reading consults no network.
 #[derive(Clone)]

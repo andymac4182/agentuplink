@@ -1,6 +1,6 @@
 //! Implementation gate 4 of `docs/filesystem-api.md` over the real cluster:
-//! a consumer HTTPS descriptor read and a real WSS 9P2000.L session through
-//! the owning relay's public route, the owner actor, the device data
+//! a consumer HTTPS descriptor read on the owner and a WSS 9P2000.L session
+//! through a different relay, private HTTP/3, the owner actor, the device data
 //! WebSocket and `tunnel-client`'s filesystem export, against six filesystem
 //! exports seeded side by side on one device.
 //!
@@ -19,7 +19,8 @@
 //! * The capability matrix: `list` without `read` and `read` without `list`,
 //!   each on its own export.
 //! * A pipelined `Tflush`, a fid-generation collision, a non-owner relay's
-//!   refusal, and every mutation refused with the host file unchanged.
+//!   authenticated owner-forwarded session, and every mutation refused with
+//!   the host file unchanged.
 //! * A **real** grant revision advanced in the catalog between discovery and
 //!   upgrade: the superseded revision is refused at both the descriptor and
 //!   the upgrade, and the current one is admitted.
@@ -74,7 +75,10 @@ const UNAUTHENTICATED: &str = "UNAUTHENTICATED";
 const EXPORT_NOT_FOUND: &str = "EXPORT_NOT_FOUND";
 /// The contract's `409` code.
 const CAPABILITIES_CHANGED: &str = "CAPABILITIES_CHANGED";
-/// The contract's `503` code for a relay that does not own the device.
+/// The contract's `503` code for a relay or owner path that cannot serve the
+/// device. The M4 proof normally records `101` for the non-owner route after
+/// it reaches the owning relay over the authenticated peer HTTP/3 stream.
+#[cfg(test)]
 const BACKEND_UNAVAILABLE: &str = "BACKEND_UNAVAILABLE";
 
 /// Denied by this export's grant, before the host was consulted.
@@ -179,6 +183,12 @@ pub struct FsRealPathEvidence {
     // (o) a relay that does not own the device.
     pub non_owner_upgrade_status: u16,
     pub non_owner_upgrade_code: String,
+    /// Owner-local coverage retained alongside the forwarded session. These
+    /// are deliberately separate from the remote evidence below: a successful
+    /// peer hop must not make the original owner-local contract vacuous.
+    pub owner_local_session_admitted: bool,
+    pub owner_local_read_matches: bool,
+    pub owner_local_read_messages: usize,
     // (g) the upgrade and the dialect.
     pub selected_subprotocol: String,
     pub negotiated_msize: u32,
@@ -268,6 +278,14 @@ pub struct FsRealPathEvidence {
     pub revoked_session_close_code: Option<u16>,
     /// 9P replies that arrived after the revocation.  Must be zero.
     pub revoked_session_replies_after: usize,
+    // (t) the consumer token expires while a remote session is idle.
+    pub consumer_expiry_closed: bool,
+    pub consumer_expiry_close_code: Option<u16>,
+    // (u) the two independent scope requirements fail closed before 101.
+    pub missing_global_scope_status: u16,
+    pub missing_global_scope_code: String,
+    pub missing_route_scope_status: u16,
+    pub missing_route_scope_code: String,
     // (s) task row M4-22: a live session held idle across its grant deadline.
     /// The owner's admission deadline for the session's stream when the hold
     /// began, on the owner's monotonic clock.
@@ -280,6 +298,10 @@ pub struct FsRealPathEvidence {
     pub grant_deadline_renewals: usize,
     /// Whether a request sent after the hold was answered on the same fid.
     pub grant_deadline_served_after: bool,
+    /// Highest signed record observed before the idle interval.
+    pub initial_membership_version: u64,
+    /// Lowest signed record observed across every relay after the hold.
+    pub refreshed_membership_version: u64,
 }
 
 /// Every rule gate 4 must satisfy.  Returns the first violated one, so a
@@ -289,10 +311,10 @@ pub struct FsRealPathEvidence {
 /// A `HarnessError::Process` naming the violated rule.
 #[allow(clippy::too_many_lines)]
 pub fn validate_fs_real_path_evidence(evidence: &FsRealPathEvidence) -> Result<()> {
-    let checks: [(&str, bool); 57] = [
+    let checks = [
         ("three relays", evidence.relay_count == 3),
         (
-            "the upgrade ran against the owning relay and the refusal against another",
+            "the upgrades ran against distinct owner and consumer relays",
             !evidence.owner_node.is_empty()
                 && !evidence.non_owner_node.is_empty()
                 && evidence.owner_node != evidence.non_owner_node,
@@ -375,9 +397,20 @@ pub fn validate_fs_real_path_evidence(evidence: &FsRealPathEvidence) -> Result<(
             evidence.missing_subprotocol_status == 426,
         ),
         (
-            "a relay that does not own the device refuses the session",
-            evidence.non_owner_upgrade_status == 503
-                && evidence.non_owner_upgrade_code == BACKEND_UNAVAILABLE,
+            "a non-owner relay forwards the authenticated session",
+            evidence.non_owner_upgrade_status == 101 && evidence.non_owner_upgrade_code.is_empty(),
+        ),
+        (
+            "the owner-local filesystem session was admitted",
+            evidence.owner_local_session_admitted,
+        ),
+        (
+            "the owner-local session read the complete file",
+            evidence.owner_local_read_matches,
+        ),
+        (
+            "the owner-local read crossed the message boundary",
+            evidence.owner_local_read_messages >= MIN_READ_MESSAGES,
         ),
         (
             "the server selected the 9P subprotocol",
@@ -519,12 +552,32 @@ pub fn validate_fs_real_path_evidence(evidence: &FsRealPathEvidence) -> Result<(
             evidence.revoked_session_replies_after == 0,
         ),
         (
+            "an expired consumer token ended the remote session",
+            evidence.consumer_expiry_closed
+                && evidence.consumer_expiry_close_code == Some(AUTHORIZATION_CLOSE),
+        ),
+        (
+            "a missing global scope is refused with a typed denial",
+            evidence.missing_global_scope_status == 403
+                && evidence.missing_global_scope_code == ACCESS_DENIED,
+        ),
+        (
+            "a missing route scope is refused with a typed denial",
+            evidence.missing_route_scope_status == 403
+                && evidence.missing_route_scope_code == ACCESS_DENIED,
+        ),
+        (
             "the idle session was held across its grant deadline on the owner's clock",
             evidence.grant_deadline_initial_ms.is_some() && evidence.grant_deadline_crossed,
         ),
         (
             "the filesystem stream's authorization was renewed during the hold",
             evidence.grant_deadline_renewals >= 1,
+        ),
+        (
+            "every relay observed newer signed membership during the idle interval",
+            evidence.initial_membership_version > 0
+                && evidence.refreshed_membership_version > evidence.initial_membership_version,
         ),
         (
             "the session kept serving after its original grant deadline",
@@ -686,10 +739,64 @@ fn build_fixtures(harness: &RunningHarness) -> Result<Vec<Fixture>> {
     Ok(fixtures)
 }
 
+// This fixture forwards opaque TCP to the existing device listeners. The
+// client still establishes its own authenticated WSS connections.
+pub(super) async fn split_fixture(cluster: &ProductionCluster) -> Result<crate::FanoutProxyHandle> {
+    let listener = |node: &str| {
+        cluster
+            .relay(node)?
+            .running
+            .as_ref()
+            .map(|r| r.device_addr)
+            .ok_or_else(|| HarnessError::Process("device listener unavailable".into()))
+    };
+    let a = listener("relay-a")?;
+    let b = listener("relay-b")?;
+    if a == b {
+        return Err(HarnessError::Process(
+            "expected distinct device listeners".into(),
+        ));
+    }
+    crate::FanoutProxy::bind(vec![a, b, b, b], crate::FanoutProxyConfig::default()).await
+}
+
+pub(super) fn check_split(routes: &crate::FanoutProxyDiagnostics, expected: u64) -> Result<()> {
+    let mut entries = routes
+        .open
+        .iter()
+        .chain(&routes.closed)
+        .copied()
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| entry.index);
+    let topology_ok = entries
+        .first()
+        .zip(entries.get(1))
+        .is_some_and(|(control, data)| {
+            control.target != data.target
+                && entries[1..].iter().all(|entry| entry.target == data.target)
+        });
+    if routes.accepted != expected
+        || entries.len() as u64 != expected
+        || routes.peak_open > 3
+        || !topology_ok
+    {
+        return Err(HarnessError::Process(format!(
+            "unexpected device topology: accepted={} peak={}",
+            routes.accepted, routes.peak_open
+        )));
+    }
+    eprintln!(
+        "Split 9P review: owner=relay-a data=relay-b consumer=relay-c accepted={} peak={}",
+        routes.accepted, routes.peak_open
+    );
+    Ok(())
+}
+
 async fn run(
     cluster: &mut ProductionCluster,
     harness: &RunningHarness,
 ) -> Result<FsRealPathEvidence> {
+    cluster.start_membership_resigning().await?;
     let mut evidence = FsRealPathEvidence {
         relay_count: cluster.relays.len(),
         ..FsRealPathEvidence::default()
@@ -706,21 +813,15 @@ async fn run(
         .ok_or_else(|| HarnessError::InvalidInput("the device has no primary service".into()))?;
     let fixtures = build_fixtures(harness)?;
 
-    // The device attaches directly to relay-a, which becomes the owner; gate 4
-    // admits a filesystem session only there.
-    let owner_relay = cluster.relay("relay-a")?;
-    let owner_device_addr = owner_relay
-        .running
-        .as_ref()
-        .map(|running| running.device_addr)
-        .ok_or_else(|| HarnessError::Process("relay-a is not running".into()))?;
+    // The device opens control to A and data to B. Consumer sessions arrive at C.
+    let fanout = split_fixture(cluster).await?;
     let profile_directory = tempfile::tempdir().map_err(HarnessError::Io)?;
     let mut device_profile = write_device_profile(
         profile_directory.path(),
         device.id,
         echo_service,
         "m4-fs-canary",
-        owner_device_addr,
+        fanout.local_addr(),
         &device.certificate.certificate_pem,
         &device.certificate.private_key_pem,
         &harness.pki.server_ca.certificate_pem,
@@ -788,8 +889,17 @@ async fn run(
         eprintln!("fs device status: {:?}", client.status_snapshot().phase);
         eprintln!("fs partial evidence: {evidence:?}");
     }
+    let routes = fanout.diagnostics();
     let stop = timeout(CLEANUP_TIMEOUT, client.stop()).await;
+    let stopped = fanout.shutdown().await;
     scenario?;
+    stopped?;
+    check_split(&routes, 2)?;
+    if cluster.membership_resign_failure().is_some() {
+        return Err(HarnessError::Process(
+            "M4 idle membership refresh failed".into(),
+        ));
+    }
     match stop {
         Ok(Ok(())) => Ok(evidence),
         Ok(Err(error)) => Err(HarnessError::Process(format!("device stop: {error}"))),
@@ -996,8 +1106,11 @@ async fn exercise(
         }
     }
 
-    // (o) The same upgrade at a relay that does not own the device.
-    match NinepClient::connect(
+    // (o) The same upgrade at a relay that does not own the device. The
+    // public admission still happens here; the bridge sends the bounded 9P
+    // messages through the existing authenticated peer HTTP/3 consumer route
+    // and the owner performs its normal grant/actor admission before 101.
+    let non_owner_client = match NinepClient::connect(
         &target(non_owner_addr, read_list.service_id),
         &ca,
         &token,
@@ -1006,17 +1119,35 @@ async fn exercise(
     .await
     {
         Ok(client) => {
-            client.close().await;
-            return Err(HarnessError::Process(
-                "a relay that does not own the device admitted a filesystem session".into(),
-            ));
+            evidence.non_owner_upgrade_status = 101;
+            evidence.non_owner_upgrade_code.clear();
+            client
         }
         Err(failure) => {
             let (status, body) = failure.into_status()?;
             evidence.non_owner_upgrade_status = status;
             evidence.non_owner_upgrade_code = error_code(&body.unwrap_or_default());
+            return Err(HarnessError::Process(format!(
+                "non-owner filesystem forwarding was refused with HTTP {status} ({})",
+                evidence.non_owner_upgrade_code
+            )));
         }
-    }
+    };
+
+    // Retain a substantive owner-local check before exercising the remote
+    // variants. A version/attach handshake alone would let the owner-local
+    // path disappear while the non-owner path still made the gate green.
+    let mut local = open_session(&target(owner_addr, read_list.service_id), &ca, &token).await?;
+    local.version(OFFERED_MSIZE).await?;
+    let local_root = local.attach(0).await?;
+    evidence.owner_local_session_admitted = local_root.kind == QidKind::Directory;
+    expect_walk(local.walk(0, 1, &["big.bin"]).await?, 1)?;
+    expect_open(local.lopen(1, O_RDONLY).await?)?;
+    let (local_bytes, local_messages) = read_whole(&mut local, 1, READ_COUNT).await?;
+    evidence.owner_local_read_messages = local_messages;
+    evidence.owner_local_read_matches = local_bytes.len() == READ_FILE_BYTES
+        && fnv1a(&local_bytes) == fnv1a(&synthetic_bytes(READ_FILE_BYTES));
+    local.close().await;
 
     // (h) Two forged `Tattach`es, each on its own fresh session.
     for (afid, uname, close_field, admitted_field) in [
@@ -1034,7 +1165,7 @@ async fn exercise(
         ),
     ] {
         let mut client =
-            open_session(&target(owner_addr, read_list.service_id), &ca, &token).await?;
+            open_session(&target(non_owner_addr, read_list.service_id), &ca, &token).await?;
         client.version(OFFERED_MSIZE).await?;
         // The reply, if any, is read as an event: a refusal here is a close
         // frame rather than an `Rlerror`, because a lifecycle violation is not
@@ -1065,7 +1196,7 @@ async fn exercise(
     }
 
     // (g) A real session on the read+list export.
-    let mut client = open_session(&target(owner_addr, read_list.service_id), &ca, &token).await?;
+    let mut client = non_owner_client;
     evidence.selected_subprotocol = client.selected_subprotocol().to_owned();
     let (msize, dialect) = client.version(OFFERED_MSIZE).await?;
     evidence.negotiated_msize = msize;
@@ -1116,12 +1247,29 @@ async fn exercise(
         before.len() == after.len() && fnv1a(&before) == fnv1a(&after);
 
     // (s) The same live session, held idle across its grant deadline.
+    evidence.initial_membership_version = membership_versions(cluster)?.1;
     grant_deadline_case(owner_relay, &mut client, root_fid, evidence).await?;
+    evidence.refreshed_membership_version = membership_versions(cluster)?.0;
     client.close().await;
+
+    // Consumer expiry and scope failures are exercised through the same
+    // non-owner ingress. They are independent of the grant-revision and
+    // revocation cases below, so each has its own fresh admission attempt.
+    let remote_target = target(non_owner_addr, read_list.service_id);
+    consumer_expiry_case(
+        harness,
+        &remote_target,
+        &ca,
+        device_id,
+        read_list.service_id,
+        evidence,
+    )
+    .await?;
+    scope_refusal_cases(harness, &remote_target, &ca, evidence).await?;
 
     // (k) `list` without `read`.
     list_only_case(
-        &target(owner_addr, fixture("list-only")?.service_id),
+        &target(non_owner_addr, fixture("list-only")?.service_id),
         &ca,
         &token,
         evidence,
@@ -1130,7 +1278,7 @@ async fn exercise(
 
     // (l) `read` without `list`.
     read_only_case(
-        &target(owner_addr, fixture("read-only")?.service_id),
+        &target(non_owner_addr, fixture("read-only")?.service_id),
         &ca,
         &token,
         evidence,
@@ -1159,7 +1307,7 @@ async fn exercise(
             .fs_service("read-list")
             .ok_or_else(|| HarnessError::InvalidInput("the read-list export is missing".into()))?
             .operations,
-        owner_addr,
+        non_owner_addr,
         &ca,
         &token,
         evidence,
@@ -1177,7 +1325,7 @@ async fn exercise(
             device_id,
             service_id: revocable.service_id,
         },
-        &target(owner_addr, revocable.service_id),
+        &target(non_owner_addr, revocable.service_id),
         &ca,
         &token,
         evidence,
@@ -1186,14 +1334,29 @@ async fn exercise(
     Ok(())
 }
 
-/// How long case (s) holds its session idle.
-///
-/// The connector's grant window is at most five seconds (docs/cluster.md;
-/// `limits.grant_timeout_ms` is refused above 5,000), so this is more than two
-/// whole windows: a stream that could not refresh would have expired inside
-/// it at least once, and the owner's clock is required to pass the first
-/// deadline rather than trusted to.
-const GRANT_DEADLINE_HOLD: Duration = Duration::from_secs(12);
+/// Bounds across every node's view. The minimum after the hold must exceed
+/// the maximum from before it, so no node can retain a stale view.
+fn membership_versions(cluster: &ProductionCluster) -> Result<(u64, u64)> {
+    let mut versions = (u64::MAX, 0);
+    for relay in &cluster.relays {
+        let snapshot = relay.membership.snapshot();
+        if snapshot.memberships.len() != cluster.relays.len() {
+            return Err(HarnessError::Process(
+                "M4 incomplete signed membership".into(),
+            ));
+        }
+        for record in &snapshot.memberships {
+            versions.0 = versions.0.min(record.record_version);
+            versions.1 = versions.1.max(record.record_version);
+        }
+    }
+    Ok(versions)
+}
+
+/// Hold one open fid past the 60-second signed membership lifetime and
+/// multiple five-second authorization windows. The fixture re-signs the
+/// same keys every 15 seconds, preserving the production trust limits.
+const GRANT_DEADLINE_HOLD: Duration = Duration::from_secs(70);
 
 /// The owner's admission deadline for the one live, admitted stream of this
 /// run's session, if exactly one exists.
@@ -1287,7 +1450,7 @@ async fn revision_change_case(
     cluster: &ProductionCluster,
     grant: &Grant,
     operations: &[&str],
-    owner_addr: std::net::SocketAddr,
+    ingress_addr: std::net::SocketAddr,
     ca: &[u8],
     token: &str,
     evidence: &mut FsRealPathEvidence,
@@ -1297,7 +1460,7 @@ async fn revision_change_case(
         grant.device_id, grant.service_id
     );
     // What a consumer that discovered the export a moment ago would hold.
-    let (status, _, body) = http_get(owner_addr, ca, "GET", &path, Some(token), &[]).await?;
+    let (status, _, body) = http_get(ingress_addr, ca, "GET", &path, Some(token), &[]).await?;
     if status != 200 {
         return Err(HarnessError::Process(format!(
             "the descriptor before the revision change answered {status}"
@@ -1337,7 +1500,7 @@ async fn revision_change_case(
     // bounded deadline rather than sleeping for the ceiling and assuming.
     let deadline = Instant::now() + AUTHORIZATION_WAIT;
     let current = loop {
-        let (status, _, body) = http_get(owner_addr, ca, "GET", &path, Some(token), &[]).await?;
+        let (status, _, body) = http_get(ingress_addr, ca, "GET", &path, Some(token), &[]).await?;
         let revision = grant_revision(&body);
         if status == 200 && !revision.is_empty() && revision != cached {
             evidence.revised_descriptor_status = status;
@@ -1353,7 +1516,7 @@ async fn revision_change_case(
     evidence.revised_revision_differs = current != cached;
     // The cached revision at the descriptor.
     let (status, _, body) = http_get(
-        owner_addr,
+        ingress_addr,
         ca,
         "GET",
         &path,
@@ -1365,7 +1528,7 @@ async fn revision_change_case(
     evidence.superseded_descriptor_code = error_code(&body);
 
     let target = Target {
-        consumer_addr: owner_addr,
+        consumer_addr: ingress_addr,
         device_id: grant.device_id,
         service: grant.service_id.to_string(),
     };
@@ -1887,6 +2050,103 @@ async fn read_only_case(
     Ok(())
 }
 
+/// A valid grant does not outlive the consumer credential that admitted it.
+/// The session is idle after attach, so the only expected terminal event is
+/// the typed authorization close; no request is sent to manufacture a reply.
+async fn consumer_expiry_case(
+    harness: &RunningHarness,
+    target: &Target,
+    ca: &[u8],
+    device_id: Uuid,
+    service_id: Uuid,
+    evidence: &mut FsRealPathEvidence,
+) -> Result<()> {
+    let token = harness.oidc.issue_with(
+        &harness.topology.consumers_a[0].name,
+        OidcTokenOptions {
+            scope: Some("echo:invoke fs:connect".to_owned()),
+            expires_in: Duration::from_secs(5),
+            ..OidcTokenOptions::default()
+        },
+    )?;
+    let mut client = match NinepClient::connect(target, ca, &token, Some(SUBPROTOCOL)).await {
+        Ok(client) => client,
+        Err(failure) => {
+            let (status, body) = failure.into_status()?;
+            return Err(HarnessError::Http(format!(
+                "consumer-expiry upgrade was refused with HTTP {status} ({}) for device {device_id} service {service_id}",
+                error_code(&body.unwrap_or_default())
+            )));
+        }
+    };
+    client.version(OFFERED_MSIZE).await?;
+    client.attach(0).await?;
+    match timeout(Duration::from_secs(12), client.recv_event()).await {
+        Ok(Ok(Event::Close(code))) => {
+            evidence.consumer_expiry_closed = true;
+            evidence.consumer_expiry_close_code = code;
+        }
+        Ok(Ok(Event::Ended)) => evidence.consumer_expiry_closed = true,
+        Ok(Ok(Event::Frame(_))) => {
+            return Err(HarnessError::Process(
+                "consumer-expiry session produced a reply without a request".into(),
+            ));
+        }
+        Ok(Err(error)) => {
+            return Err(HarnessError::Http(format!(
+                "consumer-expiry session failed before its typed close: {error}"
+            )));
+        }
+        Err(_) => {}
+    }
+    Ok(())
+}
+
+/// Scope checks are separate from grant checks. Each token is otherwise valid
+/// and reaches the non-owner ingress, but one required scope is absent; the
+/// gate records the structured HTTP refusal before any 9P byte is accepted.
+async fn scope_refusal_cases(
+    harness: &RunningHarness,
+    target: &Target,
+    ca: &[u8],
+    evidence: &mut FsRealPathEvidence,
+) -> Result<()> {
+    for (scope, status, code) in [
+        (
+            "fs:connect",
+            &mut evidence.missing_global_scope_status,
+            &mut evidence.missing_global_scope_code,
+        ),
+        (
+            "echo:invoke",
+            &mut evidence.missing_route_scope_status,
+            &mut evidence.missing_route_scope_code,
+        ),
+    ] {
+        let token = harness.oidc.issue_with(
+            &harness.topology.consumers_a[0].name,
+            OidcTokenOptions {
+                scope: Some(scope.to_owned()),
+                ..OidcTokenOptions::default()
+            },
+        )?;
+        match NinepClient::connect(target, ca, &token, Some(SUBPROTOCOL)).await {
+            Ok(client) => {
+                client.close().await;
+                return Err(HarnessError::Process(format!(
+                    "scope-refusal token `{scope}` was admitted"
+                )));
+            }
+            Err(failure) => {
+                let (observed_status, body) = failure.into_status()?;
+                *status = observed_status;
+                *code = error_code(&body.unwrap_or_default());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1921,8 +2181,11 @@ mod tests {
             stale_revision_status: 409,
             stale_revision_code: CAPABILITIES_CHANGED.into(),
             missing_subprotocol_status: 426,
-            non_owner_upgrade_status: 503,
-            non_owner_upgrade_code: BACKEND_UNAVAILABLE.into(),
+            non_owner_upgrade_status: 101,
+            non_owner_upgrade_code: String::new(),
+            owner_local_session_admitted: true,
+            owner_local_read_matches: true,
+            owner_local_read_messages: MIN_READ_MESSAGES,
             selected_subprotocol: SUBPROTOCOL.into(),
             negotiated_msize: OFFERED_MSIZE,
             negotiated_dialect: DIALECT.into(),
@@ -1969,10 +2232,18 @@ mod tests {
             revoked_session_closed: true,
             revoked_session_close_code: Some(AUTHORIZATION_CLOSE),
             revoked_session_replies_after: 0,
+            consumer_expiry_closed: true,
+            consumer_expiry_close_code: Some(AUTHORIZATION_CLOSE),
+            missing_global_scope_status: 403,
+            missing_global_scope_code: ACCESS_DENIED.into(),
+            missing_route_scope_status: 403,
+            missing_route_scope_code: ACCESS_DENIED.into(),
             grant_deadline_initial_ms: Some(5_000),
             grant_deadline_crossed: true,
             grant_deadline_renewals: 2,
             grant_deadline_served_after: true,
+            initial_membership_version: 1,
+            refreshed_membership_version: 2,
         }
     }
 
@@ -2035,7 +2306,14 @@ mod tests {
                 e.missing_subprotocol_status = 101;
             }),
             ("non-owner upgrade", |e| {
-                e.non_owner_upgrade_status = 101;
+                e.non_owner_upgrade_status = 503;
+            }),
+            ("owner-local session", |e| {
+                e.owner_local_session_admitted = false;
+            }),
+            ("owner-local read", |e| e.owner_local_read_matches = false),
+            ("owner-local read messages", |e| {
+                e.owner_local_read_messages = MIN_READ_MESSAGES - 1;
             }),
             ("selected subprotocol", |e| {
                 e.selected_subprotocol = String::new();
@@ -2121,6 +2399,30 @@ mod tests {
             }),
             ("a reply arrived after the revocation", |e| {
                 e.revoked_session_replies_after = 1;
+            }),
+            ("consumer expiry stayed open", |e| {
+                e.consumer_expiry_closed = false
+            }),
+            ("consumer expiry close code", |e| {
+                e.consumer_expiry_close_code = Some(PROTOCOL_VIOLATION_CLOSE);
+            }),
+            ("missing global scope status", |e| {
+                e.missing_global_scope_status = 200;
+            }),
+            ("missing global scope code", |e| {
+                e.missing_global_scope_code = UNAUTHENTICATED.into();
+            }),
+            ("missing route scope status", |e| {
+                e.missing_route_scope_status = 200;
+            }),
+            ("missing route scope code", |e| {
+                e.missing_route_scope_code = UNAUTHENTICATED.into();
+            }),
+            ("no initial membership version", |e| {
+                e.initial_membership_version = 0;
+            }),
+            ("a peer retained the initial signed version", |e| {
+                e.refreshed_membership_version = e.initial_membership_version;
             }),
             ("no admission deadline was observed before the hold", |e| {
                 e.grant_deadline_initial_ms = None;

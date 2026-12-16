@@ -3,10 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-pub type TenantId = Uuid;
-pub type UserId = Uuid;
-pub type DeviceId = Uuid;
-pub type ServiceId = Uuid;
+pub use tunnel_authority_core::{DeviceId, ServiceId, TenantId, UserId};
+
 pub type CredentialId = Uuid;
 pub type GrantRevision = u64;
 
@@ -25,14 +23,7 @@ pub const MAX_ATTACHMENT_TICKETS_PER_DEVICE: usize = 64;
 
 pub type AttachmentPurpose = String;
 
-/// Identity produced only after a consumer credential has passed issuer,
-/// subject, audience, lifetime, and scope validation and has been mapped to a
-/// durable membership.  There is intentionally no tenant claim here.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthenticatedConsumer {
-    pub tenant_id: TenantId,
-    pub principal_id: UserId,
-}
+pub use tunnel_authority_core::AuthenticatedConsumer;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalIdentity {
@@ -218,18 +209,7 @@ pub struct DeviceSummary {
     pub grant_revision: GrantRevision,
 }
 
-/// The full fencing identity of a live device owner.  A partial token cannot
-/// renew or release a lease.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OwnerToken {
-    pub deployment_incarnation: String,
-    pub tenant_id: TenantId,
-    pub device_id: DeviceId,
-    pub node_id: String,
-    pub boot_id: String,
-    pub session_id: String,
-    pub epoch: u64,
-}
+pub use tunnel_authority_core::OwnerToken;
 
 /// One relay process's liveness beacon identity (task row E1-14).
 ///

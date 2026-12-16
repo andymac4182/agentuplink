@@ -5,12 +5,12 @@
 //! buffers, or adapter state. Every record is tenant-qualified in the
 //! authoritative Redis namespace.
 
-pub mod clock;
+pub use tunnel_authority_core::clock;
 mod cluster;
 mod error;
 mod memory;
 mod oidc;
-pub mod recovery;
+pub use tunnel_authority_core::recovery;
 mod redis;
 mod types;
 

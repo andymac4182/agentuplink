@@ -151,7 +151,7 @@ fn hold_bound_is_derived_from_the_handshake_budget_and_the_waiting_deadlines() {
         StdDuration::from_secs(1)
     );
     let fs_budget =
-        StdDuration::from_secs(tunnel_fs_provider::default_limits().request_timeout_seconds());
+        StdDuration::from_secs(tunnel_fs_core::default_limits().request_timeout_seconds());
     assert!(freeze_hold::hold_bound(10_000, &[operation, fs_budget]) <= fs_budget / 2);
     assert_eq!(freeze_hold::per_device_cap(64), MAX_HELD_PER_DEVICE);
     assert_eq!(freeze_hold::per_device_cap(3), 3);

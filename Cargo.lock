@@ -3229,7 +3229,6 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
- "tunnel-http-bridge",
  "tunnel-http-forward",
  "tunnel-protocol",
 ]
@@ -3299,10 +3298,23 @@ dependencies = [
  "toml",
  "tunnel-catalog",
  "tunnel-cluster",
+ "tunnel-identity",
  "tunnel-relay",
- "tunnel-transport",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "tunnel-authority-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
 ]
 
 [[package]]
@@ -3320,6 +3332,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tunnel-authority-core",
  "uuid",
 ]
 
@@ -3346,6 +3359,7 @@ dependencies = [
  "tunnel-acp-export",
  "tunnel-core",
  "tunnel-cua",
+ "tunnel-cua-device",
  "tunnel-cua-export",
  "tunnel-cua-fixture",
  "tunnel-deadman",
@@ -3355,6 +3369,7 @@ dependencies = [
  "tunnel-fs-provider",
  "tunnel-http-bridge",
  "tunnel-http-forward",
+ "tunnel-identity",
  "tunnel-mcp-export",
  "tunnel-protocol",
  "tunnel-transport",
@@ -3375,9 +3390,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tokio",
- "tokio-util",
- "tunnel-catalog",
+ "tunnel-authority-core",
  "uuid",
 ]
 
@@ -3396,8 +3409,17 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
- "tunnel-http-bridge",
  "tunnel-http-forward",
+]
+
+[[package]]
+name = "tunnel-cua-device"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "tunnel-cua",
+ "tunnel-cua-export",
 ]
 
 [[package]]
@@ -3421,6 +3443,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tunnel-cua",
+ "tunnel-cua-device",
  "tunnel-cua-export",
  "tunnel-deadman",
 ]
@@ -3480,13 +3503,24 @@ name = "tunnel-http-forward"
 version = "0.1.0"
 
 [[package]]
+name = "tunnel-identity"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "sha2 0.10.9",
+ "thiserror",
+ "x509-parser",
+]
+
+[[package]]
 name = "tunnel-mcp"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "http",
  "serde_json",
- "tunnel-http-bridge",
  "tunnel-http-forward",
 ]
 
@@ -3589,7 +3623,6 @@ dependencies = [
  "tunnel-cua",
  "tunnel-fs-core",
  "tunnel-fs-ninep",
- "tunnel-fs-provider",
  "tunnel-http-bridge",
  "tunnel-http-forward",
  "tunnel-mcp",
@@ -3672,15 +3705,13 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-pki-types",
- "rustls-webpki",
- "sha2 0.10.9",
  "socket2",
  "thiserror",
  "tokio",
  "tokio-rustls",
  "tokio-util",
  "tracing",
- "x509-parser",
+ "tunnel-identity",
 ]
 
 [[package]]

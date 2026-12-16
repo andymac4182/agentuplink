@@ -89,14 +89,17 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-pub mod client;
+/// Compatibility module for the former fixture client API. Production callers
+/// should depend on `tunnel-cua-device`; keeping this path preserves the Lane A
+/// fixture tests and existing downstream imports without duplicating state.
+pub mod client {
+    pub use tunnel_cua_device::client::*;
+}
 pub mod process;
-mod registries;
 
-/// The backend's `/cmd` path, as the pin records it.
-pub const CMD_PATH: &str = "/cmd";
-/// The backend's command-listing path.
-pub const COMMANDS_PATH: &str = "/commands";
+/// Re-export the pinned backend paths from the reusable device crate so the
+/// fixture and production dispatcher cannot drift.
+pub use tunnel_cua_device::{CMD_PATH, COMMANDS_PATH};
 
 /// The media type the released `/cmd` handler passes to `StreamingResponse`.
 /// Not `text/event-stream` and not `application/json`.

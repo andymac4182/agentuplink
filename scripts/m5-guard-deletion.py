@@ -5,7 +5,8 @@ and restore it.
 This is the red-then-green evidence behind M5 chunks 2 and 3. Two suites live
 here:
 
-* `m5c2` — `crates/tunnel-cua` and `crates/tunnel-cua-fixture`: the
+* `m5c2` — `crates/tunnel-cua`, `crates/tunnel-cua-device` and
+  `crates/tunnel-cua-fixture`: the
   loopback endpoint check, the read-only operation allowlist, the strict
   request scanner, the pre-dispatch validation ordering, the backend outcome
   classification (the 200-with-`success:false` trap, the absent-`success`
@@ -123,6 +124,7 @@ from guard_outcomes import unusable as unusable_outcomes  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 CRATE = REPO / "crates" / "tunnel-cua"
+DEVICE = REPO / "crates" / "tunnel-cua-device"
 FIXTURE = REPO / "crates" / "tunnel-cua-fixture"
 
 ENDPOINT = CRATE / "src" / "endpoint.rs"
@@ -137,11 +139,11 @@ LEASE = CRATE / "src" / "lease.rs"
 CAPTURE = CRATE / "src" / "capture.rs"
 FIXTURE_LIB = FIXTURE / "src" / "lib.rs"
 FIXTURE_PROCESS = FIXTURE / "src" / "process.rs"
-CLIENT = FIXTURE / "src" / "client.rs"
+CLIENT = DEVICE / "src" / "client.rs"
 # The task that owns the device's registries (leases and capture identities)
 # since the lock-removal refactor (56c5e6a6); the lease and capture guards
 # that `client.rs` used to apply under its own lock are applied here.
-REGISTRIES = FIXTURE / "src" / "registries.rs"
+REGISTRIES = DEVICE / "src" / "registries.rs"
 
 # Chunk 4.
 EXPORT = REPO / "crates" / "tunnel-cua-export"
@@ -165,6 +167,8 @@ CARGO_TEST = [
     "test",
     "-p",
     "tunnel-cua",
+    "-p",
+    "tunnel-cua-device",
     "-p",
     "tunnel-cua-fixture",
     "--locked",
@@ -1157,6 +1161,8 @@ C4_CARGO_TEST = [
     "-p",
     "tunnel-cua",
     "-p",
+    "tunnel-cua-device",
+    "-p",
     "tunnel-cua-export",
     "-p",
     "tunnel-cua-fixture",
@@ -1172,6 +1178,8 @@ C7_CARGO_TEST = [
     "test",
     "-p",
     "tunnel-cua",
+    "-p",
+    "tunnel-cua-device",
     "-p",
     "tunnel-http-forward",
     "-p",
@@ -2324,25 +2332,25 @@ class Suite:
 
 
 SUITES: list[Suite] = [
-    Suite("m5c2", [CRATE, FIXTURE], CARGO_TEST, CASES),
-    Suite("m5c3", [CRATE, FIXTURE], CARGO_TEST, CASES_C3),
+    Suite("m5c2", [CRATE, DEVICE, FIXTURE], CARGO_TEST, CASES),
+    Suite("m5c3", [CRATE, DEVICE, FIXTURE], CARGO_TEST, CASES_C3),
     Suite(
         "m5c4",
-        [CRATE, EXPORT, FIXTURE, DEADMAN],
+        [CRATE, DEVICE, EXPORT, FIXTURE, DEADMAN],
         C4_CARGO_TEST,
         CASES_C4,
         build=C4_BUILD,
     ),
     Suite(
         "m5c5",
-        [CRATE, EXPORT, FIXTURE],
+        [CRATE, DEVICE, EXPORT, FIXTURE],
         C4_CARGO_TEST,
         CASES_C5,
         build=C4_BUILD,
     ),
     Suite(
         "m5c6",
-        [CRATE, EXPORT, FIXTURE],
+        [CRATE, DEVICE, EXPORT, FIXTURE],
         C4_CARGO_TEST,
         CASES_C6,
         build=C4_BUILD,
@@ -2353,7 +2361,7 @@ SUITES: list[Suite] = [
     # `tunnel-http-forward` would report `still green` for both table cases.
     Suite(
         "m5c7",
-        [CRATE, FORWARD, FIXTURE],
+        [CRATE, DEVICE, FORWARD, FIXTURE],
         C7_CARGO_TEST,
         CASES_C7,
         build=C4_BUILD,
@@ -2363,7 +2371,7 @@ SUITES: list[Suite] = [
     # `tunnel-cua-fixture`, which `C4_CARGO_TEST` runs.
     Suite(
         "m5c8",
-        [CRATE, EXPORT, FIXTURE, DEADMAN],
+        [CRATE, DEVICE, EXPORT, FIXTURE, DEADMAN],
         C4_CARGO_TEST,
         CASES_C8,
         build=C4_BUILD,
@@ -2373,7 +2381,7 @@ SUITES: list[Suite] = [
     # symmetry with `m5c8`; no case here mutates it.
     Suite(
         "m5c9",
-        [CRATE, EXPORT, FIXTURE],
+        [CRATE, DEVICE, EXPORT, FIXTURE],
         C4_CARGO_TEST,
         CASES_C9,
         build=C4_BUILD,
@@ -2382,7 +2390,7 @@ SUITES: list[Suite] = [
     # fixture's device-side facade.
     Suite(
         "m5c20",
-        [CRATE, EXPORT, FIXTURE],
+        [CRATE, DEVICE, EXPORT, FIXTURE],
         C4_CARGO_TEST,
         CASES_C20,
         build=C4_BUILD,
@@ -2397,7 +2405,7 @@ SUITES: list[Suite] = [
     # The Lane B export, tested with `--features cua`.
     Suite(
         "m5c20-client",
-        [CLIENT_CRATE, CRATE, FIXTURE],
+        [CLIENT_CRATE, CRATE, DEVICE, FIXTURE],
         CLIENT_CUA_CARGO_TEST,
         CASES_C20_CLIENT,
     ),

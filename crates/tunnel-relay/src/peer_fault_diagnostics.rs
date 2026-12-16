@@ -470,7 +470,7 @@ pub struct PeerFaultEventSnapshot {
 /// A stamp carries a sequence number and a monotonic millisecond reading and
 /// nothing else: no request, route, body, status or peer identity.  It is
 /// drawn from the *same* counter and the same process origin that
-/// [`PeerFaultDiagnostics::record`] uses for a fault tuple, so a stamp and a
+/// `PeerFaultDiagnostics::record` uses for a fault tuple, so a stamp and a
 /// tuple can be totally ordered against each other.  This is what makes the
 /// EC-061 ordering clause observable from outside: the relay stamps the
 /// unregister of the owner state a fault tuple refers to, and

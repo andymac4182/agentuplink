@@ -1,0 +1,20 @@
+[package]
+name = "tunnel-authority-core"
+description = "Owner and authenticated consumer values, cluster clock bounds and signed recovery approvals"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22.1"
+chrono = { version = "0.4.45", features = ["clock", "serde"] }
+ring = "0.17.14"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.145"
+sha2 = "0.10.9"
+uuid = { version = "1.24.0", features = ["serde"] }
+
+[lints]
+workspace = true

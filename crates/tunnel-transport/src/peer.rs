@@ -4530,7 +4530,7 @@ struct PeerServerConnectionDiagnostics {
 /// registered.
 ///
 /// Each cell is written only by the connection task that holds its
-/// [`DiagnosticsSlot`], so every cell has one writer at a time and
+/// `DiagnosticsSlot`, so every cell has one writer at a time and
 /// [`Self::snapshot`] samples them without waiting.
 pub struct PeerServerDiagnostics {
     next_connection_id: AtomicUsize,

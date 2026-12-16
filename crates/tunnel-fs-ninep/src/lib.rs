@@ -96,3 +96,5 @@ pub use session::{Accepted, FidState, OpenMode, Phase, RequestPaths, Session};
 pub use wire::{
     HEADER_LEN, MAX_WALK_NAMES, NOFID, NONUNAME, NOTAG, QID_LEN, Qid, QidKind, Reader, Writer,
 };
+
+pub mod record;

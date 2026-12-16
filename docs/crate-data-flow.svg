@@ -1,0 +1,251 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1160" height="1320" viewBox="0 0 1160 1320" role="img" aria-labelledby="title description">
+  <title id="title">Agent Uplink — how a service call reaches a device</title>
+  <desc id="description">Blue arrows follow requests down to one local export. Orange arrows carry replies back up.
+    HTTP and filesystem sessions can cross a private HTTP/3 link to the owning relay.
+    The owner admits the device stream. The device initiates separate control and data WebSockets.
+    An ingress holding either device socket can forward it to the owner over HTTP/3. Redis stores
+    grants, leases and signed relay membership. The bottom strip shows the shared Rust libraries.</desc>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --page:#f5f6f5; --face:#fff; --text:#202522; --sub:#46534d; --rule:#cbd4ce;
+      --req:#1369ad; --res:#b4510e; --check:#52665c; --soft:#e4f0fb;
+      --pale:#e6f1ec; --strong:#22593f; --bar:#c3362b;
+    }
+    @media (prefers-color-scheme:dark) {
+      :root {
+        --page:#141b18; --face:#1e2824; --text:#f2f6f4; --sub:#c0cfc8; --rule:#43554c;
+        --req:#83c3ff; --res:#ffa66d; --check:#aec5b9; --soft:#1c3348;
+        --pale:#1a382e; --strong:#a0dec1; --bar:#c3362b;
+      }
+    }
+    text { font: 17px -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif; fill:var(--text) }
+    .title { font-size:32px; font-weight:680; letter-spacing:-.8px }
+    .brand { font-size:17px; font-weight:650 }
+    .label { font-weight:650; font-size:20px; letter-spacing:-.25px }
+    .section { fill:var(--strong); font-size:14px; letter-spacing:1.4px; font-weight:700 }
+    .hint { font-size:16px; fill:var(--sub) }
+    .tiny { font-size:15px; fill:var(--sub) }
+    .crate { font: 16px ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace; fill:var(--text) }
+    .hero { font-weight:650; font-size:20px }
+    .surface { fill:var(--face); stroke:var(--rule); stroke-width:1.3 }
+    .rule { stroke:var(--rule); stroke-width:1.25; fill:none }
+    .icon { stroke:var(--sub); fill:none; stroke-width:1.9; stroke-linejoin:round; stroke-linecap:round }
+    .req,.res,.aux,.ctl { fill:none; stroke-linecap:round; stroke-linejoin:round }
+    .req { stroke:var(--req); stroke-width:2.5; marker-end:url(#down) }
+    .res { stroke:var(--res); stroke-width:2.5; marker-end:url(#up) }
+    .aux,.ctl { stroke:var(--check); stroke-width:2; stroke-dasharray:5 6 }
+    .ctl { marker-start:url(#side); marker-end:url(#side) }
+    .station { fill:var(--text); font-size:17px; font-weight:620 }
+    .new { fill:var(--strong); font-weight:650 }
+  </style>
+  <defs>
+    <marker id="down" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M2 1l8 5-8 5" fill="none" stroke="var(--req)" stroke-width="2.5" stroke-linejoin="round"/>
+    </marker>
+    <marker id="up" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M2 1l8 5-8 5" fill="none" stroke="var(--res)" stroke-width="2.5" stroke-linejoin="round"/>
+    </marker>
+    <marker id="side" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M2 1l8 5-8 5" fill="none" stroke="var(--check)" stroke-width="2" stroke-linejoin="round"/>
+    </marker>
+    <g id="pair"><path class="req" d="M0 0v46"/><path class="res" d="M18 46V0"/></g>
+    <g id="server" class="icon">
+      <rect x="0" y="0" width="40" height="14" rx="3"/><rect x="0" y="19" width="40" height="14" rx="3"/>
+      <path d="M6 7h12M6 26h12"/><path d="M32 7h1M32 26h1" stroke="var(--req)" stroke-width="4"/>
+    </g>
+    <g id="terminal" class="icon">
+      <rect x="0" y="0" width="40" height="32" rx="4"/>
+      <path d="M0 8h40M6 4h1m4 0h1"/><path d="M9 15l5 5-5 5m10 0h10" stroke="var(--req)"/>
+    </g>
+    <g id="folder" class="icon">
+      <path d="M1 12V4a3 3 0 0 1 3-3h10l6 6h16a3 3 0 0 1 3 3v2M1 12h39v18q0 3-3 3H4q-3 0-3-3Z"/>
+      <path d="M8 20h20M8 25h13" stroke="var(--req)"/>
+    </g>
+    <g id="catalog" class="icon">
+      <ellipse cx="20" cy="7" rx="19" ry="6"/>
+      <path d="M1 7v23c0 8 38 8 38 0V7M1 18c0 8 38 8 38 0"/>
+      <path d="M9 16l3 1m-3 10 3 1" stroke="var(--req)"/>
+    </g>
+    <g id="shield" class="icon">
+      <path d="M19 1q7 5 16 6v9q0 13-16 21Q3 29 3 16V7Q12 6 19 1Z"/>
+      <path d="M12 18l5 5 10-11" stroke="var(--strong)" stroke-width="2.5"/>
+    </g>
+    <g id="laptop" class="icon">
+      <rect x="3" y="0" width="38" height="27" rx="3"/>
+      <path d="M3 27l-4 6h46l-4-6M18 30h8"/>
+      <path d="M10 11h22l-4-4m5 10H11l4 4" stroke="var(--req)"/>
+    </g>
+  </defs>
+  <rect width="1160" height="1320" fill="var(--page)"/>
+
+  <!-- The arrows depict traffic. Libraries in the same box run at the same endpoint. -->
+  <g id="header">
+    <rect x="32" y="24" width="25" height="25" rx="6" fill="var(--bar)"/>
+    <path d="M40 41l9-9m-7 0h7v7" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    <text x="67" y="43" class="brand">Agent Uplink</text>
+    <text x="197" y="43" class="tiny">Service routing</text>
+    <text x="31" y="85" class="title">How a service call reaches a device</text>
+    <path class="req" d="M705 55v25"/><text x="722" y="74" class="hint">Request</text>
+    <path class="res" d="M824 80V55"/><text x="841" y="74" class="hint">Reply</text>
+    <path class="aux" d="M919 68h35"/><text x="967" y="74" class="hint">Control and trust</text>
+  </g>
+
+  <g id="consumers">
+    <rect class="surface" x="32" y="115" width="356" height="84" rx="10"/>
+    <use xlink:href="#terminal" x="53" y="141"/>
+    <text x="111" y="150" class="label">HTTP consumer</text>
+    <text x="111" y="176" class="hint">MCP, ACP or computer use</text>
+    <rect class="surface" x="408" y="115" width="356" height="84" rx="10"/>
+    <use xlink:href="#folder" x="429" y="140"/>
+    <text x="487" y="150" class="label">Filesystem consumer</text>
+    <text x="487" y="176" class="crate">packages/client</text>
+    <use xlink:href="#pair" x="61" y="208"/>
+    <text x="98" y="228" class="station">HTTPS</text>
+    <text x="98" y="249" class="tiny">ACP and computer use require HTTP/2</text>
+    <use xlink:href="#pair" x="437" y="208"/>
+    <text x="474" y="228" class="station">9P over WebSocket</text>
+    <text x="474" y="249" class="tiny">After HTTPS descriptor lookup</text>
+  </g>
+
+  <g id="gateways">
+    <rect class="surface" x="32" y="263" width="356" height="148" rx="10"/>
+    <text x="52" y="295" class="label">HTTP ingress</text>
+    <text x="365" y="295" class="crate" text-anchor="end">tunnel-relay</text>
+    <path class="rule" d="M52 310h316"/>
+    <text x="52" y="338" class="crate">tunnel-http-bridge</text>
+    <text x="52" y="363" class="crate">tunnel-http-forward</text>
+    <text x="52" y="391" class="hint">Validate and encode HTTP records</text>
+    <rect class="surface" x="408" y="263" width="356" height="148" rx="10"/>
+    <text x="428" y="295" class="label">9P endpoint</text>
+    <text x="741" y="295" class="crate" text-anchor="end">tunnel-relay</text>
+    <path class="rule" d="M428 310h316"/>
+    <text x="428" y="338" class="crate">tunnel-fs-ninep</text>
+    <text x="428" y="363" class="crate">tunnel-fs-ninep::record</text>
+    <text x="428" y="391" class="hint">One 9P message per WebSocket message</text>
+    <use xlink:href="#pair" x="61" y="423"/>
+    <text x="98" y="441" class="station">Local or one private HTTP/3 hop</text>
+    <text x="98" y="464" class="tiny">The ingress sends directly to the owner</text>
+    <use xlink:href="#pair" x="437" y="423"/>
+    <text x="474" y="441" class="station">Local or one private HTTP/3 hop</text>
+    <text x="474" y="464" class="tiny">Owner confirms 9P/1 before upgrade</text>
+  </g>
+
+  <g id="owner">
+    <rect x="32" y="481" width="732" height="106" rx="10" fill="var(--soft)" stroke="var(--req)"/>
+    <use xlink:href="#server" x="57" y="516"/>
+    <text x="119" y="517" class="label">Session owner</text>
+    <text x="286" y="517" class="crate hero">tunnel-relay</text>
+    <text x="119" y="545">Checks the grant and lease, opens one logical stream,</text>
+    <text x="119" y="568">then manages sequence numbers, credit and replay.</text>
+    <path class="ctl" d="M775 534h20"/>
+  </g>
+
+  <g id="trust">
+    <rect x="806" y="115" width="322" height="472" rx="10" fill="var(--pale)" stroke="var(--rule)"/>
+    <text x="828" y="144" class="section">INGRESS AND OWNER CHECKS</text>
+    <use xlink:href="#shield" x="828" y="169"/>
+    <text x="880" y="182" class="crate">tunnel-authority</text>
+    <text x="880" y="205" class="hint">Signs relay membership</text>
+    <path class="aux" d="M847 216v33" marker-end="url(#side)"/>
+    <text x="880" y="241" class="tiny">Publishes signed records</text>
+    <use xlink:href="#catalog" x="827" y="261"/>
+    <text x="880" y="277" class="label">Redis</text>
+    <text x="880" y="300" class="crate">tunnel-catalog</text>
+    <text x="828" y="334" class="hint">Tenant grants, owner leases,</text>
+    <text x="828" y="356" class="hint">tickets and signed membership</text>
+    <path class="rule" d="M828 378h278"/>
+    <text x="828" y="409" class="crate">tunnel-cluster</text>
+    <text x="828" y="434" class="hint">Checks peers and owner tokens.</text>
+    <text x="828" y="456" class="hint">Bounds each peer record.</text>
+    <text x="828" y="497" class="crate">tunnel-transport</text>
+    <text x="828" y="522" class="hint">TLS and Axum listeners, plus</text>
+    <text x="828" y="545" class="hint">private HTTP/3 over QUIC with</text>
+    <text x="828" y="568" class="hint">mutual relay authentication</text>
+  </g>
+
+  <g id="device-link">
+    <path class="ctl" d="M68 600V776"/>
+    <text x="92" y="634" class="label">Control socket</text>
+    <text x="92" y="662" class="hint">OPEN, cancellation,</text>
+    <text x="92" y="685" class="hint">authorization and rotation</text>
+    <path class="req" d="M429 600V776"/><path class="res" d="M447 776V600"/>
+    <text x="474" y="634" class="label">Data socket</text>
+    <text x="474" y="662" class="hint">Ordered DATA, FIN and RESET</text>
+    <text x="474" y="685" class="hint">ACK and window updates</text>
+    <text x="92" y="732" class="crate">tunnel-protocol</text>
+    <text x="92" y="755" class="hint">Shared by both endpoints</text>
+    <text x="474" y="732" class="station">Two outbound WebSockets</text>
+    <text x="474" y="755" class="hint">A third only during handover</text>
+    <rect class="surface" x="806" y="611" width="322" height="155" rx="10"/>
+    <text x="828" y="642" class="section">REMOTE DEVICE SOCKET</text>
+    <text x="828" y="671" class="hint">If either socket lands elsewhere,</text>
+    <text x="828" y="695" class="hint">that relay carries its messages</text>
+    <text x="828" y="719" class="hint">directly to the same owner over</text>
+    <text x="828" y="743" class="station">a private HTTP/3 stream.</text>
+    <path class="aux" d="M765 689h41"/>
+  </g>
+
+  <g id="device">
+    <rect x="32" y="789" width="732" height="104" rx="10" fill="var(--soft)" stroke="var(--req)"/>
+    <use xlink:href="#laptop" x="55" y="824"/>
+    <text x="119" y="826" class="label">Device connector</text>
+    <text x="316" y="826" class="crate hero">tunnel-client</text>
+    <text x="119" y="859">Opens both sockets, proves its key on each and enforces export policy.</text>
+  </g>
+
+  <g id="bindings">
+    <rect class="surface" x="806" y="789" width="322" height="104" rx="10"/>
+    <text x="828" y="822" class="section">OPTIONAL NODE BINDINGS</text>
+    <text x="828" y="847" class="crate">client-napi</text><text x="973" y="847" class="hint">Device host</text>
+    <text x="828" y="871" class="crate">relay-napi</text><text x="973" y="871" class="hint">Relay host</text>
+  </g>
+
+  <g id="exports">
+    <use xlink:href="#pair" x="52" y="902"/><text x="86" y="931" class="station">MCP</text>
+    <use xlink:href="#pair" x="330" y="902"/><text x="364" y="931" class="station">ACP</text>
+    <use xlink:href="#pair" x="608" y="902"/><text x="642" y="931" class="station">Computer use · opt-in</text>
+    <use xlink:href="#pair" x="886" y="902"/><text x="920" y="931" class="station">Filesystem</text>
+    <rect class="surface" x="32" y="957" width="262" height="158" rx="10"/>
+    <text x="50" y="990" class="crate">tunnel-mcp</text>
+    <text x="50" y="1016" class="crate">tunnel-mcp-export</text>
+    <path class="rule" d="M50 1059h226"/>
+    <text x="50" y="1093" class="station">stdio or HTTP server</text>
+    <rect class="surface" x="310" y="957" width="262" height="158" rx="10"/>
+    <text x="328" y="990" class="crate">tunnel-acp</text>
+    <text x="328" y="1016" class="crate">tunnel-acp-export</text>
+    <path class="rule" d="M328 1059h226"/>
+    <text x="328" y="1093" class="station">Local agent over stdio</text>
+    <rect class="surface" x="588" y="957" width="262" height="158" rx="10"/>
+    <text x="606" y="990" class="crate">tunnel-cua</text>
+    <text x="606" y="1016" class="crate">tunnel-cua-export</text>
+    <text x="606" y="1042" class="crate">tunnel-cua-device</text>
+    <path class="rule" d="M606 1059h226"/>
+    <text x="606" y="1093" class="station">Supervised backend</text>
+    <rect class="surface" x="866" y="957" width="262" height="158" rx="10"/>
+    <text x="884" y="990" class="crate">tunnel-fs-core</text>
+    <text x="884" y="1016" class="crate">tunnel-fs-provider</text>
+    <text x="884" y="1042" class="crate">tunnel-fs-host</text>
+    <path class="rule" d="M884 1059h226"/>
+    <text x="884" y="1093" class="station">Confined Unix directory</text>
+    <text x="32" y="1148" class="crate">tunnel-core</text>
+    <text x="157" y="1148" class="hint">Bootstrap configuration</text>
+    <text x="588" y="1148" class="crate">tunnel-deadman</text>
+    <text x="745" y="1148" class="hint">Cleans up supervised process groups</text>
+  </g>
+
+  <g id="libraries">
+    <rect x="32" y="1179" width="1096" height="112" rx="10" fill="var(--pale)"/>
+    <text x="52" y="1208" class="section">REUSABLE RUST LIBRARIES</text>
+    <text x="1108" y="1208" text-anchor="end" class="tiny">Shared by multiple endpoints</text>
+    <text x="52" y="1242" class="station">TLS and key proofs</text>
+    <text x="52" y="1270" class="crate new">tunnel-identity</text>
+    <text x="304" y="1242" class="station">Owner tokens and proofs</text>
+    <text x="304" y="1270" class="crate new">tunnel-authority-core</text>
+    <text x="607" y="1242" class="station">HTTP profiles</text>
+    <text x="607" y="1270" class="crate new">tunnel-http-forward</text>
+    <text x="883" y="1242" class="station">9P reply records</text>
+    <text x="883" y="1270" class="crate new">tunnel-fs-ninep</text>
+  </g>
+</svg>

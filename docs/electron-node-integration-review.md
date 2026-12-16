@@ -8,6 +8,11 @@ I would run one dedicated, long-lived Node relay process per stable node identit
 
 ## Changes since this review
 
+The filesystem restriction observed at this revision has been removed.
+A [versioned private HTTP/3 stream](crate-data-flow.md#9p-forwarding) now
+lets a consumer use any ready relay. The installed sample checks a descriptor
+and upgrade on different nodes. An owner change still requires a new session.
+
 The measurements below describe the reviewed commit. For the implementation and current instructions see [the embedded guide](embedding-guide.md), [device renewal](embedding-guide.md#renew-the-same-device-before-expiry), [Node login and refresh](../examples/node-server/README.md#consumer-login-and-refresh) and the [Electron controller](../examples/electron-app/README.md#rotate-device-credentials). The [task tracker](tasks.md) records the scope verified for each issue. Use the local tarball installer until the corresponding packages are published.
 
 ## What worked and where it broke

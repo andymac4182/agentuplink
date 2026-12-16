@@ -66,7 +66,7 @@ class ObservedMastraFilesystem extends TunnelMastraFilesystem {
   }
 }
 
-export function binding(adapter: Adapter, role: Role, remote: RemoteFilesystem): Binding {
+export function binding(adapter: Adapter, role: Role | 'probe', remote: RemoteFilesystem): Binding {
   const path = `/${adapter}/${role}.txt`;
   const expectedRead = fixtureText(adapter, 'read');
   const writeText = fixtureText(adapter, role);
@@ -132,7 +132,7 @@ export function binding(adapter: Adapter, role: Role, remote: RemoteFilesystem):
       let reference: Awaited<ReturnType<typeof uploadFile>>['providerReference'] | undefined;
       return {
         async prepare() {
-          if (role === 'read') {
+          if (role === 'read' || role === 'probe') {
             reference = (await uploadFile({ api, data: new TextEncoder().encode(expectedRead), mediaType: 'text/plain' })).providerReference;
           }
         },

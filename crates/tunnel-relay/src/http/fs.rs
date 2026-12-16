@@ -32,22 +32,15 @@
 //! entry points are therefore exercised on the real path, which is what they
 //! were made two functions for.
 //!
-//! The device→consumer direction carries `tunnel_fs_provider::record` framing
+//! The device→consumer direction carries `tunnel_fs_ninep::record` framing
 //! rather than raw 9P, for one reason: a session ends with a **close code**
 //! decided on the device, and no 9P message means "close with 1008". See that
 //! module for why the alternative — inventing an opcode — is worse.
 //!
-//! # Owner-local only, and said so
-//!
-//! Gate 4 admits a filesystem session **only at the relay that owns the
-//! device**. A consumer reaching a non-owner relay is answered `503
-//! BACKEND_UNAVAILABLE` with `DEVICE_NOT_OWNED_HERE` in the message, rather
-//! than being forwarded over the peer hop the way `http-forward/1` is. The hop
-//! itself is not the difficulty — the peer envelope already carries a
-//! `required_scope` and would take this one unchanged — but proving a bounded,
-//! credited 9P stream across it is its own piece of evidence, and claiming it
-//! from an untested path would be worse than naming it. It is recorded as
-//! gate-4 residue.
+//! The device owner's pump serves both a local WebSocket and a private
+//! HTTP/3 stream. Only the owning relay touches the device actor.
+
+pub(super) mod peer;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -63,14 +56,16 @@ use serde::Serialize;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+use tunnel_fs_core::default_limits;
 use tunnel_fs_core::{
     Availability, Capability, CapabilitySet, CaseSensitivity, Descriptor, ExportIdentity,
     FeatureSet, Identifier, SessionErrorCode, TRANSPORT_SUBPROTOCOL, admits_session,
 };
+use tunnel_fs_ninep::record::{Record, RecordDecoder};
 use tunnel_fs_ninep::{MAX_MESSAGE_BYTES, decode_exact};
-use tunnel_fs_provider::{Record, RecordDecoder, default_limits};
 
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::actor::StreamTeardownCause;
 use crate::http::forward::actor_carriers_without_refusal_reset;
@@ -163,9 +158,14 @@ fn fs_admission_refusal(error: &crate::actor::RelayError) -> Response {
     if matches!(error, crate::actor::RelayError::RotationFreeze) {
         return rotation_freeze_fs_error();
     }
-    // M6-C144: the device's session ended between the availability check
-    // above and the OPEN; the contract's own offline code, as that check
-    // gives.
+    if matches!(error, crate::actor::RelayError::StreamLimit) {
+        return fs_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RESOURCE_EXHAUSTED",
+            "session capacity exhausted",
+        );
+    }
+    // M6-C144: the device may have gone away before OPEN.
     if matches!(error, crate::actor::RelayError::DeviceOffline) {
         return fs_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -257,6 +257,24 @@ struct Admitted {
     case_sensitivity: CaseSensitivity,
 }
 
+/// Both relays must see a supported host and a declared case behaviour.
+fn export_case_sensitivity(
+    capabilities: &serde_json::Value,
+) -> Result<CaseSensitivity, StatusCode> {
+    if capabilities
+        .get(crate::FS_HOST_SUPPORTED_CAPABILITY)
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    capabilities
+        .get(crate::FS_CASE_SENSITIVITY_CAPABILITY)
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_case_sensitivity)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
 async fn admit(
     state: &HttpState,
     headers: &HeaderMap,
@@ -310,33 +328,22 @@ async fn admit(
     .await
     .map_err(translate_resolution)?;
 
-    // The host declaration.  Gate 2 declares filesystem exports unsupported on
-    // Windows in one function so discovery can answer 403; this is how that
-    // reaches a relay, which does not know the device's operating system.
-    if capabilities
-        .get(crate::FS_HOST_SUPPORTED_CAPABILITY)
-        .and_then(serde_json::Value::as_bool)
-        == Some(false)
-    {
-        return Err(fs_error(
-            StatusCode::FORBIDDEN,
-            "ACCESS_DENIED",
-            "filesystem exports are unsupported on this device's host",
-        ));
-    }
-    // The case behaviour is **reported, never assumed**, so an export that did
-    // not declare it is one this relay cannot describe — the same answer an
-    // `http-forward` service naming no profile gets.
-    let Some(case_sensitivity) = capabilities
-        .get(crate::FS_CASE_SENSITIVITY_CAPABILITY)
-        .and_then(serde_json::Value::as_str)
-        .and_then(parse_case_sensitivity)
-    else {
-        return Err(fs_error(
-            StatusCode::NOT_FOUND,
-            "EXPORT_NOT_FOUND",
-            "no such filesystem export",
-        ));
+    let case_sensitivity = match export_case_sensitivity(&capabilities) {
+        Ok(case) => case,
+        Err(StatusCode::FORBIDDEN) => {
+            return Err(fs_error(
+                StatusCode::FORBIDDEN,
+                "ACCESS_DENIED",
+                "filesystem exports are unsupported on this device's host",
+            ));
+        }
+        Err(_) => {
+            return Err(fs_error(
+                StatusCode::NOT_FOUND,
+                "EXPORT_NOT_FOUND",
+                "no such filesystem export",
+            ));
+        }
     };
 
     let now = Utc::now();
@@ -453,30 +460,27 @@ fn capability_metadata(set: CapabilitySet) -> String {
 
 /// Whether a supplied grant revision still matches.
 fn revision_matches(headers: &HeaderMap, revision: u64) -> bool {
-    headers
-        .get(GRANT_REVISION_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .is_none_or(|value| value.trim() == revision.to_string())
+    let mut supplied = headers.get_all(GRANT_REVISION_HEADER).iter();
+    let Some(value) = supplied.next() else {
+        return true;
+    };
+    supplied.next().is_none()
+        && value
+            .to_str()
+            .is_ok_and(|text| text.trim() == revision.to_string())
 }
 
-/// Whether this relay owns the device, and whether the device is connected.
-async fn availability(state: &HttpState, tenant: Uuid, device_id: Uuid) -> (Availability, bool) {
+/// Discovery is a hint. Upgrade resolves the complete owner token again.
+async fn availability(state: &HttpState, tenant: Uuid, device_id: Uuid) -> Availability {
     let Some(peer) = state.peer.as_ref() else {
-        // A single-relay deployment: this relay is the owner if it holds the
-        // session at all, which the stream admission decides.
-        return (Availability::Online, true);
+        return Availability::Online;
     };
     match peer
         .resolve(OwnerScope::new(tenant, device_id), Utc::now())
         .await
     {
-        Ok(OwnerRoute::Local { .. }) => (Availability::Online, true),
-        // Discovery "can show `offline` for a previously enrolled device
-        // without claiming its backend is ready": a device owned elsewhere is
-        // reachable, so it is online, but gate 4 does not admit its session
-        // here.
-        Ok(OwnerRoute::Remote { .. }) => (Availability::Online, false),
-        Err(_) => (Availability::Offline, false),
+        Ok(_) => Availability::Online,
+        Err(_) => Availability::Offline,
     }
 }
 
@@ -516,8 +520,7 @@ async fn serve_descriptor(
             "the supplied grant revision is no longer current",
         );
     }
-    let (availability, _owned_here) =
-        availability(&state, admitted.grant.tenant_id, admitted.device_id).await;
+    let availability = availability(&state, admitted.grant.tenant_id, admitted.device_id).await;
 
     let Some(identity) = export_identity(&admitted) else {
         return fs_error(
@@ -607,22 +610,6 @@ async fn upgrade_session(
             "the supplied grant revision is no longer current",
         );
     }
-    let (availability, owned_here) =
-        availability(&state, admitted.grant.tenant_id, admitted.device_id).await;
-    if availability == Availability::Offline {
-        return fs_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "DEVICE_OFFLINE",
-            "the device is not connected",
-        );
-    }
-    if !owned_here {
-        return fs_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "BACKEND_UNAVAILABLE",
-            "DEVICE_NOT_OWNED_HERE: gate 4 admits a filesystem session only at the owning relay",
-        );
-    }
     let Some(scope_permit) = state
         .scoped_admission
         .try_acquire(OwnerScope::new(
@@ -639,23 +626,15 @@ async fn upgrade_session(
     };
 
     let handle = state.handle.clone();
-    let capabilities = capability_metadata(admitted.capabilities);
-    let registration = match timeout(
+    let consumer_expires_at = admitted.consumer_expires_at;
+    let session = match timeout(
         state.limits.operation_timeout,
-        handle.open_fs_stream(
-            admitted.consumer,
-            admitted.device_id,
-            admitted.service_id,
-            admitted.grant,
-            admitted.consumer_expires_at,
-            None,
-            capabilities,
-        ),
+        peer::open(&state, &headers, admitted),
     )
     .await
     {
-        Ok(Ok(registration)) => registration,
-        Ok(Err(error)) => return fs_admission_refusal(&error),
+        Ok(Ok(session)) => session,
+        Ok(Err(refusal)) => return refusal,
         Err(_) => {
             return fs_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -665,7 +644,6 @@ async fn upgrade_session(
         }
     };
 
-    let consumer_expires_at = admitted.consumer_expires_at;
     upgrade
         .protocols([TRANSPORT_SUBPROTOCOL])
         // `msize` bounds the complete 9P message; the WebSocket frame bound is
@@ -678,7 +656,15 @@ async fn upgrade_session(
         .on_upgrade(move |socket| async move {
             let _permit = permit;
             let _scope_permit = scope_permit;
-            pump(socket, handle, registration, consumer_expires_at).await;
+            match session {
+                peer::Admission::Local(registration) => {
+                    let (sink, stream) = socket.split();
+                    pump(sink, stream, handle, *registration, consumer_expires_at).await;
+                }
+                peer::Admission::Remote(admission) => {
+                    peer::bridge(socket, *admission, consumer_expires_at).await;
+                }
+            }
         })
         .into_response()
 }
@@ -730,7 +716,7 @@ const NO_VERDICT: u8 = u8::MAX;
 fn publish(slot: &AtomicU8, code: SessionErrorCode) {
     let _ = slot.compare_exchange(
         NO_VERDICT,
-        tunnel_fs_provider::record::close_byte(code),
+        tunnel_fs_ninep::record::close_byte(code),
         Ordering::AcqRel,
         Ordering::Acquire,
     );
@@ -739,7 +725,7 @@ fn publish(slot: &AtomicU8, code: SessionErrorCode) {
 /// The verdict the inbound task published, if it published one.
 fn collect(slot: &AtomicU8) -> Option<SessionErrorCode> {
     let byte = slot.load(Ordering::Acquire);
-    (byte != NO_VERDICT).then(|| tunnel_fs_provider::record::close_code(byte))?
+    (byte != NO_VERDICT).then(|| tunnel_fs_ninep::record::close_code(byte))?
 }
 
 /// Why the consumer socket was closed, as a bounded sanitized identifier.
@@ -747,7 +733,7 @@ fn close_frame(code: SessionErrorCode) -> Option<axum::extract::ws::CloseFrame> 
     code.close_code()
         .map(|number| axum::extract::ws::CloseFrame {
             code: number,
-            reason: tunnel_fs_provider::close_reason(code).into(),
+            reason: tunnel_fs_core::close_reason(code).into(),
         })
 }
 
@@ -824,19 +810,60 @@ impl PumpExit {
     }
 }
 
-/// Move bytes between the consumer WebSocket and the owner's logical stream.
-async fn pump(
-    socket: WebSocket,
-    handle: crate::RelayHandle,
+/// Own cleanup from the instant the actor admits a stream, including while
+/// response headers, the final authority read or the public upgrade are pending.
+struct OwnerSession {
     registration: crate::actor::HttpStreamRegistration,
+    cleanup: crate::actor::TerminalCleanupGuard,
+    admission: Option<crate::membership_runtime::PeerAdmissionCancellation>,
+}
+
+impl OwnerSession {
+    fn new(
+        handle: &crate::RelayHandle,
+        registration: crate::actor::HttpStreamRegistration,
+        admission: Option<crate::membership_runtime::PeerAdmissionCancellation>,
+    ) -> Self {
+        let base = &registration.base;
+        let cleanup = handle.echo_cleanup_guard(
+            base.key.clone(),
+            base.stream_id,
+            base.operation_id.clone(),
+            admission.clone(),
+        );
+        Self {
+            registration,
+            cleanup,
+            admission,
+        }
+    }
+}
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Move bytes between a local or forwarded consumer and the owner's logical stream.
+async fn pump<S, R, E>(
+    mut sink: S,
+    mut stream: R,
+    handle: crate::RelayHandle,
+    session: OwnerSession,
     consumer_expires_at: chrono::DateTime<Utc>,
-) {
+) where
+    S: futures_util::Sink<Message> + Send + Unpin,
+    R: futures_util::Stream<Item = Result<Message, E>> + Send + Unpin + 'static,
+    E: Send + 'static,
+{
+    let OwnerSession {
+        registration,
+        mut cleanup,
+        admission,
+    } = session;
     let key = registration.base.key.clone();
     let stream_id = registration.base.stream_id;
     let operation_id = registration.base.operation_id.clone();
     let closed = registration.base.closed.clone();
     registration.base.claim_admission();
-    let mut cleanup = handle.echo_cleanup_guard(key.clone(), stream_id, operation_id.clone(), None);
     // The invariant this depends on: `accept_reset` publishes the watch before
     // anything cancels `closed` in the same actor turn, so either exit reads the
     // reason.  Reordering that in the actor would silently downgrade a 1008 to a
@@ -861,8 +888,9 @@ async fn pump(
     let open_refusal = registration.base.open_refusal_handle();
     let (mut writer, mut reader, signal_task, _freeze) =
         actor_carriers_without_refusal_reset(&handle, registration);
+    // Peer trust loss can drop the whole handler at any await.
+    let signal_task = AbortOnDropHandle::new(signal_task);
 
-    let (mut sink, mut stream) = socket.split();
     let inbound_closed = closed.clone();
     // The inbound task's verdict, published rather than returned.
     //
@@ -881,7 +909,7 @@ async fn pump(
     // keep being serviced while a write is parked for send credit: the two
     // directions of a 9P session are independent, and a client that pipelines
     // sixty-four tags would otherwise deadlock against its own replies.
-    let inbound = tokio::spawn(async move {
+    let inbound = AbortOnDropHandle::new(tokio::spawn(async move {
         let _guard = inbound_ended.drop_guard();
         loop {
             let message = tokio::select! {
@@ -916,7 +944,7 @@ async fn pump(
             }
         }
         let _ = writer.finish().await;
-    });
+    }));
 
     // Device → consumer.
     let mut decoder = RecordDecoder::new();
@@ -972,7 +1000,14 @@ async fn pump(
                 loop {
                     match decoder.next_record() {
                         Ok(Some(Record::Message(message))) => {
-                            if sink.send(Message::Binary(message.into())).await.is_err() {
+                            let sent = tokio::select! {
+                                biased;
+                                () = closed.cancelled() => false,
+                                () = inbound_done.cancelled() => false,
+                                () = &mut expires => false,
+                                result = timeout(WRITE_TIMEOUT, sink.send(Message::Binary(message.into()))) => matches!(result, Ok(Ok(()))),
+                            };
+                            if !sent {
                                 exit_arm = PumpExit::ConsumerSendFailed;
                                 ended = true;
                                 break;
@@ -1085,12 +1120,27 @@ async fn pump(
         close_code = ?close_with.and_then(SessionErrorCode::close_code),
     );
     let frame = consumer_close_frame(close_with, open_refusal.get().copied());
-    let _ = sink.send(Message::Close(frame)).await;
-    let _ = sink.close().await;
+    // A cancelled SinkExt::send can leave a pending message in the sink.
+    // Never flush such a message after cancellation or expiry.
+    if exit_arm != PumpExit::ConsumerSendFailed {
+        let _ = timeout(CLOSE_TIMEOUT, async {
+            let _ = sink.send(Message::Close(frame)).await;
+            let _ = sink.close().await;
+        })
+        .await;
+    }
+    let peer_admission = if admission
+        .as_ref()
+        .is_some_and(crate::actor::peer_admission_lost)
+    {
+        crate::actor::PeerAdmissionAtClose::Cancelled
+    } else {
+        crate::actor::PeerAdmissionAtClose::LiveOrLocal
+    };
     if matches!(
         timeout(
             Duration::from_secs(5),
-            handle.close_echo_stream_with_cause(key, stream_id, operation_id, None),
+            handle.close_forwarded_echo_stream(key, stream_id, operation_id, None, peer_admission),
         )
         .await,
         Ok(true)
@@ -1201,7 +1251,7 @@ mod tests {
     #[test]
     fn a_reset_after_a_partial_record_closes_the_consumer_1011_and_forwards_nothing() {
         use tunnel_fs_core::SessionErrorCode;
-        use tunnel_fs_provider::{Record, RecordDecoder, encode_close, encode_message};
+        use tunnel_fs_ninep::record::{Record, RecordDecoder, encode_close, encode_message};
         let reply = vec![7_u8; 4_096];
         let mut record = Vec::new();
         encode_message(&reply, &mut record);
@@ -1359,6 +1409,13 @@ mod tests {
         assert!(!revision_matches(&headers, 8));
         headers.insert(super::GRANT_REVISION_HEADER, " 7 ".parse().expect("value"));
         assert!(revision_matches(&headers, 7));
+        headers.append(super::GRANT_REVISION_HEADER, "7".parse().expect("value"));
+        assert!(!revision_matches(&headers, 7));
+        headers.insert(
+            super::GRANT_REVISION_HEADER,
+            axum::http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        assert!(!revision_matches(&headers, 7));
         headers.insert(super::GRANT_REVISION_HEADER, "".parse().expect("value"));
         assert!(!revision_matches(&headers, 7));
     }

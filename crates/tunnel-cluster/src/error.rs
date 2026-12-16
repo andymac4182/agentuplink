@@ -8,7 +8,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use tunnel_catalog::{DeviceId, ServiceId, TenantId};
+use tunnel_authority_core::{DeviceId, ServiceId, TenantId};
 
 /// Whether an operation could have reached a device or adapter.
 ///

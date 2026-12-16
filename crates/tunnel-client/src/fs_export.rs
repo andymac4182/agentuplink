@@ -9,14 +9,14 @@
 //! # Where each rule is enforced
 //!
 //! * **Framing.** The device's transport rule is an ordered byte stream, so
-//!   inbound bytes go through gate 3's [`FrameDecoder`], which may split one
+//!   inbound bytes go through gate 3's [`FrameDecoder`](tunnel_fs_ninep::FrameDecoder), which may split one
 //!   message across tunnel DATA frames and pack several into one. The relay
 //!   enforces the *other* rule — one complete 9P message per consumer binary
 //!   message — with gate 3's `decode_exact`. Conflating the two is the bug
 //!   `docs/testing.md` warns about, which is why they are two functions.
 //! * **Authorization.** The connector confirms each stream's authorization
 //!   against the owner within the five-second ceiling of `docs/cluster.md`, and
-//!   [`StreamAuthority`] is the window through which the provider reads it
+//!   `StreamAuthority` is the window through which the provider reads it
 //!   after every queue wait. The provider never caches it.
 //! * **Capabilities.** The four capabilities arrive in the OPEN's bounded
 //!   `fs_capabilities` metadata and are **intersected** with the device's own
@@ -218,7 +218,7 @@ impl StreamAuthority {
     }
 }
 
-/// The provider's view of a [`StreamAuthority`] the connector also holds.
+/// The provider's view of a `StreamAuthority` the connector also holds.
 ///
 /// A named wrapper rather than an implementation on `Arc<StreamAuthority>`,
 /// because both the trait and `Arc` come from other crates.
@@ -760,7 +760,7 @@ const CLOSE_RECORD_GRACE: std::time::Duration = std::time::Duration::from_secs(1
 /// The capabilities both the relay's OPEN and the local allowlist name.
 ///
 /// Public because the connector applies it **before** building the stream's
-/// [`StreamAuthority`]: the authority is what the provider rechecks a queued
+/// `StreamAuthority`: the authority is what the provider rechecks a queued
 /// request against, so it must hold the effective grant rather than the wider
 /// one the relay named. Applying it twice is harmless — the operation is
 /// idempotent — and [`serve`] applies it again so the narrowing is a property of

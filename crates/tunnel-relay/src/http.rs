@@ -1353,13 +1353,12 @@ impl RemoteConsumerAdmission {
         )
     }
 
-    async fn accept_response(&mut self) -> Result<(), PeerRuntimeError> {
+    async fn accept_response(&mut self) -> Result<axum::http::Response<()>, PeerRuntimeError> {
         self.recv
             .as_mut()
             .expect("peer admission response half present")
             .accept_response()
             .await
-            .map(|_| ())
     }
 }
 
@@ -1374,17 +1373,35 @@ impl Drop for RemoteConsumerAdmission {
     }
 }
 
+// The ingress chooses the operation and wire profile together.
+#[derive(Clone, Copy)]
+enum StreamProfile {
+    Echo,
+    Filesystem { revision: u64 },
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn open_remote_consumer_admission(
     peer: &PeerRuntime,
     route: &OwnerRoute,
     service_id: Uuid,
     bearer_token: &str,
+    profile: StreamProfile,
     request_id: String,
     peer_admission_barrier: Option<(&PeerAdmissionBarrier, PeerAdmissionScope)>,
     peer_admission_budget: Duration,
     diagnostic: &PeerOpenDiagnostic,
 ) -> Result<RemoteConsumerAdmission, PeerRuntimeError> {
+    let (operation, bytes) = match profile {
+        StreamProfile::Echo => (crate::ECHO_OPERATION, Vec::new()),
+        StreamProfile::Filesystem { revision } => (
+            crate::FS_SESSION_OPERATION,
+            tunnel_cluster::envelope::FilesystemStreamProfile {
+                grant_revision: revision,
+            }
+            .encode(),
+        ),
+    };
     let destination = Destination::new(route.owner_token().clone(), service_id);
     let bearer = forwarded_consumer_bearer(bearer_token, route.owner_token().clone())?;
     let envelope = RequestEnvelope::new(
@@ -1396,9 +1413,9 @@ async fn open_remote_consumer_admission(
         None,
         InternalRequest::ConsumerStreams(tunnel_cluster::envelope::ConsumerStreamsRequest {
             stream_id: request_id.clone(),
-            required_scope: crate::ECHO_OPERATION.to_owned(),
+            required_scope: operation.to_owned(),
             bearer,
-            bytes: Vec::new(),
+            bytes,
         }),
     );
     let exchange = if let Some((barrier, scope)) = peer_admission_barrier {
@@ -1418,7 +1435,10 @@ async fn open_remote_consumer_admission(
     let (send, recv) = exchange.split();
     let mut admission = RemoteConsumerAdmission::new(request_id, send, recv);
     diagnostic.mark(PeerOpenDiagnosticStage::Head);
-    admission.accept_response().await?;
+    let response = admission.accept_response().await?;
+    if matches!(profile, StreamProfile::Filesystem { .. }) && !fs::peer::accepted(&response) {
+        return Err(PeerRuntimeError::Closed);
+    }
     Ok(admission)
 }
 
@@ -1610,6 +1630,7 @@ async fn echo_stream(
                         &route,
                         service_id,
                         &bearer_token,
+                        StreamProfile::Echo,
                         request_id.clone(),
                         peer_admission_barrier,
                         state.limits.operation_timeout,
@@ -3262,7 +3283,7 @@ async fn remote_device_route(
         })?
         .ok_or(DeviceRouteError::UnknownCredential)?;
     let route = match peer
-        .resolve_device_ingress(
+        .resolve_fresh(
             OwnerScope::new(device.tenant_id, device.device_id),
             Utc::now(),
         )
@@ -3976,6 +3997,17 @@ async fn handle_peer_ingress_inner(
                 export,
             )
             .await
+        }
+        InternalRequest::ConsumerStreams(body)
+            if body.required_scope == crate::FS_SESSION_OPERATION =>
+        {
+            let Some(access) = owner_access else {
+                return request.reject_refused(StatusCode::UNAUTHORIZED).await;
+            };
+            fs::peer::at_owner(request, handle, &catalog, access, &body.bytes, fault).await
+        }
+        InternalRequest::ConsumerStreams(body) if body.required_scope != crate::ECHO_OPERATION => {
+            request.reject_refused(StatusCode::BAD_REQUEST).await
         }
         InternalRequest::ConsumerStreams(request_body) => {
             let access = owner_access.ok_or_else(|| {

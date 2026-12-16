@@ -476,6 +476,23 @@ live stream on each device. Every handoff advanced from sequence one
 to two, including the sibling's next rotation. This measures admission
 at the configured ceiling and leaves the historical EC-033 row intact.
 
+## Private filesystem sessions (M4-76 and M4-79 through M4-81)
+
+The [filesystem tasks](tasks.md) extend EC-008, EC-019, EC-023, EC-025,
+EC-033, EC-053, EC-054 and EC-056 to the [private 9P route](crate-data-flow.md#9p-forwarding).
+Keep the original 98 cases and their completion times. The new evidence
+covers the admission race before public upgrade, pressure and tenant
+isolation, membership refresh across idle time, expiry and revocation,
+scheduled rotation, failed data sockets and uncertain mutations.
+
+The [three-relay endpoint](../crates/tunnel-test-harness/src/production_cluster/fs_real_path.rs),
+[admission](../crates/tunnel-test-harness/src/production_cluster/fs_peer_admission.rs)
+and [write](../crates/tunnel-test-harness/src/production_cluster/fs_write_path.rs)
+fixtures exercise these cases alongside the installed SDK and adapters.
+A transport acknowledgment cannot establish a write outcome.
+
+In progress. Completed at —. The full M4 suite passed locally. The full M7 rerun is pending.
+
 ## M7 completion rule
 
 The matrix is complete only when every applicable row has a concrete test or
@@ -609,3 +626,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-14T14:11:44+10:00 — [E1-82](tasks.md) re-verified locally for EC-008. Matched the installed SDK close to the owner decision through both Node hosts. The earlier credential and echo boundaries retain their original dates.
 - 2026-12-14T14:30:19+10:00 — [E1-89](tasks.md) added to EC-033 for real key-proof socket admission and ordered drain at a full ingress. The historical stream and tenant limits keep their original evidence.
 - 2026-12-14T14:30:19+10:00 — [E1-89](tasks.md) first completion locally. Ten nine-device runs at `90525869` verified exact overlap capacity, typed refusals, healthy sibling traffic and non-empty sequence fences before traffic on the replacement.
+- 2026-12-16T15:03:57+10:00 — [M4-76 and M4-79 through M4-81](tasks.md) added the [private filesystem sessions](#private-filesystem-sessions-m4-76-and-m4-79-through-m4-81) extension to the existing matrix. Original scope and dates are preserved.
+- 2026-12-16T15:13:14+10:00 — The complete M4 suite passed for M4-79 through M4-81, including the two-tenant admission gate and live adapter rotation. The combined scope with M4-76 remains open for the cluster rerun.

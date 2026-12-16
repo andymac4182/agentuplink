@@ -10,7 +10,7 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use tunnel_catalog::{DeviceId, OwnerToken, ServiceId, TenantId, ValidatedAccessToken};
+use tunnel_authority_core::{DeviceId, OwnerToken, ServiceId, TenantId, ValidatedAccessToken};
 
 use crate::error::{EnvelopeValidationError, InternalErrorCode};
 use crate::membership::VerifiedPeerBinding;
@@ -366,6 +366,36 @@ pub struct ConsumerStreamsRequest {
     pub required_scope: String,
     pub bearer: ForwardedConsumerBearer,
     pub bytes: Vec<u8>,
+}
+
+/// Exact profile and grant snapshot carried in [`ConsumerStreamsRequest::bytes`]
+/// for a 9P admission. File data travels in subsequent consumer chunks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FilesystemStreamProfile {
+    /// The grant revision the ingress used to derive the capability set.
+    pub grant_revision: u64,
+}
+
+impl FilesystemStreamProfile {
+    /// The owner must explicitly acknowledge this version before the public upgrade.
+    pub const VERSION: &'static str = "9P/1";
+
+    /// Encode one version tag followed by a big-endian grant revision.
+    #[must_use]
+    pub fn encode(self) -> Vec<u8> {
+        let mut bytes = Self::VERSION.as_bytes().to_vec();
+        bytes.extend_from_slice(&self.grant_revision.to_be_bytes());
+        bytes
+    }
+
+    /// Refuse unknown versions, truncated revisions and trailing data.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let revision = bytes.strip_prefix(Self::VERSION.as_bytes())?;
+        Some(Self {
+            grant_revision: u64::from_be_bytes(revision.try_into().ok()?),
+        })
+    }
 }
 
 /// Status is keyed by the operation ID in the common envelope and repeated
@@ -822,8 +852,28 @@ mod tests {
     use super::*;
     use chrono::Duration;
     use std::collections::BTreeSet;
-    use tunnel_catalog::AuthenticatedConsumer;
+    use tunnel_authority_core::AuthenticatedConsumer;
     use uuid::Uuid;
+
+    #[test]
+    fn filesystem_admission_requires_one_version_and_exact_revision() {
+        for grant_revision in [0, 1, u64::MAX] {
+            let profile = FilesystemStreamProfile { grant_revision };
+            let bytes = profile.encode();
+            assert_eq!(&bytes[..4], b"9P/1");
+            assert_eq!(&bytes[4..], &grant_revision.to_be_bytes());
+            assert_eq!(FilesystemStreamProfile::decode(&bytes), Some(profile));
+            for end in 0..bytes.len() {
+                assert_eq!(FilesystemStreamProfile::decode(&bytes[..end]), None);
+            }
+            let mut unknown = bytes.clone();
+            unknown[3] = b'2';
+            assert_eq!(FilesystemStreamProfile::decode(&unknown), None);
+            let mut extra = bytes;
+            extra.push(0);
+            assert_eq!(FilesystemStreamProfile::decode(&extra), None);
+        }
+    }
 
     fn owner() -> OwnerToken {
         OwnerToken {

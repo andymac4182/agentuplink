@@ -24,11 +24,11 @@ tunnel-mcp-export = { path = "../tunnel-mcp-export" }
 # dedicated, disposable machine.
 tunnel-cua = { path = "../tunnel-cua", optional = true }
 tunnel-cua-export = { path = "../tunnel-cua-export", optional = true }
-tunnel-cua-fixture = { path = "../tunnel-cua-fixture", optional = true }
+tunnel-cua-device = { path = "../tunnel-cua-device", optional = true }
 bytes = "1"
 http = "1"
 http-body-util = "0.1"
-tunnel-transport = { path = "../tunnel-transport" }
+tunnel-identity = { path = "../tunnel-identity" }
 # M6-C25: `credentials import` reads the certificate version itself, so a v1
 # certificate is reported as one instead of as a key mismatch.
 x509-parser = "0.17.0"
@@ -62,6 +62,8 @@ tunnel-fs-host = { path = "../tunnel-fs-host" }
 rustix = { version = "1.1", default-features = false, features = ["fs", "process", "std"] }
 
 [dev-dependencies]
+tunnel-cua-fixture = { path = "../tunnel-cua-fixture" }
+tunnel-transport = { path = "../tunnel-transport" }
 # M6-C194: a real relay listener at its connection limit, in a unit test of
 # the upgrade's `CONNECTION_LIMIT` classification (already locked).
 axum = { version = "0.8.9", default-features = false }
@@ -81,7 +83,7 @@ rustix = { version = "1.1", default-features = false, features = ["net", "std"] 
 [features]
 default = []
 # M5 Lane B (see the optional dependencies above). Non-default on purpose.
-cua = ["dep:tunnel-cua", "dep:tunnel-cua-export", "dep:tunnel-cua-fixture"]
+cua = ["dep:tunnel-cua", "dep:tunnel-cua-export", "dep:tunnel-cua-device"]
 # M6-06: rotation holds for the shutdown-phase gate only
 # (`src/rotation_hooks.rs`); never enabled in a shipped build.
 test-hooks = []

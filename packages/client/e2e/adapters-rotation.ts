@@ -9,7 +9,7 @@ import { decodeExact } from '../src/ninep/codec.ts';
 import { RendezvousSession } from './adapters-rotation-support.ts';
 import { binding, type Adapter, type Binding, type Role, type WriteResult } from './adapters-rotation-frameworks.ts';
 
-interface Plan { adapter: Adapter; endpoint: string; token: string }
+interface Plan { adapter: Adapter; endpoint: string; nonOwnerEndpoint: string; token: string }
 interface Live { remote: RemoteFilesystem; session: RendezvousSession; native: Binding; closeCode: number | undefined }
 interface Jobs { read: Promise<boolean> | undefined; write: Promise<WriteResult> }
 
@@ -20,21 +20,29 @@ function emit(event: string, data: Record<string, unknown> = {}): void {
 function planFrom(path: string): Plan {
   const value: unknown = JSON.parse(readFileSync(path, 'utf8'));
   if (typeof value !== 'object' || value === null || !('adapter' in value) ||
-      !('endpoint' in value) || !('token' in value) || typeof value.endpoint !== 'string' ||
+      !('endpoint' in value) || !('nonOwnerEndpoint' in value) || !('token' in value) ||
+      typeof value.endpoint !== 'string' || typeof value.nonOwnerEndpoint !== 'string' ||
       typeof value.token !== 'string' || !['files', 'mastra', 'ai', 'bash'].includes(String(value.adapter))) {
     throw new Error('invalid-plan');
   }
   if (new URL(value.endpoint).protocol !== 'https:') throw new Error('insecure-plan');
-  return { adapter: value.adapter as Adapter, endpoint: value.endpoint, token: value.token };
+  if (new URL(value.nonOwnerEndpoint).protocol !== 'https:') throw new Error('insecure-plan');
+  return {
+    adapter: value.adapter as Adapter,
+    endpoint: value.endpoint,
+    nonOwnerEndpoint: value.nonOwnerEndpoint,
+    token: value.token,
+  };
 }
 
-async function connect(plan: Plan, role: Role): Promise<Live> {
-  const descriptor = await fetchDescriptor({ endpoint: plan.endpoint, token: () => plan.token });
+async function connect(plan: Plan, role: Role | 'probe'): Promise<Live> {
+  const endpoint = role === 'probe' ? plan.nonOwnerEndpoint : plan.endpoint;
+  const descriptor = await fetchDescriptor({ endpoint, token: () => plan.token });
   let session: RendezvousSession | undefined;
   let live: Live | undefined;
   let closeCode: number | undefined;
   const socket = await upgrade({
-    url: new URL(plan.endpoint), subprotocol: SUBPROTOCOL,
+    url: new URL(endpoint), subprotocol: SUBPROTOCOL,
     headers: { Authorization: `Bearer ${plan.token}`, [GRANT_REVISION_HEADER]: descriptor.grantRevision },
     maxMessageBytes: descriptor.limits.maxMessageBytes, allowInsecureLoopback: false,
     timeoutMs: descriptor.limits.requestTimeoutSeconds * 1000,
@@ -114,7 +122,16 @@ async function main(): Promise<void> {
     emit('ready', { adapter: plan.adapter, versions: versions(), node: process.version });
     for await (const command of commands) {
       if (command.length > 64) throw new Error('oversized-command');
-      if (command === 'open_read' || command === 'open_write' || command === 'open_revoked') {
+      if (command === 'probe_non_owner') {
+        const live = await bounded(connect(plan, 'probe'), 'non-owner-connect-deadline');
+        try {
+          const readMatches = await bounded(live.native.read(), 'non-owner-read-deadline');
+          emit('non_owner_read', { adapter: plan.adapter, readMatches, probe: live.session.probe });
+        } finally {
+          live.native.close();
+          await live.remote.close();
+        }
+      } else if (command === 'open_read' || command === 'open_write' || command === 'open_revoked') {
         const role: Role = command === 'open_read' ? 'read' : command === 'open_write' ? 'write' : 'revoked';
         if (clients.has(role)) throw new Error('duplicate-client');
         clients.set(role, await bounded(connect(plan, role), 'connect-deadline'));

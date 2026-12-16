@@ -79,7 +79,7 @@ impl Config {
         let cert = private_files::read(&self.tls_cert_chain, MAX_TLS_BYTES)?;
         let key = Zeroizing::new(private_files::read(&self.tls_private_key, MAX_TLS_BYTES)?);
         let ca = private_files::read(&self.tls_client_ca, MAX_TLS_BYTES)?;
-        tunnel_transport::load_server_config_from_pem_with_alpn(
+        tunnel_identity::load_server_config_from_pem_with_alpn(
             &cert,
             &key,
             Some(&ca),

@@ -10,7 +10,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -46,6 +46,8 @@ struct FlowEnded {
 struct FlowDropControl {
     packets: Arc<AtomicBool>,
     clients: watch::Receiver<HashSet<SocketAddr>>,
+    blocked_replies: watch::Receiver<Option<SocketAddr>>,
+    suppressed: Arc<AtomicUsize>,
 }
 
 impl Drop for Flow {
@@ -64,6 +66,8 @@ pub(crate) struct UdpFaultProxy {
     /// this proxy is the only writer; the forwarding tasks sample the
     /// published set per packet without waiting on anything.
     drop_clients: watch::Sender<HashSet<SocketAddr>>,
+    drop_replies_to: watch::Sender<Option<SocketAddr>>,
+    suppressed: Arc<AtomicUsize>,
     cancel: CancellationToken,
     task: Option<JoinHandle<Result<()>>>,
 }
@@ -88,13 +92,19 @@ impl UdpFaultProxy {
         crate::c11_capture::record_udp_endpoint_sentinel(address)?;
         let drop_packets = Arc::new(AtomicBool::new(false));
         let (drop_clients, drop_clients_rx) = watch::channel(HashSet::new());
+        let (drop_replies_to, blocked_replies) = watch::channel(None);
+        let suppressed = Arc::new(AtomicUsize::new(0));
         let cancel = CancellationToken::new();
         let (ended_tx, ended_rx) = mpsc::channel(MAX_CLIENT_FLOWS * 2);
         let task = tokio::spawn(run_proxy(
             socket,
             server_address,
-            drop_packets.clone(),
-            drop_clients_rx,
+            FlowDropControl {
+                packets: drop_packets.clone(),
+                clients: drop_clients_rx,
+                blocked_replies,
+                suppressed: suppressed.clone(),
+            },
             cancel.clone(),
             ended_rx,
             ended_tx,
@@ -103,6 +113,8 @@ impl UdpFaultProxy {
             address,
             drop_packets,
             drop_clients,
+            drop_replies_to,
+            suppressed,
             cancel,
             task: Some(task),
         })
@@ -114,6 +126,12 @@ impl UdpFaultProxy {
 
     pub(crate) fn set_drop(&self, drop_packets: bool) {
         self.drop_packets.store(drop_packets, Ordering::Release);
+    }
+
+    /// The review fixture can suppress only downstream opaque datagrams.
+    pub(super) fn suppress_replies(&self, client: Option<SocketAddr>) -> usize {
+        self.drop_replies_to.send_replace(client);
+        self.suppressed.load(Ordering::Acquire)
     }
 
     pub(crate) fn set_drop_for_client(&self, client: SocketAddr, drop_packets: bool) -> Result<()> {
@@ -171,8 +189,7 @@ impl Drop for UdpFaultProxy {
 async fn run_proxy(
     socket: Arc<UdpSocket>,
     server_address: SocketAddr,
-    drop_packets: Arc<AtomicBool>,
-    drop_clients: watch::Receiver<HashSet<SocketAddr>>,
+    drop_control: FlowDropControl,
     cancel: CancellationToken,
     mut ended_rx: mpsc::Receiver<FlowEnded>,
     ended_tx: mpsc::Sender<FlowEnded>,
@@ -198,7 +215,7 @@ async fn run_proxy(
                         "receiving M7 production UDP proxy datagram: {error}"
                     ))),
                 };
-                if client == server_address || should_drop(&drop_packets, &drop_clients, client) {
+                if client == server_address || should_drop(&drop_control.packets, &drop_control.clients, client) {
                     continue;
                 }
 
@@ -230,10 +247,7 @@ async fn run_proxy(
                         id,
                         upstream.clone(),
                         socket.clone(),
-                        FlowDropControl {
-                            packets: drop_packets.clone(),
-                            clients: drop_clients.clone(),
-                        },
+                        drop_control.clone(),
                         cancel.clone(),
                         ended_tx.clone(),
                     ));
@@ -310,6 +324,10 @@ async fn run_flow(
         let Ok(Ok(length)) = received else {
             break;
         };
+        if *drop_control.blocked_replies.borrow() == Some(client) {
+            drop_control.suppressed.fetch_add(1, Ordering::Release);
+            continue;
+        }
         if should_drop(&drop_control.packets, &drop_control.clients, client) {
             continue;
         }

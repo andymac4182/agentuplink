@@ -84,7 +84,7 @@ use super::{
     CLEANUP_TIMEOUT, ProductionCluster, RunningHarness, SCENARIO_TIMEOUT, STARTUP_TIMEOUT,
     finish_scenario_with_cleanup, push_cleanup_error,
 };
-use crate::acceptance::helpers::write_device_profile;
+use crate::acceptance::helpers::{DeviceProfile, write_device_profile};
 use crate::oidc::OidcTokenOptions;
 use crate::{Harness, HarnessError, HarnessOptions, Result};
 
@@ -186,6 +186,18 @@ pub struct FsClientE2eEvidence {
     pub public_entry_point_used: bool,
     /// The relay this gate expects to own the device.
     pub expected_owner_node: String,
+    /// A successful filesystem session through the non-owner ingress relay.
+    pub non_owner_read_bytes: u64,
+    pub non_owner_read_checksum_matches: bool,
+    pub non_owner_listing_names: usize,
+    pub non_owner_public_entry_point_used: bool,
+    /// The owner observed after the connector moved to another relay.
+    pub handoff_owner_node: String,
+    pub expected_handoff_owner_node: String,
+    pub handoff_read_bytes: u64,
+    pub handoff_read_checksum_matches: bool,
+    pub handoff_public_entry_point_used: bool,
+    pub non_owner_endpoint_is_distinct: bool,
     /// Every endpoint the driver was given was `https:`, and the driver never
     /// passed `allowInsecureLoopback`.
     pub endpoints_all_https: bool,
@@ -339,11 +351,31 @@ pub struct FsClientE2eEvidence {
 #[allow(clippy::too_many_lines)]
 pub fn validate_fs_client_e2e_evidence(evidence: &FsClientE2eEvidence) -> Result<()> {
     let ledger = &evidence.ledger_after;
-    let checks: [(&str, bool); 47] = [
+    let checks: [(&str, bool); 50] = [
         ("three relays", evidence.relay_count == 3),
         (
             "the session ran against the relay this gate attached the device to",
             !evidence.owner_node.is_empty() && evidence.owner_node == evidence.expected_owner_node,
+        ),
+        (
+            "the public client used the non-owner ingress relay successfully",
+            evidence.non_owner_read_bytes == READ_FILE_BYTES as u64
+                && evidence.non_owner_read_checksum_matches
+                && evidence.non_owner_listing_names == 3
+                && evidence.non_owner_public_entry_point_used,
+        ),
+        (
+            "the connector moved ownership to the second relay",
+            !evidence.handoff_owner_node.is_empty()
+                && evidence.handoff_owner_node == evidence.expected_handoff_owner_node
+                && evidence.handoff_owner_node != evidence.owner_node,
+        ),
+        (
+            "the public client reached the moved owner through non-owner ingress",
+            evidence.handoff_read_bytes == READ_FILE_BYTES as u64
+                && evidence.handoff_read_checksum_matches
+                && evidence.handoff_public_entry_point_used
+                && evidence.non_owner_endpoint_is_distinct,
         ),
         (
             "the driver ran the package's own sources",
@@ -766,6 +798,64 @@ fn build_fixtures(harness: &RunningHarness) -> Result<Vec<Fixture>> {
     Ok(fixtures)
 }
 
+/// Build the same filesystem connector profile for either side of the
+/// handoff.  The certificate and export roots stay identical; only the relay
+/// device listener changes, so a successful post-handoff read cannot be
+/// credited to a new device or a new fixture.
+#[allow(clippy::too_many_arguments)]
+fn fs_device_profile(
+    root: &Path,
+    device_id: Uuid,
+    echo_service: Uuid,
+    canary: &str,
+    relay_addr: std::net::SocketAddr,
+    device_certificate: &str,
+    device_private_key: &str,
+    server_ca: &str,
+    fixtures: &[Fixture],
+) -> Result<DeviceProfile> {
+    let mut profile = write_device_profile(
+        root,
+        device_id,
+        echo_service,
+        canary,
+        relay_addr,
+        device_certificate,
+        device_private_key,
+        server_ca,
+    )?;
+    for fixture in fixtures {
+        profile.config.exports.insert(
+            fixture.service_id.to_string(),
+            LocalExport {
+                kind: LocalExportKind::Fs,
+                device_canary: None,
+                mcp: None,
+                acp: None,
+                cua: None,
+                fs: Some(FsExportSettings {
+                    root: fixture.directory.path().to_path_buf(),
+                    // Both connectors expose the same local capabilities. The
+                    // grant, not the connector profile, supplies read-only
+                    // narrowing at the relay.
+                    capabilities: vec![
+                        "read".to_owned(),
+                        "list".to_owned(),
+                        "write".to_owned(),
+                        "delete".to_owned(),
+                    ],
+                    features: Vec::new(),
+                }),
+            },
+        );
+    }
+    profile
+        .config
+        .validate()
+        .map_err(|error| HarnessError::InvalidInput(format!("device config: {error}")))?;
+    Ok(profile)
+}
+
 async fn run(
     cluster: &mut ProductionCluster,
     harness: &RunningHarness,
@@ -793,7 +883,7 @@ async fn run(
         .map(|running| running.device_addr)
         .ok_or_else(|| HarnessError::Process("relay-a is not running".into()))?;
     let profile_directory = tempfile::tempdir().map_err(HarnessError::Io)?;
-    let mut device_profile = write_device_profile(
+    let device_profile = fs_device_profile(
         profile_directory.path(),
         device.id,
         echo_service,
@@ -802,37 +892,8 @@ async fn run(
         &device.certificate.certificate_pem,
         &device.certificate.private_key_pem,
         &harness.pki.server_ca.certificate_pem,
+        &fixtures,
     )?;
-    for fixture in &fixtures {
-        device_profile.config.exports.insert(
-            fixture.service_id.to_string(),
-            LocalExport {
-                kind: LocalExportKind::Fs,
-                device_canary: None,
-                mcp: None,
-                acp: None,
-                cua: None,
-                fs: Some(FsExportSettings {
-                    root: fixture.directory.path().to_path_buf(),
-                    // The same allowlist on every export, deliberately: the
-                    // narrowing the read-only case turns on is the relay's
-                    // OPEN, derived from the grant, so a difference configured
-                    // here would credit the connector for the grant's refusal.
-                    capabilities: vec![
-                        "read".to_owned(),
-                        "list".to_owned(),
-                        "write".to_owned(),
-                        "delete".to_owned(),
-                    ],
-                    features: Vec::new(),
-                }),
-            },
-        );
-    }
-    device_profile
-        .config
-        .validate()
-        .map_err(|error| HarnessError::InvalidInput(format!("device config: {error}")))?;
 
     let mut client = timeout(
         STARTUP_TIMEOUT,
@@ -845,6 +906,7 @@ async fn run(
     .map_err(|_| HarnessError::Timeout("fs device startup timed out".into()))?
     .map_err(|error| HarnessError::Process(format!("fs device: {error}")))?;
 
+    let mut initial_client_stopped = false;
     let scenario = async {
         let session = timeout(STARTUP_TIMEOUT, client.wait_ready())
             .await
@@ -860,7 +922,97 @@ async fn run(
             &session.session_id,
             &mut evidence,
         )
+        .await?;
+
+        // Release the first owner before the same device identity connects to
+        // relay-b.  Keeping the old connector alive would make a successful
+        // ingress read ambiguous: it could still be served by relay-a's owner.
+        match timeout(CLEANUP_TIMEOUT, client.stop()).await {
+            Ok(Ok(())) => initial_client_stopped = true,
+            Ok(Err(error)) => {
+                return Err(HarnessError::Process(format!(
+                    "initial device stop: {error}"
+                )));
+            }
+            Err(_) => {
+                return Err(HarnessError::Timeout(
+                    "initial device stop timed out".into(),
+                ));
+            }
+        }
+
+        let handoff_relay = cluster.relay("relay-b")?;
+        let handoff_device_addr = handoff_relay
+            .running
+            .as_ref()
+            .map(|running| running.device_addr)
+            .ok_or_else(|| HarnessError::Process("relay-b is not running".into()))?;
+        evidence.expected_handoff_owner_node = handoff_relay.node_id.clone();
+        let handoff_profile_directory = tempfile::tempdir().map_err(HarnessError::Io)?;
+        let handoff_profile = fs_device_profile(
+            handoff_profile_directory.path(),
+            device.id,
+            echo_service,
+            "m4-fs-client-canary",
+            handoff_device_addr,
+            &device.certificate.certificate_pem,
+            &device.certificate.private_key_pem,
+            &harness.pki.server_ca.certificate_pem,
+            &fixtures,
+        )?;
+        let mut successor = timeout(
+            STARTUP_TIMEOUT,
+            tunnel_client::connect_with_http_handlers(
+                ConnectOptions::new(handoff_profile.config.clone()),
+                HttpHandlers::new(),
+            ),
+        )
         .await
+        .map_err(|_| HarnessError::Timeout("handoff device startup timed out".into()))?
+        .map_err(|error| HarnessError::Process(format!("handoff device: {error}")))?;
+        let probe = async {
+            let successor_session = timeout(STARTUP_TIMEOUT, successor.wait_ready())
+                .await
+                .map_err(|_| HarnessError::Timeout("handoff device readiness timed out".into()))?
+                .map_err(|error| {
+                    HarnessError::Process(format!("handoff device not ready: {error}"))
+                })?;
+            evidence.handoff_owner_node = await_owner(
+                cluster,
+                device.tenant_id,
+                device.id,
+                &successor_session.session_id,
+            )
+            .await?;
+            let driver = repository_root().join("packages/client/e2e/gate.ts");
+            handoff_probe(
+                &driver,
+                cluster,
+                harness,
+                device.id,
+                fixtures
+                    .iter()
+                    .find(|fixture| fixture.label == "client-rw")
+                    .map(|fixture| fixture.service_id)
+                    .ok_or_else(|| {
+                        HarnessError::InvalidInput("client-rw fixture is missing".into())
+                    })?,
+                &mut evidence,
+            )
+            .await
+        }
+        .await;
+        let successor_stop = timeout(CLEANUP_TIMEOUT, successor.stop()).await;
+        probe?;
+        match successor_stop {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(HarnessError::Process(format!(
+                "handoff device stop: {error}"
+            ))),
+            Err(_) => Err(HarnessError::Timeout(
+                "handoff device stop timed out".into(),
+            )),
+        }
     }
     .await;
     if scenario.is_err() {
@@ -871,12 +1023,16 @@ async fn run(
         );
         eprintln!("fs client partial evidence: {evidence:?}");
     }
-    let stop = timeout(CLEANUP_TIMEOUT, client.stop()).await;
+    let stop = if initial_client_stopped {
+        None
+    } else {
+        Some(timeout(CLEANUP_TIMEOUT, client.stop()).await)
+    };
     scenario?;
     match stop {
-        Ok(Ok(())) => Ok(evidence),
-        Ok(Err(error)) => Err(HarnessError::Process(format!("device stop: {error}"))),
-        Err(_) => Err(HarnessError::Timeout("device stop timed out".into())),
+        None | Some(Ok(Ok(()))) => Ok(evidence),
+        Some(Ok(Err(error))) => Err(HarnessError::Process(format!("device stop: {error}"))),
+        Some(Err(_)) => Err(HarnessError::Timeout("device stop timed out".into())),
     }
 }
 
@@ -903,6 +1059,14 @@ enum DriverEvent {
         retryable: bool,
         node_tls_reject_unauthorized: String,
         extra_ca: String,
+    },
+    /// The post-handoff public-entry-point probe, run after the old owner was
+    /// stopped and the same device identity claimed by the second relay.
+    #[serde(rename_all = "camelCase")]
+    HandoffProbe {
+        bytes: u64,
+        checksum_matches: bool,
+        public_entry_point_used: bool,
     },
     /// The one terminal line.
     Report { report: Box<DriverReport> },
@@ -962,6 +1126,10 @@ struct DriverReport {
     adapter_listing_names: i64,
     adapter_stat_size_matches: bool,
     adapter_append_refused: String,
+    non_owner_read_bytes: u64,
+    non_owner_read_checksum_matches: bool,
+    non_owner_listing_names: usize,
+    non_owner_public_entry_point_used: bool,
     failures: Vec<String>,
 }
 
@@ -1010,10 +1178,11 @@ async fn exercise(
     // mandatory outside the explicit loopback development harness", and this
     // client's own `allowInsecureLoopback` is exactly that harness and is never
     // passed by the driver.
-    let endpoint = |service: Uuid| {
+    let ingress_addr = cluster.relay("relay-c")?.consumer_addr()?;
+    let endpoint = |addr: std::net::SocketAddr, service: Uuid| {
         format!(
             "https://127.0.0.1:{}/v1/devices/{device_id}/services/{service}/fs",
-            owner_addr.port()
+            addr.port()
         )
     };
     let rw = fixture("client-rw")?;
@@ -1027,11 +1196,14 @@ async fn exercise(
         .collect::<Vec<_>>();
     let plan = serde_json::json!({
         "endpoints": {
-            "readWrite": endpoint(rw.service_id),
-            "readOnly": endpoint(ro.service_id),
-            "revision": endpoint(revision.service_id),
-            "unknown": endpoint(unknown.service_id),
-            "adapter": endpoint(adapter.service_id),
+            "readWrite": endpoint(owner_addr, rw.service_id),
+            "readOnly": endpoint(owner_addr, ro.service_id),
+            "revision": endpoint(ingress_addr, revision.service_id),
+            // The consumer closes with writes outstanding. Require that the
+            // private hop releases the owner stream and preserves uncertainty.
+            "unknown": endpoint(ingress_addr, unknown.service_id),
+            "adapter": endpoint(owner_addr, adapter.service_id),
+            "nonOwner": endpoint(ingress_addr, rw.service_id),
         },
         "token": token,
         "read": {
@@ -1058,6 +1230,16 @@ async fn exercise(
             "writePath": "/copy.bin",
             "writeBytes": ADAPTER_WRITE_BYTES,
             "listing": ["source.bin", "copy.bin"],
+        },
+        "nonOwnerCase": {
+            "readPath": "/big.bin",
+            "bytes": READ_FILE_BYTES,
+            "listing": ["big.bin", "pages", "written.bin"],
+        },
+        "handoffCase": {
+            "readPath": "/big.bin",
+            "bytes": READ_FILE_BYTES,
+            "checksum": fnv1a(&synthetic_bytes(READ_FILE_BYTES)).to_string(),
         },
     });
     evidence.endpoints_all_https = plan["endpoints"].as_object().is_some_and(|endpoints| {
@@ -1160,7 +1342,7 @@ async fn exercise(
                 advance_revision(
                     cluster,
                     harness,
-                    owner_addr,
+                    ingress_addr,
                     &ca,
                     &token,
                     device_id,
@@ -1182,6 +1364,10 @@ async fn exercise(
             }
             DriverEvent::TlsProbe { .. } => {
                 // Read from the probe's own process, not this one.
+            }
+            DriverEvent::HandoffProbe { .. } => {
+                // This mode is consumed by `handoff_probe` after the first
+                // driver has exited; it cannot occur in the rendezvous run.
             }
             DriverEvent::ReadOnlyStart => {
                 // Two exchanges have completed by now — the `unknown` case and
@@ -1349,6 +1535,10 @@ fn absorb(report: &DriverReport, evidence: &mut FsClientE2eEvidence) {
     evidence.adapter_listing_names = report.adapter_listing_names;
     evidence.adapter_stat_size_matches = report.adapter_stat_size_matches;
     evidence.adapter_append_refused = report.adapter_append_refused.clone();
+    evidence.non_owner_read_bytes = report.non_owner_read_bytes;
+    evidence.non_owner_read_checksum_matches = report.non_owner_read_checksum_matches;
+    evidence.non_owner_listing_names = report.non_owner_listing_names;
+    evidence.non_owner_public_entry_point_used = report.non_owner_public_entry_point_used;
 }
 
 /// Move the grant's revision in the catalog and wait for the change to be
@@ -1505,6 +1695,102 @@ async fn tls_probe(
     }
 }
 
+/// Run the package's composed public entry point after ownership has moved.
+/// The old connector is already stopped and the new owner is observed in the
+/// catalog before this process starts, so a successful read through relay-c is
+/// evidence of forwarding rather than a still-live owner-local session.
+async fn handoff_probe(
+    driver: &Path,
+    cluster: &ProductionCluster,
+    harness: &RunningHarness,
+    device_id: Uuid,
+    service_id: Uuid,
+    evidence: &mut FsClientE2eEvidence,
+) -> Result<()> {
+    if !driver.is_file() {
+        return Err(HarnessError::InvalidInput(
+            "the handoff probe driver is not where this gate expects it".into(),
+        ));
+    }
+    let owner_addr = cluster.relay("relay-a")?.consumer_addr()?;
+    let ingress_addr = cluster.relay("relay-c")?.consumer_addr()?;
+    evidence.non_owner_endpoint_is_distinct = owner_addr != ingress_addr;
+    let principal = &harness.topology.consumers_a[0];
+    let token = harness.oidc.issue_with(
+        &principal.name,
+        OidcTokenOptions {
+            scope: Some("echo:invoke fs:connect".to_owned()),
+            ..OidcTokenOptions::default()
+        },
+    )?;
+    let endpoint = format!(
+        "https://127.0.0.1:{}/v1/devices/{device_id}/services/{service_id}/fs",
+        ingress_addr.port()
+    );
+    let plan = serde_json::json!({
+        "endpoints": { "nonOwner": endpoint },
+        "token": token,
+        "handoffCase": {
+            "readPath": "/big.bin",
+            "bytes": READ_FILE_BYTES,
+            "checksum": fnv1a(&synthetic_bytes(READ_FILE_BYTES)).to_string(),
+        },
+    });
+    let work = tempfile::tempdir().map_err(HarnessError::Io)?;
+    let plan_path = work.path().join("handoff-plan.json");
+    write_private(
+        &plan_path,
+        &serde_json::to_vec(&plan).map_err(HarnessError::Json)?,
+    )?;
+    let ca_path = work.path().join("fixture-ca.pem");
+    std::fs::write(&ca_path, harness.pki.server_ca.certificate_pem.as_bytes())
+        .map_err(HarnessError::Io)?;
+    let output = timeout(
+        DRIVER_LINE_WAIT,
+        tokio::process::Command::new("node")
+            .arg(driver)
+            .arg(&plan_path)
+            .arg("--handoff-probe")
+            .env("NODE_EXTRA_CA_CERTS", &ca_path)
+            .env_remove("NODE_TLS_REJECT_UNAUTHORIZED")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("NODE_OPTIONS")
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| HarnessError::Timeout("the handoff probe did not finish".into()))?
+    .map_err(|error| HarnessError::Process(format!("spawning the handoff probe: {error}")))?;
+    if !output.status.success() {
+        return Err(HarnessError::Process(
+            "the handoff probe exited with a failure".into(),
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| HarnessError::Process("the handoff probe reported nothing".into()))?;
+    match serde_json::from_str::<DriverEvent>(line).map_err(HarnessError::Json)? {
+        DriverEvent::HandoffProbe {
+            bytes,
+            checksum_matches,
+            public_entry_point_used,
+        } => {
+            evidence.handoff_read_bytes = bytes;
+            evidence.handoff_read_checksum_matches = checksum_matches;
+            evidence.handoff_public_entry_point_used = public_entry_point_used;
+            Ok(())
+        }
+        _ => Err(HarnessError::Process(
+            "the handoff probe reported something other than a probe result".into(),
+        )),
+    }
+}
+
 /// Release the driver from a rendezvous.
 async fn release(stdin: &mut tokio::process::ChildStdin) -> Result<()> {
     stdin.write_all(b"go\n").await.map_err(HarnessError::Io)?;
@@ -1526,9 +1812,10 @@ async fn await_exchanges(device_client: &ConnectionHandle, count: u64) -> Result
             return Ok(ledger);
         }
         if Instant::now() >= deadline {
-            return Err(HarnessError::Timeout(
-                "the device never recorded the filesystem exchange".into(),
-            ));
+            return Err(HarnessError::Timeout(format!(
+                "filesystem exchanges recorded by the device: {} (expected {count})",
+                ledger.exchanges
+            )));
         }
         sleep(AUTHORIZATION_POLL).await;
     }
@@ -1574,6 +1861,16 @@ mod tests {
             client_module_is_the_package: true,
             public_entry_point_used: true,
             expected_owner_node: "relay-a".into(),
+            non_owner_read_bytes: READ_FILE_BYTES as u64,
+            non_owner_read_checksum_matches: true,
+            non_owner_listing_names: 3,
+            non_owner_public_entry_point_used: true,
+            handoff_owner_node: "relay-b".into(),
+            expected_handoff_owner_node: "relay-b".into(),
+            handoff_read_bytes: READ_FILE_BYTES as u64,
+            handoff_read_checksum_matches: true,
+            handoff_public_entry_point_used: true,
+            non_owner_endpoint_is_distinct: true,
             endpoints_all_https: true,
             driver_failures: Vec::new(),
             node_tls_reject_unauthorized: "unset".into(),
@@ -1720,6 +2017,38 @@ mod tests {
             }),
             ("an owner this gate did not arrange", |e| {
                 e.expected_owner_node = "relay-b".into();
+            }),
+            ("a non-owner short read", |e| e.non_owner_read_bytes = 1),
+            ("a non-owner read without a checksum", |e| {
+                e.non_owner_read_checksum_matches = false;
+            }),
+            ("a non-owner listing that did not match", |e| {
+                e.non_owner_listing_names = 0;
+            }),
+            (
+                "a non-owner probe that bypassed the public entry point",
+                |e| {
+                    e.non_owner_public_entry_point_used = false;
+                },
+            ),
+            ("a handoff owner that was not observed", |e| {
+                e.handoff_owner_node.clear();
+            }),
+            ("a handoff owner this gate did not arrange", |e| {
+                e.expected_handoff_owner_node = "relay-c".into();
+            }),
+            ("a handoff short read", |e| e.handoff_read_bytes = 1),
+            ("a handoff read without a checksum", |e| {
+                e.handoff_read_checksum_matches = false;
+            }),
+            (
+                "a handoff probe that bypassed the public entry point",
+                |e| {
+                    e.handoff_public_entry_point_used = false;
+                },
+            ),
+            ("an ingress endpoint that was the owner endpoint", |e| {
+                e.non_owner_endpoint_is_distinct = false;
             }),
             ("a plaintext endpoint", |e| e.endpoints_all_https = false),
             ("a case that did not run", |e| {

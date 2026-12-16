@@ -9,8 +9,7 @@ pub mod envelope;
 pub mod error;
 pub mod membership;
 pub mod peer_frame;
-/// Recovery approval verification is owned by the authoritative catalog
-/// crate so the catalog can gate Redis activation without a dependency cycle.
+/// Offline recovery approval contracts shared with the catalog.
 pub mod recovery {
-    pub use tunnel_catalog::recovery::*;
+    pub use tunnel_authority_core::recovery::*;
 }

@@ -7,7 +7,7 @@
 //! disagree about the same turn.
 //!
 //! It is **pure**: no clock, no socket, no child.  The vocabulary it emits is
-//! `tunnel_protocol::RESULT_OUTCOMES`, asserted here rather than retyped.
+//! `tunnel_protocol::control::RESULT_OUTCOMES`, asserted here rather than retyped.
 //!
 //! # The two rules that carry the weight
 //!
@@ -59,7 +59,7 @@ impl AcpTerminal {
     /// The `RESULT_STATUS` outcome for this terminal.
     ///
     /// The returned string is always one of
-    /// [`tunnel_protocol::RESULT_OUTCOMES`].
+    /// `tunnel_protocol::control::RESULT_OUTCOMES`.
     #[must_use]
     pub fn result_status(self) -> &'static str {
         match self {

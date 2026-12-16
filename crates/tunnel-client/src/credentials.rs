@@ -21,7 +21,7 @@ use std::{
     fs::OpenOptions,
     io::{Read, Write},
 };
-use tunnel_transport::{
+use tunnel_identity::{
     CertificateRole, TlsIdentityError, leaf_identity_from_der,
     pem::{certs, private_key},
 };
@@ -342,7 +342,7 @@ pub fn load_client_config(
     credentials: &CredentialConfig,
 ) -> Result<std::sync::Arc<rustls::ClientConfig>, CredentialError> {
     let pinned = pinned_or_read(credentials)?;
-    tunnel_transport::load_client_config_from_pem_with_alpn(
+    tunnel_identity::load_client_config_from_pem_with_alpn(
         &pinned.certificate_pem,
         &pinned.key_pem,
         &pinned.server_ca_pem,
@@ -369,7 +369,7 @@ pub fn load_key_proof_client_config(
     credentials: &CredentialConfig,
 ) -> Result<std::sync::Arc<rustls::ClientConfig>, CredentialError> {
     let pinned = pinned_or_read(credentials)?;
-    tunnel_transport::load_server_auth_client_config_from_pem_with_alpn(
+    tunnel_identity::load_server_auth_client_config_from_pem_with_alpn(
         pinned.server_ca_pem(),
         &[b"http/1.1"],
     )
@@ -467,9 +467,9 @@ impl PinnedCredentials {
     /// signer, not a copy of the key's encoding.
     pub(crate) fn key_proof_signer(
         &self,
-    ) -> Result<tunnel_transport::KeyProofSigner, CredentialError> {
+    ) -> Result<tunnel_identity::KeyProofSigner, CredentialError> {
         let key = zeroize::Zeroizing::new(private_key_from_pem(&self.key_pem)?);
-        tunnel_transport::KeyProofSigner::new(&key)
+        tunnel_identity::KeyProofSigner::new(&key)
             .map_err(|error| CredentialError::Tls(error.to_string()))
     }
 

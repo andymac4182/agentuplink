@@ -193,7 +193,7 @@ impl Error for RecoveryFenceStoreError {}
 /// writer thread, which owns every read and advance of the fence and applies
 /// them one at a time in arrival order, and the stable sidecar lock held for
 /// this instance's lifetime; a second process opening the same fence receives
-/// [`Busy`].
+/// [`Busy`](RecoveryFenceStoreError::Busy).
 #[derive(Clone, Debug)]
 pub struct RecoveryApprovalVersionStore {
     file: RecoveryFenceFile,

@@ -6,8 +6,8 @@
 //! What lives here is the part that is genuinely transport, plus [`SessionFacade`]:
 //! the device-side state one tunnel session's operations are planned against,
 //! and the one place a lease is taken and a capture identity is issued. It
-//! lives beside the fixture because the fixture is the only backend it is
-//! allowed to talk to.
+//! lives in this reusable device crate; the fixture is only one synthetic
+//! backend that exercises it.
 //!
 //! **Supervision arrived in chunk 4 and is still not *here*.** The lifecycle,
 //! the health probe and the deadman are `tunnel-cua-export`; what this file

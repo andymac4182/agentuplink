@@ -268,7 +268,12 @@ const TARGETS: &[&str] = &[
     "x86_64-apple-darwin",
 ];
 
-const M5_CRATES: &[&str] = &["tunnel-cua", "tunnel-cua-export", "tunnel-cua-fixture"];
+const M5_CRATES: &[&str] = &[
+    "tunnel-cua",
+    "tunnel-cua-device",
+    "tunnel-cua-export",
+    "tunnel-cua-fixture",
+];
 
 /// `cargo metadata` for one target, with that target's `cfg` filters applied
 /// to the resolve graph.
@@ -574,7 +579,12 @@ fn closure(root: &str) -> BTreeSet<String> {
 /// *this* closure is the defect itself.
 #[test]
 fn no_m5_crate_can_reach_a_crate_capable_of_input_or_capture() {
-    for root in ["tunnel-cua", "tunnel-cua-export", "tunnel-cua-fixture"] {
+    for root in [
+        "tunnel-cua",
+        "tunnel-cua-device",
+        "tunnel-cua-export",
+        "tunnel-cua-fixture",
+    ] {
         let reachable = closure(root);
         assert!(
             reachable.contains(root),
@@ -595,18 +605,19 @@ fn no_m5_crate_can_reach_a_crate_capable_of_input_or_capture() {
     // the fixture reaches `tunnel-cua`.
     assert!(closure("tunnel-cua").contains("tunnel-http-forward"));
     assert!(closure("tunnel-cua-fixture").contains("tunnel-cua"));
+    assert!(closure("tunnel-cua-fixture").contains("tunnel-cua-device"));
     assert!(closure("tunnel-cua-fixture").contains("serde_json"));
+    assert!(closure("tunnel-cua-device").contains("tunnel-cua-export"));
+    assert!(!closure("tunnel-cua-device").contains("tunnel-cua-fixture"));
     // A control that the closure is not merely returning everything: a crate
     // this workspace does use, but that neither M5 crate can reach.
     assert!(
         !closure("tunnel-cua").contains("agent-client-protocol"),
         "tunnel-cua must not reach the pinned ACP SDK; that edge is what json.rs avoids"
     );
-    // `tunnel-cua` does no I/O itself, but it *does* reach `tokio`
-    // transitively, through `tunnel-http-bridge`, whose `Profile` type it
-    // instantiates. Recorded rather than asserted away: "pure" here means this
-    // crate opens nothing, not that nothing below it could.
-    assert!(closure("tunnel-cua").contains("tokio"));
+    // Profile belongs to the codec. The policy crate needs no async bridge.
+    assert!(!closure("tunnel-cua").contains("tokio"));
+    assert!(!closure("tunnel-cua").contains("tunnel-http-bridge"));
     assert!(
         !manifest_dependency_names(
             &workspace_root()
@@ -736,7 +747,7 @@ fn manifest_dependency_names(manifest: &Path) -> BTreeSet<String> {
     names
 }
 
-/// Every direct dependency of the two M5 crates, **per crate**.
+/// Every direct dependency of the M5 crates, **per crate**.
 ///
 /// A denylist answers "none of the known-bad crates". This answers the
 /// stronger question for the two crates that would host the defect: "only
@@ -747,19 +758,14 @@ fn manifest_dependency_names(manifest: &Path) -> BTreeSet<String> {
 /// version was one list checked against both manifests, so `tunnel-cua-fixture`
 /// could have gained `tunnel-http-bridge` — or `tunnel-cua` an async runtime —
 /// without the test noticing, because the name was allowed *somewhere*. The
-/// pure crate and the fixture have deliberately different budgets, and a check
-/// that cannot tell them apart is not checking the thing it claims.
+/// pure crate, device library, supervisor and fixture have deliberately
+/// different budgets, and a check that cannot tell them apart is not checking
+/// the thing it claims.
 const M5_ALLOWED_DEPENDENCIES: &[(&str, &[&str])] = &[
     (
         // Pure: no async runtime, no I/O, no sockets.
         "tunnel-cua",
-        &[
-            "serde",
-            "serde_json",
-            "toml",
-            "tunnel-http-bridge",
-            "tunnel-http-forward",
-        ],
+        &["serde", "serde_json", "toml", "tunnel-http-forward"],
     ),
     (
         // The supervisor owns processes and a clock. `rustix` is the safe
@@ -780,8 +786,16 @@ const M5_ALLOWED_DEPENDENCIES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        // Reusable device transport and registries. It opens the loopback
+        // backend socket, but owns no synthetic backend or process fixture.
+        "tunnel-cua-device",
+        &["serde_json", "tokio", "tunnel-cua", "tunnel-cua-export"],
+    ),
+    (
         // The fixture binds a loopback socket, so it gets a runtime -- and
-        // nothing else. In particular **not** `tunnel-http-bridge`.
+        // the reusable device implementation. It still owns the synthetic
+        // backend and process helpers, and in particular **not**
+        // `tunnel-http-bridge`.
         "tunnel-cua-fixture",
         &[
             "rustix",
@@ -789,6 +803,7 @@ const M5_ALLOWED_DEPENDENCIES: &[(&str, &[&str])] = &[
             "tempfile",
             "tokio",
             "tunnel-cua",
+            "tunnel-cua-device",
             "tunnel-cua-export",
             "tunnel-deadman",
         ],
@@ -823,13 +838,17 @@ fn the_m5_crates_declare_only_allowlisted_dependencies() {
     // `tunnel-http-bridge` unnoticed, and now it cannot.
     let pure = M5_ALLOWED_DEPENDENCIES[0].1;
     let export = M5_ALLOWED_DEPENDENCIES[1].1;
-    let fixture = M5_ALLOWED_DEPENDENCIES[2].1;
-    assert!(pure.contains(&"tunnel-http-bridge") && !fixture.contains(&"tunnel-http-bridge"));
+    let device = M5_ALLOWED_DEPENDENCIES[2].1;
+    let fixture = M5_ALLOWED_DEPENDENCIES[3].1;
+    assert!(!pure.contains(&"tunnel-http-bridge") && !fixture.contains(&"tunnel-http-bridge"));
+    assert!(pure.contains(&"tunnel-http-forward") && !fixture.contains(&"tunnel-http-forward"));
     assert!(fixture.contains(&"tokio") && !pure.contains(&"tokio"));
     // The supervisor gets the sentinel and the pure crate does not; the pure
     // crate gets the codec and the supervisor does not. Three budgets, not one.
     assert!(export.contains(&"tunnel-deadman") && !pure.contains(&"tunnel-deadman"));
     assert!(!export.contains(&"tunnel-http-bridge"));
+    assert!(device.contains(&"tunnel-cua-export") && !device.contains(&"tunnel-cua-fixture"));
+    assert!(fixture.contains(&"tunnel-cua-device"));
 }
 
 /// Neither M5 crate declares a feature that could turn one of these on later.
@@ -842,7 +861,12 @@ fn the_m5_crates_declare_only_allowlisted_dependencies() {
 #[test]
 fn no_m5_crate_declares_any_optional_feature_yet() {
     let root = workspace_root();
-    for crate_name in ["tunnel-cua", "tunnel-cua-export", "tunnel-cua-fixture"] {
+    for crate_name in [
+        "tunnel-cua",
+        "tunnel-cua-device",
+        "tunnel-cua-export",
+        "tunnel-cua-fixture",
+    ] {
         let manifest = root.join("crates").join(crate_name).join("Cargo.toml");
         let text = std::fs::read_to_string(&manifest).expect("a readable manifest");
         let document: toml::Value = toml::from_str(&text).expect("the manifest is TOML");

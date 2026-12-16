@@ -433,14 +433,7 @@ pub struct ValidatedClaims {
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ValidatedAccessToken {
-    pub consumer: AuthenticatedConsumer,
-    pub issuer: String,
-    pub subject: String,
-    pub scopes: BTreeSet<String>,
-    pub expires_at: DateTime<Utc>,
-}
+pub use tunnel_authority_core::ValidatedAccessToken;
 
 #[derive(Debug)]
 pub enum OidcError {

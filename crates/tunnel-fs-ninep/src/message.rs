@@ -320,7 +320,7 @@ pub struct Attributes {
     pub data_version: u64,
 }
 
-/// One decoded message body, with its tag carried separately in a [`Frame`].
+/// One decoded message body, with its tag carried separately in a [`Frame`](crate::Frame).
 ///
 /// Owning rather than borrowing: `msize` bounds every field at 64 KiB, so an
 /// owned body is bounded by construction, and the session machine retains

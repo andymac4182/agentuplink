@@ -8,9 +8,8 @@ of `docs/filesystem-api.md`.  Two suites live here:
 * `gate2` — the OS-confined resolver in `crates/tunnel-fs-host`.
 * `gate3` — the 9P2000.L codec and session state machine in
   `crates/tunnel-fs-ninep`.
-* `gate4` — the endpoint, the dispatcher and the read path, which spans four
-  crates: the resolver's metadata and enumeration additions, the provider, the
-  relay route and the connector's export.
+* `gate4` — the endpoint, the dispatcher and the read path, which spans the
+  resolver, provider, 9P carrier records, relay and connector.
 * `gate5` — write grants and partial failure: the resolver's mutating
   primitives, the hard-link write rule on a real write, and the dispatcher's
   outcome ledger.
@@ -127,7 +126,6 @@ IDENTITY = CRATE / "src" / "identity.rs"
 
 PROVIDER = REPO / "crates" / "tunnel-fs-provider"
 PROVIDER_SRC = PROVIDER / "src" / "provider.rs"
-PROVIDER_RECORD = PROVIDER / "src" / "record.rs"
 METADATA = CRATE / "src" / "metadata.rs"
 RELAY = REPO / "crates" / "tunnel-relay"
 RELAY_FS = RELAY / "src" / "http" / "fs.rs"
@@ -141,6 +139,7 @@ ADAPTER_MASTRA = CLIENT_PKG / "src" / "adapters" / "mastra.ts"
 ADAPTER_OUTCOMES = CLIENT_PKG / "src" / "adapters" / "outcomes.ts"
 
 NINEP = REPO / "crates" / "tunnel-fs-ninep"
+NINEP_RECORD = NINEP / "src" / "record.rs"
 NINEP_WIRE = NINEP / "src" / "wire.rs"
 NINEP_CODEC = NINEP / "src" / "codec.rs"
 NINEP_MESSAGE = NINEP / "src" / "message.rs"
@@ -1505,7 +1504,7 @@ GATE3_CASES: list[tuple[str, list[Edit]]] = [
 ]
 
 
-# The gate-4 suite spans four crates, so it runs their tests together.  The
+# The gate-4 suite spans five crates, so it runs their tests together.  The
 # relay and the connector are large crates and each case rebuilds one of them;
 # that is the cost of measuring a guard where it lives rather than asserting it
 # from a distance.
@@ -1513,6 +1512,9 @@ GATE4_TEST = [
     "cargo",
     "test",
     "--offline",
+    "--locked",
+    "-p",
+    "tunnel-fs-ninep",
     "-p",
     "tunnel-fs-host",
     "-p",
@@ -1833,7 +1835,7 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         "the record decoder latches its first violation",
         [
             (
-                PROVIDER_RECORD,
+                NINEP_RECORD,
                 """    fn latch(&mut self, error: RecordError) -> RecordError {
         self.latched = Some(error);
         self.buffer.clear();
@@ -1850,7 +1852,7 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         "the record decoder bounds a declared length before allocating",
         [
             (
-                PROVIDER_RECORD,
+                NINEP_RECORD,
                 """        if length > MAX_RECORD_BYTES {
             return Err(self.latch(RecordError::TooLong));
         }
@@ -1863,7 +1865,7 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         "a close record must name a code in the vocabulary",
         [
             (
-                PROVIDER_RECORD,
+                NINEP_RECORD,
                 """                let Some(code) = payload.first().copied().and_then(close_code) else {
                     return Err(self.latch(RecordError::MalformedClose));
                 };""",
@@ -1975,8 +1977,8 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         [
             (
                 RELAY_FS,
-                "        .is_none_or(|value| value.trim() == revision.to_string())",
-                "        .is_none_or(|_| true)",
+                "            .is_ok_and(|text| text.trim() == revision.to_string())",
+                "            .is_ok_and(|_| true)",
             )
         ],
     ),
@@ -6199,7 +6201,7 @@ SUITES: list[Suite] = [
         ["cargo", "test", "-p", "tunnel-fs-ninep", "--locked", "--no-fail-fast"],
         GATE3_CASES,
     ),
-    Suite("gate4", [CRATE, PROVIDER, RELAY, CLIENT], GATE4_TEST, GATE4_CASES),
+    Suite("gate4", [CRATE, PROVIDER, NINEP, RELAY, CLIENT], GATE4_TEST, GATE4_CASES),
     Suite("gate5", [CRATE, PROVIDER], GATE5_TEST, GATE5_CASES),
     Suite(
         "gate6-adapters",

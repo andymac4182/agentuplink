@@ -5,17 +5,17 @@
 //! it here, so that the CLI and an embedding host with no CLI (an Electron
 //! application through a native addon: no OS signal handling of its own, no
 //! profile directory, credentials held only in memory) run the **same** loop.
-//! What differs between hosts is an argument of [`run`], never a second copy:
+//! What differs between hosts is an argument of [`run`](crate::supervisor::run), never a second copy:
 //!
-//! * **Stop requests** arrive through a [`StopSource`]. The CLI implements
-//!   it over SIGINT and SIGTERM; an embedder uses [`StopChannel`] or
-//!   [`TokenStop`]. A `disconnect` request on the supervisor socket, when
-//!   [`SupervisorIpcMode::ProfileLockAndSocket`] is selected, is merged in
-//!   here as [`StopRequest::Disconnect`].
-//! * **Output** is an [`Observer`] receiving one [`Event`] wherever the CLI
+//! * **Stop requests** arrive through a [`StopSource`](crate::supervisor::StopSource). The CLI implements
+//!   it over SIGINT and SIGTERM; an embedder uses [`StopChannel`](crate::supervisor::StopChannel) or
+//!   [`TokenStop`](crate::supervisor::TokenStop). A `disconnect` request on the supervisor socket, when
+//!   [`SupervisorIpcMode::ProfileLockAndSocket`](crate::supervisor::SupervisorIpcMode::ProfileLockAndSocket) is selected, is merged in
+//!   here as [`StopRequest::Disconnect`](crate::supervisor::StopRequest::Disconnect).
+//! * **Output** is an [`Observer`](crate::supervisor::Observer) receiving one [`Event`](crate::supervisor::Event) wherever the CLI
 //!   prints. Events carry identifiers, phases, counters, codes and bounded
 //!   messages only -- never payloads or credentials.
-//! * **Failures** are a [`SupervisorError`] carrying a closed [`Cause`],
+//! * **Failures** are a [`SupervisorError`](crate::supervisor::SupervisorError) carrying a closed [`Cause`](crate::supervisor::Cause),
 //!   whose code strings and exit statuses are the CLI's published ones.
 //!
 //! The library reads nothing behind the host's back: no environment
@@ -1135,7 +1135,7 @@ const OWNER_BUSY_RETRY_CEILING: std::time::Duration = std::time::Duration::from_
 /// How long after this supervisor started an `OWNER_BUSY` refusal is still
 /// read as the lease of a **previous process** for the same device, when
 /// [`SupervisorOptions::owner_busy_startup_grace`] is on. The same length as
-/// [`OWNER_BUSY_RECONNECT_WINDOW`], for the same reason: the relay holds a
+/// `OWNER_BUSY_RECONNECT_WINDOW`, for the same reason: the relay holds a
 /// dead session's owner lease for at most 30 s, and twice that covers it
 /// with room for a backoff step. Measured from the supervisor's start, not
 /// from the first refusal, so a host that keeps the device from connecting

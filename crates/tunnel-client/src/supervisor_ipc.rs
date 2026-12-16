@@ -31,7 +31,7 @@
 //! **The profile lock is an exclusive `flock` on `supervisor.lock`** (the
 //! socket path with its extension replaced by `lock`), opened `O_NOFOLLOW`,
 //! mode `0600`, owned by this user, and held for the supervisor's whole life
-//! ([`ProfileLock`]). The kernel releases it when the process ends, however
+//! (`ProfileLock`). The kernel releases it when the process ends, however
 //! it ends, so a SIGKILLed supervisor never leaves a stale lock. Probing,
 //! unlinking and binding the socket happen only while it is held, so two
 //! supervisors starting together cannot both decide a socket is stale and
@@ -42,7 +42,7 @@
 //! replaced; one a live listener answers (a supervisor from before the lock)
 //! is `SUPERVISOR_RUNNING` as well.
 //!
-//! **Redaction is by construction.** [`SupervisorStatus`] holds identifiers,
+//! **Redaction is by construction.** [`SupervisorStatus`](crate::supervisor_ipc::SupervisorStatus) holds identifiers,
 //! phases, counters, deadlines, a certificate expiry and export names and
 //! kinds. It has no field that can hold a path, an endpoint, certificate or
 //! key material, a ticket, a token, a canary or payload bytes, and its error

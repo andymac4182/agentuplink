@@ -1845,10 +1845,10 @@ impl PeerRuntime {
         self.bind_observed_route(scope, route, observed_at).await
     }
 
-    /// Recheck the directory for every authenticated device socket. During a
-    /// handover an ingress can still cache its former local owner epoch while
-    /// the new owner has already issued a ticket for this very data socket.
-    pub(crate) async fn resolve_device_ingress(
+    /// Recheck the directory before a device attachment or a new filesystem
+    /// session. A handover can supersede the ingress's cached local or remote
+    /// epoch even if the cached claim has time left.
+    pub(crate) async fn resolve_fresh(
         &self,
         scope: OwnerScope,
         now: DateTime<Utc>,
@@ -2534,6 +2534,18 @@ pub struct PeerExchangeRecv {
 }
 
 impl PeerExchangeRecv {
+    /// Check the same peer trust edge as the receive path after a public
+    /// admission paused for an authority read.
+    pub(crate) fn admission_lost(&self) -> bool {
+        self.admission_context
+            .as_ref()
+            .is_some_and(crate::actor::peer_admission_lost)
+            || self
+                .admission_cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+
     /// Configured peer idle bound.  A caller whose loop has other wakeups
     /// keeps one absolute deadline from it with [`Self::recv_message_until`]:
     /// [`Self::recv_message`] restarts the bound on every call.
@@ -2852,7 +2864,7 @@ pub struct InboundPeerSend {
 }
 
 impl InboundPeerSend {
-    async fn respond_with_headers(
+    pub(crate) async fn respond_with_headers(
         &mut self,
         response: Response<()>,
     ) -> Result<(), PeerRuntimeError> {

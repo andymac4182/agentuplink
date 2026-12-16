@@ -838,7 +838,7 @@ pub struct EmbeddedConfig {
     /// refuses a request header its profile does not list
     /// (`400 HTTP_INVALID_HEAD`), and only a name in this list is dropped
     /// instead.  **Absent, the list is
-    /// [`DEFAULT_EMBEDDED_DROP_REQUEST_HEADERS`]**, the names proxies and
+    /// `DEFAULT_EMBEDDED_DROP_REQUEST_HEADERS`**, the names proxies and
     /// tracing commonly add, so that an embedded relay behind a load
     /// balancer serves MCP and ACP without configuration; a list written
     /// here replaces it, and `[]` drops nothing.  At most 32 lower-case

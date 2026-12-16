@@ -1,6 +1,6 @@
 //! A live 9P2000.L filesystem session carried across a **real scheduled
 //! data-socket rotation**, over the real cluster: a consumer WSS session
-//! through the owning relay's public route, the owner actor, the device data
+//! through a remote ingress, the owner actor and a separately forwarded device data
 //! WebSocket and `tunnel-client`'s filesystem export.
 //!
 //! `docs/protocol.md` states the contract this gate exists to exercise:
@@ -460,17 +460,9 @@ async fn run(
     )
     .map_err(HarnessError::Io)?;
 
-    // The device attaches directly to relay-a, which becomes the owner, and
-    // every device socket passes this proxy so one direction of the settled
-    // data socket can be held.
-    let owner_device_addr = cluster
-        .relay("relay-a")?
-        .running
-        .as_ref()
-        .map(|running| running.device_addr)
-        .ok_or_else(|| HarnessError::Process("relay-a is not running".into()))?;
-    let proxy = TcpProxy::bind(owner_device_addr, ProxyConfig::default()).await?;
-
+    // The device opens control to A and data to B. Consumer sessions arrive at C.
+    let fanout = super::fs_real_path::split_fixture(cluster).await?;
+    let proxy = TcpProxy::bind(fanout.local_addr(), ProxyConfig::default()).await?;
     let profile_directory = tempfile::tempdir().map_err(HarnessError::Io)?;
     let mut device_profile = write_device_profile(
         profile_directory.path(),
@@ -543,8 +535,12 @@ async fn run(
         );
         eprintln!("fs rotation partial evidence: {evidence:?}");
     }
+    let routes = fanout.diagnostics();
     let stop = timeout(CLEANUP_TIMEOUT, client.stop()).await;
+    let stopped = fanout.shutdown().await;
     scenario?;
+    stopped?;
+    super::fs_real_path::check_split(&routes, 3)?;
     match stop {
         Ok(Ok(())) => Ok(evidence),
         Ok(Err(error)) => Err(HarnessError::Process(format!("device stop: {error}"))),
@@ -623,7 +619,8 @@ async fn exercise(
             sleep(POLL).await;
         }
     }
-    let owner_addr = cluster.relay("relay-a")?.consumer_addr()?;
+    // The device and snapshots remain on relay-a. Only the consumer moves.
+    let ingress_addr = cluster.relay("relay-c")?.consumer_addr()?;
     let ca = harness.pki.server_ca.certificate_der.clone();
     let token = harness.oidc.issue_with(
         &harness.topology.consumers_a[0].name,
@@ -633,7 +630,7 @@ async fn exercise(
         },
     )?;
     let target = Target {
-        consumer_addr: owner_addr,
+        consumer_addr: ingress_addr,
         device_id,
         service: service.to_string(),
     };
