@@ -1317,8 +1317,10 @@ RENEWAL_CASES: list[Case] = [
         [
             (
                 RENEWAL,
-                "    if present(&files.pending_key) && pair_matches(&files.pending_key, &files.certificate) {",
-                "    if false && present(&files.pending_key) && pair_matches(&files.pending_key, &files.certificate) {",
+                "    if present(&files.pending_key)\n"
+                "        && pair_matches_policy(&files.pending_key, &files.certificate, policy)",
+                "    if false && present(&files.pending_key)\n"
+                "        && pair_matches_policy(&files.pending_key, &files.certificate, policy)",
             )
         ],
         frozenset(
@@ -1355,7 +1357,7 @@ RENEWAL_CASES: list[Case] = [
         [
             (
                 RENEWAL,
-                "    verify_certificate_key(&chain, pending).map_err(RenewalError::Refused)?;",
+                "    verify_certificate_signing_key(&chain, pending).map_err(RenewalError::Refused)?;",
                 "    let _ = (&chain, pending);",
             )
         ],
@@ -1422,8 +1424,8 @@ RENEWAL_CASES: list[Case] = [
         [
             (
                 RENEWAL,
-                "    write_new(&files.pending_key, key_pem.as_bytes(), true)",
-                "    write_new(&files.pending_key, key_pem.as_bytes(), false)",
+                "    write_new(&files.pending_key, &key_bytes, true)",
+                "    write_new(&files.pending_key, &key_bytes, false)",
             )
         ],
         frozenset(

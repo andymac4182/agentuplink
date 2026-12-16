@@ -298,21 +298,10 @@ pub fn verify_certificate_key(
     // is wiped when it returns, on every path -- the refusals of the
     // certificate below included, which return before the key is used.
     let key = zeroize::Zeroizing::new(key);
-    let leaf = chain.first().ok_or_else(|| {
-        CredentialError::CertificateUnparseable("the chain has no end-entity certificate".into())
-    })?;
-    let (_, parsed) = x509_parser::parse_x509_certificate(leaf.as_ref())
-        .map_err(|error| CredentialError::CertificateUnparseable(error.to_string()))?;
-    let version = parsed.version();
-    if version != x509_parser::x509::X509Version::V3 {
-        return Err(CredentialError::UnsupportedCertificateVersion(
-            version.0.saturating_add(1),
-        ));
-    }
-    // The ring provider's `load_private_key`, on a borrow.
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
-        .map_err(|error| CredentialError::UnsupportedPrivateKey(error.to_string()))?;
-    verify_certificate_signing_key(chain, signing_key)
+    verify_certificate_with_signer(chain, || {
+        rustls::crypto::ring::sign::any_supported_type(&key)
+            .map_err(|error| CredentialError::UnsupportedPrivateKey(error.to_string()))
+    })
 }
 
 /// Check a certificate chain against a software or hardware-backed signer.
@@ -321,6 +310,15 @@ pub fn verify_certificate_key(
 pub fn verify_certificate_signing_key(
     chain: &[CertificateDer<'static>],
     signing_key: std::sync::Arc<dyn SigningKey>,
+) -> Result<(), CredentialError> {
+    verify_certificate_with_signer(chain, || Ok(signing_key))
+}
+
+// Parse the leaf once for either key kind, retaining the certificate-first
+// diagnostic order even when the private key is also invalid.
+fn verify_certificate_with_signer(
+    chain: &[CertificateDer<'static>],
+    load: impl FnOnce() -> Result<std::sync::Arc<dyn SigningKey>, CredentialError>,
 ) -> Result<(), CredentialError> {
     let leaf = chain.first().ok_or_else(|| {
         CredentialError::CertificateUnparseable("the chain has no end-entity certificate".into())
@@ -333,6 +331,7 @@ pub fn verify_certificate_signing_key(
             version.0.saturating_add(1),
         ));
     }
+    let signing_key = load()?;
     // The same comparison `CertifiedKey::from_der` makes, taken apart so a
     // certificate the TLS stack refuses is not reported as a key mismatch.
     // Hardware identities must also establish an exact SPKI match.
