@@ -3,7 +3,7 @@
 Vercel project `agentuplink` is connected to GitHub `andymac4182/agentuplink`.
 Production follows `main`, with `site` as the root directory and files outside
 that root excluded. Pushes to the production branch trigger Vercel builds.
-Both pages offer System, Light and Dark themes with browser-local persistence.
+The site offers System, Light and Dark themes with browser-local persistence.
 
 The guest handout at `/agent-uplink-demo.pdf` contains the public URL and
 the same QR image as the website. Regenerate it with
@@ -78,7 +78,7 @@ Main release workflow activation requires landing `.github/workflows/release.yml
 on the default branch, and all existing main CI gates must pass before packaging.
 Published builds are prereleases, not production or complete platform acceptance.
 
-Sixteen static documentation pages live in `docs/`, including `join`, the tester guide for joining an existing relay. Their reviewed content is
+Static documentation pages live in `docs/`, including `join`, the tester guide for joining an existing relay. Their reviewed content is
 maintained in `build-docs.cjs`; regenerate with `node site/build-docs.cjs` from
 the repository root. Each page records the reviewed source revision. The last deployment in `provenance.json` is historical evidence and does not certify runtime acceptance.
 The hourly thread automation fetches and reviews upstream changes, updates

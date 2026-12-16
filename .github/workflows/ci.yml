@@ -274,13 +274,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-          # **`fetch-depth: 0` is load-bearing, not tidiness.** The secret scan
-          # walks every blob reachable from every ref. Under the default
-          # shallow checkout `git rev-list --objects --all` returns one
-          # commit's objects, so the scan would report zero findings over
-          # almost nothing and look exactly like a clean history. The script's
-          # own blob floor fails the job in that case rather than passing, but
-          # the floor is the backstop; this is the fix.
+          # Scan every reachable version. The release gate rejects a
+          # shallow checkout even when the tip alone exceeds the blob floor.
           fetch-depth: 0
       - name: Install Rust 1.100.1
         run: rustup toolchain install 1.100.1 --profile minimal
@@ -318,16 +313,8 @@ jobs:
           # automatic `github.token` always carries, so the visibility check
           # runs here rather than being skipped.
           #
-          # **It was skipped, and the stated reason was wrong.** The comment
-          # claimed the check needed a token the job did not have. The effect
-          # was worse than the inaccuracy: visibility is the gate's only
-          # currently-red check, so omitting it made the automated form of the
-          # gate go green on a repository that fails the gate -- an automation
-          # that cannot report the one problem it exists to catch.
-          #
-          # The owner subsequently approved public visibility. The check now
-          # compares GitHub against repository-visibility in Cargo.toml;
-          # either kind of unexpected visibility change must fail the gate.
+          # Compare GitHub against repository-visibility in Cargo.toml.
+          # Either kind of unexpected visibility change must fail the gate.
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/m6-release-checks.py
 

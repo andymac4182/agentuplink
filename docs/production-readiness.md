@@ -19,10 +19,17 @@ with the guest instructions, selector and live monitor updates tracked in
 
 | Exercise | Result |
 | --- | --- |
-| Guest walkthrough | Mobile Chromium and WebKit paired, compared both hosted responses, selected each exit and exercised both Envoy routes. Signed-out calls returned 401. The operator rehearsal also passed with the optional Mac exit stopped. |
+| Guest walkthrough | Mobile Chromium and WebKit paired, compared both hosted responses, selected each exit and exercised both Envoy routes. Two separate guest sessions ran concurrently. One unused code expired after 181 seconds and an approved browser returned to the signed-out view after 597 seconds. Signed-out calls returned 401. The operator rehearsal also passed with the optional Mac exit stopped. |
+| Small burst of reads | From the operator Mac, the Node SDK sent 30 pairs of simultaneous status requests five seconds apart, each using a fresh TLS connection. All 60 returned the expected status, path and query. Each exit handled 30. Median latency was 689 ms and p95 was 812 ms for that route and sample. |
+| Guest requests during rotation | One approved session sent a group request every eight seconds. All 45 returned the expected result without a caller retry. Hosted A served seven status requests and Hosted B served eight. Both Envoys participated in the 15 Orders and 15 Reports exchanges. The live counters showed two data rotations on A and one on B. Anonymous requests returned 401 before pairing and after sign-out. |
 | Enrollment | Two new Secure Enclave identities joined a separate test group. On Ubuntu Arm the Bash installer ran without Python. That exit used a software key and stayed outside the group. The issued leaves lasted at most one hour. The test covered offline selection, resuming a member and revoking all three registrations. |
 | Restart and rotation | All 92 durable catalog records matched across a controlled restart using the current Redis AOF. Both exits rotated their data sockets with no receive timeouts observed. A separate local run exchanged 106,632 records across three default 300-second rotations. |
 | Failure and return | Each Envoy and then each exit was offline for 38 seconds in turn. The first rehearsal found a stale status indicator after an exit returned. With the independent monitors installed, 40 of 40 group reads and 25 of 26 direct reads succeeded. The single 503 was a direct call to the stopped exit. All four processes recovered and both cards reported ready. |
+
+Other guests can make consecutive group calls land on the same exit.
+Select **Hosted A** and **Hosted B** individually to demonstrate both.
+The [guest guide](https://agentuplink.dev/docs/http-proxy#phone) includes
+the host commands, a QR code and a link to the interactive walkthrough.
 
 The [TLS measurements](aws-pqc-compatibility.md) distinguish the hybrid
 viewer connection from the classical key exchange observed at the origin.
@@ -31,6 +38,22 @@ It cannot establish resilience to host loss, the safety of restoring an older
 snapshot or the behavior of another operator's identity provider and alarms.
 Run the [traffic checks](aws-http-production.md#decide-whether-to-take-traffic)
 against the chosen release and actual deployment.
+
+### Shared capacity
+
+The [hosted load and fairness run](https://github.com/andymac4182/agentuplink/actions/runs/49924864258/job/153872917248)
+on `4f4f6fb4` exercised echo and MCP on a GitHub runner using synthetic
+traffic. It measured a different path from the AWS HTTP demo. The load
+steps completed 1,011,373 requests and refused 17,613 before dispatch.
+The first refusals appeared at 96 concurrent echo workers and 64 MCP workers.
+
+During the separate fairness exercise, 128 busy workers competed with a
+low-rate user, first on separate exits and then on a shared exit. Counting
+both low-rate probes, 1,149 of 1,254 requests succeeded during contention.
+Connection limits refused 102 and rotation paused admission for three.
+All 2,400 baseline and all 2,400 recovery requests succeeded. The test
+requires each worker to make progress. A pass does not establish a guaranteed
+share of capacity. See M6-C126 and M6-C183 for the remaining fairness work.
 
 The wider release remains open. Track the individual checks in
 [the task ledger](tasks.md), particularly M6-C221, M6-C311 and M6-C312.

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """M6-04 release gate: dependency/licence policy, secret history scan, visibility.
 
-Three obligations, three checks, and they want different evidence:
+Five checks cover the following release requirements.
 
+  `packaging`   Verify the release targets across the manifest, build matrix,
+                packager and download page.
   `deps`        cargo-deny 0.19.6 against `deny.toml`: a fail-closed licence
                 allowlist, provenance (`sources`), and `bans`.  A *list* of
                 licences is not evidence; a policy that rejects an unknown one
@@ -11,7 +13,7 @@ Three obligations, three checks, and they want different evidence:
                 A registry crate's provenance is its checksum in `Cargo.lock`;
                 a vendored crate's is its `.cargo_vcs_info.json` commit and
                 the licence text actually sitting in the directory.
-  `secrets`     **Every blob in the full git history**, not the working tree.
+  `secrets`     Every blob reachable from local refs plus working-tree changes.
                 A rotated secret still reachable from an old commit is still
                 leaked the moment the repository is cloned -- and this
                 repository is public (see `visibility`), so history is the
@@ -115,16 +117,9 @@ OFFLINE: list[str] = ["--offline"]
 #                         crates -- a broken manifest path, a `targets` list
 #                         that excluded everything -- would still print
 #                         "licenses ok".
-#   HISTORY_BLOBS_FLOOR   At 6fad2fb, `git rev-list --all --count` is 779 and
-#                         the scan reads 4,144 blobs. (`--all`, not HEAD: HEAD
-#                         alone is 711 commits, and the 68 commits of
-#                         difference are exactly the branch and tag history a
-#                         HEAD-only scan would miss.) A scan that walked one
-#                         commit, or silently got an empty `rev-list`, would
-#                         report zero findings just as loudly as a clean
-#                         history does; a `--depth 1` clone yields 689 blobs,
-#                         which is below this floor and is proved to fail by
-#                         `control_shallow_history_fails_the_blob_floor`.
+#   HISTORY_BLOBS_FLOOR   Catch an empty or truncated object enumeration in a
+#                         full checkout. A single commit can exceed this floor
+#                         (M6-C314), so check Git's shallow flag independently.
 CRATES_FLOOR = 300
 HISTORY_BLOBS_FLOOR = 1500
 
@@ -1152,10 +1147,26 @@ def history_blobs(repo: Path) -> list[tuple[str, str]]:
     return out
 
 
+def history_floor_verdict(examined: int) -> tuple[bool, str]:
+    if examined < HISTORY_BLOBS_FLOOR:
+        return False, (
+            f"  FAIL: only {examined} blobs scanned, below the "
+            f"{HISTORY_BLOBS_FLOOR} floor. Check history enumeration."
+        )
+    return True, f"  history coverage: {examined} blobs (floor {HISTORY_BLOBS_FLOOR})"
+
+
 def check_secrets(repo: Path | None = None) -> Result:
     repo = repo or REPO
     result = Result("secrets")
     ALLOWLIST_HITS.clear()
+    depth = run(["git", "rev-parse", "--is-shallow-repository"], cwd=repo)
+    if depth.returncode or depth.stdout.strip() not in ("true", "false"):
+        result.note("  FAIL: Git could not confirm the repository depth.")
+        return result
+    if depth.stdout.strip() == "true":
+        result.note("  FAIL: shallow repository. Fetch full history (fetch-depth: 0).")
+        return result
     candidates = history_blobs(repo)
 
     # Ask git for each object's type and size in one batch rather than one
@@ -1340,21 +1351,16 @@ def check_secrets(repo: Path | None = None) -> Result:
         result.passed = False
         return result
 
-    if len(blobs) < HISTORY_BLOBS_FLOOR and repo == REPO:
-        result.note(
-            f"  FAIL: only {len(blobs)} blobs scanned, below the "
-            f"{HISTORY_BLOBS_FLOOR} floor. A `rev-list` that returned almost "
-            "nothing reports zero findings exactly as a clean history does."
-        )
-        result.passed = False
-        return result
-
     # Allowlist accounting. Both directions are failures:
     #  - an entry with no reason is a suppression nobody can re-evaluate;
     #  - an entry that matched nothing is dead, and a dead entry is a line
     #    everyone assumes is doing work. M5-C11's ninth instance is a floor
     #    that decayed the same way.
     if repo == REPO:
+        floor_ok, floor_note = history_floor_verdict(len(blobs))
+        result.note(floor_note)
+        if not floor_ok:
+            return result
         for index, allow in enumerate(SECRET_ALLOWLIST):
             hits = ALLOWLIST_HITS.get(index, 0)
             result.note(f"  allowlist[{index}] {allow.pattern_name} matched {hits} time(s)")
@@ -2102,83 +2108,33 @@ def control_history_scan_finds_a_deleted_secret() -> tuple[bool, str]:
     )
 
 
-def control_shallow_history_fails_the_blob_floor() -> tuple[bool, str]:
-    """A shallow clone must FAIL, not pass with zero findings.
-
-    This is the control for the floor itself, and it covers the most likely
-    way this gate rots into decoration: someone runs it in CI without
-    `fetch-depth: 0`, the default shallow checkout yields one commit, and the
-    history scan reports zero findings over almost nothing -- output
-    indistinguishable from a genuinely clean history.
-
-    Both sides are measured at run time and printed, and **this docstring
-    quotes no figure on purpose.** It used to state "779 commits and 4144
-    blobs at full depth" as fact beside a printed line that measured -- the
-    same split the crate-floor control had, a number a reader trusts sitting
-    where nothing recomputes it. A figure in prose goes stale in silence; a
-    figure in the output cannot.
-    """
+def control_shallow_history_is_rejected() -> tuple[bool, str]:
+    """Exercise the actual scanner on a shallow copy, whatever the tree size."""
     with tempfile.TemporaryDirectory() as tmp:
         clone = Path(tmp) / "shallow"
-        proc = subprocess.run(
-            ["git", "clone", "--depth", "1", "--no-local", "-q", REPO.as_uri(), str(clone)],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=600,
-        )
-        if proc.returncode != 0:
-            return False, f"could not make a shallow clone, so this control DID NOT RUN: {proc.stderr.strip()[:200]}"
-        commits = subprocess.run(
-            ["git", "rev-list", "--all", "--count"],
-            cwd=str(clone),
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=120,
-        ).stdout.strip()
-
-        # `check_secrets` only applies the floor to the real repository, so
-        # drive the comparison the way the real run would: scan the shallow
-        # clone and require its blob count to be under the floor.
-        blobs_line = ""
+        proc = run(["git", "clone", "--depth", "1", "--no-local", "-q", REPO.as_uri(), str(clone)])
+        if proc.returncode:
+            return False, "could not create the depth-1 clone, so this control DID NOT RUN"
         result = check_secrets(repo=clone)
-        for line in result.lines:
-            if line.strip().startswith("history:"):
-                blobs_line = line.strip()
-        match = re.search(r"(\d+) blobs scanned", blobs_line)
-        if not match:
-            return False, f"could not read a blob count from the shallow scan: {result.lines}"
-        blobs = int(match.group(1))
+        if result.passed or not any("FAIL: shallow repository" in line for line in result.lines):
+            return False, "the depth-1 clone did not fail the dedicated depth check"
+        # Avoid Git discovering a parent checkout when TMPDIR is inside it.
+        (Path(tmp) / ".git").write_text("gitdir: ./missing\n", encoding="utf-8")
+        unknown = check_secrets(repo=Path(tmp))
+        if unknown.passed or not any("could not confirm" in line for line in unknown.lines):
+            return False, "the scanner did not fail closed on a Git depth error"
+    return True, "the scanner rejects both a depth-1 clone and an unreadable repository depth"
 
-    if blobs >= HISTORY_BLOBS_FLOOR:
-        return False, (
-            f"a depth-1 clone still yielded {blobs} blobs, at or above the "
-            f"{HISTORY_BLOBS_FLOOR} floor, so the floor would not notice a shallow "
-            "checkout. Raise it, or the CI job's fetch-depth is the only defence."
-        )
-    # The full-depth figures are measured here too, rather than quoted. A
-    # remembered "4144 blobs" beside a live shallow figure is the same
-    # hard-coded-number defect the crate-floor control carried.
-    full_commits = subprocess.run(
-        ["git", "rev-list", "--all", "--count"],
-        cwd=str(REPO),
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=300,
-    ).stdout.strip()
-    # `history_blobs` returns every named object, trees included, so this is an
-    # object count and is labelled as one. The shallow figure beside it is a
-    # blob count, from the scan itself; the two are not the same measure and
-    # printing both as "blobs" invited a false comparison.
-    full_objects = len(history_blobs(REPO))
+
+def control_history_blob_floor() -> tuple[bool, str]:
+    """Exercise the same comparison used on the full repository."""
+    for count, expected in ((0, False), (HISTORY_BLOBS_FLOOR - 1, False), (HISTORY_BLOBS_FLOOR, True)):
+        accepted, note = history_floor_verdict(count)
+        if accepted != expected:
+            return False, f"unexpected history verdict at {count} blobs: {note}"
     return True, (
-        f"a depth-1 clone has {commits} commit and {blobs} blobs scanned, below the "
-        f"{HISTORY_BLOBS_FLOOR} floor; full depth right now is {full_commits} commits "
-        f"and {full_objects} named objects (trees included, so an upper bound on "
-        "blobs) -- so a shallow CI checkout fails the gate instead of reporting a "
-        "clean history"
+        f"the history floor rejects 0 and {HISTORY_BLOBS_FLOOR - 1} blobs "
+        f"and accepts {HISTORY_BLOBS_FLOOR}"
     )
 
 
@@ -2654,10 +2610,15 @@ def control_packaging_reads_the_manifest_not_a_tuple() -> tuple[bool, str]:
         return False, f"could not load {PACKAGER}, so this control DID NOT RUN"
     module = importlib.util.module_from_spec(spec)
     sys.modules["m6_package_release"] = module
+    # Isolated Python omits the script directory. Resolve the packager's
+    # sibling container_notices helper from this same checkout in either mode.
+    sys.path.insert(0, str((REPO / PACKAGER).parent))
     try:
         spec.loader.exec_module(module)
     except Exception as error:  # noqa: BLE001 - a broken import is a failed control
         return False, f"{PACKAGER} could not be imported, so this control DID NOT RUN: {error}"
+    finally:
+        sys.path.pop(0)
     accepted = sorted(module.advertised_targets())
     declared = declared_targets()
     if accepted != declared:
@@ -2935,8 +2896,12 @@ CONTROLS: dict[str, list[tuple[str, object]]] = {
             control_history_scan_finds_a_deleted_secret,
         ),
         (
-            "a shallow clone fails the blob floor instead of passing",
-            control_shallow_history_fails_the_blob_floor,
+            "a shallow clone fails regardless of its size",
+            control_shallow_history_is_rejected,
+        ),
+        (
+            "the history blob floor rejects a collapsed count",
+            control_history_blob_floor,
         ),
         (
             "uncommitted and renamed working-tree files are scanned",

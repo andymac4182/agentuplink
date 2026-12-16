@@ -2937,15 +2937,16 @@ Report expected errors caused by fault injection separately from unexplained fai
 
 ## Dependency, licence and secret checks (`scripts/m6-release-checks.py`)
 
-The M6-04 release gate. Four checks, each of which can be selected alone with
-`--check <name>`:
+The M6-04 release gate supports five checks. Run one with
+`python3 scripts/m6-release-checks.py --check <name>` or omit the selector to run all five.
 
 | Check | What it enforces | How it can fail |
 | --- | --- | --- |
-| `deps` | `cargo-deny` **0.19.6** against `deny.toml`: a fail-closed licence allowlist, `sources` provenance, and `bans`. | An SPDX expression that cannot be satisfied from the allowlist; a non-crates.io registry or git source; fewer than 300 crates resolved; a patched crate absent from the graph; fewer than 24 workspace members in the checked set; a cargo-deny version other than the pinned one. |
-| `provenance` | `Cargo.lock` integrity and the three `[patch.crates-io]` crates under `vendor/`. | A registry package with no checksum; any git source; a vendored crate with no LICENSE text, no `license` field, or no `UPSTREAM_PATCH.md`. |
-| `secrets` | 18 credential patterns across **every blob reachable from every ref**, plus the modified, untracked and renamed working tree. | Any match that is not an allowlisted digest; fewer than 1,500 blobs scanned; **any blob over the 64 MiB cap**; an allowlist entry with no reason or that matched nothing. |
-| `visibility` | The `origin` repository's GitHub visibility. **Read-only** -- it never changes a setting. | The repository is not private. A missing token or `gh` reports DID NOT RUN, which is exit 2 and is *not* a pass. **Expected to fail today** while the repository is public (M6-C01). |
+| `deps` | `cargo-deny` **0.19.6** checks licences, sources and bans against `deny.toml`. | An unsatisfied licence, an unexpected registry or Git source, fewer than 300 resolved crates, a missing patch or workspace member, or a tool version mismatch. |
+| `packaging` | The release matrix, packager and website follow the platform sets in `Cargo.toml`. | A missing or extra target, a hard-coded platform list in the packager or an unreadable declaration. |
+| `provenance` | `Cargo.lock` integrity and the three patched crates under `vendor/`. | A registry package without a checksum, any Git source or a missing licence or patch record. |
+| `secrets` | 18 credential patterns across **every blob reachable from every local ref** and changed, untracked and renamed working-tree files. | Unknown or shallow checkout depth, fewer than 1,500 historical blobs, an unexpected match, a blob over the 64 MiB cap or a stale or unexplained allowlist entry. |
+| `visibility` | A read-only comparison of GitHub visibility with `workspace.metadata.release.repository-visibility` in `Cargo.toml` (currently `public`). | Either direction of disagreement fails. A missing token or `gh` yields DID NOT RUN and exit 2. |
 
 Four properties are worth knowing before reading a green result:
 
@@ -2975,30 +2976,17 @@ Four properties are worth knowing before reading a green result:
   synthetic keys and base64 protocol frames produces a finding list nobody
   reads, and an unread list is indistinguishable from a clean one.
 
-`--self-test` runs the **eleven positive controls**, each of which plants a
-synthetic case and requires the corresponding check to go red: the licence
-policy rejecting a licence removed from the allowlist (asserted on cargo-deny's
-rejection count and verdict, not merely on a non-zero exit); the crate floor
-rejecting a collapsed count and accepting the live one; every secret pattern
-matching each of its fixtures and none matching benign text; a credential
-committed and then deleted still being found in history; uncommitted and
-**renamed** working-tree files being scanned; a `--depth 1` clone falling below
-the blob floor; the scanner not matching its own source; and a digest exception
-not suppressing a different secret in the same file.
+Run `python3 scripts/m6-release-checks.py --self-test` to exercise the checks
+on synthetic cases and temporary repositories. Use `--list-checks` for the
+current control count. CI fetches dependencies with `cargo fetch --locked`,
+checks the current RustSec advisories separately and runs the controls before
+accepting any release gate result.
 
-The CI job is ordered to run `--self-test` **before** the checks, so a scanner
-that has stopped working fails the job instead of passing it quietly. **That
-job has never executed on a hosted runner** -- GitHub Actions billing has
-blocked this repository's CI since 2026-09-11 -- so it is reviewed YAML whose
-structure was asserted locally, not a green job. Its cargo environment *was*
-exercised locally against an empty `CARGO_HOME`: without `cargo fetch --locked`
-the `--offline` checks fail with no summary record, and with it they pass at
-361 crates, which is why the fetch step exists.
-
-Run the checks against a full-depth checkout. Under a shallow clone
-`git rev-list --objects --all` returns one commit's objects, and the history
-scan would report zero findings over almost nothing; the CI job sets
-`fetch-depth: 0` and the blob floor is the backstop.
+Use a full-depth checkout. A depth-one clone of a large tree can clear a
+file-count threshold even though it omits every prior commit. The scanner
+requires `git rev-parse --is-shallow-repository` to succeed and print `false`.
+CI uses `fetch-depth: 0`. A separate minimum count catches an unexpectedly
+small scan even on a full checkout.
 
 **`--all` covers every ref this clone has, which is not the same as every ref
 the remote has.** A branch that exists only on the server, or a stale local

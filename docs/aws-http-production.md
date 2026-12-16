@@ -33,6 +33,13 @@ relay token. The relay can route a new group call to another authorized,
 connected exit. It cannot move an in-flight write or prevent downtime if
 the relay, Redis or a shared host fails.
 
+Keep concurrency bounded at each caller. A grant permits access without
+reserving a share of relay capacity. A busy caller can cause another caller
+to receive a refusal even on a different exit. Test your normal load and
+one burst before relying on the deployment. Honor a retry delay only when
+the operation is safe to repeat and its result permits a retry. See the
+[measured limits](production-readiness.md#shared-capacity).
+
 Start with a separate AWS account or isolated environment, an operator-owned
 hostname, encrypted durable storage and private administration. Put exits on
 different hosts when possible. The [one-machine demo stack](../deploy/aws/README.md)
