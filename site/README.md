@@ -47,6 +47,14 @@ steps. Edit the steps, diagram labels and example settings in
 as text before `http-proxy.js` adds navigation, playback, linkable steps
 and examples of refused requests. It makes no tunnel connections and needs
 no credentials. The copy button copies a literal `$TOKEN` placeholder.
+The `#phone` link jumps to the public QR code and instructions for the
+separate AWS tester. The browser checks read the button labels from
+`../deploy/aws/phone/index.html`, so run them with the full checkout.
+
+`/docs/configure` prepares device, service and grant TOML in the browser.
+Edit `build-configure.cjs` for the form, `configure-model.js` for validation
+and output, and `configure.js` for the interactive controls. Regenerate the
+pages and run `node site/test-configure.cjs` before browser verification.
 
 ## Documentation publishing
 
@@ -62,16 +70,16 @@ Main release workflow activation requires landing `.github/workflows/release.yml
 on the default branch, and all existing main CI gates must pass before packaging.
 Published builds are prereleases, not production or complete platform acceptance.
 
-Eleven static documentation pages live in `docs/`, including `join`, the tester guide for joining an existing relay. Their reviewed content is
+Sixteen static documentation pages live in `docs/`, including `join`, the tester guide for joining an existing relay. Their reviewed content is
 maintained in `build-docs.cjs`; regenerate with `node site/build-docs.cjs` from
-the repository root. `provenance.json` records the reviewed origin/main revision,
-not a claim that the runtime's entire acceptance suite passed at that revision.
+the repository root. Each page records the reviewed source revision. The last deployment in `provenance.json` is historical evidence and does not certify runtime acceptance.
 The hourly thread automation fetches and reviews upstream changes, updates
 public documentation when relevant, deploys website assets and verifies them.
 It must not overwrite local work, publish runtime source, or bypass Git approval.
 
 Standalone static marketing site. Deploy only this directory, never the repository root.
-No runtime credentials, backend, analytics, forms, or third-party scripts are used.
+There are no runtime credentials, backend, analytics or third-party scripts.
+The configuration form works locally and sends no information to the demo.
 The hardware photograph is AI-generated illustrative imagery, not a product screenshot.
 
 The copy intentionally describes development scope rather than general availability.

@@ -4,7 +4,7 @@
 // result on <html data-theme>, and adds the control to the header.
 (() => {
   const media = matchMedia('(prefers-color-scheme: dark)');
-  const colors = { light: '#f5f6f5', dark: '#141916' };
+  const colors = { light: '#fbf8f2', dark: '#0b1724' };
   let preference = 'system';
   try { preference = localStorage.getItem('agentuplink-theme') || 'system'; } catch {}
   if (!['system', 'light', 'dark'].includes(preference)) preference = 'system';
@@ -16,6 +16,13 @@
   apply();
   media.addEventListener('change', apply);
   document.addEventListener('DOMContentLoaded', () => {
+    const nav = document.querySelector('.docs-layout:not(.docs-wide) > details.docs-nav');
+    if (nav) {
+      const mobile = matchMedia('(max-width: 680px)');
+      const syncMenu = () => { nav.open = !mobile.matches; };
+      syncMenu();
+      mobile.addEventListener('change', syncMenu);
+    }
     apply();
     const label = document.createElement('label');
     label.className = 'theme-control';

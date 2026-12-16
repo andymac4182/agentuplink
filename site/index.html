@@ -1,15 +1,16 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8"><link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <meta charset="utf-8">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Agent Uplink is building the connection between cloud agents and the tools, files, and local agents on your computers. Outbound connections. Explicit permissions.">
+  <meta name="description" content="Agent Uplink gives cloud agents and employees grant-backed access to permitted company desktops, servers and APIs through outbound connections and mutual TLS.">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#f5f6f5" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#141916" media="(prefers-color-scheme: dark)">
-  <meta property="og:title" content="Agent Uplink - Your agents. Your machines.">
-  <meta property="og:description" content="A scoped connection from cloud agents to local capabilities. In development.">
-  <title>Agent Uplink - Your agents. Your machines.</title>
+  <meta name="theme-color" content="#fbf8f2" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b1c30" media="(prefers-color-scheme: dark)">
+  <meta property="og:title" content="Agent Uplink — Your agents. Your machines. Connected.">
+  <meta property="og:description" content="Give cloud agents and employees access to specific services on company desktops and servers.">
+  <title>Agent Uplink — Your agents. Your machines. Connected.</title>
   <link rel="stylesheet" href="/theme.css">
   <link rel="stylesheet" href="/style.css">
   <script src="/theme.js"></script>
@@ -17,53 +18,179 @@
 <body>
   <a class="skip" href="#main">Skip to content</a>
   <header class="site-header wrap">
-    <a class="brand" href="#" aria-label="Agent Uplink home"><span class="mark" aria-hidden="true">↗</span> Agent Uplink</a>
-    <nav class="site-nav" aria-label="Main navigation"><a href="/docs/">Documentation</a><a href="/docs/architecture">Architecture</a><a href="/docs/setup">Setup</a><a href="/docs/support">Support</a><a href="/brand-lab">Brand lab</a></nav>
+    <a class="brand" href="#" aria-label="Agent Uplink home"><span class="mark" aria-hidden="true">↗</span><span>Agent Uplink</span></a>
+    <nav class="site-nav" aria-label="Main navigation">
+      <a href="/docs/">Docs</a>
+      <a href="/docs/architecture">Architecture</a>
+      <a href="/docs/setup">Setup</a>
+      <a href="/docs/configure">Configure</a>
+      <a class="nav-demo" href="https://demo.agentuplink.dev/">Live demo</a>
+    </nav>
   </header>
+
   <main id="main">
     <section class="hero" aria-labelledby="hero-title">
-      <div class="wrap hero-content">
-        <p class="eyebrow"><span class="dot"></span> IN DEVELOPMENT</p>
-        <h1 id="hero-title">Agent Uplink</h1>
-        <p class="hero-line">Your agents.<br>Your machines.<br>Connected.</p>
-        <p class="hero-copy">Bring the tools and files on your computers within reach of your cloud agents. You choose what gets through.</p>
-        <a class="button" href="/docs/setup">Read the setup guide <span aria-hidden="true">↗</span></a>
-      </div>
-      <span class="photo-note">Illustrative workspace</span>
-    </section>
-    <section class="intro wrap" id="connection">
-      <p class="eyebrow">01 / THE CONNECTION</p>
-      <div class="section-heading"><h2>Keep your workflow.<br>Extend its reach.</h2><p>Your agent can run in the cloud. Your workspace can stay on your computer. Agent Uplink is building the permissioned connection between them.</p></div>
-      <ol class="flow">
-        <li><span class="step">01</span><h3>Your agent</h3><p>An authorized agent or application requests a specific device and service.</p></li>
-        <li><span class="step">02</span><h3>Agent Uplink</h3><p>The relay checks scoped grants and routes traffic to the enrolled machine.</p></li>
-        <li><span class="step">03</span><h3>Your computer</h3><p>The local client connects outbound and exposes only configured capabilities.</p></li>
-      </ol>
-      <div class="principles"><span>No inbound desktop port</span><span>Mutual TLS device identity</span><span>Explicit device and service grants</span></div>
-      <aside class="teaser" aria-labelledby="teaser-title">
-        <div><h3 id="teaser-title">See how the pieces fit together.</h3><p>Step through how the relays share one device between them, how the client on your computer connects outbound, and how a request from an agent reaches a local capability. It describes the documented design, including where it stops.</p></div>
-        <a class="text-link" href="/docs/architecture">Open the interactive architecture <span aria-hidden="true">→</span></a>
-      </aside>
-    </section>
-    <section class="capabilities" id="capabilities">
-      <div class="wrap">
-        <p class="eyebrow">02 / LOCAL CAPABILITIES, REMOTE REACH</p>
-        <div class="section-heading"><h2>A connection to what<br>your agent needs.</h2><p>One transport foundation, with purpose-built adapters. Capabilities are under active development, not a general-availability promise.</p></div>
-        <div class="capability-grid">
-          <article><span class="category">MCP</span><h3>Tools where they live.</h3><p>Connect authorized consumers to allowlisted local MCP services, with HTTP and stdio bridge work underway.</p><span class="state">Implementation in progress</span></article>
-          <article><span class="category">FILESYSTEM</span><h3>Your files. Defined boundaries.</h3><p>Scoped filesystem mounts over a shared TypeScript client, with adapters for Files SDK, Mastra, AI SDK and just-bash.</p><span class="state">Implementation in progress</span></article>
-          <article><span class="category">ACP</span><h3>Reach your local agents.</h3><p>Route agent sessions to allowlisted CLI agents supervised on your enrolled computer.</p><span class="state">Implementation in progress</span></article>
-          <article><span class="category">COMPUTER USE</span><h3>Beyond the terminal.</h3><p>Explicitly authorized computer-use adapters and synthetic fixtures. Dedicated desktop VM verification is still required.</p><a class="state" href="/docs/cua">Implementation and support limits</a></article>
+      <div class="wrap hero-grid">
+        <div class="hero-copy-block">
+          <p class="eyebrow hero-eyebrow"><span class="eyebrow-rule" aria-hidden="true"></span>DEVELOPER PREVIEW</p>
+          <h1 id="hero-title">Connect agents<br>to <span>private<br>services.</span></h1>
+          <p class="hero-copy">Give each user access to the tools and APIs they need. Exit nodes on desktops and servers open the tunnel outbound.</p>
+          <div class="hero-actions">
+            <a class="button" href="/docs/setup">Get started <span aria-hidden="true">→</span></a>
+            <a class="hero-demo-link" href="https://demo.agentuplink.dev/">Try the live demo <span aria-hidden="true">↗</span></a>
+          </div>
+        </div>
+
+        <div class="hero-drawing">
+          <svg class="uplink-diagram" viewBox="0 0 650 430" role="img" aria-labelledby="diagram-title diagram-description" xmlns="http://www.w3.org/2000/svg">
+            <title id="diagram-title">How Agent Uplink connects your company</title>
+            <desc id="diagram-description">A cloud agent sends a request to the relay. After checking the user's grant, the relay routes it to an authorized exit node over an existing outbound tunnel. A desktop and a server are shown as two separate deployments.</desc>
+            <defs>
+              <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+                <circle cx="1" cy="1" r="1" class="grid-dot"/>
+              </pattern>
+              <path id="outbound-one" d="M515 108H440Q421 108 410 126L372 192Q362 209 344 209H319"/>
+              <path id="outbound-two" d="M515 320H440Q421 320 410 302L372 236Q362 219 344 219H319"/>
+              <path id="request-in" d="M137 214H267"/>
+              <g id="corner"><path d="M0 14V0H14"/></g>
+            </defs>
+            <rect x="1" y="1" width="648" height="428" fill="url(#grid)"/>
+            <g class="plot-marks">
+              <use href="#corner" x="1" y="1"/><use href="#corner" transform="translate(649 1) rotate(90)"/>
+              <use href="#corner" transform="translate(649 429) rotate(180)"/><use href="#corner" transform="translate(1 429) rotate(270)"/>
+            </g>
+            <g class="plot-wires">
+              <use href="#request-in"/><use href="#outbound-one"/><use href="#outbound-two"/>
+              <g class="plot-trace"><use href="#request-in"/><use href="#outbound-one"/></g>
+              <path d="M194 208l7 6-7 6M468 102l-7 6 7 6M468 314l-7 6 7 6"/>
+            </g>
+            <g class="plot-node">
+              <path d="M56 238a24 24 0 0 1 -2 -48 34 34 0 0 1 65 -4 26 26 0 1 1 4 52Z"/>
+              <path class="plot-symbol" d="M74 210l16 -9 16 9-16 9zM74 219l16 9 16-9"/>
+              <path class="plot-shadow" d="M225 221L293 153 361 221 293 289Z"/>
+              <path class="plot-relay" d="M225 214L293 146 361 214 293 282Z"/>
+              <path class="plot-brand" d="M273 234L312 195M282 195H312V225"/>
+              <rect x="502" y="61" width="110" height="76" rx="6"/>
+              <path class="plot-symbol" d="M508 137h98l12 9q1 5-4 5H500q-6 0-4-5zM518 82l10 8-10 8m17 0h20"/>
+              <rect x="502" y="283" width="110" height="32" rx="5"/>
+              <rect x="502" y="321" width="110" height="32" rx="5"/>
+              <path class="plot-symbol" d="M537 299h44m-44 38h44"/>
+              <g class="plot-signal"><circle cx="518" cy="299" r="4"/><circle cx="518" cy="337" r="4"/><circle cx="596" cy="77" r="4"/></g>
+            </g>
+            <g class="plot-name" text-anchor="middle">
+              <text x="90" y="271">Cloud agent</text>
+              <text x="293" y="321">Relay</text>
+              <text x="557" y="180">Desktop</text>
+              <text x="557" y="382">Server</text>
+            </g>
+            <g class="plot-caption" text-anchor="middle">
+              <text x="90" y="295">User request</text>
+              <text x="293" y="345">Grant check</text>
+              <text x="557" y="204">Exit node A</text>
+              <text x="557" y="406">Exit node B</text>
+            </g>
+            <g class="plot-key">
+              <path d="M23 25h28"/><text x="61" y="30">Authenticated tunnel</text>
+              <path class="plot-muted" d="M23 52h28"/><text x="61" y="57">Available route</text>
+            </g>
+          </svg>
+          <a class="hero-diagram-caption" href="/docs/architecture">Follow a request through the tunnel <span aria-hidden="true">→</span></a>
         </div>
       </div>
     </section>
-    <section class="boundaries wrap">
-      <p class="eyebrow">03 / A CLEAR BOUNDARY</p>
-      <div class="section-heading"><h2>A gateway.<br>Not another agent platform.</h2><p>Keep your model, orchestration and conversation history where they belong. Agent Uplink focuses on access to local capabilities.</p></div>
-      <div class="boundary-list"><p><strong>Deliberate access</strong><span>Device, service and operation scopes, backed by local configuration.</span></p><p><strong>Honest failure semantics</strong><span>Transport delivery is not proof of a completed action. Ambiguous effects are not automatically replayed.</span></p><p><strong>An explicit trust model</strong><span>The relay terminates encrypted connections and is trusted with service traffic. This is not end-to-end encryption.</span></p></div>
+
+    <section class="principles-strip wrap" aria-label="Design principles">
+      <p><svg aria-hidden="true" viewBox="0 0 32 36"><path d="M 16 2 L 29 7 V 16 C 29 25 23 31 16 34 C 9 31 3 25 3 16 V 7 Z"></path><path d="m 9 17 5 5 9 -10"></path></svg><span>No inbound port on exit nodes</span></p>
+      <p><svg aria-hidden="true" viewBox="0 0 32 36"><path d="M 16 2 C 8 2 4 9 4 17 C 4 24 7 27 7 31 M 16 8 C 11 8 9 12 9 17 C 9 22 11 24 11 29 M 16 14 C 14 14 13 15 13 18 C 13 22 15 24 15 27 M 16 2 C 24 2 28 9 28 17 C 28 22 26 25 24 28"></path></svg><span>Mutual TLS exit-node identity</span></p>
+      <p><svg aria-hidden="true" viewBox="0 0 34 36"><path d="m 3 9 14 -7 14 7 -14 7 Z M 3 17 l 14 7 14 -7 M 3 25 l 14 7 14 -7"></path></svg><span>Per-user company API grants</span></p>
     </section>
-    <section class="status" id="status"><div class="wrap status-inner"><div><p class="eyebrow">04 / BUILDING IN THE OPEN ABOUT OUR LIMITS</p><h2>Early days.<br>Solid boundaries.</h2></div><div><p>The authenticated transport and ordered rotation have local verification evidence. Adapter, cluster, platform and release work remain. Agent Uplink is not yet a production-ready release or a generally available hosted service.</p><p class="status-footnote">Previously Agent Tunnel. Same project, a new name.</p><a class="text-link" href="#capabilities">Explore the planned capabilities <span aria-hidden="true">↑</span></a></div></div></section>
+
+    <section class="capabilities wrap" id="capabilities" aria-labelledby="capabilities-title">
+      <p class="eyebrow"><span class="eyebrow-rule" aria-hidden="true"></span>CAPABILITIES</p>
+      <div class="section-heading">
+        <h2 id="capabilities-title">Local reach,<br>deliberately scoped.</h2>
+        <p>One transport foundation for cloud agents and employees. Every capability remains behind a per-user grant and its own operation boundary.</p>
+      </div>
+      <div class="capability-grid">
+        <article class="capability-card">
+          <svg aria-hidden="true" viewBox="0 0 54 54"><path d="m 27 4 22 12 -22 12 -22 -12 Z M 5 27 l 22 12 22 -12 M 5 38 l 22 12 22 -12"></path></svg>
+          <div><span class="category">MCP</span><h3>Tools where they live.</h3><p>Connect your agent to allowlisted MCP tools and services.</p></div>
+        </article>
+        <article class="capability-card">
+          <svg aria-hidden="true" viewBox="0 0 54 54"><path d="M 8 16 h 17 l 6 7 h 15 a 4 4 0 0 1 4 4 v 19 a 4 4 0 0 1 -4 4 H 8 a 4 4 0 0 1 -4 -4 V 20 a 4 4 0 0 1 4 -4 Z"></path></svg>
+          <div><span class="category">FILES</span><h3>Boundaries for local files.</h3><p>Give your agent controlled filesystem access through scoped mounts.</p></div>
+        </article>
+        <article class="capability-card">
+          <svg aria-hidden="true" viewBox="0 0 54 54"><circle cx="12" cy="27" r="7"></circle><circle cx="42" cy="10" r="7"></circle><circle cx="42" cy="44" r="7"></circle><path d="m 18 24 17 -10 M 18 30 l 17 10"></path></svg>
+          <div><span class="category">ACP</span><h3>Agent-to-computer paths.</h3><p>Use the Agent Client Protocol for supervised local-agent integration.</p></div>
+        </article>
+        <article class="capability-card">
+          <svg aria-hidden="true" viewBox="0 0 54 54"><rect x="7" y="9" width="40" height="28" rx="3"></rect><path d="M 19 46 h 16 M 27 37 v 9"></path><path class="icon-route" d="M 13 23 h 20 M 28 17 l 7 6 -7 6"></path></svg>
+          <div><span class="category">HTTP DESTINATIONS</span><h3>Company APIs, scoped.</h3><p>Select from 2–8 configured HTTP destinations. A user grant chooses which company API a request may reach.</p></div>
+        </article>
+        <article class="capability-card">
+          <svg aria-hidden="true" viewBox="0 0 54 54"><rect x="5" y="7" width="44" height="30" rx="3"></rect><path d="M 19 47 h 16 M 27 37 v 10"></path><path class="icon-cursor" d="m 16 15 5 15 4 -6 7 4 Z"></path></svg>
+          <div><span class="category">COMPUTER USE</span><h3>Permission before action.</h3><p>Let an agent work with a local computer through explicit adapters and reviewable policy.</p></div>
+        </article>
+      </div>
+    </section>
+
+    <section class="routing wrap" id="routing" aria-labelledby="routing-title">
+      <p class="eyebrow"><span class="eyebrow-rule" aria-hidden="true"></span>THE OPERATING MODEL</p>
+      <div class="section-heading">
+        <h2 id="routing-title">A careful path from request to result.</h2>
+        <p>A cloud agent or employee chooses a tenant-scoped route. The relay authorizes the user grant, then either active exit reaches only the configured desktop or company API.</p>
+      </div>
+      <div class="routing-grid">
+        <article><span class="routing-number">01</span><h3>Exit nodes carry identity.</h3><p>Each exit node has one unique key and identity. Mutual TLS identifies the enrolled computer while its connection stays outbound.</p><a href="/docs#rolling-mtls">Read the rolling mTLS boundary <span aria-hidden="true">→</span></a></article>
+        <article><span class="routing-number">02</span><h3>Per-user grants choose the path.</h3><p>Calling clients send <code>X-Exit-Node-ID</code> or <code>X-Exit-Node-Group-ID</code> with <code>X-Service-ID</code>. Tenant-scoped grants decide what that user can run.</p><a href="/docs/tenant-routing">Explore tenant routing <span aria-hidden="true">→</span></a></article>
+        <article><span class="routing-number">03</span><h3>Active-active HTTP stays destination-bound.</h3><p>Configured destinations can rotate per request and fall back only on connect failure. Optional Envoy authorization is used only when both records opt in.</p><a href="/docs/http-proxy#envoy">See the Envoy exchange <span aria-hidden="true">→</span></a></article>
+      </div>
+    </section>
+
+    <section class="intro wrap" id="connection" aria-labelledby="connection-title">
+      <p class="eyebrow"><span class="eyebrow-rule" aria-hidden="true"></span>THE CONNECTION</p>
+      <div class="section-heading"><h2 id="connection-title">Keep your workflow.<br>Extend its reach.</h2><p>Your agent can run in the cloud, and your employees can work from a desktop. Agent Uplink is the permissioned connection to the systems your company grants them.</p></div>
+      <ol class="flow">
+        <li><span class="step">01</span><h3>Cloud agent or employee</h3><p>An authorized client requests a specific exit node, service and operation.</p></li>
+        <li><span class="step">02</span><h3>Agent Uplink</h3><p>The relay checks the user’s tenant-scoped grant and routes the permitted request.</p></li>
+        <li><span class="step">03</span><h3>Desktop or server rack</h3><p>The outbound exit node reaches only the configured local capability or company API.</p></li>
+      </ol>
+      <aside class="teaser" aria-labelledby="teaser-title">
+        <div><h3 id="teaser-title">See how the pieces fit together.</h3><p>Step through the relay, tenant grants, exit-node identity and local capability boundary. The architecture describes the documented design, including where it stops.</p></div>
+        <a class="text-link" href="/docs/architecture">Open the interactive architecture <span aria-hidden="true">→</span></a>
+      </aside>
+    </section>
+
+    <section class="boundaries wrap" aria-labelledby="boundary-title">
+      <p class="eyebrow"><span class="eyebrow-rule" aria-hidden="true"></span>THE BOUNDARY</p>
+      <div class="section-heading"><h2 id="boundary-title">A gateway.<br>Not another agent platform.</h2><p>Keep your model, orchestration and conversation history where they belong. Agent Uplink focuses on access to local capabilities, with direct or company deployment choices.</p></div>
+      <div class="boundary-list">
+        <p><strong>Deliberate access</strong><span>Tenant, exit-node, service and operation scopes backed by local configuration.</span></p>
+        <p><strong>Honest failure semantics</strong><span>Transport delivery is not proof of a completed action. Ambiguous effects are not automatically replayed.</span></p>
+        <p><strong>An explicit trust model</strong><span>The relay terminates encrypted connections and is trusted with service traffic. Hardware keys can add an optional device proof; this is not end-to-end encryption.</span></p>
+      </div>
+      <nav class="deployment-links" aria-label="Deployment and integration documentation">
+        <a href="/docs/organization"><span>01</span>Organization &amp; grants</a>
+        <a href="/docs/sdks"><span>02</span>SDKs for calling clients</a>
+        <a href="/docs/containers"><span>03</span>Direct or company deployment</a>
+        <a href="/docs/architecture"><span>04</span>Architecture model</a>
+        <a href="/docs/configure"><span>05</span>Configure a path</a>
+      </nav>
+    </section>
+
+    <section class="status" id="status" aria-labelledby="status-title">
+      <div class="wrap status-inner">
+        <div><p class="eyebrow"><span class="eyebrow-rule" aria-hidden="true"></span>BUILDING IN THE OPEN</p><h2 id="status-title">Early days.<br>Solid boundaries.</h2></div>
+        <div><p>The authenticated transport and ordered rotation have local verification evidence. Adapter, cluster, platform and release work remain. Agent Uplink is not yet a production-ready release or a generally available hosted service.</p><p class="status-footnote">Start with the <a href="/docs/configure">local configuration preview</a>, or try the <a href="https://demo.agentuplink.dev/">live HTTP demo</a>.</p><a class="text-link" href="#capabilities">Explore the capabilities <span aria-hidden="true">↑</span></a></div>
+      </div>
+    </section>
   </main>
-  <footer class="site-footer wrap"><a class="brand" href="#"><span class="mark" aria-hidden="true">↗</span> Agent Uplink</a><p>Cloud agents. Local capabilities.</p><nav aria-label="Footer"><a href="/docs/">Documentation</a><a href="/docs/architecture">Architecture</a><a href="/docs/support">Support boundaries</a><a href="#status">In development</a></nav></footer>
+
+  <footer class="site-footer wrap">
+    <a class="brand" href="#"><span class="mark" aria-hidden="true">↗</span><span>Agent Uplink</span></a>
+    <p>Cloud agents. Local capabilities.</p>
+    <nav aria-label="Footer"><a href="/docs/">Docs</a><a href="/docs/architecture">Architecture</a><a href="/docs/support">Support boundaries</a><a href="#status">In development</a></nav>
+  </footer>
 </body>
 </html>

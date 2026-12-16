@@ -176,11 +176,11 @@
     link.classList.toggle('is-active', online.a || online.b);
     send.disabled = !online.a && !online.b;
     if (!online.a && !online.b) {
-      status.textContent = 'Neither client is available. The relay returns HTTP 503 before dispatch.';
+      status.textContent = 'Neither exit node is available. The relay returns HTTP 503 before dispatch.';
     } else if (online.a && online.b) {
-      status.textContent = 'Both clients are online. Requests alternate between Client A and Client B. No request is replayed after dispatch.';
+      status.textContent = 'Both exit nodes are online. Requests alternate between Exit node A and Exit node B. No request is replayed after dispatch.';
     } else {
-      const label = online.a ? 'Client A' : 'Client B';
+      const label = online.a ? 'Exit node A' : 'Exit node B';
       status.textContent = `${label} is the only online member. It will handle the next request. No request is replayed after dispatch.`;
     }
   }
@@ -194,10 +194,140 @@
     state.next = online.a && online.b ? (selected === 'a' ? 'b' : 'a') : selected;
     for (const [key, item] of members) item.classList.toggle('is-selected', key === selected);
     const label = member.querySelector('strong').textContent;
-    const nextLabel = online.a && online.b ? ` Next request will use Client ${state.next.toUpperCase()}.` : '';
+    const nextLabel = online.a && online.b ? ` Next request will use Exit node ${state.next.toUpperCase()}.` : '';
     status.textContent = `Request ${state.request} dispatched to ${label}.${nextLabel} The relay will not replay this request.`;
   });
   presence.addEventListener('change', () => applyPresence());
   controls.hidden = false;
   applyPresence();
+})();
+
+// The Envoy panel is a browser-only explanation of two distinct bearer legs.
+// It never opens a tunnel, calls an issuer or sends a backend request.
+(() => {
+  const root = document.querySelector('.hp-envoy');
+  if (!root) return;
+  const scenario = root.querySelector('#hp-envoy-scenario');
+  const status = root.querySelector('#hp-envoy-status');
+  const backend = root.querySelector('[data-envoy-backend]');
+  const host = root.querySelector('[data-envoy-host]');
+  const nodes = new Map([...root.querySelectorAll('[data-envoy-node]')].map(node => [node.dataset.envoyNode, node]));
+  const arrows = [...root.querySelectorAll('.hp-envoy-arrow')];
+  const legs = new Map([...root.querySelectorAll('[data-envoy-leg]')].map(leg => [leg.dataset.envoyLeg, leg]));
+  const relayToken = root.querySelector('.hp-envoy-token-relay');
+  const workloadToken = root.querySelector('.hp-envoy-token-workload');
+  const exitPresence = root.querySelector('#hp-envoy-exit-presence');
+  const envoyPresence = root.querySelector('#hp-envoy-envoy-presence');
+  const dispatch = root.querySelector('#hp-envoy-dispatch');
+  const pathCards = [...root.querySelectorAll('[data-envoy-path]')];
+  const state = { next: 0, selected: null };
+  const cases = {
+    orders: {
+      host: 'orders.demo.internal',
+      active: ['caller', 'relay', 'cloudfront', 'device', 'envoy', 'backend'],
+      text: 'Orders request accepted. Envoy ext_authz returns short-lived scoped authorization for orders.demo.internal; nothing is returned to the calling client.',
+    },
+    reports: {
+      host: 'reports.demo.internal',
+      active: ['caller', 'relay', 'cloudfront', 'device', 'envoy', 'backend'],
+      text: 'Reports request accepted. Envoy ext_authz returns short-lived scoped authorization for reports.demo.internal; nothing is returned to the calling client.',
+    },
+    denied: {
+      host: 'orders.demo.internal',
+      active: ['caller', 'relay'],
+      stop: 'relay',
+      text: 'Relay denied the request after tenant or grant validation. Its bearer was consumed; the workload bearer never left the relay.',
+    },
+    rejected: {
+      host: 'orders.demo.internal',
+      active: ['caller', 'relay', 'cloudfront', 'device', 'envoy'],
+      stop: 'envoy',
+      text: 'Envoy ext_authz rejected the synthetic CI workload JWT after checking issuer, signature, audience, expiry and subject policy. No backend call and no token return to the calling client.',
+    },
+    unavailable: {
+      host: 'orders.demo.internal',
+      active: ['caller', 'relay', 'cloudfront', 'device', 'envoy'],
+      stop: 'backend',
+      text: 'Envoy has no healthy backend for the fixed vhost. The request stops without a backend call or a token return to the calling client.',
+    },
+  };
+
+  function onlineMembers() {
+    return {
+      exits: {
+        a: !['a-offline', 'none'].includes(exitPresence.value),
+        b: !['b-offline', 'none'].includes(exitPresence.value),
+      },
+      envoys: {
+        1: !['one-offline', 'none'].includes(envoyPresence.value),
+        2: !['two-offline', 'none'].includes(envoyPresence.value),
+      },
+    };
+  }
+
+  function availablePaths() {
+    const online = onlineMembers();
+    return pathCards.filter(card => online.exits[card.dataset.exitNode] && online.envoys[card.dataset.envoyBackendId]);
+  }
+
+  function updatePaths(available) {
+    const availableSet = new Set(available);
+    for (const card of pathCards) {
+      const isAvailable = availableSet.has(card);
+      card.dataset.online = String(isAvailable);
+      card.classList.toggle('is-available', isAvailable);
+      card.classList.toggle('is-selected', card === state.selected);
+    }
+  }
+
+  function pathLabel(card) {
+    return card.querySelector('strong').textContent;
+  }
+
+  function render() {
+    const current = cases[scenario.value] || cases.orders;
+    const available = availablePaths();
+    if (state.selected && !available.includes(state.selected)) state.selected = null;
+    updatePaths(available);
+    const active = new Set(current.active);
+    const allowed = scenario.value === 'orders' || scenario.value === 'reports';
+    const stop = current.stop || (!available.length && allowed ? 'backend' : null);
+    if (!available.length && allowed) active.delete('backend');
+    for (const [name, node] of nodes) {
+      node.classList.toggle('is-active', active.has(name));
+      node.classList.toggle('is-stop', name === stop);
+    }
+    arrows.forEach((arrow, index) => {
+      arrow.classList.toggle('is-active', active.has(current.active[index]) && active.has(current.active[index + 1]));
+    });
+    legs.get('relay').classList.toggle('is-active', active.has('relay'));
+    legs.get('tunnel').classList.toggle('is-active', active.has('cloudfront') && active.has('device'));
+    legs.get('envoy').classList.toggle('is-active', active.has('envoy'));
+    relayToken.classList.add('is-consumed');
+    workloadToken.classList.toggle('is-forwarded', active.has('cloudfront'));
+    backend.textContent = current.host;
+    host.textContent = current.host;
+    const pathSummary = available.length
+      ? available.length + ' of 4 paths are available. The relay round-robins across eligible paths.'
+      : 'No complete exit-node to Envoy path is available. A connection failure can move before HTTP is sent, but an admitted HTTP request is never retried.';
+    status.textContent = current.text + ' ' + pathSummary;
+    dispatch.disabled = !available.length || !allowed;
+    root.dataset.envoyOutcome = scenario.value;
+    root.dataset.envoyPaths = String(available.length);
+  }
+
+  scenario.addEventListener('change', render);
+  exitPresence.addEventListener('change', () => { state.next = 0; state.selected = null; render(); });
+  envoyPresence.addEventListener('change', () => { state.next = 0; state.selected = null; render(); });
+  dispatch.addEventListener('click', () => {
+    const available = availablePaths();
+    if (!available.length || !(scenario.value === 'orders' || scenario.value === 'reports')) return render();
+    state.selected = available[state.next % available.length];
+    state.next = (state.next + 1) % available.length;
+    updatePaths(available);
+    status.textContent = 'Sample request admitted on ' + pathLabel(state.selected) + '. A connection failure before HTTP is sent can move to the next path. After admission, there is no retry or replay.';
+  });
+  root.querySelector('.hp-envoy-controls').hidden = false;
+  root.classList.add('hp-envoy-ready');
+  render();
 })();

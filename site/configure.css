@@ -5,7 +5,7 @@
   container-type: inline-size;
   margin: var(--sp-5) 0;
 }
-.configure [hidden] { display: none; }
+.configure [hidden] { display: none !important; }
 .cfg-notice, .cfg-boundary {
   padding: 15px 18px;
   border-left: 3px solid var(--note-line);
@@ -75,6 +75,17 @@
 .cfg-service-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); margin: var(--sp-3) 0 0 28px; }
 .cfg-service-fields label:last-child { grid-column: 1 / -1; }
 .cfg-echo-fields label:last-child { grid-column: auto; }
+.cfg-upstream-primary, .cfg-upstream-secondary, .cfg-upstream-help, .cfg-host-field, .cfg-forward-auth, .cfg-forward-help { grid-column: 1 / -1; }
+.cfg-host-field .cfg-help { margin: 0; }
+.cfg-forward-auth { margin: 2px 0 0; padding: 11px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+.cfg-forward-help { margin: -4px 0 0 28px; }
+.cfg-envoy { display: grid; gap: var(--sp-3); margin: var(--sp-3) 0 0 28px; padding: 15px; border: 1px dashed var(--cfg-accent); border-radius: 7px; background: var(--cfg-accent-bg); }
+.cfg-envoy h3 { margin: 0 0 4px; font-size: 16px; }
+.cfg-envoy p { margin: 0; color: var(--text-muted); font-size: var(--fs-sm); line-height: 1.55; }
+.cfg-envoy pre { margin: 0; padding: 12px; overflow: auto; border: 1px solid var(--line); border-radius: 5px; background: var(--code-bg); }
+.cfg-envoy pre code { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.55; }
+.cfg-envoy-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.cfg-envoy-actions a { font-size: var(--fs-sm); font-weight: 650; }
 .cfg-preview { margin-top: var(--sp-6); }
 .cfg-preview-heading { display: flex; align-items: end; justify-content: space-between; gap: var(--sp-4); margin-bottom: var(--sp-3); }
 .cfg-preview-heading h2 { margin: 0; }
@@ -95,6 +106,36 @@
 .cfg-owner-grid .cfg-output header { min-height: 76px; }
 .cfg-boundary { margin-top: var(--sp-4); }
 .cfg-invalid .cfg-panel input:invalid { border-color: var(--cfg-accent); }
+.cfg-entry-list { display: grid; gap: 0; }
+.cfg-entry { position: relative; min-width: 0; }
+.cfg-entry-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-3); min-width: 0; }
+.cfg-entry-heading .cfg-check { flex: 1 1 auto; }
+.cfg-entry-heading .cfg-check strong { font-size: var(--fs-md); }
+.cfg-remove-entry { flex: 0 0 auto; min-height: 34px; padding: 5px 9px; border: 1px solid var(--line-strong); border-radius: var(--radius); color: var(--text-muted); background: transparent; font: 600 var(--fs-xs)/1.35 var(--font-sans); cursor: pointer; }
+.cfg-remove-entry:hover:enabled { color: var(--cfg-accent); border-color: var(--cfg-accent); background: var(--cfg-accent-bg); }
+.cfg-remove-entry:disabled { opacity: .45; cursor: default; }
+.cfg-entry-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); margin: var(--sp-3) 0 0 28px; }
+.cfg-entry-fields > label, .cfg-entry-fields > .cfg-field { min-width: 0; }
+.cfg-entry-fields > label:first-child, .cfg-entry-fields > label:nth-child(2) { min-width: 0; }
+.cfg-entry-fields > label:nth-child(2), .cfg-entry-fields > .cfg-subpanel, .cfg-entry-fields > .cfg-warning, .cfg-entry-fields > .cfg-help, .cfg-entry-fields > .cfg-mcp-stdio, .cfg-entry-fields > .cfg-mcp-http, .cfg-entry-fields > .cfg-grid { grid-column: 1 / -1; }
+.cfg-entry-fields > .cfg-mcp-stdio, .cfg-entry-fields > .cfg-mcp-http { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); }
+.cfg-entry-fields > .cfg-mcp-stdio > label:last-child, .cfg-entry-fields > .cfg-mcp-http > label:first-child, .cfg-entry-fields > .cfg-mcp-http > label:nth-child(2) { grid-column: 1 / -1; }
+.cfg-entry-fields textarea { width: 100%; min-height: 88px; resize: vertical; padding: 9px 11px; border: 1px solid var(--line-strong); border-radius: var(--radius); color: var(--text); background: var(--bg-raised); font: 500 var(--fs-sm)/1.45 var(--font-mono); }
+.cfg-subpanel { min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+.cfg-subpanel legend { padding: 0 6px; color: var(--text-muted); font-size: var(--fs-xs); font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.cfg-check-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 14px; }
+.cfg-check-grid .cfg-check { font-weight: 550; }
+.cfg-warning { display: grid; gap: 4px; padding: 12px; border-left: 3px solid var(--cfg-accent); border-radius: 0 6px 6px 0; background: var(--cfg-accent-bg); color: var(--text-muted); font-size: var(--fs-sm); line-height: 1.5; }
+.cfg-warning strong { color: var(--text); }
+.cfg-kind-picker { display: grid; gap: var(--sp-3); margin: var(--sp-4) 0 0 28px; padding: 15px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); }
+.cfg-kind-picker h3 { margin: 0 0 3px; font-size: 16px; }
+.cfg-kind-picker .cfg-help { margin: 0; }
+.cfg-add-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.cfg-add-kind { display: grid; gap: 3px; min-width: 0; min-height: 64px; padding: 9px 10px; border: 1px solid var(--line-strong); border-radius: 6px; color: var(--text); background: var(--bg-raised); text-align: left; cursor: pointer; }
+.cfg-add-kind:hover { border-color: var(--cfg-accent); background: var(--cfg-accent-bg); }
+.cfg-add-kind strong { font-size: var(--fs-sm); }
+.cfg-add-kind small { color: var(--text-muted); font-size: var(--fs-xs); font-weight: 500; line-height: 1.35; }
+.cfg-entry-fields input:disabled, .cfg-entry-fields select:disabled, .cfg-entry-fields textarea:disabled { color: var(--text-muted); background: var(--bg-sunken); cursor: not-allowed; }
 @container (max-width: 700px) {
   .cfg-grid-three { grid-template-columns: minmax(0, 1fr); }
   .cfg-owner-grid { grid-template-columns: minmax(0, 1fr); }
@@ -106,6 +147,8 @@
   .cfg-grid-two, .cfg-service-fields { grid-template-columns: minmax(0, 1fr); }
   .cfg-service-fields { margin-left: 0; }
   .cfg-service-fields label:last-child, .cfg-echo-fields label:last-child { grid-column: auto; }
+  .cfg-upstream-primary, .cfg-upstream-secondary, .cfg-upstream-help, .cfg-host-field, .cfg-forward-auth, .cfg-forward-help { grid-column: auto; }
+  .cfg-forward-help { margin-left: 0; }
   .cfg-service-heading { display: grid; }
   .cfg-badge { justify-self: start; }
   .cfg-input-row { grid-template-columns: minmax(0, 1fr); }
@@ -113,6 +156,14 @@
   .cfg-static-grid { grid-template-columns: minmax(0, 1fr); }
   .cfg-output header { display: grid; }
   .cfg-actions { justify-content: start; }
+  .cfg-envoy { margin-left: 0; }
+  .cfg-entry-fields, .cfg-kind-picker { margin-left: 0; }
+  .cfg-entry-fields, .cfg-entry-fields > .cfg-mcp-stdio, .cfg-entry-fields > .cfg-mcp-http { grid-template-columns: minmax(0, 1fr); }
+  .cfg-entry-fields > label:nth-child(2), .cfg-entry-fields > .cfg-subpanel, .cfg-entry-fields > .cfg-warning, .cfg-entry-fields > .cfg-help, .cfg-entry-fields > .cfg-mcp-stdio, .cfg-entry-fields > .cfg-mcp-http, .cfg-entry-fields > .cfg-grid { grid-column: auto; }
+  .cfg-entry-fields > .cfg-mcp-stdio > label:last-child, .cfg-entry-fields > .cfg-mcp-http > label:first-child, .cfg-entry-fields > .cfg-mcp-http > label:nth-child(2) { grid-column: auto; }
+  .cfg-check-grid, .cfg-add-grid { grid-template-columns: minmax(0, 1fr); }
+  .cfg-entry-heading { display: grid; }
+  .cfg-remove-entry { justify-self: start; }
 }
 @media (prefers-reduced-motion: reduce) {
   .configure * { scroll-behavior: auto; transition: none !important; }

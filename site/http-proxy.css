@@ -135,9 +135,233 @@
 .hp-phone img { display: block; width: 156px; height: auto; justify-self: center; }
 .hp-phone p, .hp-phone li { font-size: 15px; }
 .hp-phone p { margin: 0; }
-.hp-phone p:last-child { color: var(--text-muted); font-size: var(--fs-sm); }
+.hp-phone p:last-child { margin-top: var(--sp-3); color: var(--text-muted); font-size: var(--fs-sm); }
 .hp-phone ol { margin: var(--sp-3) 0; padding-left: 1.3em; }
 .hp-phone a { font-weight: 650; }
+
+.hp-envoy {
+  --envoy-signal: var(--dg-active);
+  --envoy-signal-bg: var(--dg-active-bg);
+  --envoy-workload: var(--dg-ok);
+  container-type: inline-size;
+  margin: var(--sp-5) 0;
+  padding: 22px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-raised);
+}
+.hp-envoy [hidden] { display: none; }
+.hp-envoy code { overflow-wrap: anywhere; }
+.hp-envoy-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(190px, 250px);
+  align-items: start;
+  gap: var(--sp-5);
+}
+.hp-envoy-kicker {
+  margin: 0 0 var(--sp-2);
+  color: var(--envoy-signal);
+  font: 650 var(--fs-xs)/1.5 var(--font-mono);
+  letter-spacing: .07em;
+}
+.hp-envoy h2 { margin: 0 0 8px; font-size: 21px; }
+.hp-envoy h3 { margin: 0 0 8px; font-size: 16px; }
+.hp-envoy-head p:last-child { margin: 0; max-width: 70ch; font-size: 15px; line-height: 1.55; }
+.hp-envoy-controls { display: grid; gap: 8px; align-content: start; }
+.hp-envoy-controls label { font-size: var(--fs-sm); font-weight: 650; }
+.hp-envoy-controls select {
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  color: var(--text);
+  background: var(--bg-raised);
+  font: 550 var(--fs-sm)/1.35 var(--font-sans);
+}
+.hp-envoy-controls button {
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 12px;
+  border: 1px solid var(--button-bg);
+  border-radius: var(--radius);
+  color: var(--button-text);
+  background: var(--button-bg);
+  font: 600 var(--fs-sm)/1.35 var(--font-sans);
+  cursor: pointer;
+}
+.hp-envoy-controls button:hover:enabled { background: var(--button-bg-hover); }
+.hp-envoy-controls button:disabled { opacity: .48; cursor: default; }
+.hp-envoy-flow {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr) 18px) minmax(0, 1fr);
+  align-items: stretch;
+  gap: 8px;
+  margin: var(--sp-5) 0 var(--sp-3);
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: radial-gradient(circle at 1px 1px, var(--line) 1px, transparent 1.1px) 0 0 / 16px 16px, var(--bg);
+}
+.hp-envoy-node {
+  min-width: 0;
+  display: grid;
+  align-content: start;
+  gap: 5px;
+  padding: 12px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--bg-raised);
+  line-height: 1.4;
+  transition: border-color .18s, background-color .18s, opacity .18s;
+}
+.hp-envoy-node strong { overflow-wrap: anywhere; font-size: var(--fs-sm); }
+.hp-envoy-node small { color: var(--text-muted); font-size: var(--fs-xs); line-height: 1.45; overflow-wrap: anywhere; }
+.hp-envoy-node.is-active {
+  border-color: var(--envoy-signal);
+  background: var(--envoy-signal-bg);
+  box-shadow: inset 0 0 0 1px var(--envoy-signal);
+}
+.hp-envoy-node.is-active small { color: inherit; }
+.hp-envoy-node.is-stop { border-style: dashed; border-color: var(--dg-warn); background: var(--dg-down-bg); box-shadow: none; }
+.hp-envoy-node-kicker {
+  color: var(--envoy-signal);
+  font: 650 11px/1.5 var(--font-mono);
+  letter-spacing: .05em;
+  overflow-wrap: anywhere;
+}
+.hp-envoy-arrow {
+  align-self: center;
+  color: var(--dg-dim-line);
+  font: 650 20px/1 var(--font-mono);
+  text-align: center;
+}
+.hp-envoy-arrow.is-active { color: var(--envoy-signal); }
+.hp-envoy-routes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0 0 var(--sp-3);
+}
+.hp-envoy-routes-head {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 2px;
+  font-size: var(--fs-sm);
+}
+.hp-envoy-routes-head span { color: var(--text-muted); }
+.hp-envoy-path {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+  padding: 11px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--bg-raised);
+  transition: border-color .18s, background-color .18s, opacity .18s;
+}
+.hp-envoy-path > span { color: var(--envoy-signal); font: 650 11px/1.5 var(--font-mono); letter-spacing: .05em; }
+.hp-envoy-path strong { overflow-wrap: anywhere; font-size: var(--fs-sm); }
+.hp-envoy-path small { color: var(--text-muted); font-size: var(--fs-xs); line-height: 1.45; overflow-wrap: anywhere; }
+.hp-envoy-path.is-available { border-color: var(--envoy-signal); background: var(--envoy-signal-bg); box-shadow: inset 0 0 0 1px var(--envoy-signal); }
+.hp-envoy-path.is-selected { border-color: var(--envoy-workload); box-shadow: inset 0 0 0 2px var(--envoy-workload); }
+.hp-envoy-path[data-online="false"] { opacity: .48; border-style: dashed; }
+.hp-envoy-routing-note {
+  margin: 0 0 var(--sp-4);
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+}
+.hp-envoy-token {
+  display: grid;
+  gap: 2px;
+  margin-top: 3px;
+  padding: 7px;
+  border-left: 3px solid var(--envoy-signal);
+  background: var(--envoy-signal-bg);
+}
+.hp-envoy-token-workload { border-left-color: var(--envoy-workload); }
+.hp-envoy-token code { font: 650 11px/1.35 var(--font-mono); }
+.hp-envoy-token small { color: var(--text-muted); font-size: 11px; }
+.hp-envoy-token.is-consumed { opacity: .58; }
+.hp-envoy-token.is-forwarded { opacity: 1; box-shadow: inset 0 0 0 1px var(--envoy-workload); }
+.hp-envoy-status {
+  margin: 0 0 var(--sp-4);
+  padding: 10px 12px;
+  border-left: 3px solid var(--envoy-signal);
+  background: var(--envoy-signal-bg);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+}
+.hp-envoy[data-envoy-outcome="denied"] .hp-envoy-status,
+.hp-envoy[data-envoy-outcome="rejected"] .hp-envoy-status,
+.hp-envoy[data-envoy-outcome="unavailable"] .hp-envoy-status { border-left-color: var(--dg-warn); background: var(--dg-down-bg); }
+.hp-envoy-legs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-4);
+}
+.hp-envoy-legs > div {
+  min-width: 0;
+  padding: 12px;
+  border-top: 2px solid var(--line-strong);
+}
+.hp-envoy-legs > div.is-active { border-top-color: var(--envoy-signal); }
+.hp-envoy-legs strong { font-size: var(--fs-sm); }
+.hp-envoy-legs p { margin: 5px 0 0; color: var(--text-muted); font-size: var(--fs-sm); line-height: 1.5; }
+.hp-envoy-configs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3);
+  margin-top: var(--sp-4);
+}
+.hp-envoy-config { min-width: 0; }
+.hp-envoy-config pre { margin: 0; padding: 14px; border: 1px solid var(--line); border-radius: 5px; line-height: 1.45; }
+.hp-envoy-config pre code { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-xs); }
+.hp-envoy-boundary {
+  margin: var(--sp-4) 0 0;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+}
+.hp-envoy-outcomes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 var(--sp-4);
+  margin: var(--sp-4) 0 0;
+}
+.hp-envoy-outcomes > div {
+  display: grid;
+  grid-template-columns: minmax(108px, .4fr) minmax(0, 1fr);
+  gap: var(--sp-3);
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.hp-envoy-outcomes dt { font: 650 var(--fs-xs)/1.6 var(--font-mono); }
+.hp-envoy-outcomes dd { margin: 0; color: var(--text-muted); font-size: var(--fs-sm); line-height: 1.5; overflow-wrap: anywhere; }
+
+@container (max-width: 760px) {
+  .hp-envoy { padding: 18px; }
+  .hp-envoy-head { grid-template-columns: minmax(0, 1fr); gap: var(--sp-3); }
+  .hp-envoy-flow { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .hp-envoy-arrow { transform: rotate(90deg); min-height: 18px; }
+}
+@container (max-width: 610px) {
+  .hp-envoy-legs, .hp-envoy-configs, .hp-envoy-routes { grid-template-columns: minmax(0, 1fr); }
+}
+@container (max-width: 460px) {
+  .hp-envoy { padding: 15px; }
+  .hp-envoy-outcomes { grid-template-columns: minmax(0, 1fr); }
+  .hp-envoy-outcomes > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hp-envoy-node { transition: none; }
+}
 
 /* The active-active example stays useful as plain text when JavaScript is off. */
 .hp-ha {

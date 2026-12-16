@@ -1,7 +1,7 @@
 .vercel
 README.md
 verify.cjs
-build-docs.cjs
-build-architecture.cjs
+verify-*.cjs
+build-*.cjs
 provenance.json
-test-releases.cjs
+test-*.cjs

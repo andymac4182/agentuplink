@@ -10,8 +10,8 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { chromium } = (() => { try { return require('playwright'); } catch { return require('playwright-core'); } })();
 
-const TOKENS = { light: 'rgb(245, 246, 245)', dark: 'rgb(20, 25, 22)' };
-const DOCS = ['', 'downloads', 'join', 'setup', 'architecture', 'http-proxy', 'configure', 'mcp', 'acp', 'cua', 'filesystems', 'support'];
+const TOKENS = { light: 'rgb(251, 248, 242)', dark: 'rgb(11, 23, 36)' };
+const DOCS = ['', 'downloads', 'join', 'setup', 'architecture', 'http-proxy', 'tenant-routing', 'organization', 'sdks', 'containers', 'configure', 'mcp', 'acp', 'cua', 'filesystems', 'support'];
 const shots = process.env.SITE_SHOTS || os.tmpdir();
 
 (async () => {
@@ -28,9 +28,9 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     files['/deployments.js'] = 'deployments.js';
     files['/http-proxy.css'] = 'http-proxy.css';
     files['/http-proxy.js'] = 'http-proxy.js';
-    for (const asset of ['configure.js', 'configure.css', 'configure-model.js']) files['/' + asset] = asset;
+    for (const asset of ['request-path.js', 'request-path.css', 'tenant-routing.js', 'tenant-routing.css', 'configure.js', 'configure.css', 'configure-model.js']) files['/' + asset] = asset;
     files['/phone-qr.png'] = 'phone-qr.png';
-    const doc = route.match(/^\/docs(?:\/(index|downloads|join|setup|architecture|http-proxy|configure|mcp|acp|cua|filesystems|support))?\/?$/);
+    const doc = route.match(/^\/docs(?:\/(index|downloads|join|setup|architecture|http-proxy|tenant-routing|organization|sdks|containers|configure|mcp|acp|cua|filesystems|support))?\/?$/);
     if (doc) files[route] = `docs/${doc[1] || 'index'}.html`;
     if (!files[route]) { res.writeHead(404).end(); return; }
     for (const { key, value } of headers) res.setHeader(key, value);
@@ -71,7 +71,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       const rect = element.getBoundingClientRect();
       return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
     };
-    const labels = [...document.querySelectorAll('.hp :where(h3, h4, p, strong, small, dt, dd, code), .hp-ha :where(h2, h3, p, strong, small, dt, dd, code)')];
+    const labels = [...document.querySelectorAll('.hp :where(h3, h4, p, strong, small, dt, dd, code), .hp-ha :where(h2, h3, p, strong, small, dt, dd, code), .hp-phone :where(p, li, img)')];
     const clipped = labels
       .filter(visible)
       .filter(element => {
@@ -79,7 +79,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         return rect.left < -1 || rect.right > innerWidth + 1;
       })
       .map(element => element.textContent.trim().slice(0, 80));
-    const containers = [...document.querySelectorAll('.hp, .hp-map, .hp-progress, .hp-step, .hp-story, .hp-config, .hp-files, .hp-ha, .hp-ha-flow, .hp-ha-member, .hp-ha-records, .hp-ha-outcomes')];
+    const containers = [...document.querySelectorAll('.hp, .hp-map, .hp-progress, .hp-step, .hp-story, .hp-config, .hp-files, .hp-ha, .hp-ha-flow, .hp-ha-member, .hp-ha-records, .hp-ha-outcomes, .hp-envoy, .hp-envoy-flow, .hp-envoy-routes, .hp-envoy-path')];
     const overflow = containers
       .filter(visible)
       .filter(element => element.scrollWidth > element.clientWidth + 1)
@@ -89,6 +89,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
 
   async function verifyHttpProxy() {
     await fs.mkdir(shots, { recursive: true });
+    const phoneHtml = await fs.readFile(path.join(__dirname, '../deploy/aws/phone/index.html'), 'utf8');
     const viewports = [[1440, 1000], [390, 844], [320, 740]];
     for (const [width, height] of viewports) {
       for (const colorScheme of ['light', 'dark']) {
@@ -96,17 +97,37 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         const response = await page.goto(url('/docs/http-proxy'), { waitUntil: 'networkidle' });
         await icon(page);
         assert.equal(response.status(), 200);
-        assert.match(await page.locator('h1').innerText(), /HTTP request reaches a device/);
+        assert.match(await page.locator('h1').innerText(), /HTTP request reaches an exit node/);
         assert.equal(await page.locator('link[href="/http-proxy.css"]').count(), 1);
         assert.equal(await page.locator('script[src="/http-proxy.js"]').count(), 1);
         assert.equal(await page.locator('.hp-step').count(), 8);
         assert.equal(await page.locator('.hp-files dt').count(), 4);
         assert.equal(await page.locator('.hp-ha').count(), 1);
         const walkthroughText = await page.locator('.hp-ha').innerText();
-        assert.match(walkthroughText, /X-Client-Group-ID/);
-        assert.match(walkthroughText, /client_group_id/);
+        assert.match(walkthroughText, /X-Exit-Node-Group-ID/);
+        assert.match(walkthroughText, /exit_node_group_id/);
         assert.match(walkthroughText, /simulated/i);
-        assert.equal(await page.locator('.hp-phone a').getAttribute('href'), 'https://demo.agentuplink.dev/');
+        assert.equal(await page.locator('.lede a[href="#phone"]').count(), 1);
+        assert.equal(await page.locator('#phone + .hp-phone').count(), 1);
+        const phone = page.locator('.hp-phone');
+        assert.deepEqual(await phone.locator('a').evaluateAll(links => links.map(a => a.getAttribute('href'))), [
+          'https://demo.agentuplink.dev/', 'https://demo.agentuplink.dev/enroll', '/docs/configure',
+        ]);
+        // Keep the public instructions in sync with the actual demo without starting a pairing.
+        const actions = await page.evaluate(source => {
+          const template = document.createElement('template');
+          template.innerHTML = source;
+          return ['#pair-button', '#run-button', '#reply-comparison dt', '#signout']
+            .flatMap(selector => [...template.content.querySelectorAll(selector)].map(node => node.textContent.trim()));
+        }, phoneHtml);
+        assert.equal(actions.length, 5);
+        const guide = await phone.locator('strong').allTextContents();
+        for (const label of [...actions, 'Hosted group', 'Hosted A', 'Hosted B', 'Laptop direct', 'Approve phone.command']) {
+          assert(guide.includes(label), 'Phone walkthrough is missing the current label ' + label);
+        }
+        assert.deepEqual(await phone.locator('code').allTextContents(), [
+          'agentuplink-approve', 'aws-demo', 'aws-demo-replica', 'local-demo', 'tunnel-exit-node', 'agentuplink-start',
+        ]);
         assert(await page.locator('.hp-phone img').evaluate(img => img.complete && img.naturalWidth === 468 && img.naturalHeight === 468));
         assert.equal(await background(page), TOKENS[colorScheme]);
         assert(await fits(page), 'HTTP proxy page overflows at ' + width + 'px');
@@ -145,7 +166,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       assert.equal(await page.locator('.hp-files dt:visible').count(), 4);
       assert.equal(await page.locator('.hp-ha-controls:visible').count(), 0);
       assert.equal(await page.locator('.hp-ha-outcomes dd:visible').count(), 4);
-      assert.match(await page.locator('.hp-ha').innerText(), /exact per-device Redis grant/);
+      assert.match(await page.locator('.hp-ha').innerText(), /exact per-exit-node Redis grant/);
       assert(await fits(page), 'no-JavaScript HTTP proxy page overflows');
       const layout = await httpProxyLayout(page);
       assert.deepEqual(layout.clipped, [], 'no-JavaScript HTTP proxy labels are clipped');
@@ -230,29 +251,29 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       assert.equal(await panel.locator('[data-member]').count(), 2);
 
       await send.click();
-      assert.match(await status.innerText(), /Request 1 dispatched to Client A/);
+      assert.match(await status.innerText(), /Request 1 dispatched to Exit node A/);
       await send.click();
-      assert.match(await status.innerText(), /Request 2 dispatched to Client B/);
+      assert.match(await status.innerText(), /Request 2 dispatched to Exit node B/);
       assert.equal(await panel.locator('[data-member="b"].is-selected').count(), 1);
 
       await presence.selectOption('a-offline');
       assert.equal(await panel.locator('[data-member="a"][data-online="false"]').count(), 1);
       await send.click();
-      assert.match(await status.innerText(), /dispatched to Client B/);
+      assert.match(await status.innerText(), /dispatched to Exit node B/);
       assert.match(await status.innerText(), /not replay/);
 
       await presence.selectOption('b-offline');
       await send.click();
-      assert.match(await status.innerText(), /dispatched to Client A/);
+      assert.match(await status.innerText(), /dispatched to Exit node A/);
 
       await presence.focus();
       await page.keyboard.press('Tab');
       assert.equal(await send.evaluate(button => document.activeElement === button), true);
       await page.keyboard.press('Enter');
-      assert.match(await status.innerText(), /Request 2 dispatched to Client A/);
+      assert.match(await status.innerText(), /Request 2 dispatched to Exit node A/);
       await presence.selectOption('none');
       assert.equal(await send.isDisabled(), true);
-      assert.match(await status.innerText(), /Neither client is available/);
+      assert.match(await status.innerText(), /Neither exit node is available/);
       assert.deepEqual(failures, []);
       await context.close();
       console.log('PASS HTTP proxy active-active: A/B rotation, offline failover, unavailable state and keyboard controls');
@@ -332,7 +353,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       assert.match(client, /device_auth = "mtls"/);
       assert.doesNotMatch(client, /masque|BEGIN .*KEY/i);
       assert(!client.includes(group));
-      assert((await get('service-http-output').textContent()).includes(`client_group_id = "${group}"`));
+      assert((await get('service-http-output').textContent()).includes(`exit_node_group_id = "${group}"`));
       assert(!(await get('grant-http-output').textContent()).includes(group));
       await page.locator('[data-copy="client"]').click();
       assert.equal(await page.evaluate(() => window.copiedSample), client);
@@ -346,6 +367,10 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       await get('server-host').fill('https://invalid.example/');
       assert(await page.locator('[data-download="client"]').isDisabled());
       await get('server-host').fill('relay.example');
+      assert.match(await get('key-policy-help').textContent(), /ML-DSA-65/);
+      assert(await page.locator('[data-download="client"]').isDisabled());
+      await get('key-policy').selectOption('prefer-hardware');
+      assert(await page.locator('[data-download="client"]').isEnabled());
       await get('demo').uncheck();
       await get('echo-enabled').check();
       assert.match(await get('client-output').textContent(), /type = "echo"/);
@@ -362,17 +387,49 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
 
   try {
     browser = await chromium.launch({ headless: true, channel: 'chrome' });
-    if (process.env.SITE_ONLY !== 'http-proxy') await verifyConfigure();
-    if (process.env.SITE_ONLY === 'configure') return;
-    await verifyHttpProxy();
-    if (process.env.SITE_ONLY === 'http-proxy') return;
+    const only = process.env.SITE_ONLY;
+    if (!only || only === 'configure') {
+      await verifyConfigure();
+      const { context, page, failures } = await open({ viewport: { width: 1440, height: 1000 } });
+      await page.goto(url('/docs/configure'));
+      await require('./verify-services.cjs')(page);
+      assert.deepEqual(failures, []);
+      await context.close();
+    }
+    if (!only || only === 'http-proxy') await verifyHttpProxy();
+    for (const width of [1440, 390, 320]) {
+      const { context, page, failures } = await open({ viewport: { width, height: 920 } });
+      if (!only || only === 'http-proxy') {
+        await page.goto(url('/docs/http-proxy'), { waitUntil: 'networkidle' });
+        await require('./verify-envoy.cjs')(page);
+      }
+      if (!only || only === 'architecture') {
+        await page.goto(url('/docs/architecture'), { waitUntil: 'networkidle' });
+        await require('./verify-request-path.cjs')(page);
+        await page.goto(url('/docs/tenant-routing'), { waitUntil: 'networkidle' });
+        const scenarios = page.locator('#tr-scenario');
+        const choices = await scenarios.locator('option').evaluateAll(nodes => nodes.map(n => n.value));
+        assert.equal(choices.length, 6);
+        for (const key of choices) {
+          await scenarios.selectOption(key);
+          const shown = page.locator('[data-tr-case]:visible');
+          assert.equal(await shown.count(), 1);
+          assert.equal(await shown.getAttribute('data-tr-case'), key);
+          assert.equal(await page.locator('.tr-path[data-tr-path]').innerText(), await shown.getAttribute('data-tr-path'));
+          assert(await fits(page), `tenant scenario ${key} at ${width}`);
+        }
+      }
+      assert.deepEqual(failures, []);
+      await context.close();
+    }
+    if (only) return;
 
     // 1. Existing site walk: home, brand lab, every docs page, manual theme control.
     for (const [width, height] of [[1440, 1000], [1920, 1080], [768, 1024], [390, 844], [320, 740]]) {
       const { context, page, failures } = await open({ viewport: { width, height } });
       await page.goto(base, { waitUntil: 'networkidle' });
       await icon(page);
-      assert.equal(await page.locator('h1').innerText(), 'Agent Uplink');
+      assert.match(await page.locator('h1').innerText(), /Connect agents\s*to private\s*services\./);
       for (const theme of ['dark', 'light']) {
         await page.getByLabel('Colour theme').selectOption(theme);
         assert.equal(await page.locator('html').getAttribute('data-theme'), theme);
@@ -385,7 +442,8 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
       assert(await fits(page), `home overflows at ${width}`);
       assert(await page.evaluate(() => [...document.querySelectorAll('a[href^="#"]')].every(a => a.hash === '' || a.hash === '#' || document.getElementById(a.hash.slice(1)))));
-      assert(await page.evaluate(async () => { const image = new Image(); image.src = '/hero.jpg'; await image.decode(); return image.naturalWidth > 1000; }));
+      assert(await page.locator('.uplink-diagram').isVisible());
+      assert.equal(await page.locator('.uplink-diagram title').count(), 1);
       assert.equal(await page.locator('.site-nav a[href="/docs/architecture"]').count(), 1);
       assert.equal(await page.locator('.teaser a[href="/docs/architecture"]').count(), 1);
       await page.screenshot({ path: path.join(shots, `agentuplink-dark-${width}.png`), fullPage: true });
@@ -454,7 +512,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         const caption = () => page.locator('.ax-caption').innerText();
 
         // Scenes
-        const tabs = page.getByRole('tab');
+        const tabs = page.locator('[data-ax]').getByRole('tab');
         assert.equal(await tabs.count(), 4);
         for (const [index, id] of ['cluster', 'daemon', 'agent', 'embedded'].entries()) {
           await tabs.nth(index).click();
@@ -702,7 +760,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       const { context, page, failures } = await open({ viewport: { width, height: 900 }, javaScriptEnabled: false });
       await page.goto(url('/docs/architecture'), { waitUntil: 'networkidle' });
       assert.equal(await page.locator('.ax-svg:visible').count(), 1);
-      assert.equal(await page.locator('.ax-tabs, .ax-transport, .ax-panel, [role="tab"]').count(), 0);
+      assert.equal(await page.locator('.ax-tabs, .ax-transport, .ax-panel, [data-ax] [role="tab"]').count(), 0);
       assert.equal(await page.locator('.ax-scene:visible').count(), 4);
       assert.equal(await page.locator('ol.ax-steps:visible').count(), 6);
       const steps = await page.locator('ol.ax-steps > li').count();

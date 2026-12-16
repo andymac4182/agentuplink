@@ -9,66 +9,54 @@
   color-scheme: light;
 
   /* Surfaces */
-  --bg: #f5f6f5;
+  --bg: #fbf8f2;
   --bg-raised: #ffffff;
-  --bg-sunken: #e8ede9;
-  --bg-inverse: #242b26;
+  --bg-sunken: #f0eee7;
+  --bg-inverse: #132f40;
 
   /* Text */
-  --text: #202522;
-  --text-muted: #535c56;
-  --text-faint: #5f6a62;
-  --text-on-inverse: #fafbf9;
-  --text-muted-on-inverse: #d8dfd8;
+  --text: #0b1c30;
+  --text-muted: #425365;
+  --text-faint: #55626e;
+  --text-on-inverse: #fffcf5;
+  --text-muted-on-inverse: #dce6ee;
 
   /* Lines: --line is decorative, --line-strong marks a control or boundary (3:1). */
-  --line: #d5dbd6;
-  --line-strong: #78857b;
+  --line: #d7d6cd;
+  --line-strong: #7b868a;
 
   /* Brand accent. --accent is a fill behind white text; --accent-text is for
      accent-coloured text and strokes on a page surface. */
-  --accent: #c3362b;
+  --accent: #b44810;
   --on-accent: #ffffff;
-  --accent-text: #b32f25;
-  --link: #22593f;
-  --focus: #b32f25;
+  --accent-text: #aa400d;
+  --link: #006a68;
+  --focus: #aa400d;
 
   /* Code and notes */
-  --code-bg: #e8ede9;
-  --note-bg: #e8ede9;
-  --note-line: #5f6a62;
+  --code-bg: #f0eee7;
+  --note-bg: #e9f2ed;
+  --note-line: #006a68;
 
   /* Buttons */
-  --button-bg: #202522;
+  --button-bg: #0b1c30;
   --button-text: #ffffff;
-  --button-bg-hover: #3a443d;
+  --button-bg-hover: #174655;
 
-  /* Hero photograph: light keeps the bright photo with dark text; dark lays a
-     deliberate dark scrim over the same photo and switches to light text. */
-  --hero-base: #dfe2e4;
-  --hero-scrim: linear-gradient(90deg, rgb(245 246 245 / 0.55), rgb(245 246 245 / 0) 62%);
-  --hero-scrim-narrow: linear-gradient(rgb(245 246 245 / 0.74), rgb(245 246 245 / 0.74));
-  --hero-text: #202522;
-  --hero-text-muted: #3d4640;
-  --hero-accent: #c3362b;
-  --hero-button-bg: #202522;
-  --hero-button-text: #ffffff;
-  --hero-chip-bg: rgb(245 246 245 / 0.92);
-  --hero-chip-text: #535c56;
 
   /* Diagram */
   --dg-node-bg: #ffffff;
-  --dg-node-line: #4f5a53;
-  --dg-link: #4f5a53;
-  --dg-dim-line: #89938c;
-  --dg-dim-text: #69746c;
-  --dg-zone: #78857b;
-  --dg-active: #b32f25;
-  --dg-active-bg: #fbe9e6;
-  --dg-ok: #22593f;
-  --dg-ok-bg: #e2f0e8;
-  --dg-warn: #8a5a00;
-  --dg-down-bg: #e8ede9;
+  --dg-node-line: #395363;
+  --dg-link: #395363;
+  --dg-dim-line: #839399;
+  --dg-dim-text: #546774;
+  --dg-zone: #7b868a;
+  --dg-active: #aa400d;
+  --dg-active-bg: #fff0df;
+  --dg-ok: #006a68;
+  --dg-ok-bg: #e4f2ee;
+  --dg-warn: #824c00;
+  --dg-down-bg: #f0eee7;
 
   /* Scales */
   --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -85,7 +73,7 @@
   --sp-6: 32px;
   --sp-7: 48px;
   --sp-8: 72px;
-  --radius: 4px;
+  --radius: 8px;
   --gutter: 40px;
 }
 
@@ -95,99 +83,79 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
-    --bg: #141916;
-    --bg-raised: #1c2320;
-    --bg-sunken: #222a25;
-    --bg-inverse: #0d110f;
-    --text: #edf1ee;
-    --text-muted: #b9c4bb;
-    --text-faint: #a3b0a6;
-    --text-on-inverse: #fafbf9;
-    --text-muted-on-inverse: #d8dfd8;
-    --line: #333d36;
-    --line-strong: #7d8c81;
-    --accent: #c3362b;
+    --bg: #0b1724;
+    --bg-raised: #122437;
+    --bg-sunken: #192b3b;
+    --bg-inverse: #08131d;
+    --text: #f7f3ea;
+    --text-muted: #bfced7;
+    --text-faint: #a6bbc9;
+    --text-on-inverse: #fffcf5;
+    --text-muted-on-inverse: #dce6ee;
+    --line: #324757;
+    --line-strong: #788f9e;
+    --accent: #b44810;
     --on-accent: #ffffff;
-    --accent-text: #ff8a7c;
-    --link: #9ed4b6;
-    --focus: #ff8a7c;
-    --code-bg: #222a25;
-    --note-bg: #222a25;
-    --note-line: #a3b0a6;
-    --button-bg: #edf1ee;
-    --button-text: #141916;
+    --accent-text: #ffad79;
+    --link: #74d8cb;
+    --focus: #ffad79;
+    --code-bg: #192b3b;
+    --note-bg: #192b3b;
+    --note-line: #a6bbc9;
+    --button-bg: #f7f3ea;
+    --button-text: #0b1724;
     --button-bg-hover: #ffffff;
-    --hero-base: #2a2f2c;
-    --hero-scrim: linear-gradient(90deg, rgb(14 18 16 / 0.88), rgb(14 18 16 / 0.84) 45%, rgb(14 18 16 / 0.6));
-    --hero-scrim-narrow: linear-gradient(rgb(14 18 16 / 0.86), rgb(14 18 16 / 0.86));
-    --hero-text: #edf1ee;
-    --hero-text-muted: #c5cfc7;
-    --hero-accent: #ff8a7c;
-    --hero-button-bg: #edf1ee;
-    --hero-button-text: #141916;
-    --hero-chip-bg: rgb(20 25 22 / 0.9);
-    --hero-chip-text: #b9c4bb;
-    --dg-node-bg: #1c2320;
-    --dg-node-line: #b4c0b7;
-    --dg-link: #b4c0b7;
-    --dg-dim-line: #6a776e;
-    --dg-dim-text: #8d9b91;
-    --dg-zone: #7d8c81;
-    --dg-active: #ff8a7c;
-    --dg-active-bg: #3a2320;
-    --dg-ok: #9ed4b6;
-    --dg-ok-bg: #1f3329;
+    --dg-node-bg: #122437;
+    --dg-node-line: #adc0d1;
+    --dg-link: #adc0d1;
+    --dg-dim-line: #677c8f;
+    --dg-dim-text: #a2b4c7;
+    --dg-zone: #788f9e;
+    --dg-active: #ffad79;
+    --dg-active-bg: #39271e;
+    --dg-ok: #74d8cb;
+    --dg-ok-bg: #123634;
     --dg-warn: #e8b85a;
-    --dg-down-bg: #222a25;
+    --dg-down-bg: #192b3b;
   }
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #141916;
-  --bg-raised: #1c2320;
-  --bg-sunken: #222a25;
-  --bg-inverse: #0d110f;
-  --text: #edf1ee;
-  --text-muted: #b9c4bb;
-  --text-faint: #a3b0a6;
-  --text-on-inverse: #fafbf9;
-  --text-muted-on-inverse: #d8dfd8;
-  --line: #333d36;
-  --line-strong: #7d8c81;
-  --accent: #c3362b;
+  --bg: #0b1724;
+  --bg-raised: #122437;
+  --bg-sunken: #192b3b;
+  --bg-inverse: #08131d;
+  --text: #f7f3ea;
+  --text-muted: #bfced7;
+  --text-faint: #a6bbc9;
+  --text-on-inverse: #fffcf5;
+  --text-muted-on-inverse: #dce6ee;
+  --line: #324757;
+  --line-strong: #788f9e;
+  --accent: #b44810;
   --on-accent: #ffffff;
-  --accent-text: #ff8a7c;
-  --link: #9ed4b6;
-  --focus: #ff8a7c;
-  --code-bg: #222a25;
-  --note-bg: #222a25;
-  --note-line: #a3b0a6;
-  --button-bg: #edf1ee;
-  --button-text: #141916;
+  --accent-text: #ffad79;
+  --link: #74d8cb;
+  --focus: #ffad79;
+  --code-bg: #192b3b;
+  --note-bg: #192b3b;
+  --note-line: #a6bbc9;
+  --button-bg: #f7f3ea;
+  --button-text: #0b1724;
   --button-bg-hover: #ffffff;
-  --hero-base: #2a2f2c;
-  --hero-scrim: linear-gradient(90deg, rgb(14 18 16 / 0.88), rgb(14 18 16 / 0.84) 45%, rgb(14 18 16 / 0.6));
-  --hero-scrim-narrow: linear-gradient(rgb(14 18 16 / 0.86), rgb(14 18 16 / 0.86));
-  --hero-text: #edf1ee;
-  --hero-text-muted: #c5cfc7;
-  --hero-accent: #ff8a7c;
-  --hero-button-bg: #edf1ee;
-  --hero-button-text: #141916;
-  --hero-chip-bg: rgb(20 25 22 / 0.9);
-  --hero-chip-text: #b9c4bb;
-  --dg-node-bg: #1c2320;
-  --dg-node-line: #b4c0b7;
-  --dg-link: #b4c0b7;
-  --dg-dim-line: #6a776e;
-  --dg-dim-text: #8d9b91;
-  --dg-zone: #7d8c81;
-  --dg-active: #ff8a7c;
-  --dg-active-bg: #3a2320;
-  --dg-ok: #9ed4b6;
-  --dg-ok-bg: #1f3329;
+  --dg-node-bg: #122437;
+  --dg-node-line: #adc0d1;
+  --dg-link: #adc0d1;
+  --dg-dim-line: #677c8f;
+  --dg-dim-text: #a2b4c7;
+  --dg-zone: #788f9e;
+  --dg-active: #ffad79;
+  --dg-active-bg: #39271e;
+  --dg-ok: #74d8cb;
+  --dg-ok-bg: #123634;
   --dg-warn: #e8b85a;
-  --dg-down-bg: #222a25;
+  --dg-down-bg: #192b3b;
 }
 
 /* Base */
@@ -206,7 +174,7 @@ a { color: var(--link); text-underline-offset: 4px; }
 a:hover { text-decoration-thickness: 2px; }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; border-radius: 2px; }
 code, pre, kbd { font-family: var(--font-mono); }
-.wrap { width: min(1200px, calc(100% - 2 * var(--gutter))); margin-inline: auto; }
+.wrap { width: min(1376px, calc(100% - 2 * var(--gutter))); margin-inline: auto; }
 .eyebrow, .kicker {
   font: 600 var(--fs-xs)/1.6 var(--font-mono);
   color: var(--text-faint);
@@ -229,14 +197,20 @@ code, pre, kbd { font-family: var(--font-mono); }
 }
 .brand {
   display: inline-flex; align-items: center; gap: 10px;
-  font-weight: 720; font-size: 20px; white-space: nowrap;
+  font-weight: 790; letter-spacing: -.048em; font-size: 25px; white-space: nowrap;
   color: var(--text); text-decoration: none;
 }
 .brand:hover { text-decoration: none; }
 .mark {
   display: grid; place-items: center; width: 30px; height: 30px;
-  background: var(--accent); color: var(--on-accent);
-  font-size: 24px; line-height: 1; border-radius: 2px;
+  color: var(--accent-text);
+  font-size: 0; position: relative;
+}
+.mark::before, .mark::after { content: ""; position: absolute; border-radius: 2px; }
+.mark::before { width: 29px; height: 4px; background: currentColor; transform: rotate(-45deg); }
+.mark::after {
+  box-sizing: border-box; width: 20px; height: 20px; top: 3px; right: 3px;
+  border-top: 4px solid; border-right: 4px solid;
 }
 .site-nav { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-5); margin-left: auto; font-size: var(--fs-sm); font-weight: 550; }
 .site-nav a { color: var(--text); text-decoration: none; padding-block: var(--sp-1); }
@@ -277,9 +251,11 @@ code, pre, kbd { font-family: var(--font-mono); }
 @media (max-width: 900px) { :root { --gutter: 24px; } }
 @media (max-width: 600px) {
   :root { --gutter: 20px; }
-  .site-header { min-height: 0; }
-  .brand { font-size: 18px; }
-  .site-nav { order: 3; width: 100%; margin-left: 0; gap: var(--sp-1) var(--sp-4); font-size: 13px; }
+  .site-header { min-height: 0; gap: 12px 6px; }
+  .theme-control { font-size: 0; gap: 0; }
+  .theme-control select { font-size: 13px; padding: 5px; }
+  .brand { font-size: 20px; }
+  .site-nav { order: 3; width: 100%; margin-left: 0; gap: 4px 14px; font-size: 13px; }
   .theme-control { margin-left: auto; }
   .site-footer nav { margin-left: 0; width: 100%; }
 }
@@ -291,4 +267,15 @@ code, pre, kbd { font-family: var(--font-mono); }
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
   }
+}
+
+.site-nav a[href^="https://demo.agentuplink.dev"] { color: var(--link); font-weight: 700; }
+.site-nav a[href^="https://demo.agentuplink.dev"]::after { content: " ↗"; }
+@media (min-width: 901px) {
+  .site-header { min-height: 82px; }
+  .site-nav { gap: 16px clamp(19px, 2vw, 36px); font-size: 15px; }
+}
+@media (min-width:601px) and (max-width:960px) {
+  .site-nav { margin-left: 0; order: 3; width: 100%; }
+  .theme-control { margin-left: auto; }
 }

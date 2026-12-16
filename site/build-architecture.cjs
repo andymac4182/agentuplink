@@ -25,8 +25,8 @@ const parts = {
     name: 'Public load balancer',
     is: 'The public entry to the relays. It may hand any connection to any relay; no sticky routing is needed.',
     holds: 'No Agent Uplink state.',
-    trusted: 'Reachability only. For device sockets it must pass TCP straight through, so mutual TLS ends inside the relay. Certificate headers forwarded from the internet are never trusted. In the embedded deployment it terminates TLS instead, and devices prove their key in protocol.',
-    lost: 'No new connections reach the relays until it returns. Sockets passing through it drop and the client reconnects with backoff.',
+    trusted: 'Reachability only. This view uses direct TCP passthrough so the relay terminates device mTLS. Certificate headers forwarded from the internet are never trusted. In the embedded deployment it terminates TLS instead, and devices prove their key in protocol.',
+    lost: 'No new connections reach the relays until it returns. Sockets passing through it drop and the exit node reconnects with backoff.',
   },
   relay: {
     name: 'Relay',
@@ -50,8 +50,8 @@ const parts = {
     lost: 'Relays become unready and refuse new work as their signed records lapse (60-second lifetime, refreshed every 20 seconds). A relay that starts while the authority is unreachable stays unready. An outage shared by every relay does not, by itself, make them drop the devices they hold.',
   },
   device: {
-    name: 'Client daemon',
-    is: 'The Agent Uplink client running on the user\'s computer. It dials out to a relay. Nothing listens for inbound connections on the computer.',
+    name: 'Exit node',
+    is: 'The Agent Uplink exit node running on the user\'s computer. It dials out to a relay. Nothing listens for inbound connections on the computer.',
     holds: 'The device private key and certificate, in protected local storage, and the local export configuration that names what may be reached.',
     trusted: 'The final decision. It checks every operation against the grant bound to the stream and against its own local configuration, so effective access is the intersection of the two.',
     lost: 'The device shows as offline and requests for it return a device-offline error; nothing is queued. It reconnects by itself with jittered exponential backoff (1 second rising to 60 by default) and starts a fresh session.',
@@ -161,7 +161,7 @@ const scenes = [
       { title: 'The lease is released or expires', nodes: 'redis', owner: 'none', down: '$own', sockets: '',
         text: 'On a clean stop the relay releases its lease at once. After a crash the lease stays in Redis until it expires, 30 seconds by default, and reconnects are refused as owner-busy until then.' },
       { title: 'The device reconnects', nodes: 'device lb relay-$new', flow: 'ctl-$new', owner: 'none', down: '$own', at: '$new', sockets: 'ctl',
-        text: 'The client retries with backoff. The load balancer hands its new control socket to another relay, here {new}.' },
+        text: 'The exit node retries with backoff. The load balancer hands its new control socket to another relay, here {new}.' },
       { title: 'A new owner under a newer fence', nodes: 'relay-$new redis device', flow: 'store-$new data-$new', owner: '$new', down: '$own', sockets: 'ctl data',
         text: '{new} claims the lease. Redis increments the device\'s owner epoch, so the new owner token outranks the old one, and the device starts a fresh session.' },
       { title: 'A stale owner is refused', nodes: 'relay-$own redis', flow: 'store-$own', owner: '$new', stale: '$own', sockets: 'ctl data',
@@ -174,16 +174,16 @@ const scenes = [
     id: 'daemon',
     tab: 'Daemon connection',
     title: 'How the daemon on the user\'s computer connects',
-    intro: 'The client only ever dials out. It holds two WebSockets in steady state, both authenticated with the device\'s own certificate, and briefly a third while the data socket is rotated.',
+    intro: 'The exit node only ever dials out. It holds two WebSockets in steady state, both authenticated with the device\'s own certificate, and briefly a third while the data socket is rotated.',
     main: [
       { title: 'Outbound only', nodes: 'device lb relay-$own', flow: 'ctl-$own', sockets: 'ctl',
-        text: 'The client dials the relay\'s device listener. The computer opens no inbound port, and the load balancer passes TCP straight through so the TLS handshake ends inside the relay.' },
+        text: 'The exit node dials the relay\'s device listener. The computer opens no inbound port, and the load balancer passes TCP straight through so the TLS handshake ends inside the relay.' },
       { title: 'Control socket with mutual TLS', nodes: 'device relay-$own', flow: 'ctl-$own', sockets: 'ctl',
-        text: 'The client verifies the relay\'s certificate and presents its per-device certificate. The relay checks the chain, identity, validity and revocation before it accepts the WebSocket.' },
+        text: 'The exit node verifies the relay\'s certificate and presents its per-device certificate. The relay checks the chain, identity, validity and revocation before it accepts the WebSocket.' },
       { title: 'Hello, welcome and ownership', nodes: 'device relay-$own redis', flow: 'ctl-$own store-$own ctl-$own<', sockets: 'ctl',
-        text: 'The client says hello and the two agree a protocol version. The relay takes ownership of the device and replies with the session, its limits, the heartbeat and rotation policy, and a short-lived single-use ticket.' },
+        text: 'The exit node says hello and the two agree a protocol version. The relay takes ownership of the device and replies with the session, its limits, the heartbeat and rotation policy, and a short-lived single-use ticket.' },
       { title: 'Data socket with certificate and ticket', nodes: 'device relay-$own', flow: 'data-$own',
-        text: 'The client opens a second outbound WebSocket, again with mutual TLS, and presents the ticket. The owner consumes the ticket once; the certificate and the ticket are both required.' },
+        text: 'The exit node opens a second outbound WebSocket, again with mutual TLS, and presents the ticket. The owner consumes the ticket once; the certificate and the ticket are both required.' },
       { title: 'Two sockets in steady state', nodes: 'device relay-$own', links: 'ctl-$own data-$own',
         text: 'The relay reports that data is ready and only then admits streams. The control socket carries coordination; the data socket carries every stream\'s payload.' },
       { title: 'Heartbeats', nodes: 'device relay-$own redis', flow: 'ctl-$own ctl-$own< store-$own',
@@ -196,7 +196,7 @@ const scenes = [
     altBack: 'Back to steady state',
     alt: [
       { title: 'Prepare a third socket', nodes: 'device relay-$own', flow: 'ctl-$own< cand-$own', sockets: 'ctl data cand',
-        text: 'Every 300 seconds by default the owner asks for a rotation and issues a fresh ticket. The client opens a replacement data socket, so for a bounded time there are three sockets.' },
+        text: 'Every 300 seconds by default the owner asks for a rotation and issues a fresh ticket. The exit node opens a replacement data socket, so for a bounded time there are three sockets.' },
       { title: 'Pause new streams', nodes: 'relay-$own', links: 'ctl-$own', sockets: 'ctl data cand',
         text: 'The owner pauses new stream opens and fixes the list of streams this rotation covers. A request arriving now is held for at most 1.5 seconds, then refused as not dispatched and retryable.' },
       { title: 'Writes freeze at a fence', nodes: 'device relay-$own', flow: 'ctl-$own ctl-$own<', sockets: 'ctl data cand',
@@ -260,8 +260,8 @@ const scenes = [
         text: 'The load balancer needs no sticky routing. A data socket that arrives at an instance other than the owner is carried once over the private peer link, exactly as a consumer request would be.' },
       { title: 'Node signs the consumer in', nodes: 'consumer lb relay-$in', flow: 'pub lb-$in',
         text: 'Node authenticates the user with its own login, then signs a token that lives about 60 seconds and that the relay\'s existing token verifier accepts. The relay still checks the grant for the named device and service itself.' },
-      { title: 'The client inside an Electron app', nodes: 'device caps', flow: 'local',
-        text: 'An Electron app loads the client as a native addon in a utility process. It dials out and reconnects by itself with the same supervisor the command-line client uses, and reports its state to the app as events.' },
+      { title: 'The exit node inside an Electron app', nodes: 'device caps', flow: 'local',
+        text: 'An Electron app loads the exit node as a native addon in a utility process. It dials out and reconnects by itself with the same supervisor the command-line client uses, and reports its state to the app as events.' },
       { title: 'If an instance stops', nodes: 'relay-a relay-b relay-c authority',
         text: 'A restarted instance is ready again only after the authority\'s next publication, up to about 20 seconds. While a member is missing from the peer mesh the other instances refuse new device sockets, until it returns or the operator removes it from the membership.' },
     ],
@@ -280,7 +280,7 @@ const layouts = {
       lb: [40, 104, 400, 48, 'Public load balancer', 'any relay, no sticky routing'],
       redis: [600, 104, 240, 48, 'Redis', 'catalog, leases, signed records'],
       'relay-a': [40, 230, 220, 74], 'relay-b': [320, 230, 220, 74], 'relay-c': [600, 230, 220, 74],
-      device: [280, 414, 300, 60, 'Client daemon', 'on the user\'s computer'],
+      device: [280, 414, 300, 60, 'Exit node', 'on the user\'s computer'],
       caps: [280, 504, 300, 52, 'Local capabilities', 'MCP · ACP · files · HTTP forward'],
     },
     lbX: [110, 240, 370], redisX: [650, 720, 790], topOffset: 40,
@@ -297,7 +297,7 @@ const layouts = {
       lb: [4, 86, 138, 46, 'Load balancer', 'public entry'],
       redis: [158, 86, 138, 46, 'Redis', 'catalog + leases'],
       'relay-a': [0, 196, 88, 74], 'relay-b': [106, 196, 88, 74], 'relay-c': [212, 196, 88, 74],
-      device: [30, 348, 240, 56, 'Client daemon', 'outbound only, no inbound port'],
+      device: [30, 348, 240, 56, 'Exit node', 'outbound only, no inbound port'],
       caps: [30, 434, 240, 52, 'Local capabilities', 'MCP · ACP · files · HTTP'],
     },
     lbX: [30, 73, 116], redisX: [184, 227, 270], topOffset: 16,
@@ -334,7 +334,7 @@ function links(layout) {
     const relay = `relay-${id}`;
     [['ctl', 'l-control', 'Control socket'], ['data', 'l-data', 'Data socket'], ['cand', 'l-candidate', 'Replacement data socket']].forEach(([kind, part, name], i) => {
       const shown = id === defaults.own && kind !== 'cand';
-      out.push([`${kind}-${id}`, kind, part, `${name} from the client daemon to ${relayName(id)}`, line(layout.socketX[i], n.device[1], cx(relay) + layout.socketOffset[i], bottom(relay)), !shown]);
+      out.push([`${kind}-${id}`, kind, part, `${name} from the exit node to ${relayName(id)}`, line(layout.socketX[i], n.device[1], cx(relay) + layout.socketOffset[i], bottom(relay)), !shown]);
     });
   }
   out.push(['local', 'local', 'l-local', 'Local hand-off from the daemon to a capability', line(cx('device'), bottom('device'), cx('device'), n.caps[1])]);
@@ -360,7 +360,7 @@ function svg(name) {
   };
   const link = ([id, kind, part, title, d, off]) => `<g class="ax-link ax-k-${kind}${off ? ' is-off' : ''}" data-link="${id}" data-part="${part}" data-name="${esc(title)}"><path class="ax-link-hit" d="${d}"/><path class="ax-link-line" d="${d}"/></g>`;
   const b = layout.boundary;
-  return `<svg class="ax-svg ax-${name}" data-packet="${layout.packet}" viewBox="${layout.viewBox}" role="img" aria-labelledby="ax-svg-title-${name} ax-svg-desc-${name}" xmlns="http://www.w3.org/2000/svg"><title id="ax-svg-title-${name}">Agent Uplink architecture diagram</title><desc id="ax-svg-desc-${name}">An agent or application reaches a public load balancer in front of three relays. The relays share one Redis, whose membership records are signed by a separate authority, and reach each other over private peer links. A client daemon on the user's computer holds an outbound control socket and data socket to the relay that owns it, and hands requests to local capabilities. The numbered steps below the diagram describe each flow in words.</desc><line class="ax-boundary" x1="${b.x1}" y1="${b.y}" x2="${b.x2}" y2="${b.y}"/>${b.label ? `<text class="ax-zone" x="${b.lx}" y="${b.ly}">${esc(b.label)}</text>` : ''}<g class="ax-links">${links(layout).map(link).join('')}</g><g class="ax-nodes">${Object.entries(layout.nodes).map(node).join('')}</g><g class="ax-packets" aria-hidden="true"></g></svg>`;
+  return `<svg class="ax-svg ax-${name}" data-packet="${layout.packet}" viewBox="${layout.viewBox}" role="img" aria-labelledby="ax-svg-title-${name} ax-svg-desc-${name}" xmlns="http://www.w3.org/2000/svg"><title id="ax-svg-title-${name}">Agent Uplink architecture diagram</title><desc id="ax-svg-desc-${name}">An agent or application reaches a public load balancer in front of three relays. The relays share one Redis, whose membership records are signed by a separate authority, and reach each other over private peer links. A exit node on the user's computer holds an outbound control socket and data socket to the relay that owns it, and hands requests to local capabilities. The numbered steps below the diagram describe each flow in words.</desc><line class="ax-boundary" x1="${b.x1}" y1="${b.y}" x2="${b.x2}" y2="${b.y}"/>${b.label ? `<text class="ax-zone" x="${b.lx}" y="${b.ly}">${esc(b.label)}</text>` : ''}<g class="ax-links">${links(layout).map(link).join('')}</g><g class="ax-nodes">${Object.entries(layout.nodes).map(node).join('')}</g><g class="ax-packets" aria-hidden="true"></g></svg>`;
 }
 
 const fill = text => esc(text).replace(/\{(in|own|new)\}/g, (_, key) => `<span data-var="${key}">${relayName(defaults[key])}</span>`);
@@ -386,7 +386,7 @@ function partsList() {
 }
 
 function render() {
-  return `<section class="ax" data-ax aria-labelledby="ax-title"><h2 id="ax-title">How it fits together</h2><p>Four views of one diagram: how the relays share a device, how the client daemon connects, how an agent's request reaches a local capability, and how the same relay runs embedded in a Node web server. This describes the documented design. The cluster profile and the embedded deployment have local harness evidence only and their acceptance is still open.</p><div class="ax-stage"><figure class="ax-figure">${svg('wide')}${svg('narrow')}<figcaption class="ax-legend">${legend.map(([kind, label]) => `<span class="ax-key"><svg class="ax-key-line ax-k-${kind}" viewBox="0 0 34 8" aria-hidden="true"><path class="ax-link-line" d="M 1 4 L 33 4"/></svg>${esc(label)}</span>`).join('')}</figcaption></figure></div><div class="ax-scenes">${scenes.map(scene).join('')}</div><details class="ax-parts"><summary>Every part of the diagram, in words</summary>${partsList()}</details></section>`;
+  return `<section class="ax" data-ax aria-labelledby="ax-title"><h2 id="ax-title">How it fits together</h2><p>Four views of one diagram: how the relays share a device, how the exit node connects, how an agent's request reaches a local capability, and how the same relay runs embedded in a Node web server. This describes the documented design. The cluster profile and the embedded deployment have local harness evidence only and their acceptance is still open.</p><div class="ax-stage"><figure class="ax-figure">${svg('wide')}${svg('narrow')}<figcaption class="ax-legend">${legend.map(([kind, label]) => `<span class="ax-key"><svg class="ax-key-line ax-k-${kind}" viewBox="0 0 34 8" aria-hidden="true"><path class="ax-link-line" d="M 1 4 L 33 4"/></svg>${esc(label)}</span>`).join('')}</figcaption></figure></div><div class="ax-scenes">${scenes.map(scene).join('')}</div><details class="ax-parts"><summary>Every part of the diagram, in words</summary>${partsList()}</details></section>`;
 }
 
 module.exports = { render, scenes, parts };

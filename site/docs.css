@@ -5,7 +5,7 @@
   width: min(1200px, calc(100% - 2 * var(--gutter))); margin-inline: auto; padding-block: 44px 0;
 }
 main { min-width: 0; }
-.docs-nav p { font: 600 var(--fs-xs)/1.6 var(--font-mono); color: var(--text-faint); margin: 0 0 var(--sp-3); }
+.docs-nav summary { cursor: pointer; font: 600 var(--fs-xs)/1.6 var(--font-mono); color: var(--text-faint); margin: 0 0 var(--sp-3); }
 .docs-nav nav { display: flex; flex-direction: column; gap: 2px; position: sticky; top: var(--sp-5); }
 .docs-nav a {
   padding: var(--sp-2) var(--sp-3); text-decoration: none; color: var(--text);
@@ -51,3 +51,28 @@ pre code { white-space: pre; overflow-wrap: normal; }
   pre { padding: 14px; }
   .note { padding: 15px; }
 }
+
+.docs-nav summary { width: fit-content; padding-block: 6px; letter-spacing: .04em; color: var(--text-muted); }
+.docs-nav summary:hover, .docs-nav summary:focus-visible { color: var(--accent-text); }
+.docs-wide { display: block; width: min(1376px, calc(100% - 2 * var(--gutter))); padding-top: 14px; }
+.docs-wide .docs-nav { margin-bottom: 0; padding-bottom: 0; border: 0; }
+.docs-wide .docs-nav nav { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(175px, 100%), 1fr)); position: static; padding-bottom: 20px; }
+.docs-wide main > :not(.rp) { max-width: 1032px; margin-inline: auto; }
+.docs-wide main > p { line-height: 1.65; }
+.guide-links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 28px 0; }
+.guide-links a { display: block; border: 1px solid var(--line); padding: 20px; font-weight: 650; border-radius: var(--radius); text-decoration: none; }
+.guide-links a:hover, .guide-links a:focus-visible { border-color: var(--accent-text); background: var(--bg-sunken); }
+.guide-links span { display: block; font-size: 15px; margin-top: 5px; line-height: 1.5; color: var(--text-muted); font-weight: 400; }
+@media (max-width: 680px) {
+  .docs-nav { padding-bottom: 6px; margin-bottom: 18px; }
+  .docs-nav summary { margin-bottom: 6px; padding: 8px 0; }
+  .guide-links { grid-template-columns: 1fr; }
+}
+
+.org-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr)); gap: 16px; margin-block: 22px; }
+.org-card, .org-callout { padding: 18px 22px; border-radius: var(--radius); border: 1px solid var(--line); }
+.org-card-label { font: 600 var(--fs-xs)/1.5 var(--font-mono); color: var(--accent-text); letter-spacing: .04em; text-transform: uppercase; margin-top: 0; }
+.org-card h3 { margin-top: 14px; }
+.org-card p:last-child, .org-callout p:last-child { margin-bottom: 0; }
+.org-callout { background: var(--bg-sunken); }
+.org-steps li, .org-checklist li { margin: 12px 0; }

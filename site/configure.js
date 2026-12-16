@@ -6,19 +6,49 @@
   if (!root || !model) return;
   const byId = id => root.querySelector('#' + id);
   const form = byId('cfg-form');
+  const entriesHost = byId('cfg-entries');
   const status = byId('cfg-status');
   const demo = byId('cfg-demo');
-  const httpEnabled = byId('cfg-http-enabled');
-  const echoEnabled = byId('cfg-echo-enabled');
-  const upstream = byId('cfg-http-upstream');
   const ownerOutput = byId('cfg-owner-output');
   const clientOutput = byId('cfg-client-output');
   let latest = null;
   let statusTimer;
 
-  function value(id) { return byId(id).value; }
+  function value(id) {
+    const control = byId(id);
+    return control ? control.value : '';
+  }
+
+  function lines(value) {
+    return String(value ?? '').split(/\r?\n/).filter(line => line.length > 0);
+  }
+
+  function fieldElements(card, field) {
+    return [...card.querySelectorAll(`[data-field="${field}"]`)].filter(element => {
+      const panel = element.closest('.cfg-mcp-stdio, .cfg-mcp-http');
+      return !panel || !panel.hidden;
+    });
+  }
+
+  function readEntry(card) {
+    const entry = { kind: card.dataset.kind || 'http' };
+    for (const field of [...new Set([...card.querySelectorAll('[data-field]')].map(element => element.dataset.field))]) {
+      const elements = fieldElements(card, field);
+      if (!elements.length) continue;
+      if (['operations', 'capabilities', 'features'].includes(field)) {
+        entry[field] = [...card.querySelectorAll(`[data-field="${field}"]:checked`)].map(element => element.value);
+        continue;
+      }
+      const element = elements[0];
+      if (element.type === 'checkbox') entry[field] = element.checked;
+      else if (element.tagName === 'TEXTAREA' && ['args'].includes(field)) entry[field] = lines(element.value);
+      else entry[field] = element.value;
+    }
+    return entry;
+  }
 
   function readState() {
+    const entries = [...entriesHost.querySelectorAll(':scope > [data-entry]')].map(readEntry);
     return model.normalize({
       serverHost: value('cfg-server-host'),
       serverPort: value('cfg-server-port'),
@@ -32,28 +62,68 @@
       deviceAuth: 'mtls',
       keyPolicy: value('cfg-key-policy'),
       demo: demo.checked,
-      services: {
-        http: { enabled: httpEnabled.checked, id: value('cfg-http-id'), groupId: value('cfg-http-group'), upstream: value('cfg-http-upstream') },
-        echo: { enabled: echoEnabled.checked, id: value('cfg-echo-id'), canary: value('cfg-echo-canary') },
-      },
+      entries,
     });
   }
 
-  function syncDemo() {
-    const locked = demo.checked;
-    if (locked) {
-      httpEnabled.checked = true;
-      echoEnabled.checked = false;
-      upstream.value = model.DEMO_UPSTREAM;
+  function cardField(card, field) {
+    return card.querySelector(`[data-field="${field}"]`);
+  }
+
+  function setCardField(card, field, fieldValue) {
+    const controls = [...card.querySelectorAll(`[data-field="${field}"]`)];
+    for (const control of controls) {
+      if (control.type === 'checkbox') {
+        control.checked = Array.isArray(fieldValue) ? fieldValue.includes(control.value) : Boolean(fieldValue);
+      } else if (control.tagName === 'TEXTAREA') {
+        control.value = Array.isArray(fieldValue) ? fieldValue.join('\n') : String(fieldValue ?? '');
+      } else {
+        control.value = String(fieldValue ?? '');
+      }
     }
-    httpEnabled.disabled = locked;
-    echoEnabled.disabled = locked;
-    upstream.disabled = locked;
+  }
+
+  function syncMcpVisibility(card) {
+    if (card.dataset.kind !== 'mcp') return;
+    const transport = cardField(card, 'transport')?.value;
+    const stdio = card.querySelector('.cfg-mcp-stdio');
+    const http = card.querySelector('.cfg-mcp-http');
+    if (stdio) stdio.hidden = transport !== 'stdio';
+    if (http) http.hidden = transport !== 'streamable-http';
+  }
+
+  function syncEntryControls() {
+    for (const card of entriesHost.querySelectorAll('[data-entry]')) syncMcpVisibility(card);
+  }
+
+  function syncDemo() {
+    const firstHttp = entriesHost.querySelector('[data-entry][data-kind="http"]');
+    const locked = demo.checked;
+    if (locked && firstHttp) {
+      setCardField(firstHttp, 'enabled', true);
+      setCardField(firstHttp, 'upstream', model.DEMO_UPSTREAM);
+      setCardField(firstHttp, 'upstreamSecondary', '');
+      setCardField(firstHttp, 'hostHeader', '');
+      setCardField(firstHttp, 'forwardAuthorization', false);
+    }
+    for (const card of entriesHost.querySelectorAll('[data-entry]')) {
+      const isDemoCard = card === firstHttp;
+      const cardLocked = locked && !isDemoCard;
+      if (cardLocked) setCardField(card, 'enabled', false);
+      for (const control of card.querySelectorAll('[data-field]')) control.disabled = locked && (cardLocked || isDemoCard);
+      const remove = card.querySelector('[data-remove-entry]');
+      if (remove) remove.disabled = false;
+    }
     root.classList.toggle('cfg-demo-active', locked);
+    syncEntryControls();
   }
 
   function setActionState(enabled) {
     for (const button of root.querySelectorAll('[data-copy], [data-download]')) button.disabled = !enabled;
+  }
+
+  function kindLabel(kind) {
+    return ({ http: 'HTTP', mcp: 'MCP', acp: 'ACP', cua: 'Computer-use', files: 'Files', echo: 'Echo' })[kind] || kind;
   }
 
   function renderOwnerBlocks(state) {
@@ -62,12 +132,12 @@
     if (!snippets.length) {
       const empty = document.createElement('p');
       empty.className = 'cfg-empty';
-      empty.textContent = 'Enable a service to generate separate owner files.';
+      empty.textContent = 'Enable an export to generate separate owner files.';
       ownerOutput.append(empty);
       return;
     }
     for (const snippet of snippets) {
-      const label = snippet.key === 'http' ? 'HTTP' : 'Echo';
+      const label = kindLabel(snippet.kind);
       for (const [kind, content, command, filename] of [
         ['service', snippet.service, 'add-service', `${snippet.key}-service.toml`],
         ['grant', snippet.grant, 'set-grant', `${snippet.key}-grant.toml`],
@@ -82,7 +152,7 @@
         const title = document.createElement('h3');
         title.textContent = `${label} ${kind}.toml`;
         const description = document.createElement('p');
-        description.textContent = `Separate ${command} record.`;
+        description.textContent = `Separate ${command} record for ${snippet.entry.name}.`;
         heading.append(title, description);
         const actions = document.createElement('div');
         actions.className = 'cfg-actions';
@@ -109,6 +179,9 @@
   function render() {
     syncDemo();
     const state = readState();
+    byId('cfg-key-policy-help').textContent = model.cloudfrontProfile(state)
+      ? 'CloudFront compatibility uses a P-256 client certificate. Prefer hardware tries Secure Enclave or a TPM first. Require hardware stops enrollment when the provider is unavailable. The issuer cannot infer hardware use from the CSR.'
+      : 'Direct connections require ML-DSA-65. Current hardware providers only support P-256. Software and Prefer hardware both create a local software ML-DSA-65 key. Require hardware stops enrollment.';
     const result = model.validate(state);
     latest = result.ok ? state : null;
     root.classList.toggle('cfg-invalid', !result.ok);
@@ -144,7 +217,7 @@
 
   function selectText(element) {
     const selection = globalThis.getSelection();
-    if (!selection) return;
+    if (!selection || !element) return;
     selection.removeAllRanges();
     const range = document.createRange();
     range.selectNodeContents(element);
@@ -171,7 +244,7 @@
       button.textContent = 'Copied';
       status.textContent = `Copied ${filenameFor(kind)} locally.`;
     } catch {
-      selectText(byId(`cfg-${kind}-output`));
+      selectText(kind === 'client' ? clientOutput : root.querySelector(`[data-generated-output="${kind}"]`));
       button.textContent = 'Select and copy';
       status.textContent = `The browser did not grant clipboard access. ${filenameFor(kind)} is selected for local copying.`;
     }
@@ -193,9 +266,59 @@
     statusTimer = setTimeout(() => { button.textContent = 'Download'; render(); }, 2400);
   }
 
+  function populateCard(card, entry) {
+    card.dataset.entryId = entry.id;
+    for (const [field, fieldValue] of Object.entries(entry)) {
+      if (field !== 'kind') setCardField(card, field, fieldValue);
+    }
+    syncMcpVisibility(card);
+  }
+
+  function addEntry(kind) {
+    const generated = localUuid();
+    if (!generated) {
+      status.textContent = 'This browser cannot generate a local UUID. Paste an operator-assigned UUID instead.';
+      status.dataset.state = 'invalid';
+      return;
+    }
+    const template = byId(`cfg-template-${kind}`);
+    if (!template) return;
+    const card = template.content.firstElementChild.cloneNode(true);
+    populateCard(card, model.newEntry(kind, generated));
+    entriesHost.append(card);
+    demo.checked = false;
+    syncDemo();
+    render();
+    card.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    card.querySelector('[data-field="name"]')?.focus();
+  }
+
+  function removeEntry(card) {
+    const cards = entriesHost.querySelectorAll('[data-entry]');
+    if (cards.length <= 1) {
+      status.textContent = 'Keep at least one export entry. Disable it if you only want to keep a draft.';
+      status.dataset.state = 'invalid';
+      return;
+    }
+    demo.checked = false;
+    card.remove();
+    render();
+  }
+
+  function firstHttpField(field) {
+    const card = entriesHost.querySelector('[data-entry][data-kind="http"]');
+    return card ? cardField(card, field) : null;
+  }
+
   form.addEventListener('submit', event => event.preventDefault());
-  form.addEventListener('input', render);
-  form.addEventListener('change', render);
+  form.addEventListener('input', event => {
+    if (event.target.closest('[data-entry]')?.dataset.kind === 'mcp' && event.target.dataset.field === 'transport') syncEntryControls();
+    render();
+  });
+  form.addEventListener('change', event => {
+    if (event.target.closest('[data-entry]')?.dataset.kind === 'mcp' && event.target.dataset.field === 'transport') syncEntryControls();
+    render();
+  });
   for (const button of root.querySelectorAll('[data-generate]')) {
     button.addEventListener('click', () => {
       const generated = localUuid();
@@ -204,13 +327,33 @@
         status.dataset.state = 'invalid';
         return;
       }
-      const target = button.dataset.generate === 'device' ? byId('cfg-device-id') : byId('cfg-http-group');
+      const target = button.dataset.generate === 'device' ? byId('cfg-device-id') : firstHttpField('groupId');
+      if (!target) return;
       target.value = generated;
       target.dispatchEvent(new Event('input', { bubbles: true }));
       target.focus();
     });
   }
+  byId('cfg-envoy-preset').addEventListener('click', () => {
+    demo.checked = false;
+    const card = entriesHost.querySelector('[data-entry][data-kind="http"]');
+    if (!card) {
+      addEntry('http');
+      return;
+    }
+    setCardField(card, 'enabled', true);
+    setCardField(card, 'upstream', 'http://127.0.0.1:10000');
+    setCardField(card, 'upstreamSecondary', 'http://127.0.0.1:10001');
+    setCardField(card, 'hostHeader', 'orders.demo.internal');
+    setCardField(card, 'forwardAuthorization', true);
+    render();
+    cardField(card, 'hostHeader')?.focus();
+  });
   root.addEventListener('click', event => {
+    const addButton = event.target.closest('[data-add-kind]');
+    if (addButton && root.contains(addButton)) addEntry(addButton.dataset.addKind);
+    const removeButton = event.target.closest('[data-remove-entry]');
+    if (removeButton && root.contains(removeButton)) removeEntry(removeButton.closest('[data-entry]'));
     const copyButton = event.target.closest('[data-copy]');
     if (copyButton && root.contains(copyButton)) copy(copyButton.dataset.copy, copyButton);
     const downloadButton = event.target.closest('[data-download]');

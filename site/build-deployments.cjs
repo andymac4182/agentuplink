@@ -25,8 +25,8 @@ const relays = {
 const clients = {
   cli: {
     choice: 'Command-line client',
-    wide: ['Command-line client', 'tunnel-client, run as a daemon'],
-    narrow: ['Command line', 'tunnel-client'],
+    wide: ['Command-line client', 'tunnel-exit-node, run as a daemon'],
+    narrow: ['Command line', 'tunnel-exit-node'],
   },
   electron: {
     choice: 'Embedded in Electron',
@@ -71,7 +71,7 @@ const combos = [
     summary: 'The relay lives in your web server; the computer runs the ordinary client.',
     ...proof,
     profile: ['device_auth = "key-proof"', ' in the same profile file the client always reads.'],
-    evidence: 'The connection code and the supervisor are the ones the command-line client runs. Gates exercise them as a library, and as the addon under plain Node against three embedded relays behind Envoy. No gate runs the tunnel-client executable itself in this pairing.' },
+    evidence: 'The connection code and the supervisor are the ones the command-line client runs. Gates exercise them as a library, and as the addon under plain Node against three embedded relays behind Envoy. No gate runs the tunnel-exit-node executable itself in this pairing.' },
   { relay: 'standalone', client: 'electron', kind: 'mtls',
     title: 'Electron client to a standalone relay',
     summary: 'The desktop app embeds the client and dials a relay that runs as its own process.',
