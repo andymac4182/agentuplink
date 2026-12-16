@@ -43,7 +43,8 @@ impl RedisTlsForwarder {
     /// `root_ca` must be inside the caller's private, canonicalized test
     /// directory.  The generated CA is written with private-file permissions.
     pub async fn start(upstream_url: &str, root_ca: PathBuf) -> Self {
-        let ca_key = KeyPair::generate().expect("Redis TLS forwarder CA key");
+        let ca_key =
+            KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("Redis TLS forwarder CA key");
         let mut ca_params = CertificateParams::default();
         ca_params
             .distinguished_name
@@ -54,7 +55,8 @@ impl RedisTlsForwarder {
             .self_signed(&ca_key)
             .expect("self-sign Redis TLS forwarder CA");
 
-        let server_key = KeyPair::generate().expect("Redis TLS forwarder server key");
+        let server_key =
+            KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("Redis TLS forwarder server key");
         let mut server_params =
             CertificateParams::new(vec!["localhost".to_owned()]).expect("Redis TLS server params");
         server_params
@@ -65,8 +67,10 @@ impl RedisTlsForwarder {
         ));
         server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), &ca_key)
+            .expect("Redis TLS forwarder CA issuer");
         let server = server_params
-            .signed_by(&server_key, &ca, &ca_key)
+            .signed_by(&server_key, &issuer)
             .expect("sign Redis TLS forwarder server certificate");
 
         write_private_file(&root_ca, ca.pem().as_bytes());

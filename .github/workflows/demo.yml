@@ -1,0 +1,138 @@
+name: Synthetic demo fixtures
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/actions/setup-openssl-35/**'
+      - '.github/workflows/demo.yml'
+      - 'deploy/aws/**'
+      - 'examples/envoy/**'
+      - 'packages/sdk/**'
+      - 'crates/tunnel-exit-node/**'
+      - 'crates/tunnel-relay/**'
+      - 'crates/tunnel-catalog/**'
+      - 'Cargo.lock'
+      - 'scripts/adapters-demo.sh'
+      - 'scripts/ci/setup-openssl-35.sh'
+      - 'scripts/demo/up.sh'
+      - 'scripts/direct-pki-walkthrough.sh'
+      - 'scripts/m5-cua-demo.sh'
+      - 'scripts/test_evidence_guard_pins.py'
+      - 'scripts/test_m6_authority_fault_artifacts.py'
+      - 'scripts/test_m6_authority_recovery_verify.py'
+      - 'scripts/test_scratch_log_names.py'
+      - 'scripts/test-valkey-tls.py'
+  pull_request:
+    paths:
+      - '.github/actions/setup-openssl-35/**'
+      - '.github/workflows/demo.yml'
+      - 'deploy/aws/**'
+      - 'examples/envoy/**'
+      - 'packages/sdk/**'
+      - 'crates/tunnel-exit-node/**'
+      - 'crates/tunnel-relay/**'
+      - 'crates/tunnel-catalog/**'
+      - 'Cargo.lock'
+      - 'scripts/adapters-demo.sh'
+      - 'scripts/ci/setup-openssl-35.sh'
+      - 'scripts/demo/up.sh'
+      - 'scripts/direct-pki-walkthrough.sh'
+      - 'scripts/m5-cua-demo.sh'
+      - 'scripts/test_evidence_guard_pins.py'
+      - 'scripts/test_m6_authority_fault_artifacts.py'
+      - 'scripts/test_m6_authority_recovery_verify.py'
+      - 'scripts/test_scratch_log_names.py'
+      - 'scripts/test-valkey-tls.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: synthetic-demo-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fixtures:
+    name: Synthetic Valkey, Envoy and deployment fixtures
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Bootstrap pinned OpenSSL 3.5.10 for ML-DSA fixtures
+        uses: ./.github/actions/setup-openssl-35
+      - name: Install Node 26
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Install Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Build production binaries and install a loopback Redis
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends redis-server
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo build --locked --bins -p tunnel-relay -p tunnel-exit-node
+      - name: Verify Valkey TLS, ACLs, catalog and durable revocation
+        run: |
+          python3 -I -B scripts/test-valkey-tls.py --timeout 120
+          python3 -I -B scripts/test-valkey-tls.py --tls-protocols TLSv1.2 --timeout 120
+      - name: Verify both exit nodes, both Envoys and the SDK
+        working-directory: examples/envoy
+        run: |
+          node --test test-services.cjs
+          python3 -B -c 'from gateways import ENVOY, NODE, docker; [docker("pull", image) for image in (ENVOY, NODE)]'
+          cd ../..
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          python3 -I -B deploy/aws/verify-redis-tls.py
+          python3 -I -B examples/envoy/verify.py
+          python3 -I -B deploy/aws/verify-enrollment.py
+          python3 -I -B deploy/aws/local_demo.py --check
+          bash scripts/direct-pki-walkthrough.sh --client-bin ./target/debug/tunnel-exit-node
+      - name: Run offline deployment and active-active Envoy fixtures
+        run: |
+          set -euo pipefail
+          python3 -I -B deploy/aws/test_prepare.py
+          python3 -I -B deploy/aws/test-prepare-enrollment.py
+          python3 -I -B deploy/aws/test-verify-enrollment.py
+          python3 -I -B deploy/aws/test-prepare-gateways.py
+          python3 -I -B deploy/aws/test-local-demo.py
+          python3 -I -B deploy/aws/test-gateway-runtime.py
+          python3 -I -B deploy/aws/test-operator.py
+          python3 -I -B deploy/aws/test-replica.py
+          python3 -I -B deploy/aws/test-live-status.py
+          python3 -I -B deploy/aws/test-migrate-exit-node-groups.py
+          python3 -I -B deploy/aws/test-enroll.py
+          bash deploy/aws/test-enroll-bootstrap.sh
+      - name: Run Node deployment portal contracts
+        run: |
+          set -euo pipefail
+          node --check deploy/aws/phone/app.js
+          node --check deploy/aws/phone/enroll.js
+          node --test deploy/aws/test-phone.cjs deploy/aws/test-enrollment.cjs
+      - name: Run lightweight script fixture checks
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/test_evidence_guard_pins.py
+          python3 -I -B scripts/test_m6_authority_fault_artifacts.py
+          python3 -I -B scripts/test_m6_authority_recovery_verify.py
+          python3 -I -B scripts/test_scratch_log_names.py
+          for script in scripts/adapters-demo.sh scripts/m5-cua-demo.sh scripts/demo/up.sh; do
+            bash -n "$script"
+          done

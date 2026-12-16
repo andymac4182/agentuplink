@@ -53,7 +53,7 @@ use tempfile::{TempDir, tempdir};
 use tokio::time::{sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{OwnerToken, RedisMembershipPublisher};
-use tunnel_client::{ConnectOptions, ConnectionHandle, TransportProfile};
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle, TransportProfile};
 use tunnel_relay::{MembershipReadiness, RelaySnapshot};
 
 /// The identity whose peer key is rotated out.
@@ -1691,10 +1691,10 @@ fn is_retryable_owner_not_ready(status: u16, body: Option<&[u8]>) -> bool {
         )
 }
 
-async fn connect_client(config: tunnel_client::ConnectConfig) -> Result<ConnectionHandle> {
+async fn connect_client(config: tunnel_exit_node::ConnectConfig) -> Result<ConnectionHandle> {
     timeout(
         super::STARTUP_TIMEOUT,
-        tunnel_client::connect(ConnectOptions {
+        tunnel_exit_node::connect(ConnectOptions {
             config,
             cancellation: CancellationToken::new(),
             profile: TransportProfile::M2,

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::OwnerClaim;
-use tunnel_client::{ConnectOptions, ConnectionHandle, ConnectionStatus, TransportProfile};
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle, ConnectionStatus, TransportProfile};
 use tunnel_transport::SpkiSha256;
 use uuid::Uuid;
 
@@ -518,10 +518,10 @@ async fn run_with_proxy(
     })
 }
 
-async fn connect_client(config: tunnel_client::ConnectConfig) -> Result<ConnectionHandle> {
+async fn connect_client(config: tunnel_exit_node::ConnectConfig) -> Result<ConnectionHandle> {
     timeout(
         super::STARTUP_TIMEOUT,
-        tunnel_client::connect(ConnectOptions {
+        tunnel_exit_node::connect(ConnectOptions {
             config,
             cancellation: CancellationToken::new(),
             profile: TransportProfile::M2,

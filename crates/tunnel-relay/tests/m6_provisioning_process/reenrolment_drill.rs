@@ -150,8 +150,9 @@ fn prepare(fixture: &Provisioned, label: &str, canary: &'static str, short: bool
             .args(["--csr-out", "device.csr"]),
     );
 
-    // `openssl ca` supports an explicit notAfter, unlike x509 -req -days.
-    // Each identity has its own issuer database; neither is relay state.
+    // The issuer gives each identity an explicit real deadline; neither the
+    // catalog clock nor a test-only expiry field stands in for certificate
+    // validation.
     let issued = Utc::now().with_nanosecond(0).expect("whole seconds");
     let expires = issued
         + if short {
@@ -159,65 +160,28 @@ fn prepare(fixture: &Provisioned, label: &str, canary: &'static str, short: bool
         } else {
             chrono::Duration::days(1)
         };
-    let issuer = dir.join("issuer.cnf");
-    fs::write(dir.join("index.txt"), "").expect("issuer index");
-    fs::write(dir.join("serial"), format!("{}\n", Uuid::new_v4().simple())).expect("issuer serial");
-    fs::write(
-        &issuer,
-        format!(
-            "[ca]\ndefault_ca = issuer\n[issuer]\n\
-         database = {}\nserial = {}\nnew_certs_dir = {}\n\
-         certificate = {}\nprivate_key = {}\ndefault_md = sha256\n\
-         policy = subject\nx509_extensions = device\nunique_subject = no\n\
-         [subject]\ncommonName = supplied\n[device]\nbasicConstraints = CA:FALSE\n\
-         keyUsage = digitalSignature\nextendedKeyUsage = clientAuth\n\
-         subjectAltName = URI:urn:agent-tunnel:device:{device}\n",
-            dir.join("index.txt").display(),
-            dir.join("serial").display(),
-            dir.display(),
-            fixture.device_ca.display(),
-            fixture.device_ca_key.display()
-        ),
-    )
-    .expect("issuer configuration");
     let certificate = dir.join("device-cert.pem");
-    command(
-        fixture,
-        "issue real-expiry certificate",
-        Command::new("openssl")
-            .args(["ca", "-batch", "-notext", "-config"])
-            .arg(issuer)
-            .arg("-startdate")
-            .arg(
-                (issued - chrono::Duration::seconds(5))
-                    .format("%y%m%d%H%M%SZ")
-                    .to_string(),
-            )
-            .arg("-enddate")
-            .arg(expires.format("%y%m%d%H%M%SZ").to_string())
-            .arg("-in")
-            .arg(dir.join("device.csr"))
-            .arg("-out")
-            .arg(&certificate),
+    super::issue_mldsa_device_certificate(
+        &dir.join("device.csr"),
+        &fixture.device_ca,
+        &fixture.device_ca_key,
+        &certificate,
+        device,
+        Some((issued - chrono::Duration::seconds(5)).timestamp()),
+        Some(expires.timestamp()),
     );
-    let dates = stdout(&command(
-        fixture,
-        "read actual certificate expiry",
-        Command::new("openssl")
-            .args(["x509", "-noout", "-enddate", "-in"])
-            .arg(&certificate),
-    ));
-    let actual = chrono::NaiveDateTime::parse_from_str(
-        dates
-            .trim()
-            .strip_prefix("notAfter=")
-            .expect("certificate notAfter"),
-        "%b %e %H:%M:%S %Y GMT",
-    )
-    .expect("parse certificate notAfter")
-    .and_utc();
+    let certificate_pem = fs::read_to_string(&certificate).expect("read issued certificate");
+    let (_, parsed_certificate) = x509_parser::pem::parse_x509_pem(certificate_pem.as_bytes())
+        .expect("parse issued certificate PEM");
+    let actual = parsed_certificate
+        .parse_x509()
+        .expect("parse issued certificate")
+        .validity()
+        .not_after
+        .timestamp();
     assert_eq!(
-        actual, expires,
+        actual,
+        expires.timestamp(),
         "issuer must write the requested real deadline"
     );
     command(
@@ -505,7 +469,7 @@ async fn stop(fixture: &Provisioned, identity: &Identity, connector: &mut Connec
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires disposable TEST_REDIS_URL and fresh TUNNEL_CLIENT_BIN; m6-provisioning-verify.sh and Linux acceptance"]
+#[ignore = "requires disposable TEST_REDIS_URL and fresh TUNNEL_EXIT_NODE_BIN; m6-provisioning-verify.sh and Linux acceptance"]
 async fn m6c233_reenrolment_preserves_access_and_retires_old_identity() {
     tokio::time::timeout(Duration::from_secs(300), drill())
         .await

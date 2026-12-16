@@ -21,6 +21,11 @@ assert.ok(npm, 'invoke this gate through npm run test:consumer-overrides');
 const parent = process.env.TUNNEL_CONSUMER_GATE_DIR ?? tmpdir();
 const work = mkdtempSync(join(parent, 'agentuplink-consumer-overrides-'));
 const keep = process.env.TUNNEL_CONSUMER_GATE_KEEP === '1';
+// just-bash 3.6.4 removed minimatch from its dependency graph. Keep this
+// resolver-only regression fixture on the prior graph so the gate continues
+// to prove that a package's root override cannot protect a consumer; the
+// legacy peer is intentionally installed with --legacy-peer-deps.
+const legacyJustBash = '3.4.2';
 
 function command(args: string[], cwd: string): string {
   // Inherit proxies, CA trust, authentication and runtime guards unchanged.
@@ -36,8 +41,8 @@ function digest(path: string): string {
 
 try {
   const manifest = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
-  assert.deepEqual(manifest.overrides['just-bash'], { minimatch: '11.0.10' });
-  assert.equal(manifest.peerDependencies['just-bash'], '3.4.2');
+  assert.deepEqual(manifest.overrides['just-bash'], { minimatch: '11.0.13' });
+  assert.equal(manifest.peerDependencies['just-bash'], '3.6.4');
   const packed: { filename: string }[] = JSON.parse(command([
     'pack', '--ignore-scripts', '--json', '--pack-destination', work,
   ], source));
@@ -55,20 +60,20 @@ try {
       version: '0.0.0', private: true,
       dependencies: {
         '@agent-tunnel/client': `file:${archive}`,
-        'just-bash': '3.4.2',
+        'just-bash': legacyJustBash,
       },
-      ...(rootOverride ? { overrides: { 'just-bash': { minimatch: '11.0.10' } } } : {}),
+      ...(rootOverride ? { overrides: { 'just-bash': { minimatch: '11.0.13' } } } : {}),
     }, null, 2) + '\n');
     command([
-      'install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund',
+      'install', '--package-lock-only', '--ignore-scripts', '--legacy-peer-deps', '--no-audit', '--no-fund',
     ], consumer);
     const lockPath = join(consumer, 'package-lock.json');
     const lock: Lock = JSON.parse(readFileSync(lockPath, 'utf8'));
-    assert.equal(lock.packages['node_modules/just-bash']?.version, '3.4.2');
+    assert.equal(lock.packages['node_modules/just-bash']?.version, legacyJustBash);
     const matcher = lock.packages['node_modules/just-bash/node_modules/minimatch']
       ?? lock.packages['node_modules/minimatch'];
     assert.ok(matcher?.version);
-    if (rootOverride) assert.equal(matcher.version, '11.0.10');
+    if (rootOverride) assert.equal(matcher.version, '11.0.13');
     else assert.match(matcher.version, /^10\./u, 'the packaged override must not masquerade as consumer protection');
     observations.push({
       rootOverride, matcher: matcher.version, lockSha256: digest(lockPath),

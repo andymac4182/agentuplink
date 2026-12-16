@@ -210,7 +210,7 @@ impl DeviceKeyProofConfig {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let verifier = KeyProofVerifier::from_client_ca_pem(device_ca_pem)
+        let verifier = KeyProofVerifier::from_ml_dsa_65_client_ca_pem(device_ca_pem)
             .map_err(|error| DeviceKeyProofConfigError::Authority(error.to_string()))?;
         let mut hostnames = Vec::new();
         for hostname in relay_hostnames {
@@ -349,7 +349,7 @@ impl IssuedChallenge {
     /// uses for identifiers, fix six bits in every sixteen bytes.)
     pub(crate) fn generate() -> Option<Self> {
         let mut nonce = [0_u8; DEVICE_PROOF_NONCE_BYTES];
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .secure_random
             .fill(&mut nonce)
             .ok()?;

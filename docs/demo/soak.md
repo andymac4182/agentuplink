@@ -7,9 +7,9 @@ request going consumer -> relay -> device. Measurements and limits:
 
 ## Prerequisites
 
-* Release binaries in one directory: `tunnel-relay`, `tunnel-client`,
+* Release binaries in one directory: `tunnel-relay`, `tunnel-exit-node`,
   `tunnel-deadman`, `tunnel-mcp-fixture`
-  (`cargo build --release --locked -p tunnel-relay -p tunnel-client -p tunnel-deadman -p tunnel-mcp-fixture --bins`).
+  (`cargo build --release --locked -p tunnel-relay -p tunnel-exit-node -p tunnel-deadman -p tunnel-mcp-fixture --bins`).
 * A plaintext Redis the harness may write a unique namespace into (default
   `127.0.0.1:63790`). The harness puts its own TLS forwarder in front of it and
   deletes its namespace on exit.
@@ -56,7 +56,7 @@ Actions -> `m6-soak` -> Run workflow.
   three kinds of process, all with a path under the run directory on their
   command line:
   * `tunnel-relay serve --config <run>/work/relay.toml`
-  * `tunnel-client connect --config <run>/work/device-*/client.toml`, and its
+  * `tunnel-exit-node connect --config <run>/work/device-*/client.toml`, and its
     `tunnel-mcp-fixture` children
   * the Redis TLS forwarders: `m6-soak.py forwarder --cert <run>/work/server-cert.pem ...`
 

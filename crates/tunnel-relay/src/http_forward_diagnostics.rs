@@ -170,7 +170,7 @@ fn latch_pair(word: &AtomicU64, candidate: HopBytePair) {
     }
     let packed = pack_pair(candidate);
     let rank = |word: u64| (unpack_pair(word).smaller(), word);
-    let _ = word.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+    let _ = word.try_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
         (rank(packed) > rank(held)).then_some(packed)
     });
 }
@@ -215,7 +215,7 @@ impl HopLivePair {
         };
         let before = self
             .live
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |word| Some(moved(word)))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |word| Some(moved(word)))
             .unwrap_or_else(|word| word);
         let after = moved(before);
         latch_pair(&self.coincident, live_pair(after));

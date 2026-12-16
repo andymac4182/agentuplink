@@ -1,6 +1,6 @@
 //! M7-I08/EC-057/EC-058/IN-09/OG-01 retained-recovery attempt fixture.
 //!
-//! One real three-relay cluster and one real `tunnel-client` process per
+//! One real three-relay cluster and one real `tunnel-exit-node` process per
 //! episode.  The fixture cuts the CLI's active data carrier at the opaque TCP
 //! fanout and then deliberately fails each recovery attachment: every armed
 //! candidate route forwards the client's handshake and attachment request to
@@ -718,10 +718,9 @@ fn parse_terminal_failure_metadata(metadata: &str) -> Option<(&'static str, u64,
             role = Some(value);
         } else if let Some(value) = field.strip_prefix("recovery_generation=") {
             generation = value.parse::<u64>().ok();
-        } else if let Some(value) = field.strip_prefix("recovery_attempt=") {
-            attempt = value.parse::<u64>().ok();
         } else {
-            return None;
+            let value = field.strip_prefix("recovery_attempt=")?;
+            attempt = value.parse::<u64>().ok();
         }
     }
     if role != Some("active") {

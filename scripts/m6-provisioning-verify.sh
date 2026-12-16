@@ -4,7 +4,7 @@
 #
 #   TEST_REDIS_URL=redis://127.0.0.1:63790/ scripts/m6-provisioning-verify.sh
 #
-# 1. Builds `tunnel-relay` and `tunnel-client` into the caller's target
+# 1. Builds `tunnel-relay` and `tunnel-exit-node` into the caller's target
 #    directory, so the end-to-end gate never runs a stale client.
 # 2. Runs the catalog-level tests of first activation and provisioning
 #    (`crates/tunnel-catalog/tests/redis_provisioning.rs`), and the Redis
@@ -89,10 +89,10 @@ target_dir=${CARGO_TARGET_DIR:-$(pwd)/target}
 # both binaries, such as an unpacked release bundle's bin/; the default is the
 # pair this script builds.
 if [ -n "${M6_PROVISIONING_BIN_DIR:-}" ]; then
-  export TUNNEL_CLIENT_BIN="$M6_PROVISIONING_BIN_DIR/tunnel-client"
+  export TUNNEL_EXIT_NODE_BIN="$M6_PROVISIONING_BIN_DIR/tunnel-exit-node"
   export TUNNEL_RELAY_BIN="$M6_PROVISIONING_BIN_DIR/tunnel-relay"
 else
-  export TUNNEL_CLIENT_BIN="$target_dir/debug/tunnel-client"
+  export TUNNEL_EXIT_NODE_BIN="$target_dir/debug/tunnel-exit-node"
 fi
 # The M6-C57 backends are test fixtures, never bundled, so they are always
 # the pair this script builds.
@@ -101,8 +101,8 @@ export TUNNEL_ACP_FIXTURE_BIN="$target_dir/debug/tunnel-acp-fixture"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/m6-provisioning-verify.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-echo "m6-provisioning-verify: build tunnel-relay, tunnel-client and the MCP and ACP fixtures" >&2
-cargo build --locked -p tunnel-relay -p tunnel-client -p tunnel-mcp-fixture \
+echo "m6-provisioning-verify: build tunnel-relay, tunnel-exit-node and the MCP and ACP fixtures" >&2
+cargo build --locked -p tunnel-relay -p tunnel-exit-node -p tunnel-mcp-fixture \
   -p tunnel-acp-fixture --bins
 
 require() {
@@ -145,7 +145,7 @@ require "end-to-end gate" "$scratch/e2e.log" "test result: ok. 11 passed" "e1-92
   "backend_invocations=1 stranger_status=401" "stock_client_headers=200 unlisted_header_named=400" \
   "m6c57-acp ok nonce=" "agent_protocol_version=1 connection_id=present stranger_status=401" \
   "m6c57-fs ok nonce=" "matches_file=true stranger_status=401" \
-  "client=$TUNNEL_CLIENT_BIN" \
+  "client=$TUNNEL_EXIT_NODE_BIN" \
   "m6c32 device_id mismatch exit=3 code=CREDENTIAL_ERROR retryable=false" \
   "m6c32 unknown credential key exit=3 code=CREDENTIAL_ERROR retryable=false" \
   "m6c32 credential not yet valid exit=4 code=TRANSPORT_ERROR retryable=true" \

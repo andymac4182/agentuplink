@@ -187,14 +187,13 @@ fn electron_executable() -> PathBuf {
     distribution.join(relative)
 }
 
-/// The client addon `cargo build -p client-napi` left beside this test's
-/// `deps` directory.
+/// The client addon `cargo build -p client-napi` left in Cargo's active
+/// profile directory.  The compile-time Cargo path remains stable when the
+/// test executable itself lives under `target/<profile>/build/.../out`.
 fn client_addon() -> PathBuf {
-    let executable = env::current_exe().expect("test executable");
-    let profile = executable
+    let profile = Path::new(env!("CARGO_BIN_EXE_tunnel-test-harness"))
         .parent()
-        .and_then(Path::parent)
-        .expect("test target directory");
+        .expect("Cargo harness profile directory");
     let path = profile.join(format!(
         "{}client_napi{}",
         env::consts::DLL_PREFIX,
@@ -213,7 +212,8 @@ struct Deployment {
     ingress: EmbeddedIngress,
     /// The TLS terminator's address: what the device dials.
     terminator: SocketAddr,
-    pki: FixturePki,
+    /// The classical CA trusted by Electron's external TLS stack.
+    server_ca_pem: String,
     topology: FixtureTopology,
     oidc: OidcFixture,
 }
@@ -222,6 +222,10 @@ struct Deployment {
 /// TLS terminator on loopback with no client authentication.
 async fn deploy() -> Deployment {
     let pki = FixturePki::new().expect("PKI");
+    // Electron uses Chromium/BoringSSL for the outer TLS connection. Keep
+    // that compatibility edge classical while the device identity and relay
+    // key-proof CA above stay on the ML-DSA default.
+    let server_pki = FixturePki::new_classical().expect("classical server PKI");
     let topology = FixtureTopology::new(&pki).expect("topology");
     let oidc = OidcFixture::new("https://issuer.e1.test/", "agent-tunnel-e1").expect("OIDC");
     let catalog = Arc::new(MemoryCatalog::new());
@@ -266,7 +270,9 @@ async fn deploy() -> Deployment {
     .expect("embedded relay");
     let ingress = running.embedded().expect("ingress").clone();
 
-    let server = pki.issue_server("localhost").expect("server certificate");
+    let server = server_pki
+        .issue_server("localhost")
+        .expect("server certificate");
     let tls = tunnel_transport::load_server_config_from_pem(
         server.certificate_pem.as_bytes(),
         server.private_key_pem.as_bytes(),
@@ -292,7 +298,7 @@ async fn deploy() -> Deployment {
         running,
         ingress,
         terminator,
-        pki,
+        server_ca_pem: server_pki.server_ca.certificate_pem,
         topology,
         oidc,
     }
@@ -791,7 +797,7 @@ impl Electron {
         write("profile.toml", &deployment.profile());
         write("device-cert.pem", &device.certificate.certificate_pem);
         write("device-key.pem", &device.certificate.private_key_pem);
-        write("server-ca.pem", &deployment.pki.server_ca.certificate_pem);
+        write("server-ca.pem", &deployment.server_ca_pem);
         fs::create_dir(work.join("user-data")).expect("user data directory");
         // The application Electron runs: a copy of `tests/electron-host`
         // with the addon's package assembled under its `node_modules`, the

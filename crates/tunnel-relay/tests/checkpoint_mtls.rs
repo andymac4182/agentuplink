@@ -44,7 +44,7 @@ struct Ca {
 
 impl Ca {
     fn new() -> Self {
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         Self {
@@ -54,7 +54,7 @@ impl Ca {
     }
 
     fn leaf(&self, client: bool, expired: bool) -> (Certificate, KeyPair) {
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
         let mut params = CertificateParams::new(vec!["localhost".into()]).unwrap();
         params.extended_key_usages = vec![if client {
             ExtendedKeyUsagePurpose::ClientAuth
@@ -65,12 +65,8 @@ impl Ca {
             params.not_before = rcgen::date_time_ymd(2000, 1, 1);
             params.not_after = rcgen::date_time_ymd(2001, 1, 1);
         }
-        (
-            params
-                .signed_by(&key, &self.certificate, &self.key)
-                .unwrap(),
-            key,
-        )
+        let issuer = rcgen::Issuer::from_ca_cert_der(self.certificate.der(), &self.key).unwrap();
+        (params.signed_by(&key, &issuer).unwrap(), key)
     }
 }
 
@@ -394,7 +390,10 @@ fn configured_invalid_identity_is_rejected_without_anonymous_fallback() {
         files.write("malformed.key", b"synthetic-invalid-key"),
         files.write(
             "mismatched.key",
-            KeyPair::generate().unwrap().serialize_pem().as_bytes(),
+            KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)
+                .unwrap()
+                .serialize_pem()
+                .as_bytes(),
         ),
     ] {
         cfg.checkpoint_authority_client_private_key = Some(path);

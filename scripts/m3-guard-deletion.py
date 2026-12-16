@@ -94,7 +94,7 @@ DEADMAN = REPO / "crates" / "tunnel-deadman"
 EXPORT = REPO / "crates" / "tunnel-mcp-export"
 FIXTURE = REPO / "crates" / "tunnel-mcp-fixture"
 
-CLIENT = REPO / "crates" / "tunnel-client"
+CLIENT = REPO / "crates" / "tunnel-exit-node"
 
 DEADMAN_LIB = DEADMAN / "src" / "lib.rs"
 CHILD = EXPORT / "src" / "child.rs"
@@ -493,7 +493,7 @@ DOCTOR_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-client",
+    "tunnel-exit-node",
     "--locked",
     "--no-fail-fast",
     "doctor::",
@@ -1069,7 +1069,7 @@ RETIRING_ADMISSION_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-client",
+    "tunnel-exit-node",
     "--locked",
     "--no-fail-fast",
     "--lib",
@@ -1896,7 +1896,7 @@ HTTP_FORWARD_REPLY_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-client",
+    "tunnel-exit-node",
     "--locked",
     "--no-fail-fast",
     "--lib",

@@ -42,10 +42,11 @@ def pair(root, public, distribution):
     with tempfile.TemporaryDirectory(dir=root) as scratch:
         tmp = Path(scratch)
         key, ca = tmp / "ca.key", tmp / "ca.pem"
-        prepare._ca(key, ca, "Agent Uplink hosted demo device CA")
+        algorithm = prepare._config_certificate_algorithm(device / "client.toml")
+        prepare._ca(key, ca, "Agent Uplink hosted demo device CA", algorithm=algorithm)
         csr = prepare._make_device_key(device, device / "client.toml")
         prepare._sign(csr, ca, key, cert, prepare._extensions(
-            "client", f"URI:urn:agent-tunnel:device:{device_id}"), tmp)
+            "client", f"URI:urn:agent-tunnel:device:{device_id}", algorithm=algorithm), tmp)
         csr.unlink()
         prepare._write(creds / "device-cert-chain.pem", cert.read_bytes() + ca.read_bytes())
         operator_ca = (public / "credentials/device-ca.pem").read_bytes()

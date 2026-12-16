@@ -97,7 +97,7 @@
     <rect class="surface" x="32" y="115" width="356" height="84" rx="10"/>
     <use xlink:href="#terminal" x="53" y="141"/>
     <text x="111" y="150" class="label">HTTP consumer</text>
-    <text x="111" y="176" class="hint">MCP, ACP or computer use</text>
+    <text x="111" y="176" class="hint">tunnel-caller · MCP, ACP or computer use</text>
     <rect class="surface" x="408" y="115" width="356" height="84" rx="10"/>
     <use xlink:href="#folder" x="429" y="140"/>
     <text x="487" y="150" class="label">Filesystem consumer</text>
@@ -192,7 +192,7 @@
     <rect x="32" y="789" width="732" height="104" rx="10" fill="var(--soft)" stroke="var(--req)"/>
     <use xlink:href="#laptop" x="55" y="824"/>
     <text x="119" y="818" class="label">Device connector</text>
-    <text x="119" y="848" class="crate">tunnel-client</text>
+    <text x="119" y="848" class="crate">tunnel-exit-node</text>
     <text x="300" y="848" class="crate">tunnel-device-key</text>
     <text x="540" y="848" class="crate">tunnel-masque</text>
     <text x="119" y="876">Proves its key on both sockets and enforces local service policy.</text>

@@ -2,7 +2,7 @@
 # Task row M6-C23: check the example service units in examples/service/.
 #
 #   scripts/m6-service-units-check.sh                 # static checks
-#   M6_SERVICE_LINUX_CLIENT=/path/to/linux/tunnel-client \
+#   M6_SERVICE_LINUX_CLIENT=/path/to/linux/tunnel-exit-node \
 #     scripts/m6-service-units-check.sh --live        # plus a real systemd
 #
 # Static (needs `plutil`, which macOS has, and Docker for a Linux systemd):
@@ -15,11 +15,11 @@
 #     with a broken setting and a truncated plist must each be refused.
 #
 # Live (`--live`): boots systemd as PID 1 in a privileged container, installs
-# tunnel-client.service unchanged apart from a check drop-in -- RestartSec=1s,
+# tunnel-exit-node.service unchanged apart from a check drop-in -- RestartSec=1s,
 # and a privileged ExecStopPost that records systemd's own $SERVICE_RESULT,
 # $EXIT_CODE and $EXIT_STATUS, because systemd drops an inactive unit's
 # ExecMain* properties when it collects it -- and a Linux build of
-# `tunnel-client`, and measures what the unit is for:
+# `tunnel-exit-node`, and measures what the unit is for:
 #   * against an unreachable relay the client stays active, backing off; a
 #     `systemctl stop` then records ExecMainStatus=130 and Result=success
 #     (SuccessExitStatus=130), and without that setting Result=exit-code;
@@ -59,7 +59,7 @@ cleanup() {
 [ -n "${M6_SERVICE_KEEP:-}" ] || trap cleanup EXIT
 
 # --- launchd ---------------------------------------------------------------
-plist="$units/local.agent-tunnel.tunnel-client.plist"
+plist="$units/local.agent-tunnel.tunnel-exit-node.plist"
 plutil -lint "$plist" >/dev/null || fail "plutil -lint $plist"
 head -c 400 "$plist" > "$scratch/broken.plist"
 if plutil -lint "$scratch/broken.plist" >/dev/null 2>&1; then
@@ -69,15 +69,15 @@ ok "plutil -lint (and a truncated copy refused)"
 
 # --- systemd, static -------------------------------------------------------
 if ! docker image inspect "$image" >/dev/null 2>&1; then
-  printf 'FROM rust:1.95.0\nRUN apt-get update -qq && apt-get install -y -qq systemd systemd-sysv >/dev/null && rm -rf /var/lib/apt/lists/*\n' \
+  printf 'FROM rust:1.100.1@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2\nRUN apt-get update -qq && apt-get install -y -qq systemd systemd-sysv >/dev/null && rm -rf /var/lib/apt/lists/*\n' \
     | docker build -q -t "$image" - >/dev/null
 fi
-cp "$units/tunnel-relay.service" "$units/tunnel-client.service" "$scratch/"
+cp "$units/tunnel-relay.service" "$units/tunnel-exit-node.service" "$scratch/"
 sed 's/^KillMode=mixed/KillMode=bogus/' "$units/tunnel-relay.service" > "$scratch/broken-relay.service"
 sed 's/^RestartPreventExitStatus=2 3/RestartPreventExitStatus=two three/' \
-  "$units/tunnel-client.service" > "$scratch/broken-client.service"
+  "$units/tunnel-exit-node.service" > "$scratch/broken-client.service"
 cmp -s "$units/tunnel-relay.service" "$scratch/broken-relay.service" && fail "control edit did not apply (relay)"
-cmp -s "$units/tunnel-client.service" "$scratch/broken-client.service" && fail "control edit did not apply (client)"
+cmp -s "$units/tunnel-exit-node.service" "$scratch/broken-client.service" && fail "control edit did not apply (client)"
 
 verify() {
   # $1: unit file name inside $scratch.  Prints the combined output and
@@ -85,12 +85,12 @@ verify() {
   docker run --rm -v "$scratch:/units:ro" "$image" sh -c "
     useradd -r agent-tunnel 2>/dev/null
     install -m 0755 /dev/null /usr/local/bin/tunnel-relay
-    install -m 0755 /dev/null /usr/local/bin/tunnel-client
+    install -m 0755 /dev/null /usr/local/bin/tunnel-exit-node
     cp /units/$1 /etc/systemd/system/$1
     systemd-analyze verify /etc/systemd/system/$1 2>&1; echo exit=\$?"
 }
 systemd_version=$(docker run --rm "$image" systemd-analyze --version | head -1)
-for unit in tunnel-relay.service tunnel-client.service; do
+for unit in tunnel-relay.service tunnel-exit-node.service; do
   out=$(verify "$unit")
   [ "$out" = "exit=0" ] || fail "systemd-analyze verify $unit: $out"
   ok "systemd-analyze verify $unit ($systemd_version): exit 0, no output"
@@ -106,10 +106,10 @@ done
 # --- systemd, live ---------------------------------------------------------
 client=${M6_SERVICE_LINUX_CLIENT:-}
 [ -n "$client" ] && [ -f "$client" ] || {
-  echo "m6-service-units: --live needs M6_SERVICE_LINUX_CLIENT (a Linux tunnel-client)" >&2
+  echo "m6-service-units: --live needs M6_SERVICE_LINUX_CLIENT (a Linux tunnel-exit-node)" >&2
   exit 2
 }
-cp "$client" "$scratch/tunnel-client"
+cp "$client" "$scratch/tunnel-exit-node"
 container=$(docker run -d --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
   -v "$scratch:/units:ro" "$image" /lib/systemd/systemd)
 in_container() { docker exec "$container" sh -c "$1"; }
@@ -117,25 +117,61 @@ i=0
 until in_container 'systemctl is-system-running 2>/dev/null | grep -qE "running|degraded"'; do
   i=$((i + 1)); [ $i -lt 60 ] || fail "systemd did not boot in the container"; sleep 1
 done
+
+# The live fixture exercises the same direct-device certificate profile as a
+# deployed relay.  The unit creates the client key and CSR through its Rust
+# command (so OpenSSL never handles a private device key); OpenSSL is needed
+# only for this disposable issuer and the relay leaf.  Old CI images fail here
+# with an actionable prerequisite instead of silently falling back to EC/RSA.
+if ! in_container '
+  set -e
+  probe=$(mktemp -d)
+  trap "rm -rf \"$probe\"" EXIT
+  openssl req -x509 -newkey ML-DSA-65 -nodes -days 1 \
+    -subj /CN=m6c23-ml-dsa-probe \
+    -addext basicConstraints=critical,CA:TRUE \
+    -keyout "$probe/ca-key.pem" -out "$probe/ca.pem" >/dev/null 2>&1
+'; then
+  echo "m6-service-units: --live requires OpenSSL 3.5+ with ML-DSA-65 support in M6_SERVICE_IMAGE" >&2
+  echo "m6-service-units: use an image with the direct-TLS issuer support or update the CI image" >&2
+  exit 2
+fi
 in_container '
   set -e
   useradd -r agent-tunnel
-  install -m 0755 /units/tunnel-client /usr/local/bin/tunnel-client
-  mkdir -p /etc/agent-tunnel/credentials && cd /etc/agent-tunnel/credentials
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
-    -subj /CN=m6c23-service-check -keyout device-key.pem -out device-cert-chain.pem 2>/dev/null
-  cp device-cert-chain.pem relay-ca.pem
-  chmod 0700 /etc/agent-tunnel/credentials && chmod 0600 device-key.pem
+  install -m 0755 /units/tunnel-exit-node /usr/local/bin/tunnel-exit-node
+  mkdir -p /etc/agent-tunnel/credentials
+  printf "device_id = \"33333333-3333-4333-8333-333333333333\"\nrelay_url = \"wss://127.0.0.1:9/v1/tunnel/control\"\n[credentials]\nclient_certificate = \"credentials/device-cert-chain.pem\"\nclient_key = \"credentials/device-key.pem\"\nserver_ca = \"credentials/relay-ca.pem\"\n[exports.echo]\ntype = \"echo\"\ndevice_canary = \"x\"\n" > /etc/agent-tunnel/client.toml
+  /usr/local/bin/tunnel-exit-node credentials create \
+    --config /etc/agent-tunnel/client.toml --csr-out /tmp/m6c23-device.csr
+  openssl req -x509 -newkey ML-DSA-65 -nodes -days 2 \
+    -subj /CN=m6c23-service-check-device-ca \
+    -addext basicConstraints=critical,CA:TRUE \
+    -addext keyUsage=critical,keyCertSign,cRLSign \
+    -keyout /etc/agent-tunnel/credentials/device-ca-key.pem \
+    -out /etc/agent-tunnel/credentials/relay-ca.pem >/dev/null 2>&1
+  printf "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=URI:urn:agent-tunnel:device:33333333-3333-4333-8333-333333333333\n" > /tmp/m6c23-device-ext.cnf
+  openssl x509 -req -in /tmp/m6c23-device.csr \
+    -CA /etc/agent-tunnel/credentials/relay-ca.pem \
+    -CAkey /etc/agent-tunnel/credentials/device-ca-key.pem -CAcreateserial -days 1 \
+    -extfile /tmp/m6c23-device-ext.cnf \
+    -out /etc/agent-tunnel/credentials/device-cert-chain.pem >/dev/null 2>&1
+  /usr/local/bin/tunnel-exit-node credentials import \
+    --config /etc/agent-tunnel/client.toml \
+    --certificate /etc/agent-tunnel/credentials/device-cert-chain.pem \
+    --server-ca /etc/agent-tunnel/credentials/relay-ca.pem
+  rm -f /etc/agent-tunnel/credentials/device-ca-key.pem /tmp/m6c23-device.csr \
+    /tmp/m6c23-device-ext.cnf /etc/agent-tunnel/credentials/relay-ca.srl
+  chmod 0700 /etc/agent-tunnel/credentials && chmod 0600 /etc/agent-tunnel/credentials/device-key.pem
   chown -R agent-tunnel:agent-tunnel /etc/agent-tunnel
-  printf "device_id = \"m6c23-service-check\"\nrelay_url = \"wss://127.0.0.1:9/v1/tunnel/control\"\n[credentials]\nclient_certificate = \"credentials/device-cert-chain.pem\"\nclient_key = \"credentials/device-key.pem\"\nserver_ca = \"credentials/relay-ca.pem\"\n[exports.echo]\ntype = \"echo\"\ndevice_canary = \"x\"\n" > /etc/agent-tunnel/client.toml
   chown agent-tunnel /etc/agent-tunnel/client.toml
-  cp /units/tunnel-client.service /etc/systemd/system/
-  mkdir -p /etc/systemd/system/tunnel-client.service.d
-  printf "[Service]\nExecStopPost=+/bin/sh -c \"echo result=\$SERVICE_RESULT code=\$EXIT_CODE status=\$EXIT_STATUS >> /run/m6c23-stoppost.log\"\nRestartSec=1s\n" > /etc/systemd/system/tunnel-client.service.d/10-check.conf
+  cp /units/tunnel-exit-node.service /etc/systemd/system/
+  mkdir -p /etc/systemd/system/tunnel-exit-node.service.d
+  printf "[Service]\nExecStopPost=+/bin/sh -c \"echo result=\$SERVICE_RESULT code=\$EXIT_CODE status=\$EXIT_STATUS >> /run/m6c23-stoppost.log\"\nRestartSec=1s\n" > /etc/systemd/system/tunnel-exit-node.service.d/10-check.conf
   systemctl daemon-reload
 '
 
-show() { in_container "systemctl show tunnel-client -p $1 --value"; }
+show() { in_container "systemctl show tunnel-exit-node -p $1 --value"; }
 # systemd drops an inactive unit's ExecMain* properties when it collects the
 # unit, so the exit is read from the check drop-in's ExecStopPost record,
 # which systemd fills from the real exit ($SERVICE_RESULT, $EXIT_STATUS).
@@ -145,18 +181,18 @@ wait_backoff() {
   # $1: label; $2: container time the start was issued at.  Only a backoff
   # event logged since then counts.
   i=0
-  until in_container "journalctl -u tunnel-client --since @$2 --no-pager -o cat | grep -q '\"state\":\"backoff\"'"; do
+  until in_container "journalctl -u tunnel-exit-node --since @$2 --no-pager -o cat | grep -q '\"state\":\"backoff\"'"; do
     i=$((i + 1)); [ $i -lt 30 ] || fail "$1: no backoff event in the journal"; sleep 1
   done
 }
 
 # 1. Unreachable relay: active, backing off; stop -> 130 -> success.
 since=$(now)
-in_container 'systemctl start tunnel-client'
+in_container 'systemctl start tunnel-exit-node'
 wait_backoff "unreachable relay" "$since"
 [ "$(show ActiveState)" = active ] || fail "unreachable relay: not active while backing off"
 before=$(date +%s)
-in_container 'systemctl stop tunnel-client'
+in_container 'systemctl stop tunnel-exit-node'
 took=$(( $(date +%s) - before ))
 exit_record=$(last_exit); state=$(show ActiveState)
 [ "$exit_record" = "result=success code=exited status=130" ] && [ "$state" = inactive ] \
@@ -165,13 +201,13 @@ ok "live: stop during backoff exits 130, Result=success, inactive (${took}s)"
 
 # 1b. Control: without SuccessExitStatus the same stop is a failure.
 in_container '
-  printf "[Service]\nExecStopPost=+/bin/sh -c \"echo result=\$SERVICE_RESULT code=\$EXIT_CODE status=\$EXIT_STATUS >> /run/m6c23-stoppost.log\"\nRestartSec=1s\nSuccessExitStatus=\n" > /etc/systemd/system/tunnel-client.service.d/10-check.conf
-  systemctl daemon-reload; systemctl reset-failed tunnel-client 2>/dev/null || true'
+  printf "[Service]\nExecStopPost=+/bin/sh -c \"echo result=\$SERVICE_RESULT code=\$EXIT_CODE status=\$EXIT_STATUS >> /run/m6c23-stoppost.log\"\nRestartSec=1s\nSuccessExitStatus=\n" > /etc/systemd/system/tunnel-exit-node.service.d/10-check.conf
+  systemctl daemon-reload; systemctl reset-failed tunnel-exit-node 2>/dev/null || true'
 sleep 1
 since=$(now)
-in_container 'systemctl start tunnel-client'
+in_container 'systemctl start tunnel-exit-node'
 wait_backoff "control start" "$since"
-in_container 'systemctl stop tunnel-client' || true
+in_container 'systemctl stop tunnel-exit-node' || true
 exit_record=$(last_exit); state=$(show ActiveState)
 [ "$exit_record" = "result=exit-code code=exited status=130" ] && [ "$state" = failed ] \
   || fail "control: without SuccessExitStatus: $exit_record state=$state"
@@ -179,11 +215,11 @@ ok "live: control without SuccessExitStatus=130 records Result=exit-code"
 
 # 2. Invalid profile: exit 2, not restarted.
 in_container '
-  printf "[Service]\nExecStopPost=+/bin/sh -c \"echo result=\$SERVICE_RESULT code=\$EXIT_CODE status=\$EXIT_STATUS >> /run/m6c23-stoppost.log\"\nRestartSec=1s\n" > /etc/systemd/system/tunnel-client.service.d/10-check.conf
+  printf "[Service]\nExecStopPost=+/bin/sh -c \"echo result=\$SERVICE_RESULT code=\$EXIT_CODE status=\$EXIT_STATUS >> /run/m6c23-stoppost.log\"\nRestartSec=1s\n" > /etc/systemd/system/tunnel-exit-node.service.d/10-check.conf
   cp /etc/agent-tunnel/client.toml /etc/agent-tunnel/client.toml.good
   sed -i "s#wss://#ws://#" /etc/agent-tunnel/client.toml
-  systemctl daemon-reload; systemctl reset-failed tunnel-client 2>/dev/null || true
-  systemctl start tunnel-client || true'
+  systemctl daemon-reload; systemctl reset-failed tunnel-exit-node 2>/dev/null || true
+  systemctl start tunnel-exit-node || true'
 sleep 6
 exit_record=$(last_exit); restarts=$(show NRestarts); state=$(show ActiveState)
 [ "$exit_record" = "result=exit-code code=exited status=2" ] && [ "$restarts" = 0 ] && [ "$state" = failed ] \
@@ -192,9 +228,9 @@ ok "live: invalid profile exits 2, NRestarts=0, failed (RestartPreventExitStatus
 
 # 2b. Control: without RestartPreventExitStatus it restarts.
 in_container '
-  printf "[Service]\nExecStopPost=+/bin/sh -c \"echo result=\$SERVICE_RESULT code=\$EXIT_CODE status=\$EXIT_STATUS >> /run/m6c23-stoppost.log\"\nRestartSec=1s\nRestartPreventExitStatus=\n" > /etc/systemd/system/tunnel-client.service.d/10-check.conf
-  systemctl daemon-reload; systemctl reset-failed tunnel-client 2>/dev/null || true
-  systemctl start tunnel-client || true'
+  printf "[Service]\nExecStopPost=+/bin/sh -c \"echo result=\$SERVICE_RESULT code=\$EXIT_CODE status=\$EXIT_STATUS >> /run/m6c23-stoppost.log\"\nRestartSec=1s\nRestartPreventExitStatus=\n" > /etc/systemd/system/tunnel-exit-node.service.d/10-check.conf
+  systemctl daemon-reload; systemctl reset-failed tunnel-exit-node 2>/dev/null || true
+  systemctl start tunnel-exit-node || true'
 sleep 6
 restarts=$(show NRestarts)
 [ "${restarts:-0}" -ge 1 ] || fail "control: without RestartPreventExitStatus NRestarts=$restarts"

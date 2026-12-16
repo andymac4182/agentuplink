@@ -22,15 +22,16 @@ use tunnel_protocol::{MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN};
 
 fn certificates(role: &str) -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     let _ = tunnel_identity::install_process_crypto_provider();
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = params.self_signed(&key).unwrap();
+    let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), &key).unwrap();
     let make_leaf = |mut params: CertificateParams, usage| {
-        let pair = KeyPair::generate().unwrap();
+        let pair = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
         params.extended_key_usages.push(usage);
         (
-            params.signed_by(&pair, &ca, &key).unwrap().pem(),
+            params.signed_by(&pair, &issuer).unwrap().pem(),
             pair.serialize_pem(),
         )
     };

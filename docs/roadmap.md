@@ -149,7 +149,7 @@ Implement [acp.md](acp.md) and [http-forwarding.md](http-forwarding.md). Pin and
 - **The pin** (M8-01): `crates/tunnel-acp` pins the official `agent-client-protocol` and `agent-client-protocol-http` crates at `=2.1.0` and defines the `acp-http-v1` profile.
 - **The supervisor and the in-process HTTP/SSE bridge** (chunks 2 and 3): `crates/tunnel-acp-export` and `crates/tunnel-acp-fixture`.
 - **The three-relay real path and the cluster gates** (chunks 4, 5 and 7): `verify-m8-acp-real-path` and `verify-m8-acp-cluster` in `scripts/m8-harness-verify.sh`.
-- **A one-relay demo** (`docs/demo/acp.md`, `scripts/demo-acp.sh`): the official pinned ACP client runs initialize, a session, streaming updates, a permission callback and a cancellation through shipped `tunnel-relay` and `tunnel-client` processes.
+- **A one-relay demo** (`docs/demo/acp.md`, `scripts/demo-acp.sh`): the official pinned ACP client runs initialize, a session, streaming updates, a permission callback and a cancellation through shipped `tunnel-relay` and `tunnel-exit-node` processes.
 
 The official ACP **client** has been run, first in-process in chunk 3, then through a real relay. **No ACP server has been run.** **The only agent ever exercised is this repository's own synthetic fixture.** No real coding agent has been run. The limits the gate below depends on are all still open:
 

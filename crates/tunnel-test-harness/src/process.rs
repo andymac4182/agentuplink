@@ -15,6 +15,42 @@ const FORCED_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTPUT_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTPUT_ABORT_JOIN_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// Locate a workspace binary from the running harness without assuming that
+/// Cargo puts integration tests in `target/<profile>/deps`.
+///
+/// Rust 1.100 places test executables below
+/// `target/<profile>/build/<package>/<hash>/out`, so the profile directory is
+/// found by walking the executable's ancestors.  The search is deliberately
+/// limited to those ancestors and fails closed when no regular file matches.
+#[doc(hidden)]
+pub fn built_binary_path(name: &str) -> Result<PathBuf> {
+    let mut directory = std::env::current_exe()
+        .map_err(HarnessError::Io)?
+        .parent()
+        .map(PathBuf::from);
+    let mut names = vec![name.to_owned()];
+    if !name.ends_with(".exe") {
+        names.push(format!("{name}.exe"));
+    }
+
+    for _ in 0..=5 {
+        let Some(path) = directory else {
+            break;
+        };
+        for candidate_name in &names {
+            let candidate = path.join(candidate_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        directory = path.parent().map(PathBuf::from);
+    }
+
+    Err(HarnessError::Process(format!(
+        "built {name} binary was not found from the harness executable"
+    )))
+}
+
 /// A process command used by a real-socket smoke test.
 #[derive(Clone, Debug)]
 pub struct ProcessSpec {
@@ -226,6 +262,17 @@ impl ManagedProcess {
         self.child
             .try_wait()
             .map_err(|error| HarnessError::Process(format!("checking {}: {error}", self.name)))
+    }
+
+    /// Poll for exit, joining both bounded output drains before exposing a
+    /// final status. The OS can reap a child before Tokio reads its last line.
+    /// A running child keeps its drains and returns `None` immediately.
+    pub async fn try_wait_with_output(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        let status = self.try_wait()?;
+        if status.is_some() {
+            self.join_output_tasks().await?;
+        }
+        Ok(status)
     }
 
     pub async fn wait(&mut self) -> Result<std::process::ExitStatus> {
@@ -473,6 +520,29 @@ fn spawn_drain(
 mod tests {
     use super::{ManagedProcess, ProcessSpec};
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn exit_with_output_finishes_both_drains_before_diagnostics() {
+        let mut process = ManagedProcess::spawn(
+            "exit-with-output-test",
+            ProcessSpec::new("sh")
+                .arg("-c")
+                .arg("printf final-out; printf final-err >&2; exit 7"),
+        )
+        .await
+        .expect("spawn synthetic child");
+        let status = tokio::time::timeout(Duration::from_secs(5), process.wait())
+            .await
+            .expect("synthetic child exited")
+            .expect("reap synthetic child");
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(process.try_wait_with_output().await.unwrap(), Some(status));
+        assert!(process.stdout_task.is_none() && process.stderr_task.is_none());
+        assert_eq!(process.stdout(), b"final-out");
+        assert_eq!(process.stderr(), b"final-err");
+        // The normal shutdown path still records the streams and sees the same exit.
+        assert_eq!(process.shutdown(Duration::ZERO).await.unwrap(), status);
+    }
 
     #[tokio::test]
     async fn forced_shutdown_reaps_child_and_joins_output_drains() {

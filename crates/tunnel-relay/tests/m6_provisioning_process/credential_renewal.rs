@@ -134,19 +134,8 @@ fn write_credential_record(
 fn issue_ca(fixture: &Provisioned, dir: &Path, label: &str) -> (PathBuf, PathBuf) {
     let ca = dir.join(format!("{label}-ca.pem"));
     let key = dir.join(format!("{label}-ca-key.pem"));
-    command_output(
-        fixture,
-        &format!("{label} issuer CA"),
-        Command::new("openssl")
-            .args([
-                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-            ])
-            .args(["-subj", &format!("/CN=M6-C56 {label} CA"), "-keyout"])
-            .arg(&key)
-            .arg("-out")
-            .arg(&ca)
-            .stderr(Stdio::null()),
-    );
+    let _ = fixture;
+    super::write_mldsa_device_ca(&ca, &key, &format!("M6-C56 {label} CA"));
     (ca, key)
 }
 
@@ -158,21 +147,8 @@ fn issue_certificate(
     output: &Path,
     label: &str,
 ) {
-    command_output(
-        fixture,
-        &format!("{label} externally issued certificate"),
-        Command::new("openssl")
-            .args(["x509", "-req", "-in"])
-            .arg(csr)
-            .arg("-CA")
-            .arg(ca)
-            .arg("-CAkey")
-            .arg(ca_key)
-            .args(["-CAcreateserial", "-days", "2", "-extfile"])
-            .arg(&fixture.extensions)
-            .arg("-out")
-            .arg(output),
-    );
+    let _ = label;
+    super::issue_mldsa_device_certificate(csr, ca, ca_key, output, fixture.device, None, None);
 }
 
 fn prepare_successor(fixture: &Provisioned) -> (PathBuf, PathBuf) {
@@ -877,7 +853,7 @@ async fn drill() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-provisioning-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-provisioning-verify.sh"]
 async fn m6c56_same_device_new_key_handoff_uses_add_credential() {
     tokio::time::timeout(HANDOFF_TIMEOUT, drill())
         .await

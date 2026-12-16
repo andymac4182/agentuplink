@@ -5,7 +5,7 @@
 //! listener with **no** client authentication stands where the load balancer
 //! does; it hands each decrypted connection to the relay's
 //! `EmbeddedIngress::serve_io`, as the host web server does.  No client
-//! certificate can reach the relay, so the real `tunnel_client::connect`
+//! certificate can reach the relay, so the real `tunnel_exit_node::connect`
 //! must prove the device key in the protocol, on the control socket and on
 //! the data socket, before the session reaches ready.
 //!
@@ -45,7 +45,7 @@ use tokio_tungstenite::{
 };
 use tower::ServiceExt;
 use tunnel_catalog::{ApprovedJwk, Catalog, MemoryCatalog, OidcConfig, OidcVerifier};
-use tunnel_client::{
+use tunnel_exit_node::{
     ClientError, ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth,
     LocalExport, LocalExportKind,
     credentials::{CredentialError, PinnedCredentials},
@@ -801,7 +801,7 @@ async fn the_client_reaches_ready_by_key_proof_and_serves_an_echo() {
     let deployment = deploy(&["localhost"]).await;
     let mut handle = timeout(
         BUDGET,
-        tunnel_client::connect(ConnectOptions::new(deployment.client(key_proof()))),
+        tunnel_exit_node::connect(ConnectOptions::new(deployment.client(key_proof()))),
     )
     .await
     .expect("connect in time")
@@ -836,7 +836,7 @@ async fn a_keepalive_pong_between_stream_records_does_not_disturb_sequencing() {
     let deployment = deploy_tapped(&["localhost"], Some(tap)).await;
     let mut handle = timeout(
         BUDGET,
-        tunnel_client::connect(ConnectOptions::new(deployment.client(key_proof()))),
+        tunnel_exit_node::connect(ConnectOptions::new(deployment.client(key_proof()))),
     )
     .await
     .expect("connect in time")
@@ -1058,7 +1058,7 @@ async fn a_refresh_that_reaches_the_relay_after_a_clean_close_is_confirmed() {
     .await;
     let mut handle = timeout(
         BUDGET,
-        tunnel_client::connect(ConnectOptions::new(deployment.client(key_proof()))),
+        tunnel_exit_node::connect(ConnectOptions::new(deployment.client(key_proof()))),
     )
     .await
     .expect("connect in time")
@@ -1204,7 +1204,7 @@ async fn the_mtls_profile_cannot_attach_through_a_tls_terminator() {
     // does not ask for and cannot forward.
     let error = timeout(
         BUDGET,
-        tunnel_client::connect(ConnectOptions::new(
+        tunnel_exit_node::connect(ConnectOptions::new(
             deployment.client(ConnectionConfig::default()),
         )),
     )
@@ -1226,7 +1226,7 @@ async fn a_proof_for_a_host_the_relay_is_not_configured_for_is_terminal() {
     let deployment = deploy(&["relay.example.test"]).await;
     let error = timeout(
         BUDGET,
-        tunnel_client::connect(ConnectOptions::new(deployment.client(key_proof()))),
+        tunnel_exit_node::connect(ConnectOptions::new(deployment.client(key_proof()))),
     )
     .await
     .expect("refused in time")
@@ -1253,7 +1253,7 @@ async fn a_revoked_device_is_refused_on_its_next_proof() {
         .expect("revoke device");
     let error = timeout(
         BUDGET,
-        tunnel_client::connect(ConnectOptions::new(deployment.client(key_proof()))),
+        tunnel_exit_node::connect(ConnectOptions::new(deployment.client(key_proof()))),
     )
     .await
     .expect("refused in time")
@@ -1323,7 +1323,7 @@ async fn the_client_dials_through_a_connect_proxy_when_one_is_configured() {
     let (proxy_address, mut seen) = proxy(200).await;
     let mut handle = timeout(
         BUDGET,
-        tunnel_client::connect(ConnectOptions::new(deployment.client(ConnectionConfig {
+        tunnel_exit_node::connect(ConnectOptions::new(deployment.client(ConnectionConfig {
             transport: Default::default(),
             device_auth: DeviceAuth::KeyProof,
             proxy: Some(format!("http://{proxy_address}")),
@@ -1359,7 +1359,7 @@ async fn a_proxy_that_refuses_connect_is_a_retryable_transport_error() {
     let (proxy_address, mut seen) = proxy(403).await;
     let error = timeout(
         BUDGET,
-        tunnel_client::connect(ConnectOptions::new(deployment.client(ConnectionConfig {
+        tunnel_exit_node::connect(ConnectOptions::new(deployment.client(ConnectionConfig {
             transport: Default::default(),
             device_auth: DeviceAuth::KeyProof,
             proxy: Some(format!("http://{proxy_address}")),
@@ -1394,7 +1394,7 @@ async fn a_proxy_that_requires_authentication_is_a_terminal_configuration_error(
     let (proxy_address, mut seen) = proxy(407).await;
     let error = timeout(
         BUDGET,
-        tunnel_client::connect(ConnectOptions::new(deployment.client(ConnectionConfig {
+        tunnel_exit_node::connect(ConnectOptions::new(deployment.client(ConnectionConfig {
             transport: Default::default(),
             device_auth: DeviceAuth::KeyProof,
             proxy: Some(format!("http://{proxy_address}")),
@@ -1448,7 +1448,7 @@ async fn tls_1_2_only_terminator() -> SocketAddr {
 /// changed without touching the device, so it must not end an unattended
 /// client.  It was a terminal `PROTOCOL_ERROR` before that review; a
 /// supervisor now retries it at its maximum delay (`e1_client_addon`), and
-/// `tunnel-client connect` keeps the terminal classification it published.
+/// `tunnel-exit-node connect` keeps the terminal classification it published.
 /// The mTLS profile's classification of the same alert is unchanged.
 #[tokio::test]
 async fn a_terminator_without_tls_1_3_is_named_and_retryable_under_key_proof_only() {
@@ -1465,10 +1465,13 @@ async fn a_terminator_without_tls_1_3_is_named_and_retryable_under_key_proof_onl
             terminator.port()
         );
         async move {
-            timeout(BUDGET, tunnel_client::connect(ConnectOptions::new(config)))
-                .await
-                .expect("refused in time")
-                .expect_err("no TLS version in common")
+            timeout(
+                BUDGET,
+                tunnel_exit_node::connect(ConnectOptions::new(config)),
+            )
+            .await
+            .expect("refused in time")
+            .expect_err("no TLS version in common")
         }
     };
 
@@ -1488,7 +1491,7 @@ async fn a_terminator_without_tls_1_3_is_named_and_retryable_under_key_proof_onl
     );
     // The CLI's published classification of it is unchanged; an unattended
     // host retries it under its own code.
-    let cause = tunnel_client::supervisor::Cause::from_client(&error);
+    let cause = tunnel_exit_node::supervisor::Cause::from_client(&error);
     assert_eq!(cause.code(), "TLS_VERSION_UNSUPPORTED");
 
     let error = attempt(DeviceAuth::Mtls).await;
@@ -1563,10 +1566,13 @@ async fn a_path_that_goes_silent_ends_the_session_by_the_receive_deadline() {
     let (path, freeze) = freezable_path(deployment.terminator).await;
     let mut config = deployment.client(key_proof());
     config.relay_url = format!("wss://localhost:{}{PREFIX}/v1/tunnel/control", path.port());
-    let mut handle = timeout(BUDGET, tunnel_client::connect(ConnectOptions::new(config)))
-        .await
-        .expect("connect in time")
-        .expect("connected through the path");
+    let mut handle = timeout(
+        BUDGET,
+        tunnel_exit_node::connect(ConnectOptions::new(config)),
+    )
+    .await
+    .expect("connect in time")
+    .expect("connected through the path");
     timeout(BUDGET, handle.wait_ready())
         .await
         .expect("ready in time")
@@ -1580,7 +1586,7 @@ async fn a_path_that_goes_silent_ends_the_session_by_the_receive_deadline() {
     assert!(
         matches!(
             *handle.readiness().borrow(),
-            tunnel_client::Readiness::Ready(_)
+            tunnel_exit_node::Readiness::Ready(_)
         ),
         "an idle session with keepalives stays ready"
     );
@@ -1591,14 +1597,14 @@ async fn a_path_that_goes_silent_ends_the_session_by_the_receive_deadline() {
     let mut readiness = handle.readiness();
     let closed = timeout(
         INTERVAL * 4,
-        readiness.wait_for(|state| matches!(state, tunnel_client::Readiness::Closed { .. })),
+        readiness.wait_for(|state| matches!(state, tunnel_exit_node::Readiness::Closed { .. })),
     )
     .await
     .expect("the session ended within four keepalive intervals of the path going silent")
     .expect("readiness channel")
     .clone();
     let noticed = frozen_at.elapsed();
-    let tunnel_client::Readiness::Closed { reason } = closed else {
+    let tunnel_exit_node::Readiness::Closed { reason } = closed else {
         unreachable!("waited for Closed");
     };
     // Not before two keepalives were missed, and not after the bound: the
@@ -1617,7 +1623,7 @@ async fn a_path_that_goes_silent_ends_the_session_by_the_receive_deadline() {
         matches!(
             error,
             ClientError::Transport {
-                scope: tunnel_client::DEVICE_SOCKET_SILENT_SCOPE,
+                scope: tunnel_exit_node::DEVICE_SOCKET_SILENT_SCOPE,
                 ..
             }
         ),

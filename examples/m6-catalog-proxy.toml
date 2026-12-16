@@ -1,7 +1,7 @@
 # One HTTP service for examples/http-proxy-client.toml. IDs are synthetic.
 # Supply the device leaf certificate next to this records file.
 # The destination belongs only in the device's export configuration.
-# Send X-Service-ID and one of X-Client-ID or X-Client-Group-ID.
+# Send X-Service-ID and one of X-Exit-Node-ID or X-Exit-Node-Group-ID.
 
 [tenant]
 id = "11111111-1111-4111-8111-111111111111"
@@ -26,7 +26,7 @@ operations = ["http:invoke"]
 http_forward_profile = "http-proxy-v1"
 # Optional active-active group. Repeat this service ID and group under
 # each independent device. Grant http:invoke for each (device, service).
-# client_group_id = "77777777-7777-4777-8777-777777777777"
+# exit_node_group_id = "77777777-7777-4777-8777-777777777777"
 
 [grant]
 operations = ["http:invoke"]

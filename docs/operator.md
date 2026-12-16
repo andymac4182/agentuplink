@@ -5,14 +5,17 @@ For the optional single-host HTTP demo, see the
 before issuing or revoking a demo certificate. Phone pairing and admin
 approval grant different permissions.
 
-Status: written for task row M6-02 on 2026-09-23 against `origin/main` at
+Historical evidence header: this guide was written for task row M6-02 on
+2026-09-23 against `origin/main` at
 `dd12b1c`; section 2.3 (catalog provisioning and first incarnation activation)
 added for task row M6-C21 on 2026-09-23 against `0da55ac`; sections 3.1 and
 4 (reconnect, service units, upgrade) revised for M6-C23 on 2026-09-23
 against `da2a24d`; section 2.3 extended to MCP, ACP and filesystem services for
 M6-C57 on 2026-09-23 against `721ed2a`; section 2.5 (day-2 catalog changes)
 added for M6-C31 on 2026-09-24 against `6091f4c` and merged forward to
-`8f486bf`. This is the guide
+`8f486bf`. The current checkout is pinned to Rust 1.100.1; the dated rows and
+run identifiers below are historical evidence, not current hosted verification.
+This is the guide
 an outside tester follows to **run a relay**. A tester who only connects a
 computer to a relay someone else runs follows
 [Join an existing relay](join-relay.md) instead (M6-C103). This guide covers what to download and verify, device
@@ -31,7 +34,7 @@ For two independent devices serving the same HTTP endpoint, see
 > Keep the current credential, device, service and grant inventory while the
 > issuer prepares a fresh key and certificate:
 >
-> 1. On the device, use `tunnel-client credentials renew --config PATH --csr-out successor.csr`.
+> 1. On the device, use `tunnel-exit-node credentials renew --config PATH --csr-out successor.csr`.
 >    Send only the CSR to a trusted issuer. Request an X.509 v3 client
 >    certificate with the same device UUID role SAN. Leave the pair pending.
 >    The public key must be new and the certificate's expiry must extend the
@@ -54,10 +57,10 @@ For two independent devices serving the same HTTP endpoint, see
 >    expiry to extend the old one, adds the successor and shortens the old
 >    credential to `overlap_until`. Services and grants are unchanged. Keep the
 >    output's predecessor and successor IDs in the operator inventory.
-> 4. After confirming registration, use `tunnel-client credentials renew --config PATH --certificate successor.pem`.
+> 4. After confirming registration, use `tunnel-exit-node credentials renew --config PATH --certificate successor.pem`.
 >    Restart `connect` with the same profile. The fresh process claims
 >    a new control/data session and a greater owner epoch; verify both in
->    `tunnel-client status --config PATH --json` and verify the existing service
+>    `tunnel-exit-node status --config PATH --json` and verify the existing service
 >    and grant still work. Old-key registrations fail at the overlap deadline
 >    or on earlier revocation. The owner retires an existing session on its
 >    next credential check, normally every 500 ms for up to 64 sessions per
@@ -109,7 +112,7 @@ first step then could not have failed for a real download's reason.
 Commands marked **shape-only** need a live Redis authority or a live relay,
 so the check cannot run them. Only the explicit `DOCS_SHAPE_ONLY_PERMITTED`
 allowlist in `scripts/m6-release-artifact.py` may be marked that way:
-`tunnel-relay serve`, `tunnel-client connect`, `tunnel-relay recovery-observe`,
+`tunnel-relay serve`, `tunnel-exit-node connect`, `tunnel-relay recovery-observe`,
 `tunnel-relay recover`, `tunnel-relay rebind-redis-run`, the provisioning commands
 `tunnel-relay activate-first-incarnation` and `tunnel-relay provision-catalog`,
 and the day-2 catalog commands of section 2.5 (never with `--dry-run`, which
@@ -143,11 +146,12 @@ historical run it was not a live tester credential rehearsal, a CA rollover,
 multi-relay acceptance or same-device renewal; the `add-credential` flow is
 documented above now. The local drill and four independent negative controls
 passed on 2026-10-31; repository task M6-C233 records the exact evidence.
-Hosted execution of this gate is tracked separately.
+Hosted execution of this gate is tracked separately and is not claimed as
+current hosted verification here.
 
 The same check also compares the client exit-code table in
 [runtime.md](runtime.md#client-exit-codes) with the `Cause` mapping in
-`crates/tunnel-client/src/supervisor.rs`, and goes red if they disagree.
+`crates/tunnel-exit-node/src/supervisor.rs`, and goes red if they disagree.
 
 ## What the alpha can and cannot do today
 
@@ -157,6 +161,9 @@ relay and one device** and serve one service through them: the synthetic echo,
 an MCP server, an ACP agent, a fixed HTTP origin or a filesystem export. Further
 users, devices, services and grants are added to that relay, and revoked,
 while it runs (section 2.5). Anything larger is not supported yet:
+
+The CI entries in the table below describe historical or configured coverage
+only; this guide does not assert a current hosted result.
 
 | Capability | State in this alpha | Row |
 | --- | --- | --- |
@@ -169,11 +176,11 @@ while it runs (section 2.5). Anything larger is not supported yet:
 | Adding users, devices, services and grants after the first provisioning, replacing a grant, replacing a device credential, and revoking a grant, device or credential | Supported while `serve` runs, with `add-user`, `add-device`, `add-credential`, `add-service`, `set-grant`, `revoke-grant`, `revoke-device` and `revoke-credential` (section 2.5); a second tenant, and changing or deactivating a user or service, are **not supported in this alpha** | M6-C31, M6-C56 |
 | Cluster membership publishing and the HTTPS checkpoint authority | Separate `tunnel-authority serve` with independent durable approval and mandatory mTLS; deployment and recovery acceptance remain open | M6-C22, M6-C234 |
 | Device certificate replacement | Supported for an existing active device with `add-credential`: a fresh key and certificate, an explicit future overlap of no more than 24 hours, a new expiry beyond the predecessor, operator validation/reconciliation, and a fresh `connect` epoch; an expired or revoked predecessor requires new-device re-enrolment | M6-C56 |
-| Windows | **Client-only**: `tunnel-client` and `tunnel-deadman` build and pass the locked checks; the relay, `credentials create` and `credentials import` refuse there, and the M1 real-socket acceptance runs on Linux and macOS only (section 1) | M1-04 |
+| Windows | **Client-only**: `tunnel-exit-node` and `tunnel-deadman` build and pass the locked checks; the relay, `credentials create` and `credentials import` refuse there, and the M1 real-socket acceptance runs on Linux and macOS only (section 1) | M1-04 |
 | Automatic reconnect of `connect` after a relay restart or a network loss | Supported, with bounded jittered backoff (section 3.1) | M6-C23 |
 | Service installation | Example systemd units (relay and client) and a launchd agent (client) in `examples/service/`, checked but not packaged in the bundle (section 4); **Windows service: not supported in this alpha** | M6-C23 |
 | Upgrade | Stop, replace the binaries from one bundle, start (section 4); **rolling or mixed-version upgrade: not supported in this alpha** in general. One piece is nonetheless mixed-version safe by design: the statuses a cluster owner uses to refuse a forwarded device session, so a new relay never turns an older one's transient refusal into a terminal device exit ([runtime.md](runtime.md), M6-C38) | M6-C23 |
-| Supervisor IPC, `status` | Supported on Linux and macOS: `tunnel-client status` reads a redacted snapshot over an owner-only Unix socket ([runtime.md](runtime.md#supervisor-status-ipc)); **not on Windows** | M6-06, M6-C206 |
+| Supervisor IPC, `status` | Supported on Linux and macOS: `tunnel-exit-node status` reads a redacted snapshot over an owner-only Unix socket ([runtime.md](runtime.md#supervisor-status-ipc)); **not on Windows** | M6-06, M6-C206 |
 | Backup and restore of the Redis catalog | Operator's Redis tooling; recovery approvals can be signed with `tunnel-authority`, with independent fencing and revocation reconciliation still required | M6-C22 |
 | A Redis restart in place that keeps its data (one relay) | Supported: a serving relay with `redis_restart_continuity_seconds` re-binds by itself on a durable Redis (`appendfsync always`); a relay started after the restart needs `tunnel-relay rebind-redis-run` once (section 4). A Redis that came back empty or older than the relay's last token is refused. **Failover to a replica, or a restore: not supported this way** | M6-C65 |
 | Metrics and audit log | Metrics: a minimal, opt-in, unauthenticated listener on a loopback or private address (`metrics_bind`, section 5). Audit log: **not supported in this alpha** | M6-C24 |
@@ -200,11 +207,12 @@ section is the **maintainer bundle**, the format the docs check runs
 The declared release targets live in `[workspace.metadata.release]
 advertised-targets` in the root `Cargo.toml`: `aarch64-apple-darwin`,
 `x86_64-apple-darwin`, `x86_64-pc-windows-msvc` and
-`x86_64-unknown-linux-gnu`. Hosted release CI builds all four on native
-runners and verifies each unpacked archive with
+`x86_64-unknown-linux-gnu`. The release workflow is configured to build all four
+on native runners and verify each unpacked archive with
 `scripts/verify_release_archive.py`: checksum, layout, target, notices, assets,
 CLI and portability checks. Successful main-branch runs publish those archives
-as GitHub prereleases; pull-request runs retain workflow artifacts.
+as GitHub prereleases; pull-request runs retain workflow artifacts. This
+describes the configured workflow, not a current hosted verification result.
 
 One more target is built, verified the same way, attested and published with
 each release without being advertised: `aarch64-unknown-linux-gnu`, declared in
@@ -223,13 +231,13 @@ platforms remains outstanding (M6-C13). A maintainer creates that bundle with
 `scripts/m6-release-artifact.py bundle`.
 
 **The Windows bundle has no relay.** The relay runs on Linux and macOS only.
-`x86_64-pc-windows-msvc` ships `tunnel-client` and `tunnel-deadman`, the
+`x86_64-pc-windows-msvc` ships `tunnel-exit-node` and `tunnel-deadman`, the
 device half, and a Windows build of `tunnel-relay` exits 2 at once with
 `tunnel-relay: the relay runs only on Linux and macOS; on Windows, run the
-device binaries (tunnel-client) instead` (task row M6-C83).
+device binaries (tunnel-exit-node) instead` (task row M6-C83).
 **Windows is a client-only, locked-checks target** (task row M1-04, owner
-decision 2026-09-25): hosted CI runs the formatter, strict Clippy and the
-workspace tests there, but the relay and `credentials create`/`credentials
+decision 2026-09-25): the CI workflow is configured to run the formatter,
+strict Clippy and workspace tests there, but the relay and `credentials create`/`credentials
 import` refuse to run on Windows, so the M1 real-socket acceptance is run on
 the Unix targets (Linux and macOS) only.
 
@@ -267,8 +275,8 @@ evidence for its own `target` line and for no other platform:
 $ grep -E '^(commit|target|rustc_version|receipt_attested_binaries):' PROVENANCE.txt
 commit: ...
 target: ...
-rustc_version: rustc 1.95.0 ...
-receipt_attested_binaries: tunnel-authority,tunnel-client,tunnel-deadman,tunnel-relay
+rustc_version: rustc 1.100.1 ...
+receipt_attested_binaries: tunnel-authority,tunnel-exit-node,tunnel-deadman,tunnel-relay
 ```
 
 `NOTICE` carries the full text of every third-party licence, not just their
@@ -280,7 +288,7 @@ registry_crates: ...
 embedded_licence_texts: ...
 ```
 
-Keep `tunnel-client` and `tunnel-deadman` together. `tunnel-deadman` is not a command
+Keep `tunnel-exit-node` and `tunnel-deadman` together. `tunnel-deadman` is not a command
 you run: the client looks for it beside its own executable to contain
 supervised child processes, and `doctor` reports whether it found it. Install
 `tunnel-relay` on relay hosts and `tunnel-authority` on a separate operator host;
@@ -289,10 +297,10 @@ put the bundle's `bin/` on your `PATH`:
 
 ```console
 $ export PATH="$PWD/bin:$PATH"
-$ tunnel-client --version
-tunnel-client 0.1.0
+$ tunnel-exit-node --version
+tunnel-exit-node 0.1.0
 $ tunnel-relay --help
-Usage: tunnel-relay [--help | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH | recover --config PATH ...| serve --config PATH]
+Usage: tunnel-relay [--help | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH | recover --config PATH ...| serve --config PATH | demo-enrollment --settings PATH]
 ```
 
 `tunnel-relay` has no `--version`; use `PROVENANCE.txt`.
@@ -327,6 +335,12 @@ and [CloudFront](cloudfront.md). For the [HTTP proxy](http-proxy.md), use
 on the relay and `examples/m6-catalog-proxy.toml` for provisioning. These three
 examples replace the echo setup below. They need real certificates and an
 issuer. Each HTTP service fixes its origin in the device configuration.
+
+Direct WebSocket and MASQUE device profiles use AWS-LC, TLS 1.3, a strict
+ML-DSA-65 device chain, and only the `X25519MLKEM768` hybrid exchange. The
+CloudFront WebSocket path is the explicit classical-mTLS compatibility
+exception. The executable is `tunnel-exit-node`, its Rust library import is
+`tunnel_exit_node`, and `tunnel_core` is only the legacy configuration import.
 
 The device creates its private key locally and never sends it anywhere. Your
 issuer signs a certificate signing request (CSR), and the client imports the
@@ -373,12 +387,12 @@ name still makes every call fail with `DEVICE_REJECTED`:
 ```console
 $ mkdir trial
 $ cp examples/m1-client.toml trial/client.toml
-$ tunnel-client config check --config trial/client.toml
+$ tunnel-exit-node config check --config trial/client.toml
 Runtime client configuration is valid.
-$ tunnel-client doctor --config trial/client.toml --json; echo "exit=$?"
+$ tunnel-exit-node doctor --config trial/client.toml --json; echo "exit=$?"
 {"schema_version":1,"command":"doctor","ok":false,...,"process_containment":{"status":"ok","code":"PROCESS_CONTAINMENT_SENTINEL_PRESENT"},...},"error":{"code":"CREDENTIAL_MISSING",...}}
 exit=3
-$ tunnel-client credentials create --config trial/client.toml --csr-out device.csr
+$ tunnel-exit-node credentials create --config trial/client.toml --csr-out device.csr
 Created local credential request at trial/device.csr and private key at trial/credentials/device-key.pem.
 ```
 
@@ -387,18 +401,21 @@ inside an owner-only (`0700`) directory, and refuses if the key or CSR already
 exists. A device with a key and no certificate cannot connect yet, and says so:
 
 ```console
-$ tunnel-client connect --config trial/client.toml --json; echo "exit=$?"
+$ tunnel-exit-node connect --config trial/client.toml --json; echo "exit=$?"
 {"schema_version":1,"command":"connect","ok":false,"result":null,"error":{"code":"CREDENTIAL_ERROR",...}}
 exit=3
 ```
 
-**Signing is your issuer's job; the project ships no certificate authority.**
+**Use a private issuer for direct connections.** Install an `openssl` command
+with ML-DSA-65 support (OpenSSL 3.5 or newer) before starting this rehearsal.
+The system LibreSSL on macOS cannot sign these requests. The
+[OpenSSL and CLI walkthrough](direct-pki.md) separately checks the server,
+peer and exit-node profiles without running Redis or contacting an endpoint.
+
 The next four commands stand in for an issuer so this rehearsal can finish on
 one machine. They create a throwaway, synthetic CA that is valid for two days.
 Do not use it for anything else. The certificate must be X.509 v3 and carry the
-device's role SAN, which is why the extensions file is there. Without one,
-macOS's bundled `openssl` (LibreSSL) issues a v1 certificate. OpenSSL 3 issues
-v3, but with no role SAN. `credentials import` refuses both before installing
+device's role SAN, which is why the extensions file is there. A CSR alone does not guarantee that the issuer will copy the required role SAN. `credentials import` refuses both before installing
 anything, and names the fault each time (M6-C25): "client certificate is X.509
 v1; the relay accepts only v3 certificates", "client certificate has no device
 role URI SAN", or, for a SAN naming another device, "names device ... in its
@@ -409,7 +426,7 @@ writes anything (section 2.3):
 
 ```console
 $ mkdir -m 700 trial-ca
-$ openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Synthetic trial CA" -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign -addext subjectKeyIdentifier=hash -keyout trial-ca/ca-key.pem -out trial-ca/ca.pem
+$ openssl req -x509 -newkey ML-DSA-65 -nodes -days 2 -subj "/CN=Synthetic trial CA" -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign -addext subjectKeyIdentifier=hash -keyout trial-ca/ca-key.pem -out trial-ca/ca.pem
 $ printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=URI:urn:agent-tunnel:device:33333333-3333-4333-8333-333333333333\n' > trial-ca/device-ext.cnf
 $ openssl x509 -req -in trial/device.csr -CA trial-ca/ca.pem -CAkey trial-ca/ca-key.pem -CAcreateserial -days 1 -extfile trial-ca/device-ext.cnf -out trial/device-cert.pem
 $ openssl x509 -in trial/device-cert.pem -noout -subject
@@ -430,9 +447,9 @@ CA from the device issuer; this rehearsal uses one CA for both. Paths given to
 `import` also resolve from the profile's directory:
 
 ```console
-$ tunnel-client credentials import --config trial/client.toml --certificate device-cert.pem --server-ca ../trial-ca/ca.pem
+$ tunnel-exit-node credentials import --config trial/client.toml --certificate device-cert.pem --server-ca ../trial-ca/ca.pem
 Imported 1 client certificate(s) and 1 server CA certificate(s).
-$ tunnel-client doctor --config trial/client.toml --json; echo "exit=$?"
+$ tunnel-exit-node doctor --config trial/client.toml --json; echo "exit=$?"
 {"schema_version":1,"command":"doctor","ok":true,"result":{"config":{"status":"ok"},"credential_key_match":{"status":"ok"},"permissions":{"status":"ok","private_key":{"status":"ok","mode":"0600"},"credential_directory":{"status":"ok","mode":"0700"}},...
 exit=0
 ```
@@ -494,15 +511,22 @@ See `examples/m1-relay.toml`:
 | `consumer_tls_client_ca` (optional) | CA for consumer client certificates, only if consumers must also use mTLS |
 | `device_tls_cert_chain`, `device_tls_private_key` | Server certificate and key for the device mTLS listener |
 | `device_tls_client_ca` | CA that issued device certificates (section 2.1) |
-| `oidc_issuer`, `oidc_audience`, `oidc_jwks_path` | Your consumer identity issuer, accepted audiences, and a local JWKS file of its public verification keys |
+| `oidc_issuer`, `oidc_audience`, `oidc_jwks_path` | Your consumer identity issuer, accepted audiences, and either a local JWKS file or one to eight distinct HTTPS JWKS URLs |
 
 **What the relay accepts from your identity issuer** (M6-C51; the rules below
 are read from the source and were met by a hand-made issuer in a dogfood run,
-not tested one by one). `oidc_jwks_path` is a local JSON file
-`{"keys":[...]}` of **RSA keys only**: each needs `kty = "RSA"`, a non-empty
-`kid`, `n` and `e`, and an `alg` that is `RS256` or absent. Any other key type
-makes `serve` refuse to start. The relay never fetches the issuer's JWKS URL,
-so a key rotation at the issuer means editing this file and restarting `serve`.
+not tested one by one). `oidc_jwks_path` may be a local JSON file
+`{"keys":[...]}` or one HTTPS URL, or a TOML array of **1..=8 distinct HTTPS
+URLs**. Each approved key is RSA with a non-empty `kid`, `n` and `e`, and an
+`alg` that is `RS256` or absent. Local documents containing another key type
+make `serve` refuse to start; remote providers may publish extra non-signing
+keys, which are ignored while the approved RS256 set is parsed. Remote sources
+are downloaded at startup and refreshed every five minutes; a failed refresh
+keeps the last complete snapshot for at most 15 minutes. A local file is read
+at startup and is not watched, so rotate it by replacing the file and
+restarting `serve`.
+The preferred field name is `oidc_jwks_path`; the compatibility aliases
+`jwks_path` and `oidc_jwks_urls` remain accepted by the TOML parser.
 A token is accepted only if its header has `alg` `RS256` and a `kid` from that
 file, and its claims have `iss` equal to `oidc_issuer` **byte for byte**
 (including any trailing `/`), an `aud` in `oidc_audience`, a non-empty `sub`,
@@ -536,18 +560,24 @@ Keep private keys owner-only and outside source control. Use separate CAs for
 server identity, device clients and cluster peers
 ([runtime.md](runtime.md#device-authentication-contract)).
 
-**Use ECDSA P-256 server certificates (M6-C194).** Every connection to a
-public listener costs the relay one TLS handshake, including every connection
-it refuses with `CONNECTION_LIMIT` (section 3.2), and the server's signature
-is most of that cost with an RSA key. Measured server CPU per full TLS 1.3
-handshake on the relay's own configuration (rustls with ring, in memory, one
-core of an Apple M1 Pro, 2,000 handshakes after 200 warm-up, two runs):
-**RSA-2048 604 -- 607 µs, ECDSA P-256 78 -- 79 µs**, about 7.7× less. A
-consumer that resumes a TLS session (section 3.2) costs 73 -- 74 µs with
-either key. Reproduce with
+**Use the TLS profile for the listener.** Direct device sockets and private
+relay-peer HTTP/3 are strict AWS-LC/TLS 1.3 profiles: the certificate chain
+must be ML-DSA-65 and the only permitted key exchange is the
+`X25519MLKEM768` hybrid group. Do not substitute an RSA or ECDSA certificate,
+or a classical-only exchange, for either direct profile. The public consumer
+listener and checkpoint-authority HTTPS use the AWS-LC provider and TLS 1.3
+but are not the direct-device mTLS profile. CloudFront viewer passthrough is
+the explicit classical-mTLS exception and is limited to its WebSocket/HTTP/1.1
+compatibility path; it must not be generalized to direct device or peer TLS.
+
+The following handshake comparison is historical evidence from the old
+Rust-1.95/ring-era compatibility profile, not a current provider or certificate
+recommendation: RSA-2048 measured 604--607 µs and ECDSA P-256 78--79 µs on one
+Apple M1 Pro run. Reproduce only when comparing that historical profile with
 `cargo run --release --locked -p tunnel-transport --example handshake_cost -- CERT.pem KEY.pem LABEL`.
-A P-256 key and certificate from OpenSSL (use `keyUsage=digitalSignature`;
-`keyEncipherment` is for RSA):
+A P-256 key and certificate from OpenSSL (for a classical consumer listener,
+not direct device/peer TLS; use `keyUsage=digitalSignature`; `keyEncipherment`
+is for RSA):
 
 ```text
 openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
@@ -555,10 +585,12 @@ openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
 ```
 
 then sign the CSR with your server CA as for an RSA key. The relay loads the
-PKCS#8 P-256 key OpenSSL 3 writes (tested with the example above). Device certificates and CAs may stay RSA; this is
-about the relay's own server certificates, `consumer_tls_*` and
-`device_tls_*`. The JWKS rule above (RSA keys only) is about your identity
-issuer and is unrelated.
+PKCS#8 P-256 key OpenSSL 3 writes (tested with the historical example above).
+Use such a classical certificate only for a consumer compatibility listener or
+the explicit CloudFront origin profile. Direct `device_tls_*` and peer identity
+files must follow the ML-DSA-65 direct profile. The JWKS rule above (RSA keys
+only) is about consumer identity signatures and is unrelated to TLS
+certificates.
 
 ### 2.3 Tenant-scoped authorization and the first incarnation
 
@@ -577,8 +609,10 @@ The records are one TOML document: one tenant, one user with the `sub` claim
 your identity issuer gives them, one device and its certificate, one service,
 and one grant. `examples/m6-catalog.toml` is a complete example whose UUIDs
 match the example client profile. Put it beside the device certificate, because
-its `certificate` path is relative to the document. Then dry-run it. The dry run
-reads the relay configuration, the records and the certificate, applies every
+its `certificate` path is relative to the document. In the rehearsal, set
+`device_tls_client_ca` to the public trial CA in a new relay configuration.
+The original example and the private issuer key stay in place.
+The relay reads its configuration, the records, the issuer and the certificate, applies every
 rule the write applies, and contacts no Redis. It derives the credential's
 SPKI pin and validity from the certificate with the parser the relay's device
 listener uses, and refuses a certificate whose role SAN does not name
@@ -588,8 +622,9 @@ supported" (M6-C36). Before that change, `operations = ["*"]` was accepted
 and provisioned a grant that authorized nothing:
 
 ```console
+$ sed 's|^device_tls_client_ca = .*|device_tls_client_ca = "trial-ca/ca.pem"|' examples/m1-relay.toml > trial/direct.toml
 $ cp examples/m6-catalog.toml trial/catalog.toml
-$ tunnel-relay provision-catalog --config examples/m1-relay.toml --records trial/catalog.toml --dry-run
+$ tunnel-relay provision-catalog --config trial/direct.toml --records trial/catalog.toml --dry-run
 Provisioning records are valid for namespace agent-tunnel-m1: tenant=11111111-1111-4111-8111-111111111111 user=22222222-2222-4222-8222-222222222222 device=33333333-3333-4333-8333-333333333333 credential=... service=44444444-4444-4444-8444-444444444444 service_type=echo spki_sha256=... grant_operations=echo:invoke. This dry run contacted no Redis authority and wrote nothing.
 ```
 
@@ -612,7 +647,7 @@ of these types that the relay could not serve, naming the field:
   letter case: `insensitive-preserving` for a default macOS volume, `sensitive`
   for a case-sensitive one.
   **A filesystem export is served only by a device on a Unix host (Linux or
-  macOS).** On Windows, `tunnel-client config check` and `connect` refuse a
+  macOS).** On Windows, `tunnel-exit-node config check` and `connect` refuse a
   client profile with an `[exports.<service>.fs]` table:
   `filesystem exports are unsupported on this host` (task row M6-C80).
 
@@ -636,10 +671,10 @@ operations = ["http:invoke"]
 http_forward_profile = "mcp-2025-11-25"
 [grant]
 operations = ["http:invoke"]
-$ tunnel-relay provision-catalog --config examples/m1-relay.toml --records trial/m6-catalog-mcp.toml --dry-run; echo "exit=$?"
+$ tunnel-relay provision-catalog --config trial/direct.toml --records trial/m6-catalog-mcp.toml --dry-run; echo "exit=$?"
 tunnel-relay: invalid provisioning records: service.http_forward_profile "mcp-2025-11-25" is not served by this relay: add it to the [http_forward] profiles of the relay configuration given with --config
 exit=1
-$ cp examples/m1-relay.toml trial/relay.toml
+$ cp trial/direct.toml trial/relay.toml
 $ printf '\n[http_forward]\nprofiles = ["mcp-2025-11-25", "acp-http-v1"]\n' >> trial/relay.toml
 $ tunnel-relay provision-catalog --config trial/relay.toml --records trial/m6-catalog-mcp.toml --dry-run
 Provisioning records are valid for namespace agent-tunnel-m1: ... service=55555555-5555-4555-8555-555555555555 service_type=http-forward http_forward_profile=mcp-2025-11-25 spki_sha256=... grant_operations=http:invoke. This dry run contacted no Redis authority and wrote nothing.
@@ -769,7 +804,7 @@ and have `echo:invoke` in its `scope`. The reply is the export's
 The other types use other routes on the same listener, with the same token
 rules, and each needs its own operation in the token's `scope`:
 
-* **HTTP proxy** on a dedicated listener. Send both `X-Client-ID` and
+* **HTTP proxy** on a dedicated listener. Send both `X-Exit-Node-ID` and
   `X-Service-ID` and a bearer token with `http:invoke`. The URL carries
   the upstream path and query. For additional services use `add-service`,
   `set-grant` and a matching device export. Use `add-device` and its own
@@ -797,11 +832,15 @@ are section 2.5's commands, run against the same namespace while `serve` runs
 
 ### 2.4 Redis credentials
 
-The relay connects to Redis over `rediss://` with the URL in `redis_url`, plus
-optional CA and client-certificate files. [redis-tls.md](redis-tls.md) gives the
+The relay connects over `rediss://`. Set `redis_url_path` to an owner-only
+file for a secret URL, or set `redis_url` in the profile. You can supply
+separate CA and client-certificate files. [redis-tls.md](redis-tls.md) gives the
 fields and the file rules. If the URL carries a password, the relay redacts it
 from its errors, but the URL is still in the configuration file, so protect that
-file like a key. **Do not disable Redis's `default` user when the append-only
+file like a key. Use the provider's writable primary DNS endpoint with Redis
+cluster mode disabled (and database 0 where required); the relay rejects
+ElastiCache `clustercfg`, serverless and read-only endpoints and does not
+perform automatic promotion. **Do not disable Redis's `default` user when the append-only
 file is on** (M6-C66): with `user default off` and the relay on its own ACL
 user, Redis 8.4.0 refused to replay the relay's `MULTI`/`EXEC` transactions from
 the append-only file on restart (1,298 `NOPERM` errors in its log) and came back
@@ -910,7 +949,7 @@ A second tester, in the tenant of `examples/m6-catalog.toml`. Their user:
 
 ```console
 $ printf '[user]\ntenant = "11111111-1111-4111-8111-111111111111"\nid = "88888888-8888-4888-8888-888888888888"\ndisplay_name = "Second tester"\noidc_subject = "second-tester"\n' > trial/user-2.toml
-$ tunnel-relay add-user --config examples/m1-relay.toml --records trial/user-2.toml --dry-run
+$ tunnel-relay add-user --config trial/direct.toml --records trial/user-2.toml --dry-run
 Catalog change is valid for namespace agent-tunnel-m1: add-user tenant=11111111-1111-4111-8111-111111111111 user=88888888-8888-4888-8888-888888888888 role=member. This dry run contacted no Redis authority and wrote nothing.
 ```
 
@@ -923,15 +962,15 @@ device:
 ```console
 $ mkdir trial-2
 $ sed -e 's/33333333-3333-4333-8333-333333333333/99999999-9999-4999-8999-999999999999/' -e 's/44444444-4444-4444-8444-444444444444/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/' examples/m1-client.toml > trial-2/client.toml
-$ tunnel-client credentials create --config trial-2/client.toml --csr-out device.csr
+$ tunnel-exit-node credentials create --config trial-2/client.toml --csr-out device.csr
 Created local credential request at trial-2/device.csr and private key at trial-2/credentials/device-key.pem.
 $ printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=URI:urn:agent-tunnel:device:99999999-9999-4999-8999-999999999999\n' > trial-ca/device-2-ext.cnf
 $ openssl x509 -req -in trial-2/device.csr -CA trial-ca/ca.pem -CAkey trial-ca/ca-key.pem -CAcreateserial -days 1 -extfile trial-ca/device-2-ext.cnf -out trial-2/device-cert.pem
 $ printf '[device]\ntenant = "11111111-1111-4111-8111-111111111111"\nowner = "88888888-8888-4888-8888-888888888888"\nid = "99999999-9999-4999-8999-999999999999"\ndisplay_name = "Second tester device"\ncertificate = "device-cert.pem"\n' > trial-2/device.toml
-$ tunnel-relay add-device --config examples/m1-relay.toml --records trial-2/device.toml --dry-run
+$ tunnel-relay add-device --config trial/direct.toml --records trial-2/device.toml --dry-run
 Catalog change is valid for namespace agent-tunnel-m1: add-device tenant=11111111-1111-4111-8111-111111111111 device=99999999-9999-4999-8999-999999999999 owner=88888888-8888-4888-8888-888888888888 credential=... spki_sha256=... credential_valid=.... This dry run contacted no Redis authority and wrote nothing.
 $ sed 's/"device-cert.pem"/"..\/trial\/device-cert.pem"/' trial-2/device.toml > trial-2/wrong-device.toml
-$ tunnel-relay add-device --config examples/m1-relay.toml --records trial-2/wrong-device.toml --dry-run; echo "exit=$?"
+$ tunnel-relay add-device --config trial/direct.toml --records trial-2/wrong-device.toml --dry-run; echo "exit=$?"
 tunnel-relay: invalid device certificate: its urn:agent-tunnel:device: SAN must name device.id 99999999-9999-4999-8999-999999999999
 exit=1
 ```
@@ -942,10 +981,10 @@ replaces it:
 
 ```console
 $ printf '[service]\ntenant = "11111111-1111-4111-8111-111111111111"\ndevice = "99999999-9999-4999-8999-999999999999"\nid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"\ntype = "echo"\ndisplay_name = "Second tester echo"\noperations = ["echo:invoke"]\n' > trial-2/service.toml
-$ tunnel-relay add-service --config examples/m1-relay.toml --records trial-2/service.toml --dry-run
+$ tunnel-relay add-service --config trial/direct.toml --records trial-2/service.toml --dry-run
 Catalog change is valid for namespace agent-tunnel-m1: add-service tenant=11111111-1111-4111-8111-111111111111 device=99999999-9999-4999-8999-999999999999 service=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa service_type=echo operations=echo:invoke. This dry run contacted no Redis authority and wrote nothing.
 $ printf '[grant]\ntenant = "11111111-1111-4111-8111-111111111111"\nuser = "88888888-8888-4888-8888-888888888888"\ndevice = "99999999-9999-4999-8999-999999999999"\nservice = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"\noperations = ["echo:invoke"]\n' > trial-2/grant.toml
-$ tunnel-relay set-grant --config examples/m1-relay.toml --records trial-2/grant.toml --dry-run
+$ tunnel-relay set-grant --config trial/direct.toml --records trial-2/grant.toml --dry-run
 Catalog change is valid for namespace agent-tunnel-m1: set-grant tenant=11111111-1111-4111-8111-111111111111 user=88888888-8888-4888-8888-888888888888 device=99999999-9999-4999-8999-999999999999 service=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa grant_operations=echo:invoke. This dry run contacted no Redis authority and wrote nothing.
 ```
 
@@ -953,9 +992,9 @@ Revocations take identifiers, not a document. `add-device` prints the
 credential identifier `revoke-credential` needs:
 
 ```console
-$ tunnel-relay revoke-grant --config examples/m1-relay.toml --tenant 11111111-1111-4111-8111-111111111111 --user 88888888-8888-4888-8888-888888888888 --device 99999999-9999-4999-8999-999999999999 --service aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa --dry-run
+$ tunnel-relay revoke-grant --config trial/direct.toml --tenant 11111111-1111-4111-8111-111111111111 --user 88888888-8888-4888-8888-888888888888 --device 99999999-9999-4999-8999-999999999999 --service aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa --dry-run
 Catalog change is valid for namespace agent-tunnel-m1: revoke-grant tenant=11111111-1111-4111-8111-111111111111 user=88888888-8888-4888-8888-888888888888 device=99999999-9999-4999-8999-999999999999 service=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa. This dry run contacted no Redis authority and wrote nothing.
-$ tunnel-relay revoke-device --config examples/m1-relay.toml --tenant 11111111-1111-4111-8111-111111111111 --device 99999999-9999-4999-8999-999999999999 --dry-run
+$ tunnel-relay revoke-device --config trial/direct.toml --tenant 11111111-1111-4111-8111-111111111111 --device 99999999-9999-4999-8999-999999999999 --dry-run
 Catalog change is valid for namespace agent-tunnel-m1: revoke-device tenant=11111111-1111-4111-8111-111111111111 device=99999999-9999-4999-8999-999999999999. This dry run contacted no Redis authority and wrote nothing.
 ```
 
@@ -1031,7 +1070,17 @@ leave a namespace partly provisioned; one left partly written by an earlier
 ## 3. Deployment
 
 Redis is the only coordination store. There is no second store and no local
-catalog. One Redis primary serves every relay; there is no automatic failover.
+catalog. One Redis primary serves every relay; use its managed primary DNS name
+with cluster mode off, not a cluster-mode/read-only/failover endpoint; there is
+no automatic failover.
+
+For end-user deployments, keep Redis, `tunnel-relay`, `tunnel-authority` and
+any public Node/HTTP server on controlled server hosts. Install
+`tunnel-exit-node` (or `@agentuplink/client-napi`) on each enrolled desktop;
+the desktop opens outbound control/data connections and retains its private
+key. The relay and server do not receive desktop private keys. Computer-use
+acceptance belongs on a dedicated disposable VM, not an operator's active
+desktop.
 
 ### 3.1 One relay
 
@@ -1040,7 +1089,7 @@ rule `serve` applies to the document, but it opens no socket, contacts no
 Redis, and reads no credential file:
 
 ```console
-$ tunnel-relay check-serve-config --config examples/m1-relay.toml
+$ tunnel-relay check-serve-config --config trial/direct.toml
 Relay serving configuration is valid: consumer_bind=127.0.0.1:8443 device_bind=127.0.0.1:9443 cluster=absent recovery=absent. ...
 $ tunnel-relay check-serve-config --config trial/client.toml; echo "exit=$?"
 tunnel-relay: invalid relay TOML: unknown field `credentials` ...
@@ -1084,7 +1133,7 @@ stderr; set `RUST_LOG` (default `info`) to change the level.
 The device side runs in the foreground until it stops. **Shape-only:**
 
 ```sh shape-only
-tunnel-client connect --config /etc/agent-tunnel/client.toml --json
+tunnel-exit-node connect --config /etc/agent-tunnel/client.toml --json
 ```
 
 `connect` **reconnects by itself** (M6-C23). When the relay cannot be
@@ -1105,7 +1154,7 @@ table sets the policy. This rehearsal gives up after one retry so it ends:
 ```console
 $ sed 's#wss://relay.example.test/#wss://127.0.0.1:9/#' trial/client.toml > trial/unreachable.toml
 $ printf '\n[reconnect]\ninitial_delay_ms = 100\nmax_delay_ms = 200\nmax_attempts = 1\n' >> trial/unreachable.toml
-$ tunnel-client connect --config trial/unreachable.toml --json; echo "exit=$?"
+$ tunnel-exit-node connect --config trial/unreachable.toml --json; echo "exit=$?"
 {"schema_version":1,"command":"connect","ok":true,"result":{"state":"disconnected","attempt":1,"sessions":0,"code":"TRANSPORT_ERROR","message":"websocket handshake failed"},"error":null}
 {"schema_version":1,"command":"connect","ok":true,"result":{"state":"backoff","attempt":1,"sessions":0,"code":"TRANSPORT_ERROR","delay_ms":...},"error":null}
 {"schema_version":1,"command":"connect","ok":true,"result":{"state":"reconnecting","attempt":1,"sessions":0},"error":null}
@@ -1118,7 +1167,7 @@ failure is the exit, as it was before M6-C23, for a supervisor that prefers
 to own restarts:
 
 ```console
-$ tunnel-client connect --config trial/unreachable.toml --json --no-reconnect; echo "exit=$?"
+$ tunnel-exit-node connect --config trial/unreachable.toml --json --no-reconnect; echo "exit=$?"
 {"schema_version":1,"command":"connect","ok":false,"result":null,"error":{"code":"TRANSPORT_ERROR",...,"retryable":true}}
 exit=4
 ```
@@ -1287,10 +1336,12 @@ What a load balancer should do:
   failures.
 - Health checks prove nothing about the private HTTP/3 peer path, which runs
   over UDP between relays ([runtime.md](runtime.md#debugging-and-deployment-contract)).
-- The default device listener requires direct TLS or layer-4 passthrough.
-  The separate [CloudFront profile](cloudfront.md) authenticates the origin
-  peer and verifies the device certificate on every upgrade. A generic
-  HTTP proxy cannot supply this proof. [deploy-fly.md](deploy-fly.md)
+- The default device listener requires direct TLS or layer-4 passthrough and
+  the strict AWS-LC/TLS-1.3/ML-DSA-65 direct profile with the
+  `X25519MLKEM768` hybrid exchange. The separate [CloudFront profile](cloudfront.md)
+  authenticates the origin peer and verifies the viewer certificate on every
+  WebSocket upgrade as an explicit classical-mTLS compatibility exception. A
+  generic HTTP proxy cannot supply this proof. [deploy-fly.md](deploy-fly.md)
   uses layer-4 passthrough on Fly.io with TCP
   services that have no handlers, for the consumer listener as well, because
   the relay terminates consumer TLS itself.
@@ -1334,7 +1385,7 @@ and without back-off those refusals took about two thirds of a relay's CPU on
 a saturated host (M6-C182) and raised other users' latency about 17×
 (M6-C183); with back-off the served rate held within 5% of its plateau. Every
 client must wait at least the refusal's `retry_after_ms` (or `Retry-After`,
-in seconds) before its next attempt. The shipped clients: `tunnel-client
+in seconds) before its next attempt. The shipped clients: `tunnel-exit-node
 connect` treats a `CONNECTION_LIMIT` refusal of its WebSocket upgrade as a
 retryable transport failure and never retries sooner than the hint (it floors
 its own backoff at `retry_after_ms`, capped at 300 s; since M7-C176 it reads `Retry-After` as digits only and takes a body's code from either a flat `code` or the filesystem contract's `error.code`, so a contract-shaped `503` such as `ROTATION_FREEZE` is never mistaken for a connection limit). The Rust demo clients
@@ -1494,8 +1545,10 @@ versions. The authority signs only the current operator-approved state for the
 requested deployment/incarnation and binds it to the request nonce; the caller
 cannot choose its own authorized version map. Use
 `tunnel_cluster::membership::sign_checkpoint` and its encoder. HTTPS CA trust
-is separate from Ed25519 signing trust. The current client uses TLS 1.3 and
-HTTP/1.1, with TLS resumption and early data disabled.
+is separate from Ed25519 signing trust. The current client uses the AWS-LC
+provider with TLS 1.3 and HTTP/1.1, with TLS resumption and early data
+disabled. This authority HTTPS client is server-authenticated and distinct
+from the strict ML-DSA-65 direct device and private-peer profiles.
 
 `tunnel-authority serve` combines continuous publishing and the checkpoint
 responder with a private durable allocator (M6-C234). Follow [Online authority](authority.md)
@@ -1642,8 +1695,8 @@ confirmation (2026-09-25).
 ## 4. Service installation, upgrade, backup and recovery
 
 **Example service units are in `examples/service/` of the source tree**
-(M6-C23): `tunnel-relay.service` and `tunnel-client.service` for systemd, and
-`local.agent-tunnel.tunnel-client.plist`, a launchd agent for the client on
+(M6-C23): `tunnel-relay.service` and `tunnel-exit-node.service` for systemd, and
+`local.agent-tunnel.tunnel-exit-node.plist`, a launchd agent for the client on
 macOS. They are examples: adjust the paths, the account and the hardening
 lines, and they are **not** in the release bundle. **Windows service
 installation is not supported in this alpha**: Windows builds handle Ctrl-C
@@ -1652,7 +1705,7 @@ only, and no service wrapper is shipped. How the units were checked:
 systemd units with no warning, and `plutil -lint` accepts the plist, by
 `scripts/m6-service-units-check.sh`, which also proves each check can fail by
 running it on broken copies. Its `--live` mode boots systemd in a privileged
-container with a Linux build of `tunnel-client` and **measured the client
+container with a Linux build of `tunnel-exit-node` and **measured the client
 unit**: against an unreachable relay the service stays active while the
 client backs off, and `systemctl stop` records exit `130` as a clean stop
 (`Result=success`; a failure without `SuccessExitStatus=130`); an invalid
@@ -1684,7 +1737,7 @@ Every setting follows from how the binaries stop and reconnect
   keeps a configuration or credential error (a certificate refused on either
   side), or a second `connect` on a profile another one already holds (exit
   `9`, M6-06), from restarting in a loop: the unit stays failed and
-  `journalctl -u tunnel-client` shows the error. If your supervisor should own
+  `journalctl -u tunnel-exit-node` shows the error. If your supervisor should own
   every restart instead, add `--no-reconnect` to `ExecStart`. The relay does
   not retry its own startup (an unreachable Redis exits `1`), so its unit
   restarts it on failure after 10 s, and stops after five starts in ten
@@ -1733,7 +1786,7 @@ of `connect`'s waits only by unit tests.
    an orderly restart, and at the first reconnect attempt after a crashed
    relay is started again; M6-C40). In-flight operations on those sessions end with them,
    and a mutation's outcome can be unknown ([protocol.md](protocol.md)).
-2. Replace the installed binaries from one bundle: keep `tunnel-client` and
+2. Replace the installed binaries from one bundle: keep `tunnel-exit-node` and
    `tunnel-deadman` together on device hosts, replace `tunnel-relay` on relay
    hosts, and update `tunnel-authority` separately on its operator host.
    Preserve signing keys, public trust and durable version fences.
@@ -2017,7 +2070,7 @@ What an operator can read today:
 | Relay log | stderr of `tunnel-relay serve`, JSON lines, level from `RUST_LOG` | Bounded warnings and errors, session admission and closure, and one line per refusal (below). No retention or rotation: that is your log shipper's job |
 | `/livez`, `/readyz` | Consumer listener | Section 3.2 |
 | `/metrics` | The private `metrics_bind` listener, when configured | Aggregate counters and gauges, above |
-| `connect --json` | stdout of `tunnel-client connect` | One JSON object per lifecycle change: session, epoch, generation, connection IDs, rotation and recovery progress and deadlines, and the **local socket addresses** of the control, active and candidate connections. No payloads or credentials |
+| `connect --json` | stdout of `tunnel-exit-node connect` | One JSON object per lifecycle change: session, epoch, generation, connection IDs, rotation and recovery progress and deadlines, and the **local socket addresses** of the control, active and candidate connections. No payloads or credentials |
 | `doctor --json` | Section 6 | Local checks only |
 
 **Refusals are logged at the default level** (M6-C52), one bounded line each,
@@ -2092,7 +2145,7 @@ refused` lines come after authentication and are not limited:
   and no reason text (M7-C167; [runtime.md](runtime.md), "Events"), so a
   `503 DEVICE_REJECTED` can be attributed from the device side as well. A
   device run without `--json` reports the same counts through its supervisor:
-  `tunnel-client status --json` carries them as `session.open_refusals_sent`,
+  `tunnel-exit-node status --json` carries them as `session.open_refusals_sent`,
   and plain `status` prints an `OPEN refusals sent:` line with the non-zero
   codes (M7-C168; [runtime.md](runtime.md#supervisor-status-ipc)).
 
@@ -2137,7 +2190,7 @@ check could not be attempted, which is different from `failed`. Since M6-C44
 the profile's `device_id` does not name the certificate's device:
 
 ```console
-$ tunnel-client doctor --config trial/absent.toml --json; echo "exit=$?"
+$ tunnel-exit-node doctor --config trial/absent.toml --json; echo "exit=$?"
 {"schema_version":1,"command":"doctor","ok":false,"result":{"config":{"status":"failed","code":"INVALID_CONFIG"},"credential_key_match":{"status":"not_run"},...,"process_containment":{"status":"ok","code":"PROCESS_CONTAINMENT_SENTINEL_PRESENT"},...},"error":{"code":"INVALID_CONFIG",...}}
 exit=2
 ```
@@ -2162,11 +2215,11 @@ has the fields and the authorization. `doctor --network` is not implemented
 and is refused rather than ignored:
 
 ```console
-$ tunnel-client status --config trial/client.toml; echo "exit=$?"
-tunnel-client: no supervisor is running for this profile (start `tunnel-client connect`)
+$ tunnel-exit-node status --config trial/client.toml; echo "exit=$?"
+tunnel-exit-node: no supervisor is running for this profile (start `tunnel-exit-node connect`)
 exit=8
-$ tunnel-client doctor --config trial/client.toml --network; echo "exit=$?"
-tunnel-client: usage: tunnel-client doctor --config PATH
+$ tunnel-exit-node doctor --config trial/client.toml --network; echo "exit=$?"
+tunnel-exit-node: usage: tunnel-exit-node doctor --config PATH
 exit=2
 ```
 
@@ -2181,7 +2234,7 @@ has no producer today. With `--json`, `config check` and `connect` print
 exactly one result object:
 
 ```console
-$ tunnel-client config check --config trial/client.toml --json
+$ tunnel-exit-node config check --config trial/client.toml --json
 {"schema_version":1,"command":"config check","ok":true,"result":{"state":"valid"},"error":null}
 ```
 

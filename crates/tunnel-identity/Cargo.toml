@@ -11,12 +11,15 @@ publish.workspace = true
 peer-support = []
 
 [dependencies]
-rustls = { version = "0.23.44", default-features = false, features = ["ring", "std"] }
-rustls-pki-types = { version = "1.14.0", features = ["std"] }
-sha2 = "0.10.9"
-thiserror = "2.0.17"
-webpki = { package = "rustls-webpki", version = "0.103.16", default-features = false, features = ["std"] }
-x509-parser = "0.17.0"
+rustls.workspace = true
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std"] }
+x509-parser = "0.18.1"
+
+[dev-dependencies]
+rcgen.workspace = true
 
 [lints]
 workspace = true

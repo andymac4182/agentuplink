@@ -47,7 +47,7 @@ class EnrollmentPreparationTests(unittest.TestCase):
             pair.pair(cls.host, public / "relay", "dtest.cloudfront.net")
         replica.prepare_replica(
             cls.host,
-            edge_domain="edge.dexample.net",
+            edge_domain="edge.cloudfront.net",
             demo_domain="demo.dexample.net",
         )
         cls.output = prepare_enrollment.prepare_enrollment(
@@ -163,8 +163,18 @@ class EnrollmentPreparationTests(unittest.TestCase):
             "IPAddressAllow=localhost",
             "redis-client-key.pem",
             "stat -c '%a' \"$private\"",
-            "agentuplink-enroll.pyz",
-            "chmod 644 \"$bin/phone/agentuplink-enroll.pyz\"",
+            "enroll_script=$root/enroll.sh",
+            "enroll_template=$src/enroll.sh.in",
+            "test ! -L \"$enroll_script\"",
+            "stat -c '%u' \"$enroll_script\"",
+            "bash -n \"$enroll_script\"",
+            "expected_sha256='([0-9a-f]{64})'",
+            "@SHA256_",
+            "DEMO_DOMAIN='$DEMO_DOMAIN'",
+            "RELEASE_TAG",
+            "install -m 644 -o root -g root \"$enroll_script\" \"$bin/phone/enroll.sh\"",
+            "https://$DEMO_DOMAIN/enroll.sh",
+            "cmp -s \"$bin/phone/enroll.sh\" \"$incoming/enroll.sh\"",
             "--retry-delay 1",
             "cmp -s",
             "https://$DEMO_DOMAIN/enroll",
@@ -175,6 +185,20 @@ class EnrollmentPreparationTests(unittest.TestCase):
                 self.assertIn(required, text)
         self.assertNotIn("activate-first-incarnation", text)
         self.assertNotIn("provision-catalog", text)
+        self.assertNotIn("package-enrollment.py", text)
+        self.assertNotIn("agentuplink-enroll.pyz", text)
+
+        template = Path(__file__).with_name("enroll.sh.in").read_text()
+        for token in (
+            "@DEMO_DOMAIN@",
+            "@RELEASE_TAG@",
+            "@SHA256_AARCH64_APPLE_DARWIN@",
+            "@SHA256_X86_64_APPLE_DARWIN@",
+            "@SHA256_AARCH64_UNKNOWN_LINUX_GNU@",
+            "@SHA256_X86_64_UNKNOWN_LINUX_GNU@",
+        ):
+            with self.subTest(template_token=token):
+                self.assertIn(token, template)
 
 
 if __name__ == "__main__":

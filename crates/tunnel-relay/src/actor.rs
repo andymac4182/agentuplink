@@ -1692,7 +1692,7 @@ impl OwnerBacklog {
         let cap = self.bound.cap.load(Ordering::Acquire);
         self.bound
             .kept
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |kept| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |kept| {
                 (kept < cap).then(|| kept + 1)
             })
             .is_ok()
@@ -2940,7 +2940,7 @@ impl QueueBudget {
             return None;
         }
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|next| *next <= ceiling)
             })
             .ok()
@@ -14590,7 +14590,7 @@ impl RelayActor {
             // connector's authenticated SNAPSHOT pair, as the connector does
             // with the relay's pair once its own reconcile has succeeded
             // (`reconcile_for_carrier`, then `reconcile_and_apply`, in
-            // tunnel-client's m2_runtime).  The pair reconciled above, so
+            // tunnel-exit-node's m2_runtime).  The pair reconciled above, so
             // every cursor is at most what this relay emitted.  A frame the
             // connector received on the failed carrier had its ACK die with
             // that carrier; nothing is replayed for it and the connector's
@@ -30252,7 +30252,8 @@ mod stream_identity_tests {
                 .map(|result| result.map(|_| ()))
         }
         let device_tls = {
-            let tls_key = rcgen::KeyPair::generate().expect("synthetic key");
+            let tls_key =
+                rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("synthetic key");
             let mut params =
                 rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
             params.subject_alt_names.push(rcgen::SanType::URI(

@@ -119,6 +119,18 @@ pub struct ChildCounters {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SpawnError;
 
+/// The child has stopped accepting input. Does not retain any message bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StdinClosed;
+
+impl std::fmt::Display for StdinClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("child input closed")
+    }
+}
+
+impl std::error::Error for StdinClosed {}
+
 /// Where one child process is in its life.
 ///
 /// A kill can be asked for before the reap or after it, and the I/O tasks
@@ -261,11 +273,14 @@ pub struct ChildHandle {
 impl ChildHandle {
     /// Queue one compact JSON-RPC message as a line.  `Err` when the child's
     /// stdin is gone.
-    pub async fn send(&self, compact: &[u8]) -> Result<(), ()> {
+    pub async fn send(&self, compact: &[u8]) -> Result<(), StdinClosed> {
         let mut line = Vec::with_capacity(compact.len() + 1);
         line.extend_from_slice(compact);
         line.push(b'\n');
-        self.stdin.send(Bytes::from(line)).await.map_err(|_| ())
+        self.stdin
+            .send(Bytes::from(line))
+            .await
+            .map_err(|_| StdinClosed)
     }
 
     /// Kill the child now.

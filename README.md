@@ -1,20 +1,34 @@
 # Agent Uplink
 
-Previously Agent Tunnel. The repository is now
-[`andymac4182/agentuplink`](https://github.com/andymac4182/agentuplink).
-Existing `tunnel-*` binaries, package names, and wire identifiers are unchanged.
-
-A Rust reverse tunnel that will let hosts and agents access MCP servers, virtual filesystems, computer-use services, and CLI agents on enrolled computers through outbound connections.
+Agent Uplink connects employees and cloud agents to services on company
+desktops and servers. An exit node opens an outbound tunnel to a relay.
+The caller presents its own identity and chooses a service. Redis holds
+each tenant's users, grants, exit-node identities and ownership records.
 
 ```text
-Agent in the cloud → Agent Tunnel Server → WebSocket or MASQUE tunnel → Desktop machine
-                                                              ├─ ACP agent
-                                                              ├─ MCP services
-                                                              ├─ CUA computer use
-                                                              └─ Virtual filesystem
+Caller ──HTTPS──▶ Relay ──private HTTP/3 when needed──▶ Owning relay
+                                                            ▲
+                           outbound WebSockets or MASQUE    │
+                 private services ◀── optional Envoy ◀── Exit node
 ```
 
-The desktop CLI initiates the tunnel with mTLS. Authorized cloud agents call server endpoints; no inbound desktop port is required. Service traffic flows in both directions over the data channel.
+[Explore the architecture](https://agentuplink.dev/docs/architecture) ·
+[Generate a profile](https://agentuplink.dev/docs/configure) ·
+[Try the phone demo](https://demo.agentuplink.dev/)
+
+**Upgrade notice.** The former `tunnel-client` binary and crate are now
+`tunnel-exit-node` and `tunnel_exit_node` in Rust code. On the dedicated
+HTTP proxy, send `X-Service-ID` with either `X-Exit-Node-ID` or
+`X-Exit-Node-Group-ID`. Each exit node maps the service ID to a fixed
+upstream. See [routing and optional Envoy authorization](docs/http-proxy.md)
+and the [demo migration](deploy/aws/README.md) before changing a live group.
+
+**Direct TLS.** Use new ML-DSA-65 private certificate chains with
+TLS 1.3 and hybrid `X25519MLKEM768` key exchange for direct tunnels and
+private HTTP/3 peers. The CloudFront WebSocket demo has a separate classical
+certificate profile. The [AWS compatibility brief](docs/aws-pqc-compatibility.md)
+records what each connection supports, including the limits of public HTTPS,
+ElastiCache and current P-256 hardware providers.
 
 **Testers:** to connect your computer to a relay someone already runs, start
 with [Join an existing relay](docs/join-relay.md): download a release, get a
@@ -26,13 +40,13 @@ are published as
 **Status: M1, M2 and M7 are locally verified against the gate each declared;
 M3, M4, M8, M5 and M6 are not complete. See [the roadmap](docs/roadmap.md) for
 the current state, which supersedes the historical figures below.** **Windows is a
-client-only, locked-checks target:** `tunnel-client` and `tunnel-deadman` build
-and pass the locked checks there, but the relay and `tunnel-client credentials
+client-only, locked-checks target:** `tunnel-exit-node` and `tunnel-deadman` build
+and pass the locked checks there, but the relay and `tunnel-exit-node credentials
 create`/`import` refuse to run on Windows, so the M1 real-socket acceptance
 covers Linux and macOS only (task row M1-04). For an active device, [replace its credential before
 expiry](docs/device-certificate-lifecycle.md#renewal-and-revocation) using a
-fresh local key, an issuer and an operator-approved handoff. Devices can
-[use hardware-backed keys](docs/device-certificate-lifecycle.md#where-the-device-key-lives).
+fresh local key, an issuer and an operator-approved handoff. CloudFront exit nodes can
+[use hardware-backed P-256 keys](docs/device-certificate-lifecycle.md#where-the-device-key-lives).
 After expiry or revocation, enroll a new identity. On
 2026-09-09, macOS arm64 with Rust 1.95.0 and Redis 8.4 passed formatting,
 strict Clippy, 62 workspace tests, five real Redis integration tests, the
@@ -51,8 +65,8 @@ Hosted verification: [CI runs on `main`](https://github.com/andymac4182/agentupl
 ## What we are building
 
 - An Axum relay cluster serving multiple users, with multiple connected devices and concurrent host/agent consumers per user.
-- A Rust client CLI authenticating with mTLS on both connections to the direct device listener. WebSockets are the default. [MASQUE](docs/device-transports.md) adds HTTP/3 over UDP and HTTP/2 over TCP on the same relay, with optional automatic selection.
-- A dedicated [HTTP proxy](docs/http-proxy.md) that routes by `X-Service-ID` and either `X-Client-ID` or `X-Client-Group-ID`. Each client sets its own upstream. [Try active-active routing](https://agentuplink.dev/docs/http-proxy#groups) or [deploy the single-host AWS demo](deploy/aws/README.md).
+- A Rust exit-node CLI authenticating with mTLS on both connections to the direct device listener. WebSockets are the default. [MASQUE](docs/device-transports.md) adds HTTP/3 over UDP and HTTP/2 over TCP on the same relay, with optional automatic selection.
+- A dedicated [HTTP proxy](docs/http-proxy.md) that routes by `X-Service-ID` and either `X-Exit-Node-ID` or `X-Exit-Node-Group-ID`. Each exit node sets its own upstream. [Try active-active routing](https://agentuplink.dev/docs/http-proxy#groups) or [deploy the single-host AWS demo](deploy/aws/README.md).
 - One control socket and one data socket per M1 device session. A transport failure closes the pair and requires a fresh session; M1 has no data-socket rotation or retained replay.
 - M1 catalog authority uses Redis for tenant, user, membership, device, service, grant, and credential records. Its persistence, restore, and fail-closed behavior are explicit deployment requirements.
 - A private HTTP/3 mutual-TLS peer transport with signed Redis membership/key approval, owner routing/fencing, dynamic pins, and a three-relay synthetic acceptance harness. Automatic Redis promotion and HA recovery remain outside the supported profile.
@@ -91,6 +105,8 @@ restoration of arbitrary backups.
 | [Architecture](docs/architecture.md) | Components, users/devices, routing, trust boundaries, scaling |
 | [Crates and data flow](docs/crate-data-flow.md) | Follow requests and replies through the owner, including HTTP/3 forwarding for 9P sessions |
 | [Reusable Rust crates](docs/reusable-crates.md) | Which libraries to use today, dependency costs and independent build checks |
+| [Relay, exit-node and caller SDKs](docs/sdks.md) | Embed Rust or Node components, or send authenticated HTTP requests |
+| [Distroless images](deploy/docker/README.md) | Run the relay and exit node in non-root Linux containers |
 | [Tunnel protocol](docs/protocol.md) | Pairing, rotation, replay, failure semantics, limits |
 | [Join an existing relay](docs/join-relay.md) | Testers: download a release, get a device certificate from an operator, connect, and call the echo |
 | [Operator guide](docs/operator.md) | Download, verify, credentials, deployment, readiness and diagnostics, executed by a docs check; what the alpha cannot do yet |
@@ -99,6 +115,7 @@ restoration of arbitrary backups.
 | [Guided AWS demo](deploy/aws/README.md#try-the-guided-demo) | Try the hosted group, enroll your own computer and test a fixed HTTP service |
 | [HTTP proxy](docs/http-proxy.md) | Pass an ordinary path and query to a fixed device service using two routing headers |
 | [Device transports](docs/device-transports.md) | Choose WebSocket, MASQUE over UDP or TCP, or automatic selection |
+| [Direct private CA walkthrough](docs/direct-pki.md) | Create and verify disposable ML-DSA-65 issuer, server, peer and exit-node identities |
 | [Device certificates](docs/device-certificate-lifecycle.md) | Approve a first device, bind its key to one identity and renew or revoke access |
 | [Runtime and client CLI](docs/runtime.md) | Axum listeners, device mTLS, commands, debug surfaces |
 | [M1 acceptance harness](docs/m1-harness.md) | Redis-backed real-socket verification, credentials, fixtures, and evidence |
@@ -142,13 +159,13 @@ check and unpack one.
 
 ## Run the starter
 
-To build from source instead, install Rust through rustup; the repository pins Rust 1.95.0. From the repository root:
+To build from source instead, install Rust through rustup; the repository pins Rust 1.100.1. From the repository root:
 
 ```sh
 cargo build --workspace --locked --bins
-cargo run --locked -p tunnel-client -- --help
-cargo run --locked -p tunnel-client -- config check --config examples/m1-client.toml
-cargo run --locked -p tunnel-client -- check-config examples/client.toml
+cargo run --locked -p tunnel-exit-node -- --help
+cargo run --locked -p tunnel-exit-node -- config check --config examples/m1-client.toml
+cargo run --locked -p tunnel-exit-node -- check-config examples/client.toml
 cargo run --locked -p tunnel-relay -- check-config examples/relay.toml
 cargo run --locked -p tunnel-relay -- check-serve-config --config examples/m1-relay.toml
 cargo fmt --all -- --check

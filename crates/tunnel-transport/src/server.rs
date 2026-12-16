@@ -1254,6 +1254,17 @@ async fn serve_connection(
                 tracing::debug!(reason, "origin TLS peer rejected before HTTP serving");
                 return Ok(());
             }
+            // Record only the first authenticated origin connection in this
+            // process. Viewer TLS terminates separately at the edge.
+            static ORIGIN_TLS_RECORDED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            ORIGIN_TLS_RECORDED.get_or_init(|| {
+                let session = tls_stream.get_ref().1;
+                tracing::info!(
+                    protocol = ?session.protocol_version(),
+                    group = ?session.negotiated_key_exchange_group().map(|kx| kx.name()),
+                    "authenticated origin TLS"
+                );
+            });
             serve_authenticated_io(
                 tls_stream,
                 router,
@@ -1499,7 +1510,7 @@ async fn drive_connection<C, E>(
 ) -> Result<(), TransportError>
 where
     C: Future<Output = Result<(), E>>,
-    E: std::fmt::Display,
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     // The pre-request deadline is armed from the completed handshake and
     // disarmed for good by the first dispatched request.  Returning on the
@@ -1514,10 +1525,24 @@ where
             biased;
             _ = cancel.cancelled() => {
                 graceful(connection.as_mut());
-                return connection.await.map_err(|error| TransportError::Http(error.to_string()));
+                return connection.await.map_err(|error| TransportError::Http(error.into().to_string()));
             }
             result = &mut connection => {
-                return result.map_err(|error| TransportError::Http(error.to_string()));
+                let Err(error) = result else {
+                    return Ok(());
+                };
+                let error = error.into();
+                // Hyper may expire the header timer before our outer
+                // pre-request deadline, even on a completely silent stream.
+                // Both are ordinary idle closes until the first dispatch.
+                if phase == ServedConnectionPhase::PreRequest
+                    && !first_request.is_cancelled()
+                    && error.downcast_ref::<hyper::Error>().is_some_and(hyper::Error::is_timeout)
+                {
+                    tracing::debug!("closing idle connection at the first header deadline");
+                    return Ok(());
+                }
+                return Err(TransportError::Http(error.to_string()));
             }
             _ = goaway.cancelled(), if phase.awaits_goaway() => {
                 // HTTP/2 turnover (M6-C193): GOAWAY, then every stream
@@ -1853,7 +1878,7 @@ mod tests {
 
     fn test_server_config() -> Arc<rustls::ServerConfig> {
         let builder = rustls::ServerConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
+            rustls::crypto::aws_lc_rs::default_provider().into(),
         )
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3 is supported by the test provider")
@@ -2409,13 +2434,13 @@ mod accept_error_tests {
     async fn refused_connection_tls_failure_uses_the_tls_refusal_log() {
         use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
 
-        let server_key = KeyPair::generate().expect("server key");
+        let server_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("server key");
         let mut server_params = CertificateParams::default();
         server_params
             .subject_alt_names
             .push(SanType::DnsName("localhost".try_into().expect("name")));
         let server_cert = server_params.self_signed(&server_key).expect("server cert");
-        let ca_key = KeyPair::generate().expect("ca key");
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("ca key");
         let mut ca_params = CertificateParams::default();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca_cert = ca_params.self_signed(&ca_key).expect("client ca");
@@ -2427,7 +2452,7 @@ mod accept_error_tests {
         .expect("mTLS server config");
         let roots = crate::require_root_certificates(server_cert.pem().as_bytes()).expect("roots");
         let client_config = rustls::ClientConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
+            rustls::crypto::aws_lc_rs::default_provider().into(),
         )
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3")

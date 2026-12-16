@@ -9,7 +9,7 @@ M1 uses logically expiring owner fields in durable Redis device hashes; the tabl
 | Name / visibility | Agent Tunnel; private `andymac4182/agent-tunnel`, MIT, intended OSS publication later | M0/M6 |
 | Primary flow | Cloud agent → server → outbound device WebSocket tunnel → desktop ACP/MCP/CUA/VFS | Full alpha end-to-end fixture |
 | Language | Rust client/relay and privileged adapters; shared TS filesystem client and thin native SDK adapters | M1/M4 |
-| Server / CLI | Axum consumer and device listeners; existing `tunnel-client` binary evolves into connection supervisor | M1 and runtime gates |
+| Server / CLI | Axum consumer and device listeners; existing `tunnel-exit-node` binary evolves into connection supervisor | M1 and runtime gates |
 | Device authentication | Mandatory mTLS on both control and every data socket; certificate-bound one-use data attachment | M1 certificate/ticket tests |
 | Consumer authentication | Separate scoped OAuth credentials; no device certificate sharing with SDKs/cloud hosts | M1 isolation |
 | Channel separation | One control + one data WebSocket per device, independent bounded queues | M1/M2 |

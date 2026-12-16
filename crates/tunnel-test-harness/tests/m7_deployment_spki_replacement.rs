@@ -43,11 +43,11 @@ use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{
     Catalog, CatalogError, RedisCatalog, RedisMembershipPublisher, SignedMembershipRecord,
 };
-use tunnel_client::{
+use tunnel_core::RotationConfig;
+use tunnel_exit_node::{
     ConnectConfig, ConnectOptions, CredentialConfig, LimitsConfig, LocalExport, LocalExportKind,
     connect,
 };
-use tunnel_core::RotationConfig;
 use tunnel_test_harness::cluster_fixture::{
     FixturePeerKey, MembershipRecordOptions, RelayNodeFixture, TestMembershipAuthority,
 };
@@ -600,7 +600,7 @@ struct SpkiReplacementFixture {
     b_new_config: PathBuf,
     client_config: ConnectConfig,
     processes: Vec<RelayProcessSlot>,
-    client: Option<tunnel_client::ConnectionHandle>,
+    client: Option<tunnel_exit_node::ConnectionHandle>,
     diagnostics: Vec<(String, String)>,
 }
 
@@ -1215,7 +1215,7 @@ impl SpkiReplacementFixture {
         .await
     }
 
-    async fn connect_device(&mut self, phase: &str) -> Result<tunnel_client::SessionInfo> {
+    async fn connect_device(&mut self, phase: &str) -> Result<tunnel_exit_node::SessionInfo> {
         if self.client.is_some() {
             bail!("{phase}: a previous device handle was not stopped");
         }
@@ -2490,7 +2490,7 @@ fn write_client_config(
     Ok(config)
 }
 
-async fn connect_fresh(config: &ConnectConfig) -> Result<tunnel_client::ConnectionHandle> {
+async fn connect_fresh(config: &ConnectConfig) -> Result<tunnel_exit_node::ConnectionHandle> {
     timeout(
         CONNECT_DEADLINE,
         connect(ConnectOptions::new(config.clone())),
@@ -2769,7 +2769,7 @@ async fn post_echo(probe: EchoProbe<'_>) -> Result<(u16, Vec<u8>)> {
         .add(CertificateDer::from(server_ca_der.to_vec()))
         .map_err(|error| HarnessError::Http(format!("{phase} echo root: {error}")))?;
     let client_config =
-        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|error| HarnessError::Http(format!("{phase} echo TLS: {error}")))?
             .with_root_certificates(roots)

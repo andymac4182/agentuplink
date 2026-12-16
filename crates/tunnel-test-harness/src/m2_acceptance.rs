@@ -27,11 +27,11 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::Catalog;
-use tunnel_client::{
+use tunnel_core::RotationConfig;
+use tunnel_exit_node::{
     ClientError, ConnectConfig, ConnectOptions, ConnectionHandle, ConnectionStatus,
     ConnectionTransport, Readiness, TransportProfile,
 };
-use tunnel_core::RotationConfig;
 use tunnel_relay::{RelaySessionSnapshot, RelaySnapshot, RelayStreamSnapshot};
 use uuid::Uuid;
 
@@ -247,7 +247,7 @@ async fn run_scenario(harness: &mut RunningHarness, plan: RunPlan) -> Result<()>
     let cancellation = CancellationToken::new();
     let mut handle = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect(ConnectOptions {
+        tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: cancellation.clone(),
             profile: TransportProfile::M2,
@@ -1621,7 +1621,7 @@ async fn run_fault_sequence(context: FaultScenario<'_>) -> Result<M2FaultEvidenc
     let cancel_token = CancellationToken::new();
     let mut cancel_handle = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect(ConnectOptions {
+        tunnel_exit_node::connect(ConnectOptions {
             config: config.clone(),
             cancellation: cancel_token.clone(),
             profile: TransportProfile::M2,
@@ -1704,7 +1704,7 @@ async fn run_fault_sequence(context: FaultScenario<'_>) -> Result<M2FaultEvidenc
     // using the same production certificate and socket proxy.
     let mut second_handle = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect(ConnectOptions {
+        tunnel_exit_node::connect(ConnectOptions {
             config: config.clone(),
             cancellation: CancellationToken::new(),
             profile: TransportProfile::M2,
@@ -3767,7 +3767,7 @@ fn consumer_tls(server_ca_der: &[u8]) -> Result<Arc<ClientConfig>> {
     roots
         .add(CertificateDer::from(server_ca_der.to_vec()))
         .map_err(|error| HarnessError::Pki(format!("adding relay server CA: {error}")))?;
-    ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+    ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| HarnessError::Pki(format!("configuring consumer TLS: {error}")))
         .map(|builder| builder.with_root_certificates(roots).with_no_client_auth())
@@ -3978,7 +3978,7 @@ mod c17_validator_tests {
     };
     use crate::acceptance_test_support::assert_rejected;
     use std::time::{Duration, Instant};
-    use tunnel_client::{ClientError, Readiness};
+    use tunnel_exit_node::{ClientError, Readiness};
 
     /// Complete continuous-traffic evidence: three rotations carrying 100
     /// records, with every cursor agreeing and no replay, terminal connector

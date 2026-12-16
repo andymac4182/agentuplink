@@ -25,6 +25,11 @@ on:
       - 'crates/relay-napi/**'
       - 'crates/client-napi/**'
       - 'crates/tunnel-masque/**'
+      - 'crates/tunnel-identity/**'
+      - 'crates/tunnel-device-key/**'
+      - 'crates/tunnel-exit-node/src/credentials.rs'
+      - 'crates/tunnel-exit-node/src/device_transport.rs'
+      - 'crates/tunnel-relay/src/http/device_proof.rs'
       - 'examples/node-server/**'
       - 'examples/electron-app/**'
       - 'scripts/napi-*'
@@ -49,6 +54,11 @@ on:
       - 'crates/relay-napi/**'
       - 'crates/client-napi/**'
       - 'crates/tunnel-masque/**'
+      - 'crates/tunnel-identity/**'
+      - 'crates/tunnel-device-key/**'
+      - 'crates/tunnel-exit-node/src/credentials.rs'
+      - 'crates/tunnel-exit-node/src/device_transport.rs'
+      - 'crates/tunnel-relay/src/http/device_proof.rs'
       - 'examples/node-server/**'
       - 'examples/electron-app/**'
       - 'scripts/napi-*'
@@ -68,7 +78,7 @@ on:
       - 'Cargo.toml'
       - 'rust-toolchain.toml'
   workflow_dispatch:
-  # Weekly, on main.  The path lists above leave out the core crates the
+  # Weekly, on main.  The path lists above leave out some core crates the
   # addons are built from (`crates/**` would add this whole workflow to
   # nearly every push); ci.yml builds and loads both addons and runs the
   # Electron and embedded gates on every push, so what a core change can
@@ -138,7 +148,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Rust 1.95.0
+      - name: Install Rust 1.100.1
         run: |
           set -euo pipefail
           # As release.yml: the arm Linux image may not carry rustup.  If it
@@ -155,7 +165,7 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
-          rustup toolchain install 1.95.0 --profile minimal
+          rustup toolchain install 1.100.1 --profile minimal
       - name: Refuse rustflags from the environment
         # Any of these REPLACES `.cargo/config.toml`'s rustflags, which would
         # drop the Windows static C runtime (docs/tasks.md M6-C116).
@@ -179,7 +189,7 @@ jobs:
           set -euo pipefail
           packages=()
           for package in ${{ matrix.packages }}; do packages+=(-p "$package"); done
-          cargo +1.95.0 build --locked --release "${packages[@]}" --features client-napi/masque
+          cargo +1.100.1 build --locked --release "${packages[@]}" --features client-napi/masque
       - name: Build (Linux, against glibc 2.28)
         if: runner.os == 'Linux'
         # Why a container and not a cross-linker: the libraries link C code
@@ -227,7 +237,7 @@ jobs:
               [[ "$libc" =~ [^0-9.]2\.28$ ]]
               packages=()
               for package in $NAPI_PACKAGES; do packages+=(-p "$package"); done
-              cargo +1.95.0 build --locked --release "${packages[@]}" --features client-napi/masque
+              cargo +1.100.1 build --locked --release "${packages[@]}" --features client-napi/masque
             '
       - name: Collect the libraries
         run: |
@@ -574,9 +584,9 @@ jobs:
             echo "::error::a release needs the sample gates"
             exit 1
           fi
-      - name: Install Rust 1.95.0
+      - name: Install Rust 1.100.1
         if: hashFiles('scripts/napi-samples-verify.sh') != ''
-        run: rustup toolchain install 1.95.0 --profile minimal
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Install Node ${{ matrix.node }}
         if: hashFiles('scripts/napi-samples-verify.sh') != ''
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0

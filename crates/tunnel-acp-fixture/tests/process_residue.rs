@@ -128,12 +128,11 @@ fn helper_is_on_disk() -> bool {
     if directory.join(tunnel_deadman::SENTINEL_BIN).is_file() {
         return true;
     }
-    // A test binary lives in `target/<profile>/deps`, so the parent is the
-    // other candidate -- the same two-place search, spelled out here.
-    directory.file_name().is_some_and(|name| name == "deps")
-        && directory
-            .parent()
-            .is_some_and(|above| above.join(tunnel_deadman::SENTINEL_BIN).is_file())
+    // Cargo gives this integration test the path to the shipped fixture.
+    // Check its sibling independently of the runtime's test-path resolver.
+    fixture_binary()
+        .with_file_name(tunnel_deadman::SENTINEL_BIN)
+        .is_file()
 }
 
 /// The sentinel helper's path, or `None` having reported that this test **did

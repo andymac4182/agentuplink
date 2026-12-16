@@ -1,0 +1,297 @@
+name: Release containers
+
+# This is deliberately downstream of the native release workflow.  It never
+# builds from source and cannot make a native archive or its attestation green:
+# the prepare job consumes only the two Linux archives after Main development
+# release has completed successfully, and the remaining jobs are separate.
+on:
+  workflow_run:
+    workflows: [Main development release]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-containers-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_ROOT: ghcr.io/${{ github.repository }}
+
+jobs:
+  prepare:
+    # Main development release itself is a workflow_run of CI. A direct push
+    # or pull-request release run is not the privileged publish path.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'workflow_run' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      attestations: read
+      contents: read
+    outputs:
+      release_tag: ${{ steps.stage.outputs.release_tag }}
+      source_sha: ${{ steps.stage.outputs.source_sha }}
+    steps:
+      # These are the exact artifacts built and verified by Main development
+      # release. A successful workflow_run is the gate for consuming them.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-x86_64-unknown-linux-gnu
+          path: incoming/x86_64-unknown-linux-gnu
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          run-id: ${{ github.event.workflow_run.id }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-aarch64-unknown-linux-gnu
+          path: incoming/aarch64-unknown-linux-gnu
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          run-id: ${{ github.event.workflow_run.id }}
+
+      - name: Verify release archives and stage container inputs
+        id: stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source_sha=''
+          source_run=''
+          release_tag=''
+          rm -rf container-inputs
+          mkdir -p container-inputs
+
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            input_dir="incoming/$target"
+            files=()
+            while IFS= read -r path; do files+=("$path"); done < <(find "$input_dir" -maxdepth 1 -type f -print)
+            test "${#files[@]}" -eq 2
+            archives=()
+            while IFS= read -r path; do archives+=("$path"); done < <(find "$input_dir" -maxdepth 1 -type f -name "agentuplink-*-$target.tar.gz" -print)
+            test "${#archives[@]}" -eq 1
+            archive=${archives[0]}
+            checksum="$archive.sha256"
+            test -f "$checksum" && test ! -L "$checksum"
+            (cd "$(dirname "$archive")" && sha256sum --check "$(basename "$checksum")")
+
+            gh attestation verify "$archive" -R "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref refs/heads/main >/dev/null
+            manifest=$(tar -xOzf "$archive" release.json)
+            manifest_tag=$(printf '%s\n' "$manifest" | sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p')
+            manifest_sha=$(printf '%s\n' "$manifest" | sed -n 's/^[[:space:]]*"sourceSha":[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p')
+            manifest_run=$(printf '%s\n' "$manifest" | sed -n 's/^[[:space:]]*"ciRun":[[:space:]]*"\([0-9][0-9]*\)".*/\1/p')
+            manifest_target=$(printf '%s\n' "$manifest" | sed -n 's/^[[:space:]]*"target":[[:space:]]*"\([^"]*\)".*/\1/p')
+            manifest_channel=$(printf '%s\n' "$manifest" | sed -n 's/^[[:space:]]*"channel":[[:space:]]*"\([^"]*\)".*/\1/p')
+            [[ -n "$manifest_tag" && "$manifest_sha" =~ ^[0-9a-f]{40}$ && "$manifest_run" =~ ^[0-9]+$ ]]
+            [[ "$manifest_target" == "$target" && "$manifest_channel" == development ]]
+            [[ "$manifest_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-main\.[1-9][0-9]*\.[a-f0-9]{12}$ ]]
+            [[ "$manifest_tag" == *"-main.$manifest_run.${manifest_sha:0:12}" ]]
+            test "$(basename "$archive")" = "agentuplink-$manifest_tag-$target.tar.gz"
+            if [[ -z "$source_sha" ]]; then
+              source_sha=$manifest_sha
+              release_tag=$manifest_tag
+              source_run=$manifest_run
+            else
+              test "$source_sha" = "$manifest_sha"
+              test "$release_tag" = "$manifest_tag"
+              test "$source_run" = "$manifest_run"
+            fi
+
+            mkdir -p "container-inputs/$target/bin"
+            for binary in tunnel-relay tunnel-exit-node; do
+              tar -xOzf "$archive" "bin/$binary" >"container-inputs/$target/bin/$binary"
+              chmod 0755 "container-inputs/$target/bin/$binary"
+              test -s "container-inputs/$target/bin/$binary"
+              test -x "container-inputs/$target/bin/$binary"
+            done
+          done
+
+          printf '%s\n' "$release_tag" >container-inputs/RELEASE_TAG
+          printf '%s\n' "$source_sha" >container-inputs/SOURCE_SHA
+          echo "release_tag=$release_tag" >>"$GITHUB_OUTPUT"
+          echo "source_sha=$source_sha" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-container-inputs
+          path: container-inputs
+          if-no-files-found: error
+          retention-days: 2
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            platform: linux/amd64
+            arch_tag: amd64
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch_tag: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          # release.json is the source-of-truth for the exact revision the
+          # verified binaries came from; the triggering workflow's head_sha
+          # can be the default-branch SHA for a workflow_run chain.
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-container-inputs
+          path: container-inputs
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare binary-only Docker contexts
+        id: binaries
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          test "$(cat container-inputs/RELEASE_TAG)" = '${{ needs.prepare.outputs.release_tag }}'
+          test "$(cat container-inputs/SOURCE_SHA)" = '${{ needs.prepare.outputs.source_sha }}'
+          rm -rf container-context
+          for component in relay exit-node; do
+            case "$component" in
+              relay) binary=tunnel-relay; output_key=relay_sha256 ;;
+              exit-node) binary=tunnel-exit-node; output_key=exit_node_sha256 ;;
+              *) exit 2 ;;
+            esac
+            context="container-context/$component"
+            mkdir -p "$context/bin"
+            cp "container-inputs/$TARGET/bin/$binary" "$context/bin/$binary"
+            chmod 0755 "$context/bin/$binary"
+            dockerfile="deploy/docker/$component/Dockerfile"
+            dockerignore="deploy/docker/$component/Dockerfile.dockerignore"
+            test -f "$dockerfile" && test ! -L "$dockerfile"
+            test -f "$dockerignore" && test ! -L "$dockerignore"
+            from_lines=()
+            while IFS= read -r line; do from_lines+=("$line"); done < <(grep -E '^FROM[[:space:]]+' "$dockerfile")
+            test "${#from_lines[@]}" -eq 1
+            [[ "${from_lines[0]}" =~ ^FROM[[:space:]]+[^[:space:]]+@sha256:[0-9a-f]{64}([[:space:]]+AS[[:space:]]+[A-Za-z0-9_.-]+)?$ ]]
+            cp "$dockerfile" "$context/Dockerfile"
+            cp "$dockerignore" "$context/Dockerfile.dockerignore"
+            test -x "$context/bin/$binary"
+            echo "$output_key=$(sha256sum "$context/bin/$binary" | cut -d ' ' -f 1)" >>"$GITHUB_OUTPUT"
+          done
+
+      - name: Build and publish tunnel-relay image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: container-context/relay
+          file: container-context/relay/Dockerfile
+          push: true
+          platforms: ${{ matrix.platform }}
+          tags: |
+            ${{ env.IMAGE_ROOT }}/tunnel-relay:${{ needs.prepare.outputs.release_tag }}-${{ matrix.arch_tag }}
+            ${{ env.IMAGE_ROOT }}/tunnel-relay:sha-${{ needs.prepare.outputs.source_sha }}-${{ matrix.arch_tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.release_tag }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.source_sha }}
+            org.agentuplink.release.binary.sha256=${{ steps.binaries.outputs.relay_sha256 }}
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.release_tag }}
+            REVISION=${{ needs.prepare.outputs.source_sha }}
+            SOURCE_DATE_EPOCH=0
+          # BuildKit attaches in-registry provenance and SBOM attestations to
+          # this digest; no signing key or runtime secret enters the context.
+          provenance: mode=max
+          sbom: true
+
+      - name: Build and publish tunnel-exit-node image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: container-context/exit-node
+          file: container-context/exit-node/Dockerfile
+          push: true
+          platforms: ${{ matrix.platform }}
+          tags: |
+            ${{ env.IMAGE_ROOT }}/tunnel-exit-node:${{ needs.prepare.outputs.release_tag }}-${{ matrix.arch_tag }}
+            ${{ env.IMAGE_ROOT }}/tunnel-exit-node:sha-${{ needs.prepare.outputs.source_sha }}-${{ matrix.arch_tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.release_tag }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.source_sha }}
+            org.agentuplink.release.binary.sha256=${{ steps.binaries.outputs.exit_node_sha256 }}
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.release_tag }}
+            REVISION=${{ needs.prepare.outputs.source_sha }}
+            SOURCE_DATE_EPOCH=0
+          provenance: mode=max
+          sbom: true
+
+      - name: Verify native images before publishing multi-platform tags
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          ARCH_TAG: ${{ matrix.arch_tag }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          for component in relay exit-node; do
+            image="$IMAGE_ROOT/tunnel-$component:$RELEASE_TAG-$ARCH_TAG"
+            docker pull --platform "$PLATFORM" "$image"
+            bash deploy/docker/verify-image.sh --component "$component" --image "$image"
+          done
+
+  publish-manifests:
+    needs: [prepare, build]
+    if: ${{ needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish digest-pinned multi-architecture tags
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          image_root='${{ env.IMAGE_ROOT }}'
+          for image in tunnel-relay tunnel-exit-node; do
+            amd_ref="$image_root/$image:$RELEASE_TAG-amd64"
+            arm_ref="$image_root/$image:$RELEASE_TAG-arm64"
+            amd_inspect=$(docker buildx imagetools inspect "$amd_ref")
+            arm_inspect=$(docker buildx imagetools inspect "$arm_ref")
+            amd_digest=$(printf '%s\n' "$amd_inspect" | sed -n 's/^Digest:[[:space:]]*//p' | sed -n '1p')
+            arm_digest=$(printf '%s\n' "$arm_inspect" | sed -n 's/^Digest:[[:space:]]*//p' | sed -n '1p')
+            [[ "$amd_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            [[ "$arm_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            docker buildx imagetools create \
+              --tag "$image_root/$image:$RELEASE_TAG" \
+              "$image_root/$image@$amd_digest" "$image_root/$image@$arm_digest"
+            docker buildx imagetools create \
+              --tag "$image_root/$image:sha-$SOURCE_SHA" \
+              "$image_root/$image@$amd_digest" "$image_root/$image@$arm_digest"
+          done

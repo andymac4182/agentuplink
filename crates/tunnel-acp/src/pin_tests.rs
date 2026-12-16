@@ -88,10 +88,10 @@ fn the_recorded_pin_names_the_two_published_crates_and_their_commits() {
     assert_eq!(CORE_CRATE, "agent-client-protocol");
     assert_eq!(HTTP_CRATE, "agent-client-protocol-http");
     assert_eq!(SCHEMA_CRATE, "agent-client-protocol-schema");
-    assert_eq!(CORE_VERSION, "2.1.0");
-    assert_eq!(HTTP_VERSION, "2.1.0");
-    assert_eq!(SCHEMA_VERSION, "1.7.0");
-    // Both 2.1.0 crates were published from one commit of one repository.
+    assert_eq!(CORE_VERSION, "5.9.0");
+    assert_eq!(HTTP_VERSION, "5.9.0");
+    assert_eq!(SCHEMA_VERSION, "1.25.0");
+    // Both 5.9.0 crates were published from one commit of one repository.
     assert_eq!(SDK_VCS_COMMIT.len(), 40);
     assert_eq!(SCHEMA_VCS_COMMIT.len(), 40);
     assert_ne!(SDK_VCS_COMMIT, SCHEMA_VCS_COMMIT);

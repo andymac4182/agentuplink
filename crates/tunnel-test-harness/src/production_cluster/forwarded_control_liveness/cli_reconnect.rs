@@ -48,7 +48,7 @@ const CANARY: &str = "m6c68-cli-forwarded:";
 const _: () = assert!(CLI_RECONNECT_BOUND.as_secs() < 60);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and tunnel-client; actual CLI three-relay cut-path acceptance"]
+#[ignore = "requires TEST_REDIS_URL and tunnel-exit-node; actual CLI three-relay cut-path acceptance"]
 async fn m6c68_cli_reconnects_after_both_forwarded_paths_vanish() {
     let mut harness = Harness::start(
         HarnessOptions::from_env()

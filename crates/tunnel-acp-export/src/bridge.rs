@@ -8,7 +8,7 @@
 //! calls the handler directly, and `tests/no_listener.rs` reads the process's
 //! own socket table to say so rather than asserting the absence of a call.
 //!
-//! [h]: https://docs.rs/tunnel-client
+//! [h]: https://docs.rs/tunnel-exit-node
 //!
 //! # The 202 rule
 //!

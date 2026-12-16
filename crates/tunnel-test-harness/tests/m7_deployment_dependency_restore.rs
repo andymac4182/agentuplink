@@ -43,11 +43,11 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{Catalog, RedisCatalog, RedisMembershipPublisher};
-use tunnel_client::{
+use tunnel_core::RotationConfig;
+use tunnel_exit_node::{
     ClientError, ConnectConfig, ConnectOptions, CredentialConfig, LimitsConfig, LocalExport,
     LocalExportKind, Readiness, SessionInfo, connect,
 };
-use tunnel_core::RotationConfig;
 use tunnel_test_harness::{
     ClusterFixture, FixturePki, FixtureTopology, HarnessError, ManagedProcess, OidcFixture,
     ProcessSpec, Result,
@@ -734,7 +734,7 @@ async fn expect_health(
     Ok(())
 }
 
-async fn connect_fresh(config: &ConnectConfig) -> Result<tunnel_client::ConnectionHandle> {
+async fn connect_fresh(config: &ConnectConfig) -> Result<tunnel_exit_node::ConnectionHandle> {
     timeout(
         CLIENT_DEADLINE,
         connect(ConnectOptions::new(config.clone())),
@@ -745,7 +745,7 @@ async fn connect_fresh(config: &ConnectConfig) -> Result<tunnel_client::Connecti
 }
 
 async fn wait_for_client_ready(
-    client: &mut tunnel_client::ConnectionHandle,
+    client: &mut tunnel_exit_node::ConnectionHandle,
 ) -> Result<SessionInfo> {
     timeout(CLIENT_DEADLINE, client.wait_ready())
         .await
@@ -757,7 +757,7 @@ async fn wait_for_client_ready(
 /// loss.  The client reports a relay-initiated control close as
 /// `Readiness::Closed` with its typed transport reason; any other terminal
 /// reason, or no close before the bounded deadline, fails the gate.
-async fn wait_for_dependency_close(client: &tunnel_client::ConnectionHandle) -> Result<String> {
+async fn wait_for_dependency_close(client: &tunnel_exit_node::ConnectionHandle) -> Result<String> {
     let mut readiness = client.readiness();
     let deadline = tokio::time::Instant::now() + DEPENDENCY_DEADLINE;
     loop {
@@ -792,7 +792,7 @@ async fn wait_for_dependency_close(client: &tunnel_client::ConnectionHandle) -> 
 /// Redis was deliberately made unavailable first: a clean `Ok` means the
 /// relay never closed the session, and any other error is a different fault.
 async fn stop_dependency_closed_client(
-    client: &mut Option<tunnel_client::ConnectionHandle>,
+    client: &mut Option<tunnel_exit_node::ConnectionHandle>,
 ) -> Result<()> {
     let Some(handle) = client.as_ref() else {
         return Err(HarnessError::Process(
@@ -985,7 +985,7 @@ async fn wait_for_stale_owner_clear(
     }
 }
 
-async fn stop_client(client: &mut Option<tunnel_client::ConnectionHandle>) -> Result<()> {
+async fn stop_client(client: &mut Option<tunnel_exit_node::ConnectionHandle>) -> Result<()> {
     let Some(handle) = client.as_ref() else {
         return Ok(());
     };
@@ -1073,7 +1073,7 @@ async fn attempt_echo(fixture: &RestorationFixture, phase: &str) -> Result<EchoO
         ))
         .map_err(|error| HarnessError::Http(format!("{phase} echo root: {error}")))?;
     let client_config = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|error| HarnessError::Http(format!("{phase} echo TLS: {error}")))?

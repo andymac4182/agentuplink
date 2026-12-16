@@ -1,56 +1,78 @@
 # One-month HTTP proxy on AWS
 
-[Follow a request](https://agentuplink.dev/docs/http-proxy) · [Configure the HTTP profile](../../docs/http-proxy.md) · [Check each TLS identity](../../docs/cloudfront.md)
+[Follow a request](https://agentuplink.dev/docs/http-proxy) · [Configure the HTTP profile](../../docs/http-proxy.md) · [Check CloudFront TLS](../../docs/cloudfront.md) · [Direct ML-DSA PKI](../../docs/direct-pki.md)
 
 This demo uses one Ubuntu 24.04 Arm instance, an encrypted 8 GiB gp3
 volume, a public IPv4 address and your existing Route 53 public zone. The
-relay listens for callers on HTTPS 8443. It accepts device WebSockets
+relay listens for callers on HTTPS 8443. It accepts exit-node WebSockets
 only from CloudFront on 9443, with a dedicated origin mTLS identity.
-Redis runs on loopback with TLS, mandatory client certificates and AOF.
+Redis runs on loopback with TLS 1.3, ML-DSA-65 identities, mandatory client
+certificates and AOF.
 The optional phone app serves the guided test and a password-protected
 enrollment page on HTTPS 443. The registration command accepts only a
 local socket. No SSH rule, load balancer or NAT gateway is needed.
 
-The hosted example and the operator’s computer each have their own device
+The hosted example and the operator’s computer each have their own exit-node
 certificate and service UUID. Both can expose a small local status endpoint.
-Only the service configured on that device receives the request. The
-hosted client connects out through the distribution just like the external
-client. Running that fixture on the same host saves a second instance.
+Only the service configured on that exit node receives the request. The
+hosted exit node connects out through the distribution just like the
+operator exit node. Running that fixture on the same host saves a second
+instance.
 It does not establish high availability or isolation between machines.
 
 ## Try the guided demo
 
 Open the stack’s `PhoneUrl` in a browser on a phone or laptop. The QR code
-on the walkthrough contains only the demo URL. The relay and both clients
+on the walkthrough contains only the demo URL. The relay and both exit nodes
 are the standard release binaries. The profile chooses the HTTP-only
-consumer listener and WebSocket mTLS through CloudFront. Every client
+consumer listener and WebSocket mTLS through CloudFront. Every exit node
 initiates its own outbound connections, including those on the demo host.
 
-- **Try the hosted clients.** The browser displays a code for three minutes.
-  The operator opens `Approve phone.command` on the prepared Mac and types
-  the eight digits. Approval tests the hosted service before activating the
+- **Try the hosted exit nodes.** The browser displays a code for three minutes.
+  On the prepared Mac, run `agentuplink-approve` in Terminal or double-click
+  **Approve phone.command** in Finder. Enter the eight digits at the prompt.
+  Approval tests the hosted service before activating the
   session. Send the same request twice to the hosted group and compare the
-  responding clients. The group can use one member if the other is offline.
-  Select a specific client to check it independently. Sign out when done.
+  responding exit nodes. The group can use one member if the other is offline.
+  Select a specific exit node to check it independently. Sign out when done.
   The browser has at most ten minutes, bounded by the test token lifetime.
-  On the prepared Mac, `Call hosted group.command` performs the same pair
+  On the prepared Mac, `agentuplink-call` performs the same pair
   of requests with curl. It pipes the authorization header to curl and
   keeps the bearer token out of the command line.
-- **Connect my own device.** Open `/enroll` on the admin phone. On the
-  prepared Mac, open `Copy enrollment password.command` and paste the
-  password only on the trusted admin page. Sign in and create an invitation.
-  Choose **This client only** or **Join test group**. On the prepared Mac,
-  open `Enroll a new client.command`. On another Mac or Linux computer use
-  **Already have an invitation?** for the verified client download and the
-  Python 3.11 helper. Enter the one-time code at the terminal prompt.
-  The prepared command uses `--key-policy prefer-hardware`. Choose
-  `--key-policy require-hardware` to refuse software keys. The helper
-  reports the selected storage and prints a command to reconnect before
-  expiry. See [key storage](../../docs/device-certificate-lifecycle.md#where-the-device-key-lives).
-  The key stays on the computer. Compare its ID and public-key fingerprint
-  with the admin display before approving the matching code. Leave the
-  terminal running, test the client, then stop it with Control-C and revoke
-  access. Repeat with two invitations to exercise a fresh test group.
+- **Connect an exit node you own.** Open `/enroll` on the admin phone. On
+  the prepared Mac, run `agentuplink-password` or double-click **Copy
+  enrollment password.command** in Finder. Paste that password only into the
+  trusted admin page, sign in and create an invitation. Choose **This client
+  only** or **Join test group**.
+
+  Give the guest the one copyable Bash command below, replacing the example
+  hostname with this deployment’s HTTPS hostname. It is the complete guest
+  path and does not require a prior visit to the downloads page.
+
+  ```sh
+  curl -qfsS https://demo.example.com/enroll.sh | bash
+  # Optional hardware-only policy
+  curl -qfsS https://demo.example.com/enroll.sh | bash -s -- --key-policy require-hardware
+  ```
+
+  The helper downloads one checksum-pinned official exit-node client into a private
+  directory, starts the hidden invitation prompt and keeps the private key on
+  that computer. It supports Apple Silicon or Intel Mac and Linux x86_64 or
+  arm64 with glibc. Optional TPM tools can enable hardware-backed keys. It
+  does not support Windows. The default `prefer-hardware` policy can use a
+  software key when hardware is unavailable. Compare the exit-node ID, code
+  and fingerprint with the admin display before approving. Leave the terminal
+  open while testing. The approved certificate lasts one hour, and the
+  terminal prints a manual resume command for that window. Run the helper
+  again for a new invitation after expiry. No Python, jq, OpenSSL or
+  separately downloaded `tunnel-exit-node` is needed on the guest. See
+  [key storage](../../docs/device-certificate-lifecycle.md#where-the-device-key-lives)
+  and the [official downloads](https://agentuplink.dev/docs/downloads).
+
+  On the prepared Mac, `agentuplink-enroll` or **Enroll a new client.command**
+  is a convenience shortcut with the same `prefer-hardware` default. Stop the
+  exit node with Control-C, then revoke it from the admin page. Repeat with two
+  invitations to exercise a fresh test group.
 
 The hosted group and the enrollment test group use different service IDs
 and different principals. An invitation never adds an unknown computer to
@@ -63,7 +85,7 @@ It generates TOML locally and never submits it to the demo.
 Open `Test two clients locally.command` and press Return twice. Look for
 `local-demo-a` and `local-demo-b`. Type `1` and press Return to take A
 offline. A group request now reaches B. Type `1` again to restore A or `2`
-to toggle B. Type `q` to stop the temporary clients, relay and Redis.
+to toggle B. Type `q` to stop the temporary exit nodes, relay and Redis.
 This exercise runs entirely on loopback. Use the phone test to demonstrate
 the real CloudFront connection.
 
@@ -116,11 +138,24 @@ distribution creation. There is no automatic certificate renewal.
 
 Use the exact deployment sources from the same checkout as the release.
 On the EC2 host run [packages.sh](packages.sh) as root, then stage
-`deploy/aws/` and the three [examples](../../examples/) in the same
-relative layout under `/root/agentuplink-setup/source`. The scripts in
-this guide assume a fresh demo host, Python 3.11 or newer and OpenSSL 3
-or newer. The only necessary examples are `cloudfront-relay.toml`,
+`deploy/aws/`, including `build-openssl.sh` and
+`install-redis-runtime.sh`, plus the three [examples](../../examples/) in
+the same relative layout under `/root/agentuplink-setup/source`. The scripts in
+this guide assume a fresh demo host and Python 3.11 or newer. The private
+Redis runtime and any direct ML-DSA-65 issuance require OpenSSL 3.5 or newer,
+as described in [direct PKI](../../docs/direct-pki.md).
+The only necessary examples are `cloudfront-relay.toml`,
 `http-proxy-client.toml` and `m6-catalog-proxy.toml`.
+
+Keep the two TLS profiles separate. Direct exit-node WebSockets, MASQUE and
+private relay H3 use TLS 1.3 with ML-DSA-65 certificates and the
+`X25519MLKEM768` hybrid exchange. This CloudFront demo is the compatibility
+exception. Its viewer exit-node certificate path and its CloudFront origin
+identity use classical algorithms that the edge accepts, with the
+`cloudfront-classical-p256` profile. The public HTTPS certificate is also
+classical. Never reuse a direct ML-DSA key, certificate or CA in the
+CloudFront path, and do not treat a CloudFront handshake as proof of direct
+ML-DSA support. See the [AWS PQC compatibility brief](../../docs/aws-pqc-compatibility.md).
 
 After accepting the [Let’s Encrypt Subscriber Agreement](https://letsencrypt.org/repository/)
 set `AGREE_LETS_ENCRYPT_TERMS=yes` and export the variables below. The
@@ -129,6 +164,8 @@ It never overwrites an existing record.
 
 ```sh
 cd /root/agentuplink-setup
+bash source/deploy/aws/install-redis-runtime.sh
+export PATH="/opt/agentuplink/runtime/openssl-3.5.10/bin:$PATH"
 export DEMO_DOMAIN=demo.example.com DEMO_ZONE=YOUR_HOSTED_ZONE_ID
 export DEMO_STACK=agentuplink-http-demo
 export AGREE_LETS_ENCRYPT_TERMS=yes
@@ -138,7 +175,15 @@ python3 -B -P source/deploy/aws/prepare.py --role host --output "$PWD/host"
 python3 -B -P source/deploy/aws/import_origin.py host
 ```
 
-The last command returns the ARN of the dedicated origin client certificate.
+The Redis runtime is private to this demo and is prepended only in the
+current shell. It installs the OpenSSL libraries under
+`/opt/agentuplink/runtime/openssl-3.5.10/lib` and the checked binary under
+`/opt/agentuplink/runtime/openssl-3.5.10/bin/openssl`. It is not a system
+OpenSSL replacement. The host Redis configuration requires TLS 1.3 and
+ML-DSA-65. A pre-upgrade Redis instance that still has classical TLS is a
+migration case only, not a valid new demo baseline.
+
+The import command returns the ARN of the dedicated origin client certificate.
 Keep the generated private files on this host. Check the certificate is
 issued in Northern Virginia with TLS client usage. Update the same stack
 using the existing inputs and this ARN. Wait for `UPDATE_COMPLETE` and for
@@ -147,10 +192,13 @@ policy is gone. The viewer uses the hostname in `DeviceUrl`. Verify the
 origin port, origin certificate, disabled cache, viewer passthrough,
 forwarded headers and HTTPS-only policy as in the [CloudFront guide](../../docs/cloudfront.md).
 
-## Enroll the devices
+## Prepare the hosted and operator exit nodes
 
-On your computer, from the repository root, generate a new private
-directory outside the checkout. The hostname below is a placeholder.
+The Bash guest flow above is the normal way to add a new exit node. The
+following operator-only preparation creates the original local fixture and
+the public material needed to pair the first hosted exit node. From the
+repository root, generate a new private directory outside the checkout. The
+hostname below is a placeholder.
 The viewer root helper selects the four [Amazon Trust Services roots](https://www.amazontrust.com/repository/)
 from the installed CA store by their published SPKI hashes. Supply a
 current CA file as a second argument if needed.
@@ -162,13 +210,13 @@ mkdir -p "$(dirname "$B")"
 python3 -B -P deploy/aws/prepare.py --role client --output "$B" \
   --cloudfront-hostname dexample.cloudfront.net --upstream http://127.0.0.1:19485
 python3 -B -P deploy/aws/viewer_roots.py "$B"
-tunnel-client doctor --config "$B/device/client.toml"
+tunnel-exit-node doctor --config "$B/device/client.toml"
 ```
 
 Copy **only** the following four files from `$B/relay/` to
 `/root/agentuplink-setup/public/` using your authenticated management
 channel, preserving their relative paths. Check their hashes. Keep the
-issuer and device private keys on your computer.
+issuer and exit-node private keys on your computer.
 
 - `records.toml`
 - `credentials/device-ca.pem`
@@ -176,9 +224,9 @@ issuer and device private keys on your computer.
 - `credentials/oidc-jwks.json`
 
 On the host run the pairing step once. It generates a separate hosted
-device certificate and independent service ID and prints those two IDs.
-The hosted client receives its own key and the service URL. It never
-receives an issuer key or the operator’s device key.
+exit-node certificate and independent service ID and prints those two IDs.
+The hosted exit node receives its own key and service URL. It never receives
+an issuer key or the operator’s exit-node key.
 
 ```sh
 cd /root/agentuplink-setup
@@ -190,21 +238,21 @@ python3 -B source/deploy/aws/pair.py host public dexample.cloudfront.net
 Use the Linux Arm64 archive built from the chosen commit by the main
 release workflow. Check the [release provenance](../../docs/operator.md)
 and the adjacent SHA-256 checksum. The installer pins those inputs and
-extracts the relay, client and deadman.
+extracts the relay, exit node and deadman.
 Verify `release.json` names the expected source commit. The single-service
 configuration dedicates the consumer listener to `http-proxy-v1`.
 
-Start the optional external device in two terminals on the operator
+Start the optional external exit node in two terminals on the operator
 computer. The included HTTP server binds only to loopback, serves no files
 and disables request logging.
 
 ```sh
 python3 -B deploy/aws/status.py
-tunnel-client connect --config "$B/device/client.toml"
+tunnel-exit-node connect --config "$B/device/client.toml"
 ```
 
-To call the hosted client, set `DEVICE` and `SERVICE` to the two IDs
-printed by the pairing step. To call the external client, use the device
+To call the hosted exit node, set `EXIT_NODE` and `SERVICE` to the two IDs
+printed by the pairing step. To call the operator exit node, use the exit-node
 and service IDs in `$B/relay/records.toml`. Use the stack’s `ConsumerUrl`.
 The signing helper writes a five-minute, single-subject token to a pipe
 and refuses to print to a terminal. Keep shell tracing and curl verbosity
@@ -216,28 +264,71 @@ RELAY=https://demo.example.com:8443
 python3 -B -P deploy/aws/prepare.py token --bundle "$B" |
   sed 's/^/Authorization: Bearer /' |
   curl --silent --show-error --fail-with-body --max-time 20 \
-    -H @- -H "X-Client-ID: $DEVICE" -H "X-Service-ID: $SERVICE" \
+    -H @- -H "X-Exit-Node-ID: $EXIT_NODE" -H "X-Service-ID: $SERVICE" \
     "$RELAY/status?detail=1"
 ```
 
-Expect the matching client label, `/status` and `detail=1`. The same
-request without the token must be refused. Pairing one device ID with
-the other device’s service ID must also fail. No destination header is
-valid. To reach a different service, configure an export on that client
+Expect the matching exit-node label, `/status` and `detail=1`. The same
+request without the token must be refused. Pairing one exit-node ID with
+the other exit node’s service ID must also fail. No destination header is
+valid. To reach a different service, configure an export on that exit node
 and add its service and grant to the catalog. See [HTTP proxy](../../docs/http-proxy.md).
 If the tunnel breaks after dispatch, treat side effects as unknown.
 
-## Install a second hosted client and enrollment
+### Routing and authentication boundaries
 
-Run these steps only on the dedicated host from `/root/agentuplink-setup`.
-First stage the checked source under `source/deploy/aws/` and the
-matching examples under `source/examples/`. Set `DEMO_DOMAIN` to the
-public origin name and `EDGE_DOMAIN` to the distribution hostname with
-no scheme or path. For initial activation supply the attestation-verified
-`RELEASE_TAG`, `SOURCE_SHA` and `ARCHIVE_SHA256` as environment variables.
+The caller sends exactly one `X-Exit-Node-ID` or
+`X-Exit-Node-Group-ID`, always one `X-Service-ID` and a relay
+`Authorization` bearer. The relay consumes the bearer for OIDC and the
+tenant-scoped grant, consumes the selectors for routing and never sends them
+to the origin. A group is relay-controlled. Its hosted members share the
+service UUID, while each member keeps a distinct exit-node identity.
+
+The fixed service export chooses the origin. The caller cannot choose its
+scheme, host, port or path prefix. A separate `X-Authorization` workload
+credential is rejected unless `forward_authorization = true` is enabled in
+both the exit-node export and the matching relay service. Only then does the
+exit node map it to the configured origin `Authorization`. The caller’s
+relay bearer is never forwarded. CloudFront sees only the short-lived tunnel
+proof and its own origin identity, not either caller credential. See the
+[HTTP proxy auth model](../../docs/http-proxy.md#selectors-headers-and-paths).
+
+## Install the replica exit node, enrollment and hosted gateways
+
+Run the installation steps only on the dedicated host from
+`/root/agentuplink-setup`. First stage the checked source under
+`source/deploy/aws/` and the matching examples under `source/examples/`.
+Set `DEMO_DOMAIN` to the public origin name and `EDGE_DOMAIN` to the
+distribution hostname with no scheme or path. Before installation, use a
+release workstation with the GitHub CLI to download the exact Arm64 archive
+and adjacent checksum for the chosen release and verify both its SHA-256 and
+its GitHub build attestation. A checksum proves integrity. The strict
+attestation command proves that GitHub’s release workflow on `main` produced
+the exact bytes, not that the binaries are code-signed. Transfer only the
+verified pins to the host. Do not install the GitHub CLI or private keys on
+the demo host.
+
+```sh
+: "${RELEASE_TAG:?set an attestation-verified release tag first}"
+mkdir -p release-check
+gh release download "$RELEASE_TAG" -R andymac4182/agentuplink \
+  -p "agentuplink-$RELEASE_TAG-aarch64-unknown-linux-gnu.tar.gz" \
+  -p "agentuplink-$RELEASE_TAG-aarch64-unknown-linux-gnu.tar.gz.sha256" \
+  -D release-check
+(cd release-check && sha256sum -c *.tar.gz.sha256 &&
+  gh attestation verify *.tar.gz -R andymac4182/agentuplink \
+    --signer-workflow andymac4182/agentuplink/.github/workflows/release.yml \
+    --source-ref refs/heads/main)
+```
+
+Set `DEMO_DOMAIN`, `EDGE_DOMAIN`, `RELEASE_TAG`, `SOURCE_SHA` from the
+archive’s `release.json`, and `ARCHIVE_SHA256` from the verified checksum.
+`install-release.sh` repeats the digest and manifest checks before moving
+the relay, exit node and deadman into `/opt/agentuplink`.
 
 ```sh
 export DEMO_DOMAIN EDGE_DOMAIN RELEASE_TAG SOURCE_SHA ARCHIVE_SHA256
+bash source/deploy/aws/install-node-runtime.sh
 sh source/deploy/aws/install-services.sh
 sh source/deploy/aws/install-release.sh
 sh source/deploy/aws/start-relay.sh
@@ -245,27 +336,68 @@ python3 -B source/deploy/aws/replica.py --bundle host --edge-domain "$EDGE_DOMAI
 sh source/deploy/aws/install-replica.sh
 ```
 
-Use `X-Client-Group-ID` in place of `X-Client-ID` with the shared service
+`install-node-runtime.sh` must run before `install-services.sh`. It installs
+the pinned Node `v26.15.0` runtime privately under `/opt/agentuplink/runtime`
+and does not replace the system Node. The replica is staged and activated
+only after the first relay catalog is ready.
+
+Use `X-Exit-Node-Group-ID` in place of `X-Exit-Node-ID` with the shared service
 ID from the first entry in `host/replica/phone/tester.json`. Keep both the
-tenant and principal the same. The two clients run as separate OS accounts
+tenant and principal the same. The two exit nodes run as separate OS accounts
 with independent identities and status services. They share the EC2 failure
 domain. For a high-availability deployment, place them on separate hosts.
 
-On the operator Mac, run `python3 -B deploy/aws/operator.py --bundle "$B" --domain "$DEMO_DOMAIN"`.
+On the operator Mac, install the Finder launchers and optional Terminal commands.
+
+```sh
+python3 -B deploy/aws/operator.py --bundle "$B" --domain "$DEMO_DOMAIN" --terminal-shortcuts
+```
+
 Use `--bin` to select a verified release's `bin` folder. To install
-`Call hosted group.command`, also supply `--group` and `--service` with the
+`agentuplink-call`, also supply `--group` and `--service` with the
 two UUIDs from the group target in `host/replica/phone/tester.json`.
-The operator setup writes the
-launchers and a random enrollment password into the private bundle.
+Omit `--terminal-shortcuts` for Finder only. If `~/.local/bin` is outside
+your shell's search path, run `~/.local/bin/agentuplink-approve` or use a
+quoted Finder path such as `"$B/Approve phone.command"`. Only enter a code
+you see on your own exit node.
+
+| Terminal command | Finder launcher |
+| --- | --- |
+| `agentuplink-approve` | Approve phone.command |
+| `agentuplink-call` | Call hosted group.command |
+| `agentuplink-password` | Copy enrollment password.command |
+| `agentuplink-enroll` | Enroll a new client.command |
+| `agentuplink-start` | Start local client.command |
+| `agentuplink-local-test` | Test two clients locally.command |
+
+The operator setup writes the launchers and a random enrollment password into the private bundle.
 Transfer **only** `enrollment-verifier.json` from that bundle to the
 setup directory on the host as root, mode 0600. Keep the password,
-private keys and Mac client profile out of AWS commands and logs.
+private keys and Mac exit-node profile out of AWS commands and logs.
 
 ```sh
 export ENROLLMENT_VERIFIER="$PWD/enrollment-verifier.json"
 python3 -B source/deploy/aws/prepare-enrollment.py --bundle host --edge-domain "$EDGE_DOMAIN"
 sh source/deploy/aws/install-enrollment.sh
 ```
+
+After the replica and enrollment markers are ready, install and enable the
+paired hosted gateways. The runtime script must run from the staged source
+root so it can validate `examples/envoy`. The enable step runs from the setup
+root and performs its catalog dry run before applying the four fixed gateway
+services and grants.
+
+```sh
+cd /root/agentuplink-setup/source
+bash deploy/aws/install-gateway-runtime.sh
+cd /root/agentuplink-setup
+bash source/deploy/aws/enable-gateways.sh
+```
+
+This creates two loopback-only Envoy paths and switches both hosted exit-node
+profiles to the same active-active service set. It requires the private Node
+26 runtime and the already verified replica and enrollment stages. It does not
+change the caller’s relay bearer boundary or allow an arbitrary destination.
 
 The optional installer adds a dedicated test user and two new public trust
 entries. Only the separate local issuer account and the root setup directory
@@ -278,14 +410,31 @@ continuing. Never reset the namespace or replay ambiguous writes.
 
 ### Verify before sharing
 
-With a locked debug build of the client, relay and deadman, run the
+On Ubuntu, first run the [private Redis mTLS and refusal checks](../../docs/redis-tls.md#pick-the-tls-policy-for-this-connection).
+Run the following local integration tests with a Redis server and a Python SSL
+module linked to OpenSSL 3.5 or newer. Linux runners using the private build
+need its `lib` directory first on `LD_LIBRARY_PATH` for these tests only.
+
+With a locked debug build of the exit node, relay and deadman, run the
 disposable real-Redis test and browser fixtures. The browser checks need
-Node, Playwright, Chrome and OpenSSL. None of these tests uses the AWS
-account or the operator's keys.
+Node 26, Playwright, Chrome and OpenSSL 3.5. The offline preparation and
+renderer tests do not use AWS or the operator's keys.
 
 ```sh
 python3 -I -B deploy/aws/verify-enrollment.py
+python3 -I -B deploy/aws/test_prepare.py
+python3 -I -B deploy/aws/test-prepare-enrollment.py
+python3 -I -B deploy/aws/test-verify-enrollment.py
+python3 -I -B deploy/aws/test-prepare-gateways.py
 python3 -I -B deploy/aws/test-enroll.py
+python3 -I -B deploy/aws/test-replica.py
+python3 -I -B deploy/aws/test-operator.py
+python3 -I -B deploy/aws/test-gateway-runtime.py
+python3 -I -B deploy/aws/test-live-status.py
+python3 -I -B deploy/aws/test-migrate-exit-node-groups.py
+bash deploy/aws/test-enroll-bootstrap.sh
+node --check deploy/aws/phone/app.js
+node --check deploy/aws/phone/enroll.js
 node --test deploy/aws/test-phone.cjs deploy/aws/test-enrollment.cjs
 node deploy/aws/verify-phone.cjs
 node deploy/aws/verify-enrollment.cjs
@@ -296,7 +445,22 @@ node deploy/aws/verify-enrollment.cjs
 - For a Redis restart or a stopped instance, first verify continuity.
   Follow the [operator recovery procedure](../../docs/operator.md) before
   rebinding. Never activate a fresh incarnation over a restored catalog.
-- Stop the external client and test service. Revoke the demo grants and
+- If upgrading an older group catalog, do not edit Redis records or switch
+  selectors by hand. Run the bounded migration in dry-run mode first
+
+  ```sh
+  python3 -I -B deploy/aws/migrate-exit-node-groups.py \
+    --config /etc/agentuplink/relay/relay.toml
+  ```
+
+  Stop relay and exit-node writers before applying the capability-only rename
+  with `--apply --writers-stopped`. The migration does not rewrite devices,
+  services, grants or leases. Reconcile any ambiguous marker before retrying,
+  and use its documented `--rollback` only as a planned inverse migration.
+  A pre-upgrade Redis instance with classical TLS is likewise a migration
+  case only. Keep it isolated from a fresh ML-DSA-65 demo and never replace
+  the system OpenSSL in place.
+- Stop the external exit node and test service. Revoke the demo grants and
   credentials if keeping the catalog. Record the origin certificate ARN.
 - When finished, delete **only the demo stack** in CloudFormation. Wait
   for distribution disablement and deletion, then verify removal of the

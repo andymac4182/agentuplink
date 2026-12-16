@@ -22,6 +22,9 @@ the certificate and proof, so it does not link device hardware adapters.
 to see the [HTTP-only profile](http-proxy.md). The device initiates both
 sockets. An authorized request travels back over the open data socket.
 The [CloudFront listener](cloudfront.md) is independent of the peer link.
+Direct HTTPS consumers can use [`tunnel-caller`](../crates/tunnel-caller/src/lib.rs)
+for bounded origin, target and response handling; it remains separate from the
+device socket runtime.
 
 ![Requests descend from the consumer through the session owner to a device export. Replies return along the same path. A separate control socket coordinates the session. Redis supplies authorization and lease state.](crate-data-flow.svg)
 
@@ -42,7 +45,7 @@ sequenceDiagram
     participant A as Relay A · ingress
     participant B as Relay B · owner
     participant C as Relay C · data ingress
-    participant D as Device · tunnel-client
+    participant D as Device · tunnel-exit-node
     D->>B: Control over WSS or MASQUE
     D->>C: Data over the selected transport
     C->>B: Private HTTP/3 · attach data socket
@@ -196,9 +199,11 @@ cover their own protocols. The computer-use path was traced in code.
 <details>
 <summary>Local verification commands and fixture differences</summary>
 
-The diagram shows the 28 runtime and support crates in the 32-member
-workspace. It omits the test harness and the MCP, ACP and computer-use
-fixtures. The optional computer-use path links `tunnel-cua-device`.
+The diagram is a selected runtime and support view of the 33-member workspace.
+It omits the test harness and the MCP, ACP and computer-use fixtures. The
+direct HTTPS caller is documented in [the reusable-crate guide](reusable-crates.md)
+and does not join the device socket path. The optional computer-use path links
+`tunnel-cua-device`.
 
 ```sh
 cargo metadata --no-deps --locked --format-version 1

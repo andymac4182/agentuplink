@@ -1,0 +1,4 @@
+# Only the selected executable is a valid release-image input.
+*
+!bin/
+!bin/tunnel-exit-node

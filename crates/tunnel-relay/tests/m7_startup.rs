@@ -124,7 +124,7 @@ struct StartupFixture {
 impl StartupFixture {
     fn new() -> Self {
         let files = FixtureDirectory::new("agent-tunnel-m7-startup");
-        let ca_key = KeyPair::generate().expect("startup fixture CA key");
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("startup fixture CA key");
         let mut ca_params = CertificateParams::default();
         ca_params
             .distinguished_name
@@ -135,7 +135,8 @@ impl StartupFixture {
             .self_signed(&ca_key)
             .expect("startup fixture CA certificate");
 
-        let leaf_key = KeyPair::generate().expect("startup fixture leaf key");
+        let leaf_key =
+            KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("startup fixture leaf key");
         let mut leaf_params =
             CertificateParams::new(vec!["localhost".to_owned()]).expect("startup leaf params");
         leaf_params
@@ -149,8 +150,10 @@ impl StartupFixture {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
+        let issuer =
+            rcgen::Issuer::from_ca_cert_der(ca.der(), &ca_key).expect("startup fixture CA issuer");
         let leaf = leaf_params
-            .signed_by(&leaf_key, &ca, &ca_key)
+            .signed_by(&leaf_key, &issuer)
             .expect("startup fixture leaf certificate");
 
         let ca = files.write("startup-ca.pem", ca.pem().as_bytes());

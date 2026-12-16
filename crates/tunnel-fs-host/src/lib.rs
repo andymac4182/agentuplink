@@ -40,9 +40,9 @@
 //! The declaration is a **runtime refusal, not a build failure**: this crate
 //! compiles on Windows, where it consists of [`unsupported_host_reason`] alone,
 //! so discovery can answer `403` for a filesystem export on such a host, and
-//! `tunnel-client` refuses an fs export in its configuration there with the
+//! `tunnel-exit-node` refuses an fs export in its configuration there with the
 //! same words. (Until task row M6-C80 the rest of the workspace did **not**
-//! build on Windows: `tunnel-client` named the Unix-only provider types.)
+//! build on Windows: `tunnel-exit-node` named the Unix-only provider types.)
 //!
 //! The reason is that the anchoring primitive is only half of what Windows
 //! needs.  `NtCreateFile` with a `RootDirectory` handle and

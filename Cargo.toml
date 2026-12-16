@@ -5,8 +5,8 @@ members = [
     "crates/tunnel-acp-fixture",
     "crates/tunnel-authority",
     "crates/tunnel-authority-core",
+    "crates/tunnel-caller",
     "crates/tunnel-catalog",
-    "crates/tunnel-client",
     "crates/tunnel-cluster",
     "crates/tunnel-core",
     "crates/tunnel-cua",
@@ -15,6 +15,7 @@ members = [
     "crates/tunnel-cua-fixture",
     "crates/tunnel-deadman",
     "crates/tunnel-device-key",
+    "crates/tunnel-exit-node",
     "crates/tunnel-fs-core",
     "crates/tunnel-fs-host",
     "crates/tunnel-fs-ninep",
@@ -84,7 +85,7 @@ resolver = "3"
 # platform matrix enumerates, and what M6-01 must ship a passing bundle for.
 [workspace.metadata.release]
 # `x86_64-pc-windows-msvc` is a client-only, locked-checks target (task row
-# M1-04, owner decision 2026-09-25): its bundle ships `tunnel-client` and
+# M1-04, owner decision 2026-09-25): its bundle ships `tunnel-exit-node` and
 # `tunnel-deadman` only, and the M1 real-socket acceptance runs on the Unix
 # targets. The release tooling has no per-target role field, so this comment
 # and docs/operator.md carry that statement.
@@ -107,7 +108,7 @@ advertised-targets = [
 # Promoting it to `advertised-targets` remains the owner's decision (M6-C11).
 additional-targets = ["aarch64-unknown-linux-gnu"]
 # **Built, verified and attested by CI, never published or advertised**
-# (M6-C115).  A CI-only target is a client-only device half (`tunnel-client`
+# (M6-C115).  A CI-only target is a client-only device half (`tunnel-exit-node`
 # and `tunnel-deadman`) kept as a 7-day workflow artifact.  The category is
 # empty since E1-77 moved `aarch64-unknown-linux-gnu` to `additional-targets`,
 # and stays supported: `scripts/publish_release.py` publishes advertised plus
@@ -125,20 +126,25 @@ repository-visibility = "public"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 license = "MIT"
 publish = false
 
 [workspace.dependencies]
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.0"
 tunnel-core = { path = "crates/tunnel-core" }
 
-# h3-quinn 0.0.10 moves a pending Quinn receive stream into a reusable future
-# and then unwraps it from stop_sending/recv_id.  The local patch preserves the
-# upstream API while making idle-timeout cancellation stream-local and safe.
+# Share one cryptographic backend. The TLS listeners explicitly require
+# TLS 1.3. The managed Redis client can also negotiate TLS 1.2.
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "zeroize", "x509-parser"] }
+
+# A pending read must not defer cancellation until new bytes arrive.
 [patch.crates-io]
-# h3 0.0.8 exposes validated remote GOAWAY to the bounded peer driver.
+# h3 0.0.9 with our patch exposes validated remote GOAWAY to the bounded peer driver.
 h3 = { path = "vendor/h3" }
 h3-quinn = { path = "vendor/h3-quinn" }
 quinn-proto = { path = "vendor/quinn-proto" }

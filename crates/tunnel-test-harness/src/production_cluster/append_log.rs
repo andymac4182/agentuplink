@@ -76,7 +76,7 @@ impl<T> AppendLog<T> {
     pub(super) fn push_bounded(&self, bound: usize, value: T) -> Result<(), T> {
         match self
             .reserved
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |reserved| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |reserved| {
                 (reserved < bound).then_some(reserved + 1)
             }) {
             Ok(index) => {

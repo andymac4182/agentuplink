@@ -47,7 +47,7 @@ pub const RANDOM_TOKEN_BYTES: usize = 32;
 /// system's generator.  Resolved once: building a provider allocates its
 /// cipher-suite tables, and tokens are minted per message.
 static SYSTEM_RANDOM: std::sync::LazyLock<&'static dyn rustls::crypto::SecureRandom> =
-    std::sync::LazyLock::new(|| rustls::crypto::ring::default_provider().secure_random);
+    std::sync::LazyLock::new(|| rustls::crypto::aws_lc_rs::default_provider().secure_random);
 
 /// A fresh opaque token: [`RANDOM_TOKEN_BYTES`] bytes from the operating
 /// system's generator, as 43 characters of unpadded URL-safe base64.
@@ -321,12 +321,12 @@ mod tests {
     fn a_random_token_has_no_fixed_uuid_bits() {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
-        let uuid_shaped = |half: &[u8]| half[6] >> 4 == 4 && half[8] >> 6 == 0b10;
+        let uuid_shaped = |half: &[u8; 16]| half[6] >> 4 == 4 && half[8] >> 6 == 0b10;
         let all_uuid_shaped = (0..64).all(|_| {
             let bytes = URL_SAFE_NO_PAD
                 .decode(super::random_token())
                 .expect("the token decodes");
-            bytes.chunks_exact(16).all(uuid_shaped)
+            bytes.as_chunks::<16>().0.iter().all(uuid_shaped)
         });
         assert!(
             !all_uuid_shaped,

@@ -9,10 +9,10 @@ use crate::{
 };
 use std::{fs, net::SocketAddr, path::Path, time::Duration};
 use tokio::time::{Instant, sleep, timeout};
-use tunnel_client::{
+use tunnel_core::RotationConfig;
+use tunnel_exit_node::{
     ClientError, ConnectConfig, ConnectOptions, ConnectionHandle, ConnectionTransport as Transport,
 };
-use tunnel_core::RotationConfig;
 use uuid::Uuid;
 
 const WAIT: Duration = Duration::from_secs(25);
@@ -201,7 +201,7 @@ impl Setup<'_> {
                 .map_err(|e| HarnessError::InvalidInput(format!("MASQUE config failed: {e}")))?;
         }
         profile.config.rotation = self.rotation.clone();
-        let mut handle = tunnel_client::connect(ConnectOptions::new(profile.config.clone()))
+        let mut handle = tunnel_exit_node::connect(ConnectOptions::new(profile.config.clone()))
             .await
             .map_err(|e| {
                 HarnessError::Process(format!(
@@ -269,7 +269,7 @@ impl Setup<'_> {
                 // authenticated application-level refusal.
                 for device in &devices[1..] {
                     let options = ConnectOptions::new(device.profile.config.clone());
-                    match tunnel_client::connect(options).await {
+                    match tunnel_exit_node::connect(options).await {
                         Err(ClientError::OwnerBusy) => {}
                         Err(e) => {
                             return Err(HarnessError::Process(format!(

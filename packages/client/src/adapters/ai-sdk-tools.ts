@@ -8,7 +8,7 @@
  * endpoint, user and export are closed-over trusted context; the model cannot
  * choose them."
  *
- * `createFilesystemTools({ remote })` returns an `ai` 7.0.94 `ToolSet` to pass
+ * `createFilesystemTools({ remote })` returns an `ai` 7.1.7 `ToolSet` to pass
  * straight to `generateText({ tools })` or `streamText({ tools })`. Like every
  * adapter in this package it imports its framework **by type only**: each
  * tool's input schema is a Standard Schema v1 object written out here, with its

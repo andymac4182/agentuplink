@@ -91,11 +91,11 @@ pub const SUPERVISE_MODE: &str = "supervise";
 /// The binary's first argument that runs a real export supervisor which, on
 /// a trigger, requests its child's kill and then **returns from `main` at
 /// once**: `supervise-return <workspace> <wait|nowait> <multi|single>`.  That is the shape
-/// of `tunnel-client connect`'s orderly stop, whose session actor drops its
+/// of `tunnel-exit-node connect`'s orderly stop, whose session actor drops its
 /// handlers (requesting every child's kill) immediately before `main`
 /// returns and the runtime is torn down (task row M6-C29).  `wait` first
 /// waits, bounded, for the supervisor's `running` counter to reach zero.
-/// `multi` runs on the binary's multi-thread runtime, as `tunnel-client`
+/// `multi` runs on the binary's multi-thread runtime, as `tunnel-exit-node`
 /// does; `single` on a current-thread runtime of its own, where nothing can
 /// poll the supervisor task before teardown.
 pub const SUPERVISE_RETURN_MODE: &str = "supervise-return";

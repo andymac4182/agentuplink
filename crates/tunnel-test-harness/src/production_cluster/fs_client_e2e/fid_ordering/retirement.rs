@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 use tokio::{sync::watch, time::Instant};
-use tunnel_client::ConnectionStatus;
+use tunnel_exit_node::ConnectionStatus;
 
 use super::{Result, fail};
 

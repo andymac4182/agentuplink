@@ -105,7 +105,7 @@ pub(crate) async fn health_request(
         ))
         .map_err(|error| HarnessError::Http(format!("health root: {error}")))?;
     let client_config = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|error| HarnessError::Http(format!("health TLS: {error}")))?
@@ -216,7 +216,7 @@ pub(crate) async fn wait_for_exit(
 ) -> Result<ExitStatus> {
     let end = Instant::now() + deadline;
     loop {
-        if let Some(status) = process.try_wait()? {
+        if let Some(status) = process.try_wait_with_output().await? {
             return Ok(status);
         }
         if Instant::now() >= end {
@@ -483,6 +483,47 @@ pub(crate) fn parse_plaintext_upstream(redis_url: &str) -> Result<SocketAddr> {
     Ok(address)
 }
 
+/// Resolve a workspace binary from Cargo's profile directory, with the
+/// running test executable as a fallback anchor.  `env!` is intentional here
+/// because Rust 1.100 puts integration-test executables under
+/// `target/<profile>/build/<package>/<hash>/out`; their immediate parent is
+/// not the profile directory.
+pub(crate) fn built_binary_path(name: &str) -> Result<PathBuf> {
+    let mut anchors = Vec::new();
+    if let Some(parent) = Path::new(env!("CARGO_BIN_EXE_tunnel-test-harness")).parent() {
+        anchors.push(parent.to_path_buf());
+    }
+    if let Ok(executable) = env::current_exe()
+        && let Some(parent) = executable.parent()
+    {
+        anchors.push(parent.to_path_buf());
+    }
+
+    let mut names = vec![name.to_owned()];
+    if !name.ends_with(".exe") {
+        names.push(format!("{name}.exe"));
+    }
+    for anchor in anchors {
+        let mut directory = Some(anchor);
+        for _ in 0..=5 {
+            let Some(path) = directory else {
+                break;
+            };
+            for candidate_name in &names {
+                let candidate = path.join(candidate_name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+            directory = path.parent().map(Path::to_path_buf);
+        }
+    }
+
+    Err(HarnessError::Process(format!(
+        "built {name} binary was not found from Cargo's harness profile"
+    )))
+}
+
 pub(crate) fn relay_binary_path() -> Result<PathBuf> {
     if let Some(path) = env::var_os("TUNNEL_RELAY_BIN") {
         let path = PathBuf::from(path);
@@ -495,27 +536,7 @@ pub(crate) fn relay_binary_path() -> Result<PathBuf> {
         )));
     }
 
-    let mut candidates = Vec::new();
-    if let Ok(current) = env::current_exe()
-        && let Some(parent) = current.parent()
-    {
-        candidates.push(parent.join("tunnel-relay"));
-        candidates.push(parent.join("tunnel-relay.exe"));
-        if let Some(target_dir) = parent.parent() {
-            candidates.push(target_dir.join("tunnel-relay"));
-            candidates.push(target_dir.join("tunnel-relay.exe"));
-        }
-    }
-    candidates.push(PathBuf::from("target/debug/tunnel-relay"));
-    candidates.push(PathBuf::from("target/debug/tunnel-relay.exe"));
-    candidates
-        .into_iter()
-        .find(|path| path.is_file())
-        .ok_or_else(|| {
-            HarnessError::Process(
-                "built tunnel-relay binary is missing next to the test executable".into(),
-            )
-        })
+    built_binary_path("tunnel-relay")
 }
 
 pub(crate) struct RedisTlsProxy {

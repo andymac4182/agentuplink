@@ -2,7 +2,7 @@
 # M5 Lane B end-to-end demo: a consumer on the macOS host drives the synthetic
 # fixture app inside a disposable Tart guest THROUGH A LOCAL RELAY.
 #
-#   consumer (host, curl HTTP/2) -> tunnel-relay (host) -> tunnel-client
+#   consumer (host, curl HTTP/2) -> tunnel-relay (host) -> tunnel-exit-node
 #   (guest, --features cua, AGENT_TUNNEL_CUA_LANE_B=1) -> cua-computer-server
 #   0.3.46 (guest loopback) -> Xorg + fixture app (guest)
 #
@@ -22,10 +22,14 @@
 #   TEST_REDIS_URL     plaintext disposable Redis (a TLS terminator is put in
 #                      front of it; relay serve requires rediss://)
 #   GUEST_BIN_DIR      directory holding aarch64-unknown-linux-gnu
-#                      tunnel-client (built --features cua) and tunnel-deadman
+#                      tunnel-exit-node (built --features cua) and tunnel-deadman
 #   RELAY_BIN          host tunnel-relay (default: cargo build it)
 #   TART               tart binary (default: tart on PATH; pinned 2.38.0)
 #   KEEP_VM=1          do not delete the clone (for debugging only)
+#
+# Prerequisite: OpenSSL >= 3.5 with ML-DSA-65 support. The direct device
+# listener and exit-node certificate roots use ML-DSA-65. The host consumer and
+# Redis TLS fixtures use separate classical RSA certificates for curl/Python.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -51,12 +55,21 @@ DEMO_TEXT="agentuplink-demo"
 
 die() { echo "m5-cua-demo: $*" >&2; exit 1; }
 log() { echo "m5-cua-demo: $*" >&2; }
+require_mldsa65() {
+  probe="$1/.mldsa-65-probe"
+  if ! openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=agent-uplink ML-DSA capability probe" \
+    -keyout "${probe}-key.pem" -out "${probe}.csr" >/dev/null 2>&1; then
+    die "OpenSSL >= 3.5 with ML-DSA-65 support is required for direct device mTLS (found: $(openssl version 2>/dev/null || echo unknown))"
+  fi
+  rm -f "${probe}-key.pem" "${probe}.csr"
+}
+require_mldsa65 "${WORK}"
 
 : "${TEST_REDIS_URL:?TEST_REDIS_URL (a disposable plaintext Redis) is required}"
 REDIS_HOSTPORT="${TEST_REDIS_URL#redis://}"; REDIS_HOSTPORT="${REDIS_HOSTPORT%%/*}"
 REDIS_DB="${TEST_REDIS_URL##*/}"; [ -n "${REDIS_DB}" ] && [ "${REDIS_DB}" != "${TEST_REDIS_URL}" ] || REDIS_DB=0
-: "${GUEST_BIN_DIR:?GUEST_BIN_DIR must hold aarch64 tunnel-client (--features cua) and tunnel-deadman}"
-for bin in tunnel-client tunnel-deadman; do
+: "${GUEST_BIN_DIR:?GUEST_BIN_DIR must hold aarch64 tunnel-exit-node (--features cua) and tunnel-deadman}"
+for bin in tunnel-exit-node tunnel-deadman; do
   [ -x "${GUEST_BIN_DIR}/${bin}" ] || die "${GUEST_BIN_DIR}/${bin} is missing"
   file "${GUEST_BIN_DIR}/${bin}" | grep -q 'ELF 64-bit.*aarch64' || die "${bin} is not an aarch64 ELF"
 done
@@ -97,22 +110,40 @@ gexec cat /tmp/cua-fixture/state.json >"${OUT}/fixture-state-before.json"
 
 # ---- synthetic PKI and identity issuer (host, in WORK/secrets) -------------
 S="${WORK}/secrets"; mkdir -m 700 -p "${S}"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=m5-cua-demo synthetic server CA" \
+openssl req -x509 -newkey ML-DSA-65 -nodes -days 1 -subj "/CN=m5-cua-demo synthetic direct server CA" \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
   -keyout "${S}/server-ca-key.pem" -out "${S}/server-ca.pem" 2>/dev/null
-openssl req -newkey rsa:2048 -nodes -subj "/CN=m5-cua-demo synthetic relay" \
+openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=m5-cua-demo synthetic relay" \
   -keyout "${S}/relay-key.pem" -out "${S}/relay.csr" 2>/dev/null
 printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:%s,DNS:localhost,IP:127.0.0.1\n' \
   "${RELAY_HOST}" >"${S}/relay-ext.cnf"
 openssl x509 -req -in "${S}/relay.csr" -CA "${S}/server-ca.pem" -CAkey "${S}/server-ca-key.pem" \
   -CAcreateserial -days 1 -extfile "${S}/relay-ext.cnf" -out "${S}/relay-cert.pem" 2>/dev/null
 cat "${S}/relay-cert.pem" "${S}/server-ca.pem" >"${S}/relay-chain.pem"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=m5-cua-demo synthetic device CA" \
+openssl req -x509 -newkey ML-DSA-65 -nodes -days 1 -subj "/CN=m5-cua-demo synthetic device CA" \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
   -keyout "${S}/device-ca-key.pem" -out "${S}/device-ca.pem" 2>/dev/null
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=m5-cua-demo synthetic consumer CA" \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+  -keyout "${S}/consumer-ca-key.pem" -out "${S}/consumer-ca.pem" 2>/dev/null
+openssl req -new -newkey rsa:2048 -nodes -subj "/CN=m5-cua-demo synthetic consumer" \
+  -keyout "${S}/consumer-key.pem" -out "${S}/consumer.csr" 2>/dev/null
+openssl x509 -req -in "${S}/consumer.csr" -CA "${S}/consumer-ca.pem" -CAkey "${S}/consumer-ca-key.pem" \
+  -CAcreateserial -days 1 -extfile "${S}/relay-ext.cnf" -out "${S}/consumer-cert.pem" 2>/dev/null
+cat "${S}/consumer-cert.pem" "${S}/consumer-ca.pem" >"${S}/consumer-chain.pem"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=m5-cua-demo synthetic Redis CA" \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+  -keyout "${S}/redis-ca-key.pem" -out "${S}/redis-ca.pem" 2>/dev/null
+openssl req -new -newkey rsa:2048 -nodes -subj "/CN=m5-cua-demo synthetic Redis" \
+  -keyout "${S}/redis-key.pem" -out "${S}/redis.csr" 2>/dev/null
+openssl x509 -req -in "${S}/redis.csr" -CA "${S}/redis-ca.pem" -CAkey "${S}/redis-ca-key.pem" \
+  -CAcreateserial -days 1 -extfile "${S}/relay-ext.cnf" -out "${S}/redis-cert.pem" 2>/dev/null
+cat "${S}/redis-cert.pem" "${S}/redis-ca.pem" >"${S}/redis-chain.pem"
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${S}/issuer-key.pem" 2>/dev/null
 python3 "${TOOLS}" jwks "${S}/issuer-key.pem" "${S}/jwks.json"
 
 # ---- Redis TLS terminator ----------------------------------------------------
-python3 "${TOOLS}" tls-forward "${S}/relay-chain.pem" "${S}/relay-key.pem" "${REDIS_HOSTPORT}" "${S}/redis-tls.port" &
+python3 "${TOOLS}" tls-forward "${S}/redis-chain.pem" "${S}/redis-key.pem" "${REDIS_HOSTPORT}" "${S}/redis-tls.port" &
 CLEANUP+=("kill $! 2>/dev/null")
 for _ in $(seq 1 50); do [ -s "${S}/redis-tls.port" ] && break; sleep 0.1; done
 REDIS_TLS_PORT="$(cat "${S}/redis-tls.port")"
@@ -135,21 +166,21 @@ values = {
     "device_tls_cert_chain": '"${S}/relay-chain.pem"',
     "device_tls_private_key": '"${S}/relay-key.pem"',
     "device_tls_client_ca": '"${S}/device-ca.pem"',
-    "consumer_tls_cert_chain": '"${S}/relay-chain.pem"',
-    "consumer_tls_private_key": '"${S}/relay-key.pem"',
+    "consumer_tls_cert_chain": '"${S}/consumer-chain.pem"',
+    "consumer_tls_private_key": '"${S}/consumer-key.pem"',
     "node_id": '"relay-m5-cua-demo"',
     "deployment_incarnation": '"${NAMESPACE}"',
 }
 for key, value in values.items():
     text, count = re.subn(rf"(?m)^{key} = .*$", f"{key} = {value}", text)
     assert count == 1, key
-text = 'redis_tls_root_ca_path = "${S}/server-ca.pem"\n' + text + '\n[http_forward]\nprofiles = ["computer-v1"]\n'
+text = 'redis_tls_root_ca_path = "${S}/redis-ca.pem"\n' + text + '\n[http_forward]\nprofiles = ["computer-v1"]\n'
 open(sys.argv[2], "w").write(text)
 EOF
 
 # ---- the device (guest): binaries, relay name, key, CSR ---------------------
 log "installing the device binaries and the backend wrapper in the guest"
-COPYFILE_DISABLE=1 tar -C "${GUEST_BIN_DIR}" -cf - tunnel-client tunnel-deadman \
+COPYFILE_DISABLE=1 tar -C "${GUEST_BIN_DIR}" -cf - tunnel-exit-node tunnel-deadman \
   | gexec_in sudo bash -c 'mkdir -p /opt/agentuplink/bin && tar -C /opt/agentuplink/bin -xf - && chmod 0755 /opt/agentuplink/bin/*'
 gexec_in sudo install -m 0755 /dev/stdin /opt/cua-fixture/cua-backend-supervised.sh <"${ROOT}/tests/cua-fixture/cua-backend-supervised.sh"
 # The relay's name, pinned in the disposable clone only.
@@ -194,7 +225,7 @@ env = { PATH = "/usr/local/bin:/usr/bin:/bin", HOME = "/home/cua" }
 startup_seconds = 90'''
 sys.stdout.write(text[:start] + export + text[end:])
 EOF
-gexec sudo -u cua /opt/agentuplink/bin/tunnel-client credentials create --config "${GD}/client.toml" --csr-out device.csr >&2
+gexec sudo -u cua /opt/agentuplink/bin/tunnel-exit-node credentials create --config "${GD}/client.toml" --csr-out device.csr >&2
 gexec sudo -u cua cat "${GD}/device.csr" >"${S}/device.csr"
 
 # ---- the issuer's step (host): sign the device CSR ---------------------------
@@ -202,7 +233,7 @@ printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=c
 openssl x509 -req -in "${S}/device.csr" -CA "${S}/device-ca.pem" -CAkey "${S}/device-ca-key.pem" \
   -CAcreateserial -days 1 -extfile "${S}/device-ext.cnf" -out "${S}/device-cert.pem" 2>/dev/null
 gexec_in sudo -u cua tee "${GD}/device-cert.pem" >/dev/null <"${S}/device-cert.pem"
-gexec sudo -u cua /opt/agentuplink/bin/tunnel-client credentials import --config "${GD}/client.toml" \
+gexec sudo -u cua /opt/agentuplink/bin/tunnel-exit-node credentials import --config "${GD}/client.toml" \
   --certificate device-cert.pem --server-ca "${GD}/server-ca.pem" >&2
 
 # ---- the operator's steps (host): provision and serve --------------------------
@@ -241,8 +272,8 @@ log "guest 127.0.0.1:${GUEST_PORT} forwards to the relay's device listener over 
 
 # ---- connect the device (guest), opted in to Lane B ----------------------------
 gexec sudo -u cua env AGENT_TUNNEL_CUA_LANE_B=1 TUNNEL_DEADMAN_BIN=/opt/agentuplink/bin/tunnel-deadman \
-  setsid bash -c "/opt/agentuplink/bin/tunnel-client connect --config ${GD}/client.toml --json >${GD}/connect.log 2>&1 </dev/null &"
-CLEANUP+=("${TART} exec ${VM} sudo pkill -u cua -f 'tunnel-client connect' 2>/dev/null")
+  setsid bash -c "/opt/agentuplink/bin/tunnel-exit-node connect --config ${GD}/client.toml --json >${GD}/connect.log 2>&1 </dev/null &"
+CLEANUP+=("${TART} exec ${VM} sudo pkill -u cua -f 'tunnel-exit-node connect' 2>/dev/null")
 for _ in $(seq 1 100); do
   gexec sudo -u cua grep -q '"ready"' "${GD}/connect.log" 2>/dev/null && break
   sleep 0.3
@@ -256,7 +287,7 @@ chmod 600 "${S}/token"
 gexec cat /tmp/cua-fixture/state.json >"${S}/state.json"
 set +e
 python3 "${TOOLS}" consumer --consumer-port "${CONSUMER_PORT}" --device "${DEVICE}" --service "${SERVICE}" \
-  --ca "${S}/server-ca.pem" --token-file "${S}/token" --state "${S}/state.json" --out "${OUT}" --text "${DEMO_TEXT}"
+  --ca "${S}/consumer-ca.pem" --token-file "${S}/token" --state "${S}/state.json" --out "${OUT}" --text "${DEMO_TEXT}"
 consumer_exit=$?
 set -e
 sleep 1
@@ -272,7 +303,7 @@ grep -v 'token\|Bearer' "${WORK}/relay.log" >"${OUT}/relay.log" || true
 # held input lands on the fixture VM, which is deleted afterwards.
 if [ "${M5_CUA_RESIDUE_PROBE:-1}" = 1 ]; then
   log "M5-C09a residue probe (guest-local, native backend)"
-  gexec sudo pkill -u cua -f 'tunnel-client connect' 2>/dev/null || true
+  gexec sudo pkill -u cua -f 'tunnel-exit-node connect' 2>/dev/null || true
   sleep 2
   gexec sudo pkill -u cua -f cua-computer-server 2>/dev/null || true
   RPORT=8123

@@ -7,9 +7,9 @@
 # consumer reaching it through the relay -- never around it:
 #
 #   packages/client (node) --HTTPS+WSS, bearer token--> tunnel-relay serve
-#       --mTLS WebSocket--> tunnel-client connect --> the exported directory
+#       --mTLS WebSocket--> tunnel-exit-node connect --> the exported directory
 #
-# 1. Builds tunnel-relay and tunnel-client (or uses DEMO_BIN_DIR).
+# 1. Builds tunnel-relay and tunnel-exit-node (or uses DEMO_BIN_DIR).
 # 2. Generates every key and certificate it needs in a temporary directory
 #    outside the repository: a relay listener CA and leaf, a device CA, an
 #    identity-issuer key and its JWKS.
@@ -35,8 +35,10 @@
 # DEMO_NEGATIVE_CONTROL=1 changes a host file after the consumer read it, and
 # DEMO_NEGATIVE_CONTROL=revoke skips the revocation; each must end FAILED.
 #
-# Needs: cargo, node >= 24, npm, openssl, python3, curl, and docker (unless
-# DEMO_REDIS_URL is given). Synthetic data only.
+# Needs: cargo, node >= 24, npm, OpenSSL >= 3.5 with ML-DSA-65 support,
+# python3, curl, and docker (unless DEMO_REDIS_URL is given). Synthetic data
+# only. Direct device mTLS uses ML-DSA-65. The consumer and Redis fixtures use
+# separate classical RSA certificates because Node, curl and Python need them.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -47,6 +49,14 @@ ok() { echo "ok $*"; }
 fail() { echo "FAILED $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || fail "prerequisite: '$1' is not on PATH"; }
 for tool in node npm openssl python3 curl; do need "$tool"; done
+require_mldsa65() {
+  probe="$1/.mldsa-65-probe"
+  if ! openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=agent-uplink ML-DSA capability probe" \
+    -keyout "${probe}-key.pem" -out "${probe}.csr" >/dev/null 2>&1; then
+    fail "OpenSSL >= 3.5 with ML-DSA-65 support is required for direct device mTLS (found: $(openssl version 2>/dev/null || echo unknown))"
+  fi
+  rm -f "${probe}-key.pem" "${probe}.csr"
+}
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 b64url() { base64 | tr -d '\n=' | tr '+/' '-_'; }
 uuid() { python3 -c 'import uuid; print(uuid.uuid4())'; }
@@ -54,6 +64,7 @@ uuid() { python3 -c 'import uuid; print(uuid.uuid4())'; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/fs-demo.XXXXXX")
 work=$(cd "$work" && pwd -P)
 case "$work/" in "$repo"/*) fail "refusing: work directory $work is inside the repository" ;; esac
+require_mldsa65 "$work"
 relay_pid=""
 client_pid=""
 redis_container=""
@@ -114,13 +125,13 @@ echo "== binaries"
 if [ -n "${DEMO_BIN_DIR:-}" ]; then
   bin=$DEMO_BIN_DIR
 else
-  echo "building tunnel-relay and tunnel-client (cargo build --locked)"
-  (cd "$repo" && cargo build --locked -q -p tunnel-relay -p tunnel-client --bins)
+  echo "building tunnel-relay and tunnel-exit-node (cargo build --locked)"
+  (cd "$repo" && cargo build --locked -q -p tunnel-relay -p tunnel-exit-node --bins)
   bin=${CARGO_TARGET_DIR:-$repo/target}/debug
 fi
 relay=$bin/tunnel-relay
-client=$bin/tunnel-client
-[ -x "$relay" ] && [ -x "$client" ] || fail "no tunnel-relay/tunnel-client in $bin"
+client=$bin/tunnel-exit-node
+[ -x "$relay" ] && [ -x "$client" ] || fail "no tunnel-relay/tunnel-exit-node in $bin"
 ok "binaries: $relay, $client"
 if [ ! -d "$repo/packages/client/node_modules/just-bash" ] || [ ! -d "$repo/packages/client/node_modules/@mastra/core" ]; then
   echo "installing the client's pinned dev dependencies (npm ci)"
@@ -131,12 +142,28 @@ ok "packages/client dependencies present (just-bash, @mastra/core)"
 echo "== keys and certificates (generated now, in $work/pki)"
 pki=$work/pki
 mkdir -m 700 "$pki"
-ca() { # NAME CN
+ml_dsa_ca() { # NAME CN
+  openssl req -x509 -newkey ML-DSA-65 -nodes -days 2 -subj "/CN=$2" \
+    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+    -keyout "$pki/$1-key.pem" -out "$pki/$1.pem" 2>/dev/null \
+    || fail "could not generate ML-DSA-65 CA $1"
+}
+rsa_ca() { # NAME CN
   openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$2" \
     -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
     -keyout "$pki/$1-key.pem" -out "$pki/$1.pem" 2>/dev/null
 }
-server_cert() { # NAME CA
+ml_dsa_server_cert() { # NAME CA
+  openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=$1" \
+    -keyout "$pki/$1-key.pem" -out "$pki/$1.csr" 2>/dev/null \
+    || fail "could not generate ML-DSA-65 server key $1"
+  printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n' > "$pki/$1.ext"
+  openssl x509 -req -in "$pki/$1.csr" -CA "$pki/$2.pem" -CAkey "$pki/$2-key.pem" \
+    -CAcreateserial -days 1 -extfile "$pki/$1.ext" -out "$pki/$1-leaf.pem" 2>/dev/null \
+    || fail "could not sign ML-DSA-65 server certificate $1"
+  cat "$pki/$1-leaf.pem" "$pki/$2.pem" > "$pki/$1.pem"
+}
+rsa_server_cert() { # NAME CA
   openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$1" \
     -keyout "$pki/$1-key.pem" -out "$pki/$1.csr" 2>/dev/null
   printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n' > "$pki/$1.ext"
@@ -144,15 +171,19 @@ server_cert() { # NAME CA
     -CAcreateserial -days 1 -extfile "$pki/$1.ext" -out "$pki/$1-leaf.pem" 2>/dev/null
   cat "$pki/$1-leaf.pem" "$pki/$2.pem" > "$pki/$1.pem"
 }
-ca relay-ca "Synthetic relay CA $nonce"
-ca device-ca "Synthetic device CA $nonce"
-server_cert relay relay-ca
+ml_dsa_ca relay-ca "Synthetic direct device listener CA $nonce"
+ml_dsa_ca device-ca "Synthetic exit-node CA $nonce"
+rsa_ca consumer-ca "Synthetic consumer CA $nonce"
+rsa_ca redis-ca "Synthetic Redis CA $nonce"
+ml_dsa_server_cert relay relay-ca
+rsa_server_cert consumer consumer-ca
+rsa_server_cert redis redis-ca
 issuer="https://issuer.fs-demo.invalid/"
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$pki/oidc-key.pem" 2>/dev/null
 modulus=$(openssl rsa -noout -modulus -in "$pki/oidc-key.pem" | sed 's/^Modulus=//')
 n=$(printf '%s' "$modulus" | python3 -c 'import sys, binascii; sys.stdout.buffer.write(binascii.unhexlify(sys.stdin.read().strip()))' | b64url)
 printf '{"keys":[{"kid":"fs-demo-issuer","kty":"RSA","alg":"RS256","n":"%s","e":"AQAB"}]}' "$n" > "$pki/oidc-jwks.json"
-ok "relay CA and listener certificate (127.0.0.1, localhost), device CA, issuer key and JWKS"
+ok "ML-DSA-65 direct listener/device roots, classical consumer/Redis fixtures, issuer key and JWKS"
 
 echo "== Redis (TLS only)"
 if [ -n "${DEMO_PLAINTEXT_REDIS:-}" ]; then
@@ -190,12 +221,12 @@ async def main():
         await server.serve_forever()
 asyncio.run(main())
 PY
-  python3 "$work/redis-tls.py" "$pki/relay.pem" "$pki/relay-key.pem" "$redis_port" "$DEMO_PLAINTEXT_REDIS" > "$work/redis-tls.log" 2>&1 &
+  python3 "$work/redis-tls.py" "$pki/redis.pem" "$pki/redis-key.pem" "$redis_port" "$DEMO_PLAINTEXT_REDIS" > "$work/redis-tls.log" 2>&1 &
   redis_tls_pid=$!
   for _ in $(seq 1 50); do grep -q ready "$work/redis-tls.log" 2>/dev/null && break; sleep 0.1; done
   grep -q ready "$work/redis-tls.log" || { cat "$work/redis-tls.log"; fail "the Redis TLS terminator did not start"; }
   redis_url="rediss://localhost:$redis_port/0"
-  redis_ca=$pki/relay-ca.pem
+  redis_ca=$pki/redis-ca.pem
   ok "TLS terminator on 127.0.0.1:$redis_port in front of the plaintext Redis at $DEMO_PLAINTEXT_REDIS"
 elif [ -n "${DEMO_REDIS_URL:-}" ]; then
   redis_url=$DEMO_REDIS_URL
@@ -206,8 +237,8 @@ else
   redis_port=$(free_port)
   redis_container="fs-demo-redis-$$"
   mkdir "$pki/redis"
-  cp "$pki/relay.pem" "$pki/redis/chain.pem"
-  cp "$pki/relay-key.pem" "$pki/redis/key.pem"
+  cp "$pki/redis.pem" "$pki/redis/chain.pem"
+  cp "$pki/redis-key.pem" "$pki/redis/key.pem"
   # Synthetic, run-scoped key: readable by the image's redis user.
   chmod 644 "$pki/redis/chain.pem" "$pki/redis/key.pem"
   docker create --name "$redis_container" -p "127.0.0.1:$redis_port:6379" \
@@ -223,7 +254,7 @@ else
   docker logs "$redis_container" 2>&1 | grep -q "Ready to accept connections tls" \
     || { docker logs "$redis_container"; fail "Redis did not start"; }
   redis_url="rediss://localhost:$redis_port/0"
-  redis_ca=$pki/relay-ca.pem
+  redis_ca=$pki/redis-ca.pem
   ok "disposable Redis container $redis_container, TLS only, on 127.0.0.1:$redis_port"
 fi
 
@@ -254,7 +285,7 @@ ln -s ../outside.txt "$export_root/escape-link"
 files=$(cd "$export_root" && find . -type f | sed 's#^\.##' | LC_ALL=C sort)
 ok "export root with $(echo "$files" | wc -l | tr -d ' ') files, 4 directories and one escaping symlink"
 
-echo "== device enrolment (tunnel-client credentials create / import)"
+echo "== device enrolment (tunnel-exit-node credentials create / import)"
 tenant=$(uuid); user=$(uuid); device=$(uuid); service=$(uuid)
 case "$(uname -s)" in Darwin) case_sensitivity="insensitive-preserving" ;; *) case_sensitivity="sensitive" ;; esac
 cat > "$work/device/client.toml" <<EOF
@@ -309,8 +340,8 @@ redis_namespace = "$namespace"
 device_tls_cert_chain = "$pki/relay.pem"
 device_tls_private_key = "$pki/relay-key.pem"
 device_tls_client_ca = "$pki/device-ca.pem"
-consumer_tls_cert_chain = "$pki/relay.pem"
-consumer_tls_private_key = "$pki/relay-key.pem"
+consumer_tls_cert_chain = "$pki/consumer.pem"
+consumer_tls_private_key = "$pki/consumer-key.pem"
 node_id = "relay-fs-demo"
 boot_id = "boot-$nonce"
 deployment_incarnation = "$namespace"
@@ -357,7 +388,7 @@ echo "== serve and connect"
 RUST_LOG=warn "$relay" serve --config "$work/relay.toml" > "$work/relay.log" 2>&1 &
 relay_pid=$!
 for _ in $(seq 1 100); do
-  [ "$(curl -sS --max-time 2 --cacert "$pki/relay-ca.pem" "https://127.0.0.1:$consumer_port/readyz" 2>/dev/null || true)" = '{"status":"ready"}' ] && break
+  [ "$(curl -sS --max-time 2 --cacert "$pki/consumer-ca.pem" "https://127.0.0.1:$consumer_port/readyz" 2>/dev/null || true)" = '{"status":"ready"}' ] && break
   kill -0 "$relay_pid" 2>/dev/null || { cat "$work/relay.log"; fail "relay exited before it was ready"; }
   sleep 0.2
 done
@@ -378,13 +409,13 @@ mint_token fs-demo-stranger fs:connect > "$work/stranger.token"
 umask 022
 endpoint="https://127.0.0.1:$consumer_port/v1/devices/$device/services/$service/fs"
 descriptor() { # TOKEN_FILE -> HTTP status; body in $work/descriptor.json
-  curl -sS --max-time 5 --cacert "$pki/relay-ca.pem" -o "$work/descriptor.json" -w '%{http_code}' \
+  curl -sS --max-time 5 --cacert "$pki/consumer-ca.pem" -o "$work/descriptor.json" -w '%{http_code}' \
     -H "Authorization: Bearer $(cat "$1")" "$endpoint" 2>/dev/null || true
 }
 online=""
 status=""
 for _ in $(seq 1 80); do
-  kill -0 "$client_pid" 2>/dev/null || { cat "$work/device.log"; fail "tunnel-client exited"; }
+  kill -0 "$client_pid" 2>/dev/null || { cat "$work/device.log"; fail "tunnel-exit-node exited"; }
   status=$(descriptor "$work/consumer.token")
   if [ "$status" = 200 ] && tr -d ' \n' < "$work/descriptor.json" | grep -q '"availability":"online"'; then
     online=yes
@@ -402,7 +433,7 @@ ok "an unprovisioned subject is refused: HTTP $stranger"
 echo "== consumer: packages/client/demo/filesystem-demo.ts"
 signals=$work/signals
 mkdir "$signals"
-env -u NODE_TLS_REJECT_UNAUTHORIZED NODE_EXTRA_CA_CERTS="$pki/relay-ca.pem" \
+env -u NODE_TLS_REJECT_UNAUTHORIZED NODE_EXTRA_CA_CERTS="$pki/consumer-ca.pem" \
   DEMO_ENDPOINT="$endpoint" DEMO_TOKEN_FILE="$work/consumer.token" DEMO_SIGNAL_DIR="$signals" \
   node "$repo/packages/client/demo/filesystem-demo.ts" > "$work/consumer.out" 2> "$work/consumer.err" &
 consumer_pid=$!

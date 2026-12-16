@@ -89,7 +89,7 @@ fn oidc() -> Arc<OidcVerifier> {
 /// A device authority, one device certificate, and the key-proof
 /// configuration that trusts the authority.
 fn device_and_proof_config() -> (Device, DeviceKeyProofConfig) {
-    let authority_key = KeyPair::generate().expect("authority key");
+    let authority_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("authority key");
     let mut params = CertificateParams::default();
     params
         .distinguished_name
@@ -101,7 +101,7 @@ fn device_and_proof_config() -> (Device, DeviceKeyProofConfig) {
         .expect("authority certificate");
 
     let device_id = Uuid::new_v4();
-    let key = KeyPair::generate().expect("device key");
+    let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("device key");
     let mut params = CertificateParams::default();
     params
         .distinguished_name
@@ -112,9 +112,9 @@ fn device_and_proof_config() -> (Device, DeviceKeyProofConfig) {
             .expect("role URI"),
     ));
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    let certificate = params
-        .signed_by(&key, &authority, &authority_key)
-        .expect("device certificate");
+    let issuer =
+        rcgen::Issuer::from_ca_cert_der(authority.der(), &authority_key).expect("authority issuer");
+    let certificate = params.signed_by(&key, &issuer).expect("device certificate");
     let config = DeviceKeyProofConfig::new(authority.pem().as_bytes(), [HOSTNAME])
         .expect("key proof configuration");
     (

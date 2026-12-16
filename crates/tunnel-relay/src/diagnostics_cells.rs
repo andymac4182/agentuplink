@@ -107,7 +107,7 @@ const BLOCK_WORDS: usize = 7;
 
 /// Add one to a counter without wrapping and return the new value.
 pub(crate) fn bump(counter: &AtomicU64) -> u64 {
-    match counter.fetch_update(ORD, ORD, |value| value.checked_add(1)) {
+    match counter.try_update(ORD, ORD, |value| value.checked_add(1)) {
         Ok(previous) => previous + 1,
         Err(_) => u64::MAX,
     }
@@ -235,7 +235,7 @@ impl<B: Default> Pool<B> {
         }
         let index = self
             .allocated
-            .fetch_update(ORD, ORD, |count| (count < self.limit).then_some(count + 1))
+            .try_update(ORD, ORD, |count| (count < self.limit).then_some(count + 1))
             .ok()?;
         let (chunk, offset) = locate(index);
         let slot = self.chunks.get(chunk)?;

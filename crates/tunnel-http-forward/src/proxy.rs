@@ -19,10 +19,37 @@ pub const DEFAULT_RESPONSE_BYTES: u64 = 16 << 20;
 /// Relay-consumed service identifier; never admitted as a forwarded header.
 pub const SERVICE_ID: &str = "x-service-id";
 /// Relay-consumed device identifier; never admitted as a forwarded header.
-pub const CLIENT_ID: &str = "x-client-id";
+pub const EXIT_NODE_ID: &str = "x-exit-node-id";
 /// Relay-consumed active-active client-group identifier; never admitted as a
 /// forwarded header.
-pub const CLIENT_GROUP_ID: &str = "x-client-group-id";
+pub const EXIT_NODE_GROUP_ID: &str = "x-exit-node-group-id";
+
+/// A separate application credential. Only an opted-in device may translate
+/// it into Authorization. Never include this field in `REQUEST_HEADERS`.
+pub const WORKLOAD_AUTHORIZATION: &str = "x-authorization";
+
+/// Permit one scheme and a single token68 credential. Do not interpret
+/// the token here. The destination is responsible for authenticating it.
+pub fn valid_workload_authorization(value: &str) -> bool {
+    if value.len() > crate::MAX_HEADER_VALUE_LEN {
+        return false;
+    }
+    let Some((scheme, credential)) = value.split_once(' ') else {
+        return false;
+    };
+    let token = credential.trim_end_matches('=');
+    scheme
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+        && !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+}
 
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -79,6 +106,15 @@ pub fn policies(
     allow_headers(&mut response.headers, RESPONSE_HEADERS)?;
 
     Ok(Profile { request, response })
+}
+
+/// Opt a specific service into the singleton application credential.
+/// Call on both the owner and the device after checking local policy.
+///
+/// # Errors
+/// Fails on a conflicting or duplicate header rule.
+pub fn allow_workload_authorization(request: &mut RequestPolicy) -> Result<(), &'static str> {
+    allow_headers(&mut request.headers, &[WORKLOAD_AUTHORIZATION])
 }
 
 fn allow_headers(policy: &mut HeaderPolicy, names: &[&str]) -> Result<(), &'static str> {
@@ -199,6 +235,8 @@ mod tests {
         for query in [
             "token=secret",
             "ACCESS_TOKEN=secret",
+            "X-Authorization=secret",
+            "x%5Fauthorization=secret",
             "api_key=secret",
             "%74oken=x",
         ] {
@@ -244,8 +282,8 @@ mod tests {
         );
         for name in [
             SERVICE_ID,
-            CLIENT_ID,
-            CLIENT_GROUP_ID,
+            EXIT_NODE_ID,
+            EXIT_NODE_GROUP_ID,
             "x-destination-host",
             "x-destination-scheme",
         ] {
@@ -275,6 +313,60 @@ mod tests {
         assert!(response(&profile, &response_headers).is_ok());
         assert!(response(&profile, &[("location", "https://evil.example")]).is_err());
         assert!(response(&profile, &[("content-type", "a"), ("content-type", "b")]).is_err());
+    }
+
+    #[test]
+    fn workload_credential_is_a_singleton_and_never_a_copy_through_header() {
+        let mut profile = policies(DEFAULT_REQUEST_BYTES, DEFAULT_RESPONSE_BYTES).unwrap();
+        assert!(!profile.request.headers.allows(WORKLOAD_AUTHORIZATION));
+        allow_workload_authorization(&mut profile.request).unwrap();
+        let send = |headers: &[(&str, &str)]| {
+            request(&profile, Method::Get, "/", "", headers, HttpVersion::Http11)
+        };
+        let field = (WORKLOAD_AUTHORIZATION, "Bearer test.workload.value");
+        let head = send(&[field]).unwrap();
+        assert!(!format!("{head:?}").contains("test.workload.value"));
+        assert!(!REQUEST_HEADERS.contains(&WORKLOAD_AUTHORIZATION));
+        assert!(send(&[field, field]).is_err());
+        assert!(send(&[(WORKLOAD_AUTHORIZATION, "bad")]).is_err());
+        assert!(send(&[("authorization", field.1)]).is_err());
+        assert!(send(&[("x-authentication", field.1)]).is_err());
+        assert!(response(&profile, &[field]).is_err());
+        assert!(response(&profile, &[("authorization", field.1)]).is_err());
+    }
+
+    #[test]
+    fn accepts_exactly_one_token_credential() {
+        for good in [
+            "Bearer synthetic.test.jwt",
+            "Basic dGVzdA==",
+            "Demo-2 A/+-~_.=",
+        ] {
+            assert!(valid_workload_authorization(good));
+        }
+        for bad in [
+            "",
+            "a",
+            "a ",
+            " Bearer token",
+            "Bearer  token",
+            "Bearer a b",
+            "Bearer a, Bearer b",
+            "Bearer a,b",
+            "Basic ==",
+            "Basic a=b",
+            "Bearer a\r\n",
+            "Bearer a\t",
+            "Bearer hé",
+            "1 a",
+            "Bearer: a",
+            "Bearer\tfoo",
+        ] {
+            assert!(!valid_workload_authorization(bad));
+        }
+        let longest = format!("Bearer {}", "a".repeat(crate::MAX_HEADER_VALUE_LEN - 7));
+        assert!(valid_workload_authorization(&longest));
+        assert!(!valid_workload_authorization(&(longest + "b")));
     }
 
     #[test]

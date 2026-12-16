@@ -90,7 +90,7 @@ fn output_text(output: &Output) -> String {
 /// device URI SAN so a failure in the negative cases is attributable to trust
 /// or purpose, rather than an unrelated identity mismatch.
 fn write_device_certificates(work: &Path, device: Uuid) -> PathBuf {
-    let ca_key = KeyPair::generate().expect("device CA key");
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("device CA key");
     let mut ca_params = CertificateParams::default();
     ca_params
         .distinguished_name
@@ -101,7 +101,7 @@ fn write_device_certificates(work: &Path, device: Uuid) -> PathBuf {
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let ca = ca_params.self_signed(&ca_key).expect("trusted device CA");
 
-    let other_ca_key = KeyPair::generate().expect("untrusted CA key");
+    let other_ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("untrusted CA key");
     let mut other_ca_params = CertificateParams::default();
     other_ca_params
         .distinguished_name
@@ -118,7 +118,7 @@ fn write_device_certificates(work: &Path, device: Uuid) -> PathBuf {
                 issuer_key: &KeyPair,
                 purpose: ExtendedKeyUsagePurpose,
                 label: &str| {
-        let key = KeyPair::generate().expect("device leaf key");
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("device leaf key");
         let mut params = CertificateParams::default();
         params
             .distinguished_name
@@ -132,8 +132,10 @@ fn write_device_certificates(work: &Path, device: Uuid) -> PathBuf {
         ));
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![purpose];
+        let issuer = rcgen::Issuer::from_ca_cert_der(issuer.der(), issuer_key)
+            .unwrap_or_else(|error| panic!("parse {label} issuer certificate: {error}"));
         params
-            .signed_by(&key, issuer, issuer_key)
+            .signed_by(&key, &issuer)
             .unwrap_or_else(|error| panic!("sign {label} device certificate: {error}"))
             .pem()
     };

@@ -107,7 +107,7 @@ const REQUEST_HEADERS: HeaderRules = &[
 /// The RFD returns a new session's identifier in the `session/new`
 /// **response body**, and names only `Acp-Connection-Id` on responses, so
 /// this allowlist follows the RFD. The pinned server does **not** agree:
-/// `agent-client-protocol-http` 2.1.0 `http_server.rs:410-413` (`handle_get`)
+/// `agent-client-protocol-http` 5.9.0 `http_server.rs` (`handle_get`)
 /// inserts `HEADER_SESSION_ID` on every session-scoped SSE response it
 /// serves. An earlier draft of this comment asserted the opposite as fact,
 /// and review caught it against the published source.
@@ -324,7 +324,7 @@ pub const RFD_PERMISSION_SHORTHAND: &str = "request_permission";
 pub fn resolve_rfd_shorthand(name: &str) -> Option<&'static str> {
     if name == RFD_PERMISSION_SHORTHAND {
         return Some(
-            agent_client_protocol::schema::v1::CLIENT_METHOD_NAMES.session_request_permission,
+            agent_client_protocol::v1::schema::CLIENT_METHOD_NAMES.session_request_permission,
         );
     }
     None
@@ -337,7 +337,7 @@ pub fn resolve_rfd_shorthand(name: &str) -> Option<&'static str> {
 /// `$/`-style wildcard, so an unrecognised extension method fails validation
 /// rather than being forwarded to a child as if it were supported.
 pub mod methods {
-    use agent_client_protocol::schema::v1::{AGENT_METHOD_NAMES, CLIENT_METHOD_NAMES};
+    use agent_client_protocol::v1::schema::{AGENT_METHOD_NAMES, CLIENT_METHOD_NAMES};
 
     /// Client→agent methods and notifications the host may POST.
     ///

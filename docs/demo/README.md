@@ -10,7 +10,7 @@ re-run the same way before the demo; task rows M6-C127, M6-C128 and M6-C130
 stay open until then.
 
 One command brings up a complete **local** demo on this Mac: a real
-`tunnel-relay`, a real `tunnel-client` device and a throwaway Redis, wired
+`tunnel-relay`, a real `tunnel-exit-node` device and a throwaway Redis, wired
 with synthetic credentials. Every call in the demo goes consumer → relay →
 device → backend and back. Nothing bypasses the relay.
 
@@ -50,8 +50,8 @@ reachable through the relay and nowhere else.
    Redis image while the network is good: `docker pull redis:8.4.0-alpine`.
 2. **Commands on `PATH`:** `docker`, `openssl`, `python3`, `curl`, `nc`,
    `uuidgen` (all standard on a Mac with the Xcode command-line tools), and
-   the Rust toolchain via `rustup` (the repository pins 1.95.0).
-3. **Build once.** The first `up.sh` builds `tunnel-relay`, `tunnel-client`,
+   the Rust toolchain via `rustup` (the repository pins 1.100.1).
+3. **Build once.** The first `up.sh` builds `tunnel-relay`, `tunnel-exit-node`,
    `tunnel-deadman` and `tunnel-mcp-fixture` with `cargo build --locked`. That
    took 11 minutes on a loaded machine; later runs reuse the binaries (pass
    `--rebuild` after pulling new code). To use other binaries, for example an
@@ -176,7 +176,7 @@ The live relay only answers if its device is connected. Start it in another
 terminal first and leave it running:
 
 ```text
-tunnel-client connect --config ~/agentuplink-fly/device/client.toml --json
+tunnel-exit-node connect --config ~/agentuplink-fly/device/client.toml --json
 ```
 
 **State of the live relay when this was written (2026-09-26 00:00+10:00):**

@@ -194,7 +194,12 @@ pub struct ServiceSection {
     /// value lets separately registered device services form one active-active
     /// HTTP group without changing their device-scoped service keys.
     #[serde(default)]
-    pub client_group_id: Option<String>,
+    pub exit_node_group_id: Option<String>,
+    /// Optional only for the standalone `http-proxy-v1` profile. When true,
+    /// the proxy may map `X-Authorization` to the origin `Authorization`;
+    /// missing and false both keep this capability absent from the catalog.
+    #[serde(default)]
+    pub forward_authorization: bool,
     /// Required on an `fs` service, refused on any other: the export host's
     /// case behaviour, `sensitive` or `insensitive-preserving`.  The relay
     /// reports it and never guesses it (M6-C57).
@@ -227,7 +232,7 @@ pub struct ProvisioningPlan {
 
 impl ProvisioningPlan {
     /// The provisioned service's type and the capability the relay selects
-    /// it by, as `service_type=... [http_forward_profile=...|fs_case_sensitivity=...]`.
+    /// it by, as `service_type=... [http_forward_profile=...|exit_node_group_id=...|forward_authorization=true|fs_case_sensitivity=...]`.
     fn service_summary(&self) -> String {
         let Some(service) = self.records.services.first() else {
             return String::new();
@@ -235,7 +240,8 @@ impl ProvisioningPlan {
         let mut summary = format!("service_type={}", service.service_type);
         for capability in [
             crate::http::forward::HTTP_FORWARD_PROFILE_CAPABILITY,
-            CLIENT_GROUP_ID_CAPABILITY,
+            EXIT_NODE_GROUP_ID_CAPABILITY,
+            FORWARD_AUTHORIZATION_CAPABILITY,
             crate::FS_CASE_SENSITIVITY_CAPABILITY,
         ] {
             if let Some(value) = service
@@ -244,6 +250,14 @@ impl ProvisioningPlan {
                 .and_then(serde_json::Value::as_str)
             {
                 summary.push_str(&format!(" {capability}={value}"));
+            } else if capability == FORWARD_AUTHORIZATION_CAPABILITY
+                && service
+                    .capabilities
+                    .get(capability)
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            {
+                summary.push_str(" forward_authorization=true");
             }
         }
         summary
@@ -343,7 +357,10 @@ const FS_OPERATIONS: &[&str] = &[
 const FS_CASE_SENSITIVITIES: &[&str] = &["sensitive", "insensitive-preserving"];
 
 /// Catalog capability carrying the shared active-active HTTP proxy group.
-pub(crate) const CLIENT_GROUP_ID_CAPABILITY: &str = "client_group_id";
+pub(crate) const EXIT_NODE_GROUP_ID_CAPABILITY: &str = "exit_node_group_id";
+
+/// Catalog capability enabling the opted-in HTTP proxy authorization mapping.
+pub(crate) const FORWARD_AUTHORIZATION_CAPABILITY: &str = "forward_authorization";
 
 fn refuse_field(service_type: &str, field: &str) -> ProvisioningError {
     ProvisioningError::Records(format!(
@@ -369,21 +386,23 @@ fn require_known_operations(
     Ok(())
 }
 
-fn validated_client_group_id(profile: &str, value: &str) -> Result<String, ProvisioningError> {
+fn validated_exit_node_group_id(profile: &str, value: &str) -> Result<String, ProvisioningError> {
     if profile != tunnel_http_forward::proxy::PROFILE_ID {
         return Err(ProvisioningError::Records(
-            "service.client_group_id applies only when service.http_forward_profile is \"http-proxy-v1\""
+            "service.exit_node_group_id applies only when service.http_forward_profile is \"http-proxy-v1\""
                 .into(),
         ));
     }
     let id = Uuid::parse_str(value).map_err(|_| {
         ProvisioningError::Records(
-            "service.client_group_id must be a non-nil canonical lowercase hyphenated UUID".into(),
+            "service.exit_node_group_id must be a non-nil canonical lowercase hyphenated UUID"
+                .into(),
         )
     })?;
     if id.is_nil() || id.hyphenated().to_string() != value {
         return Err(ProvisioningError::Records(
-            "service.client_group_id must be a non-nil canonical lowercase hyphenated UUID".into(),
+            "service.exit_node_group_id must be a non-nil canonical lowercase hyphenated UUID"
+                .into(),
         ));
     }
     Ok(value.to_owned())
@@ -414,8 +433,11 @@ pub(crate) fn service_capabilities(
             if service.http_forward_profile.is_some() {
                 return Err(refuse_field(service_type, "http_forward_profile"));
             }
-            if service.client_group_id.is_some() {
-                return Err(refuse_field(service_type, "client_group_id"));
+            if service.exit_node_group_id.is_some() {
+                return Err(refuse_field(service_type, "exit_node_group_id"));
+            }
+            if service.forward_authorization {
+                return Err(refuse_field(service_type, "forward_authorization"));
             }
             if service.fs_case_sensitivity.is_some() {
                 return Err(refuse_field(service_type, "fs_case_sensitivity"));
@@ -445,11 +467,17 @@ pub(crate) fn service_capabilities(
                      the relay serves mcp-2025-11-25, mcp-2026-07-28, acp-http-v1, computer-v1 or http-proxy-v1"
                 )));
             }
-            let client_group_id = service
-                .client_group_id
+            let exit_node_group_id = service
+                .exit_node_group_id
                 .as_deref()
-                .map(|value| validated_client_group_id(profile, value))
+                .map(|value| validated_exit_node_group_id(profile, value))
                 .transpose()?;
+            if service.forward_authorization && profile != tunnel_http_forward::proxy::PROFILE_ID {
+                return Err(ProvisioningError::Records(
+                    "service.forward_authorization applies only when service.http_forward_profile is \"http-proxy-v1\""
+                        .into(),
+                ));
+            }
             if !served_profiles.iter().any(|served| served == profile) {
                 return Err(ProvisioningError::Records(format!(
                     "service.http_forward_profile {profile:?} is not served by this relay: \
@@ -459,17 +487,23 @@ pub(crate) fn service_capabilities(
             }
             capabilities[crate::http::forward::HTTP_FORWARD_PROFILE_CAPABILITY] =
                 serde_json::Value::String(profile.to_owned());
-            if let Some(client_group_id) = client_group_id {
-                capabilities[CLIENT_GROUP_ID_CAPABILITY] =
-                    serde_json::Value::String(client_group_id);
+            if let Some(exit_node_group_id) = exit_node_group_id {
+                capabilities[EXIT_NODE_GROUP_ID_CAPABILITY] =
+                    serde_json::Value::String(exit_node_group_id);
+            }
+            if service.forward_authorization {
+                capabilities[FORWARD_AUTHORIZATION_CAPABILITY] = serde_json::Value::Bool(true);
             }
         }
         crate::FS_SERVICE_TYPE => {
             if service.http_forward_profile.is_some() {
                 return Err(refuse_field(service_type, "http_forward_profile"));
             }
-            if service.client_group_id.is_some() {
-                return Err(refuse_field(service_type, "client_group_id"));
+            if service.exit_node_group_id.is_some() {
+                return Err(refuse_field(service_type, "exit_node_group_id"));
+            }
+            if service.forward_authorization {
+                return Err(refuse_field(service_type, "forward_authorization"));
             }
             require_known_operations(service_type, FS_OPERATIONS, service_operations)?;
             let Some(case) = service.fs_case_sensitivity.as_deref() else {
@@ -895,7 +929,7 @@ pub(crate) fn tls_material(config: &ServeConfig) -> RedisTlsMaterialPaths {
 pub async fn activate_first_incarnation(config_path: &Path) -> Result<String, Box<dyn Error>> {
     let config = load_config(config_path)?;
     let catalog: RedisCatalog = redis_connection::connect_for_first_activation(
-        &config.redis_url,
+        &config.redis_endpoint().map_err(ProvisioningError::from)?,
         &config.redis_namespace,
         &config.deployment_incarnation,
         &tls_material(&config),
@@ -966,7 +1000,7 @@ pub async fn rebind_redis_run(args: &[OsString]) -> Result<String, Box<dyn Error
         .into());
     }
     let catalog: RedisCatalog = redis_connection::connect_for_first_activation(
-        &config.redis_url,
+        &config.redis_endpoint().map_err(ProvisioningError::from)?,
         &config.redis_namespace,
         &config.deployment_incarnation,
         &tls_material(&config),
@@ -1070,7 +1104,7 @@ pub async fn provision_catalog(args: &[OsString]) -> Result<String, Box<dyn Erro
     // The same connection `serve` makes, including its active-incarnation
     // and Redis-run fence: records are only written where a relay can start.
     let catalog = redis_connection::connect(
-        &config.redis_url,
+        &config.redis_endpoint().map_err(ProvisioningError::from)?,
         &config.redis_namespace,
         &config.deployment_incarnation,
         &tls_material(&config),
@@ -1148,7 +1182,7 @@ mod tests {
 
     /// A synthetic device certificate; `san` is the whole URI, or none.
     fn certificate(san: Option<&str>) -> (String, Vec<u8>) {
-        let key = rcgen::KeyPair::generate().expect("generate key");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("generate key");
         let mut params = rcgen::CertificateParams::default();
         if let Some(uri) = san {
             params.subject_alt_names.push(rcgen::SanType::URI(
@@ -1220,12 +1254,12 @@ mod tests {
             BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
             KeyUsagePurpose, SanType,
         };
-        let ca_key = KeyPair::generate().expect("device CA key");
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("device CA key");
         let mut ca_params = CertificateParams::default();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let ca = ca_params.self_signed(&ca_key).expect("device CA");
-        let leaf_key = KeyPair::generate().expect("device key");
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("device key");
         let mut leaf_params = CertificateParams::default();
         leaf_params.subject_alt_names.push(SanType::URI(
             format!("urn:agent-tunnel:device:{device_id}")
@@ -1234,7 +1268,11 @@ mod tests {
         ));
         leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let leaf = leaf_params
-            .signed_by(&leaf_key, &ca, &ca_key)
+            .signed_by(
+                &leaf_key,
+                &rcgen::Issuer::from_ca_cert_der(ca.der(), &ca_key)
+                    .expect("synthetic certificate authority"),
+            )
             .expect("device certificate");
         (leaf.pem(), ca.pem())
     }
@@ -1348,7 +1386,7 @@ mod tests {
         let group = "6f1d7a3e-0b0c-4c1e-9f55-1a2b3c4d5e05";
         let fields = format!(
             "type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
-             http_forward_profile = \"http-proxy-v1\"\nclient_group_id = \"{group}\""
+             http_forward_profile = \"http-proxy-v1\"\nexit_node_group_id = \"{group}\""
         );
         let (plan, _) = plan_with(
             &dir.0,
@@ -1357,12 +1395,12 @@ mod tests {
         );
         let plan = plan.expect("proxy group plans");
         assert_eq!(
-            plan.records.services[0].capabilities[CLIENT_GROUP_ID_CAPABILITY],
+            plan.records.services[0].capabilities[EXIT_NODE_GROUP_ID_CAPABILITY],
             serde_json::Value::String(group.into())
         );
         assert!(
             plan.summary()
-                .contains(&format!("{CLIENT_GROUP_ID_CAPABILITY}={group}"))
+                .contains(&format!("{EXIT_NODE_GROUP_ID_CAPABILITY}={group}"))
         );
 
         for invalid in [
@@ -1372,7 +1410,7 @@ mod tests {
         ] {
             let fields = format!(
                 "type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
-                 http_forward_profile = \"http-proxy-v1\"\nclient_group_id = \"{invalid}\""
+                 http_forward_profile = \"http-proxy-v1\"\nexit_node_group_id = \"{invalid}\""
             );
             let (plan, _) = plan_with(
                 &dir.0,
@@ -1390,7 +1428,7 @@ mod tests {
 
         let fields = format!(
             "type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
-             http_forward_profile = \"mcp-2025-11-25\"\nclient_group_id = \"{group}\""
+             http_forward_profile = \"mcp-2025-11-25\"\nexit_node_group_id = \"{group}\""
         );
         let (plan, _) = plan_with(
             &dir.0,
@@ -1401,7 +1439,7 @@ mod tests {
         assert!(error.to_string().contains("applies only"), "{error}");
 
         let fields = format!(
-            "type = \"echo\"\noperations = [\"echo:invoke\"]\nclient_group_id = \"{group}\""
+            "type = \"echo\"\noperations = [\"echo:invoke\"]\nexit_node_group_id = \"{group}\""
         );
         let (plan, _) = plan_with(
             &dir.0,
@@ -1410,6 +1448,77 @@ mod tests {
         );
         let error = plan.expect_err("group on echo");
         assert!(error.to_string().contains("does not apply"), "{error}");
+    }
+
+    #[test]
+    fn forward_authorization_is_an_explicit_http_proxy_opt_in() {
+        let dir = scratch();
+        let san = format!("urn:agent-tunnel:device:{DEVICE}");
+        let proxy = |field: &str| {
+            format!(
+                "type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
+                 http_forward_profile = \"http-proxy-v1\"\n{field}"
+            )
+        };
+        let (plan, _) = plan_with(
+            &dir.0,
+            Some(&san),
+            &records_for(
+                &proxy("forward_authorization = true\n"),
+                "[\"http:invoke\"]",
+            ),
+        );
+        let plan = plan.expect("authorization forwarding opt-in");
+        assert_eq!(
+            plan.records.services[0].capabilities[FORWARD_AUTHORIZATION_CAPABILITY],
+            serde_json::Value::Bool(true)
+        );
+        assert!(plan.summary().contains("forward_authorization=true"));
+
+        for field in ["", "forward_authorization = false\n"] {
+            let (plan, _) = plan_with(
+                &dir.0,
+                Some(&san),
+                &records_for(&proxy(field), "[\"http:invoke\"]"),
+            );
+            let plan = plan.expect("proxy without authorization forwarding");
+            assert!(
+                plan.records.services[0]
+                    .capabilities
+                    .get(FORWARD_AUTHORIZATION_CAPABILITY)
+                    .is_none()
+            );
+        }
+
+        let mcp = records_for(
+            "type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
+             http_forward_profile = \"mcp-2025-11-25\"\nforward_authorization = true\n",
+            "[\"http:invoke\"]",
+        );
+        let (plan, _) = plan_with(&dir.0, Some(&san), &mcp);
+        assert!(
+            plan.expect_err("authorization forwarding on MCP")
+                .to_string()
+                .contains("applies only")
+        );
+
+        let echo = records_for(
+            "type = \"echo\"\noperations = [\"echo:invoke\"]\nforward_authorization = true\n",
+            "[\"echo:invoke\"]",
+        );
+        let (plan, _) = plan_with(&dir.0, Some(&san), &echo);
+        assert!(
+            plan.expect_err("authorization forwarding on echo")
+                .to_string()
+                .contains("does not apply")
+        );
+
+        let typed = records_for(
+            &proxy("forward_authorization = \"true\"\n"),
+            "[\"http:invoke\"]",
+        );
+        let (plan, _) = plan_with(&dir.0, Some(&san), &typed);
+        assert!(plan.is_err(), "the opt-in must be a TOML boolean");
     }
 
     /// M6-C57: the dry run refuses every service the relay could not serve,

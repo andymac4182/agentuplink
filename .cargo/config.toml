@@ -1,3 +1,10 @@
+[env]
+# Match the Secure Enclave adapter's CryptoKit minimum. Rust's older
+# Intel default (10.12) makes the Apple SDK emit @rpath references to
+# Swift libraries instead of linking to the system's /usr/lib/swift.
+# Rust retains the 11.0 minimum for Apple Silicon.
+MACOSX_DEPLOYMENT_TARGET = "10.15"
+
 # Link the Microsoft C runtime statically into Windows binaries.
 #
 # Without this, every `x86_64-pc-windows-msvc` binary imports

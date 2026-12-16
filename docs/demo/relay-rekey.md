@@ -14,14 +14,14 @@ evidence line carries public SPKI digests only.
 
 ## Prerequisites
 
-- Rust 1.95.0, as pinned in `rust-toolchain.toml`.
+- Rust 1.100.1, as pinned in `rust-toolchain.toml`.
 - A disposable Redis primary. The examples use `redis://127.0.0.1:63790/`.
   The demo writes only to its own random namespace and removes it afterwards.
 
 ```console
 $ export TEST_REDIS_URL=redis://127.0.0.1:63790/
 $ export TUNNEL_CATALOG_REDIS_URL="$TEST_REDIS_URL"
-$ cargo build --locked -p tunnel-relay -p tunnel-client --bins
+$ cargo build --locked -p tunnel-relay -p tunnel-exit-node --bins
 ```
 
 ## 1. Two real relay processes, one re-keying on `SIGHUP`

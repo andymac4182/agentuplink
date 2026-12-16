@@ -8,12 +8,12 @@
  *
  * 1. **The shared client** — lists, stats, reads and walks the whole tree,
  *    hashing every file it reads.
- * 2. **just-bash** — the real `Bash` interpreter from `just-bash` 3.4.2 over
+ * 2. **just-bash** — the real `Bash` interpreter from `just-bash` 3.6.4 over
  *    `TunnelJustBashFilesystem`, running `find`, `ls`, `cat`, `wc` and
  *    `md5sum` against the remote export.
- * 3. **Mastra** — the real `Workspace` from `@mastra/core` 1.65.0 over
+ * 3. **Mastra** — the real `Workspace` from `@mastra/core` 1.89.0 over
  *    `TunnelMastraFilesystem`, with `@mastra/core`'s own error classes.
- * 4. **Files SDK** — the real `Files` from `files-sdk` 2.4.0 over
+ * 4. **Files SDK** — the real `Files` from `files-sdk` 3.2.2 over
  *    `createFilesAdapter`: `list`, `head` and `download`.
  *
  * With `DEMO_SIGNAL_DIR` set it then holds the session open, writes
@@ -249,7 +249,7 @@ async function main(): Promise<void> {
   await attempt('files-sdk upload new.txt', async () => await files.upload('new.txt', 'synthetic'));
   await attempt('bash: echo synthetic > /new.txt', async () => {
     // A redirection the export refuses either fails the command or, as
-    // just-bash 3.4.2 does for a filesystem error, rejects `exec` itself.
+    // just-bash 3.6.4 does for a filesystem error, rejects `exec` itself.
     const result = await bash.exec('echo synthetic > /new.txt');
     if (result.exitCode !== 0) {
       throw new Error(`exit ${result.exitCode}`);

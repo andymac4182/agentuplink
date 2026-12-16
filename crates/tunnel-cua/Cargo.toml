@@ -21,7 +21,7 @@ publish.workspace = true
 # make this crate's own dependency assertion weaker for no gain.
 [dependencies]
 serde = { workspace = true }
-serde_json = "1.0"
+serde_json = "1.0.157"
 tunnel-http-forward = { path = "../tunnel-http-forward" }
 
 [dev-dependencies]

@@ -17,6 +17,21 @@
       ]
     },
     {
+      "name": "agent-client-protocol",
+      "version": "5.9.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "850c00c4b4b8c11da040463d1ccffa079e2714e19179c3d859a4fdb9c662e186",
+      "vcs_commit": "ba6ead7e57b622fa7bc8ceb07c9c7a93dec3ddd0",
+      "license": "Apache-2.0",
+      "notices": [
+        {
+          "file": "acp-sdk-LICENSE",
+          "sha256": "6ed4f049cce59e05197d585bdf8a39980b45d546d6ea718ee344555f3a867c3a",
+          "url": "https://github.com/agentclientprotocol/rust-sdk/blob/ba6ead7e57b622fa7bc8ceb07c9c7a93dec3ddd0/LICENSE"
+        }
+      ]
+    },
+    {
       "name": "agent-client-protocol-derive",
       "version": "2.1.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -28,6 +43,21 @@
           "file": "acp-sdk-LICENSE",
           "sha256": "6ed4f049cce59e05197d585bdf8a39980b45d546d6ea718ee344555f3a867c3a",
           "url": "https://github.com/agentclientprotocol/rust-sdk/blob/726c5030bfaa88cfdac2fb1f71a63abb331ce586/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "agent-client-protocol-derive",
+      "version": "5.9.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "4449c5848f8e9145d027ec92f4bd88dd37c4861dce46c873cb693a9acdfa1669",
+      "vcs_commit": "ba6ead7e57b622fa7bc8ceb07c9c7a93dec3ddd0",
+      "license": "Apache-2.0",
+      "notices": [
+        {
+          "file": "acp-sdk-LICENSE",
+          "sha256": "6ed4f049cce59e05197d585bdf8a39980b45d546d6ea718ee344555f3a867c3a",
+          "url": "https://github.com/agentclientprotocol/rust-sdk/blob/ba6ead7e57b622fa7bc8ceb07c9c7a93dec3ddd0/LICENSE"
         }
       ]
     },
@@ -47,6 +77,21 @@
       ]
     },
     {
+      "name": "agent-client-protocol-http",
+      "version": "5.9.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "2373310e827a581576a24f84db268ca22896368acf3d02f7665ef804a837f12c",
+      "vcs_commit": "ba6ead7e57b622fa7bc8ceb07c9c7a93dec3ddd0",
+      "license": "Apache-2.0",
+      "notices": [
+        {
+          "file": "acp-sdk-LICENSE",
+          "sha256": "6ed4f049cce59e05197d585bdf8a39980b45d546d6ea718ee344555f3a867c3a",
+          "url": "https://github.com/agentclientprotocol/rust-sdk/blob/ba6ead7e57b622fa7bc8ceb07c9c7a93dec3ddd0/LICENSE"
+        }
+      ]
+    },
+    {
       "name": "agent-client-protocol-schema",
       "version": "1.7.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -58,6 +103,21 @@
           "file": "acp-schema-LICENSE",
           "sha256": "f250d08cee4549b22b3b4aaaf3a743473336fd280316df5d0340717e5127a221",
           "url": "https://github.com/agentclientprotocol/agent-client-protocol/blob/272bf799f35a258c6a4107a0410ed361e83683d3/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "agent-client-protocol-schema",
+      "version": "1.25.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "8da5b5b7c498fc876f75aa003443fb4b54874685079833a92917e99815ffafb7",
+      "vcs_commit": "2326d480c710350a8fc88c6b73e759befccec3f2",
+      "license": "Apache-2.0",
+      "notices": [
+        {
+          "file": "acp-schema-LICENSE",
+          "sha256": "f250d08cee4549b22b3b4aaaf3a743473336fd280316df5d0340717e5127a221",
+          "url": "https://github.com/agentclientprotocol/agent-client-protocol/blob/2326d480c710350a8fc88c6b73e759befccec3f2/LICENSE"
         }
       ]
     },
@@ -162,6 +222,81 @@
       ]
     },
     {
+      "name": "napi",
+      "version": "3.17.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "6590f9ebfdb0a83d95f51418a2553ddc15351f56777059f63ef4f77f7453aa07",
+      "vcs_commit": "3aec61ffbbb72d9da45dbd2a7b84dfb8aef3836b",
+      "license": "MIT",
+      "notices": [
+        {
+          "file": "napi-LICENSE",
+          "sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215",
+          "url": "https://github.com/napi-rs/napi-rs/blob/3aec61ffbbb72d9da45dbd2a7b84dfb8aef3836b/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "napi-build",
+      "version": "2.7.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "adb4c45ca811160461dba7eccc68b66702ddb5c9f30afb16007caac3c0eb6e2a",
+      "vcs_commit": "7c3a64925749715400e29d51c36395a9d4ed3783",
+      "license": "MIT",
+      "notices": [
+        {
+          "file": "napi-LICENSE",
+          "sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215",
+          "url": "https://github.com/napi-rs/napi-rs/blob/7c3a64925749715400e29d51c36395a9d4ed3783/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "napi-derive",
+      "version": "3.8.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "60484ef47346bd235846174aadcafbad82c419d269c77ad61e942bd2eb743897",
+      "vcs_commit": "3aec61ffbbb72d9da45dbd2a7b84dfb8aef3836b",
+      "license": "MIT",
+      "notices": [
+        {
+          "file": "napi-LICENSE",
+          "sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215",
+          "url": "https://github.com/napi-rs/napi-rs/blob/3aec61ffbbb72d9da45dbd2a7b84dfb8aef3836b/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "napi-derive-backend",
+      "version": "9.0.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "d5cb00f40ad6d2064ce1c7ea998b17ca082012f2cd7b651f5f187da709516bfb",
+      "vcs_commit": "3aec61ffbbb72d9da45dbd2a7b84dfb8aef3836b",
+      "license": "MIT",
+      "notices": [
+        {
+          "file": "napi-LICENSE",
+          "sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215",
+          "url": "https://github.com/napi-rs/napi-rs/blob/3aec61ffbbb72d9da45dbd2a7b84dfb8aef3836b/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "napi-sys",
+      "version": "3.4.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "d153beb7d5c973f4b9395be8a83054a28968b61188f1dd1a2cc2321af22daea2",
+      "vcs_commit": "d9cb526c15e63ba30e06b4d169068c9854180595",
+      "license": "MIT",
+      "notices": [
+        {
+          "file": "napi-LICENSE",
+          "sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215",
+          "url": "https://github.com/napi-rs/napi-rs/blob/d9cb526c15e63ba30e06b4d169068c9854180595/LICENSE"
+        }
+      ]
+    },
+    {
       "name": "r-efi",
       "version": "5.3.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -188,6 +323,21 @@
           "file": "r-efi-6.0.0-AUTHORS",
           "sha256": "d027e91dbc9cdbb2f1190068e498bd6b61cff022b6a032b191021ba658d96111",
           "url": "https://github.com/r-efi/r-efi/blob/7e1b0322d31d625f81a5656096330934f9cd835d/AUTHORS"
+        }
+      ]
+    },
+    {
+      "name": "r-efi",
+      "version": "7.2.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4",
+      "vcs_commit": "c0371abfefa6e779867c378f62f750747e320ca9",
+      "license": "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
+      "notices": [
+        {
+          "file": "r-efi-7.2.0-AUTHORS",
+          "sha256": "cfb1806058da831762bbfd08d2f44da0f4cba49339e0782d8985ed84d42de75e",
+          "url": "https://github.com/r-efi/r-efi/blob/c0371abfefa6e779867c378f62f750747e320ca9/AUTHORS"
         }
       ]
     },

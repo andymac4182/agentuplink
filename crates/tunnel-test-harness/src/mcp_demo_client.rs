@@ -139,7 +139,7 @@ fn tls_connector(ca: &Path) -> Result<TlsConnector> {
             .map_err(|error| HarnessError::Http(format!("CA: {error}")))?;
     }
     let config = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_safe_default_protocol_versions()
     .map_err(|error| HarnessError::Http(format!("TLS: {error}")))?

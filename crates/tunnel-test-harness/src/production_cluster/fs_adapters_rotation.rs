@@ -12,11 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::time::{sleep, sleep_until, timeout, timeout_at};
-use tunnel_client::{
+use tunnel_core::RotationConfig;
+use tunnel_exit_node::{
     ClientError, ConnectOptions, ConnectionHandle, FsExportSettings, LocalExport, LocalExportKind,
     http_forward::HttpHandlers,
 };
-use tunnel_core::RotationConfig;
 use tunnel_fs_ninep::{Message, flags::O_RDONLY};
 use tunnel_relay::RelaySessionSnapshot;
 use uuid::Uuid;
@@ -284,7 +284,7 @@ async fn run(
         observe_creation(cluster, device.id),
         timeout(
             STARTUP_TIMEOUT,
-            tunnel_client::connect_with_http_handlers(
+            tunnel_exit_node::connect_with_http_handlers(
                 ConnectOptions::new(profile.config),
                 HttpHandlers::new(),
             )
@@ -946,7 +946,7 @@ async fn await_ledger(
     client: &ConnectionHandle,
     exchanges: u64,
     deadline: Instant,
-) -> Result<tunnel_client::FsCounters> {
+) -> Result<tunnel_exit_node::FsCounters> {
     loop {
         let counters = client.status_snapshot().fs;
         if counters.exchanges >= exchanges {

@@ -5,7 +5,7 @@
 //! export.  It does not implement or stand in for a deployed MCP, 9P, ACP,
 //! CUA, or other privileged adapter.  The gate is kept separate from the
 //! existing library-connector M2 flow so the client exercised here is the
-//! actual `tunnel-client` process.
+//! actual `tunnel-exit-node` process.
 
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -1548,7 +1548,7 @@ pub async fn verify() -> Result<I08Evidence> {
 // adapter response is only partly delivered, resumed at an exact byte cursor.
 // The product deliberately does not resume a record at a byte offset:
 //
-//   * `tunnel_client::m2_runtime::M2Actor::emit_payload` chunks a response
+//   * `tunnel_exit_node::m2_runtime::M2Actor::emit_payload` chunks a response
 //     with `output.chunks(MAX_PAYLOAD_LEN)` and hands every chunk to
 //     `emit_or_defer`, which reaches the carrier through the synchronous
 //     `emit_output_now`.  The connector actor never yields between a

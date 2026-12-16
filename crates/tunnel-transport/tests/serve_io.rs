@@ -293,6 +293,28 @@ async fn a_silent_stream_is_closed_at_the_pre_request_deadline() -> TestResult {
 }
 
 #[tokio::test]
+async fn malformed_input_before_dispatch_is_still_a_transport_error() -> TestResult {
+    let (mut client, server) = duplex(1024);
+    let task = tokio::spawn(serve_io(
+        server,
+        router(),
+        None,
+        CancellationToken::new(),
+        ListenerTimeouts::default(),
+    ));
+
+    client
+        .write_all(b"GET / HTTP/1.1\r\ninvalid header\r\n\r\n")
+        .await?;
+    let result = timeout(Duration::from_secs(5), task).await??;
+    assert!(matches!(
+        result,
+        Err(tunnel_transport::TransportError::Http(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn invalid_deadlines_are_refused_before_serving() {
     let (_client, server) = duplex(1024);
     let timeouts = ListenerTimeouts {

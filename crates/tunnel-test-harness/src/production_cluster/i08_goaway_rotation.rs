@@ -2,7 +2,7 @@
 //!
 //! This fixture is intentionally separate from the component H3 GOAWAY tests
 //! and from the active-carrier-fault fixture.  It starts the existing real
-//! three-relay `ProductionCluster`, drives an actual `tunnel-client` process,
+//! three-relay `ProductionCluster`, drives an actual `tunnel-exit-node` process,
 //! opens a public consumer stream through relay-c, and requests the owner
 //! relay-a's explicit planned private-listener drain while a scheduled M2
 //! candidate is live.  The peer listener's payload-free diagnostics prove the

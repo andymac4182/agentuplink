@@ -43,13 +43,13 @@ remains a separate local gate, with no rotation, cluster or full-M5 claim.
 
 A consumer on your Mac takes a screenshot of a synthetic app, clicks it and
 types into it. The app runs in a **disposable Linux VM**, and every request
-goes consumer → local `tunnel-relay` → `tunnel-client` in the VM → the pinned
+goes consumer → local `tunnel-relay` → `tunnel-exit-node` in the VM → the pinned
 `cua-computer-server` 0.3.46 on the VM's loopback. The consumer never talks
 to the CUA server directly.
 
 ```text
 host (macOS)                                     guest (Tart clone of cua-golden)
-curl --http2 ──► tunnel-relay                    tunnel-client --features cua
+curl --http2 ──► tunnel-relay                    tunnel-exit-node --features cua
  (consumer)      consumer 127.0.0.1:C            AGENT_TUNNEL_CUA_LANE_B=1
                  device   127.0.0.1:D ◄─ ssh -R ── 127.0.0.1:G (mTLS WSS)
                                                       │ supervises
@@ -72,7 +72,7 @@ needs no exception, and no host security setting is changed.
   `cua-golden`, deleted when the demo exits). Nothing on the host captures the
   screen or sends input. **Do not grant Screen Recording or Accessibility to
   any host process**: nothing here needs them.
-- The CUA export exists only in a `tunnel-client` built with the non-default
+- The CUA export exists only in a `tunnel-exit-node` built with the non-default
   `cua` feature, and even that build refuses to serve it unless
   `AGENT_TUNNEL_CUA_LANE_B=1` is set. Release binaries do not have the
   feature.
@@ -114,7 +114,7 @@ From the repository root:
 # 1. The golden image (once; --rebuild replaces an existing one).
 PATH="$HOME/.local/bin:$PATH" scripts/m5-cua-vm.sh golden --rebuild
 
-# 2. The guest binaries: tunnel-client with the cua feature, and the
+# 2. The guest binaries: tunnel-exit-node with the cua feature, and the
 #    tunnel-deadman sentinel, built INSIDE a disposable clone (same Ubuntu,
 #    same glibc as the guest). Committed code only (git archive HEAD).
 cargo fetch --locked
@@ -131,7 +131,7 @@ RELAY_BIN="${CARGO_TARGET_DIR:-target}/debug/tunnel-relay" \
 ```
 
 `build-client` takes about 20 minutes on 4 vCPU. It downloads `rustup` and
-the pinned 1.95.0 toolchain from the official Rust distribution **inside the
+the pinned 1.100.1 toolchain from the official Rust distribution **inside the
 clone**; crates come from your host's cargo registry, so the build itself is
 `--offline --locked`. A Docker cross-build (`rust:1.95.0`, Debian 13, glibc
 2.41) was tried first. It is not recommended: its I/O through bind mounts
@@ -147,7 +147,7 @@ stalled, and its glibc is newer than the guest's 2.39.
 3. **Starts a TLS terminator** in front of the plaintext Redis
    (`tunnel-relay serve` requires `rediss://`).
 4. **Enrols the device inside the guest** as the `cua` user:
-   `tunnel-client credentials create` makes the key and CSR in the guest (the
+   `tunnel-exit-node credentials create` makes the key and CSR in the guest (the
    private key never leaves it); the host signs the CSR with the device CA,
    adding `URI:urn:agent-tunnel:device:<uuid>`; `credentials import` installs
    it. The guest's `/etc/hosts` maps `relay.cua-demo.test` to its own loopback,
@@ -159,7 +159,7 @@ stalled, and its glibc is newer than the guest's 2.39.
    (`http_forward_profile = "computer-v1"`) and `[http_forward] profiles =
    ["computer-v1"]`: dry run, `activate-first-incarnation`,
    `provision-catalog`, `serve`.
-6. **Starts the device**: `tunnel-client connect` with
+6. **Starts the device**: `tunnel-exit-node connect` with
    `AGENT_TUNNEL_CUA_LANE_B=1` and this export table:
 
    ```toml
@@ -295,7 +295,7 @@ status.**
 | `X session / fixture did not start` | Guest boot problem: `KEEP_VM=1` keeps the clone; inspect `~/.local/state/agentuplink-m5-cua-vm/logs/`. |
 | `port N listeners are '...', expected only the relay` | Something else is listening on the chosen port. Rerun (ports are chosen per run); never skip the check. |
 | `device not ready` with `TLS/WebSocket handshake deadline exceeded` | The device cannot reach the relay. The script uses an SSH reverse forward for exactly this reason; check that `~/.local/state/agentuplink-m5-cua-vm/id_ed25519` exists (made by `golden`). Do not open a host firewall port. |
-| `device not ready`, other | Read `OUTDIR/connect.log`. `this tunnel-client was built without the cua feature` means `GUEST_BIN_DIR` holds the wrong build; `set AGENT_TUNNEL_CUA_LANE_B=1` means the opt-in did not reach the process. |
+| `device not ready`, other | Read `OUTDIR/connect.log`. `this tunnel-exit-node was built without the cua feature` means `GUEST_BIN_DIR` holds the wrong build; `set AGENT_TUNNEL_CUA_LANE_B=1` means the opt-in did not reach the process. |
 | `Redis root CA path contains a symlink` | The relay refuses symlinked TLS paths; the script resolves its work directory with `pwd -P`. If you changed `TMPDIR`, keep it a physical path. |
 | every call `not_permitted` | Negotiation found nothing. On a current branch this means the backend's `/commands` was unreadable (M5-C27). Read the server log in the guest (`KEEP_VM=1`). |
 | `backend_unavailable` on the first call | The supervised server did not come up within `startup_seconds`. Read `/tmp/cua-server-*.log` in the guest (`KEEP_VM=1`). |

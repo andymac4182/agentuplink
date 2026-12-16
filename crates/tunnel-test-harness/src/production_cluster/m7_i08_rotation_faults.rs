@@ -1,6 +1,6 @@
 //! M7-I08/EC057/IN09 planned-retirement and active-carrier fault fixture.
 //!
-//! The fixture uses one real three-relay cluster and one real `tunnel-client`
+//! The fixture uses one real three-relay cluster and one real `tunnel-exit-node`
 //! process.  The first two scheduled generations prove the planned successor
 //! path (including the relay's immutable fence/close latch) while the same
 //! process remains ready.  It then shuts down the exact relay selected for

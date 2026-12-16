@@ -1629,7 +1629,7 @@ impl RedisCatalog {
             ));
         }
         let mut records = Vec::with_capacity(payload.len() / 2);
-        for pair in payload.chunks_exact(2) {
+        for pair in payload.as_chunks::<2>().0 {
             let node_id = &pair[0];
             cluster::validate_identifier(node_id, 128)?;
             let envelope: DirectoryMembershipValue = serde_json::from_str(&pair[1])?;

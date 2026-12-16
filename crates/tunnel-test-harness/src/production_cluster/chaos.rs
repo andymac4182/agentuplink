@@ -10,10 +10,10 @@
 //! recycling the owner session and echoing, so post-pause recovery is
 //! observed rather than assumed.
 //!
-//! * `OwnerKill`  — the owning `tunnel-client` process is abruptly `SIGKILL`ed
+//! * `OwnerKill`  — the owning `tunnel-exit-node` process is abruptly `SIGKILL`ed
 //!   (`send_managed_process_signal`) and the admitted consumer stream must close
 //!   fail-closed while the owner lease is released.
-//! * `CliPause`   — the owning `tunnel-client` process is `SIGSTOP`ed past its
+//! * `CliPause`   — the owning `tunnel-exit-node` process is `SIGSTOP`ed past its
 //!   challenge lease (`ProcessPauseGuard`); its consumer probe must fail closed,
 //!   then it is `SIGCONT`ed.
 //! * `PeerLoss`   — one non-owner relay's signed private peer path is
@@ -26,7 +26,7 @@
 //! the diagnostics already use ([`InterruptionClass`]).  Unknown outcomes are
 //! preserved as [`InterruptionClass::OutcomeUnknown`] rather than discarded, and
 //! any interruption that maps to no vocabulary bucket is recorded as
-//! unclassified.  A `tunnel-client` that exits before readiness on the
+//! unclassified.  A `tunnel-exit-node` that exits before readiness on the
 //! establish path is classified too, from the CLI's own typed exit-code
 //! vocabulary, instead of surfacing as an opaque harness error.
 //!
@@ -206,7 +206,7 @@ pub enum InterruptionClass {
     /// A preserved unknown outcome: a bounded probe timed out or could not be
     /// sent.  It is retained, not discarded, and not treated as a success.
     OutcomeUnknown,
-    /// A managed `tunnel-client` exited before it reached readiness, carrying
+    /// A managed `tunnel-exit-node` exited before it reached readiness, carrying
     /// one of the CLI's own typed exit codes.  This is a real interruption of
     /// the recovery path, so it is given a class and recorded as evidence
     /// rather than surfacing as an opaque harness error or being silently
@@ -351,7 +351,7 @@ const CLASS_VOCABULARY: [InterruptionClass; 7] = [
 
 /// Map a pre-readiness CLI exit onto the closed vocabulary.
 ///
-/// The accepted statuses come from `tunnel_client::CLI_DIAGNOSTIC_EXIT_CODES`
+/// The accepted statuses come from `tunnel_exit_node::CLI_DIAGNOSTIC_EXIT_CODES`
 /// and are **not restated here**.  This function used to carry its own
 /// `[1, 2, 3, 4, 5, 6]` literal beside a comment naming `CliError::exit_code`
 /// as its source; when M0-03 added `7` and `130` to that mapping, the literal
@@ -366,7 +366,7 @@ fn classify_client_exit(code: Option<i32>) -> InterruptionClass {
     match code {
         Some(code)
             if u8::try_from(code)
-                .is_ok_and(|code| tunnel_client::CLI_DIAGNOSTIC_EXIT_CODES.contains(&code)) =>
+                .is_ok_and(|code| tunnel_exit_node::CLI_DIAGNOSTIC_EXIT_CODES.contains(&code)) =>
         {
             InterruptionClass::ClientExitBeforeReady
         }
@@ -582,7 +582,7 @@ pub fn validate_chaos_evidence(evidence: &ChaosEvidence) -> Result<()> {
     Ok(())
 }
 
-/// A live owner CLI session: the real `tunnel-client` process plus its admitted
+/// A live owner CLI session: the real `tunnel-exit-node` process plus its admitted
 /// consumer stream to the owning relay's ingress.
 struct Session {
     process: ManagedProcess,
@@ -962,7 +962,7 @@ fn issue_token(harness: &RunningHarness) -> Result<String> {
 /// Establish a fresh owner session, retrying a bounded number of times.
 ///
 /// Immediately after a fault (a Redis pause resume, a restored peer path, an
-/// owner kill) a fresh `tunnel-client` can hit a transient transport error and
+/// owner kill) a fresh `tunnel-exit-node` can hit a transient transport error and
 /// exit before it is routed.  That is a normal chaos condition for the
 /// *recovery* path (distinct from the deliberately injected fault), so a
 /// bounded retry is allowed here; a persistent failure still aborts.
@@ -1589,7 +1589,7 @@ mod tests {
     fn a_pre_readiness_cli_exit_is_classified_only_for_typed_exit_codes() {
         // Driven from the connector's own exported vocabulary, not a copy of
         // it: a code added there must be classified here without an edit.
-        for code in tunnel_client::CLI_DIAGNOSTIC_EXIT_CODES {
+        for code in tunnel_exit_node::CLI_DIAGNOSTIC_EXIT_CODES {
             assert_eq!(
                 classify_client_exit(Some(i32::from(code))),
                 InterruptionClass::ClientExitBeforeReady,
@@ -1620,7 +1620,7 @@ mod tests {
         // Still outside the vocabulary, so the classifier is not merely
         // accepting everything.  (This was `9` until the M6-06 review made
         // `9` the published `SUPERVISOR_RUNNING` status.)
-        assert!(!tunnel_client::CLI_DIAGNOSTIC_EXIT_CODES.contains(&10));
+        assert!(!tunnel_exit_node::CLI_DIAGNOSTIC_EXIT_CODES.contains(&10));
         assert_eq!(
             classify_client_exit(Some(10)),
             InterruptionClass::Unclassified

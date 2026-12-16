@@ -116,7 +116,7 @@ pub const SENTINEL_BIN: &str = "tunnel-deadman";
 
 /// An environment variable naming the sentinel executable explicitly.  It
 /// overrides the search next to the running executable, which is what a test
-/// binary in `target/debug/deps` needs.
+/// binary in Cargo’s build tree needs.
 pub const SENTINEL_PATH_ENV: &str = "TUNNEL_DEADMAN_BIN";
 
 /// The sentinel's exit status when it signalled the group.
@@ -376,9 +376,38 @@ fn warn_sentinel_missing() {
     });
 }
 
+/// Cargo 1.100 puts test executables in
+/// `<profile>/build/<package>/<hash>/out/<test>-<hash>`. Recognize only that
+/// exact layout and the former `deps` directory. Do not search arbitrary
+/// ancestors of installed binaries for an executable.
+fn cargo_profile_dir(executable: &Path) -> Option<&Path> {
+    let directory = executable.parent()?;
+    if directory.file_name()? == "deps" {
+        return directory.parent();
+    }
+    if directory.file_name()? != "out" {
+        return None;
+    }
+    let hash_dir = directory.parent()?;
+    let hash = hash_dir.file_name()?.to_str()?;
+    let package = hash_dir.parent()?;
+    let build = package.parent()?;
+    let (name, suffix) = executable.file_stem()?.to_str()?.rsplit_once('-')?;
+    if build.file_name()? != "build"
+        || !package.file_name()?.to_str()?.starts_with("tunnel-")
+        || hash.len() != 16
+        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || name.is_empty()
+        || suffix != hash
+    {
+        return None;
+    }
+    build.parent()
+}
+
 /// Locate the sentinel executable: [`SENTINEL_PATH_ENV`] if set, otherwise
 /// [`SENTINEL_BIN`] beside the running executable.  A test binary lives in
-/// `target/<profile>/deps`, so the parent of `deps` is searched too.
+/// Cargo’s build tree, so its profile directory is searched too.
 #[must_use]
 pub fn sentinel_path() -> Option<PathBuf> {
     match resolution() {
@@ -504,8 +533,8 @@ fn classify(path: PathBuf) -> Resolution {
 /// running it distinguishes it from a file wearing its name.  The runtime
 /// does not do that, for two independent reasons:
 ///
-/// * `tunnel-client doctor` documents that it "reads a path and starts
-///   nothing" (`crates/tunnel-client/src/doctor.rs`).  A probe here would
+/// * `tunnel-exit-node doctor` documents that it "reads a path and starts
+///   nothing" (`crates/tunnel-exit-node/src/doctor.rs`).  A probe here would
 ///   make the diagnostic surface execute an unknown binary found beside
 ///   itself, which is a worse property than the one it would be checking.
 /// * This runs on the resolution path taken before **every** supervised
@@ -533,10 +562,8 @@ fn resolve_sentinel(explicit: Option<&std::ffi::OsStr>, executable: &Path) -> Re
         return Resolution::Absent;
     };
     let mut candidates = vec![directory.join(SENTINEL_BIN)];
-    if directory.file_name().is_some_and(|name| name == "deps")
-        && let Some(above) = directory.parent()
-    {
-        candidates.push(above.join(SENTINEL_BIN));
+    if let Some(profile) = cargo_profile_dir(executable) {
+        candidates.push(profile.join(SENTINEL_BIN));
     }
     // The first unusable candidate is remembered rather than returned, so a
     // decoy beside a test binary cannot shadow the real sentinel one
@@ -770,6 +797,36 @@ mod tests {
     }
 
     #[test]
+    fn cargo_build_tree_uses_the_profile_only_for_a_matching_artifact() {
+        let directory = tempfile::tempdir().expect("profile");
+        let sentinel = directory.path().join(SENTINEL_BIN);
+        write_executable(&sentinel);
+        let output = directory
+            .path()
+            .join("build/tunnel-acp-fixture/b148c9888dd241fd/out");
+        std::fs::create_dir_all(&output).expect("test build directory");
+        let test = output.join("supervisor-b148c9888dd241fd");
+        assert_eq!(resolve_sentinel(None, &test), Resolution::Usable(sentinel));
+        for unrelated in [
+            output.join("unrelated"),
+            output.join("supervisor-0000000000000000"),
+            directory
+                .path()
+                .join("other/tunnel-test/b148c9888dd241fd/out/test-b148c9888dd241fd"),
+            directory
+                .path()
+                .join("build/other/b148c9888dd241fd/out/test-b148c9888dd241fd"),
+        ] {
+            assert_eq!(resolve_sentinel(None, &unrelated), Resolution::Absent);
+        }
+        let missing = directory.path().join("operator-override");
+        assert_eq!(
+            resolve_sentinel(Some(missing.as_os_str()), &test),
+            Resolution::Absent
+        );
+    }
+
+    #[test]
     fn a_binary_with_no_sentinel_beside_it_resolves_to_none() {
         let directory = tempfile::tempdir().expect("directory");
         assert_eq!(
@@ -803,7 +860,7 @@ mod tests {
                 .expect("chmod");
         }
 
-        let resolved = resolve_sentinel(None, &directory.path().join("tunnel-client"));
+        let resolved = resolve_sentinel(None, &directory.path().join("tunnel-exit-node"));
         assert_eq!(
             resolved,
             Resolution::Unusable(decoy),
@@ -871,7 +928,7 @@ mod tests {
         );
 
         assert_eq!(
-            resolve_sentinel(None, &directory.path().join("tunnel-client")),
+            resolve_sentinel(None, &directory.path().join("tunnel-exit-node")),
             Resolution::Unusable(denied),
             "a mode-bit test would accept this: the execute bit IS set, just not for \
              the class this process falls in. The rule must ask whether this process \
@@ -900,8 +957,8 @@ mod tests {
         }
         let empty = tempfile::tempdir().expect("directory");
 
-        let there = resolve_sentinel(None, &occupied.path().join("tunnel-client"));
-        let nothing = resolve_sentinel(None, &empty.path().join("tunnel-client"));
+        let there = resolve_sentinel(None, &occupied.path().join("tunnel-exit-node"));
+        let nothing = resolve_sentinel(None, &empty.path().join("tunnel-exit-node"));
         assert_eq!(there, Resolution::Unusable(decoy));
         assert_eq!(nothing, Resolution::Absent);
         assert_ne!(
@@ -923,7 +980,7 @@ mod tests {
         let masquerade = directory.path().join(SENTINEL_BIN);
         std::fs::create_dir(&masquerade).expect("mkdir");
         assert_eq!(
-            resolve_sentinel(None, &directory.path().join("tunnel-client")),
+            resolve_sentinel(None, &directory.path().join("tunnel-exit-node")),
             Resolution::Unusable(masquerade)
         );
     }
@@ -973,7 +1030,7 @@ mod tests {
         assert_eq!(
             resolve_sentinel(
                 Some(configured.as_os_str()),
-                &directory.path().join("tunnel-client")
+                &directory.path().join("tunnel-exit-node")
             ),
             Resolution::Unusable(configured)
         );
@@ -999,7 +1056,7 @@ mod tests {
                 .expect("chmod +x");
         }
         assert_eq!(
-            resolve_sentinel(None, &directory.path().join("tunnel-client")),
+            resolve_sentinel(None, &directory.path().join("tunnel-exit-node")),
             Resolution::Usable(impostor),
             "the runtime check is a mode check, not an identity check; if this \
              changed, the docs on `resolve_sentinel` and `doctor`'s \

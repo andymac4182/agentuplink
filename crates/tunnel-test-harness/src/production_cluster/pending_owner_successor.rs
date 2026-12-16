@@ -1268,7 +1268,7 @@ fn successor_consumer_connector(server_ca_der: &[u8]) -> Result<TlsConnector> {
         .add(CertificateDer::from(server_ca_der.to_vec()))
         .map_err(|error| HarnessError::Http(format!("adding successor relay CA: {error}")))?;
     let tls = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|error| HarnessError::Http(format!("configuring successor consumer TLS: {error}")))?

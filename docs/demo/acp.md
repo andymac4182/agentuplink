@@ -33,7 +33,7 @@ acp-demo-client ──HTTP/2 + TLS, bearer token──▶ tunnel-relay serve
   (consumer, official ACP client)                 (consumer listener, Axum)
                                                         │ device data WebSocket (mTLS)
                                                         ▼
-                                                  tunnel-client connect
+                                                  tunnel-exit-node connect
                                                   (device, [exports.<id>.acp])
                                                         │ stdio, started by the device
                                                         ▼
@@ -72,7 +72,7 @@ Then, from the repository root:
 TEST_REDIS_URL=redis://127.0.0.1:6390/ scripts/demo-acp.sh
 ```
 
-The script builds `tunnel-relay`, `tunnel-client` and the agent, builds
+The script builds `tunnel-relay`, `tunnel-exit-node` and the agent, builds
 `acp-demo-client` in its own `cargo build --features interop` (the pinned
 client's `reqwest` must stay out of the shared build graph, task row M8-C09),
 then runs the ignored test
@@ -162,7 +162,7 @@ agent runs.
 | `demo: FAILED the ACP connection ended with an error: ...` | The relay or the device refused a request. A `401` means the token's issuer, audience, subject or scope does not match the catalog; a `404` means the device or service id in the URL is wrong or the device is not connected; a `501` means the request was not HTTP/2. |
 | `demo: FAILED prompt-... stopReason=...` | The agent answered with a different stop reason than that step expects. Against anything other than `tunnel-acp-fixture agent`, this is what to expect: the demo's prompts are that agent's directives. |
 | `demo: FAILED the session did not finish within 60s` | Something stopped forwarding. Re-run the script once; if it recurs, keep the log and file it with the transcript. |
-| A leftover `tunnel-relay`, `tunnel-client` or `tunnel-acp-fixture` process after an interrupted run | The test kills its children when it is dropped, but `Ctrl-C` during `cargo test` may not reach them. `pkill -f tunnel-acp-fixture` and so on is safe: every process the demo starts is local and synthetic. |
+| A leftover `tunnel-relay`, `tunnel-exit-node` or `tunnel-acp-fixture` process after an interrupted run | The test kills its children when it is dropped, but `Ctrl-C` during `cargo test` may not reach them. `pkill -f tunnel-acp-fixture` and so on is safe: every process the demo starts is local and synthetic. |
 
 To clean up the Redis container: `docker rm -f acp-demo-redis`.
 

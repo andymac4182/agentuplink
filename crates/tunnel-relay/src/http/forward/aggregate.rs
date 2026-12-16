@@ -72,14 +72,12 @@ impl HopAggregate {
             notified.as_mut().enable();
             // A single chunk larger than the whole bound still proceeds once
             // nothing else is in flight, so no stream can wedge.
-            let charged = self.sent_in_flight.fetch_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |in_flight| {
-                    (in_flight == 0 || in_flight.saturating_add(cost) <= self.limit)
-                        .then(|| in_flight.saturating_add(cost))
-                },
-            );
+            let charged =
+                self.sent_in_flight
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |in_flight| {
+                        (in_flight == 0 || in_flight.saturating_add(cost) <= self.limit)
+                            .then(|| in_flight.saturating_add(cost))
+                    });
             if let Ok(before) = charged {
                 self.send_high_water
                     .fetch_max(before.saturating_add(cost), Ordering::AcqRel);
@@ -106,7 +104,7 @@ impl HopAggregate {
     pub(crate) fn charge_receive(&self, bytes: u64) -> bool {
         let charged =
             self.received_queued
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
                     queued.checked_add(bytes).filter(|next| *next <= self.limit)
                 });
         match charged {
@@ -142,7 +140,7 @@ impl HopAggregate {
 
 fn saturating_release(level: &AtomicU64, bytes: u64) {
     // The closure always returns `Some`, so the update cannot fail.
-    let _ = level.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+    let _ = level.try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
         Some(held.saturating_sub(bytes))
     });
 }

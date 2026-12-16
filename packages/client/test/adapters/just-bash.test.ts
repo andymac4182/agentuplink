@@ -162,7 +162,7 @@ describe('what this view cannot do, said explicitly', () => {
   });
 
   it('names the one defense-in-depth exclusion a remote filesystem needs', () => {
-    // just-bash 3.4.2 blocks `globalThis.setTimeout` for the duration of a
+    // just-bash 3.6.4 blocks `globalThis.setTimeout` for the duration of a
     // script, and the shared client arms a timer for every request deadline —
     // so without this exclusion the first `cat` fails before a byte is sent.
     // `test/peers/` proves that one is enough and that nothing else is needed.

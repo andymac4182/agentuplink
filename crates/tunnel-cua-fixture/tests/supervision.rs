@@ -59,17 +59,7 @@ const LIMIT: u64 = 64 << 10;
 // ------------------------------------------------------------------ helpers
 
 fn fixture_binary() -> PathBuf {
-    let mut path = std::env::current_exe().expect("test binary path");
-    path.pop();
-    if path.file_name().is_some_and(|name| name == "deps") {
-        path.pop();
-    }
-    let binary = path.join("tunnel-cua-fixture");
-    assert!(
-        binary.is_file(),
-        "the fixture binary must be built; run the workspace test command, not a bare -p run"
-    );
-    binary
+    PathBuf::from(env!("CARGO_BIN_EXE_tunnel-cua-fixture"))
 }
 
 fn supervised(workspace: &Path) -> BackendProcess {

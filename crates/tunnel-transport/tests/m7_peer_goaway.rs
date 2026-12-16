@@ -48,7 +48,7 @@ struct FixturePki {
 
 impl FixturePki {
     fn new() -> Self {
-        let ca_key = KeyPair::generate().expect("GOAWAY CA key");
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("GOAWAY CA key");
         let mut params = CertificateParams::default();
         params
             .distinguished_name
@@ -64,7 +64,7 @@ impl FixturePki {
     }
 
     fn issue_peer(&self, node_id: &str) -> Leaf {
-        let key = KeyPair::generate().expect("GOAWAY peer key");
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("GOAWAY peer key");
         let mut params =
             CertificateParams::new(vec![SERVER_NAME.to_owned()]).expect("GOAWAY peer params");
         params
@@ -80,8 +80,10 @@ impl FixturePki {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
+        let issuer =
+            rcgen::Issuer::from_ca_cert_der(self.ca.der(), &self.ca_key).expect("GOAWAY CA issuer");
         let certificate = params
-            .signed_by(&key, &self.ca, &self.ca_key)
+            .signed_by(&key, &issuer)
             .expect("GOAWAY peer certificate");
         Leaf {
             certificate_pem: certificate.pem(),

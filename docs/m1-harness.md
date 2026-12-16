@@ -153,20 +153,20 @@ files. There is no automatic enrollment or local certificate issuer in M1.
 The runtime client configuration is checked with `RuntimeConfig`:
 
 ```sh
-cargo run --locked -p tunnel-client -- \
+cargo run --locked -p tunnel-exit-node -- \
   config check --config examples/m1-client.toml
 
-cargo run --locked -p tunnel-client -- \
+cargo run --locked -p tunnel-exit-node -- \
   credentials create --config examples/m1-client.toml \
   --csr-out credentials/device.csr.pem
 
 # Have the approved external issuer sign credentials/device.csr.pem.
-cargo run --locked -p tunnel-client -- \
+cargo run --locked -p tunnel-exit-node -- \
   credentials import --config examples/m1-client.toml \
   --certificate credentials/device-cert-chain.pem \
   --server-ca credentials/relay-ca.pem
 
-cargo run --locked -p tunnel-client -- \
+cargo run --locked -p tunnel-exit-node -- \
   connect --config examples/m1-client.toml
 ```
 
@@ -179,7 +179,7 @@ versioned structured diagnostics.
 The legacy command remains available for the bootstrap configuration type:
 
 ```sh
-cargo run --locked -p tunnel-client -- check-config examples/client.toml
+cargo run --locked -p tunnel-exit-node -- check-config examples/client.toml
 ```
 
 `check-config` parses `tunnel_core::ClientConfig` and its historical rotation

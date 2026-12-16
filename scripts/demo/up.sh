@@ -7,7 +7,7 @@
 #   * `tunnel-relay serve` against that Redis, its namespace activated and
 #     provisioned with the shipped commands (provision-catalog, add-service,
 #     set-grant),
-#   * one device (`tunnel-client connect`) exporting every feature plug-in in
+#   * one device (`tunnel-exit-node connect`) exporting every feature plug-in in
 #     scripts/demo/features/ that is marked ready, plus their backends.
 #
 # Idempotent: when the demo is already up and healthy it says so and exits 0;
@@ -19,6 +19,10 @@
 #
 # Set DEMO_BIN_DIR to use prebuilt binaries (an unpacked release's bin/, for
 # example) instead of building with cargo.
+#
+# Prerequisite: OpenSSL >= 3.5 with ML-DSA-65 support. The direct device
+# listener uses ML-DSA-65 roots and leaves. `server-ca.pem` remains a classical
+# consumer/Redis trust bundle for curl, Python and the local status helpers.
 set -eu
 . "$(dirname "$0")/lib/common.sh"
 
@@ -64,6 +68,13 @@ demo_say "pre-flight"
 for cmd in openssl python3 curl nc uuidgen; do
   command -v "$cmd" >/dev/null 2>&1 || demo_die "missing required command: $cmd"
 done
+probe=$(mktemp -d "${TMPDIR:-/tmp}/agentuplink-mldsa.XXXXXX")
+if ! openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=agent-uplink ML-DSA capability probe" \
+  -keyout "$probe/key.pem" -out "$probe/request.csr" >/dev/null 2>&1; then
+  rm -rf "$probe"
+  demo_die "OpenSSL >= 3.5 with ML-DSA-65 support is required for direct device mTLS (found: $(openssl version 2>/dev/null || echo unknown))"
+fi
+rm -rf "$probe"
 for port in "$DEMO_CONSUMER_PORT" "$DEMO_DEVICE_PORT" "$DEMO_REDIS_PORT" "$DEMO_WEB_PORT"; do
   demo_port_free "$port" || demo_die "port $port is in use; stop what holds it or set DEMO_*_PORT"
 done
@@ -71,7 +82,7 @@ demo_ok "docker, openssl, python3 and curl present; ports $DEMO_CONSUMER_PORT $D
 
 # Which plug-ins are ready, and what they need built.
 ready_features=
-packages="tunnel-relay tunnel-client tunnel-deadman"
+packages="tunnel-relay tunnel-exit-node tunnel-deadman"
 for f in $(demo_feature_files); do
   (demo_load_feature "$f"; [ "$FEATURE_READY" = 1 ]) || continue
   name=$(demo_load_feature "$f"; printf '%s' "$FEATURE_NAME")
@@ -101,7 +112,7 @@ if [ -z "${DEMO_BIN_DIR:-}" ]; then
 fi
 for p in $packages; do [ -x "$(demo_bin "$p")" ] || demo_die "missing binary $(demo_bin "$p")"; done
 RELAY=$(demo_bin tunnel-relay)
-CLIENT=$(demo_bin tunnel-client)
+CLIENT=$(demo_bin tunnel-exit-node)
 demo_ok "binaries: $(dirname "$RELAY")"
 
 # ------------------------------------------------------------------ state + PKI
@@ -128,17 +139,29 @@ demo_say "generating synthetic PKI and issuer in $DEMO_STATE (gitignored)"
 (
   cd "$DEMO_PKI"
   printf 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n' >ca-ext.cnf
-  for ca in server-ca device-ca; do
-    openssl req -new -newkey rsa:2048 -nodes -subj "/CN=Agent Uplink demo $ca (synthetic)" \
-      -keyout "$ca-key.pem" -out "$ca.csr" 2>/dev/null
-    openssl x509 -req -in "$ca.csr" -signkey "$ca-key.pem" -days 2 -extfile ca-ext.cnf -out "$ca.pem" 2>/dev/null
-  done
+  openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=Agent Uplink demo direct server CA (synthetic)" \
+    -keyout relay-ca-key.pem -out relay-ca.csr 2>/dev/null
+  openssl x509 -req -in relay-ca.csr -signkey relay-ca-key.pem -days 2 -extfile ca-ext.cnf -out relay-ca.pem 2>/dev/null
+  openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=Agent Uplink demo device CA (synthetic)" \
+    -keyout device-ca-key.pem -out device-ca.csr 2>/dev/null
+  openssl x509 -req -in device-ca.csr -signkey device-ca-key.pem -days 2 -extfile ca-ext.cnf -out device-ca.pem 2>/dev/null
+  openssl req -new -newkey rsa:2048 -nodes -subj "/CN=Agent Uplink demo consumer CA (synthetic)" \
+    -keyout server-ca-key.pem -out server-ca.csr 2>/dev/null
+  openssl x509 -req -in server-ca.csr -signkey server-ca-key.pem -days 2 -extfile ca-ext.cnf -out server-ca.pem 2>/dev/null
+  openssl req -new -newkey rsa:2048 -nodes -subj "/CN=Agent Uplink demo Redis CA (synthetic)" \
+    -keyout redis-ca-key.pem -out redis-ca.csr 2>/dev/null
+  openssl x509 -req -in redis-ca.csr -signkey redis-ca-key.pem -days 2 -extfile ca-ext.cnf -out redis-ca.pem 2>/dev/null
   printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n' >server-ext.cnf
-  for srv in relay redis; do
-    openssl req -new -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout "$srv-key.pem" -out "$srv.csr" 2>/dev/null
-    openssl x509 -req -in "$srv.csr" -CA server-ca.pem -CAkey server-ca-key.pem -CAcreateserial \
-      -days 2 -extfile server-ext.cnf -out "$srv.pem" 2>/dev/null
-  done
+  openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=localhost" -keyout relay-key.pem -out relay.csr 2>/dev/null
+  openssl x509 -req -in relay.csr -CA relay-ca.pem -CAkey relay-ca-key.pem -CAcreateserial \
+    -days 2 -extfile server-ext.cnf -out relay.pem 2>/dev/null
+  openssl req -new -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout consumer-key.pem -out consumer.csr 2>/dev/null
+  openssl x509 -req -in consumer.csr -CA server-ca.pem -CAkey server-ca-key.pem -CAcreateserial \
+    -days 2 -extfile server-ext.cnf -out consumer.pem 2>/dev/null
+  openssl req -new -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout redis-key.pem -out redis.csr 2>/dev/null
+  openssl x509 -req -in redis.csr -CA redis-ca.pem -CAkey redis-ca-key.pem -CAcreateserial \
+    -days 2 -extfile server-ext.cnf -out redis.pem 2>/dev/null
+  cat redis-ca.pem >>server-ca.pem
   # The Redis container runs as its own user; its synthetic key must be
   # readable there. It lives only in this throwaway state directory.
   mkdir -p redis-tls && cp redis.pem redis-key.pem server-ca.pem redis-tls/ && chmod 755 redis-tls && chmod 644 redis-tls/*
@@ -154,7 +177,7 @@ print(json.dumps({"keys": [{"kty": "RSA", "kid": sys.argv[2], "alg": "RS256", "u
 PY
   rm -f ./*.csr
 )
-demo_ok "server CA, device CA, relay and Redis certificates, token issuer"
+demo_ok "ML-DSA-65 direct server/device certificates, classical consumer/Redis trust bundle, token issuer"
 
 # ------------------------------------------------------------------ Redis
 demo_say "starting throwaway Redis container $DEMO_REDIS_CONTAINER (TLS, 127.0.0.1:$DEMO_REDIS_PORT)"
@@ -206,8 +229,8 @@ redis_namespace = "$DEMO_NAMESPACE"
 device_tls_cert_chain = "$DEMO_PKI/relay.pem"
 device_tls_private_key = "$DEMO_PKI/relay-key.pem"
 device_tls_client_ca = "$DEMO_PKI/device-ca.pem"
-consumer_tls_cert_chain = "$DEMO_PKI/relay.pem"
-consumer_tls_private_key = "$DEMO_PKI/relay-key.pem"
+consumer_tls_cert_chain = "$DEMO_PKI/consumer.pem"
+consumer_tls_private_key = "$DEMO_PKI/consumer-key.pem"
 node_id = "relay-demo-local"
 deployment_incarnation = "$DEMO_INCARNATION"
 max_devices_per_user = 16
@@ -269,10 +292,10 @@ printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=c
 openssl x509 -req -in "$DEVICE_DIR/device.csr" -CA "$DEMO_PKI/device-ca.pem" -CAkey "$DEMO_PKI/device-ca-key.pem" \
   -CAcreateserial -days 1 -extfile "$DEMO_PKI/device-ext.cnf" -out "$DEVICE_DIR/device-cert.pem" 2>/dev/null
 "$CLIENT" credentials import --config "$DEVICE_DIR/client.toml" --certificate device-cert.pem \
-  --server-ca "$DEMO_PKI/server-ca.pem" >>"$DEMO_LOGS/credentials.log" 2>&1 ||
+  --server-ca "$DEMO_PKI/relay-ca.pem" >>"$DEMO_LOGS/credentials.log" 2>&1 ||
   { cat "$DEMO_LOGS/credentials.log" >&2; demo_die "credentials import failed"; }
 "$CLIENT" doctor --config "$DEVICE_DIR/client.toml" --json >"$DEMO_LOGS/doctor.log" 2>&1 ||
-  { cat "$DEMO_LOGS/doctor.log" >&2; demo_die "tunnel-client doctor failed"; }
+  { cat "$DEMO_LOGS/doctor.log" >&2; demo_die "tunnel-exit-node doctor failed"; }
 demo_ok "device $DEMO_DEVICE: key, certificate and profile healthy (doctor ok)"
 
 # ------------------------------------------------------------------ catalog
@@ -345,7 +368,7 @@ demo_ok "relay ready (/readyz 200)"
 for name in $ready_features; do
   (demo_load_feature "$(demo_feature_file "$name")"; feature_start) || demo_die "backend for $name failed to start"
 done
-demo_say "connecting the device (tunnel-client connect)"
+demo_say "connecting the device (tunnel-exit-node connect)"
 demo_spawn device "$DEMO_LOGS/device.log" "$CLIENT" connect --config "$DEVICE_DIR/client.toml" --json
 i=0
 until grep -q '"phase":"active"' "$DEMO_LOGS/device.log" 2>/dev/null; do

@@ -130,7 +130,7 @@ METADATA = CRATE / "src" / "metadata.rs"
 RELAY = REPO / "crates" / "tunnel-relay"
 RELAY_FS = RELAY / "src" / "http" / "fs.rs"
 RELAY_ACTOR = RELAY / "src" / "actor.rs"
-CLIENT = REPO / "crates" / "tunnel-client"
+CLIENT = REPO / "crates" / "tunnel-exit-node"
 CLIENT_FS = CLIENT / "src" / "fs_export.rs"
 
 CLIENT_PKG = REPO / "packages" / "client"
@@ -1522,7 +1522,7 @@ GATE4_TEST = [
     "-p",
     "tunnel-relay",
     "-p",
-    "tunnel-client",
+    "tunnel-exit-node",
     "--lib",
     "--tests",
 ]

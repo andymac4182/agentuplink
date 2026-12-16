@@ -11,10 +11,11 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose, PublicKeyData, SanType, SerialNumber,
+    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose,
+    PublicKeyData, SanType, SerialNumber, SigningKey,
 };
 use sha2::{Digest, Sha256};
 use uuid::{Uuid, Version};
@@ -34,9 +35,55 @@ const CERTIFICATE_LABEL: &str = "CERTIFICATE";
 const PRIVATE_KEY_LABEL: &str = "PRIVATE KEY";
 const EC_PRIVATE_KEY_LABEL: &str = "EC PRIVATE KEY";
 const ISSUER_COMMON_NAME: &str = "Agent Uplink demo enrollment CA";
+const OID_ML_DSA_65: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 18];
+const ML_DSA_65_PUBLIC_KEY_LEN: usize = 1_952;
 
-// These are deliberately conservative.  They bound every allocation made by
-// the PEM parser while leaving ample room for a normal P-256 CSR and CA.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KeyAlgorithm {
+    P256,
+    MlDsa65,
+}
+
+/// Issuance profiles are deliberately selected by the isolated enrollment
+/// settings. The default is the post-quantum profile; the classical profile is
+/// an explicit CloudFront compatibility exception, not a general fallback.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+pub(super) enum IssuanceProfile {
+    #[default]
+    #[serde(rename = "ml-dsa-65")]
+    MlDsa65,
+    #[serde(rename = "cloudfront-classical-p256")]
+    CloudFrontClassicalP256,
+}
+
+impl IssuanceProfile {
+    fn accepts(self, algorithm: KeyAlgorithm) -> bool {
+        matches!(
+            (self, algorithm),
+            (Self::MlDsa65, KeyAlgorithm::MlDsa65)
+                | (Self::CloudFrontClassicalP256, KeyAlgorithm::P256)
+        )
+    }
+}
+
+impl KeyAlgorithm {
+    fn rcgen(self) -> &'static rcgen::SignatureAlgorithm {
+        match self {
+            Self::P256 => &rcgen::PKCS_ECDSA_P256_SHA256,
+            Self::MlDsa65 => &rcgen::PKCS_ML_DSA_65,
+        }
+    }
+
+    fn scheme(self) -> rustls::SignatureScheme {
+        match self {
+            Self::P256 => rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            Self::MlDsa65 => rustls::SignatureScheme::ML_DSA_65,
+        }
+    }
+}
+
+// These are deliberately conservative. They bound every allocation made by
+// the PEM parser while leaving room for ML-DSA-65 CSR and CA material.
 const MAX_PEM_INPUT: usize = 128 * 1024;
 const MAX_CSR_DER: usize = 16 * 1024;
 const MAX_CERTIFICATE_DER: usize = 64 * 1024;
@@ -55,6 +102,7 @@ const INVALID_CERTIFICATE: &str = "issued certificate failed verification";
 /// needs when it signs a certificate for a key it did not generate itself.
 struct CsrPublicKey {
     point: Vec<u8>,
+    algorithm: KeyAlgorithm,
 }
 
 impl PublicKeyData for CsrPublicKey {
@@ -62,56 +110,76 @@ impl PublicKeyData for CsrPublicKey {
         &self.point
     }
 
-    fn algorithm(&self) -> &rcgen::SignatureAlgorithm {
-        &rcgen::PKCS_ECDSA_P256_SHA256
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        self.algorithm.rcgen()
     }
 }
 
 struct ParsedCsr {
     fingerprint: String,
     public_key: CsrPublicKey,
+    algorithm: KeyAlgorithm,
 }
 
 struct ParsedIssuer {
     valid_from: i64,
     pem: String,
+    der: Vec<u8>,
     subject_public_key: Vec<u8>,
-    subject_public_point: Vec<u8>,
+    subject_public_key_bits: Vec<u8>,
+    algorithm: KeyAlgorithm,
 }
 
-/// Keep the issuer key behind rustls' validated signing-key boundary.  This
-/// accepts both PKCS#8 and SEC1 PEM emitted by OpenSSL while rcgen only needs
-/// the public point and a callback for the issuer signatures.
+/// Keep the issuer key behind rustls' validated AWS-LC signing-key boundary.
+/// This accepts PKCS#8 and SEC1 P-256 PEM plus PKCS#8 ML-DSA-65 PEM while
+/// rcgen only needs the public key bytes and a signing callback.
 #[derive(Debug)]
 struct RemoteIssuerKey {
     signer: Arc<dyn rustls::sign::SigningKey>,
     point: Vec<u8>,
+    algorithm: KeyAlgorithm,
 }
 
-impl rcgen::RemoteKeyPair for RemoteIssuerKey {
-    fn public_key(&self) -> &[u8] {
-        &self.point
-    }
-
+impl SigningKey for RemoteIssuerKey {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
         let signer = self
             .signer
-            .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
+            .choose_scheme(&[self.algorithm.scheme()])
             .ok_or(rcgen::Error::RemoteKeyError)?;
         signer
             .sign(message)
             .map_err(|_| rcgen::Error::RemoteKeyError)
     }
+}
+
+impl PublicKeyData for RemoteIssuerKey {
+    fn der_bytes(&self) -> &[u8] {
+        &self.point
+    }
 
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        &rcgen::PKCS_ECDSA_P256_SHA256
+        self.algorithm.rcgen()
     }
 }
 
-/// Inspect a tunnel-client CSR and return its uppercase SHA-256 SPKI
+/// Inspect an exit-node CSR and return its uppercase SHA-256 SPKI
 /// fingerprint.  The returned string is the exact approval value accepted by
 /// [`issue`].
-pub(super) fn inspect(device: Uuid, csr: &str) -> Result<String, &'static str> {
+pub(super) fn inspect_for_profile(
+    device: Uuid,
+    csr: &str,
+    profile: IssuanceProfile,
+) -> Result<String, &'static str> {
+    let _ = canonical_device_name(device)?;
+    let parsed = parse_csr(device, csr)?;
+    if !profile.accepts(parsed.algorithm) {
+        return Err(INVALID_CSR_PROFILE);
+    }
+    Ok(parsed.fingerprint)
+}
+
+#[cfg(test)]
+fn inspect(device: Uuid, csr: &str) -> Result<String, &'static str> {
     let _ = canonical_device_name(device)?;
     Ok(parse_csr(device, csr)?.fingerprint)
 }
@@ -122,12 +190,36 @@ pub(super) fn inspect(device: Uuid, csr: &str) -> Result<String, &'static str> {
 /// the supplied issuer certificate.  This function validates the chain with
 /// the same transport verifier used for device admission, but that check does
 /// not prove possession of the leaf private key.
-pub(super) fn issue(
+#[cfg(test)]
+fn issue(
     device: Uuid,
     csr: &str,
     expected_fingerprint: &str,
     issuer_cert: &str,
     issuer_key: &str,
+    now: i64,
+) -> Result<(String, i64), &'static str> {
+    issue_with_profile(
+        device,
+        csr,
+        expected_fingerprint,
+        issuer_cert,
+        issuer_key,
+        IssuanceProfile::default(),
+        now,
+    )
+}
+
+/// Issue using an explicitly selected demo profile. Classical P-256 issuance
+/// is intentionally unavailable through [`issue`] and must be selected by the
+/// dedicated CloudFront compatibility configuration.
+pub(super) fn issue_with_profile(
+    device: Uuid,
+    csr: &str,
+    expected_fingerprint: &str,
+    issuer_cert: &str,
+    issuer_key: &str,
+    profile: IssuanceProfile,
     now: i64,
 ) -> Result<(String, i64), &'static str> {
     let device_name = canonical_device_name(device)?;
@@ -152,30 +244,37 @@ pub(super) fn issue(
         time::OffsetDateTime::from_unix_timestamp(now_minus_margin.max(parsed_issuer.valid_from))
             .map_err(|_| INVALID_TIME)?;
 
+    // The demo intentionally supports only two complete algorithm pairs. A
+    // classical CA may issue only for a classical P-256 CSR, and a PQ CA may
+    // issue only for an ML-DSA-65 CSR. In particular, do not silently create a
+    // mixed classical/PQ chain when a caller supplies mismatched material.
+    if parsed_csr.algorithm != parsed_issuer.algorithm || !profile.accepts(parsed_csr.algorithm) {
+        return Err(INVALID_CSR_PROFILE);
+    }
+
     let issuer_key_der = parse_single_pem(
         issuer_key,
         &[PRIVATE_KEY_LABEL, EC_PRIVATE_KEY_LABEL],
         MAX_PRIVATE_KEY_DER,
     )
     .map_err(|_| INVALID_ISSUER_KEY)?;
-    // Keep the decoded private bytes in wipe-on-drop storage.  The validated
-    // rustls provider owns its signing copy; this temporary is still erased on
+    // Keep the decoded private bytes in wipe-on-drop storage. The validated
+    // AWS-LC provider owns its signing copy; this temporary is still erased on
     // every error path.
     let issuer_key_der = Zeroizing::new(issuer_key_der);
     let issuer_key = load_issuer_key(&issuer_key_der, &parsed_issuer)?;
-    if issuer_key.algorithm() != &rcgen::PKCS_ECDSA_P256_SHA256
-        || issuer_key.public_key_der().as_slice() != parsed_issuer.subject_public_key.as_slice()
+    if issuer_key.algorithm != parsed_issuer.algorithm
+        || issuer_key.subject_public_key_info() != parsed_issuer.subject_public_key
     {
         return Err(INVALID_ISSUER_KEY);
     }
 
-    let mut issuer_params = CertificateParams::default();
-    issuer_params.distinguished_name = distinguished_name(ISSUER_COMMON_NAME);
-    issuer_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-    issuer_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-    let issuer = issuer_params
-        .self_signed(&issuer_key)
-        .map_err(|_| INVALID_ISSUER)?;
+    // Preserve the supplied issuer's complete distinguished name and key
+    // identifier. This keeps the returned chain byte-for-byte anchored to the
+    // operator's CA instead of synthesizing a look-alike issuer.
+    let issuer_der = rustls::pki_types::CertificateDer::from(parsed_issuer.der.clone());
+    let issuer =
+        rcgen::Issuer::from_ca_cert_der(&issuer_der, &issuer_key).map_err(|_| INVALID_ISSUER)?;
 
     let mut leaf_params = CertificateParams::default();
     leaf_params.distinguished_name = distinguished_name(&device_name);
@@ -192,12 +291,19 @@ pub(super) fn issue(
     leaf_params.serial_number = Some(random_serial());
 
     let leaf = leaf_params
-        .signed_by(&parsed_csr.public_key, &issuer, &issuer_key)
+        .signed_by(&parsed_csr.public_key, &issuer)
         .map_err(|_| INVALID_CERTIFICATE)?;
     let leaf_der = rustls::pki_types::CertificateDer::from(leaf.der().to_vec());
-    let verifier =
-        tunnel_transport::KeyProofVerifier::from_client_ca_pem(parsed_issuer.pem.as_bytes())
-            .map_err(|_| INVALID_CERTIFICATE)?;
+    let ca = parsed_issuer.pem.as_bytes();
+    let verifier = match profile {
+        IssuanceProfile::MlDsa65 => {
+            tunnel_transport::KeyProofVerifier::from_ml_dsa_65_client_ca_pem(ca)
+        }
+        IssuanceProfile::CloudFrontClassicalP256 => {
+            tunnel_transport::KeyProofVerifier::from_client_ca_pem(ca)
+        }
+    }
+    .map_err(|_| INVALID_CERTIFICATE)?;
     let now_system = UNIX_EPOCH
         .checked_add(Duration::from_secs(
             u64::try_from(now).map_err(|_| INVALID_TIME)?,
@@ -240,26 +346,11 @@ fn parse_csr(device: Uuid, pem: &str) -> Result<ParsedCsr, &'static str> {
     {
         return Err(INVALID_CSR_PROFILE);
     }
-    if csr.signature_algorithm.algorithm != OID_SIG_ECDSA_WITH_SHA256
-        || csr.signature_algorithm.parameters.is_some()
-        || csr
-            .certification_request_info
-            .subject_pki
-            .algorithm
-            .algorithm
-            != OID_KEY_TYPE_EC_PUBLIC_KEY
+    let algorithm = classify_spki(&csr.certification_request_info.subject_pki)
+        .map_err(|_| INVALID_CSR_PROFILE)?;
+    if classify_signature_algorithm(&csr.signature_algorithm).map_err(|_| INVALID_CSR_PROFILE)?
+        != algorithm
     {
-        return Err(INVALID_CSR_PROFILE);
-    }
-    let parameters = csr
-        .certification_request_info
-        .subject_pki
-        .algorithm
-        .parameters
-        .as_ref()
-        .and_then(|value| value.as_oid().ok())
-        .ok_or(INVALID_CSR_PROFILE)?;
-    if parameters != OID_EC_P256 {
         return Err(INVALID_CSR_PROFILE);
     }
     let point = csr
@@ -268,10 +359,25 @@ fn parse_csr(device: Uuid, pem: &str) -> Result<ParsedCsr, &'static str> {
         .subject_public_key
         .data
         .as_ref();
-    if point.len() != 65 || point.first() != Some(&4) {
+    if csr
+        .certification_request_info
+        .subject_pki
+        .subject_public_key
+        .unused_bits
+        != 0
+        || csr.signature_value.unused_bits != 0
+    {
         return Err(INVALID_CSR_PROFILE);
     }
-    csr.verify_signature().map_err(|_| INVALID_CSR)?;
+    match algorithm {
+        KeyAlgorithm::P256 => csr.verify_signature().map_err(|_| INVALID_CSR)?,
+        KeyAlgorithm::MlDsa65 => verify_mldsa65(
+            point,
+            csr.certification_request_info.raw,
+            &csr.signature_value.data,
+        )
+        .map_err(|_| INVALID_CSR)?,
+    }
     validate_single_name(
         &csr.certification_request_info.subject,
         &format!("device/{expected_name}"),
@@ -281,8 +387,63 @@ fn parse_csr(device: Uuid, pem: &str) -> Result<ParsedCsr, &'static str> {
         fingerprint: fingerprint(csr.certification_request_info.subject_pki.raw),
         public_key: CsrPublicKey {
             point: point.to_vec(),
+            algorithm,
         },
+        algorithm,
     })
+}
+
+fn classify_spki(spki: &SubjectPublicKeyInfo<'_>) -> Result<KeyAlgorithm, ()> {
+    if spki.algorithm.algorithm == OID_KEY_TYPE_EC_PUBLIC_KEY {
+        let parameters = spki
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|value| value.as_oid().ok())
+            .ok_or(())?;
+        let point = spki.subject_public_key.data.as_ref();
+        if parameters == OID_EC_P256
+            && spki.subject_public_key.unused_bits == 0
+            && point.len() == 65
+            && point.first() == Some(&4)
+        {
+            return Ok(KeyAlgorithm::P256);
+        }
+        return Err(());
+    }
+
+    if oid_is(&spki.algorithm.algorithm, OID_ML_DSA_65)
+        && spki.algorithm.parameters.is_none()
+        && spki.subject_public_key.unused_bits == 0
+        && spki.subject_public_key.data.len() == ML_DSA_65_PUBLIC_KEY_LEN
+    {
+        return Ok(KeyAlgorithm::MlDsa65);
+    }
+    Err(())
+}
+
+fn classify_signature_algorithm(
+    algorithm: &x509_parser::x509::AlgorithmIdentifier<'_>,
+) -> Result<KeyAlgorithm, ()> {
+    if algorithm.algorithm == OID_SIG_ECDSA_WITH_SHA256 && algorithm.parameters.is_none() {
+        return Ok(KeyAlgorithm::P256);
+    }
+    if oid_is(&algorithm.algorithm, OID_ML_DSA_65) && algorithm.parameters.is_none() {
+        return Ok(KeyAlgorithm::MlDsa65);
+    }
+    Err(())
+}
+
+fn oid_is(oid: &x509_parser::oid_registry::Oid<'_>, expected: &[u64]) -> bool {
+    oid.iter()
+        .map(|components| components.eq(expected.iter().copied()))
+        .unwrap_or(false)
+}
+
+fn verify_mldsa65(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), ()> {
+    UnparsedPublicKey::new(&ML_DSA_65, public_key)
+        .verify(message, signature)
+        .map_err(|_| ())
 }
 
 fn validate_single_name(
@@ -320,10 +481,7 @@ fn validate_issuer(
 ) -> Result<ParsedIssuer, &'static str> {
     let (remainder, certificate) = parse_x509_certificate(&der).map_err(|_| INVALID_ISSUER)?;
     if !remainder.is_empty()
-        || certificate.signature_algorithm.algorithm != OID_SIG_ECDSA_WITH_SHA256
-        || certificate.tbs_certificate.signature.algorithm != OID_SIG_ECDSA_WITH_SHA256
-        || certificate.signature_algorithm.parameters.is_some()
-        || certificate.tbs_certificate.signature.parameters.is_some()
+        || certificate.signature_value.unused_bits != 0
         || certificate.tbs_certificate.issuer.as_raw()
             != certificate.tbs_certificate.subject.as_raw()
         || !certificate.validity().is_valid_at(valid_from)
@@ -331,12 +489,28 @@ fn validate_issuer(
     {
         return Err(INVALID_ISSUER);
     }
+    let public_algorithm = classify_spki(certificate.public_key()).map_err(|_| INVALID_ISSUER)?;
+    let signature_algorithm = classify_signature_algorithm(&certificate.signature_algorithm)
+        .map_err(|_| INVALID_ISSUER)?;
+    let tbs_signature_algorithm =
+        classify_signature_algorithm(&certificate.tbs_certificate.signature)
+            .map_err(|_| INVALID_ISSUER)?;
+    if public_algorithm != signature_algorithm || signature_algorithm != tbs_signature_algorithm {
+        return Err(INVALID_ISSUER);
+    }
     validate_single_name(&certificate.tbs_certificate.subject, ISSUER_COMMON_NAME)
         .map_err(|_| INVALID_ISSUER)?;
-    validate_p256_spki(certificate.public_key()).map_err(|_| INVALID_ISSUER)?;
-    certificate
-        .verify_signature(None)
-        .map_err(|_| INVALID_ISSUER)?;
+    match public_algorithm {
+        KeyAlgorithm::P256 => certificate
+            .verify_signature(None)
+            .map_err(|_| INVALID_ISSUER)?,
+        KeyAlgorithm::MlDsa65 => verify_mldsa65(
+            certificate.public_key().subject_public_key.data.as_ref(),
+            certificate.tbs_certificate.as_ref(),
+            &certificate.signature_value.data,
+        )
+        .map_err(|_| INVALID_ISSUER)?,
+    }
 
     let basic_constraints = certificate
         .basic_constraints()
@@ -357,14 +531,16 @@ fn validate_issuer(
         valid_from: certificate.validity().not_before.timestamp(),
         pem: encode_pem(CERTIFICATE_LABEL, &der),
         subject_public_key: certificate.public_key().raw.to_vec(),
-        subject_public_point: certificate.public_key().subject_public_key.data.to_vec(),
+        subject_public_key_bits: certificate.public_key().subject_public_key.data.to_vec(),
+        algorithm: public_algorithm,
+        der,
     })
 }
 
-fn load_issuer_key(der: &[u8], issuer: &ParsedIssuer) -> Result<KeyPair, &'static str> {
+fn load_issuer_key(der: &[u8], issuer: &ParsedIssuer) -> Result<RemoteIssuerKey, &'static str> {
     let private_key =
         rustls::pki_types::PrivateKeyDer::try_from(der.to_vec()).map_err(|_| INVALID_ISSUER_KEY)?;
-    let signer = rustls::crypto::ring::default_provider()
+    let signer = rustls::crypto::aws_lc_rs::default_provider()
         .key_provider
         .load_private_key(private_key)
         .map_err(|_| INVALID_ISSUER_KEY)?;
@@ -372,38 +548,15 @@ fn load_issuer_key(der: &[u8], issuer: &ParsedIssuer) -> Result<KeyPair, &'stati
     if public_key.as_ref() != issuer.subject_public_key.as_slice() {
         return Err(INVALID_ISSUER_KEY);
     }
-    let key = KeyPair::from_remote(Box::new(RemoteIssuerKey {
+    let key = RemoteIssuerKey {
         signer,
-        point: issuer.subject_public_point.clone(),
-    }))
-    .map_err(|_| INVALID_ISSUER_KEY)?;
-    if key.algorithm() != &rcgen::PKCS_ECDSA_P256_SHA256
-        || key.public_key_der().as_slice() != issuer.subject_public_key.as_slice()
-    {
+        point: issuer.subject_public_key_bits.clone(),
+        algorithm: issuer.algorithm,
+    };
+    if key.subject_public_key_info() != issuer.subject_public_key {
         return Err(INVALID_ISSUER_KEY);
     }
     Ok(key)
-}
-
-fn validate_p256_spki(spki: &SubjectPublicKeyInfo<'_>) -> Result<(), ()> {
-    if spki.algorithm.algorithm != OID_KEY_TYPE_EC_PUBLIC_KEY {
-        return Err(());
-    }
-    let parameters = spki
-        .algorithm
-        .parameters
-        .as_ref()
-        .and_then(|value| value.as_oid().ok())
-        .ok_or(())?;
-    if parameters != OID_EC_P256 {
-        return Err(());
-    }
-    let point = spki.subject_public_key.data.as_ref();
-    if point.len() == 65 && point.first() == Some(&4) {
-        Ok(())
-    } else {
-        Err(())
-    }
 }
 
 fn random_serial() -> SerialNumber {
@@ -480,6 +633,7 @@ fn encode_pem(label: &str, der: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcgen::{BasicConstraints, KeyPair};
 
     fn issuer() -> (String, String) {
         issuer_from(0)
@@ -496,13 +650,35 @@ mod tests {
         (certificate.pem(), key.serialize_pem())
     }
 
+    fn mldsa_issuer_from(start: i64) -> (String, String) {
+        let mut params = CertificateParams::default();
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(start).unwrap();
+        params.distinguished_name = distinguished_name(ISSUER_COMMON_NAME);
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("ML-DSA issuer key");
+        let certificate = params.self_signed(&key).expect("ML-DSA issuer certificate");
+        (certificate.pem(), key.serialize_pem())
+    }
+
     fn csr(device: Uuid) -> (String, String) {
+        csr_with_algorithm(device, &rcgen::PKCS_ECDSA_P256_SHA256)
+    }
+
+    fn mldsa_csr(device: Uuid) -> (String, String) {
+        csr_with_algorithm(device, &rcgen::PKCS_ML_DSA_65)
+    }
+
+    fn csr_with_algorithm(
+        device: Uuid,
+        algorithm: &'static rcgen::SignatureAlgorithm,
+    ) -> (String, String) {
         let mut params = CertificateParams::default();
         params.distinguished_name.push(
             DnType::CommonName,
             format!("device/{}", device.hyphenated()),
         );
-        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("device key");
+        let key = KeyPair::generate_for(algorithm).expect("device key");
         let request = params.serialize_request(&key).expect("CSR");
         (request.pem().expect("CSR PEM"), key.serialize_pem())
     }
@@ -527,7 +703,17 @@ mod tests {
         let fingerprint = inspect(device, &request).unwrap();
         let now = 1_700_000_000;
         let (ca, key) = issuer_from(now);
-        let sign = |at| issue(device, &request, &fingerprint, &ca, &key, at);
+        let sign = |at| {
+            issue_with_profile(
+                device,
+                &request,
+                &fingerprint,
+                &ca,
+                &key,
+                IssuanceProfile::CloudFrontClassicalP256,
+                at,
+            )
+        };
         assert!(sign(now - 1).is_err());
         let (chain, _) = sign(now).expect("immediate enrollment");
         let (_, leaf) = x509_parser::pem::parse_x509_pem(chain.as_bytes()).unwrap();
@@ -543,8 +729,16 @@ mod tests {
         let (issuer_cert, issuer_key) = issuer();
         let approval = inspect(device, &request).expect("inspect");
         let now = 1_700_000_000;
-        let (chain, expiry) =
-            issue(device, &request, &approval, &issuer_cert, &issuer_key, now).expect("issue");
+        let (chain, expiry) = issue_with_profile(
+            device,
+            &request,
+            &approval,
+            &issuer_cert,
+            &issuer_key,
+            IssuanceProfile::CloudFrontClassicalP256,
+            now,
+        )
+        .expect("issue");
         assert_eq!(expiry, now + 3_585);
         assert!(chain.starts_with("-----BEGIN CERTIFICATE-----\n"));
         assert_eq!(chain.matches("-----BEGIN CERTIFICATE-----").count(), 2);
@@ -559,12 +753,13 @@ mod tests {
         assert!(inspect(Uuid::new_v4(), &request).is_err());
         let (issuer_cert, issuer_key) = issuer();
         assert!(
-            issue(
+            issue_with_profile(
                 device,
                 &request,
                 "00",
                 &issuer_cert,
                 &issuer_key,
+                IssuanceProfile::CloudFrontClassicalP256,
                 1_700_000_000,
             )
             .is_err()
@@ -572,12 +767,13 @@ mod tests {
         let (_, wrong_key) = issuer();
         let approval = inspect(device, &request).expect("inspect");
         assert!(
-            issue(
+            issue_with_profile(
                 device,
                 &request,
                 &approval,
                 &issuer_cert,
                 &wrong_key,
+                IssuanceProfile::CloudFrontClassicalP256,
                 1_700_000_000,
             )
             .is_err()
@@ -604,5 +800,109 @@ mod tests {
             .pem()
             .expect("CSR PEM");
         assert!(inspect(device, &request).is_err());
+    }
+
+    #[test]
+    fn issue_supports_a_matching_ml_dsa_65_pair() {
+        let device = Uuid::new_v4();
+        let (request, _) = mldsa_csr(device);
+        let (issuer_cert, issuer_key) = mldsa_issuer_from(1_700_000_000);
+        let approval = inspect(device, &request).expect("inspect ML-DSA CSR");
+        let (chain, expiry) = issue(
+            device,
+            &request,
+            &approval,
+            &issuer_cert,
+            &issuer_key,
+            1_700_000_000,
+        )
+        .expect("issue ML-DSA certificate");
+        assert_eq!(expiry, 1_700_003_585);
+        assert_eq!(chain.matches("-----BEGIN CERTIFICATE-----").count(), 2);
+        let (_, leaf) = x509_parser::pem::parse_x509_pem(chain.as_bytes()).unwrap();
+        let leaf = leaf.parse_x509().unwrap();
+        assert!(oid_is(
+            &leaf.public_key().algorithm.algorithm,
+            OID_ML_DSA_65
+        ));
+        assert_eq!(
+            leaf.public_key().subject_public_key.data.len(),
+            ML_DSA_65_PUBLIC_KEY_LEN
+        );
+    }
+
+    #[test]
+    fn classical_issuance_requires_an_explicit_profile() {
+        let device = Uuid::new_v4();
+        let (request, _) = csr(device);
+        let (issuer_cert, issuer_key) = issuer();
+        let approval = inspect(device, &request).expect("inspect");
+        let now = 1_700_000_000;
+        assert!(issue(device, &request, &approval, &issuer_cert, &issuer_key, now).is_err());
+        assert!(
+            issue_with_profile(
+                device,
+                &request,
+                &approval,
+                &issuer_cert,
+                &issuer_key,
+                IssuanceProfile::CloudFrontClassicalP256,
+                now,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_mixed_classical_and_ml_dsa_pairs() {
+        let device = Uuid::new_v4();
+        let (classical_request, _) = csr(device);
+        let (pqc_request, _) = mldsa_csr(device);
+        let (classical_ca, classical_key) = issuer();
+        let (pqc_ca, pqc_key) = mldsa_issuer_from(0);
+        let now = 1_700_000_000;
+        let classical_approval = inspect(device, &classical_request).unwrap();
+        let pqc_approval = inspect(device, &pqc_request).unwrap();
+        for (request, allowed, denied) in [
+            (
+                &pqc_request,
+                IssuanceProfile::MlDsa65,
+                IssuanceProfile::CloudFrontClassicalP256,
+            ),
+            (
+                &classical_request,
+                IssuanceProfile::CloudFrontClassicalP256,
+                IssuanceProfile::MlDsa65,
+            ),
+        ] {
+            assert!(inspect_for_profile(device, request, allowed).is_ok());
+            assert_eq!(
+                inspect_for_profile(device, request, denied),
+                Err(INVALID_CSR_PROFILE)
+            );
+        }
+
+        assert!(
+            issue(
+                device,
+                &pqc_request,
+                &pqc_approval,
+                &classical_ca,
+                &classical_key,
+                now,
+            )
+            .is_err()
+        );
+        assert!(
+            issue(
+                device,
+                &classical_request,
+                &classical_approval,
+                &pqc_ca,
+                &pqc_key,
+                now,
+            )
+            .is_err()
+        );
     }
 }

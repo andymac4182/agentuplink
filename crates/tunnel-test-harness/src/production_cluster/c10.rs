@@ -18,7 +18,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
-use tunnel_client::{ConnectOptions, TransportProfile};
+use tunnel_exit_node::{ConnectOptions, TransportProfile};
 use tunnel_relay::ConsumerUpgradeBarrier;
 
 use super::admission::{
@@ -89,7 +89,7 @@ async fn shutdown_process_until(
 }
 
 async fn stop_client_until(
-    client: &tunnel_client::ConnectionHandle,
+    client: &tunnel_exit_node::ConnectionHandle,
     deadline: Instant,
     label: &str,
 ) -> Result<()> {
@@ -214,7 +214,7 @@ pub fn validate_c10_actual_path_evidence(evidence: &C10ActualPathEvidence) -> Re
 struct C10Resources {
     profile_root: Option<TempDir>,
     profile: Option<DeviceProfile>,
-    client: Option<tunnel_client::ConnectionHandle>,
+    client: Option<tunnel_exit_node::ConnectionHandle>,
     stream: Option<super::ConsumerStream>,
     fresh_process: Option<ManagedProcess>,
     fresh_stream: Option<super::ConsumerStream>,
@@ -409,7 +409,7 @@ async fn run_actual_path_inner(
     resources.profile = Some(profile);
     let client = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect(ConnectOptions {
+        tunnel_exit_node::connect(ConnectOptions {
             config: resources
                 .profile
                 .as_ref()

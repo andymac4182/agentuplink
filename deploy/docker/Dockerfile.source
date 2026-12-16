@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1.10
+#
+# Local/source-build image. build-source-image.sh creates a temporary,
+# allowlisted source context and selects one of the two final stages with
+# --target. Release CI should build deploy/docker/relay/Dockerfile or
+# deploy/docker/exit-node/Dockerfile from a verified release archive instead.
+
+# Keep this digest aligned with the repository's existing pinned Rust 1.100.1
+# builder. The builder is never present in the runtime image.
+FROM rust:1.100.1@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS build
+
+ENV RUSTUP_TOOLCHAIN=1.100.1 \
+    CARGO_BUILD_JOBS=3 \
+    CARGO_INCREMENTAL=0 \
+    CARGO_PROFILE_RELEASE_DEBUG=0 \
+    CARGO_PROFILE_RELEASE_STRIP=debuginfo \
+    CARGO_TERM_COLOR=never
+WORKDIR /source
+COPY . .
+
+# Both targets share this stage. Each runtime copies only its own binary.
+RUN cargo build --locked --release -p tunnel-relay -p tunnel-exit-node \
+      --bin tunnel-relay --bin tunnel-exit-node --features tunnel-exit-node/masque && \
+    install -d /out && \
+    install -m 0555 target/release/tunnel-relay target/release/tunnel-exit-node /out/
+
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd AS runtime
+
+ARG VERSION=local
+ARG REVISION=working-tree
+LABEL org.opencontainers.image.title="Agent Uplink" \
+      org.opencontainers.image.description="Minimal authenticated Agent Uplink runtime" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.source="https://github.com/andymac4182/agentuplink" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.base.name="gcr.io/distroless/cc-debian13:nonroot" \
+      org.opencontainers.image.base.digest="sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd"
+
+# The base supplies the glibc runtime, libgcc/libstdc++ and CA certificates.
+# A scratch final stage is intentionally not used: the current GNU release
+# artifacts are not a separately built static/musl variant and still need the
+# system trust store. Each selected final stage copies exactly one application
+# binary.
+FROM runtime AS relay
+COPY --from=build --chmod=0555 /out/tunnel-relay /usr/local/bin/tunnel-relay
+USER 65532:65532
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/tunnel-relay"]
+CMD ["serve", "--config", "/etc/agentuplink/relay.toml"]
+
+FROM runtime AS exit-node
+COPY --from=build --chmod=0555 /out/tunnel-exit-node /usr/local/bin/tunnel-exit-node
+USER 65532:65532
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/tunnel-exit-node"]
+CMD ["--help"]

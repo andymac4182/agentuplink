@@ -66,22 +66,8 @@ const SETTLE: Duration = Duration::from_millis(500);
 
 // ------------------------------------------------------------------ helpers
 
-fn beside_this_binary(name: &str) -> PathBuf {
-    let mut path = std::env::current_exe().expect("test binary path");
-    path.pop();
-    if path.file_name().is_some_and(|name| name == "deps") {
-        path.pop();
-    }
-    path.join(name)
-}
-
 fn fixture_binary() -> PathBuf {
-    let binary = beside_this_binary("tunnel-cua-fixture");
-    assert!(
-        binary.is_file(),
-        "the fixture binary must be built; run the workspace test command, not a bare -p run"
-    );
-    binary
+    PathBuf::from(env!("CARGO_BIN_EXE_tunnel-cua-fixture"))
 }
 
 /// The two places [`tunnel_deadman::sentinel_path`] looks, read straight off
@@ -97,12 +83,11 @@ fn helper_is_on_disk() -> bool {
     if directory.join(tunnel_deadman::SENTINEL_BIN).is_file() {
         return true;
     }
-    // A test binary lives in `target/<profile>/deps`, so the parent is the
-    // other candidate -- the same two-place search, spelled out here.
-    directory.file_name().is_some_and(|name| name == "deps")
-        && directory
-            .parent()
-            .is_some_and(|above| above.join(tunnel_deadman::SENTINEL_BIN).is_file())
+    // Cargo gives this integration test the path to the shipped fixture.
+    // Check its sibling independently of the runtime's test-path resolver.
+    fixture_binary()
+        .with_file_name(tunnel_deadman::SENTINEL_BIN)
+        .is_file()
 }
 
 /// The sentinel helper's path, or `None` having reported that this test **did

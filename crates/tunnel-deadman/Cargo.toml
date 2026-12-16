@@ -18,10 +18,10 @@ path = "src/main.rs"
 # `fs` is for `access(EXEC_OK)` in the sentinel resolution rule (M6-C08): a
 # mode-bit test answers "some execute bit is set", which is not the question
 # the caller is asking. See `is_executable_regular_file`.
-rustix = { version = "1.1", default-features = false, features = ["fs", "process", "std"] }
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std"] }
 
 [dev-dependencies]
-tempfile = "3.21"
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

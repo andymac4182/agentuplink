@@ -15,6 +15,9 @@ openssl x509 -in "$tls/fullchain.pem" -checkhost "$DEMO_DOMAIN" -noout | grep -q
 etc=/etc/agentuplink
 bin=/opt/agentuplink
 src=source/deploy/aws
+redis_tls=$bin/runtime/openssl-3.5.10
+test -f "$redis_tls/ssl/redis.cnf"
+test -x "$bin/runtime/node"
 for name in au-relay au-device au-phone; do
     if ! getent passwd "$name" >/dev/null; then
         useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$name"
@@ -116,6 +119,8 @@ User=redis
 StateDirectory=agentuplink-redis
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/agentuplink-redis
+Environment=LD_LIBRARY_PATH=/opt/agentuplink/runtime/openssl-3.5.10/lib
+Environment=OPENSSL_CONF=/opt/agentuplink/runtime/openssl-3.5.10/ssl/redis.cnf
 ExecStart=/usr/bin/redis-server /etc/agentuplink/redis/redis.conf
 IPAddressDeny=any
 IPAddressAllow=localhost
@@ -144,7 +149,7 @@ Wants=network-online.target
 User=au-phone
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-ExecStart=/usr/bin/node /opt/agentuplink/phone-server.cjs /etc/agentuplink/phone
+ExecStart=/opt/agentuplink/runtime/node /opt/agentuplink/phone-server.cjs /etc/agentuplink/phone
 RestartSec=5
 MemoryMax=160M
 EOF
@@ -177,7 +182,7 @@ StartLimitIntervalSec=0
 User=au-device
 RuntimeDirectory=agentuplink-device
 RuntimeDirectoryMode=0700
-ExecStart=/opt/agentuplink/tunnel-client connect --config /etc/agentuplink/device/client.toml --json
+ExecStart=/opt/agentuplink/tunnel-exit-node connect --config /etc/agentuplink/device/client.toml --json
 TimeoutStopSec=60
 SuccessExitStatus=130
 RestartSec=30
@@ -192,7 +197,7 @@ for name in redis status phone; do
     systemctl is-active --quiet "agentuplink-$name.service"
     echo "demo $name active"
 done
-runuser -u au-relay -- redis-cli --tls -h 127.0.0.1 --cacert "$etc/relay/redis/redis-ca.pem" \
+runuser -u au-relay -- env LD_LIBRARY_PATH="$redis_tls/lib" redis-cli --tls -h 127.0.0.1 --cacert "$etc/relay/redis/redis-ca.pem" \
     --cert "$etc/relay/redis/redis-client-cert.pem" --key "$etc/relay/redis/redis-client-key.pem" PING | grep -qx PONG
 curl -fsS --noproxy '*' --max-time 5 http://127.0.0.1:19485/status -o /dev/null
 curl -fsS --noproxy '*' --max-time 5 --resolve "$DEMO_DOMAIN:443:127.0.0.1" "https://$DEMO_DOMAIN/" -o /dev/null

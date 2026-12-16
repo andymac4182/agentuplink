@@ -27,7 +27,7 @@ The wrappers stay outside the public HTTP routes.
 #    macOS must keep the release library unstripped: Xcode's strip can leave
 #    a Mach-O LINKEDIT that Node refuses to map.
 if [ "$(uname -s)" = Darwin ]; then export CARGO_PROFILE_RELEASE_STRIP=none; fi
-cargo +1.95.0 build --locked --release -p relay-napi -p client-napi
+cargo +1.100.1 build --locked --release -p relay-napi -p client-napi
 target=$(node -p 'process.platform + "-" + process.arch')
 case "$target" in
   darwin-*) suffix=dylib; prefix=lib ;;

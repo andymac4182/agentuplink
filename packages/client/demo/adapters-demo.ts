@@ -67,7 +67,7 @@ const clip = (text: string, max = 240): string => (text.length > max ? `${text.s
  * ---------------------------------------------------------------------- */
 
 async function filesSdk(remote: RemoteFilesystem): Promise<Record<string, unknown>> {
-  heading('Files SDK 2.4.0: new Files({ adapter: createFilesAdapter({ remote, FilesError }) })');
+  heading('Files SDK 3.2.2: new Files({ adapter: createFilesAdapter({ remote, FilesError }) })');
   const files = new Files({ adapter: createFilesAdapter({ remote, FilesError }), retries: 0 });
 
   const keys: string[] = [];
@@ -106,7 +106,7 @@ async function filesSdk(remote: RemoteFilesystem): Promise<Record<string, unknow
  * ---------------------------------------------------------------------- */
 
 async function justBash(remote: RemoteFilesystem): Promise<Record<string, unknown>> {
-  heading('just-bash 3.4.2: new Bash({ fs: new TunnelJustBashFilesystem({ remote }) })');
+  heading('just-bash 3.6.4: new Bash({ fs: new TunnelJustBashFilesystem({ remote }) })');
   const fs = new TunnelJustBashFilesystem({ remote });
   const excluded: SecurityViolationType[] = [...REQUIRED_DEFENSE_EXCLUSIONS];
   const bash = new Bash({ fs, cwd: '/', defenseInDepth: { excludeViolationTypes: excluded } });
@@ -139,7 +139,7 @@ async function justBash(remote: RemoteFilesystem): Promise<Record<string, unknow
  * ---------------------------------------------------------------------- */
 
 async function mastra(remote: RemoteFilesystem): Promise<Record<string, unknown>> {
-  heading('Mastra 1.65.0: an Agent with a Workspace over TunnelMastraFilesystem, scripted model');
+  heading('Mastra 1.89.0: an Agent with a Workspace over TunnelMastraFilesystem, scripted model');
   const filesystem = new TunnelMastraFilesystem({ remote, errors: workspaceModule });
   const workspace = new Workspace({ filesystem });
   const writtenText = 'Written by a Mastra agent tool call.\n';
@@ -179,7 +179,7 @@ async function mastra(remote: RemoteFilesystem): Promise<Record<string, unknown>
  * ---------------------------------------------------------------------- */
 
 async function aiSdk(remote: RemoteFilesystem): Promise<Record<string, unknown>> {
-  heading('AI SDK 7.0.94: generateText over createFilesystemTools, scripted model');
+  heading('AI SDK 7.1.7: generateText over createFilesystemTools, scripted model');
   const tools = createFilesystemTools({ remote, maxReadBytes: 4096 });
   const writtenText = 'Written by an AI SDK tool call.\n';
   const { model, offered } = scriptedModel([
@@ -205,7 +205,7 @@ async function aiSdk(remote: RemoteFilesystem): Promise<Record<string, unknown>>
   }
   show('model text', result.text);
 
-  heading('AI SDK 7.0.94: FilesV4 via ai.uploadFile({ api: createFilesApi(...) })');
+  heading('AI SDK 7.1.7: FilesV4 via ai.uploadFile({ api: createFilesApi(...) })');
   const api = createFilesApi({ remote, uploadDirectory: '/uploads' });
   const uploadBytes = new TextEncoder().encode('A managed upload through FilesV4.\n');
   const uploaded = await uploadFile({ api, data: uploadBytes, mediaType: 'text/plain', filename: 'managed.txt' });

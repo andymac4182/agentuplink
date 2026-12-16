@@ -47,7 +47,7 @@ checksums, CLI help/version output, and metadata.  If --output-dir already
 contains files, a new run-* child is created so existing output is preserved.
 
 When an acceptance command follows --, it runs with
-TUNNEL_CLIENT_BIN=<bundle>/bin/tunnel-client and TUNNEL_ARTIFACT_DIR=<run>.
+TUNNEL_EXIT_NODE_BIN=<bundle>/bin/tunnel-exit-node and TUNNEL_ARTIFACT_DIR=<run>.
 If its basename is tunnel-test-harness or tunnel-relay and that binary was
 supplied above, the copied bundle member is executed.
 The command's stdout/stderr are left with the caller and are not archived.
@@ -310,7 +310,7 @@ if [ "$(uname -s)" != Darwin ]; then
     die "this verifier is restricted to the local macOS scope (uname -s was $(uname -s))"
 fi
 
-validate_binary tunnel-client "$client_input"
+validate_binary tunnel-exit-node "$client_input"
 client_path=$validate_binary_path
 client_file_type=$validate_binary_type
 
@@ -340,7 +340,7 @@ fi
 # client without one ships degraded process containment (M6-C06).  This
 # script is an observer and does not build, so it cannot conjure the file --
 # but it does not need a new flag from the caller in the normal case either,
-# because every directory that contains a freshly built tunnel-client also
+# because every directory that contains a freshly built tunnel-exit-node also
 # contains the tunnel-deadman built beside it.  Default to that, let
 # --deadman-bin override it, and fail rather than assemble a degraded bundle.
 if [ -z "$deadman_input" ]; then
@@ -427,7 +427,7 @@ copy_binary() {
         >> "$binary_records"
 }
 
-copy_binary tunnel-client "$client_path" "$client_file_type"
+copy_binary tunnel-exit-node "$client_path" "$client_file_type"
 copy_binary tunnel-deadman "$deadman_path" "$deadman_file_type"
 if [ -n "$harness_path" ]; then
     copy_binary tunnel-test-harness "$harness_path" "$harness_file_type"
@@ -551,7 +551,7 @@ chmod 0444 "$output_run/source-manifest.tsv"
 source_manifest_sha256=$(sha256_file "$output_run/source-manifest.tsv")
 binary_count=$(wc -l < "$binary_records" | tr -d ' ')
 
-client_bundle=$bin_dir/tunnel-client
+client_bundle=$bin_dir/tunnel-exit-node
 help_output=$output_run/cli-help.txt
 version_output=$output_run/cli-version.txt
 if run_bounded "$preflight_timeout_seconds" "$help_output" "$client_bundle" --help; then
@@ -559,27 +559,27 @@ if run_bounded "$preflight_timeout_seconds" "$help_output" "$client_bundle" --he
 else
     preflight_status=$?
     if [ "$preflight_status" -eq 124 ]; then
-        die "unpacked tunnel-client --help preflight timed out after ${preflight_timeout_seconds}s; inspect $help_output"
+        die "unpacked tunnel-exit-node --help preflight timed out after ${preflight_timeout_seconds}s; inspect $help_output"
     fi
     if [ "$preflight_status" -eq 125 ]; then
-        die "unpacked tunnel-client --help preflight timed out and direct-child cleanup failed; inspect $help_output"
+        die "unpacked tunnel-exit-node --help preflight timed out and direct-child cleanup failed; inspect $help_output"
     fi
-    die "unpacked tunnel-client --help preflight failed; inspect $help_output"
+    die "unpacked tunnel-exit-node --help preflight failed; inspect $help_output"
 fi
 if run_bounded "$preflight_timeout_seconds" "$version_output" "$client_bundle" --version; then
     :
 else
     preflight_status=$?
     if [ "$preflight_status" -eq 124 ]; then
-        die "unpacked tunnel-client --version preflight timed out after ${preflight_timeout_seconds}s; inspect $version_output"
+        die "unpacked tunnel-exit-node --version preflight timed out after ${preflight_timeout_seconds}s; inspect $version_output"
     fi
     if [ "$preflight_status" -eq 125 ]; then
-        die "unpacked tunnel-client --version preflight timed out and direct-child cleanup failed; inspect $version_output"
+        die "unpacked tunnel-exit-node --version preflight timed out and direct-child cleanup failed; inspect $version_output"
     fi
-    die "unpacked tunnel-client --version preflight failed; inspect $version_output"
+    die "unpacked tunnel-exit-node --version preflight failed; inspect $version_output"
 fi
-grep -q 'tunnel-client' "$help_output" || die "unpacked tunnel-client --help output lacks the CLI name"
-grep -q '^tunnel-client ' "$version_output" || die "unpacked tunnel-client --version output is unexpected"
+grep -q 'tunnel-exit-node' "$help_output" || die "unpacked tunnel-exit-node --help output lacks the CLI name"
+grep -q '^tunnel-exit-node ' "$version_output" || die "unpacked tunnel-exit-node --version output is unexpected"
 chmod 0444 "$help_output" "$version_output"
 
 run_cli_help() {
@@ -677,8 +677,8 @@ metadata_file=$output_run/artifact-metadata.txt
         printf 'codesign_%s=passed\n' "$binary_name"
         printf 'codesign_%s_log=%s\n' "$binary_name" "codesign-$binary_name.txt"
     done < "$binary_records"
-    printf '%s\n' 'tunnel_client_help=passed'
-    printf '%s\n' 'tunnel_client_version=passed'
+    printf '%s\n' 'tunnel_exit_node_help=passed'
+    printf '%s\n' 'tunnel_exit_node_version=passed'
     if [ -n "$harness_path" ]; then
         printf '%s\n' 'tunnel_test_harness_help=passed'
     fi
@@ -689,10 +689,10 @@ metadata_file=$output_run/artifact-metadata.txt
 } > "$metadata_file"
 chmod 0444 "$metadata_file"
 
-env_file=$output_run/tunnel-client-env.sh
+env_file=$output_run/tunnel-exit-node-env.sh
 {
     printf '%s\n' '# Source this file before the existing real acceptance command.'
-    printf 'export TUNNEL_CLIENT_BIN=%s\n' "$(shell_quote "$client_bundle")"
+    printf 'export TUNNEL_EXIT_NODE_BIN=%s\n' "$(shell_quote "$client_bundle")"
     printf 'export TUNNEL_ARTIFACT_DIR=%s\n' "$(shell_quote "$output_run")"
 } > "$env_file"
 chmod 0444 "$env_file"
@@ -731,8 +731,8 @@ if [ "$acceptance_requested" = true ]; then
     # Do not capture this command's output in the artifact: acceptance logs can
     # contain environment-specific paths or fixture details.  The caller can
     # redirect it to its selected evidence location.
-    echo "m7-local-artifact-verify: invoking supplied acceptance with TUNNEL_CLIENT_BIN=$client_bundle" >&2
-    if TUNNEL_CLIENT_BIN="$client_bundle" TUNNEL_ARTIFACT_DIR="$output_run" "$acceptance_command" "$@"; then
+    echo "m7-local-artifact-verify: invoking supplied acceptance with TUNNEL_EXIT_NODE_BIN=$client_bundle" >&2
+    if TUNNEL_EXIT_NODE_BIN="$client_bundle" TUNNEL_ARTIFACT_DIR="$output_run" "$acceptance_command" "$@"; then
         acceptance_status=0
     else
         acceptance_status=$?
@@ -751,7 +751,7 @@ fi
 echo "m7-local-artifact-verify: local macOS bundle prepared: $output_run"
 echo "m7-local-artifact-verify: source manifest: $output_run/source-manifest.tsv"
 echo "m7-local-artifact-verify: bundle client: $client_bundle"
-echo "m7-local-artifact-verify: source TUNNEL_CLIENT_BIN from: $env_file"
+echo "m7-local-artifact-verify: source TUNNEL_EXIT_NODE_BIN from: $env_file"
 if [ "$provenance_verified" = true ]; then
     echo "m7-local-artifact-verify: source-to-binary provenance VERIFIED against receipt $build_receipt_bundle_name (sha256 $build_receipt_sha256)"
     echo "m7-local-artifact-verify: every supplied binary sha256 matched the source-parity build receipt for HEAD $base_head"

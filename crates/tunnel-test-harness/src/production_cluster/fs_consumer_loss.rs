@@ -1,7 +1,7 @@
 //! A live 9P2000.L filesystem session **lost with a request outstanding**,
 //! over the real cluster: a consumer WSS session through the owning relay's
 //! public route, the owner actor, the device data WebSocket and
-//! `tunnel-client`'s filesystem export.
+//! `tunnel-exit-node`'s filesystem export.
 //!
 //! This is M4-06's *consumer loss* clause, and its contract is the **opposite**
 //! of the rotation clause's.  `docs/protocol.md` states both in one paragraph:
@@ -92,7 +92,7 @@
 use std::time::{Duration, Instant};
 
 use tokio::time::{sleep, timeout};
-use tunnel_client::{
+use tunnel_exit_node::{
     ConnectOptions, FsExportSettings, LocalExport, LocalExportKind, http_forward::HttpHandlers,
 };
 use tunnel_fs_ninep::{GETATTR_BASIC, Message, flags::O_RDONLY};
@@ -569,7 +569,7 @@ async fn run(
     // registry is empty.
     let mut client = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect_with_http_handlers(
+        tunnel_exit_node::connect_with_http_handlers(
             ConnectOptions::new(device_profile.config.clone()),
             HttpHandlers::new(),
         ),
@@ -677,7 +677,7 @@ async fn exercise(
     cluster: &ProductionCluster,
     harness: &RunningHarness,
     proxy: &ProxyHandle,
-    client: &tunnel_client::ConnectionHandle,
+    client: &tunnel_exit_node::ConnectionHandle,
     tenant_id: Uuid,
     device_id: Uuid,
     service: Uuid,

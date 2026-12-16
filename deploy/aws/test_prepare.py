@@ -102,6 +102,20 @@ class PrepareTests(unittest.TestCase):
         self.assertTrue(relay["redis_namespace"].startswith("agent-tunnel-aws-"))
         self.assertNotEqual(relay["deployment_incarnation"], "replace-with-deployment-id")
 
+    def test_certificate_algorithm_is_explicit_per_runtime_profile(self) -> None:
+        cloudfront = self.bundle / "device/client.toml"
+        self.assertEqual(prepare._config_certificate_algorithm(cloudfront), prepare.CLASSICAL_P256)
+        with tempfile.TemporaryDirectory(prefix="agent-uplink-direct-profile-") as temporary:
+            direct = Path(temporary) / "client.toml"
+            direct.write_text(
+                cloudfront.read_text().replace(
+                    "wss://d123.cloudfront.net/v1/tunnel/control",
+                    "wss://127.0.0.1:9443/v1/tunnel/control",
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(prepare._config_certificate_algorithm(direct), prepare.ML_DSA_65)
+
     def test_certificates_have_expected_roles_and_pin(self) -> None:
         manifest = json.loads((self.bundle / "manifest.json").read_text())
         self.assertEqual(manifest["acm_region"], "us-east-1")
@@ -120,8 +134,16 @@ class PrepareTests(unittest.TestCase):
             f"URI:urn:agent-tunnel:device:{records['device']['id']}",
             device_text,
         )
+        self.assertIn("Public Key Algorithm: id-ecPublicKey", device_text)
+        self.assertIn("Signature Algorithm: ecdsa-with-SHA256", device_text)
         self.assertIn("TLS Web Client Authentication", device_text)
         self.assertIn("TLS Web Client Authentication", origin_text)
+        self.assertIn("Public Key Algorithm: id-ecPublicKey", origin_text)
+        self.assertIn("Signature Algorithm: ecdsa-with-SHA256", origin_text)
+        device_ca_text = _openssl(
+            "x509", "-in", str(device_ca), "-noout", "-text"
+        ).decode()
+        self.assertIn("Public Key Algorithm: id-ecPublicKey", device_ca_text)
         self.assertEqual(
             tomllib.loads((self.bundle / "relay/relay.toml").read_text())["cloudfront"][
                 "origin_client_spki_sha256"
@@ -145,8 +167,15 @@ class PrepareTests(unittest.TestCase):
         self.assertIn("tls-port 6379", config)
         self.assertIn("tls-auth-clients yes", config)
         self.assertNotIn("\nport 6379\n", "\n" + config)
-        self.assertTrue((self.bundle / "relay/redis/redis-client-cert.pem").is_file())
-        self.assertTrue((self.bundle / "relay/redis/redis-server-cert.pem").is_file())
+        self.assertIn('tls-protocols "TLSv1.3"', config)
+        self.assertNotIn("TLSv1.2", config)
+        for leaf in ("redis-ca.pem", "redis-server-cert.pem", "redis-client-cert.pem"):
+            with self.subTest(leaf=leaf):
+                text = _openssl(
+                    "x509", "-in", str(self.bundle / "relay/redis" / leaf), "-noout", "-text"
+                ).decode()
+                self.assertIn("Public Key Algorithm: ML-DSA-65", text)
+                self.assertIn("Signature Algorithm: ML-DSA-65", text)
 
     def test_token_subcommand_mints_only_the_single_scoped_identity(self) -> None:
         result = subprocess.run(

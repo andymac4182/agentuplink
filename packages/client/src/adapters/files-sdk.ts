@@ -1,7 +1,7 @@
 /**
  * The Files SDK adapter: one granted export, seen as an object store.
  *
- * `files-sdk` 2.4.0's extension seam is `Adapter<Raw>`, handed to
+ * `files-sdk` 3.2.2's extension seam is `Adapter<Raw>`, handed to
  * `new Files({ adapter })`. This module implements it over the shared client,
  * with **type-only** imports of the upstream declarations — so `tsc` checks the
  * adapter against the installed package's own `.d.ts` (that is the contract
@@ -37,7 +37,7 @@
  *
  * ## `partial` and `unknown`
  *
- * `FilesError` has five codes and no outcome vocabulary. The mapping is:
+ * `FilesError` has seven codes and no outcome vocabulary. The mapping is:
  * **every** ambiguous mutation becomes a `Provider` error with
  * `permanent: true`, carrying the shared client's `FilesystemError` as `cause`,
  * where `cause.outcome` still distinguishes `partial` from `unknown`. `applied`
@@ -62,6 +62,7 @@ import type {
   AdapterDownloadOptions,
   Body,
   DeleteOptions,
+  FileInfo,
   FilesError as FilesErrorType,
   ListOptions,
   ListResult,
@@ -292,12 +293,20 @@ export function createFilesAdapter(options: FilesAdapterOptions): FilesAdapter {
     return Number(stat.size);
   };
 
+  const fileInfo = (key: string, stat: Stat, size: number): FileInfo => ({
+    key,
+    size,
+    // "report `application/octet-stream` unless a separately documented
+    // inference policy applies". There is none, so there is one answer.
+    contentType: 'application/octet-stream',
+    lastModified: stat.modifiedAtMs,
+  });
+
   /**
-   * Build the `StoredFile` a `head` or a `download` answers with.
+   * Build the `StoredFile` a download answers with.
    *
-   * The body accessors are lazy, which is upstream's own documented behaviour
-   * for `head` ("those accessors lazily issue a full GET on first use"), and
-   * each of them reads through the shared client's materialization budget — so
+   * The body accessors are lazy, and each reads through the shared client's
+   * materialization budget — so
    * the ceiling is enforced against the **bytes that actually arrive**, not
    * against the `size` this stat observed. A file that grows under the read
    * fails rather than returning a prefix that looks whole.
@@ -319,13 +328,9 @@ export function createFilesAdapter(options: FilesAdapterOptions): FilesAdapter {
     };
     const name = key.split('/').pop() ?? key;
     return {
+      ...fileInfo(key, stat, size),
       name,
-      key,
-      size,
-      // "report `application/octet-stream` unless a separately documented
-      // inference policy applies". There is none, so there is one answer.
       type: 'application/octet-stream',
-      lastModified: stat.modifiedAtMs,
       arrayBuffer: async () => {
         const read = await bytes();
         return read.buffer.slice(read.byteOffset, read.byteOffset + read.byteLength) as ArrayBuffer;
@@ -461,14 +466,16 @@ export function createFilesAdapter(options: FilesAdapterOptions): FilesAdapter {
     // export, one grant, and no method that reaches another.
     raw: remote,
 
-    supportsRange: true,
-    supportsDelimiter: true,
-    supportsMetadata: false,
-    supportsCacheControl: false,
-    supportsServerSideCopy: false,
+    capabilities: {
+      rangeRead: true,
+      delimiter: 'slash',
+      metadata: false,
+      cacheControl: false,
+      serverSideCopy: false,
+      signedUrl: { supported: false },
+    },
     // "Never fabricate an HTTP URL, expose a host file URL, or embed an access
     // token in a URL."
-    signedUrl: { supported: false },
     // `conditional` is absent entirely, so every compare-and-set call fails
     // before provider I/O rather than being emulated by a stat and a write.
 
@@ -567,7 +574,7 @@ export function createFilesAdapter(options: FilesAdapterOptions): FilesAdapter {
       }
     },
 
-    async head(key: string, opts?: OperationOptions): Promise<StoredFile> {
+    async head(key: string, opts?: OperationOptions): Promise<FileInfo> {
       try {
         const path = pathForKey(key, bounds);
         const stat = await remote.stat(path, signalOf(opts));
@@ -580,7 +587,7 @@ export function createFilesAdapter(options: FilesAdapterOptions): FilesAdapter {
             retryable: false,
           });
         }
-        return storedFile(key, path, stat, sizeOf(stat, 'head', key), undefined);
+        return fileInfo(key, stat, sizeOf(stat, 'head', key));
       } catch (error) {
         return rethrow(error);
       }
@@ -668,7 +675,7 @@ export function createFilesAdapter(options: FilesAdapterOptions): FilesAdapter {
         const delimiter = opts?.delimiter;
         if (delimiter !== undefined && delimiter !== '/') {
           // "Accept `/` delimiter only; report unsupported nonempty
-          // delimiters." Advertising `supportsDelimiter` means upstream will
+          // delimiters." Advertising `capabilities.delimiter` means upstream will
           // not gate this, so the refusal has to happen here.
           throw new FilesystemError({
             code: 'ENOTSUP',
@@ -757,7 +764,7 @@ export function createFilesAdapter(options: FilesAdapterOptions): FilesAdapter {
         const items = await mapBounded(page.items, statConcurrency, async (key) => {
           const path = `/${key}`;
           const stat = await remote.stat(path, signalOf(opts));
-          return storedFile(key, path, stat, sizeOf(stat, 'list', key), undefined);
+          return fileInfo(key, stat, sizeOf(stat, 'list', key));
         });
 
         if (exhausted) {

@@ -8,29 +8,33 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-tower = "0.5"
+aws-lc-rs = "1.20.0"
+tower = "0.5.3"
+webpki-roots = "1.0.12"
+url = "2.5.9"
+zeroize = "1.9.2"
 axum = { version = "0.8.9", features = ["ws"] }
-base64 = "0.22"
-bytes = "1"
-http = "1"
-http-body = "1"
-chrono = { version = "0.4", features = ["clock"] }
-futures-util = "0.3"
-http-body-util = "0.1"
-hyper = { version = "1.7", features = ["http1", "server", "client"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-jsonwebtoken = { version = "10.3.0", features = ["aws_lc_rs"] }
-libc = "0.2"
-quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-serde_json = "1.0"
-sha2 = "0.10"
-tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-tokio-util = { version = "0.7", features = ["rt"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-uuid = { version = "1.18", features = ["v4", "serde"] }
+base64 = "0.23.1"
+bytes = "1.12.2"
+http = "1.6.0"
+http-body = "1.1.0"
+chrono = { version = "0.4.46", features = ["clock"] }
+futures-util = "0.3.34"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
+libc = "0.2.191"
+quinn.workspace = true
+rustls.workspace = true
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tokio = { version = "1.54.2", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls.workspace = true
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
 tunnel-core.workspace = true
 tunnel-catalog = { path = "../tunnel-catalog" }
 tunnel-cluster = { path = "../tunnel-cluster" }
@@ -64,30 +68,29 @@ test-hooks = []
 # `same-file`. See `src/file_identity.rs` and task row M6-C80.
 [target.'cfg(unix)'.dependencies]
 # M6-C155: read the soft open-file limit at startup; no unsafe code.
-rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
+rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
 # The separate socket-activated demo enrollment command issues only signed
 # P-256 CSRs for its configured test scope. No HTTP enrollment route in serve.
-rcgen = "0.13"
-time = "0.3"
-x509-parser = { version = "0.17", features = ["verify"] }
-zeroize = "1"
+rcgen.workspace = true
+time = "0.3.55"
+x509-parser = { version = "0.18.1", features = ["verify-aws"] }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
 
 [dev-dependencies]
-async-trait = "0.1.89"
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
-http-body-util = "0.1"
-rcgen = "0.13"
-tokio = { version = "1.48", features = ["test-util"] }
+async-trait = "0.1.92"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+http-body-util = "0.1.5"
+rcgen.workspace = true
+tokio = { version = "1.54.2", features = ["test-util"] }
 # M6-C57: the provisioning gate's filesystem consumer opens the relay's 9P
 # WebSocket, as tunnel-test-harness's does, with the version already locked.
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "__rustls-tls"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "__rustls-tls"] }
 # M6-C57: the ACP profile is HTTP/2 only, so the gate's ACP consumer is too.
-hyper = { version = "1.7", features = ["http1", "http2", "client"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1.13.1", features = ["http1", "http2", "client"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 
 [lints]
 workspace = true

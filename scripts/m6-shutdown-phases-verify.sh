@@ -4,10 +4,10 @@
 #
 #   TEST_REDIS_URL=redis://127.0.0.1:63790/ scripts/m6-shutdown-phases-verify.sh
 #
-# 1. Builds `tunnel-relay`, and `tunnel-client` **with `--features
+# 1. Builds `tunnel-relay`, and `tunnel-exit-node` **with `--features
 #    test-hooks`** into a separate directory, so the hooked client can never
 #    be mistaken for the shipped one and the gate never runs a stale build.
-#    The hook (`TUNNEL_CLIENT_TEST_HOLD`) holds a rotation at a chosen step;
+#    The hook (`TUNNEL_EXIT_NODE_TEST_HOLD`) holds a rotation at a chosen step;
 #    the default build has no such variable.
 # 2. Runs `crates/tunnel-relay/tests/m6_shutdown_phases_process.rs`: for each
 #    of active, preparing, quiescing, draining, committing, aborting and
@@ -37,9 +37,9 @@ trap 'rm -rf "$scratch"' EXIT
 
 echo "m6-shutdown-phases-verify: build tunnel-relay" >&2
 cargo build --locked -p tunnel-relay --bins
-echo "m6-shutdown-phases-verify: build tunnel-client --features test-hooks" >&2
-CARGO_TARGET_DIR="$hooks_dir" cargo build --locked -p tunnel-client --bins --features test-hooks
-export TUNNEL_CLIENT_BIN="$hooks_dir/debug/tunnel-client"
+echo "m6-shutdown-phases-verify: build tunnel-exit-node --features test-hooks" >&2
+CARGO_TARGET_DIR="$hooks_dir" cargo build --locked -p tunnel-exit-node --bins --features test-hooks
+export TUNNEL_EXIT_NODE_BIN="$hooks_dir/debug/tunnel-exit-node"
 
 echo "m6-shutdown-phases-verify: shutdown matrix" >&2
 cargo test -p tunnel-relay --test m6_shutdown_phases_process --locked -- --ignored --nocapture --test-threads=1 \
@@ -47,7 +47,7 @@ cargo test -p tunnel-relay --test m6_shutdown_phases_process --locked -- --ignor
 cat "$scratch/shutdown.log"
 for needle in "test result: ok. 2 passed" \
   "m606-shutdown matrix ok side=client cases=7" "m606-shutdown matrix ok side=relay cases=7" \
-  "client=$TUNNEL_CLIENT_BIN"; do
+  "client=$TUNNEL_EXIT_NODE_BIN"; do
   if ! grep -q -- "$needle" "$scratch/shutdown.log"; then
     echo "m6-shutdown-phases-verify: FAILED: output lacks '$needle'" >&2
     exit 1

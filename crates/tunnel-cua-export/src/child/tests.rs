@@ -60,15 +60,6 @@ async fn wait_not_alive(pid: u32) -> Option<(String, String)> {
     process_row(pid)
 }
 
-fn sentinel_binary() -> PathBuf {
-    let mut path = std::env::current_exe().expect("test binary path");
-    path.pop();
-    if path.file_name().is_some_and(|name| name == "deps") {
-        path.pop();
-    }
-    path.join(tunnel_deadman::SENTINEL_BIN)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_backend_is_started_as_the_leader_of_its_own_process_group() {
     let workspace = tempfile::tempdir().expect("workspace");
@@ -138,7 +129,7 @@ async fn an_orderly_kill_stands_the_sentinel_down_rather_than_firing_it() {
     // Skipped rather than silently passing when the sentinel is not built:
     // a green result from an unarmed run would measure the absence of the
     // mechanism and report it as its presence.
-    if !sentinel_binary().is_file() {
+    if tunnel_deadman::availability() == tunnel_deadman::Availability::SentinelMissing {
         eprintln!(
             "SKIPPED: no {} beside this test binary; run the workspace test \
              command rather than a bare -p run",

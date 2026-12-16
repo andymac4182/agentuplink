@@ -82,11 +82,11 @@ describe('the pinned packages are the pinned packages', () => {
       },
     );
     assert.deepEqual(Object.fromEntries(versions), {
-      'files-sdk': '2.4.0',
-      '@mastra/core': '1.65.0',
-      'just-bash': '3.4.2',
-      ai: '7.0.94',
-      '@ai-sdk/provider': '4.0.11',
+      'files-sdk': '3.2.2',
+      '@mastra/core': '1.89.0',
+      'just-bash': '3.6.4',
+      ai: '7.1.7',
+      '@ai-sdk/provider': '4.0.41',
     });
   });
 
@@ -136,12 +136,13 @@ describe('Files SDK: the real wrapper over the real adapter', () => {
     const files = new Files({ adapter: createFilesAdapter({ remote, FilesError }), retries: 0 });
     const capabilities = files.capabilities;
     assert.equal(capabilities.rangeRead, true);
-    assert.equal(capabilities.delimiter, true);
+    assert.equal(capabilities.delimiter, 'slash');
     assert.equal(capabilities.metadata, false);
     assert.equal(capabilities.cacheControl, false);
     assert.equal(capabilities.serverSideCopy, false);
-    assert.equal(capabilities.multipart, false);
-    assert.deepEqual(capabilities.signedUrl, { supported: false });
+    assert.equal(capabilities.resumable, false);
+    assert.equal(capabilities.signedUrl.supported, false);
+    assert.equal(capabilities.signedUrl.expiry, 'none');
     // Every conditional primitive is unsupported because the adapter omits the
     // `conditional` block entirely, so upstream fails those calls before I/O.
     assert.equal(capabilities.conditional.create, false);
@@ -366,7 +367,7 @@ describe('just-bash: a real Bash over the real IFileSystem', () => {
       defenseInDepth: { excludeViolationTypes },
     });
     // Shell `>>` is `appendFile`, and this endpoint advertises no atomic
-    // append. just-bash 3.4.2 lets a redirect-target failure **reject** out of
+    // append. just-bash 3.6.4 lets a redirect-target failure **reject** out of
     // `exec` rather than turning it into a shell exit status, so a consumer
     // must catch it; the file is untouched either way.
     await assert.rejects(
@@ -391,7 +392,7 @@ describe('just-bash: a real Bash over the real IFileSystem', () => {
     wired.connection.close(1011, 'synthetic');
 
     // **There is no exit status.** A redirect-target failure rejects out of
-    // `exec` in just-bash 3.4.2, exactly as `>>` does, so a tool wrapper that
+    // `exec` in just-bash 3.6.4, exactly as `>>` does, so a tool wrapper that
     // only reads `ExecResult` never runs at all — and one that catches and
     // synthesises a status has invented the very thing that carries nothing.
     await assert.rejects(pending, (error: unknown) => {
@@ -535,7 +536,7 @@ describe('Mastra: a real Agent calling workspace tools over the real filesystem 
     const filesystem = new TunnelMastraFilesystem({ remote, errors: workspaceModule });
     const workspace = new Workspace({ filesystem });
     const { model, offered } = scriptedModel([
-      { toolName: 'mastra_workspace_list_files', input: { path: '/' } },
+      { toolName: 'mastra_workspace_list_files', input: { path: '/', respectGitignore: false } },
       { toolName: 'mastra_workspace_read_file', input: { path: '/docs/a.txt' } },
     ]);
     const agent = new Agent({ id: 'peers-agent', name: 'peers-agent', instructions: 'Use the workspace.', model, workspace });

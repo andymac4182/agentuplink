@@ -73,9 +73,9 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
-use tunnel_client::http_forward::{AcpExportDiagnostics, HttpHandlers};
-use tunnel_client::{ConnectOptions, ConnectionHandle};
 use tunnel_core::RotationConfig;
+use tunnel_exit_node::http_forward::{AcpExportDiagnostics, HttpHandlers};
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle};
 
 use super::append_log::AppendLog;
 use super::http_forward_real_path::{ConsumerStream, empty_stream};
@@ -464,7 +464,7 @@ impl AcpConsumer {
             .add(CertificateDer::from(ca_der.to_vec()))
             .map_err(|error| HarnessError::Http(format!("consumer CA: {error}")))?;
         let mut config = rustls::ClientConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
+            rustls::crypto::aws_lc_rs::default_provider().into(),
         )
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| HarnessError::Http(format!("consumer TLS: {error}")))?
@@ -713,8 +713,8 @@ pub(super) fn process_alive(pid: u32) -> bool {
 }
 
 /// The device runtime configuration: the harness device profile plus one
-/// `[exports.<service>.acp]` table, parsed and validated by `tunnel-client`
-/// exactly as `tunnel-client connect` loads it.
+/// `[exports.<service>.acp]` table, parsed and validated by `tunnel-exit-node`
+/// exactly as `tunnel-exit-node connect` loads it.
 pub(super) fn device_config_text(
     base: &str,
     service: &str,
@@ -734,23 +734,11 @@ pub(super) fn fixture_binary_path() -> Result<PathBuf> {
     if let Ok(path) = std::env::var("TUNNEL_ACP_FIXTURE_BIN") {
         return Ok(PathBuf::from(path));
     }
-    let exe = std::env::current_exe().map_err(HarnessError::Io)?;
-    let directory = exe
-        .parent()
-        .ok_or_else(|| HarnessError::InvalidInput("the harness has no directory".into()))?;
-    let candidate = directory.join("tunnel-acp-fixture");
-    if candidate.exists() {
-        return Ok(candidate);
-    }
-    let sibling = directory
-        .parent()
-        .map(|parent| parent.join("tunnel-acp-fixture"));
-    match sibling {
-        Some(path) if path.exists() => Ok(path),
-        _ => Err(HarnessError::InvalidInput(
-            "the tunnel-acp-fixture binary was not found; set TUNNEL_ACP_FIXTURE_BIN".into(),
-        )),
-    }
+    crate::process::built_binary_path("tunnel-acp-fixture").map_err(|error| {
+        HarnessError::InvalidInput(format!(
+            "the tunnel-acp-fixture binary was not found; set TUNNEL_ACP_FIXTURE_BIN: {error}"
+        ))
+    })
 }
 
 /// The gate's live state: the cluster, the device session, the consumer and
@@ -760,7 +748,7 @@ struct Gate<'h> {
     tenant_id: uuid::Uuid,
     device_id: uuid::Uuid,
     service_id: uuid::Uuid,
-    config: tunnel_client::ConnectConfig,
+    config: tunnel_exit_node::ConnectConfig,
     client: Option<ConnectionHandle>,
     session_id: String,
     acp_diagnostics: AcpExportDiagnostics,
@@ -785,8 +773,8 @@ impl Gate<'_> {
             .unwrap_or_default()
     }
 
-    /// Start a `tunnel-client` session with the ACP export registered exactly
-    /// as `tunnel-client connect` registers it, and wait for its owner claim.
+    /// Start a `tunnel-exit-node` session with the ACP export registered exactly
+    /// as `tunnel-exit-node connect` registers it, and wait for its owner claim.
     async fn connect_device(&mut self) -> Result<String> {
         let handlers = HttpHandlers::new()
             .with_acp_exports(&self.config)
@@ -794,7 +782,7 @@ impl Gate<'_> {
         self.acp_diagnostics = handlers.acp_diagnostics_source();
         let client = timeout(
             STARTUP_TIMEOUT,
-            tunnel_client::connect_with_http_handlers(
+            tunnel_exit_node::connect_with_http_handlers(
                 ConnectOptions::new(self.config.clone()),
                 handlers,
             ),
@@ -1842,7 +1830,7 @@ async fn run(
     let base = std::fs::read_to_string(&device_profile.config_path).map_err(HarnessError::Io)?;
     let fixture = fixture_binary_path()?;
     let text = device_config_text(&base, &acp_service.to_string(), &fixture, &workspace);
-    let mut config = tunnel_client::ConnectConfig::parse(&text)
+    let mut config = tunnel_exit_node::ConnectConfig::parse(&text)
         .map_err(|error| HarnessError::InvalidInput(format!("device config: {error}")))?;
     config.rotation = ACP_GATE_ROTATION;
     config

@@ -3,14 +3,14 @@
 Task row M3-17. This shows the official MCP SDKs that a demo audience would
 use, working through a real local relay without changes:
 
-- the TypeScript SDK (`@modelcontextprotocol/sdk` 1.30.1);
+- the TypeScript SDK (`@modelcontextprotocol/sdk` 1.32.2);
 - the Python SDK (`mcp` 2.2.0);
 - the official conformance suite (`@modelcontextprotocol/conformance`
-  0.2.0-alpha.11).
+  0.1.16).
 
 Each one connects over Streamable HTTP with a bearer token. The route is
 always client → relay consumer listener (HTTPS and bearer) → device
-WebSocket (mTLS) → `tunnel-client` → MCP server. Nothing bypasses the relay.
+WebSocket (mTLS) → `tunnel-exit-node` → MCP server. Nothing bypasses the relay.
 
 The pins, lockfiles and client scripts are in
 [`tests/mcp-sdk-conformance`](../../tests/mcp-sdk-conformance). None of them
@@ -18,7 +18,7 @@ is a runtime dependency of any package.
 
 ## Prerequisites
 
-- `cargo`, with Rust 1.95.0 from `rust-toolchain.toml`;
+- `cargo`, with Rust 1.100.1 from `rust-toolchain.toml`;
 - Node 24 or later, with npm;
 - `uv`, or Python 3.10 or later with `venv` and `pip`;
 - `openssl` and `curl`;
@@ -43,7 +43,7 @@ M3SC_PLAIN_REDIS=127.0.0.1:6379 scripts/m3-sdk-conformance.sh
 
 The script:
 
-1. builds `tunnel-relay`, `tunnel-client` and `tunnel-mcp-fixture`;
+1. builds `tunnel-relay`, `tunnel-exit-node` and `tunnel-mcp-fixture`;
 2. installs the pinned packages;
 3. creates a throwaway PKI and identity issuer, and one consumer token with
    scope `http:invoke`;
@@ -70,7 +70,6 @@ m3-sdk-conformance: fixture stack up: relay :53323, device connected, backend st
   sdk=typescript case=notifications/progress result=pass progress=0,50,100
   sdk=typescript case=cancellation result=pass client_outcome=AbortError server_marker=cancelled
   sdk=python mode=auto case=prompts/get result=pass messages=1+1
-  sdk=python mode=legacy case=initialize-known-m3-47 result=pass backend_error=-32020 upstream_row=M3-47
   sdk=python mode=legacy case=cancellation result=pass client_outcome=cancelled server_marker=cancelled
   sdk=python mode=legacy case=close-cancel result=pass closed=true late_post_502=0
   sdk=curl case=origin-refused result=pass status=400 header=origin
@@ -80,6 +79,13 @@ m3-sdk-conformance: fixture stack up: relay :53323, device connected, backend st
 m3-sdk-conformance: summary nonce=... sdk_cases_pass=76 sdk_cases_fail=0 sdk_cases_known=0 elapsed_s=...
 m3-sdk-conformance: ok: the pinned TypeScript and Python MCP SDKs and the conformance suite work through the relay
 ```
+
+The output block above is retained from the successful alpha-suite run. The
+stable 0.1.16 suite lists 32 server scenarios for `--spec-version 2025-11-25`,
+of which 30 are active and two are pending. The script invokes
+`--suite active --spec-version 2025-11-25` and requires 30 active scenarios, so
+the full direct and through-relay gate must be rerun before replacing the
+historical scenario totals.
 
 The script exits 0 only if all of these hold:
 
@@ -164,11 +170,12 @@ Create `release` in the work directory to let the run finish and clean up.
   details. If a scenario fails only through the relay, it is a relay
   incompatibility: record a row, then list the scenario in
   `relay-expected-failures.txt` with that row.
-- **`initialize-known-m3-47 result=fail ... no longer reproduces`.** The
-  upstream reference server now accepts the Python SDK. Re-examine M3-47
-  and close it.
+- **M3-47 no longer reproduces.** The stable reference server accepts the
+  Python SDK, so the script no longer runs the historical known-failure case.
+  Keep the row as historical compatibility evidence until the project tracker
+  closes it.
 - **Leftover processes after an interrupted run.** Every child is killed on
   exit. If the script itself was killed with `SIGKILL`, stop any leftover
-  `tunnel-relay serve`, `tunnel-client connect`, `everything-server.ts`,
+  `tunnel-relay serve`, `tunnel-exit-node connect`, `everything-server.ts`,
   `ts-sdk-server.mjs` and `redis_tls_proxy.py` processes that name the
   run's work directory.

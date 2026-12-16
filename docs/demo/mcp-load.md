@@ -40,8 +40,8 @@ default run fits the export. To see the refusal, ask for one session more than
 the export allows:
 
 ```sh
-cargo build --release --locked -p tunnel-relay -p tunnel-client -p tunnel-deadman -p tunnel-mcp-fixture
-mkdir -p /private/tmp/$USER-bins && cp $CARGO_TARGET_DIR/release/{tunnel-relay,tunnel-client,tunnel-deadman,tunnel-mcp-fixture} /private/tmp/$USER-bins/
+cargo build --release --locked -p tunnel-relay -p tunnel-exit-node -p tunnel-deadman -p tunnel-mcp-fixture
+mkdir -p /private/tmp/$USER-bins && cp $CARGO_TARGET_DIR/release/{tunnel-relay,tunnel-exit-node,tunnel-deadman,tunnel-mcp-fixture} /private/tmp/$USER-bins/
 python3 scripts/m6-soak.py load --bin-dir /private/tmp/$USER-bins \
   --logs /private/tmp/$USER-soak-logs --kinds mcp --steps 16 --mcp-sessions 9 --step-seconds 15
 ```
@@ -68,7 +68,7 @@ step 16 had 6,756 `-32050` refusals, and step 16 had no successes at all
 ## 3. The offline answer through a real relay
 
 Use [mcp.md](mcp.md)'s stack. After `scripts/demo-mcp.sh` has shown a call,
-stop the device (`tunnel-client connect`) and repeat any MCP POST with the
+stop the device (`tunnel-exit-node connect`) and repeat any MCP POST with the
 same token. Expected: `503` with
 `{"code":"DEVICE_OFFLINE","execution":"not_dispatched",...}`. An invented
 service ID still gets `404`. This step is a recipe only. It was not run for
@@ -82,7 +82,7 @@ real socket.
   sessions you no longer need, or raise the export's `max_children` (at most
   64) in the device runtime file.
 - `DEVICE_OFFLINE` means the device has no live session at the relay. Retry
-  after the device reconnects. `tunnel-client doctor` on the device shows why
+  after the device reconnects. `tunnel-exit-node doctor` on the device shows why
   it is not connected.
 - A soak run stopped part-way deletes its namespace in `finally`. If it was
   killed with SIGKILL, delete `tunnel-catalog:<namespace>:*` keys from the

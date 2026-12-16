@@ -17,6 +17,7 @@ use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 const TLS13: &[&rustls::SupportedProtocolVersion] = &[&version::TLS13];
 const DEVICE_ROLE_PREFIX: &str = "urn:agent-tunnel:device:";
 const PEER_ROLE_PREFIX: &str = "urn:agent-tunnel:peer:";
+const ML_DSA_65_OID: &str = "2.16.840.1.101.3.4.3.18";
 
 /// A SHA-256 digest of a certificate's DER-encoded SubjectPublicKeyInfo.
 ///
@@ -233,6 +234,13 @@ pub enum TlsConfigError {
     /// A CA certificate could not be inserted into the trust store.
     #[error("invalid certificate authority: {0}")]
     InvalidCertificateAuthority(String),
+    /// A certificate did not satisfy the direct-deployment certificate policy.
+    #[error("certificate policy violation: {0}")]
+    CertificatePolicy(&'static str),
+    /// A certificate could not be parsed while checking its direct-deployment
+    /// policy.
+    #[error("invalid certificate: {0}")]
+    InvalidCertificate(String),
     /// Rustls rejected a certificate, key, verifier, or protocol configuration.
     #[error("rustls configuration error: {0}")]
     Rustls(#[source] rustls::Error),
@@ -302,11 +310,19 @@ pub fn leaf_identity_from_der(der: &[u8]) -> Result<TlsIdentity, TlsIdentityErro
 /// Largest certificate chain a key proof may carry: the leaf and at most
 /// three intermediates.
 pub const MAX_KEY_PROOF_CHAIN: usize = 4;
+/// Largest total DER size of a key-proof certificate chain.
+///
+/// ML-DSA certificates are larger than their classical counterparts, so the
+/// bound is expressed in bytes as well as certificate count.  It matches the
+/// device-proof wire decoder's limit and is checked before certificate
+/// verification or identity parsing allocates any per-certificate state.
+pub const MAX_KEY_PROOF_CHAIN_BYTES: usize = 16 * 1024;
 
 /// The signature schemes a key proof may use, in the order a signer prefers
 /// them.  They are the TLS 1.3 certificate schemes, so a device key that can
 /// authenticate an mTLS handshake can also sign a proof.
 const KEY_PROOF_SCHEMES: &[SignatureScheme] = &[
+    SignatureScheme::ML_DSA_65,
     SignatureScheme::ED25519,
     SignatureScheme::ECDSA_NISTP256_SHA256,
     SignatureScheme::ECDSA_NISTP384_SHA384,
@@ -324,6 +340,9 @@ pub enum KeyProofError {
     /// The proof carried more than [`MAX_KEY_PROOF_CHAIN`] certificates.
     #[error("key proof certificate chain is too long")]
     ChainTooLong,
+    /// The proof's certificate chain exceeded [`MAX_KEY_PROOF_CHAIN_BYTES`].
+    #[error("key proof certificate chain is too large")]
+    ChainTooLarge,
     /// The chain did not verify against the device certificate authority
     /// (untrusted issuer, wrong usage, and every failure other than
     /// [`Self::NotCurrent`]).
@@ -372,6 +391,7 @@ pub enum KeyProofError {
 pub struct KeyProofVerifier {
     verifier: Arc<dyn ClientCertVerifier>,
     algorithms: WebPkiSupportedAlgorithms,
+    require_ml_dsa_65: bool,
 }
 
 impl fmt::Debug for KeyProofVerifier {
@@ -386,12 +406,30 @@ impl KeyProofVerifier {
     /// Build a verifier that trusts the certificate authorities in `ca_pem`,
     /// the same bundle an mTLS device listener is given.
     pub fn from_client_ca_pem(ca_pem: &[u8]) -> Result<Self, TlsConfigError> {
-        let provider = ring_provider();
+        let provider = aws_lc_rs_provider();
         let algorithms = provider.signature_verification_algorithms;
         let verifier = require_client_ca_with_provider(ca_pem, provider)?;
         Ok(Self {
             verifier,
             algorithms,
+            require_ml_dsa_65: false,
+        })
+    }
+
+    /// Build a verifier for the direct-device key-proof path.
+    ///
+    /// Direct deployments use ML-DSA-65 certificate keys and signatures for
+    /// both the configured device CA and every presented certificate in the
+    /// proof chain.  The returned verifier still delegates path, validity,
+    /// usage and signature verification to rustls/webpki.
+    pub fn from_ml_dsa_65_client_ca_pem(ca_pem: &[u8]) -> Result<Self, TlsConfigError> {
+        let provider = aws_lc_rs_provider();
+        let algorithms = provider.signature_verification_algorithms;
+        let verifier = require_ml_dsa_65_client_ca_with_provider(ca_pem, provider)?;
+        Ok(Self {
+            verifier,
+            algorithms,
+            require_ml_dsa_65: true,
         })
     }
 
@@ -400,10 +438,12 @@ impl KeyProofVerifier {
         chain: &'a [CertificateDer<'der>],
         now: std::time::SystemTime,
     ) -> Result<&'a CertificateDer<'der>, KeyProofError> {
-        let (leaf, intermediates) = chain.split_first().ok_or(KeyProofError::EmptyChain)?;
-        if chain.len() > MAX_KEY_PROOF_CHAIN {
-            return Err(KeyProofError::ChainTooLong);
+        validate_certificate_chain_der(chain)?;
+        if self.require_ml_dsa_65 {
+            validate_ml_dsa_65_certificate_chain(chain)
+                .map_err(|error| KeyProofError::Chain(error.to_string()))?;
         }
+        let (leaf, intermediates) = chain.split_first().ok_or(KeyProofError::EmptyChain)?;
         let now = now
             .duration_since(std::time::UNIX_EPOCH)
             .map(UnixTime::since_unix_epoch)
@@ -435,7 +475,6 @@ impl KeyProofVerifier {
         chain: &[CertificateDer<'_>],
         now: std::time::SystemTime,
     ) -> Result<TlsIdentity, KeyProofError> {
-        validate_certificate_chain_der(chain)?;
         self.verify_chain(chain, now)?;
         device_identity(chain)
     }
@@ -456,6 +495,9 @@ impl KeyProofVerifier {
     ) -> Result<TlsIdentity, KeyProofError> {
         let leaf = self.verify_chain(chain, now)?;
         let scheme = SignatureScheme::from(scheme);
+        if self.require_ml_dsa_65 && scheme != SignatureScheme::ML_DSA_65 {
+            return Err(KeyProofError::UnsupportedScheme);
+        }
         if !KEY_PROOF_SCHEMES.contains(&scheme) {
             return Err(KeyProofError::UnsupportedScheme);
         }
@@ -476,15 +518,56 @@ impl KeyProofVerifier {
 }
 
 fn validate_certificate_chain_der(chain: &[CertificateDer<'_>]) -> Result<(), KeyProofError> {
+    if chain.is_empty() {
+        return Err(KeyProofError::EmptyChain);
+    }
     if chain.len() > MAX_KEY_PROOF_CHAIN {
         return Err(KeyProofError::ChainTooLong);
     }
+    let mut total = 0_usize;
     for certificate in chain {
+        if certificate.is_empty() {
+            return Err(KeyProofError::Chain("certificate DER is empty".into()));
+        }
+        total = total
+            .checked_add(certificate.len())
+            .ok_or(KeyProofError::ChainTooLarge)?;
+        if total > MAX_KEY_PROOF_CHAIN_BYTES {
+            return Err(KeyProofError::ChainTooLarge);
+        }
         let (remainder, _) = parse_x509_certificate(certificate.as_ref())
             .map_err(|error| KeyProofError::Chain(error.to_string()))?;
         if !remainder.is_empty() {
             return Err(KeyProofError::Chain(
                 "certificate DER contains trailing data".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check the direct-deployment certificate policy for a parsed chain.
+///
+/// Every certificate must use ML-DSA-65 for both its SubjectPublicKeyInfo and
+/// the signature on the certificate.  This is deliberately an algorithm
+/// policy check only: path building, validity, key usage and cryptographic
+/// signature verification remain rustls/webpki's responsibility.
+pub fn validate_ml_dsa_65_certificate_chain(
+    chain: &[CertificateDer<'_>],
+) -> Result<(), TlsConfigError> {
+    if chain.is_empty() {
+        return Err(TlsConfigError::MissingCertificate(
+            "direct certificate chain",
+        ));
+    }
+    for certificate in chain {
+        let (_, certificate) = parse_x509_certificate(certificate.as_ref())
+            .map_err(|error| TlsConfigError::InvalidCertificate(error.to_string()))?;
+        let public_key_algorithm = certificate.public_key().algorithm.algorithm.to_id_string();
+        let signature_algorithm = certificate.signature_algorithm.algorithm.to_id_string();
+        if public_key_algorithm != ML_DSA_65_OID || signature_algorithm != ML_DSA_65_OID {
+            return Err(TlsConfigError::CertificatePolicy(
+                "direct TLS credentials require ML-DSA-65 public keys and signatures",
             ));
         }
     }
@@ -511,7 +594,30 @@ pub fn verify_device_certificate_chain_pem(
         .take(MAX_KEY_PROOF_CHAIN + 1)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| KeyProofError::Chain("invalid device certificate PEM".into()))?;
+    validate_certificate_chain_der(&chain)?;
     let verifier = KeyProofVerifier::from_client_ca_pem(ca_pem)
+        .map_err(|_| KeyProofError::Chain("invalid device CA bundle".into()))?;
+    verifier.verify_device_certificate_chain(&chain, std::time::SystemTime::now())
+}
+
+/// Preflight a direct-device certificate chain under the ML-DSA-65 policy.
+///
+/// This is the strict counterpart to
+/// [`verify_device_certificate_chain_pem`].  It performs the same rustls
+/// chain, validity and client-usage checks, while refusing classical public
+/// keys or certificate signatures before admission.
+pub fn verify_ml_dsa_65_device_certificate_chain_pem(
+    mut chain_pem: &[u8],
+    ca_pem: &[u8],
+) -> Result<TlsIdentity, KeyProofError> {
+    let chain = crate::pem::certs(&mut chain_pem)
+        .take(MAX_KEY_PROOF_CHAIN + 1)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| KeyProofError::Chain("invalid device certificate PEM".into()))?;
+    validate_certificate_chain_der(&chain)?;
+    validate_ml_dsa_65_certificate_chain(&chain)
+        .map_err(|error| KeyProofError::Chain(error.to_string()))?;
+    let verifier = KeyProofVerifier::from_ml_dsa_65_client_ca_pem(ca_pem)
         .map_err(|_| KeyProofError::Chain("invalid device CA bundle".into()))?;
     verifier.verify_device_certificate_chain(&chain, std::time::SystemTime::now())
 }
@@ -537,11 +643,22 @@ impl KeyProofSigner {
     /// Load `key`.  It is only borrowed, so the caller decides what happens
     /// to the DER afterwards (wiping it, for one).
     pub fn new(key: &PrivateKeyDer<'_>) -> Result<Self, KeyProofError> {
-        // What the ring provider's `load_private_key` does, without taking
-        // ownership of the DER.
-        let key = crypto::ring::sign::any_supported_type(key)
+        // What the AWS-LC provider's `load_private_key` does, without taking
+        // ownership of the DER. This includes ML-DSA PKCS#8 keys.
+        let key = crypto::aws_lc_rs::sign::any_supported_type(key)
             .map_err(|error| KeyProofError::Signing(error.to_string()))?;
         Self::from_signing_key(key)
+    }
+
+    /// Load an ML-DSA-65 key for a direct-device proof.
+    ///
+    /// The generic [`Self::new`] constructor is retained for the explicit
+    /// CloudFront/protocol compatibility path.  Direct deployments must use
+    /// this constructor so a classical key cannot be selected accidentally.
+    pub fn new_ml_dsa_65(key: &PrivateKeyDer<'_>) -> Result<Self, KeyProofError> {
+        let signer = Self::new(key)?;
+        signer.require_ml_dsa_65()?;
+        Ok(signer)
     }
 
     /// Wrap an already-loaded signing key for key proofs.
@@ -557,6 +674,24 @@ impl KeyProofSigner {
             ));
         }
         Ok(Self { key })
+    }
+
+    /// Wrap an already-loaded ML-DSA-65 signing key for direct-device proofs.
+    pub fn from_signing_key_ml_dsa_65(key: Arc<dyn SigningKey>) -> Result<Self, KeyProofError> {
+        let signer = Self::from_signing_key(key)?;
+        signer.require_ml_dsa_65()?;
+        Ok(signer)
+    }
+
+    fn require_ml_dsa_65(&self) -> Result<(), KeyProofError> {
+        if self
+            .key
+            .choose_scheme(&[SignatureScheme::ML_DSA_65])
+            .is_none()
+        {
+            return Err(KeyProofError::UnsupportedScheme);
+        }
+        Ok(())
     }
 
     /// Sign a key-proof transcript.
@@ -641,6 +776,26 @@ pub fn require_root_certificates(pem: &[u8]) -> Result<RootCertStore, TlsConfigE
     Ok(roots)
 }
 
+/// Parse a direct-deployment trust bundle and require ML-DSA-65 roots.
+///
+/// The generic [`require_root_certificates`] helper remains available for
+/// CloudFront mTLS, public consumer TLS and externally provisioned services.
+/// Direct device and private-peer listeners must use this stricter helper.
+pub fn require_ml_dsa_65_root_certificates(pem: &[u8]) -> Result<RootCertStore, TlsConfigError> {
+    let certificates = parse_certificates(pem, "ML-DSA-65 CA")?;
+    let mut roots = RootCertStore::empty();
+    for certificate in certificates {
+        validate_ml_dsa_65_certificate_chain(std::slice::from_ref(&certificate))?;
+        roots
+            .add(certificate)
+            .map_err(|error| TlsConfigError::InvalidCertificateAuthority(error.to_string()))?;
+    }
+    if roots.is_empty() {
+        return Err(TlsConfigError::MissingCertificateAuthority);
+    }
+    Ok(roots)
+}
+
 /// Build a mandatory client certificate verifier from a dedicated CA bundle.
 ///
 /// The verifier rejects anonymous clients; it is suitable for both device and
@@ -649,7 +804,7 @@ pub fn require_root_certificates(pem: &[u8]) -> Result<RootCertStore, TlsConfigE
 pub fn require_client_ca(
     ca_pem: &[u8],
 ) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>, TlsConfigError> {
-    let provider = ring_provider();
+    let provider = aws_lc_rs_provider();
     require_client_ca_with_provider(ca_pem, provider)
 }
 
@@ -694,7 +849,7 @@ pub fn load_consumer_server_config_from_pem(
         return Ok(config);
     }
     let mut config = Arc::unwrap_or_clone(config);
-    config.ticketer = rustls::crypto::ring::Ticketer::new().map_err(TlsConfigError::Rustls)?;
+    config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new().map_err(TlsConfigError::Rustls)?;
     config.send_tls13_tickets = CONSUMER_TLS13_TICKETS;
     // 0-RTT stays off: a resumed connection must not replay a request.
     config.max_early_data_size = 0;
@@ -716,7 +871,7 @@ pub fn load_server_config_from_pem_with_alpn(
 ) -> Result<Arc<ServerConfig>, TlsConfigError> {
     let certificate_chain = parse_certificates(certificate_pem, "server certificate")?;
     let private_key = parse_private_key(private_key_pem)?;
-    let provider = ring_provider();
+    let provider = aws_lc_rs_provider();
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(TLS13)
         .map_err(TlsConfigError::Rustls)?;
@@ -730,6 +885,55 @@ pub fn load_server_config_from_pem_with_alpn(
             .with_single_cert(certificate_chain, private_key)
             .map_err(TlsConfigError::Rustls)?,
     };
+    config.alpn_protocols = alpn_protocols
+        .iter()
+        .map(|protocol| protocol.to_vec())
+        .collect();
+    disable_server_resumption(&mut config);
+    Ok(Arc::new(config))
+}
+
+/// Build the direct device mTLS server configuration.
+///
+/// This path is intentionally strict: the local server chain and client CA
+/// must use ML-DSA-65, and TLS 1.3 is limited to X25519MLKEM768.  Use
+/// [`load_server_config_from_pem`] for the explicit CloudFront/public TLS
+/// compatibility paths.
+pub fn load_direct_device_server_config_from_pem(
+    certificate_pem: &[u8],
+    private_key_pem: &[u8],
+    client_ca_pem: &[u8],
+) -> Result<Arc<ServerConfig>, TlsConfigError> {
+    load_direct_device_server_config_from_pem_with_alpn(
+        certificate_pem,
+        private_key_pem,
+        client_ca_pem,
+        &[b"h2", b"http/1.1"],
+    )
+}
+
+/// Build a strict direct device mTLS server configuration with explicit ALPN.
+pub fn load_direct_device_server_config_from_pem_with_alpn(
+    certificate_pem: &[u8],
+    private_key_pem: &[u8],
+    client_ca_pem: &[u8],
+    alpn_protocols: &[&[u8]],
+) -> Result<Arc<ServerConfig>, TlsConfigError> {
+    let certificate_chain =
+        parse_certificates(certificate_pem, "direct device server certificate")?;
+    validate_ml_dsa_65_certificate_chain(&certificate_chain)?;
+    let private_key = parse_private_key(private_key_pem)?;
+    let provider = hybrid_only_provider();
+    let builder = ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(TLS13)
+        .map_err(TlsConfigError::Rustls)?;
+    let mut config = builder
+        .with_client_cert_verifier(require_ml_dsa_65_client_ca_with_provider(
+            client_ca_pem,
+            provider,
+        )?)
+        .with_single_cert(certificate_chain, private_key)
+        .map_err(TlsConfigError::Rustls)?;
     config.alpn_protocols = alpn_protocols
         .iter()
         .map(|protocol| protocol.to_vec())
@@ -763,7 +967,7 @@ pub fn load_client_config_from_pem_with_alpn(
     let certificate_chain = parse_certificates(certificate_pem, "client certificate")?;
     let private_key = parse_private_key(private_key_pem)?;
     let roots = require_root_certificates(server_ca_pem)?;
-    let provider = ring_provider();
+    let provider = aws_lc_rs_provider();
     let signing_key = provider
         .key_provider
         .load_private_key(private_key)
@@ -792,12 +996,93 @@ pub fn load_client_config_from_signing_key_with_alpn(
 ) -> Result<Arc<ClientConfig>, TlsConfigError> {
     let certificate_chain = parse_certificates(certificate_pem, "client certificate")?;
     let roots = require_root_certificates(server_ca_pem)?;
-    let provider = ring_provider();
+    let provider = aws_lc_rs_provider();
     build_client_config_with_signing_key(
         certificate_chain,
         signing_key,
         roots,
         provider,
+        alpn_protocols,
+    )
+}
+
+/// Build a CloudFront viewer WebSocket client with a classical-compatible
+/// credential and server trust store. Require the same hybrid TLS 1.3 key
+/// exchange as direct devices, including on replacement data connections.
+/// The caller must verify the profile and supply the distribution DNS name.
+pub fn load_cloudfront_viewer_config(
+    certificate_pem: &[u8],
+    signing_key: Arc<dyn SigningKey>,
+    server_ca_pem: &[u8],
+) -> Result<Arc<ClientConfig>, TlsConfigError> {
+    build_client_config_with_signing_key(
+        parse_certificates(certificate_pem, "CloudFront viewer certificate")?,
+        signing_key,
+        require_root_certificates(server_ca_pem)?,
+        hybrid_only_provider(),
+        &[b"http/1.1"],
+    )
+}
+
+/// Build a strict direct device mTLS client configuration from a PEM key.
+pub fn load_direct_device_client_config_from_pem(
+    certificate_pem: &[u8],
+    private_key_pem: &[u8],
+    server_ca_pem: &[u8],
+) -> Result<Arc<ClientConfig>, TlsConfigError> {
+    load_direct_device_client_config_from_pem_with_alpn(
+        certificate_pem,
+        private_key_pem,
+        server_ca_pem,
+        &[b"h2", b"http/1.1"],
+    )
+}
+
+/// Build a strict direct device mTLS client configuration with explicit ALPN.
+pub fn load_direct_device_client_config_from_pem_with_alpn(
+    certificate_pem: &[u8],
+    private_key_pem: &[u8],
+    server_ca_pem: &[u8],
+    alpn_protocols: &[&[u8]],
+) -> Result<Arc<ClientConfig>, TlsConfigError> {
+    let certificate_chain =
+        parse_certificates(certificate_pem, "direct device client certificate")?;
+    validate_ml_dsa_65_certificate_chain(&certificate_chain)?;
+    let private_key = parse_private_key(private_key_pem)?;
+    let roots = require_ml_dsa_65_root_certificates(server_ca_pem)?;
+    let provider = hybrid_only_provider();
+    let signing_key = provider
+        .key_provider
+        .load_private_key(private_key)
+        .map_err(TlsConfigError::Rustls)?;
+    require_ml_dsa_65_signing_key(signing_key.as_ref())?;
+    build_client_config_with_signing_key(
+        certificate_chain,
+        signing_key,
+        roots,
+        provider,
+        alpn_protocols,
+    )
+}
+
+/// Build a strict direct device mTLS client configuration from an already
+/// loaded signing key.  This is the hardware-key integration point.
+pub fn load_direct_device_client_config_from_signing_key_with_alpn(
+    certificate_pem: &[u8],
+    signing_key: Arc<dyn SigningKey>,
+    server_ca_pem: &[u8],
+    alpn_protocols: &[&[u8]],
+) -> Result<Arc<ClientConfig>, TlsConfigError> {
+    let certificate_chain =
+        parse_certificates(certificate_pem, "direct device client certificate")?;
+    validate_ml_dsa_65_certificate_chain(&certificate_chain)?;
+    let roots = require_ml_dsa_65_root_certificates(server_ca_pem)?;
+    require_ml_dsa_65_signing_key(signing_key.as_ref())?;
+    build_client_config_with_signing_key(
+        certificate_chain,
+        signing_key,
+        roots,
+        hybrid_only_provider(),
         alpn_protocols,
     )
 }
@@ -825,6 +1110,18 @@ fn build_client_config_with_signing_key(
     Ok(Arc::new(config))
 }
 
+fn require_ml_dsa_65_signing_key(signing_key: &dyn SigningKey) -> Result<(), TlsConfigError> {
+    if signing_key
+        .choose_scheme(&[SignatureScheme::ML_DSA_65])
+        .is_none()
+    {
+        return Err(TlsConfigError::CertificatePolicy(
+            "direct TLS credentials require an ML-DSA-65 signing key",
+        ));
+    }
+    Ok(())
+}
+
 /// Build a TLS 1.3 client configuration that verifies the server against a
 /// dedicated trust bundle and presents **no** client certificate.
 ///
@@ -838,7 +1135,7 @@ pub fn load_server_auth_client_config_from_pem_with_alpn(
     alpn_protocols: &[&[u8]],
 ) -> Result<Arc<ClientConfig>, TlsConfigError> {
     let roots = require_root_certificates(server_ca_pem)?;
-    let provider = ring_provider();
+    let provider = aws_lc_rs_provider();
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(TLS13)
         .map_err(TlsConfigError::Rustls)?
@@ -853,9 +1150,43 @@ pub fn load_server_auth_client_config_from_pem_with_alpn(
     Ok(Arc::new(config))
 }
 
-/// Build the same ring provider used by the TLS client and server configurations.
-pub(crate) fn ring_provider() -> Arc<CryptoProvider> {
-    Arc::new(crypto::ring::default_provider())
+/// Build the strict direct client configuration for an embedded key-proof
+/// relay.  No client certificate is sent; the caller proves possession of its
+/// ML-DSA-65 device key in the protocol after this TLS 1.3 connection opens.
+pub fn load_embedded_key_proof_client_config_from_pem_with_alpn(
+    server_ca_pem: &[u8],
+    alpn_protocols: &[&[u8]],
+) -> Result<Arc<ClientConfig>, TlsConfigError> {
+    let roots = require_ml_dsa_65_root_certificates(server_ca_pem)?;
+    let provider = hybrid_only_provider();
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(TLS13)
+        .map_err(TlsConfigError::Rustls)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn_protocols
+        .iter()
+        .map(|protocol| protocol.to_vec())
+        .collect();
+    config.resumption = rustls::client::Resumption::disabled();
+    config.enable_early_data = false;
+    Ok(Arc::new(config))
+}
+
+/// Build the AWS-LC provider used by the TLS client and server configurations.
+///
+/// Rustls's `prefer-post-quantum` feature places X25519MLKEM768 first while
+/// retaining the classical groups needed by existing credentials and peers.
+pub(crate) fn aws_lc_rs_provider() -> Arc<CryptoProvider> {
+    Arc::new(crypto::aws_lc_rs::default_provider())
+}
+
+/// Tunnel clients and private relay peers share a hybrid-only exchange.
+/// Certificate policy is separate so the CloudFront viewer can use P-256.
+pub(crate) fn hybrid_only_provider() -> Arc<CryptoProvider> {
+    let mut provider = crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    Arc::new(provider)
 }
 
 /// A process that already had a `rustls` crypto provider before this one was
@@ -877,7 +1208,7 @@ impl core::fmt::Display for ProviderAlreadyInstalled {
 
 impl std::error::Error for ProviderAlreadyInstalled {}
 
-/// Install `ring` as this process's default `rustls` crypto provider.
+/// Install AWS-LC as this process's default `rustls` crypto provider.
 ///
 /// **Every binary in this workspace must call this before any TLS work.**
 /// `rustls` will only infer a process default when exactly one provider
@@ -889,8 +1220,8 @@ impl std::error::Error for ProviderAlreadyInstalled {}
 /// added the pinned ACP HTTP client, whose `reqwest` feature set pulls
 /// `rustls/aws-lc-rs` (task row M8-C09).
 ///
-/// Every `rustls` configuration this crate builds already passes
-/// `ring_provider` explicitly, so nothing here depends on the inference for
+/// Every `rustls` configuration this crate builds already passes an explicit
+/// AWS-LC provider, so nothing here depends on the inference for
 /// its *choice*. What this fixes is the sites that build a `rustls` config
 /// **without** naming a provider, which are not all in this workspace: the
 /// nearest one is `redis-rs`'s own `ClientConfig::builder()` on a `rediss://`
@@ -903,38 +1234,34 @@ impl std::error::Error for ProviderAlreadyInstalled {}
 /// which this function used to invite by returning a `bool` nobody read — makes
 /// the one observable symptom of that invisible.
 pub fn install_process_crypto_provider() -> Result<(), ProviderAlreadyInstalled> {
-    crypto::ring::default_provider()
+    crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| ProviderAlreadyInstalled)
 }
 
-/// Whether the process's default provider is the `ring` one this workspace
+/// Whether the process's default provider is the AWS-LC one this workspace
 /// installs.
 ///
-/// Compared by cipher suite list, which is what a `CryptoProvider` exposes;
-/// there is no identity to compare. **Be exact about what that distinguishes:**
-/// it catches a provider with a different suite set, and it would not catch a
-/// hypothetical other provider offering exactly `ring`'s suites in exactly
-/// `ring`'s order. The stronger statement is the `Ok` from
+/// The check uses the provider's secure-random implementation type because
+/// cipher-suite lists do not identify a provider. It is a diagnostic check,
+/// not a substitute for the stronger `Ok` from
 /// [`install_process_crypto_provider`], which says *this* call installed it.
 #[must_use]
-pub fn process_provider_is_ring() -> bool {
+pub fn process_provider_is_aws_lc_rs() -> bool {
     let Some(installed) = CryptoProvider::get_default() else {
         return false;
     };
     // Discriminate on the secure-random implementation's own type name, not on
     // the cipher-suite list.
     //
-    // An earlier version of this compared `cipher_suites` against ring's, which
-    // could not fail for the reason it claimed: rustls 0.23's `ring` and
-    // `aws_lc_rs` default providers offer the same suites in the same order
-    // (non-FIPS, tls12), so this returned `true` for *precisely* the provider
-    // M8-C09 exists to exclude.  Review caught it.
+    // A cipher-suite-list comparison cannot distinguish AWS-LC from another
+    // provider offering the same suites. The secure-random implementation has
+    // a distinct concrete type, so its debug name is the useful check.
     //
     // `SecureRandom` is `Debug` and each provider's implementing type is a
-    // distinct named struct -- ring's is `Ring` -- so the rendered type name
-    // separates them where the suite list cannot.
-    format!("{:?}", installed.secure_random).starts_with("Ring")
+    // distinct named struct -- AWS-LC's is `AwsLcRs` -- so the rendered type
+    // name separates it from ring where the suite list cannot.
+    format!("{:?}", installed.secure_random).starts_with("AwsLcRs")
 }
 
 /// Require client certificates chained to the supplied roots using this provider.
@@ -943,6 +1270,17 @@ pub(crate) fn require_client_ca_with_provider(
     provider: Arc<CryptoProvider>,
 ) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>, TlsConfigError> {
     let roots = Arc::new(require_root_certificates(ca_pem)?);
+    WebPkiClientVerifier::builder_with_provider(roots, provider)
+        .build()
+        .map_err(|error| TlsConfigError::Verifier(error.to_string()))
+}
+
+/// Require ML-DSA-65 roots while constructing a rustls client verifier.
+pub(crate) fn require_ml_dsa_65_client_ca_with_provider(
+    ca_pem: &[u8],
+    provider: Arc<CryptoProvider>,
+) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>, TlsConfigError> {
+    let roots = Arc::new(require_ml_dsa_65_root_certificates(ca_pem)?);
     WebPkiClientVerifier::builder_with_provider(roots, provider)
         .build()
         .map_err(|error| TlsConfigError::Verifier(error.to_string()))
@@ -1113,6 +1451,158 @@ mod tests {
         .unwrap();
         assert_eq!(config.alpn_protocols, vec![b"synthetic".to_vec()]);
         assert!(!config.enable_early_data);
+    }
+
+    #[test]
+    fn cloudfront_certificate_compatibility_keeps_hybrid_only_key_exchange() {
+        let cert = CERTIFICATE_PEM.as_bytes();
+        let config = load_cloudfront_viewer_config(
+            cert,
+            Arc::new(SyntheticSigningKey {
+                spki: Some(certificate_spki()),
+            }),
+            cert,
+        )
+        .expect("viewer credential and matching public key");
+        let groups = &config.crypto_provider().kx_groups;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+        assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert!(!config.enable_early_data);
+    }
+
+    #[test]
+    fn aws_lc_provider_prefers_hybrid_exchange_and_keeps_classical_signatures() {
+        let provider = aws_lc_rs_provider();
+        assert_eq!(
+            provider.kx_groups.first().expect("default kx group").name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert!(
+            provider
+                .kx_groups
+                .iter()
+                .any(|group| { group.name() == rustls::NamedGroup::X25519 })
+        );
+        assert!(
+            provider
+                .signature_verification_algorithms
+                .mapping
+                .iter()
+                .any(|(scheme, _)| *scheme == SignatureScheme::ML_DSA_65)
+        );
+        assert!(
+            provider
+                .signature_verification_algorithms
+                .mapping
+                .iter()
+                .any(|(scheme, _)| *scheme == SignatureScheme::ECDSA_NISTP256_SHA256)
+        );
+    }
+
+    #[test]
+    fn key_proof_chain_bytes_are_bounded_before_der_parsing() {
+        let oversized = CertificateDer::from(vec![0_u8; MAX_KEY_PROOF_CHAIN_BYTES + 1]);
+        assert!(matches!(
+            validate_certificate_chain_der(&[oversized]),
+            Err(KeyProofError::ChainTooLarge)
+        ));
+    }
+
+    #[test]
+    fn direct_policy_rejects_classical_trust_roots() {
+        assert!(matches!(
+            require_ml_dsa_65_root_certificates(CERTIFICATE_PEM.as_bytes()),
+            Err(TlsConfigError::CertificatePolicy(_))
+        ));
+    }
+
+    #[test]
+    fn direct_policy_rejects_classical_key_proof_signers() {
+        use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("classical key");
+        let key_der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        assert!(matches!(
+            KeyProofSigner::new_ml_dsa_65(&key_der),
+            Err(KeyProofError::UnsupportedScheme)
+        ));
+    }
+
+    #[test]
+    fn ml_dsa_65_key_proof_signs_and_verifies() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair, KeyUsagePurpose, PKCS_ML_DSA_65, SanType,
+        };
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+
+        let ca_key = KeyPair::generate_for(&PKCS_ML_DSA_65).expect("ML-DSA CA key");
+        let mut ca_params = CertificateParams::default();
+        ca_params.distinguished_name.push(DnType::CommonName, "CA");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca_cert = ca_params.self_signed(&ca_key).expect("CA certificate");
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let leaf_key = KeyPair::generate_for(&PKCS_ML_DSA_65).expect("ML-DSA leaf key");
+        let mut leaf_params = CertificateParams::new(Vec::<String>::new()).expect("leaf params");
+        leaf_params
+            .distinguished_name
+            .push(DnType::CommonName, "device");
+        leaf_params.subject_alt_names.push(SanType::URI(
+            "urn:agent-tunnel:device:ml-dsa-65"
+                .try_into()
+                .expect("role URI"),
+        ));
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let leaf_cert = leaf_params
+            .signed_by(&leaf_key, &issuer)
+            .expect("leaf certificate");
+
+        let ca_pem = ca_cert.pem();
+        let chain = vec![CertificateDer::from(leaf_cert.der().to_vec())];
+        let key_pem = leaf_key.serialize_pem();
+        let key_der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+        let signer = KeyProofSigner::new_ml_dsa_65(&key_der).expect("ML-DSA signer");
+        let (scheme, signature) = signer.sign(b"ml-dsa transcript").expect("ML-DSA signature");
+        assert_eq!(scheme, u16::from(SignatureScheme::ML_DSA_65));
+        assert!(
+            signature.len() > 1024,
+            "ML-DSA signature must not be truncated"
+        );
+
+        let verifier =
+            KeyProofVerifier::from_ml_dsa_65_client_ca_pem(ca_pem.as_bytes()).expect("verifier");
+        let identity = verifier
+            .verify_device(
+                &chain,
+                scheme,
+                &signature,
+                b"ml-dsa transcript",
+                std::time::SystemTime::now(),
+            )
+            .expect("ML-DSA proof");
+        assert_eq!(identity.role_id(), "ml-dsa-65");
+
+        let direct_client = load_direct_device_client_config_from_pem_with_alpn(
+            leaf_cert.pem().as_bytes(),
+            key_pem.as_bytes(),
+            ca_pem.as_bytes(),
+            &[b"h2"],
+        );
+        assert!(direct_client.is_ok(), "ML-DSA direct client config");
+        let direct_server = load_direct_device_server_config_from_pem_with_alpn(
+            leaf_cert.pem().as_bytes(),
+            key_pem.as_bytes(),
+            ca_pem.as_bytes(),
+            &[b"h2"],
+        );
+        assert!(direct_server.is_ok(), "ML-DSA direct server config");
+        let embedded =
+            load_embedded_key_proof_client_config_from_pem_with_alpn(ca_pem.as_bytes(), &[b"h2"]);
+        assert!(embedded.is_ok(), "ML-DSA embedded-proof client config");
     }
 
     fn certificate_spki() -> Vec<u8> {

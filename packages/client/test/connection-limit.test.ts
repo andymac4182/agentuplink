@@ -6,7 +6,7 @@
  * hint, so a caller retrying a fresh connect had nothing to wait on. The Rust
  * `connect` reads the hint as: the body's `retry_after_ms`, else the
  * `Retry-After` header in seconds, else 1 s, capped at 300 s
- * (`connection_limit_retry_after_ms` in `crates/tunnel-client/src/lib.rs`).
+ * (`connection_limit_retry_after_ms` in `crates/tunnel-exit-node/src/lib.rs`).
  * This client reads it the same way.
  *
  * The body below is byte for byte the relay listener's `CONNECTION_LIMIT_BODY`

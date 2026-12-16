@@ -2,7 +2,7 @@
 //! while the connector's **real operating-system process is killed and a
 //! replacement process is started**, over the real cluster: a consumer WSS
 //! session through the owning relay's public route, the owner actor, the
-//! device data WebSocket and a `tunnel-client` **child process** serving a
+//! device data WebSocket and a `tunnel-exit-node` **child process** serving a
 //! filesystem export from a real host directory.
 //!
 //! # The clause
@@ -1357,7 +1357,7 @@ async fn wait_owner(
     }
 }
 
-/// Start one `tunnel-client` **child process** on this config and wait until
+/// Start one `tunnel-exit-node` **child process** on this config and wait until
 /// the owner reports an active device session for it.
 async fn start_connector_process(
     cluster: &ProductionCluster,

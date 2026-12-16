@@ -475,7 +475,7 @@ copy_binary() {
 }
 
 : > "$output_run/binary-records.tsv"
-copy_binary tunnel-client
+copy_binary tunnel-exit-node
 copy_binary tunnel-relay
 copy_binary tunnel-authority
 copy_binary tunnel-test-harness
@@ -489,7 +489,7 @@ copy_binary tunnel-test-harness
 copy_binary tunnel-deadman
 assert_client_sentinel_beside "$bin_dir" m7-local-source-parity-build
 
-client_bundle=$bin_dir/tunnel-client
+client_bundle=$bin_dir/tunnel-exit-node
 client_help=$output_run/cli-help.txt
 client_version=$output_run/cli-version.txt
 if run_bounded "$preflight_timeout_seconds" "$client_help" "$client_bundle" --help; then
@@ -497,27 +497,27 @@ if run_bounded "$preflight_timeout_seconds" "$client_help" "$client_bundle" --he
 else
     preflight_status=$?
     if [ "$preflight_status" -eq 124 ]; then
-        die "bundled tunnel-client --help preflight timed out after ${preflight_timeout_seconds}s; inspect $client_help"
+        die "bundled tunnel-exit-node --help preflight timed out after ${preflight_timeout_seconds}s; inspect $client_help"
     fi
     if [ "$preflight_status" -eq 125 ]; then
-        die "bundled tunnel-client --help preflight timed out and direct-child cleanup failed; inspect $client_help"
+        die "bundled tunnel-exit-node --help preflight timed out and direct-child cleanup failed; inspect $client_help"
     fi
-    die "bundled tunnel-client --help preflight failed; inspect $client_help"
+    die "bundled tunnel-exit-node --help preflight failed; inspect $client_help"
 fi
 if run_bounded "$preflight_timeout_seconds" "$client_version" "$client_bundle" --version; then
     :
 else
     preflight_status=$?
     if [ "$preflight_status" -eq 124 ]; then
-        die "bundled tunnel-client --version preflight timed out after ${preflight_timeout_seconds}s; inspect $client_version"
+        die "bundled tunnel-exit-node --version preflight timed out after ${preflight_timeout_seconds}s; inspect $client_version"
     fi
     if [ "$preflight_status" -eq 125 ]; then
-        die "bundled tunnel-client --version preflight timed out and direct-child cleanup failed; inspect $client_version"
+        die "bundled tunnel-exit-node --version preflight timed out and direct-child cleanup failed; inspect $client_version"
     fi
-    die "bundled tunnel-client --version preflight failed; inspect $client_version"
+    die "bundled tunnel-exit-node --version preflight failed; inspect $client_version"
 fi
-grep -q 'tunnel-client' "$client_help" || die "bundled client --help output lacks the CLI name"
-grep -q '^tunnel-client ' "$client_version" || die "bundled client --version output is unexpected"
+grep -q 'tunnel-exit-node' "$client_help" || die "bundled client --help output lacks the CLI name"
+grep -q '^tunnel-exit-node ' "$client_version" || die "bundled client --version output is unexpected"
 chmod 0444 "$client_help" "$client_version"
 
 run_cli_help() {
@@ -563,10 +563,10 @@ source_manifest_checksum=$(sha256_file "$source_manifest_snapshot")
 chmod 0444 "$checksum_file"
 checksum_sha256=$(sha256_file "$checksum_file")
 
-env_file=$output_run/tunnel-client-env.sh
+env_file=$output_run/tunnel-exit-node-env.sh
 {
     printf '%s\n' '# Source this file before a fixture acceptance command.'
-    printf 'export TUNNEL_CLIENT_BIN=%s\n' "$(printf "'%s'" "$(printf '%s' "$client_bundle" | sed "s/'/'\\\\''/g")")"
+    printf 'export TUNNEL_EXIT_NODE_BIN=%s\n' "$(printf "'%s'" "$(printf '%s' "$client_bundle" | sed "s/'/'\\\\''/g")")"
     printf 'export TUNNEL_ARTIFACT_DIR=%s\n' "$(printf "'%s'" "$(printf '%s' "$output_run" | sed "s/'/'\\\\''/g")")"
 } > "$env_file"
 chmod 0444 "$env_file"
@@ -635,7 +635,7 @@ rm -f "$output_run/binary-records.tsv"
 echo "m7-local-source-parity-build: source-copy build completed: $output_run"
 echo "m7-local-source-parity-build: receipt: $receipt"
 echo "m7-local-source-parity-build: bundled client: $client_bundle"
-echo "m7-local-source-parity-build: source TUNNEL_CLIENT_BIN from: $env_file"
+echo "m7-local-source-parity-build: source TUNNEL_EXIT_NODE_BIN from: $env_file"
 echo "m7-local-source-parity-build: codesign --verify preflight passed for copied bundle binaries"
 echo "m7-local-source-parity-build: codesign/CLI preflights are bounded at ${preflight_timeout_seconds}s; direct children are reaped after bounded TERM/KILL"
 echo "m7-local-source-parity-build: native local output such as /tmp is recommended for executable checks"

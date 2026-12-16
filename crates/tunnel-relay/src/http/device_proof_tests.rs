@@ -84,7 +84,7 @@ struct Authority {
 
 impl Authority {
     fn new() -> Self {
-        let key = KeyPair::generate().expect("authority key");
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("authority key");
         let mut params = CertificateParams::default();
         params
             .distinguished_name
@@ -108,7 +108,7 @@ impl Authority {
     /// `notAfter`, each a year, month and day); `None` is rcgen's default,
     /// 1975 to 4096.
     fn issue_valid(&self, device_id: Uuid, window: Option<(Day, Day)>) -> Device {
-        let key = KeyPair::generate().expect("device key");
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("device key");
         let mut params = CertificateParams::default();
         if let Some(((from_year, from_month, from_day), (to_year, to_month, to_day))) = window {
             params.not_before = rcgen::date_time_ymd(from_year, from_month, from_day);
@@ -124,7 +124,11 @@ impl Authority {
         ));
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let certificate = params
-            .signed_by(&key, &self.certificate, &self.key)
+            .signed_by(
+                &key,
+                &rcgen::Issuer::from_ca_cert_der(self.certificate.der(), &self.key)
+                    .expect("synthetic certificate authority"),
+            )
             .expect("device certificate");
         Device {
             device_id,
@@ -2016,7 +2020,7 @@ async fn the_mtls_profile_still_takes_its_permit_before_the_upgrade() {
 //
 // The connector redials a rotation candidate answered `429` or `503` with
 // the same ticket, and keeps admitting streams when those redials give up,
-// because no relay can have attached that candidate (`tunnel-client`
+// because no relay can have attached that candidate (`tunnel-exit-node`
 // `candidate_redial::DialFailure::RefusedBeforeUpgrade`, task row E1-34).
 // Both rest on the relay not touching the ticket before it refuses.  The
 // handler only ever sees a bearer ticket, so the session's first attachment

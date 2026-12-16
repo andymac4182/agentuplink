@@ -4,17 +4,17 @@ protect, and restore it.
 
 This is the red-then-green evidence behind two of M0-03's client operator
 surfaces: the exit-code vocabulary the row was opened for, and the `doctor`
-report (M6-C07).  The guards live in `crates/tunnel-client/src/main.rs`,
-`crates/tunnel-client/src/supervisor.rs` (the library module the supervisor
+report (M6-C07).  The guards live in `crates/tunnel-exit-node/src/main.rs`,
+`crates/tunnel-exit-node/src/supervisor.rs` (the library module the supervisor
 loop and `Cause` moved to, task row E1-07) and
-`crates/tunnel-client/src/doctor.rs` and are witnessed by that package's unit
+`crates/tunnel-exit-node/src/doctor.rs` and are witnessed by that package's unit
 tests plus the real-process fixtures in
-`crates/tunnel-client/tests/exit_codes_cli.rs` and
-`crates/tunnel-client/tests/doctor_cli.rs`.
+`crates/tunnel-exit-node/tests/exit_codes_cli.rs` and
+`crates/tunnel-exit-node/tests/doctor_cli.rs`.
 
 **The filename says exit codes and the harness now covers more than that.**
 Kept here rather than split into a second file because the witness suite is
-the same one -- `cargo test -p tunnel-client` builds and runs every target
+the same one -- `cargo test -p tunnel-exit-node` builds and runs every target
 both surfaces are witnessed by -- and a harness that names a different
 package than the tests it runs is the M3-19 failure this whole family of
 scripts exists to avoid.  A second file would have had to duplicate the
@@ -110,7 +110,7 @@ from guard_outcomes import require_git_index  # noqa: E402
 from guard_outcomes import unusable as unusable_outcomes  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
-CLIENT = REPO / "crates" / "tunnel-client"
+CLIENT = REPO / "crates" / "tunnel-exit-node"
 
 MAIN = CLIENT / "src" / "main.rs"
 #: The supervisor loop, with `Cause`, its exit-code table and the reconnect
@@ -130,12 +130,12 @@ CARGO_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-client",
+    "tunnel-exit-node",
     "--locked",
     "--no-fail-fast",
 ]
 
-#: The fixtures in `exit_codes_cli.rs` `exec` the built `tunnel-client`
+#: The fixtures in `exit_codes_cli.rs` `exec` the built `tunnel-exit-node`
 #: binary, so the binary must be rebuilt before each case.  `cargo test -p`
 #: does build this package's own binaries for its integration tests, so this
 #: is belt and braces rather than the M3-19 situation -- but it is cheap, and
@@ -147,7 +147,7 @@ CARGO_BUILD_BINARIES = [
     "build",
     "--locked",
     "-p",
-    "tunnel-client",
+    "tunnel-exit-node",
     "--bins",
 ]
 
@@ -991,7 +991,7 @@ class Suite:
 
 #: A second suite, for the rule whose witness lives in the production-cluster
 #: harness rather than in the connector.  It is separate because it names a
-#: different package: `cargo test -p tunnel-client` builds no test target of
+#: different package: `cargo test -p tunnel-exit-node` builds no test target of
 #: `tunnel-test-harness`, so a case edited into the classifier would be run
 #: against nothing at all and reported as `still green` -- the M3-19 failure.
 HARNESS = REPO / "crates" / "tunnel-test-harness"
@@ -1019,7 +1019,7 @@ HARNESS_CASES: list[Case] = [
         [
             (
                 CHAOS,
-                "            if u8::try_from(code)\n                .is_ok_and(|code| tunnel_client::CLI_DIAGNOSTIC_EXIT_CODES.contains(&code)) =>",
+                "            if u8::try_from(code)\n                .is_ok_and(|code| tunnel_exit_node::CLI_DIAGNOSTIC_EXIT_CODES.contains(&code)) =>",
                 "            if u8::try_from(code).is_ok_and(|_| true) =>",
             )
         ],
@@ -1123,7 +1123,7 @@ RECOVERY_DEBUG_CASES: list[Case] = [
 ]
 
 #: **M6-06, the runtime operations gate.**  The supervisor status IPC
-#: (`crates/tunnel-client/src/supervisor_ipc.rs`, wired in `main.rs`), its
+#: (`crates/tunnel-exit-node/src/supervisor_ipc.rs`, wired in `main.rs`), its
 #: redaction, its same-user authorization and the exit statuses `status` and
 #: a second `connect` select.  Same package and suite as `m0c03-exit-codes`;
 #: a separate list so the M0-03 tally is unchanged.
@@ -1318,9 +1318,19 @@ RENEWAL_CASES: list[Case] = [
             (
                 RENEWAL,
                 "    if present(&files.pending_key)\n"
-                "        && pair_matches_policy(&files.pending_key, &files.certificate, policy)",
-                "    if false && present(&files.pending_key)\n"
-                "        && pair_matches_policy(&files.pending_key, &files.certificate, policy)",
+                "        && pending_pair_matches_policy(\n"
+                "            &files.pending_key,\n"
+                "            &files.certificate,\n"
+                "            policy,\n"
+                "            allow_classical_compatibility,\n"
+                "        )",
+                "    if false\n"
+                "        && pending_pair_matches_policy(\n"
+                "            &files.pending_key,\n"
+                "            &files.certificate,\n"
+                "            policy,\n"
+                "            allow_classical_compatibility,\n"
+                "        )",
             )
         ],
         frozenset(
@@ -1507,8 +1517,8 @@ RENEWAL_CASES: list[Case] = [
         [
             (
                 RENEWAL,
-                "    let (recovery, read) = recover_then(credentials, || {",
-                "    let (recovery, read) = recover_then(&CredentialConfig::default(), || {",
+                "    let (recovery, read) =\n        recover_then_with_compatibility(credentials, allow_classical_compatibility, || {",
+                "    let (recovery, read) =\n        recover_then_with_compatibility(&CredentialConfig::default(), allow_classical_compatibility, || {",
             )
         ],
         frozenset({KILLED_AT_EVERY_STEP}),

@@ -35,7 +35,7 @@ python3 scripts/m6-soak.py flood --bin-dir "$BIN" --logs /tmp/flood-demo \
 ```
 
 The harness provisions a relay, one device and one user with the shipped
-commands, starts `tunnel-client connect --json`, runs 128 closed-loop echo
+commands, starts `tunnel-exit-node connect --json`, runs 128 closed-loop echo
 workers for 60 s, then sends 10 probe echoes.
 
 ## Expected output

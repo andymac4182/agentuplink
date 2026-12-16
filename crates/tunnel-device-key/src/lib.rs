@@ -179,17 +179,24 @@ impl HardwareKey {
     }
 }
 
-impl rcgen::RemoteKeyPair for HardwareKey {
-    fn public_key(&self) -> &[u8] {
+// rcgen 0.14 folded the old `RemoteKeyPair` trait into its public
+// `SigningKey`/`PublicKeyData` pair.  Keep the provider handle opaque while
+// exposing only the public P-256 point and a signing operation to the CSR
+// encoder.  In particular, `der_bytes` is the public point, never the
+// provider reference or a private-key encoding.
+impl rcgen::PublicKeyData for HardwareKey {
+    fn der_bytes(&self) -> &[u8] {
         &self.inner.public_key
-    }
-
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        sign_and_verify(&self.inner, message).map_err(|_| rcgen::Error::RemoteKeyError)
     }
 
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
         &rcgen::PKCS_ECDSA_P256_SHA256
+    }
+}
+
+impl rcgen::SigningKey for HardwareKey {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        sign_and_verify(&self.inner, message).map_err(|_| rcgen::Error::RemoteKeyError)
     }
 }
 

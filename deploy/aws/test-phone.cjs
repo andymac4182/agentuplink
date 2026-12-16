@@ -3,6 +3,7 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const path = require('node:path');
 const {Readable} = require('node:stream');
 const {createTester} = require('./phone-server.cjs');
@@ -21,19 +22,19 @@ const groupTargets = [
 ];
 const groupSample = {group: groupTargets[0].group, service: groupTargets[0].service, path: '/status?detail=1'};
 
-function fixture(configuredTargets = targets, responder, enrollment) {
+function fixture(configuredTargets = targets, responder, enrollment, extras = {}) {
   let now = 10_000;
   const calls = [];
   const token = 'fixture.' + Buffer.from(JSON.stringify({exp: 610})).toString('base64url') + '.test';
   const auth = {authorization: 'Bearer ' + token};
   let wait;
   const app = createTester({
-    domain, targets: configuredTargets, assets: new Map(), now: () => now, enrollment,
-    dispatch: async (server, bearer, target, route) => {
+    domain, targets: configuredTargets, assets: new Map(), now: () => now, enrollment, ...extras,
+    dispatch: async (server, bearer, target, route, workload) => {
       assert.equal(server, domain);
       calls.push({target, route});
       if (wait) await wait;
-      if (responder) return responder(server, bearer, target, route);
+      if (responder) return responder(server, bearer, target, route, workload);
       return {status: bearer === token ? 200 : 401, elapsed_ms: 23, body: 'ok'};
     },
   });
@@ -184,10 +185,10 @@ test('group run requests reject mixed selectors, non-canonical UUIDs and unknown
 
 test('target configuration accepts only the direct pair or the ordered group shape', () => {
   assert.doesNotThrow(() => createTester({domain, targets: groupTargets, assets: new Map()}));
-  assert.throws(() => createTester({domain, targets: [groupTargets[0], groupTargets[1]], assets: new Map()}), /two direct clients|four-target/);
+  assert.throws(() => createTester({domain, targets: [groupTargets[0], groupTargets[1]], assets: new Map()}), /two direct exit nodes|four-target/);
   assert.throws(() => createTester({domain, targets: [...groupTargets.slice(0, 3), {...groupTargets[3], service: groupTargets[0].service}], assets: new Map()}), /distinct services/);
-  assert.throws(() => createTester({domain, targets: [{...targets[0], device: '00000000-0000-0000-0000-000000000000'}, targets[1]], assets: new Map()}), /two direct clients|four-target/);
-  assert.throws(() => createTester({domain, targets: [{...targets[0], role: 'client'}, targets[1]], assets: new Map()}), /two direct clients|four-target/);
+  assert.throws(() => createTester({domain, targets: [{...targets[0], device: '00000000-0000-0000-0000-000000000000'}, targets[1]], assets: new Map()}), /two direct exit nodes|four-target/);
+  assert.throws(() => createTester({domain, targets: [{...targets[0], role: 'client'}, targets[1]], assets: new Map()}), /two direct exit nodes|four-target/);
 });
 
 test('phone UI keeps numeric target selection, selector labels and text-only responses', () => {
@@ -200,4 +201,89 @@ test('phone UI keeps numeric target selection, selector labels and text-only res
   assert.match(source, /const selector = target\.group \? \{group: target\.group\} : \{device: target\.device\}/);
   assert.match(source, /ALLOWED_PATHS\.has\(path\.value\)/);
   assert.doesNotMatch(source, /innerHTML/);
+});
+
+test('live status requires pairing and projects only current, bounded fields', async () => {
+  const active = {ready: true, observed: 10, expires: 100, generation: 2, rotations: 1,
+    candidate: false, phase: 'active'};
+  const data = {device: {...active, connection: 'not public'}, replica: null};
+  let read = 0;
+  const {send, auth, advance} = fixture(groupTargets, null, null,
+    {live(role) { ++read; return data[role]; }});
+  const pair = await send('pair', {});
+  const cookie = pair.cookie.split(';')[0];
+  assert.equal((await send('live')).status, 401);
+  assert.equal((await send('live', null, cookie)).status, 401);
+  assert.equal(read, 0);
+  await send('approve', {code: pair.data.code}, '', auth);
+  assert.deepEqual((await send('live', null, cookie)).data, {now: 10, nodes: [active, null]});
+  data.replica = {...active, phase: 'bad'};
+  assert.deepEqual((await send('live', null, cookie)).data.nodes[1], null);
+  advance(13_000);
+  data.replica = {...active, observed: 23, phase: 'rotating', candidate: true};
+  assert.deepEqual((await send('live', null, cookie)).data.nodes, [null, data.replica]);
+  await send('logout', {}, cookie);
+  assert.equal((await send('live', null, cookie)).status, 401);
+});
+
+test('gateway sessions mint distinct workload JWTs only for hosted services and redact replies', async () => {
+  const {publicKey, privateKey} = crypto.generateKeyPairSync('rsa', {modulusLength: 2048});
+  const services = {orders: crypto.randomUUID(), reports: crypto.randomUUID()};
+  const seen = [];
+  let mode = 'ok';
+  const {send, auth, calls} = fixture(groupTargets, async (server, bearer, target, route, workload) => {
+    if (!workload) return {status: 200, elapsed_ms: 12, body: '{}'};
+    seen.push({workload, target, bearer});
+    return {status: mode === 'deny' ? 403 : 200, elapsed_ms: 14,
+      body: JSON.stringify({service: target.service === services.orders ? 'orders' : 'reports',
+        gateway: 'Envoy 2', path: '/status', status: 'ok', detail: route.includes('?') ? 1 : undefined,
+        exchanged: mode !== 'invalid', internal: workload}), client: 'unexpected'};
+  }, null, {gateway: {services, key: privateKey}});
+  const pair = await send('pair', {});
+  const cookie = pair.cookie.split(';')[0];
+  const request = {...groupSample, service: services.orders};
+  assert.equal(pair.data.gateways, undefined);
+  assert.equal((await send('run', request, cookie)).status, 401);
+  await send('approve', {code: pair.data.code}, '', auth);
+  const ready = (await send('session', null, cookie)).data;
+  assert.deepEqual(ready.targets.map(t => t.gateways), [services, services, services, undefined]);
+  for (const invalid of [
+    {...request, path: '/'}, {...request, authorization: 'anything'},
+    {device: groupTargets[3].device, service: services.reports, path: '/status'},
+    {...request, service: crypto.randomUUID()}, {...request, device: groupTargets[1].device},
+  ]) assert.equal((await send('run', invalid, cookie)).status, 400);
+  assert.equal(calls.length, 1);
+  assert.equal(seen.length, 0);
+  for (const requestData of [request, ...groupTargets.slice(1, 3).map(t =>
+    ({device: t.device, service: services.reports, path: '/status'}))]) {
+    const result = await send('run', requestData, cookie);
+    assert.equal(result.status, 200);
+    assert.equal(result.data.client, undefined);
+    const body = JSON.parse(result.data.body);
+    assert.equal(body.service, requestData === request ? 'orders' : 'reports');
+    assert.equal(body.internal, undefined);
+    assert.equal(body.exchanged, true);
+    const {workload, target, bearer} = seen.at(-1);
+    assert.notEqual(bearer, workload);
+    assert.equal(target.service, requestData.service);
+    const [header, payload, signature] = workload.split('.');
+    assert.equal(crypto.verify('RSA-SHA256', Buffer.from(header + '.' + payload),
+      publicKey, Buffer.from(signature, 'base64url')), true);
+    assert.equal(JSON.parse(Buffer.from(header, 'base64url')).kid, 'ci-demo');
+    const claims = JSON.parse(Buffer.from(payload, 'base64url'));
+    assert.equal(claims.aud, 'agentuplink-envoy-demo');
+    assert.equal(claims.exp - claims.iat, 90);
+  }
+  assert.equal(new Set(seen.map(x => x.workload)).size, 3);
+  mode = 'invalid';
+  assert.equal((await send('run', request, cookie)).status, 502);
+  mode = 'deny';
+  const denied = await send('run', request, cookie);
+  assert.equal(denied.data.status, 403);
+  assert.ok(!denied.data.body.includes(seen.at(-1).workload));
+  for (const ids of [{...services, reports: services.orders},
+    {...services, orders: groupTargets[0].service}, {...services, extra: crypto.randomUUID()}]) {
+    assert.throws(() => fixture(groupTargets, null, null, {gateway: {services: ids, key: privateKey}}),
+      /Invalid hosted gateway/);
+  }
 });

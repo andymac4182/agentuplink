@@ -4,7 +4,7 @@
 //!
 //! The route is the production one: consumer HTTP/1.1 → relay-c (non-owner
 //! Axum ingress) → HTTP/3 peer hop → relay-a (owner actor) → device data
-//! WebSocket → `tunnel-client` → an in-process handler.  The connector runs
+//! WebSocket → `tunnel-exit-node` → an in-process handler.  The connector runs
 //! with `limits.operation_timeout_ms` set to [`OPERATION_TIMEOUT`] (2 s), and
 //! both bridge ends with an absolute deadline of [`BRIDGE_DEADLINE`].
 //!
@@ -36,10 +36,10 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
-use tunnel_client::http_forward::{
+use tunnel_exit_node::http_forward::{
     HttpExport, HttpHandler, HttpHandlerError, HttpHandlerFuture, HttpHandlers,
 };
-use tunnel_client::{ConnectOptions, LocalExport, LocalExportKind};
+use tunnel_exit_node::{ConnectOptions, LocalExport, LocalExportKind};
 use tunnel_http_bridge::{BridgeConfig, ChannelBody, Outcome, Profile};
 use tunnel_http_forward::{HttpVersion, Method, Occurrence, RequestPolicy, ResponsePolicy};
 use tunnel_relay::{HttpForwardExport, HttpForwardExports};
@@ -455,7 +455,7 @@ async fn run(
     let device_diagnostics = handlers.diagnostics();
     let mut client = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect_with_http_handlers(
+        tunnel_exit_node::connect_with_http_handlers(
             ConnectOptions::new(device_profile.config.clone()),
             handlers,
         ),
@@ -508,8 +508,8 @@ async fn exercise(
     cluster: &mut ProductionCluster,
     harness: &RunningHarness,
     state: &Arc<HandlerState>,
-    device_diagnostics: &tunnel_client::http_forward::DeviceHttpDiagnostics,
-    client: &tunnel_client::ConnectionHandle,
+    device_diagnostics: &tunnel_exit_node::http_forward::DeviceHttpDiagnostics,
+    client: &tunnel_exit_node::ConnectionHandle,
     (tenant_id, device_id, service_id): (uuid::Uuid, uuid::Uuid, uuid::Uuid),
     session_id: &str,
     evidence: &mut HttpForwardLongLivedEvidence,
@@ -677,9 +677,9 @@ async fn wait_peers_ready(cluster: &ProductionCluster) -> Result<()> {
 }
 
 async fn wait_for_device_record(
-    diagnostics: &tunnel_client::http_forward::DeviceHttpDiagnostics,
+    diagnostics: &tunnel_exit_node::http_forward::DeviceHttpDiagnostics,
     before: usize,
-) -> Result<tunnel_client::http_forward::DeviceHttpExchangeRecord> {
+) -> Result<tunnel_exit_node::http_forward::DeviceHttpExchangeRecord> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let records = diagnostics.snapshot();

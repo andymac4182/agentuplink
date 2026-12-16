@@ -2,7 +2,7 @@
 //! while the connector's **real operating-system process is killed and a
 //! replacement process is started**, over the real cluster: a consumer WSS
 //! session through the owning relay's public route, the owner actor, the
-//! device data WebSocket and a `tunnel-client` **child process** serving a
+//! device data WebSocket and a `tunnel-exit-node` **child process** serving a
 //! filesystem export from a real host directory.
 //!
 //! This is M4-06's *process restart* clause, the last of the five transport
@@ -101,8 +101,8 @@
 //! # Why the restart is a real process restart
 //!
 //! Gate 9 replaced the **control session** by stopping an in-process
-//! `tunnel_client::ConnectionHandle` and starting another.  That is not this
-//! event.  The connector here is the workspace's own `tunnel-client` binary,
+//! `tunnel_exit_node::ConnectionHandle` and starting another.  That is not this
+//! event.  The connector here is the workspace's own `tunnel-exit-node` binary,
 //! spawned as a child process with a config file naming a filesystem export
 //! rooted at a real host directory, and the event is a **`SIGKILL`**: no
 //! unwind, no graceful close frame, no chance for the connector to fail
@@ -1037,7 +1037,7 @@ async fn wait_owner(
     }
 }
 
-/// Start one `tunnel-client` **child process** on this config and wait until
+/// Start one `tunnel-exit-node` **child process** on this config and wait until
 /// the owner reports an active device session for it.  Returns the process and
 /// the session identity the cluster admitted.
 async fn start_connector_process(

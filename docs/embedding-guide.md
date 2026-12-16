@@ -26,7 +26,7 @@ Contents:
 | `@agentuplink/relay-napi` | A cluster relay with **no public listener**. Your Node server owns the HTTP server and hands tunnel requests and WebSocket upgrades to it. | Each instance of your Node server |
 | `@agentuplink/client-napi` | The supervised device client: it dials out to your server, proves its key, reconnects with backoff and rotates its data socket. | A `utilityProcess` of your Electron application |
 
-Both are native addons built with napi-rs from the same Rust code as the `tunnel-relay` and `tunnel-client` executables. They contain no protocol logic of their own.
+Both are native addons built with napi-rs from the same Rust code as the `tunnel-relay` and `tunnel-exit-node` executables. They contain no protocol logic of their own.
 
 The deployment they are built for:
 
@@ -48,7 +48,7 @@ The deployment they are built for:
 
 - Both addons use Node-API version 8, so one binary serves every Node and Electron version that provides it; nothing is rebuilt for Electron.
 - `package.json` declares `"engines": { "node": ">=20" }`.
-- CI checks native installation and loading on Node 20 and 24. The installed samples run with Electron 45.6.1 and Node 24 on Linux and macOS, plus Node 26 on Linux. Windows runs the client sample on Node 24. Use Node 24 or later for the separate filesystem SDK.
+- CI checks native installation and loading on Node 20 and 24. The installed samples run with Electron 45.7.0 and Node 24 on Linux and macOS, plus Node 26 on Linux. Windows runs the client sample on Node 24. Use Node 24 or later for the separate filesystem SDK.
 
 ### Versioning
 
@@ -88,7 +88,7 @@ To make a tarball yourself from a checkout, for the platform you build on, build
 
 ```sh
 if [ "$(uname -s)" = Darwin ]; then export CARGO_PROFILE_RELEASE_STRIP=none; fi
-cargo +1.95.0 build --release --locked -p relay-napi -p client-napi
+cargo +1.100.1 build --release --locked -p relay-napi -p client-napi
 node scripts/napi-pack.cjs --package relay-napi  --prebuild darwin-arm64=target/release/librelay_napi.dylib  --out dist
 node scripts/napi-pack.cjs --package client-napi --prebuild darwin-arm64=target/release/libclient_napi.dylib --out dist
 ```
@@ -121,11 +121,11 @@ The relay needs seven things from outside your server. The project ships command
 
 | Platform | Archive | Executables in it |
 |---|---|---|
-| macOS, Apple silicon | `agentuplink-<tag>-aarch64-apple-darwin.tar.gz` | `tunnel-relay`, `tunnel-authority`, `tunnel-client`, `tunnel-deadman` |
+| macOS, Apple silicon | `agentuplink-<tag>-aarch64-apple-darwin.tar.gz` | `tunnel-relay`, `tunnel-authority`, `tunnel-exit-node`, `tunnel-deadman` |
 | macOS, Intel | `agentuplink-<tag>-x86_64-apple-darwin.tar.gz` | the same four |
 | Linux x86-64 (glibc) | `agentuplink-<tag>-x86_64-unknown-linux-gnu.tar.gz` | the same four |
 | Linux arm64 (glibc) | `agentuplink-<tag>-aarch64-unknown-linux-gnu.tar.gz` | the same four, **only in releases cut after the change that added it** (see below) |
-| Windows x64 | `agentuplink-<tag>-x86_64-pc-windows-msvc.zip` | `tunnel-client.exe`, `tunnel-deadman.exe` only: the device half |
+| Windows x64 | `agentuplink-<tag>-x86_64-pc-windows-msvc.zip` | `tunnel-exit-node.exe`, `tunnel-deadman.exe` only: the device half |
 
 **Linux arm64 (Graviton, Ampere, arm containers).** The relay addon has a `linux-arm64` prebuild, and the release workflow now builds the same four executables for `aarch64-unknown-linux-gnu`, checks the unpacked archive on an arm64 runner with the checks the x86-64 Linux archive gets, attests it and publishes it beside the others (task row E1-77). Three things to know:
 
@@ -133,10 +133,10 @@ The relay needs seven things from outside your server. The project ships command
 - It is an *additional* asset, not one of the advertised targets: the downloads page shows a release whether or not it has this archive, and lists the arm64 download only when the release carries it.
 - **Its glibc requirement is the Linux x86-64 archive's, not the addon's.** Both Linux archives are built on Ubuntu 24.04 (glibc 2.39) and promise only that baseline (the archive's `README.txt` says so); the addons are built against glibc 2.28. On an older distribution that can load the addon (RHEL 8 or 9, Amazon Linux 2023, Debian 12) the published executables may not start. Run them on a host or container at the Ubuntu 24.04 baseline (provisioning does not have to happen on the machine that runs the relay), or build them from source on the system you have.
 
-To build the tools from a checkout (Rust 1.95.0, pinned by `rust-toolchain.toml`):
+To build the tools from a checkout (Rust 1.100.1, pinned by `rust-toolchain.toml`):
 
 ```sh
-cargo build --release --locked -p tunnel-relay -p tunnel-authority -p tunnel-client -p tunnel-deadman
+cargo build --release --locked -p tunnel-relay -p tunnel-authority -p tunnel-exit-node -p tunnel-deadman
 ```
 
 The archives are development builds: the macOS executables are not code-signed or notarised and the Windows ones are not Authenticode-signed (the archive's own `README.txt` says so).
@@ -774,7 +774,7 @@ Each string must be non-empty and at most 1 048 576 characters. `startClient` th
 
 ### 6.2 The profile
 
-The profile is the TOML document `tunnel-client` reads. Unknown keys are refused.
+The profile is the TOML document `tunnel-exit-node` reads. Unknown keys are refused.
 
 ```toml
 device_id = "33333333-3333-4333-8333-333333333333"   # required. The device's UUID in the relay's catalog (the [device] id it was
@@ -818,18 +818,18 @@ device_canary = "my-device"
 # operation_timeout_ms = 30000       # 1..=300000
 ```
 
-- **The three path lines are required and never read.** The profile parser refuses a document without a client certificate, private key and server CA path (`client certificate path is required`, ...), because it is the `tunnel-client` executable's format. `startClient` pins the PEM strings you pass before anything else, and the client then reads no credential file (read from `crates/client-napi/src/lib.rs` and `crates/tunnel-client/src/credentials.rs`). The same three paths may be written as a `[credentials]` table (`client_certificate`, `client_key`, `server_ca`) instead; both forms are accepted.
+- **The three path lines are required and never read.** The profile parser refuses a document without a client certificate, private key and server CA path (`client certificate path is required`, ...), because it is the `tunnel-exit-node` executable's format. `startClient` pins the PEM strings you pass before anything else, and the client then reads no credential file (read from `crates/client-napi/src/lib.rs` and `crates/tunnel-exit-node/src/credentials.rs`). The same three paths may be written as a `[credentials]` table (`client_certificate`, `client_key`, `server_ca`) instead; both forms are accepted.
 - **`device_id` and the `[exports.<uuid>]` names come from the catalog**, not from the client: they are the identifiers the device and its service were given in `catalog.toml` or in the `add-device` and `add-service` records. Your enrolment flow has to hand them to the application together with the certificate.
 - The host name in `relay_url` must be one of the relay's `[embedded].relay_hostnames`, and the path must be `<path_prefix>/v1/tunnel/control`.
 - If `[exports]` is omitted the profile gets one export named `echo`, which matches no catalog service UUID; always write the table.
-- Other export types (`http-forward` with an `mcp` or `acp` table, `fs`) take the same tables the `tunnel-client` executable takes; [mcp.md](mcp.md), [acp.md](acp.md) and [filesystem-api.md](filesystem-api.md) own them, and the example catalog files in `examples/` show the matching export table in their comments. Filesystem exports are refused on Windows. **Computer-control (CUA) exports are never enabled through the addon.**
+- Other export types (`http-forward` with an `mcp` or `acp` table, `fs`) take the same tables the `tunnel-exit-node` executable takes; [mcp.md](mcp.md), [acp.md](acp.md) and [filesystem-api.md](filesystem-api.md) own them, and the example catalog files in `examples/` show the matching export table in their comments. Filesystem exports are refused on Windows. **Computer-control (CUA) exports are never enabled through the addon.**
 - The profile's `[supervisor]` table has no effect: the addon runs without the status socket and without a profile lock, so **run one client per device identity** (section 6.6).
 
 ### 6.3 PEM credentials and where they come from
 
 A device needs its private key, its certificate chain and the CA bundle for the load balancer. **The only trust roots used to verify the relay are the ones in `serverCaPem`.** Include the relevant root even when a public CA signed the load balancer certificate. The device CA and the load balancer CA may be different. Your application authenticates the device owner and obtains certificates from an external issuer.
 
-1. **Generate a key and certificate signing request (CSR) on the device.** In a trusted utility process use `const { privateKeyPem, csrPem } = require('@agentuplink/client-napi').createDeviceCsr(deviceId)`. The addon returns both strings in memory. Send only `csrPem` to your issuer. Store the pending key under a new entry in the OS credential store and keep the current pair available until the new connection succeeds. The separate Unix CLI uses `tunnel-client credentials create --config client.toml --csr-out device.csr` for first enrolment.
+1. **Generate a key and certificate signing request (CSR) on the device.** In a trusted utility process use `const { privateKeyPem, csrPem } = require('@agentuplink/client-napi').createDeviceCsr(deviceId)`. The addon returns both strings in memory. Send only `csrPem` to your issuer. Store the pending key under a new entry in the OS credential store and keep the current pair available until the new connection succeeds. The separate Unix CLI uses `tunnel-exit-node credentials create --config client.toml --csr-out device.csr` for first enrolment.
 2. **Sign the CSR with your device CA.** The certificate must be X.509 v3 and carry `extendedKeyUsage = clientAuth` and `subjectAltName = URI:urn:agent-tunnel:device:<device UUID>`. [operator.md section 2.1](operator.md#21-device-credentials) shows a complete `openssl` rehearsal.
 3. **Register the device in the catalog** so the relay will admit it, from a host that has the relay configuration:
 
@@ -876,9 +876,9 @@ If the old key was lost, compromised, revoked or has already expired, use the [o
 
 Run the following steps under the account that owns the profile. Keep the CLI and Electron from connecting simultaneously as the same device. Behind the Node TLS terminator, set `device_auth = "key-proof"` in `[connection]` and point the profile at real credential files. The CLI reads those files. Its supervisor keeps using the current key during renewal.
 
-1. Start [two-stage renewal](runtime.md#credential-renewal) with `tunnel-client credentials renew --config client.toml --csr-out successor.csr`. Keep the pending key on the device. Send the CSR to the same external issuer as the current certificate.
+1. Start [two-stage renewal](runtime.md#credential-renewal) with `tunnel-exit-node credentials renew --config client.toml --csr-out successor.csr`. Keep the pending key on the device. Send the CSR to the same external issuer as the current certificate.
 2. Have the trusted Node operator call `relay.addDeviceCredential` and reconcile an uncertain result as above. An operator with the relay configuration can alternatively use `tunnel-relay add-credential`. Confirm registration before delivering the issued public certificate.
-3. Stop submitting work and complete the swap with `tunnel-client credentials renew --config client.toml --certificate successor.pem`. Have the service manager restart `connect` once, within the overlap. For a manually supervised process, run `tunnel-client disconnect --config client.toml`, wait for the old process to exit, then run `tunnel-client connect --config client.toml`.
+3. Stop submitting work and complete the swap with `tunnel-exit-node credentials renew --config client.toml --certificate successor.pem`. Have the service manager restart `connect` once, within the overlap. For a manually supervised process, run `tunnel-exit-node disconnect --config client.toml`, wait for the old process to exit, then run `tunnel-exit-node connect --config client.toml`.
 4. Wait for a fresh ready session and verify an existing grant. If the response to an earlier write was lost, check its outcome before retrying.
 
 The application renews its own user login as described in [consumer authentication](#36-consumer-authentication). Keep browser refresh tokens out of the CLI, its profile and its environment.
@@ -1196,9 +1196,14 @@ The sample HTTP and WebSocket listener defaults to `127.0.0.1`. The optional ACP
 
 ## 12. A first working setup on one machine
 
-Everything from nothing to an echo answered by a device, on one machine, with every command. **This was run by hand, command by command, on 2026-12-11 on macOS 27.0 (arm64)** with Node 26.15, OpenSSL 4.1, the executables built from this repository at the commit that added this section, and both packages installed from tarballs made by `scripts/napi-pack.cjs`. It ended with the sample server logging `relay_ready`, the sample Electron application logging `ready`, `curl` receiving `hello-from-the-device:hello` through the tunnel, `401` without the sample's login, and both stopping in order. What differed from the text below on that machine is said at step 2; nothing needed the test harness.
-
-It is a rehearsal, not a deployment: one instance, every key on one disk, certificates valid for 30 days, `localhost` everywhere. You need `openssl`, `node` (20 or later), `npm`, `redis-cli`, `python3`, Docker (for Redis), and the four executables on your `PATH` (section 3.1).
+This rehearsal runs one instance on localhost with synthetic credentials.
+The December 11, 2026 run used an earlier certificate profile on macOS.
+The current procedure uses ML-DSA-65 for all four TLS roles. Use OpenSSL
+3.5 or newer, Node 26, npm, Python 3, Docker, `redis-cli` and `curl` linked
+to an OpenSSL with ML-DSA TLS support, and the four executables from
+section 3.1. Check `curl -V` as it may use a different TLS library from your
+`openssl` command. Keep the generated material on the test machine only.
+The RS256 consumer token key has a separate purpose from TLS authentication.
 
 ```sh
 umask 077                                  # the authority refuses files others can read
@@ -1216,14 +1221,14 @@ NS=walkthrough-$(openssl rand -hex 4)      # the Redis namespace of this rehears
 
 cd pki
 ca() {       # NAME
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 \
+  openssl req -x509 -newkey ML-DSA-65 -nodes -days 30 \
     -subj "/CN=walkthrough $1" \
     -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
     -keyout "$1-key.pem" -out "$1.pem"
 }
 leaf() {     # NAME CA EXTENSION...   writes NAME-key.pem and NAME-chain.pem
   name=$1; issuer=$2; shift 2
-  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  openssl req -new -newkey ML-DSA-65 -nodes \
     -subj "/CN=$name" -keyout "$name-key.pem" -out "$name.csr"
   printf '%s\n' basicConstraints=CA:FALSE keyUsage=digitalSignature "$@" > "$name.ext"
   openssl x509 -req -in "$name.csr" -CA "$issuer.pem" -CAkey "$issuer-key.pem" \
@@ -1256,8 +1261,8 @@ The peer certificate names its node in a URI SAN (`urn:agent-tunnel:peer:<node_i
 ```sh
 mkdir redis-tls && cp pki/redis-chain.pem redis-tls/chain.pem && cp pki/redis-key.pem redis-tls/key.pem
 chmod 755 redis-tls && chmod 644 redis-tls/*.pem          # the container's redis user must read them
-docker create --name walkthrough-redis -p 127.0.0.1:16390:6379 redis:8.4 redis-server \
-  --port 0 --tls-port 6379 --tls-cert-file /tls/chain.pem --tls-key-file /tls/key.pem \
+docker create --name walkthrough-redis -p 127.0.0.1:16390:6379 redis:8.4.0-alpine@sha256:4eec4565e45aa0b3966554c866bc73211e281b0b3d89fe9a33c982e6faca809d redis-server \
+  --port 0 --tls-port 6379 --tls-protocols TLSv1.3 --tls-cert-file /tls/chain.pem --tls-key-file /tls/key.pem \
   --tls-auth-clients no --appendonly yes --appendfsync always
 docker cp redis-tls/. walkthrough-redis:/tls && docker start walkthrough-redis
 redis-cli --tls --cacert pki/server-ca.pem -h localhost -p 16390 ping      # PONG, after a few seconds
@@ -1346,13 +1351,13 @@ device_auth = "key-proof"
 type = "echo"
 device_canary = "hello-from-the-device:"
 TOML
-tunnel-client credentials create --config "$D/client.toml" --csr-out device.csr
+tunnel-exit-node credentials create --config "$D/client.toml" --csr-out device.csr
 # The device CA signs the request. The certificate names the device.
 printf '%s\n' basicConstraints=CA:FALSE keyUsage=digitalSignature extendedKeyUsage=clientAuth \
   "subjectAltName=URI:urn:agent-tunnel:device:$DEVICE" > pki/device.ext
 openssl x509 -req -in "$D/device.csr" -CA pki/device-ca.pem -CAkey pki/device-ca-key.pem \
   -CAcreateserial -days 30 -extfile pki/device.ext -out "$D/issued.pem"
-tunnel-client credentials import --config "$D/client.toml" --certificate issued.pem --server-ca "$W/pki/server-ca.pem"
+tunnel-exit-node credentials import --config "$D/client.toml" --certificate issued.pem --server-ca "$W/pki/server-ca.pem"
 # Imported 1 client certificate(s) and 1 server CA certificate(s).
 
 cat > relay/catalog.toml <<TOML

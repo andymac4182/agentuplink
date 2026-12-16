@@ -61,17 +61,7 @@ const SETTLE: Duration = Duration::from_millis(500);
 
 /// The fixture executable, built beside this test binary.
 fn fixture_binary() -> PathBuf {
-    let mut path = std::env::current_exe().expect("test binary path");
-    path.pop();
-    if path.file_name().is_some_and(|name| name == "deps") {
-        path.pop();
-    }
-    let binary = path.join("tunnel-mcp-fixture");
-    assert!(
-        binary.is_file(),
-        "the fixture binary must be built; run the workspace test command, not a bare -p run"
-    );
-    binary
+    PathBuf::from(env!("CARGO_BIN_EXE_tunnel-mcp-fixture"))
 }
 
 /// The two places [`tunnel_deadman::sentinel_path`] looks, read straight off
@@ -87,12 +77,11 @@ fn helper_is_on_disk() -> bool {
     if directory.join(tunnel_deadman::SENTINEL_BIN).is_file() {
         return true;
     }
-    // A test binary lives in `target/<profile>/deps`, so the parent is the
-    // other candidate -- the same two-place search, spelled out here.
-    directory.file_name().is_some_and(|name| name == "deps")
-        && directory
-            .parent()
-            .is_some_and(|above| above.join(tunnel_deadman::SENTINEL_BIN).is_file())
+    // Cargo gives this integration test the path to the shipped fixture.
+    // Check its sibling independently of the runtime's test-path resolver.
+    fixture_binary()
+        .with_file_name(tunnel_deadman::SENTINEL_BIN)
+        .is_file()
 }
 
 /// The sentinel helper's path, or `None` having reported that this test **did
@@ -747,7 +736,7 @@ async fn orderly_return(
 const ORDERLY_RETURN_RUNS: usize = 10;
 
 /// **M6-C28: the helper dies with no wait and no sentinel.** Requesting the
-/// kill and returning from `main` at once -- what `tunnel-client connect`
+/// kill and returning from `main` at once -- what `tunnel-exit-node connect`
 /// did after its orderly stop before M6-C29, and still does after a second
 /// stop request or a panic unwinding `main` -- tears the runtime down without
 /// polling the supervisor task; on a current-thread runtime nothing else can
@@ -771,11 +760,11 @@ async fn an_orderly_return_that_does_not_wait_kills_the_helper_without_a_sentine
     );
 }
 
-/// **M6-C29, the remedy `tunnel-client connect` applies on its orderly and
+/// **M6-C29, the remedy `tunnel-exit-node connect` applies on its orderly and
 /// error exits.** Waiting for the supervisor's `running` counter to reach
 /// zero before returning means the group kill has been sent and the leader
 /// reaped, so even with **no** sentinel the in-group helper is gone.
-/// `tunnel-client` waits on the same counter, summed over its MCP exports
+/// `tunnel-exit-node` waits on the same counter, summed over its MCP exports
 /// (`McpExportDiagnostics::children_running`), after its orderly stop. Since
 /// M6-C28 the test above has the same outcome without the wait: the wait
 /// orders the reap before the return, and `ChildHandle::drop` covers a
@@ -792,7 +781,7 @@ async fn an_orderly_return_that_waits_for_the_reap_leaves_no_helper_without_a_se
     );
 }
 
-/// **M6-C28 on the runtime flavour `tunnel-client` actually uses.** On a
+/// **M6-C28 on the runtime flavour `tunnel-exit-node` actually uses.** On a
 /// multi-thread runtime another worker may or may not poll the supervisor
 /// task before teardown. Before M6-C28 the losing side of that race leaked
 /// the helper: measured 7 in 50 runs across five sequential batches (log

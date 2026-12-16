@@ -151,7 +151,7 @@ class EnrollmentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="agent-uplink-enroll-test-", dir="/tmp") as scratch:
             root = Path(scratch)
             output = root / "new-device"
-            fake_binary = root / "tunnel-client"
+            fake_binary = root / "tunnel-exit-node"
             fake_binary.write_text("synthetic", encoding="ascii")
             fake_binary.chmod(0o700)
             submitted: list[str] = []
@@ -277,7 +277,7 @@ class EnrollmentTests(unittest.TestCase):
             enroll._write_private(config, enroll._client_config(claim, 41322, root / "s.sock"))
             for name in ("device-cert-chain.pem", "device-key.pem", "viewer-server-roots.pem"):
                 enroll._write_private(credentials / name, "synthetic")
-            binary = root / "tunnel-client"
+            binary = root / "tunnel-exit-node"
             binary.write_text("synthetic", encoding="ascii")
             binary.chmod(0o700)
             args = enroll.build_parser().parse_args(

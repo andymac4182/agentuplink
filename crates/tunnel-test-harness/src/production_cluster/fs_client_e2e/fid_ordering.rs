@@ -9,7 +9,7 @@ use std::{path::Path, process::Stdio, time::Duration};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::time::{sleep, timeout};
-use tunnel_client::{
+use tunnel_exit_node::{
     ConnectOptions, ConnectionHandle, FsExportSettings, LocalExport, LocalExportKind,
     http_forward::HttpHandlers,
 };
@@ -541,7 +541,7 @@ async fn run(
     *client_owner = Some(
         timeout(
             STARTUP_TIMEOUT,
-            tunnel_client::connect_with_http_handlers(
+            tunnel_exit_node::connect_with_http_handlers(
                 ConnectOptions::new(profile.config.clone()),
                 HttpHandlers::new(),
             ),
@@ -708,15 +708,15 @@ mod tests {
             host_unchanged: true,
             cleanup_joined: true,
             device_terminal: DeviceTerminal::from_status(
-                &tunnel_client::ConnectionStatus {
+                &tunnel_exit_node::ConnectionStatus {
                     phase: "active".into(),
                     session_id: Some("expected-session".into()),
                     epoch: Some(7),
-                    fs: tunnel_client::FsCounters {
+                    fs: tunnel_exit_node::FsCounters {
                         exchanges: 3,
-                        ..tunnel_client::FsCounters::default()
+                        ..tunnel_exit_node::FsCounters::default()
                     },
-                    ..tunnel_client::ConnectionStatus::default()
+                    ..tunnel_exit_node::ConnectionStatus::default()
                 },
                 "expected-session",
                 7,

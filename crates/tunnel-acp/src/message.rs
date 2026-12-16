@@ -23,7 +23,7 @@
 //! `session/prompt` response shape all come from the pinned
 //! `agent-client-protocol` crate rather than from strings retyped here.
 
-use agent_client_protocol::schema::v1::{PromptResponse, StopReason};
+use agent_client_protocol::v1::schema::{PromptResponse, StopReason};
 use http::HeaderMap;
 use serde_json::Value;
 
@@ -220,7 +220,7 @@ impl AcpMessage {
     pub fn is_initialize(&self) -> bool {
         self.kind == MessageKind::Request
             && self.method.as_deref()
-                == Some(agent_client_protocol::schema::v1::AGENT_METHOD_NAMES.initialize)
+                == Some(agent_client_protocol::v1::schema::AGENT_METHOD_NAMES.initialize)
     }
 
     /// `params.sessionId`, when the body carries one.
@@ -279,14 +279,14 @@ const EVENT_STREAM: &str = "text/event-stream";
 ///
 /// **This is where the profile selects its session routing, and it
 /// deliberately does not reuse the pinned HTTP crate's table** (task row
-/// M8-C03).  `agent-client-protocol-http` 2.1.0's
+/// M8-C03).  `agent-client-protocol-http` 5.9.0's
 /// `protocol::method_requires_session_header` is maintained by hand and names
-/// `session/set_model`, a method `agent-client-protocol-schema` 1.7.0 does not
+/// `session/set_model`, a method `agent-client-protocol-schema` 1.25.0 does not
 /// define, so it is not a normative source for which methods are
 /// session-scoped.  A later change that routes by the SDK's table instead of
 /// the schema's names must first reconcile that entry.
 fn requires_session_header(method: &str) -> bool {
-    let agent = agent_client_protocol::schema::v1::AGENT_METHOD_NAMES;
+    let agent = agent_client_protocol::v1::schema::AGENT_METHOD_NAMES;
     method == agent.session_prompt || method == agent.session_cancel
 }
 

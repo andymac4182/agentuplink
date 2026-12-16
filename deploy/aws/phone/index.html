@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <meta name="description" content="Send a test HTTP request through Agent Uplink to an enrolled client.">
+  <meta name="description" content="Send a test HTTP request through Agent Uplink to an enrolled exit node.">
   <title>Try the tunnel | Agent Uplink</title>
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
@@ -13,11 +13,13 @@
   <div class="page-shell">
     <header class="topbar">
       <a class="brand" href="https://agentuplink.dev/">
-        <span class="brand-mark" aria-hidden="true">↗</span>Agent Uplink
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" focusable="false"><path d="M7 25 25 7M10 7h15v15" /></svg>
+        </span>Agent Uplink
       </a>
       <div class="topbar-meta">
         <span class="live-label"><span class="live-dot" aria-hidden="true"></span>Live demo</span>
-        <a class="guide-link" href="https://agentuplink.dev/docs/http-proxy">How it works <span aria-hidden="true">↗</span></a>
+        <a class="guide-link" href="https://agentuplink.dev/docs/architecture">How it works <span aria-hidden="true">↗</span></a>
       </div>
     </header>
 
@@ -25,11 +27,11 @@
       <section class="intro" aria-labelledby="page-title">
         <p class="eyebrow">HTTP PROXY / LIVE DEMO</p>
         <h1 id="page-title">Test the HTTP tunnel</h1>
-        <p class="lede">Ask a computer for its status from this browser. Each computer runs a client that connects out through CloudFront.</p>
+        <p class="lede">Call a sample HTTP service through an enrolled exit node’s private mTLS tunnel. The service returns its name and status.</p>
         <ol class="route-note" aria-label="Request path">
-          <li>Browser</li><li>Relay</li><li>CloudFront</li><li>Client</li><li>Service</li>
+          <li>Paired browser</li><li>Relay</li><li>mTLS tunnel</li><li>Exit node</li><li>Optional Envoy</li><li>Service</li>
         </ol>
-        <ol class="progress" aria-label="Hosted client test">
+        <ol class="progress" aria-label="Hosted exit-node test">
           <li aria-current="step">Choose</li>
           <li>Pair</li>
           <li>Send</li>
@@ -43,30 +45,85 @@
           <span id="session-badge" class="session-badge" role="status">Checking</span>
         </div>
         <div id="signed-out-view">
-          <p>Two clients are already set up. You’ll need the demo operator to approve your browser for 10 minutes.</p>
-          <button id="pair-button" class="button button-primary button-wide" type="button" disabled>Try the hosted clients</button>
+          <p>Two exit nodes are already set up. You’ll need the demo operator to approve your browser for 10 minutes.</p>
+          <button id="pair-button" class="button button-primary button-wide" type="button" disabled>Try the hosted exit nodes</button>
           <div class="other-path">
-            <p>Have an admin password or an invitation? Use a Mac or Linux computer to run a new client.</p>
-            <a class="button button-secondary button-wide" href="/enroll">Connect my own device <span aria-hidden="true">→</span></a>
+            <p>Have an admin password or an invitation? Use a Mac or Linux computer to connect a new exit node.</p>
+            <a class="button button-secondary button-wide" href="/enroll">Connect my own exit node <span aria-hidden="true">→</span></a>
           </div>
           <noscript><p class="error-text">Enable JavaScript to pair your phone.</p></noscript>
         </div>
         <div id="pending-view" hidden>
-          <p>On the operator’s Mac, open <strong>Approve phone.command</strong> and enter the eight digits below.</p>
+          <p>On the prepared Mac, run <code>agentuplink-approve</code> in Terminal or double-click <strong>Approve phone.command</strong> in Finder. Enter these eight digits on the Mac.</p>
           <output id="pair-code" class="pair-code" aria-label="Pairing code"></output>
           <p class="helper-text">Keep this page open. The request form appears automatically after approval. If the code expires, start again.</p>
         </div>
         <div id="ready-view" hidden>
           <form id="run-form">
-            <label for="client-select">Client</label>
+            <label for="client-select">Exit node</label>
             <select id="client-select" name="client" aria-describedby="client-help" required></select>
             <p id="client-help" class="helper-text"></p>
+            <div id="service-field" class="service-field" hidden>
+              <label for="service-select">Service</label>
+              <select id="service-select" name="service" aria-describedby="service-help">
+                <option value="status">Exit node status</option>
+                <option value="orders">Orders via Envoy</option>
+                <option value="reports">Reports via Envoy</option>
+              </select>
+              <p id="service-help" class="helper-text" hidden>Choose an optional service after the exit node is paired.</p>
+            </div>
             <label for="path-select">Request path</label>
             <select id="path-select" name="path">
               <option>/status?detail=1</option><option>/status</option><option>/</option>
             </select>
             <button id="run-button" class="button button-primary button-wide" type="submit">Run request</button>
           </form>
+          <section id="live-anchor" class="live-anchor" aria-labelledby="live-title" hidden>
+            <div class="live-heading">
+              <div>
+                <p class="eyebrow">LIVE RELAY VIEW</p>
+                <h3 id="live-title">Hosted exit nodes</h3>
+              </div>
+              <span id="live-state" class="live-badge" role="status">Checking</span>
+            </div>
+            <p class="live-explainer">Control keeps a 300-second WSS session; data rotations roll an independent certificate as they change.</p>
+            <div class="live-meta" aria-live="polite">
+              <span id="live-updated">Waiting for update</span>
+              <span id="live-expiry-summary">Certificate countdown unavailable</span>
+            </div>
+            <div class="live-node-grid">
+              <article id="live-node-a" class="live-node-card" aria-labelledby="live-node-a-name">
+                <div class="live-card-heading">
+                  <h4 id="live-node-a-name">Hosted exit node A</h4>
+                  <span id="live-node-a-badge" class="live-badge">Waiting</span>
+                </div>
+                <p id="live-node-a-age" class="live-card-meta">Waiting for live status</p>
+                <dl class="live-node-facts">
+                  <div><dt>Control</dt><dd id="live-node-a-control">Unavailable</dd></div>
+                  <div><dt>Data</dt><dd id="live-node-a-data">Unavailable</dd></div>
+                  <div><dt>Generation</dt><dd id="live-node-a-generation">—</dd></div>
+                  <div><dt>Rotations</dt><dd id="live-node-a-rotations">—</dd></div>
+                  <div><dt>Certificate</dt><dd id="live-node-a-expires">—</dd></div>
+                </dl>
+                <p id="live-node-a-candidate" class="live-candidate" hidden>Candidate data socket is rolling in.</p>
+              </article>
+              <article id="live-node-b" class="live-node-card" aria-labelledby="live-node-b-name">
+                <div class="live-card-heading">
+                  <h4 id="live-node-b-name">Hosted exit node B</h4>
+                  <span id="live-node-b-badge" class="live-badge">Waiting</span>
+                </div>
+                <p id="live-node-b-age" class="live-card-meta">Waiting for live status</p>
+                <dl class="live-node-facts">
+                  <div><dt>Control</dt><dd id="live-node-b-control">Unavailable</dd></div>
+                  <div><dt>Data</dt><dd id="live-node-b-data">Unavailable</dd></div>
+                  <div><dt>Generation</dt><dd id="live-node-b-generation">—</dd></div>
+                  <div><dt>Rotations</dt><dd id="live-node-b-rotations">—</dd></div>
+                  <div><dt>Certificate</dt><dd id="live-node-b-expires">—</dd></div>
+                </dl>
+                <p id="live-node-b-candidate" class="live-candidate" hidden>Candidate data socket is rolling in.</p>
+              </article>
+            </div>
+          </section>
           <section id="response-panel" aria-labelledby="response-title" aria-live="polite" hidden>
             <div class="response-heading">
               <h3 id="response-title">Response</h3>
@@ -81,13 +138,32 @@
             <p id="next-test" class="helper-text"></p>
             <pre id="response-body" tabindex="0" aria-label="Response body"></pre>
           </section>
+          <section id="returned-route" class="returned-route" aria-labelledby="returned-route-title" hidden>
+            <div class="returned-route-heading">
+              <div>
+                <p class="eyebrow">DISPATCHED PATH</p>
+                <h3 id="returned-route-title">Returned route</h3>
+              </div>
+              <span id="returned-route-kind" class="route-badge">Fresh response</span>
+            </div>
+            <ol id="returned-route-steps" class="returned-route-steps" aria-label="Returned request path">
+              <li><span class="route-step-index">01</span><strong id="returned-route-browser">Paired browser</strong></li>
+              <li><span class="route-step-index">02</span><strong id="returned-route-relay">Relay</strong></li>
+              <li><span class="route-step-index">03</span><strong id="returned-route-tunnel">mTLS tunnel</strong></li>
+              <li><span class="route-step-index">04</span><strong id="returned-route-exit">Returned exit</strong></li>
+              <li id="returned-route-envoy" hidden><span class="route-step-index">05</span><strong id="returned-route-envoy-name">Envoy</strong></li>
+              <li><span id="returned-route-service-index" class="route-step-index">05</span><strong id="returned-route-service">Exit node status</strong></li>
+            </ol>
+            <p id="returned-route-note" class="helper-text"></p>
+          </section>
           <details id="routing">
-            <summary>Routing headers <span id="target-kind" class="target-kind">Client</span></summary>
+            <summary>Routing headers <span id="target-kind" class="target-kind">Exit node</span></summary>
             <dl class="header-list">
-              <dt id="selector-label">X-Client-ID</dt><dd id="client-id-value"></dd>
+              <dt id="selector-label">X-Exit-Node-ID</dt><dd id="client-id-value"></dd>
               <dt>X-Service-ID</dt><dd id="service-id-value"></dd>
+              <div id="workload-row" hidden><dt>X-Authorization</dt><dd>Bearer · demo workload JWT</dd></div>
             </dl>
-            <p class="helper-text">The relay checks both IDs. The client supplies the destination.</p>
+            <p class="helper-text">The relay checks the group or exit-node ID together with the service ID.</p>
           </details>
         </div>
         <p id="error" class="error-text" role="alert" hidden></p>

@@ -13,11 +13,11 @@ from pathlib import Path, PurePosixPath
 from container_notices import notice_paths, regular, source_supplements
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARIES = ("tunnel-client", "tunnel-relay", "tunnel-deadman", "tunnel-authority")
+BINARIES = ("tunnel-exit-node", "tunnel-relay", "tunnel-deadman", "tunnel-authority")
 # The relay ships only for Unix targets: it has never run on Windows, and
 # docs/architecture.md promises Linux relay images and Windows *device*
 # binaries (task row M6-C83). A Windows bundle is the device half.
-DEVICE_BINARIES = ("tunnel-client", "tunnel-deadman")
+DEVICE_BINARIES = ("tunnel-exit-node", "tunnel-deadman")
 
 
 def binaries_for(target, root=None):
@@ -477,11 +477,11 @@ def package(root, target, sha, run, output, metadata, binaries=None):
         manifest = {"version": tag, "sourceSha": sha, "ciRun": run, "target": target, "channel": "development"}
         (staging / "release.json").write_text(json.dumps(manifest, indent=2) + "\n")
         keep = (
-            "Keep tunnel-client and tunnel-deadman together. This Windows bundle is the device half: the relay runs only on Linux and macOS.\n"
+            "Keep tunnel-exit-node and tunnel-deadman together. This Windows bundle is the device half: the relay runs only on Linux and macOS.\n"
             if windows
-            else "Keep tunnel-client and tunnel-deadman together. This is a client-only CI build (not a published release target): it carries no relay.\n"
+            else "Keep tunnel-exit-node and tunnel-deadman together. This is a client-only CI build (not a published release target): it carries no relay.\n"
             if device_only(target, root)
-            else "Keep tunnel-client and tunnel-deadman together. Install tunnel-relay on relay hosts and tunnel-authority on a separate operator host; private authority keys never belong on relay hosts.\n"
+            else "Keep tunnel-exit-node and tunnel-deadman together. Install tunnel-relay on relay hosts and tunnel-authority on a separate operator host; private authority keys never belong on relay hosts.\n"
         )
         (staging / "README.txt").write_text("Agent Uplink development build. Not production-certified.\n" + keep + "Configure identity, relay and grants before connecting. Start with docs/operator.md in this archive; it and the documents it links describe this build's source commit.\nLinux builds require a compatible glibc (Ubuntu 24.04 build host).\nmacOS binaries are not code-signed or notarized; Windows binaries are not Authenticode-signed.\nSetup and support: https://agentuplink.dev/docs/setup\n")
         if windows:

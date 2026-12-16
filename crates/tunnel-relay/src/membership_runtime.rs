@@ -4201,7 +4201,7 @@ impl HttpsCheckpointAuthority {
             return Err(CheckpointAuthorityError::InvalidRequest);
         }
         let roots = parse_root_certificates(trust_bundle_pem)?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut tls = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|_| CheckpointAuthorityError::InvalidTrustBundle)?
@@ -4233,7 +4233,7 @@ impl HttpsCheckpointAuthority {
         }
         // Preserve the distinct trust-bundle failure before loading identity.
         parse_root_certificates(trust_bundle_pem)?;
-        let tls = tunnel_transport::load_client_config_from_pem_with_alpn(
+        let tls = tunnel_transport::load_direct_device_client_config_from_pem_with_alpn(
             client_certificate_pem,
             client_private_key_pem,
             trust_bundle_pem,

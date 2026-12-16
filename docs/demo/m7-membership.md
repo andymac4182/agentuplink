@@ -16,7 +16,7 @@ so the same stream keeps answering.
 
 ## Prerequisites
 
-- Rust 1.95.0 (pinned in `rust-toolchain.toml`).
+- Rust 1.100.1 (pinned in `rust-toolchain.toml`).
 - A disposable local Redis. The shared development instance is
   `redis://127.0.0.1:63790/`. The gate writes only under its own random
   namespace and deletes it afterwards.

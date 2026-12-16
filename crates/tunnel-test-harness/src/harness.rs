@@ -968,12 +968,13 @@ impl RunningHarness {
             .map_err(|error| {
                 HarnessError::Http(format!("adding server CA to HTTPS probe: {error}"))
             })?;
-        let client_config =
-            ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(|error| HarnessError::Http(format!("configuring HTTPS TLS 1.3: {error}")))?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let client_config = ClientConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| HarnessError::Http(format!("configuring HTTPS TLS 1.3: {error}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(client_config));
         let stream = tokio::net::TcpStream::connect(consumer_addr).await?;
         let server_name = ServerName::try_from("localhost".to_owned()).map_err(|error| {

@@ -41,6 +41,10 @@ struct Settings {
     relay_config: PathBuf,
     ca_certificate: PathBuf,
     ca_key: PathBuf,
+    /// Defaults to ML-DSA-65; classical P-256 is an explicit CloudFront-only
+    /// compatibility exception.
+    #[serde(default)]
+    issuance_profile: demo_certificate::IssuanceProfile,
     token_key: PathBuf,
     receipts: PathBuf,
 }
@@ -214,6 +218,15 @@ impl Settings {
     }
 
     async fn process(&self, request: Request, now: i64) -> Result<Value> {
+        if matches!(&request, Request::Inspect { .. } | Request::Approve { .. }) {
+            let edge = demo_catalog::uses_cloudfront(&self.relay_config)?;
+            if edge
+                != (self.issuance_profile
+                    == demo_certificate::IssuanceProfile::CloudFrontClassicalP256)
+            {
+                return Err(FAILED);
+            }
+        }
         match request {
             Request::Inventory {} => {
                 let (_, live) = self.inventory(now)?;
@@ -224,7 +237,8 @@ impl Settings {
                 Ok(json!({"clients":clients}))
             }
             Request::Inspect { device, csr } => {
-                let fingerprint = demo_certificate::inspect(device, &csr)?;
+                let fingerprint =
+                    demo_certificate::inspect_for_profile(device, &csr, self.issuance_profile)?;
                 if self
                     .binding(&fingerprint)?
                     .try_exists()
@@ -262,8 +276,15 @@ impl Settings {
                 }
                 let issuer = fs::read_to_string(&self.ca_certificate).map_err(|_| FAILED)?;
                 let secret = private_file(&self.ca_key)?;
-                let (certificate, expires_at) =
-                    demo_certificate::issue(device, &csr, &fingerprint, &issuer, &secret, now)?;
+                let (certificate, expires_at) = demo_certificate::issue_with_profile(
+                    device,
+                    &csr,
+                    &fingerprint,
+                    &issuer,
+                    &secret,
+                    self.issuance_profile,
+                    now,
+                )?;
                 drop(secret);
                 // Both invitations could have passed inspection before
                 // either decision. Reserve the verified SPKI exactly once

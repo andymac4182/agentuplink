@@ -3,30 +3,31 @@ name = "tunnel-catalog"
 description = "Tenant-scoped durable identity, credential, ownership, and grant catalog"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 license = "MIT"
 publish = false
 
 [dependencies]
 tunnel-authority-core = { path = "../tunnel-authority-core" }
-async-trait = "0.1.89"
-base64 = "0.22.1"
-chrono = { version = "0.4.45", features = ["clock", "serde"] }
+async-trait = "0.1.92"
+base64 = "0.23.1"
+chrono = { version = "0.4.46", features = ["clock", "serde"] }
 # The RustCrypto provider pulls crypto-bigint 0.5 through unused EC algorithms
 # (RUSTSEC-2026-0387). AWS-LC preserves the RS256/EdDSA verification contract.
-jsonwebtoken = { version = "10.3.0", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 ring = "0.17.14"
-# Only to classify a TLS failure by its typed variant (redis-rs already links it).
-rustls = { version = "0.23", default-features = false, features = ["std"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.145"
-sha2 = "0.10.9"
-redis = { version = "1.7.0", default-features = false, features = ["tokio-comp", "script", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
-tokio = { version = "1.52.1", features = ["sync", "time"] }
-uuid = { version = "1.24.0", features = ["serde", "v4"] }
+# redis-rs uses the enabled rustls versions. Managed Valkey can require TLS 1.2.
+# Peer, exit-node and consumer listeners explicitly select TLS 1.3.
+rustls = { workspace = true, features = ["tls12"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+redis = { version = "1.8.5", default-features = false, features = ["tokio-comp", "script", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
+tokio = { version = "1.54.2", features = ["sync", "time"] }
+uuid = { version = "1.29.3", features = ["serde", "v4"] }
 
 [dev-dependencies]
-tokio = { version = "1.52.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [lints.rust]
 unsafe_code = "forbid"

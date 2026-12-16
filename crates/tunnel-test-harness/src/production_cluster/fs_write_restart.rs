@@ -2,7 +2,7 @@
 //! the connector's **real operating-system process is killed and a replacement
 //! process is started**, over the real cluster: a consumer WSS session through
 //! the owning relay's public route, the owner actor, the device data WebSocket
-//! and a `tunnel-client` **child process** serving a filesystem export from a
+//! and a `tunnel-exit-node` **child process** serving a filesystem export from a
 //! real host directory.
 //!
 //! # The clause, and why it needed a gate of its own
@@ -182,7 +182,7 @@
 //! # The event, and what makes it concurrent with the exchange
 //!
 //! Both are gate 10's, unchanged, because they are already the right
-//! construction: the connector is the workspace's own `tunnel-client` binary
+//! construction: the connector is the workspace's own `tunnel-exit-node` binary
 //! spawned as a child process, the event is a **`SIGKILL`** so there is no
 //! unwind and no graceful close, and the evidence records the first pid, that
 //! it exited **on a signal**, and that the replacement runs under a different
@@ -1256,7 +1256,7 @@ async fn wait_owner(
     }
 }
 
-/// Start one `tunnel-client` **child process** on this config and wait until
+/// Start one `tunnel-exit-node` **child process** on this config and wait until
 /// the owner reports an active device session for it.
 async fn start_connector_process(
     cluster: &ProductionCluster,

@@ -1,6 +1,6 @@
 //! Implementation gate 3 of docs/http-forwarding.md over the real cluster:
 //! consumer HTTP/1.1 → relay-c (non-owner Axum ingress) → HTTP/3 peer hop →
-//! relay-a (owner actor) → device data WebSocket → `tunnel-client` → an
+//! relay-a (owner actor) → device data WebSocket → `tunnel-exit-node` → an
 //! in-process `http-forward/1` handler.
 //!
 //! One exchange (`/echo`) is saturated in both directions: a 16 MiB
@@ -32,11 +32,11 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
-use tunnel_client::http_forward::{
+use tunnel_exit_node::http_forward::{
     DeviceHttpExchangeRecord, HttpBody, HttpExport, HttpHandler, HttpHandlerError,
     HttpHandlerFuture, HttpHandlers,
 };
-use tunnel_client::{ConnectOptions, LocalExport, LocalExportKind};
+use tunnel_exit_node::{ConnectOptions, LocalExport, LocalExportKind};
 use tunnel_http_bridge::{
     BridgeConfig, ChannelBody, HANDOFF_CAPACITY, HandlerCancellation, Outcome, Profile,
 };
@@ -708,7 +708,7 @@ pub(super) async fn connect_consumer(
         .add(CertificateDer::from(ca_der.to_vec()))
         .map_err(|error| HarnessError::Http(format!("consumer CA: {error}")))?;
     let config = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|error| HarnessError::Http(format!("consumer TLS: {error}")))?
@@ -975,7 +975,7 @@ async fn run(
     let device_diagnostics = handlers.diagnostics();
     let mut client = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect_with_http_handlers(
+        tunnel_exit_node::connect_with_http_handlers(
             ConnectOptions::new(device_profile.config.clone()),
             handlers,
         ),
@@ -1041,8 +1041,8 @@ async fn exercise(
     cluster: &ProductionCluster,
     harness: &RunningHarness,
     state: &Arc<HandlerState>,
-    device_diagnostics: &tunnel_client::http_forward::DeviceHttpDiagnostics,
-    client: &tunnel_client::ConnectionHandle,
+    device_diagnostics: &tunnel_exit_node::http_forward::DeviceHttpDiagnostics,
+    client: &tunnel_exit_node::ConnectionHandle,
     tenant_id: uuid::Uuid,
     device_id: uuid::Uuid,
     service_id: uuid::Uuid,
@@ -1584,7 +1584,7 @@ async fn cancelled_exchanges(
     token: &str,
     base: &str,
     state: &Arc<HandlerState>,
-    client: &tunnel_client::ConnectionHandle,
+    client: &tunnel_exit_node::ConnectionHandle,
     session_id: &str,
     evidence: &mut HttpForwardRealPathEvidence,
 ) -> Result<()> {
@@ -1670,7 +1670,7 @@ async fn cancelled_exchanges(
     evidence.cancelled_session_id_stable = final_status.session_id.as_deref() == Some(session_id);
     evidence.cancelled_ready_after = matches!(
         &*client.readiness().borrow(),
-        tunnel_client::Readiness::Ready(session) if session.session_id == session_id
+        tunnel_exit_node::Readiness::Ready(session) if session.session_id == session_id
     );
     Ok(())
 }
@@ -1684,8 +1684,8 @@ async fn sequential_streams(
     token: &str,
     base: &str,
     state: &Arc<HandlerState>,
-    device_diagnostics: &tunnel_client::http_forward::DeviceHttpDiagnostics,
-    client: &tunnel_client::ConnectionHandle,
+    device_diagnostics: &tunnel_exit_node::http_forward::DeviceHttpDiagnostics,
+    client: &tunnel_exit_node::ConnectionHandle,
     session_id: &str,
     evidence: &mut HttpForwardRealPathEvidence,
 ) -> Result<()> {
@@ -1822,7 +1822,7 @@ async fn sequential_streams(
     evidence.sequential_phase_after = final_status.phase.clone();
     evidence.sequential_ready_after = matches!(
         &*client.readiness().borrow(),
-        tunnel_client::Readiness::Ready(session) if session.session_id == session_id
+        tunnel_exit_node::Readiness::Ready(session) if session.session_id == session_id
     );
     Ok(())
 }

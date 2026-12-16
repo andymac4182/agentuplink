@@ -54,8 +54,8 @@ use tunnel_catalog::{
     Catalog, OwnerClaimRequest, RedisMembershipPublisher, SharedCatalog,
     SignedMembershipRecord as CatalogSignedMembershipRecord,
 };
-use tunnel_client::{ConnectOptions, ConnectionHandle, ConnectionStatus, TransportProfile};
 use tunnel_core::RotationConfig;
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle, ConnectionStatus, TransportProfile};
 use tunnel_relay::{
     CheckpointAuthority, CheckpointAuthorityError, CheckpointRequest, CheckpointResponse,
     ClusterConfig, ConsumerUpgradeBarrier, ControlAttachBarrier, ListenerSocketOptions,
@@ -76,7 +76,7 @@ use tunnel_transport::{
 use uuid::Uuid;
 
 /// Every value the connector prints after `recovery_trigger=` in a retained
-/// recovery diagnostic (`RecoveryTriggerClass` in `tunnel-client`): what the
+/// recovery diagnostic (`RecoveryTriggerClass` in `tunnel-exit-node`): what the
 /// connector saw begin the episode.  `owner_recovery_begin` is the owner's
 /// `RECOVERY_BEGIN` arriving before the connector saw its own data carrier
 /// fail (task row E1-60); a parser that leaves it out discards the diagnostic
@@ -569,7 +569,7 @@ pub struct ProductionClusterEvidence {
     pub data_sockets: usize,
     /// Number of distinct relay listeners that accepted device sockets.
     pub device_ingress_relays: usize,
-    /// Whether the built `tunnel-client` CLI opened a real control/data pair.
+    /// Whether the built `tunnel-exit-node` CLI opened a real control/data pair.
     pub cli_control_data_sockets: bool,
     /// Number of actual committed M2 replacement generations observed.
     pub replacement_generations: usize,
@@ -798,7 +798,7 @@ pub async fn verify_redis_partition() -> Result<RedisPartitionEvidence> {
 ///
 /// This is separate from [`verify`] so the normal production acceptance
 /// remains a stable three-rotation run.  The gate pauses only the synthetic
-/// `tunnel-client` child created by [`ManagedProcess`], waits past the
+/// `tunnel-exit-node` child created by [`ManagedProcess`], waits past the
 /// challenge authorization window, checks an explicit bounded interruption
 /// and an unchanged relay dispatch counter, resumes and joins that child,
 /// then requires a fresh higher-epoch CLI canary.
@@ -1242,7 +1242,7 @@ async fn public_health_request(
         .add(CertificateDer::from(server_ca_der.to_vec()))
         .map_err(|error| HarnessError::Http(format!("health relay CA: {error}")))?;
     let client_config = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|error| HarnessError::Http(format!("health TLS: {error}")))?
@@ -1612,7 +1612,7 @@ struct KeyRevocationProbe<'a> {
     device_id: Uuid,
     service_id: Uuid,
     canary: &'a [u8],
-    recovery_config: &'a tunnel_client::ConnectConfig,
+    recovery_config: &'a tunnel_exit_node::ConnectConfig,
     client: &'a ConnectionHandle,
 }
 
@@ -2948,7 +2948,7 @@ impl ProductionCluster {
         let started = Instant::now();
         let mut client = timeout(
             STARTUP_TIMEOUT,
-            tunnel_client::connect(ConnectOptions {
+            tunnel_exit_node::connect(ConnectOptions {
                 config: profile.config.clone(),
                 cancellation: CancellationToken::new(),
                 profile: TransportProfile::M2,
@@ -3071,7 +3071,7 @@ impl ProductionCluster {
         })?;
         let mut client_b = timeout(
             STARTUP_TIMEOUT,
-            tunnel_client::connect(ConnectOptions {
+            tunnel_exit_node::connect(ConnectOptions {
                 config: profile_b.config.clone(),
                 cancellation: CancellationToken::new(),
                 profile: TransportProfile::M2,
@@ -4213,7 +4213,7 @@ impl ProductionCluster {
 
         let mut client = timeout(
             STARTUP_TIMEOUT,
-            tunnel_client::connect(ConnectOptions {
+            tunnel_exit_node::connect(ConnectOptions {
                 config: profile.config.clone(),
                 cancellation: CancellationToken::new(),
                 profile: TransportProfile::M2,
@@ -4429,7 +4429,7 @@ impl ProductionCluster {
 
         let mut recovery_client = timeout(
             STARTUP_TIMEOUT,
-            tunnel_client::connect(ConnectOptions {
+            tunnel_exit_node::connect(ConnectOptions {
                 config: profile.config.clone(),
                 cancellation: CancellationToken::new(),
                 profile: TransportProfile::M2,
@@ -5035,7 +5035,7 @@ impl ProductionCluster {
         let connect_budget = bounded_recovery_budget(recovery_deadline, "fresh connector")?;
         let mut fresh_client = timeout(
             STARTUP_TIMEOUT.min(connect_budget),
-            tunnel_client::connect(ConnectOptions {
+            tunnel_exit_node::connect(ConnectOptions {
                 config: probe.recovery_config.clone(),
                 cancellation: CancellationToken::new(),
                 profile: TransportProfile::M2,
@@ -6369,7 +6369,8 @@ async fn start_relay(
         cloudfront: None,
         oidc_issuer: harness.oidc.issuer.clone(),
         oidc_audience: vec![harness.oidc.audience.clone()],
-        oidc_jwks_path,
+        oidc_jwks_path: oidc_jwks_path.into(),
+        redis_url_path: None,
         redis_url: harness.redis.redis_url().to_owned(),
         redis_namespace: harness.redis.namespace().to_owned(),
         redis_tls_root_ca_path: None,
@@ -6595,7 +6596,7 @@ impl CheckpointAuthority for FixtureCheckpointAuthority {
         Box::pin(async move {
             let checkpoint_version = self
                 .next_checkpoint_version
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |version| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |version| {
                     version.checked_add(1)
                 })
                 .map_err(|_| CheckpointAuthorityError::InvalidResponse)?
@@ -7120,7 +7121,7 @@ fn parse_spki_digest(value: &str) -> Result<SpkiSha256> {
         return Err(HarnessError::Pki("invalid signed SPKI digest".into()));
     }
     let mut bytes = [0_u8; 32];
-    for (index, chunk) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (index, chunk) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         bytes[index] = (hex_value(chunk[0])? << 4) | hex_value(chunk[1])?;
     }
     Ok(SpkiSha256::from_bytes(bytes))
@@ -7186,7 +7187,7 @@ async fn start_cli_smoke(
                 return Err(cleanup_cli_startup_failure(
                     process,
                     HarnessError::Process(format!(
-                        "could not inspect tunnel-client CLI before production readiness: {error}"
+                        "could not inspect tunnel-exit-node CLI before production readiness: {error}"
                     )),
                 )
                 .await);
@@ -7224,7 +7225,7 @@ async fn start_cli_smoke(
                 return Err(cleanup_cli_startup_failure(
                     process,
                     HarnessError::Timeout(
-                        "tunnel-client CLI did not establish a routed session".into(),
+                        "tunnel-exit-node CLI did not establish a routed session".into(),
                     ),
                 )
                 .await);
@@ -7233,7 +7234,7 @@ async fn start_cli_smoke(
     }
 }
 
-/// Recognised `tunnel-client` diagnostic codes.  Only these are surfaced, so
+/// Recognised `tunnel-exit-node` diagnostic codes.  Only these are surfaced, so
 /// a CLI failure can never smuggle free text or payload into harness evidence.
 const CLI_DIAGNOSTIC_CODES: [&str; 12] = [
     "INVALID_INVOCATION",
@@ -7429,37 +7430,21 @@ async fn wait_for_unchanged_application_dispatch(
 }
 
 fn client_binary_path() -> Result<std::path::PathBuf> {
-    if let Some(path) = std::env::var_os("TUNNEL_CLIENT_BIN") {
+    if let Some(path) = std::env::var_os("TUNNEL_EXIT_NODE_BIN") {
         let path = std::path::PathBuf::from(path);
         if path.is_file() {
             return Ok(path);
         }
         return Err(HarnessError::Process(format!(
-            "TUNNEL_CLIENT_BIN does not point to a file: {}",
+            "TUNNEL_EXIT_NODE_BIN does not point to a file: {}",
             path.display()
         )));
     }
-    let mut candidates = Vec::new();
-    if let Ok(current) = std::env::current_exe()
-        && let Some(parent) = current.parent()
-    {
-        candidates.push(parent.join("tunnel-client"));
-        candidates.push(parent.join("tunnel-client.exe"));
-        if let Some(target_dir) = parent.parent() {
-            candidates.push(target_dir.join("tunnel-client"));
-            candidates.push(target_dir.join("tunnel-client.exe"));
-        }
-    }
-    candidates.push(std::path::PathBuf::from("target/debug/tunnel-client"));
-    candidates.push(std::path::PathBuf::from("target/debug/tunnel-client.exe"));
-    candidates
-        .into_iter()
-        .find(|path| path.is_file())
-        .ok_or_else(|| {
-            HarnessError::Process(
-                "built tunnel-client binary is missing next to the test executable".into(),
-            )
-        })
+    crate::process::built_binary_path("tunnel-exit-node").map_err(|error| {
+        HarnessError::Process(format!(
+            "built tunnel-exit-node binary is unavailable: {error}"
+        ))
+    })
 }
 
 fn assert_committed_rotation(
@@ -8037,7 +8022,7 @@ async fn open_consumer_stream_target(
             StreamConnectFailure::Harness(HarnessError::Http(format!("consumer CA: {error}")))
         })?;
     let tls = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|error| {
@@ -9156,7 +9141,7 @@ mod resign_loop_tests {
         }
         records.insert(node_id, (version, bytes));
         if lost_replies
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
                 left.checked_sub(1)
             })
             .is_ok()

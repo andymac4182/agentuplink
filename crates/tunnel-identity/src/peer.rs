@@ -12,9 +12,10 @@ use rustls::{
 };
 
 use crate::tls::{
-    SpkiSha256, TlsConfigError, TlsIdentity, disable_server_resumption, parse_certificates,
-    parse_leaf_identity, parse_private_key, require_client_ca_with_provider,
-    require_root_certificates, ring_provider,
+    SpkiSha256, TlsConfigError, TlsIdentity, aws_lc_rs_provider, disable_server_resumption,
+    hybrid_only_provider, parse_certificates, parse_leaf_identity, parse_private_key,
+    require_ml_dsa_65_client_ca_with_provider, require_ml_dsa_65_root_certificates,
+    validate_ml_dsa_65_certificate_chain,
 };
 
 /// Why a candidate peer identity was refused before it could be staged.
@@ -35,6 +36,10 @@ pub enum PeerIdentityError {
     /// The leaf certificate does not carry a relay peer role URI SAN.
     #[error("peer identity certificate is not a relay peer certificate")]
     NotPeerRole,
+    /// The direct private-peer path requires ML-DSA-65 keys and signatures
+    /// throughout the supplied certificate chain.
+    #[error("peer identity certificate does not satisfy ML-DSA-65 policy: {0}")]
+    CertificatePolicy(String),
     /// The leaf certificate names a different relay node than the identity
     /// it would replace.  A rotation never changes which node this is.
     #[error("peer identity certificate names a different relay node")]
@@ -85,9 +90,11 @@ impl StagedPeerIdentity {
     ) -> Result<Self, PeerIdentityError> {
         let chain = parse_certificates(certificate_pem, "peer certificate")
             .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
+        validate_ml_dsa_65_certificate_chain(&chain)
+            .map_err(|error| PeerIdentityError::CertificatePolicy(error.to_string()))?;
         let key = parse_private_key(private_key_pem)
             .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
-        let provider = ring_provider();
+        let provider = aws_lc_rs_provider();
         let signing_key = provider
             .key_provider
             .load_private_key(key)
@@ -129,7 +136,7 @@ fn verify_against_peer_ca(
     peer_ca_pem: &[u8],
     provider: &Arc<CryptoProvider>,
 ) -> Result<(), PeerIdentityError> {
-    let verifier = require_client_ca_with_provider(peer_ca_pem, provider.clone())
+    let verifier = require_ml_dsa_65_client_ca_with_provider(peer_ca_pem, provider.clone())
         .map_err(|error| PeerIdentityError::Untrusted(error.to_string()))?;
     let (leaf, intermediates) = chain
         .split_first()
@@ -158,12 +165,14 @@ impl PeerCredential {
     ) -> Result<Self, PeerIdentityError> {
         let chain = parse_certificates(certificate_pem, "peer certificate")
             .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
+        validate_ml_dsa_65_certificate_chain(&chain)
+            .map_err(|error| PeerIdentityError::CertificatePolicy(error.to_string()))?;
         let key = parse_private_key(private_key_pem)
             .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
         // The startup diagnostic keeps the wording `with_single_cert` produced
         // ("rustls configuration error: ...KeyMismatch..."), which operators
         // and the M7 deployment failure gate already match on.
-        let certified = CertifiedKey::from_der(chain.clone(), key, &ring_provider())
+        let certified = CertifiedKey::from_der(chain.clone(), key, &aws_lc_rs_provider())
             .map_err(|error| PeerIdentityError::StartupConfiguration(format!("{error:?}")))?;
         let leaf = chain
             .first()
@@ -212,11 +221,14 @@ pub fn server_config(
     peer_ca_pem: &[u8],
     resolver: Arc<dyn ResolvesServerCert>,
 ) -> Result<Arc<rustls::ServerConfig>, TlsConfigError> {
-    let provider = ring_provider();
+    let provider = hybrid_only_provider();
     let mut config = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(TlsConfigError::Rustls)?
-        .with_client_cert_verifier(require_client_ca_with_provider(peer_ca_pem, provider)?)
+        .with_client_cert_verifier(require_ml_dsa_65_client_ca_with_provider(
+            peer_ca_pem,
+            provider,
+        )?)
         .with_cert_resolver(resolver);
     config.alpn_protocols = vec![b"h3".to_vec()];
     disable_server_resumption(&mut config);
@@ -228,8 +240,8 @@ pub fn client_config(
     server_ca_pem: &[u8],
     resolver: Arc<dyn ResolvesClientCert>,
 ) -> Result<Arc<rustls::ClientConfig>, TlsConfigError> {
-    let roots = require_root_certificates(server_ca_pem)?;
-    let mut config = rustls::ClientConfig::builder_with_provider(ring_provider())
+    let roots = require_ml_dsa_65_root_certificates(server_ca_pem)?;
+    let mut config = rustls::ClientConfig::builder_with_provider(hybrid_only_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(TlsConfigError::Rustls)?
         .with_root_certificates(roots)
@@ -238,4 +250,226 @@ pub fn client_config(
     config.resumption = rustls::client::Resumption::disabled();
     config.enable_early_data = false;
     Ok(Arc::new(config))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{Cursor, Read, Write},
+        sync::Arc,
+    };
+
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, KeyUsagePurpose, PKCS_ML_DSA_65, SanType,
+    };
+    use rustls::{
+        ClientConfig, ClientConnection, NamedGroup, ProtocolVersion, ServerConfig,
+        ServerConnection,
+        client::ResolvesClientCert,
+        crypto,
+        pki_types::ServerName,
+        server::ResolvesServerCert,
+        sign::{CertifiedKey, SingleCertAndKey},
+        version,
+    };
+
+    use super::*;
+
+    struct PeerMaterial {
+        certificate_pem: String,
+        private_key_pem: String,
+    }
+
+    fn authority() -> (String, Issuer<'static, KeyPair>) {
+        let key = KeyPair::generate_for(&PKCS_ML_DSA_65).expect("CA key");
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "peer CA");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let certificate = params.self_signed(&key).expect("CA certificate");
+        let pem = certificate.pem();
+        (pem, Issuer::new(params, key))
+    }
+
+    fn peer_material(issuer: &Issuer<'_, KeyPair>, role: &str) -> PeerMaterial {
+        let key = KeyPair::generate_for(&PKCS_ML_DSA_65).expect("peer key");
+        let mut params = CertificateParams::new(vec!["localhost".to_owned()]).expect("peer params");
+        params.distinguished_name.push(DnType::CommonName, role);
+        params.subject_alt_names.push(SanType::URI(
+            format!("urn:agent-tunnel:peer:{role}")
+                .try_into()
+                .expect("peer role URI"),
+        ));
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let certificate = params.signed_by(&key, issuer).expect("peer certificate");
+        PeerMaterial {
+            certificate_pem: certificate.pem(),
+            private_key_pem: key.serialize_pem(),
+        }
+    }
+
+    fn certified_key(material: &PeerMaterial) -> Arc<CertifiedKey> {
+        let chain = parse_certificates(material.certificate_pem.as_bytes(), "peer certificate")
+            .expect("peer chain");
+        let key = parse_private_key(material.private_key_pem.as_bytes()).expect("peer key");
+        let provider = hybrid_only_provider();
+        let signing_key = provider
+            .key_provider
+            .load_private_key(key)
+            .expect("peer signing key");
+        Arc::new(CertifiedKey::new(chain, signing_key))
+    }
+
+    fn server_resolver(material: &PeerMaterial) -> Arc<dyn ResolvesServerCert> {
+        Arc::new(SingleCertAndKey::from(certified_key(material)))
+    }
+
+    fn client_resolver(material: &PeerMaterial) -> Arc<dyn ResolvesClientCert> {
+        Arc::new(SingleCertAndKey::from(certified_key(material)))
+    }
+
+    fn classical_client_config(
+        ca_pem: &str,
+        resolver: Arc<dyn ResolvesClientCert>,
+    ) -> Arc<ClientConfig> {
+        let roots = crate::tls::require_root_certificates(ca_pem.as_bytes()).expect("peer CA");
+        let mut provider = crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![crypto::aws_lc_rs::kx_group::X25519];
+        let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&version::TLS13])
+            .expect("TLS 1.3")
+            .with_root_certificates(roots)
+            .with_client_cert_resolver(resolver);
+        config.alpn_protocols = vec![b"h3".to_vec()];
+        config.resumption = rustls::client::Resumption::disabled();
+        config.enable_early_data = false;
+        Arc::new(config)
+    }
+
+    fn run_handshake(
+        server: Arc<ServerConfig>,
+        client: Arc<ClientConfig>,
+    ) -> Result<NamedGroup, String> {
+        let server_name =
+            ServerName::try_from("localhost").map_err(|error| format!("server name: {error}"))?;
+        let mut client =
+            ClientConnection::new(client, server_name).map_err(|error| error.to_string())?;
+        let mut server = ServerConnection::new(server).map_err(|error| error.to_string())?;
+
+        for _ in 0..32 {
+            if client.wants_write() {
+                let mut wire = Vec::new();
+                client
+                    .write_tls(&mut wire)
+                    .map_err(|error| error.to_string())?;
+                if !wire.is_empty() {
+                    let mut cursor = Cursor::new(wire);
+                    while (cursor.position() as usize) < cursor.get_ref().len() {
+                        server
+                            .read_tls(&mut cursor)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    server
+                        .process_new_packets()
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+            if server.wants_write() {
+                let mut wire = Vec::new();
+                server
+                    .write_tls(&mut wire)
+                    .map_err(|error| error.to_string())?;
+                if !wire.is_empty() {
+                    let mut cursor = Cursor::new(wire);
+                    while (cursor.position() as usize) < cursor.get_ref().len() {
+                        client
+                            .read_tls(&mut cursor)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    client
+                        .process_new_packets()
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+            if !client.is_handshaking()
+                && !server.is_handshaking()
+                && !client.wants_write()
+                && !server.wants_write()
+            {
+                break;
+            }
+        }
+        if client.is_handshaking() || server.is_handshaking() {
+            return Err("TLS handshake did not complete".to_owned());
+        }
+        if client.protocol_version() != Some(ProtocolVersion::TLSv1_3)
+            || server.protocol_version() != Some(ProtocolVersion::TLSv1_3)
+        {
+            return Err("peer handshake negotiated a non-TLS-1.3 version".to_owned());
+        }
+
+        client
+            .writer()
+            .write_all(b"ping")
+            .map_err(|error| error.to_string())?;
+        let mut wire = Vec::new();
+        client
+            .write_tls(&mut wire)
+            .map_err(|error| error.to_string())?;
+        server
+            .read_tls(&mut Cursor::new(wire))
+            .map_err(|error| error.to_string())?;
+        server
+            .process_new_packets()
+            .map_err(|error| error.to_string())?;
+        let mut message = [0_u8; 4];
+        server
+            .reader()
+            .read_exact(&mut message)
+            .map_err(|error| error.to_string())?;
+        if &message != b"ping" {
+            return Err("unexpected application message".to_owned());
+        }
+        server
+            .negotiated_key_exchange_group()
+            .map(|group| group.name())
+            .ok_or_else(|| "no negotiated key exchange group".to_owned())
+    }
+
+    #[test]
+    fn private_h3_peer_handshake_negotiates_x25519_mlkem768() {
+        let (ca_pem, issuer) = authority();
+        let server_material = peer_material(&issuer, "server");
+        let client_material = peer_material(&issuer, "client");
+        let server = server_config(ca_pem.as_bytes(), server_resolver(&server_material))
+            .expect("peer server config");
+        let client = client_config(ca_pem.as_bytes(), client_resolver(&client_material))
+            .expect("peer client config");
+
+        assert_eq!(
+            run_handshake(server, client).expect("hybrid peer handshake"),
+            NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[test]
+    fn private_h3_peer_refuses_a_classical_only_client() {
+        let (ca_pem, issuer) = authority();
+        let server_material = peer_material(&issuer, "server");
+        let client_material = peer_material(&issuer, "client");
+        let server = server_config(ca_pem.as_bytes(), server_resolver(&server_material))
+            .expect("peer server config");
+        let classical_client = classical_client_config(&ca_pem, client_resolver(&client_material));
+
+        assert!(
+            run_handshake(server, classical_client).is_err(),
+            "classical-only peer must not be admitted"
+        );
+    }
 }

@@ -1,7 +1,7 @@
 //! Implementation gate 4 of `docs/filesystem-api.md` over the real cluster:
 //! a consumer HTTPS descriptor read on the owner and a WSS 9P2000.L session
 //! through a different relay, private HTTP/3, the owner actor, the device data
-//! WebSocket and `tunnel-client`'s filesystem export, against six filesystem
+//! WebSocket and `tunnel-exit-node`'s filesystem export, against six filesystem
 //! exports seeded side by side on one device.
 //!
 //! What one run proves, in the order [`run`] takes it:
@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use http_body_util::BodyExt as _;
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
-use tunnel_client::{
+use tunnel_exit_node::{
     ConnectOptions, FsExportSettings, LocalExport, LocalExportKind, http_forward::HttpHandlers,
 };
 use tunnel_fs_core::FsErrorCode;
@@ -859,7 +859,7 @@ async fn run(
     // registry is empty.
     let mut client = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect_with_http_handlers(
+        tunnel_exit_node::connect_with_http_handlers(
             ConnectOptions::new(device_profile.config.clone()),
             HttpHandlers::new(),
         ),

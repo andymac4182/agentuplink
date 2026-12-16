@@ -1,30 +1,9 @@
-diff --git a/vendor/h3/src/server/connection.rs b/vendor/h3/src/server/connection.rs
-index a9ba582a..c1be4b5c 100644
---- a/vendor/h3/src/server/connection.rs
-+++ b/vendor/h3/src/server/connection.rs
-@@ -9,0 +10 @@ use std::{
-+    sync::Arc,
-@@ -146,0 +148,4 @@ where
-+        let request_end = Arc::new(RequestEnd {
-+            request_end: self.request_end_send.clone(),
-+            stream_id: stream.send_id(),
-+        });
-@@ -149 +154 @@ where
--            request_end_send: self.request_end_send.clone(),
-+            request_end,
-diff --git a/vendor/h3/src/server/request.rs b/vendor/h3/src/server/request.rs
-index ecc20868..8028a0e4 100644
---- a/vendor/h3/src/server/request.rs
-+++ b/vendor/h3/src/server/request.rs
-@@ -6 +5,0 @@ use http::{Request, StatusCode};
--use tokio::sync::mpsc::UnboundedSender;
-@@ -23 +22 @@ use crate::{
--    quic::{self, SendStream, StreamId},
-+    quic::{self, SendStream},
-@@ -39 +38 @@ where
--    pub(super) request_end_send: UnboundedSender<StreamId>,
-+    pub(super) request_end: Arc<RequestEnd>,
-@@ -44,0 +44,46 @@ where
+--- a/src/server/request.rs
++++ b/src/server/request.rs
+@@ -41,6 +41,52 @@
+     pub(super) shared: Arc<SharedState>,
+ }
+
 +// These guards are opt-in: existing resolve_request callers retain their API.
 +// Construct the first guard before returning the future, so even an unpolled
 +// future releases the request with a reset instead of an empty response FIN.
@@ -71,7 +50,13 @@ index ecc20868..8028a0e4 100644
 +    }
 +}
 +
-@@ -66,0 +112,64 @@ where
+ impl<C, B> ConnectionState for RequestResolver<C, B>
+ where
+     C: quic::Connection<B>,
+@@ -63,6 +109,70 @@
+     C: quic::Connection<B>,
+     B: Buf,
+ {
 +    /// Reject this request without resolving its headers or dispatching it.
 +    /// Resets both stream directions and releases its ongoing-request entry.
 +    pub fn reject(mut self, error_code: Code) {
@@ -136,13 +121,13 @@ index ecc20868..8028a0e4 100644
 +        }
 +    }
 +
-@@ -145,4 +254 @@ where
--            request_end: Arc::new(RequestEnd {
--                request_end: self.request_end_send.clone(),
--                stream_id: self.frame_stream.send_id(),
--            }),
-+            request_end: self.request_end,
-@@ -198 +304,15 @@ where
+     /// Returns a future to await the request headers and return a `Request` object
+     ///
+     /// This does not impose a header read deadline. Callers can use their runtime's
+@@ -197,11 +307,25 @@
+     pub async fn resolve(
+         mut self,
+     ) -> Result<(Request<()>, RequestStream<C::BidiStream, B>), StreamError> {
 -        let fields = match self.decoded {
 +        let request = Self::resolve_parts(
 +            &mut self.request_stream,
@@ -159,17 +144,41 @@ index ecc20868..8028a0e4 100644
 +        max_field_section_size: u64,
 +    ) -> Result<Request<()>, StreamError> {
 +        let fields = match decoded {
-@@ -202 +322 @@ where
+             Ok(v) => v.fields,
+             Err(cancel_size) => {
+                 // Send and await the error response
 -                self.request_stream
 +                request_stream
-@@ -213 +333 @@ where
+                     .send_response(
+                         http::Response::builder()
+                             .status(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+@@ -212,7 +336,7 @@
+
+                 return Err(StreamError::HeaderTooBig {
+                     actual_size: cancel_size,
 -                    max_size: self.max_field_section_size,
 +                    max_size: max_field_section_size,
-@@ -233,2 +353,2 @@ where
+                 });
+             }
+         };
+@@ -232,8 +356,8 @@
+                 //# Malformed requests or responses that are
+                 //# detected MUST be treated as a stream error of type H3_MESSAGE_ERROR.
+                 let error_code = Code::H3_MESSAGE_ERROR;
 -                self.request_stream.stop_stream(error_code);
 -                self.request_stream.stop_sending(error_code);
 +                request_stream.stop_stream(error_code);
 +                request_stream.stop_sending(error_code);
-@@ -257 +377 @@ where
+
+                 return Err(StreamError::StreamError {
+                     code: error_code,
+@@ -256,6 +380,6 @@
+         #[cfg(feature = "tracing")]
+         tracing::trace!("replying with: {:?}", req);
+
 -        Ok((req, self.request_stream))
+-    }
+-}
 +        Ok(req)
++    }
++}

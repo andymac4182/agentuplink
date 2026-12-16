@@ -44,11 +44,11 @@ or a fake in-memory adapter is insufficient to claim remote compatibility".
 | `src/paths.ts` | The virtual path namespace, refusing exactly what gate 1 refuses |
 | `src/filesystem.ts` | `connectFilesystem`, the API methods, the composite operations and the budgets |
 | `src/operation-deadline.ts` | A monotonic budget shared by nested filesystem calls, streams and source waits |
-| `src/adapters/files-sdk.ts` | `createFilesAdapter`: `files-sdk` 2.4.0's `Adapter<Raw>`, the object view |
-| `src/adapters/mastra.ts` | `TunnelMastraFilesystem`: `@mastra/core` 1.65.0's `WorkspaceFilesystem`, with both timestamp policies |
-| `src/adapters/just-bash.ts` | `TunnelJustBashFilesystem`: `just-bash` 3.4.2's `IFileSystem`, plus `drainOperationFailures()` |
-| `src/adapters/ai-sdk.ts` | `createFilesApi`: `@ai-sdk/provider` 4.0.11's `FilesV4`, managed references over one upload directory |
-| `src/adapters/ai-sdk-tools.ts` | `createFilesystemTools`: an `ai` 7.0.94 `ToolSet` — `list_directory`, bounded `read_file`, `stat`, and `write_file` only when the grant advertises it — with hand-written Standard Schema inputs, abort propagation and model-visible `outcome`/`retrySafe` (re-exported from `/ai-sdk`) |
+| `src/adapters/files-sdk.ts` | `createFilesAdapter`: `files-sdk` 3.2.2's `Adapter<Raw>`, the object view |
+| `src/adapters/mastra.ts` | `TunnelMastraFilesystem`: `@mastra/core` 1.89.0's `WorkspaceFilesystem`, with both timestamp policies |
+| `src/adapters/just-bash.ts` | `TunnelJustBashFilesystem`: `just-bash` 3.6.4's `IFileSystem`, plus `drainOperationFailures()` |
+| `src/adapters/ai-sdk.ts` | `createFilesApi`: `@ai-sdk/provider` 4.0.41's `FilesV4`, managed references over one upload directory |
+| `src/adapters/ai-sdk-tools.ts` | `createFilesystemTools`: an `ai` 7.1.7 `ToolSet` — `list_directory`, bounded `read_file`, `stat`, and `write_file` only when the grant advertises it — with hand-written Standard Schema inputs, abort propagation and model-visible `outcome`/`retrySafe` (re-exported from `/ai-sdk`) |
 | `demo/` | `adapters-demo.ts`, the consumer of `scripts/adapters-demo.sh`, and `scripted-model.ts`, a deterministic `MockLanguageModelV4` for agent demos with no LLM |
 | `src/adapters/outcomes.ts`, `keys.ts` | What the adapters share: the outcome vocabulary, and object keys |
 
@@ -119,7 +119,9 @@ npm test
 That is the whole command. It needs **no install and no network**: there are
 zero runtime dependencies, and Node runs the TypeScript directly by type
 stripping. Node 24.21.0 is pinned in `.node-version`, with `engines` requiring
-`>=24.0.0`.
+`>=24.0.0`; this is the fixed runtime baseline for the M4 harness and adapter
+demos. The newer `@agentuplink/sdk` profile uses Node 26.15.0 for current SDK
+and hybrid TLS checks, but that runtime is not required by this package.
 
 Type checking is separate and is the only thing that needs an install:
 
@@ -159,8 +161,8 @@ UNAUTHENTICATED`, while a grant revision that moved between discovery and
 upgrade is surfaced as `409 CAPABILITIES_CHANGED`. The client does not retry or
 reconnect either case.
 
-So are the four frameworks — `files-sdk` 2.4.0, `@mastra/core` 1.65.0,
-`just-bash` 3.4.2, `ai` 7.0.94 and `@ai-sdk/provider` 4.0.11 — as exact dev
+So are the four frameworks — `files-sdk` 3.2.2, `@mastra/core` 1.89.0,
+`just-bash` 3.6.4, `ai` 7.1.7 and `@ai-sdk/provider` 4.0.41 — as exact dev
 **and** peer dependencies. `typecheck` is where the adapters are checked against
 their own declarations, which is the contract compilation
 [`docs/testing.md`](../../docs/testing.md) asks for: every adapter source imports
@@ -176,35 +178,36 @@ adapter })`, `new Workspace({ filesystem })`, `new Bash({ fs })`,
 `ai.uploadFile({ api })` — against the same loopback harness. It needs the
 install and is therefore **not** part of `npm test`.
 
-The root manifest overrides Mastra's exact `@modelcontextprotocol/server`
-dependency from `2.0.0` to `2.3.0`, which fixes its HTTP isolation, audience and
-request-limit advisories. Mastra core references that package only for
-`ElicitRequest`, `ElicitResult` and `ServerContext` types; its `MCPServerBase`
-is abstract, and the filesystem adapter does not serve MCP. The override keeps
-Mastra `1.65.0` because tested upgrades to `1.68.0`, `1.69.0` and `1.81.0`
-omit the first tool result from the Agent transcript used by our demo. The
-unchanged Agent contract passes with this override. Additional peer tests
-exercise the actual replacement server SDK's initialization, tools,
-concurrent principal isolation, wrong-audience refusal and HTTP body bound.
-The audience and body-bound tests fail against `2.0.0`.
+Mastra `1.89.0` no longer carries `@modelcontextprotocol/server` as a
+transitive dependency. The client therefore keeps `@modelcontextprotocol/server`
+`2.5.0` as an explicit dev-only contract fixture; the root override remains at
+that fixed version if a compatible Mastra graph reintroduces the package. Its
+`MCPServerBase` is abstract, and the filesystem adapter does not serve MCP.
+Peer tests exercise the server SDK's initialization, tools, concurrent
+principal isolation, wrong-audience refusal and HTTP body bound. The audience
+and body-bound tests fail against `2.0.0`.
 
-The scoped just-bash override resolves its `minimatch` dependency to `11.0.10`
+The current just-bash `3.6.4` graph no longer includes `minimatch`. The scoped
+override and explicit dev pin retain the advisory regression fixture at
+`11.0.13` without adding it to the runtime adapter graph. The fixture covers
+its pattern amplification at `optimizationLevel >= 2`, while the actual Bash
+matcher normally uses the default level. Peer tests cover the over-bound split,
+large-set behavior, ordinary match semantics, native Bash globs and the remote
+filesystem view. The consumer-root gate uses legacy just-bash `3.4.2` only in
+an isolated resolver test to prove that an application must carry its own
+override; supported consumers use `3.6.4`.
+
+The scoped just-bash override resolves its `minimatch` dependency to `11.0.13`
 for GHSA-g3hv-75wg-m249, and to at least `11.0.8` for GHSA-cf2h-pxjq-68xw and
-GHSA-c859-jr93-m5j4 (it was `11.0.1` until 2026-12-06). Direct framework pins remain unchanged. The advisory
-concerns pattern amplification at `optimizationLevel >= 2`; the actual Bash
-matcher normally uses the default level. Peer tests cover the over-bound
-split, which fixed releases refuse with a `RangeError` where `11.0.1` truncated
-it, and large-set behavior in a bounded child, ordinary match semantics,
-native Bash globs and the remote filesystem view. These controls do not claim
-a reproduced exploit through the remote adapter's default configuration.
+GHSA-c859-jr93-m5j4 (it was `11.0.1` until 2026-12-06). These controls do not
+claim a reproduced exploit through the remote adapter's default configuration.
 
-The lockfile delta is limited to `minimatch` 10.2.6 → 11.0.1 and new
-`@isaacs/nonrecursive-glob-match` 1.0.3; locked `brace-expansion` 5.0.12
-is unchanged. Both changed packages declare `BlueOak-1.0.0`. That license
-was already present in this client graph but is outside the current
-`deny.toml` allowlist; the MCP lockfile license check does not cover the
-client peer graph. M6-C253 tracks the missing coverage and policy resolution.
-Functional and advisory passes do not approve that license or an exception.
+The standalone advisory fixture locks `minimatch` 11.0.13 and the transitive
+entries selected by that release. Those packages declare `BlueOak-1.0.0`.
+That license is outside the current `deny.toml` allowlist; the MCP lockfile
+license check does not cover the client peer graph. M6-C253 tracks the missing
+coverage and policy resolution. Functional and advisory passes do not approve
+that license or an exception.
 
 **npm overrides apply only at an application's root.** A consuming application
 using either affected pin must carry its override in its own root manifest
@@ -213,8 +216,8 @@ using either affected pin must carry its override in its own root manifest
 ```json
 {
   "overrides": {
-    "@mastra/core": { "@modelcontextprotocol/server": "2.3.0" },
-    "just-bash": { "minimatch": "11.0.10" }
+    "@mastra/core": { "@modelcontextprotocol/server": "2.5.0" },
+    "just-bash": { "minimatch": "11.0.13" }
   }
 }
 ```
@@ -223,8 +226,10 @@ This private package's overrides do not propagate into a consuming
 application's dependency tree. `npm run test:consumer-overrides` packs this
 package and runs npm's real lockfile resolver for two isolated consumers:
 without the application override, just-bash still resolves minimatch 10.x;
-with it, the dependency resolves to 11.0.10. This explicit CI gate needs registry
-access, executes no package scripts and installs no consumer node_modules.
+with it, the dependency resolves to 11.0.13. The gate uses the legacy
+just-bash graph only for this resolver comparison; supported consumers use
+3.6.4. This explicit CI gate needs registry access, executes no package scripts
+and installs no consumer node_modules.
 These checks do not certify the separately packaged `@mastra/mcp` server or
 every application configuration. Run `npm audit --audit-level=high` alongside
 `npm run check`; no advisory is ignored by this package.

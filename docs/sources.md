@@ -1,6 +1,20 @@
 # Sources and research notes
 
-Inspected 2026-09-09. Upstream facts below inform the design; they are not a claim that Agent Tunnel already integrates or runs these projects.
+Inspected 2026-09-09. Upstream facts below are retained as dated research
+snapshots; they are not a claim that those historical artifacts are today's
+dependency pins.
+
+## Current repository profile (2026-12-16)
+
+The current filesystem adapter pins are the exact values in
+`packages/client/package.json` and its committed lockfile: `files-sdk` 3.2.2,
+`@mastra/core` 1.89.0, `just-bash` 3.6.4, `ai` 7.1.7 and
+`@ai-sdk/provider` 4.0.41. The workspace Rust toolchain is 1.100.1.
+The M4 harness and adapter demos use Node 24.21.0 from
+`packages/client/.node-version`; the newer `@agentuplink/sdk` profile uses
+Node 26.15.0 for current SDK and hybrid TLS checks. The dated source and
+installed-artifact records below remain historical evidence and are not
+installation instructions for the current adapter profile.
 
 ## Product inspiration
 
@@ -19,23 +33,27 @@ Specification snapshot: `aa8ce049f089f92618340190d4ece141f663310d`.
   - It is used only as the fixture server and test client. Why the device bridge does not re-type messages through it is recorded in [mcp.md](mcp.md#pinned-in-code-m3-01-and-m3-02).
   - No conformance suite or non-Rust SDK is pinned yet.
 
-## Filesystem SDK APIs
+## Filesystem SDK APIs (historical research and pin history)
 
 - [Files SDK research](research/files-sdk.md): `haydenbleasel/files-sdk` source 2.4.0, native `Adapter<Raw>` and separate HTTP gateway protocol; object semantics and error fidelity. [Project](https://files-sdk.dev/).
 - [Mastra research](research/mastra.md): `WorkspaceFilesystem`, real required methods, read-tracker timestamp behavior and explicit advisory compatibility policy. [Workspace documentation](https://mastra.ai/docs/workspace/filesystem).
 - [AI SDK research](research/ai-sdk.md): actual provider `FilesV4` upload/metadata/download/delete contract, model file parts, tools and separately gated experimental sandbox surfaces. [Source](https://github.com/vercel/ai).
 
-These records contain inspected immutable source references and distinguish source versions from unverified published-package compatibility. [filesystem-adapters.md](filesystem-adapters.md) maps those findings into the shared 9P/WSS endpoint without claiming all SDKs speak the same native protocol.
+These records contain inspected immutable source references and distinguish
+historical source versions from published-package compatibility. The current
+implementation and exact pins are summarized above and detailed in
+[filesystem-adapters.md](filesystem-adapters.md); all SDKs still use the shared
+9P/WSS endpoint rather than assuming their native protocols are compatible.
 
-**Pinned 2026-09-17 (M4-14): the published packages, installed.** The notes above are *source* snapshots. These are the artifacts the four adapters are compiled and registered against, exact-pinned in `packages/client/package.json` as both dev and peer dependencies with `packages/client/package-lock.json` committed:
+**Historical installed-package snapshot, pinned 2026-09-17 (M4-14).** The notes above are *source* snapshots. This list intentionally preserves the earlier installed artifacts and is superseded by the current repository profile above:
 
-- [`files-sdk` 2.4.0](https://www.npmjs.com/package/files-sdk/v/2.4.0) — `Adapter<Raw>` for `new Files({ adapter })`. Latest on the registry is 2.5.0; the pin is the version the research note inspected.
-- [`@mastra/core` 1.65.0](https://www.npmjs.com/package/@mastra/core/v/1.65.0) — `WorkspaceFilesystem` and `Workspace` from its `./workspace` export. Latest is 1.67.0.
-- [`just-bash` 3.4.2](https://www.npmjs.com/package/just-bash/v/3.4.2) — `IFileSystem` for `new Bash({ fs })`. It is the current latest.
-- [`ai` 7.0.94](https://www.npmjs.com/package/ai/v/7.0.94) — the `uploadFile` helper. Latest is 7.0.105.
+- [`files-sdk` 2.4.0](https://www.npmjs.com/package/files-sdk/v/2.4.0) — `Adapter<Raw>` for `new Files({ adapter })`. The registry reported 2.5.0 as latest at the snapshot; this is the version the research note inspected.
+- [`@mastra/core` 1.65.0](https://www.npmjs.com/package/@mastra/core/v/1.65.0) — `WorkspaceFilesystem` and `Workspace` from its `./workspace` export. The registry reported 1.67.0 as latest at the snapshot.
+- [`just-bash` 3.4.2](https://www.npmjs.com/package/just-bash/v/3.4.2) — `IFileSystem` for `new Bash({ fs })`. It was current latest at the snapshot.
+- [`ai` 7.0.94](https://www.npmjs.com/package/ai/v/7.0.94) — the `uploadFile` helper. The registry reported 7.0.105 as latest at the snapshot.
 - [`@ai-sdk/provider` 4.0.11](https://www.npmjs.com/package/@ai-sdk/provider/v/4.0.11) — `FilesV4`. **Exact rather than a range**, because it is the version `ai` 7.0.94 itself depends on: the pin makes the `FilesV4` `ai.uploadFile` reaches the same one the adapter was compiled against. It does not make the tree single-copy — `@mastra/core` brings two more nested copies of its own.
 
-What the installed artifacts actually declare, where they differ from the source notes, and the three upstream behaviours only running them revealed are recorded in [filesystem-adapters.md](filesystem-adapters.md#pinned-packages-as-installed). No adapter has been run against a relay or a device.
+What those historical installed artifacts declared, where they differed from the source notes, and the three upstream behaviours only running them revealed are recorded in [filesystem-adapters.md](filesystem-adapters.md#historical-installed-tree-snapshot-2026-09-17). Current local relay/device exercise is recorded in [docs/demo/adapters.md](demo/adapters.md) and [docs/m4-adapters-rotation.md](m4-adapters-rotation.md).
 
 ## ACP
 

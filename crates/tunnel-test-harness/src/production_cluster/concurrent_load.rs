@@ -3,7 +3,7 @@
 //!
 //! The gate owns no fixture setup: it starts the same three
 //! [`ProductionCluster`] relays used by the other M7 gates, drives one real
-//! `tunnel-client` process per tenant, and then opens a bounded set of public
+//! `tunnel-exit-node` process per tenant, and then opens a bounded set of public
 //! consumer WebSockets through both non-owner relays.
 //!
 //! The stream admission portion attempts 128 streams in total.  One stream is
@@ -755,7 +755,7 @@ fn push_cli_cause(values: &mut Vec<String>, message: &str) {
 /// message itself is deliberately omitted because the category is enough to
 /// distinguish queue pressure, control/data loss, and generic transport.
 fn classify_cli_cause(message: &str) -> &'static str {
-    if message == tunnel_client::AUTHORIZATION_EXPIRED_MESSAGE {
+    if message == tunnel_exit_node::AUTHORIZATION_EXPIRED_MESSAGE {
         return "authorization_expired";
     }
     match message {

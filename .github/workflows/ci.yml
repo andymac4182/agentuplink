@@ -81,6 +81,32 @@ jobs:
           npm ci --ignore-scripts
           npm audit --audit-level=high
 
+  role-sdk:
+    name: Node relay, exit node and caller SDK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-openssl-35
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: packages/client/package-lock.json
+      - name: Install the shared locked TypeScript toolchain
+        working-directory: packages/client
+        run: npm ci --ignore-scripts
+      - name: Pack and test all four entry points in an isolated consumer
+        run: bash scripts/sdk-pack-verify.sh "$RUNNER_TEMP/role-sdk"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: agentuplink-sdk
+          path: ${{ runner.temp }}/role-sdk
+          if-no-files-found: error
+          retention-days: 30
+
   fly-deployment:
     name: Fly deployment images and real-socket smoke test
     runs-on: ubuntu-latest
@@ -89,21 +115,25 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-openssl-35
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.95.0 --profile minimal
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Build the device binaries
-        run: cargo +1.95.0 build --locked -p tunnel-client -p tunnel-deadman --bins
+        run: cargo +1.100.1 build --locked -p tunnel-exit-node -p tunnel-deadman --bins
       # This uses disposable synthetic PKI, an isolated Docker network and
       # an AOF volume. It builds the actual deployment Dockerfiles, provisions
       # the catalog through the shipped image, sends an authenticated echo,
       # checks revocation, and proves orderly shutdown. No Fly access needed.
       - name: Prove the shipped container deployment
         env:
-          TUNNEL_CLIENT: ${{ github.workspace }}/target/debug/tunnel-client
-        run: bash deploy/fly/local-proof.sh
+          TUNNEL_EXIT_NODE: ${{ github.workspace }}/target/debug/tunnel-exit-node
+        run: |
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          bash deploy/fly/local-proof.sh
       - name: Prove bounded Redis AOF rewrite overlap without swap
         run: |
           set -euo pipefail
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           python3 scripts/test_m6_redis_aof_headroom.py
           # BuildKit need not retain an inspectable base image. Pull the exact
           # source pin so the gate can verify its layer prefix before load.
@@ -153,8 +183,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
       - name: Check CUA reuse tooling without desktop access
         if: runner.os == 'Linux'
         run: |
@@ -167,27 +197,27 @@ jobs:
         if: runner.os == 'Linux'
         run: python3 scripts/test_guard_anchors.py
       - name: Check formatting
-        run: cargo +1.95.0 fmt --all -- --check
+        run: cargo +1.100.1 fmt --all -- --check
       - name: Check lints
-        run: cargo +1.95.0 clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo +1.100.1 clippy --workspace --all-targets --locked -- -D warnings
       - name: Populate the cargo registry cache for every target
         # `tunnel-cua/tests/host_untouched.rs` runs `cargo metadata --offline
         # --filter-platform` for Windows, Linux and Apple triples (M5-C04). A
         # build only downloads the host's packages, so without this the
         # Windows-only sources are missing on Linux/macOS runners and that
         # test fails -- by design, rather than skipping.
-        run: cargo +1.95.0 fetch --locked
+        run: cargo +1.100.1 fetch --locked
       - name: Check independent Rust consumers
         if: runner.os == 'Linux'
         run: python3 -P scripts/check-crate-boundaries.py --compile
       - name: Check the opt-in MASQUE client and harness
         if: runner.os == 'Linux'
         run: |
-          cargo +1.95.0 clippy --locked -p tunnel-client -p tunnel-test-harness --features masque --all-targets -- -D warnings
-          cargo +1.95.0 test --locked -p tunnel-client --features masque --lib
+          cargo +1.100.1 clippy --locked -p tunnel-exit-node -p tunnel-test-harness --features masque --all-targets -- -D warnings
+          cargo +1.100.1 test --locked -p tunnel-exit-node --features masque --lib
       - name: Test opt-in computer-use device with synthetic fixtures
         if: runner.os == 'Linux'
-        run: cargo +1.95.0 test --locked -p tunnel-client --features cua --lib cua
+        run: cargo +1.100.1 test --locked -p tunnel-exit-node --features cua --lib cua
       - name: Run tests
         # `--no-fail-fast`: one failing test binary no longer hides every one
         # after it. The first hosted runs after the billing block each showed
@@ -205,18 +235,18 @@ jobs:
             exclude="--exclude tunnel-relay"
           fi
           # shellcheck disable=SC2086
-          cargo +1.95.0 test --workspace --all-targets --locked --no-fail-fast $exclude
+          cargo +1.100.1 test --workspace --all-targets --locked --no-fail-fast $exclude
       - name: Validate example configurations
         run: |
           set -euo pipefail
-          cargo +1.95.0 run --locked -p tunnel-client -- config check --config examples/m1-client.toml
-          cargo +1.95.0 run --locked -p tunnel-client -- check-config examples/client.toml
+          cargo +1.100.1 run --locked -p tunnel-exit-node -- config check --config examples/m1-client.toml
+          cargo +1.100.1 run --locked -p tunnel-exit-node -- check-config examples/client.toml
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             # The relay refuses to start off Unix (task row M6-C83); the
             # relay examples are validated on the Linux and macOS jobs.
             exit 0
           fi
-          cargo +1.95.0 run --locked -p tunnel-relay -- check-config examples/relay.toml
+          cargo +1.100.1 run --locked -p tunnel-relay -- check-config examples/relay.toml
           # Dry-run every runnable serving example with the ServeConfig that
           # `serve --config` itself constructs. The legacy `check-config` above
           # parses a different type and cannot validate a serving document, so
@@ -232,7 +262,7 @@ jobs:
           fi
           for example in "${serving_examples[@]}"; do
             echo "Dry-running serving configuration ${example}"
-            cargo +1.95.0 run --locked -p tunnel-relay -- check-serve-config --config "${example}"
+            cargo +1.100.1 run --locked -p tunnel-relay -- check-serve-config --config "${example}"
           done
 
   release-checks:
@@ -252,15 +282,15 @@ jobs:
           # own blob floor fails the job in that case rather than passing, but
           # the floor is the backstop; this is the fix.
           fetch-depth: 0
-      - name: Install Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Install cargo-deny 0.19.6
         # Pinned, and `--locked`: the deny.toml schema was read out of this
         # exact version's own `init` template. The script asserts the version
         # and fails rather than running an unknown one, because a renamed
         # config key that is silently ignored would make the policy pass over
         # nothing.
-        run: cargo +1.95.0 install --locked cargo-deny@0.19.6
+        run: cargo +1.100.1 install --locked cargo-deny@0.19.6
       - name: Populate the cargo registry cache
         # **Load-bearing, and its absence made this job known-broken rather
         # than merely unexercised.** The checks invoke cargo-deny with
@@ -270,11 +300,11 @@ jobs:
         # sources cargo-deny reads LICENSE text from when it resolves a
         # licence by file rather than by manifest field, so this covers both
         # needs. Alternatively pass `--no-offline` to the script.
-        run: cargo +1.95.0 fetch --locked
+        run: cargo +1.100.1 fetch --locked
       - name: Check current Rust security advisories
         # The offline release gate below deliberately does not run advisories.
         # cargo-deny fetches the current RustSec database for this check.
-        run: cargo +1.95.0 deny --locked check advisories
+        run: cargo +1.100.1 deny --locked check advisories
       - name: Prove the checks can still fail
         # **Runs before the checks themselves, deliberately.** Each control
         # plants a synthetic case and requires the corresponding check to go
@@ -326,43 +356,43 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Build runnable workspace binaries
-        run: cargo +1.95.0 build --workspace --bins --locked
+        run: cargo +1.100.1 build --workspace --bins --locked
       - name: Test authoritative Redis catalog
-        run: cargo +1.95.0 test -p tunnel-catalog --test redis_catalog --locked -- --ignored
+        run: cargo +1.100.1 test -p tunnel-catalog --test redis_catalog --locked -- --ignored
       - name: Verify concurrent credential replacement and the shipped CLI handoff
         shell: bash
         env:
-          TUNNEL_CLIENT_BIN: ${{ github.workspace }}/target/debug/tunnel-client
+          TUNNEL_EXIT_NODE_BIN: ${{ github.workspace }}/target/debug/tunnel-exit-node
         run: |
-          cargo +1.95.0 test --locked -p tunnel-catalog --test redis_credential_rotation -- --ignored | tee "$RUNNER_TEMP/credential-catalog.log"
+          cargo +1.100.1 test --locked -p tunnel-catalog --test redis_credential_rotation -- --ignored | tee "$RUNNER_TEMP/credential-catalog.log"
           grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/credential-catalog.log"
-          cargo +1.95.0 test --locked -p tunnel-relay --test m6_provisioning_process \
+          cargo +1.100.1 test --locked -p tunnel-relay --test m6_provisioning_process \
             credential_renewal::m6c56_same_device_new_key_handoff_uses_add_credential \
             -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/credential-handoff.log"
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/credential-handoff.log"
-          cargo +1.95.0 test --locked -p tunnel-relay --test m6_provisioning_process \
+          cargo +1.100.1 test --locked -p tunnel-relay --test m6_provisioning_process \
             embedded_order::e1_92_embedded_cli_deployment_order_and_credential_preflight \
             -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/embedded-order.log"
           grep -F 'e1-92-embedded-order ok namespace=' "$RUNNER_TEMP/embedded-order.log"
           grep -F 'm6c56-same-device ok nonce=' "$RUNNER_TEMP/credential-handoff.log"
           grep -F 'incumbent_expired=true' "$RUNNER_TEMP/credential-handoff.log"
       - name: Verify offline authority approvals through real Redis recovery
-        run: cargo +1.95.0 test -p tunnel-authority --test recovery_redis --locked -- --ignored
+        run: cargo +1.100.1 test -p tunnel-authority --test recovery_redis --locked -- --ignored
       - name: Verify replacement-device credential-expiry workaround
         shell: bash
         env:
-          TUNNEL_CLIENT_BIN: ${{ github.workspace }}/target/debug/tunnel-client
+          TUNNEL_EXIT_NODE_BIN: ${{ github.workspace }}/target/debug/tunnel-exit-node
         run: |
-          cargo +1.95.0 test -p tunnel-relay --test m6_provisioning_process --locked \
+          cargo +1.100.1 test -p tunnel-relay --test m6_provisioning_process --locked \
             reenrolment_drill::m6c233_reenrolment_preserves_access_and_retires_old_identity \
             -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/reenrolment.log"
           grep -F "test result: ok. 1 passed" "$RUNNER_TEMP/reenrolment.log"
           grep -F "m6c233-reenrolment ok nonce=" "$RUNNER_TEMP/reenrolment.log"
       - name: Verify production relay, client, authorization and transport failures
-        run: cargo +1.95.0 run --locked -p tunnel-test-harness -- verify
+        run: cargo +1.100.1 run --locked -p tunnel-test-harness -- verify
       - name: Verify Redis AOF restart and explicit recovery
         run: bash scripts/m1-redis-restart-verify.sh
       # M6-C65: owns its own Redis container, like the step above; the
@@ -390,8 +420,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Start Redis
         run: |
           set -euo pipefail
@@ -405,11 +435,11 @@ jobs:
           echo "Redis did not answer PING" >&2
           exit 1
       - name: Build runnable workspace binaries
-        run: cargo +1.95.0 build --workspace --bins --locked
+        run: cargo +1.100.1 build --workspace --bins --locked
       - name: Test authoritative Redis catalog
-        run: cargo +1.95.0 test -p tunnel-catalog --test redis_catalog --locked -- --ignored
+        run: cargo +1.100.1 test -p tunnel-catalog --test redis_catalog --locked -- --ignored
       - name: Verify production relay, client, authorization and transport failures
-        run: cargo +1.95.0 run --locked -p tunnel-test-harness -- verify
+        run: cargo +1.100.1 run --locked -p tunnel-test-harness -- verify
 
   m2-acceptance:
     name: M2 rotation and recovery (Redis)
@@ -434,8 +464,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Verify accelerated rotations and transport faults
         run: sh scripts/m2-harness-verify.sh accelerated
       - name: Verify three rotations at the actual 300-second interval
@@ -464,10 +494,10 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Build the device transport harness
-        run: cargo +1.95.0 build --locked -p tunnel-test-harness --features masque
+        run: cargo +1.100.1 build --locked -p tunnel-test-harness --features masque
       - name: Verify CloudFront viewer and origin mTLS on local device WebSockets
         run: target/debug/tunnel-test-harness verify-cloudfront
       - name: Route HTTP by client and service across two authenticated connections
@@ -506,8 +536,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Run M7 harness and Redis acceptance gates
         run: sh scripts/m7-harness-verify.sh
 
@@ -549,8 +579,10 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Bootstrap pinned OpenSSL 3.5.10 for ML-DSA fixtures
+        uses: ./.github/actions/setup-openssl-35
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Run M3 harness gates
         run: sh scripts/m3-harness-verify.sh
       # M3-17: the official MCP TypeScript and Python SDKs and the official
@@ -612,8 +644,10 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Bootstrap pinned OpenSSL 3.5.10 for ML-DSA fixtures
+        uses: ./.github/actions/setup-openssl-35
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       # M4-68 executes installed frameworks across the actual 300-second
       # policy interval, in addition to gate 6's dependency-free client.
       - name: Install pinned Node for framework rotation
@@ -645,7 +679,7 @@ jobs:
           sudo chmod 0755 "$base/export/mnt"
           sudo chmod 0644 "$base/export/mnt/inside.txt"
           test_cmd() {
-            TUNNEL_FS_LINUX_MOUNT_EXPORT="$1" cargo +1.95.0 test -p tunnel-fs-host --locked \
+            TUNNEL_FS_LINUX_MOUNT_EXPORT="$1" cargo +1.100.1 test -p tunnel-fs-host --locked \
               --test special_and_mounts -- --ignored --exact \
               a_mount_point_inside_the_export_is_not_crossed_on_linux --nocapture
           }
@@ -713,8 +747,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       # verify-m4-fs-client-e2e runs the shared TypeScript client's sources
       # under node, as in the M4 job.
       - name: Install Node 24
@@ -724,7 +758,7 @@ jobs:
       - name: Scanner unit probes
         run: python3 scripts/m0-payload-scan.py --unit
       - name: Build runnable workspace binaries
-        run: cargo +1.95.0 build --workspace --bins --locked
+        run: cargo +1.100.1 build --workspace --bins --locked
       - name: Scan M1, M2, M3, M4 and M8 with one planted witness per gate
         run: python3 scripts/m0-payload-scan.py
 
@@ -759,14 +793,14 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Install Node 24
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24"
       - name: Build both addons
-        run: cargo +1.95.0 build --locked -p relay-napi -p client-napi
+        run: cargo +1.100.1 build --locked -p relay-napi -p client-napi
       - name: Check the Windows addon libraries were linked
         if: runner.os == 'Windows'
         run: |
@@ -845,8 +879,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Install Node 24
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -856,11 +890,11 @@ jobs:
           docker pull envoyproxy/envoy:v1.33.0
           docker image inspect envoyproxy/envoy:v1.33.0 --format '{{json .RepoDigests}}'
       - name: Build the relay, the authority and both addons
-        run: cargo +1.95.0 build --locked -p tunnel-relay -p tunnel-authority -p relay-napi -p client-napi -p tunnel-mcp-fixture -p tunnel-deadman
+        run: cargo +1.100.1 build --locked -p tunnel-relay -p tunnel-authority -p relay-napi -p client-napi -p tunnel-mcp-fixture -p tunnel-deadman
       - name: Run the embedded deployment gate
         shell: bash
         run: |
-          cargo +1.95.0 test --locked -p tunnel-test-harness --test e1_embedded_node \
+          cargo +1.100.1 test --locked -p tunnel-test-harness --test e1_embedded_node \
             -- --ignored --nocapture | tee "$RUNNER_TEMP/e1-embedded.log"
           # `--ignored` with a renamed or removed test would pass with nothing
           # run; require the one gate to have run and passed.
@@ -870,7 +904,7 @@ jobs:
       - name: Run the client addon contract gate
         shell: bash
         run: |
-          cargo +1.95.0 test --locked -p tunnel-test-harness --test e1_client_addon \
+          cargo +1.100.1 test --locked -p tunnel-test-harness --test e1_client_addon \
             -- --ignored --nocapture | tee "$RUNNER_TEMP/e1-client-addon.log"
           # Require the cases to have run, not merely nothing to have failed.
           grep -E "test result: ok\. [1-9][0-9]* passed; 0 failed" "$RUNNER_TEMP/e1-client-addon.log"
@@ -880,7 +914,7 @@ jobs:
       - name: Run the relay addon Node tests
         shell: bash
         run: |
-          cargo +1.95.0 build --locked -p relay-napi --features bench
+          cargo +1.100.1 build --locked -p relay-napi --features bench
           cd crates/relay-napi
           RELAY_NAPI_TEST_BINARY="$GITHUB_WORKSPACE/target/debug/librelay_napi.so" \
             node --test --test-timeout 60000 "test/*.test.js" | tee "$RUNNER_TEMP/relay-addon-node.log"
@@ -920,8 +954,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Install Node 24
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -947,7 +981,7 @@ jobs:
           fi
           command -v xvfb-run
       - name: Build the client addon
-        run: cargo +1.95.0 build --locked -p client-napi
+        run: cargo +1.100.1 build --locked -p client-napi
       - name: Run the Electron utility-process gate
         run: |
           set -euo pipefail
@@ -956,7 +990,7 @@ jobs:
             display="xvfb-run -a"
           fi
           # shellcheck disable=SC2086
-          $display cargo +1.95.0 test --locked -p tunnel-test-harness --test e1_electron_utility \
+          $display cargo +1.100.1 test --locked -p tunnel-test-harness --test e1_electron_utility \
             -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/e1-electron.log"
           # `--ignored` with a renamed or removed test would pass with nothing
           # run; require all seven cases -- five from the source tree, two

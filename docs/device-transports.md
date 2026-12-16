@@ -14,7 +14,11 @@ one temporary replacement on that same transport.
 
 For a [CloudFront distribution](cloudfront.md) use `websocket` and
 `device_auth = "mtls"`. Its device origin accepts HTTP/1.1 upgrades only.
-The MASQUE choices below are for direct connections.
+The MASQUE choices below are for direct connections. Direct device WebSocket
+and MASQUE profiles use the AWS-LC provider, TLS 1.3, a strict ML-DSA-65
+device certificate chain, and only the `X25519MLKEM768` hybrid key exchange.
+CloudFront's classical mTLS viewer/origin path is an explicit compatibility
+exception, not a direct-device or private-peer security profile.
 
 **Recommendation.** Enable the relay first. Use `auto` on direct clients
 that move between networks. Keep the explicit settings for diagnosis or
@@ -43,7 +47,7 @@ or IP traffic.
 
 ```mermaid
 flowchart LR
-    D["tunnel-client<br/>control + data"]
+    D["tunnel-exit-node<br/>control + data"]
     R["Device ingress<br/>tunnel-relay"]
     M["tunnel-masque<br/>relay-local UDP destination"]
     A["Shared device admission<br/>and session routing"]
@@ -93,12 +97,12 @@ the WebSocket key-proof flow. It rejects `device_masque = true`.
 The CLI and Node packaging workflows enable MASQUE. Existing releases
 may predate this feature. The default Rust dependency stays independent
 of the HTTP/3 libraries. When building from source, opt in with `masque`
-on `tunnel-client` or `client-napi`. External Rust workspaces should
+on `tunnel-exit-node` or `client-napi`. External Rust workspaces should
 apply the [root overrides](reusable-crates.md#distribution).
 
 ```sh
 cargo build --locked -p tunnel-relay --bin tunnel-relay
-cargo build --locked -p tunnel-client --bin tunnel-client --features masque
+cargo build --locked -p tunnel-exit-node --bin tunnel-exit-node --features masque
 ```
 
 In a copy of the [enrolled client profile](../examples/m1-client.toml),
@@ -119,10 +123,15 @@ the feature rejects those settings during validation. Profiles omitting
 `transport` continue to use WebSockets. Inspect the selected mode with
 `ConnectionHandle::transport()` in Rust.
 
+The binary package is `tunnel-exit-node` and the Rust library import is
+`tunnel_exit_node`; `tunnel_core` remains only the legacy configuration crate
+used by `check-config`. Older references to `tunnel-client` are historical
+names, not an additional binary or transport.
+
 ```sh
 target/debug/tunnel-relay check-serve-config --config relay.toml
-target/debug/tunnel-client config check --config client.toml
-target/debug/tunnel-client connect --config client.toml
+target/debug/tunnel-exit-node config check --config client.toml
+target/debug/tunnel-exit-node connect --config client.toml
 ```
 
 ### When auto can switch
@@ -145,8 +154,10 @@ the dial to the next option. The offer is a GET and contains no ticket.
 
 ## Wire profile
 
-1. Negotiate `h3` or `h2` with the device certificate. The client disables
-   TLS resumption and early data. The relay verifies the device role.
+1. Negotiate `h3` or `h2` with the device certificate. Direct negotiation is
+   TLS 1.3 through AWS-LC, with strict ML-DSA-65 chain validation and the
+   `X25519MLKEM768` hybrid group only. The client disables TLS resumption and
+   early data. The relay verifies the device role.
 2. `GET /v1/tunnel/masque` reserves a relay-local UDP destination. A
    non-cacheable response contains its ephemeral `agent-tunnel-udp-port`.
 3. After Extended CONNECT support is advertised, send one CONNECT with
@@ -176,7 +187,7 @@ declared payload sizes.
 
 ## Verify
 
-Use Rust 1.95.0 and a disposable Redis instance for the harness commands.
+Use Rust 1.100.1 and a disposable Redis instance for the harness commands.
 The [single-relay gate](../crates/tunnel-test-harness/src/masque.rs)
 uses all three carriers, checks negotiation with UDP blocked, exercises
 maximum records, waits beyond the idle deadline and verifies rotation.
@@ -190,7 +201,7 @@ gates use the relay’s own endpoint.
 
 ```sh
 cargo test --locked -p tunnel-masque
-cargo test --locked -p tunnel-client --features masque --lib
+cargo test --locked -p tunnel-exit-node --features masque --lib
 cargo run --locked -p tunnel-test-harness --features masque -- verify-masque
 cargo run --locked -p tunnel-test-harness --features masque -- verify-masque-split
 cargo run --locked -p tunnel-test-harness --features masque -- verify-masque-faults

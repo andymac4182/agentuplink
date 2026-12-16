@@ -264,7 +264,13 @@ def _stage_replica_credential(
         scratch = Path(temporary)
         ca_key = scratch / "replica-device-ca-key.pem"
         ca_certificate = scratch / "replica-device-ca.pem"
-        prepare._ca(ca_key, ca_certificate, "Agent Uplink replica device CA")
+        algorithm = prepare._config_certificate_algorithm(client_config)
+        prepare._ca(
+            ca_key,
+            ca_certificate,
+            "Agent Uplink replica device CA",
+            algorithm=algorithm,
+        )
         csr = prepare._make_device_key(device, client_config)
         certificate = device_credentials / "device-cert.pem"
         prepare._sign(
@@ -272,7 +278,11 @@ def _stage_replica_credential(
             ca_certificate,
             ca_key,
             certificate,
-            prepare._extensions("client", f"URI:urn:agent-tunnel:device:{device_id}"),
+            prepare._extensions(
+                "client",
+                f"URI:urn:agent-tunnel:device:{device_id}",
+                algorithm=algorithm,
+            ),
             scratch,
         )
         csr.unlink(missing_ok=True)
@@ -311,7 +321,7 @@ type = "http-forward"
 display_name = "{label}"
 operations = ["http:invoke"]
 http_forward_profile = "{PROFILE_ID}"
-client_group_id = "{group}"
+exit_node_group_id = "{group}"
 ''',
         )
     for name, device in (("grant-a.toml", ids.primary_device), ("grant-b.toml", replica_device)):
@@ -403,6 +413,8 @@ def prepare_replica(
             connection=client.get("connection", {}),
             service_id=group_service,
         )
+        if prepare._config_certificate_algorithm(client_path) != prepare._config_certificate_algorithm(replica_config):
+            _fail("edge override changes the primary certificate profile, prepare a new pair")
         prepare._copy(server_ca_source, output / "device" / server_ca)
         _stage_replica_credential(bundle, output, device_id=replica_device, client_config=replica_config)
         _stage_records(output, ids, replica_device, group_service, group_id)

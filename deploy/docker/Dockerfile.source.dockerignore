@@ -1,0 +1,25 @@
+# build-source-image.sh copies this file to the temporary source context as
+# Dockerfile.dockerignore. Keep the builder input limited to Cargo's source,
+# lockfile, toolchain and local patched crates; no target/, .git, keys or docs.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!.cargo/
+!.cargo/**
+!crates/
+!crates/**
+!vendor/
+!vendor/**
+!LICENSE
+
+# No package build needs nested examples, docs or generated checkout state.
+# Keep these exclusions after the broad crate/vendor allowlists so they win.
+crates/**/examples/
+crates/**/examples/**
+crates/**/docs/
+crates/**/docs/**
+crates/**/.git/
+crates/**/.git/**
+crates/**/target/
+crates/**/target/**

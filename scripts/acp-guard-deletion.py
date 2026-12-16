@@ -354,7 +354,7 @@ CASES: list[tuple[str, list[Edit], bool]] = [
                 LIB,
                 """    if name == RFD_PERMISSION_SHORTHAND {
         return Some(
-            agent_client_protocol::schema::v1::CLIENT_METHOD_NAMES.session_request_permission,
+            agent_client_protocol::v1::schema::CLIENT_METHOD_NAMES.session_request_permission,
         );
     }
     None""",
@@ -564,7 +564,7 @@ CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 PIN,
-                '"6395d81d91fd2ee93f48ea31cfc511356e75b9061ca0389cefd0308507cc11ba"',
+                '"850c00c4b4b8c11da040463d1ccffa079e2714e19179c3d859a4fdb9c662e186"',
                 '"0000000000000000000000000000000000000000000000000000000000000000"',
             )
         ],
@@ -575,8 +575,8 @@ CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 MANIFEST,
-                'agent-client-protocol = { version = "=2.1.0", default-features = false }',
-                'agent-client-protocol = { version = "2.1.0", default-features = false }',
+                'agent-client-protocol = { version = "=5.9.0", default-features = false }',
+                'agent-client-protocol = { version = "5.9.0", default-features = false }',
             )
         ],
         False,
@@ -589,8 +589,8 @@ CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 MANIFEST,
-                'agent-client-protocol = { version = "=2.1.0", default-features = false }',
-                'agent-client-protocol = { version = "=2.1.0", default-features = false, '
+                'agent-client-protocol = { version = "=5.9.0", default-features = false }',
+                'agent-client-protocol = { version = "=5.9.0", default-features = false, '
                 'features = ["unstable_mcp_over_acp"] }',
             )
         ],
@@ -602,8 +602,8 @@ CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 MANIFEST,
-                'agent-client-protocol = { version = "=2.1.0", default-features = false }',
-                'agent-client-protocol = { version = "=2.1.0", default-features = false, '
+                'agent-client-protocol = { version = "=5.9.0", default-features = false }',
+                'agent-client-protocol = { version = "=5.9.0", default-features = false, '
                 'features = ["unstable_protocol_v2"] }',
             )
         ],

@@ -1,8 +1,19 @@
 # Filesystem and computer-use integrations
 
-Status: proposed integration contracts, researched on 2026-09-09. No adapter or upstream interoperability is implemented. Rust owns the relay, desktop CLI and privileged providers. A shared TypeScript filesystem client supplies native Files SDK, Mastra, AI SDK Files and just-bash adapters; the normative endpoint is in [filesystem-api.md](filesystem-api.md), and complete SDK mappings are in [filesystem-adapters.md](filesystem-adapters.md).
+Status: current integration contracts with historical research retained, initially researched on 2026-09-09. Rust owns the relay, desktop CLI and privileged providers. The shared TypeScript filesystem client now supplies the native Files SDK, Mastra, AI SDK Files and just-bash adapters; the normative endpoint is in [filesystem-api.md](filesystem-api.md), and complete SDK mappings are in [filesystem-adapters.md](filesystem-adapters.md). The relay/device interoperability evidence is recorded by the local demo and M4 rotation gate, not by the historical source notes below.
 
 This document retains the detailed just-bash/9P and CUA compatibility research. [mcp.md](mcp.md) specifies MCP versions; [acp.md](acp.md) specifies host HTTP control of a CLI-supervised agent.
+
+## Current filesystem adapter profile
+
+The exact `packages/client` peer/dev pins are `files-sdk` 3.2.2,
+`@mastra/core` 1.89.0, `just-bash` 3.6.4, `ai` 7.1.7 and
+`@ai-sdk/provider` 4.0.41. The workspace Rust toolchain is 1.100.1. M4's
+repeatable harness and adapter demos use Node 24.21.0 from
+`packages/client/.node-version`; the newer `@agentuplink/sdk` profile uses
+Node 26.15.0 for current SDK and hybrid TLS checks. The source revisions and
+package versions in the next section are historical research snapshots, not
+instructions to install those older artifacts.
 
 ## Boundaries
 
@@ -36,13 +47,15 @@ computer capabilities separately: permission to inspect a workspace does not
 grant clipboard access or keyboard input. Scope desktop actions to an explicit
 OS user session, since one physical device can have several logged-in users.
 
-## just-bash compatibility target
+## Historical just-bash compatibility target (source snapshot)
 
-The inspected revision is
+The historical inspected revision is
 [`062ce005c0a7676163852fb6f0c8590cbdaa1d45`](https://github.com/vercel-labs/just-bash/tree/062ce005c0a7676163852fb6f0c8590cbdaa1d45).
 Its [package manifest](https://github.com/vercel-labs/just-bash/blob/062ce005c0a7676163852fb6f0c8590cbdaa1d45/packages/just-bash/package.json)
 declares version `3.4.2`, Node `>=20.19`, and Apache-2.0. These describe the source
-snapshot; published-package installation and interoperability remain release gates.
+snapshot; it is not the current installed package. Current adapter execution
+uses `just-bash` 3.6.4, while the source-level details below preserve the
+earlier revision for reproducible research.
 
 Implement the public
 [`IFileSystem` contract](https://github.com/vercel-labs/just-bash/blob/062ce005c0a7676163852fb6f0c8590cbdaa1d45/packages/just-bash/src/fs/interface.ts),
@@ -315,7 +328,7 @@ against the pinned 0.3.46 source rather than a probe:
 
 ### The device export (Lane B)
 
-`tunnel-client` serves a `computer-v1` export only in a build with the
+`tunnel-exit-node` serves a `computer-v1` export only in a build with the
 non-default `cua` feature, and only when `AGENT_TUNNEL_CUA_LANE_B=1` is set
 (task row M5-C21); the relay routes the profile like MCP and ACP. The export
 supervises the backend (above), probes it read-only, negotiates the
@@ -451,7 +464,7 @@ alongside the device binary**, or named by `TUNNEL_DEADMAN_BIN`. Without it the
 device supervises exactly as it did before and leaks the backend's process group
 on every crash, with nothing to distinguish that from correct operation — so a
 missing sentinel warns once on stderr, `tunnel_deadman::availability()` answers
-before any backend is started, and `tunnel-client doctor` reports
+before any backend is started, and `tunnel-exit-node doctor` reports
 `process_containment: degraded / PROCESS_CONTAINMENT_SENTINEL_MISSING`. It is a
 degradation, not a refusal: it changes neither the verdict nor the exit code.
 

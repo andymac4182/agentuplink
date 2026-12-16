@@ -2101,9 +2101,9 @@ CASES_C9: list[tuple[str, list[Edit], bool]] = [
 #: `feat-cua-demo`: M5-C19 option (b) (a declared point space, a ratio
 #: derived per capture, applied by default pending owner confirmation), the
 #: real server's chunked `/cmd` framing (M5-C22), and the Lane B export in
-#: `tunnel-client` (M5-C20, M5-C21). Every case names its witness in
+#: `tunnel-exit-node` (M5-C20, M5-C21). Every case names its witness in
 #: `WITNESSES`.
-CLIENT_CRATE = REPO / "crates" / "tunnel-client"
+CLIENT_CRATE = REPO / "crates" / "tunnel-exit-node"
 CLIENT_CUA_EXPORT = CLIENT_CRATE / "src" / "cua_export.rs"
 CLIENT_HTTP_FORWARD = CLIENT_CRATE / "src" / "http_forward.rs"
 
@@ -2235,14 +2235,14 @@ CASES_C20_RELAY: list[tuple[str, list[Edit], bool]] = [
     ),
 ]
 
-#: The Lane B export lives in `tunnel-client` behind the non-default `cua`
+#: The Lane B export lives in `tunnel-exit-node` behind the non-default `cua`
 #: feature, so its suite builds that crate with the feature; the workspace
 #: test run never does.
 CLIENT_CUA_CARGO_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-client",
+    "tunnel-exit-node",
     "--features",
     "cua",
     "--locked",

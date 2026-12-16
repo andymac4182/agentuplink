@@ -11,17 +11,17 @@ publish.workspace = true
 # an `http::Request` and the device adapter calls an in-process handler.  Only
 # crates already in Cargo.lock are used.  `tokio` omits the `net` feature.
 [dependencies]
-bytes = "1"
-http = "1"
-http-body = "1"
-http-body-util = "0.1"
-tokio = { version = "1.48", features = ["macros", "rt", "sync", "time"] }
-tokio-util = { version = "0.7", default-features = false }
+bytes = "1.12.2"
+http = "1.6.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+tokio = { version = "1.54.2", features = ["macros", "rt", "sync", "time"] }
+tokio-util = { version = "0.7.20", default-features = false }
 tunnel-http-forward = { path = "../tunnel-http-forward" }
 tunnel-protocol = { path = "../tunnel-protocol" }
 
 [dev-dependencies]
-tokio = { version = "1.48", features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+tokio = { version = "1.54.2", features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 
 [lints]
 workspace = true

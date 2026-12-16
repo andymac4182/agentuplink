@@ -223,7 +223,7 @@ const ROWS: [Og02Row; 10] = [
             stage: FaultStage::Redis,
             outcome: RunOutcome::Failure,
             required_sentinels: PRODUCTION_SENTINELS,
-            // `run_redis_partition` drives two library `tunnel_client::connect`
+            // `run_redis_partition` drives two library `tunnel_exit_node::connect`
             // sessions rather than `ManagedProcess::spawn`, so the capture
             // joins no managed-process role.
             required_inner_process_counts: &[],

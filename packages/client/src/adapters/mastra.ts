@@ -1,7 +1,7 @@
 /**
  * The Mastra adapter: one granted export, seen as a `WorkspaceFilesystem`.
  *
- * `@mastra/core` 1.65.0 defines `WorkspaceFilesystem` with eleven asynchronous
+ * `@mastra/core` 1.89.0 defines `WorkspaceFilesystem` with eleven asynchronous
  * operations, four identity properties and an optional lifecycle, and a
  * `Workspace` is constructed with an instance of it. This module implements
  * that interface over the shared client, with **type-only** imports of the

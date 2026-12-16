@@ -148,11 +148,11 @@ S2 from C so that A stops needing volumes. The work list assumes that order.
   edits TOML, creates a key and request, sends it; the operator signs it with
   `openssl` and adds catalog records; the user imports the result
   (`docs/join-relay.md`, `docs/operator.md:373-375`). There is no `enroll` command
-  (`crates/tunnel-client/src/main.rs:23-66`). *Work:* an enrollment token flow that
+  (`crates/tunnel-exit-node/src/main.rs:23-66`). *Work:* an enrollment token flow that
   fetches the trust root, ids and relay address, submits the request, and has the
   relay or authority record the credential.
 - **C4. Certificates cannot be renewed.** The device half exists
-  (`crates/tunnel-client/src/renewal.rs`); no shipped relay command can add a
+  (`crates/tunnel-exit-node/src/renewal.rs`); no shipped relay command can add a
   credential to an existing device (`M6-C56`, deferred). The operator guide says to
   re-enrol as a new device. **The dogfood credential expires on 2026-12-22.** A
   running client pins its credentials, so a renewed pair needs a restart. *Work:*
@@ -161,7 +161,7 @@ S2 from C so that A stops needing volumes. The work list assumes that order.
 ### Required before a fleet
 
 - **C5. Private keys are files.** Mode 0600 in a 0700 directory
-  (`crates/tunnel-client/src/credentials.rs:448,478`); no Keychain use. *Work:* decide
+  (`crates/tunnel-exit-node/src/credentials.rs:448,478`); no Keychain use. *Work:* decide
   between a Keychain-held key and a written acceptance of file keys.
 - **C6. No proxy support, and the device port is 9443.** No CONNECT handling anywhere
   in client or transport (code). Corporate and captive networks will block it and the
@@ -284,7 +284,7 @@ replacing the first.
 Run locally on the merged tree, on macOS, against Redis 8.4:
 
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  and clippy for `tunnel-client --features cua,test-hooks` and
+  and clippy for `tunnel-exit-node --features cua,test-hooks` and
   `tunnel-acp-fixture --features interop`.
 - `cargo test --workspace --locked` and the two feature-gated test sets.
 - Harness gates: `verify`, `verify-m2`, `verify-m2-faults`, `verify-m2-default` (three

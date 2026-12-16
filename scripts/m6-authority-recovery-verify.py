@@ -149,27 +149,36 @@ class Runner:
         return validate_inspection(raw, container, owner, image, port)
 
 
-def build(runner: Runner) -> dict:
-    runner.run(["cargo", "build", "--locked", "-p", "tunnel-authority", "-p", "tunnel-relay", "--bins"],
-               timeout=900, label="build-shipped-binaries")
-    _, raw = runner.run(["cargo", "test", "--locked", "-p", "tunnel-test-harness", "--test",
-                         "m6_online_authority", "--no-run", "--message-format=json"],
-                        timeout=900, label="build-recovery-harness")
-    executables = []
+def cargo_binary(raw: bytes, name: str, *, test: bool) -> Path:
+    """Use Cargo's exact artifact path, including with a custom target directory."""
+    paths = []
     for line in raw.splitlines():
         try:
             message = json.loads(line)
         except (ValueError, UnicodeDecodeError):
             continue
+        target = message.get("target", {})
         if (message.get("reason") == "compiler-artifact"
-                and message.get("target", {}).get("name") == "m6_online_authority"
-                and message.get("profile", {}).get("test") and message.get("executable")):
-            executables.append(Path(message["executable"]).resolve(strict=True))
-    if len(executables) != 1:
-        raise GateError("Cargo did not identify exactly one recovery test executable")
-    harness = executables[0]
-    directory = harness.parent.parent if harness.parent.name == "deps" else harness.parent
-    return {"harness": harness, "authority": directory / "tunnel-authority", "relay": directory / "tunnel-relay"}
+                and target.get("name") == name
+                and ("test" if test else "bin") in target.get("kind", [])
+                and message.get("profile", {}).get("test") is test
+                and message.get("executable")):
+            paths.append(Path(message["executable"]).resolve(strict=True))
+    if len(paths) != 1 or not paths[0].is_file():
+        raise GateError(f"Cargo did not identify exactly one {name} executable")
+    return paths[0]
+
+
+def build(runner: Runner) -> dict:
+    _, bins = runner.run(["cargo", "build", "--locked", "-p", "tunnel-authority", "-p",
+                          "tunnel-relay", "--bins", "--message-format=json"],
+                         timeout=900, label="build-shipped-binaries")
+    _, tests = runner.run(["cargo", "test", "--locked", "-p", "tunnel-test-harness", "--test",
+                           "m6_online_authority", "--no-run", "--message-format=json"],
+                          timeout=900, label="build-recovery-harness")
+    return {"harness": cargo_binary(tests, "m6_online_authority", test=True),
+            "authority": cargo_binary(bins, "tunnel-authority", test=False),
+            "relay": cargo_binary(bins, "tunnel-relay", test=False)}
 
 
 def free_port() -> int:

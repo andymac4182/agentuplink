@@ -37,14 +37,25 @@ const FILE_MODE_MASK: u32 = 0o777;
 /// The operator-provisioned Redis TLS file represented by an error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RedisTlsMaterialKind {
+    Endpoint,
     RootCa,
     ClientCertificate,
     ClientPrivateKey,
 }
 
+impl RedisTlsMaterialKind {
+    const fn byte_limit(self) -> usize {
+        match self {
+            Self::Endpoint => 2_048 + 2, // URL plus an optional CRLF
+            _ => MAX_REDIS_TLS_MATERIAL_BYTES,
+        }
+    }
+}
+
 impl fmt::Display for RedisTlsMaterialKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
+            Self::Endpoint => "Redis endpoint",
             Self::RootCa => "Redis root CA",
             Self::ClientCertificate => "Redis client certificate",
             Self::ClientPrivateKey => "Redis client private key",
@@ -146,7 +157,7 @@ impl fmt::Display for RedisConnectionError {
             Self::FileTooLarge(kind) => write!(
                 formatter,
                 "{kind} file exceeds the {}-byte bound; stage=tls_setup",
-                MAX_REDIS_TLS_MATERIAL_BYTES,
+                kind.byte_limit(),
             ),
             Self::EmptyFile(kind) => write!(formatter, "{kind} file is empty; stage=tls_setup"),
             Self::SymlinkRejected(kind) => {
@@ -497,7 +508,8 @@ pub(crate) fn read_material(
     if !path_metadata.is_file() {
         return Err(RedisConnectionError::NotRegularFile(kind));
     }
-    if path_metadata.len() > (MAX_REDIS_TLS_MATERIAL_BYTES as u64) {
+    let limit = kind.byte_limit();
+    if path_metadata.len() > limit as u64 {
         return Err(RedisConnectionError::FileTooLarge(kind));
     }
 
@@ -513,12 +525,12 @@ pub(crate) fn read_material(
         return Err(RedisConnectionError::InsecurePermissions(kind));
     }
 
-    let mut bytes = Vec::with_capacity(MAX_REDIS_TLS_MATERIAL_BYTES.min(4096));
-    let mut bounded = file.take((MAX_REDIS_TLS_MATERIAL_BYTES + 1) as u64);
+    let mut bytes = Vec::with_capacity(limit.min(4096));
+    let mut bounded = file.take((limit + 1) as u64);
     bounded
         .read_to_end(&mut bytes)
         .map_err(|_| RedisConnectionError::FileIo(kind))?;
-    if bytes.len() > MAX_REDIS_TLS_MATERIAL_BYTES {
+    if bytes.len() > limit {
         return Err(RedisConnectionError::FileTooLarge(kind));
     }
     if bytes.is_empty() {

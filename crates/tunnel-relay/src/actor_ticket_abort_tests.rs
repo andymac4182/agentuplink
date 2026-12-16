@@ -7,7 +7,7 @@
 //! runs.  An unpublished attempt is therefore retired by the owner alone:
 //! no ROTATE_ABORT (a connector ends the session over one for an attempt it
 //! was never sent; `an_abort_for_an_attempt_never_prepared_is_a_protocol_error`
-//! in tunnel-client), no wait for ROTATE_ABORTED, and the ticket that
+//! in tunnel-exit-node), no wait for ROTATE_ABORTED, and the ticket that
 //! returns late is ignored.  These drive the real handlers on a session
 //! whose issue is in flight and deliver the result as the actor loop would.
 

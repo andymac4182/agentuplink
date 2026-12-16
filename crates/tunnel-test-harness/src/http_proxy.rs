@@ -31,7 +31,7 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{Catalog, GrantSpec, PermissionSet, ServiceSpec};
-use tunnel_client::{
+use tunnel_exit_node::{
     ConnectConfig, ConnectOptions, ConnectionHandle, CredentialConfig, HttpProxyConfig,
     LimitsConfig, LocalExport, LocalExportKind,
 };
@@ -52,6 +52,9 @@ const REQUEST_BODY: &[u8] = b"http-proxy-request-body-8c3f2d91";
 const RESPONSE_A: &[u8] = b"http-proxy-backend-a-response-1e5a7c20";
 const RESPONSE_B: &[u8] = b"http-proxy-backend-b-response-4f8b2a76";
 const REDIRECT_BODY: &[u8] = b"http-proxy-redirect-response-63de9b10";
+const WORKLOAD_AUTHORIZATION_HEADER: &str = "x-authorization";
+const WORKLOAD_AUTHORIZATION: &str = "Bearer synthetic-http-proxy-workload-token68";
+const ENVOY_HOST: &str = "api.envoy.synthetic";
 
 /// Run the HTTP-only proxy acceptance gate.
 pub async fn verify() -> Result<()> {
@@ -151,9 +154,17 @@ async fn run_scenario(harness: &RunningHarness) -> Result<()> {
             harness,
             &harness.topology.devices_a[0],
             &[
-                (services.a, upstream_a),
-                (services.b, upstream_b),
-                (services.group_service_id, upstream_a),
+                // Service A has the device-side flag but not the catalog
+                // capability, so it remains a plain service on the wire.
+                (services.a, upstream_a, None, true),
+                (services.b, upstream_b, None, false),
+                (services.group_service_id, upstream_a, None, false),
+                (
+                    services.forward,
+                    upstream_a,
+                    Some(ENVOY_HOST.to_owned()),
+                    true,
+                ),
             ],
             edge_addr,
         )
@@ -162,7 +173,10 @@ async fn run_scenario(harness: &RunningHarness) -> Result<()> {
         let client_b = connect_device(
             harness,
             &harness.topology.devices_a[1],
-            &[(services.c, upstream_b), (services.group_service_id, upstream_b)],
+            &[
+                (services.c, upstream_b, None, false),
+                (services.group_service_id, upstream_b, None, false),
+            ],
             edge_addr,
         )
         .await?;
@@ -205,6 +219,7 @@ struct ProxyServices {
     a: Uuid,
     b: Uuid,
     c: Uuid,
+    forward: Uuid,
     group_id: Uuid,
     group_service_id: Uuid,
 }
@@ -217,20 +232,29 @@ async fn seed_proxy_services(harness: &RunningHarness) -> Result<ProxyServices> 
         HarnessError::InvalidInput("HTTP proxy fixture needs two tenant-A devices".to_owned())
     })?;
     let catalog = harness.production_catalog()?;
-    let mut ids = [Uuid::nil(); 3];
-    let service_devices = [&devices[0], &devices[0], &devices[1]];
+    let mut ids = [Uuid::nil(); 4];
+    let service_devices = [&devices[0], &devices[0], &devices[1], &devices[0]];
     for (index, device) in service_devices.iter().enumerate() {
         let service_id = Uuid::new_v4();
+        let capabilities = if index >= 2 {
+            serde_json::json!({
+                "operations": ["http:invoke"],
+                "http_forward_profile": PROXY_PROFILE,
+                "forward_authorization": true,
+            })
+        } else {
+            serde_json::json!({
+                "operations": ["http:invoke"],
+                "http_forward_profile": PROXY_PROFILE,
+            })
+        };
         let service = ServiceSpec {
             tenant_id: device.tenant_id,
             device_id: device.id,
             service_id,
             service_type: "http-forward".to_owned(),
             display_name: format!("Synthetic HTTP proxy {}", index + 1),
-            capabilities: serde_json::json!({
-                "operations": ["http:invoke"],
-                "http_forward_profile": PROXY_PROFILE,
-            }),
+            capabilities,
             version: 1,
             active: true,
         };
@@ -268,7 +292,7 @@ async fn seed_proxy_services(harness: &RunningHarness) -> Result<ProxyServices> 
             capabilities: serde_json::json!({
                 "operations": ["http:invoke"],
                 "http_forward_profile": PROXY_PROFILE,
-                "client_group_id": group_id.to_string(),
+                "exit_node_group_id": group_id.to_string(),
             }),
             version: 1,
             active: true,
@@ -296,6 +320,7 @@ async fn seed_proxy_services(harness: &RunningHarness) -> Result<ProxyServices> 
         a: ids[0],
         b: ids[1],
         c: ids[2],
+        forward: ids[3],
         group_id,
         group_service_id,
     })
@@ -348,6 +373,146 @@ async fn exercise_proxy(
         .next()
         .await?;
     assert_observed(&observed_a, "proxy-a", "POST", REQUEST_TARGET, REQUEST_BODY)?;
+
+    // Workload credential forwarding is a dual opt-in. The catalog capability
+    // and this device's export both have to enable it. The backend sees only
+    // the translated sensitive Authorization field and the configured Envoy
+    // authority; selectors and the relay bearer never cross the device.
+    let forwarded = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest {
+            extra_headers: &[(WORKLOAD_AUTHORIZATION_HEADER, WORKLOAD_AUTHORIZATION)],
+            ..ProxyRequest::get(devices[0].id, services.forward, REQUEST_TARGET)
+        },
+    )
+    .await?;
+    require_status(
+        &forwarded,
+        StatusCode::OK,
+        "opt-in workload authorization response",
+    )?;
+    require_safe_response_headers(&forwarded, "opt-in workload authorization response")?;
+    if forwarded.body.as_slice() != RESPONSE_A {
+        return Err(HarnessError::Http(
+            "opt-in workload authorization response body was not fixed-upstream content".to_owned(),
+        ));
+    }
+    let observed_forwarded = resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("backend A disappeared".to_owned()))?
+        .next()
+        .await?;
+    assert_workload_observed(&observed_forwarded, "proxy-a", "GET", REQUEST_TARGET, &[])?;
+
+    // The same opted-in service remains usable without the optional workload
+    // field, while its fixed virtual Host is still independent of loopback
+    // dialing.
+    let absent = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::get(devices[0].id, services.forward, REQUEST_TARGET),
+    )
+    .await?;
+    require_status(
+        &absent,
+        StatusCode::OK,
+        "absent workload authorization response",
+    )?;
+    require_safe_response_headers(&absent, "absent workload authorization response")?;
+    let observed_absent = resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("backend A disappeared".to_owned()))?
+        .next()
+        .await?;
+    assert_observed(&observed_absent, "proxy-a", "GET", REQUEST_TARGET, &[])?;
+    assert_envoy_host(&observed_absent)?;
+
+    // A workload credential on a plain service, malformed input, and a
+    // duplicate singleton are rejected before the configured backend sees a
+    // request. Error paths intentionally keep the token out of diagnostics.
+    let disabled = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest {
+            extra_headers: &[(WORKLOAD_AUTHORIZATION_HEADER, WORKLOAD_AUTHORIZATION)],
+            ..ProxyRequest::get(devices[0].id, services.a, REQUEST_TARGET)
+        },
+    )
+    .await?;
+    require_not_success(&disabled, "disabled workload authorization")?;
+    require_backend_quiet(
+        resources
+            .backend_a
+            .as_mut()
+            .ok_or_else(|| HarnessError::Process("backend A disappeared".to_owned()))?,
+        "disabled workload authorization",
+    )?;
+
+    let device_disabled = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest {
+            extra_headers: &[(WORKLOAD_AUTHORIZATION_HEADER, WORKLOAD_AUTHORIZATION)],
+            ..ProxyRequest::get(devices[1].id, services.c, REQUEST_TARGET)
+        },
+    )
+    .await?;
+    require_not_success(&device_disabled, "device-disabled workload authorization")?;
+    require_backend_quiet(
+        resources
+            .backend_b
+            .as_mut()
+            .ok_or_else(|| HarnessError::Process("backend B disappeared".to_owned()))?,
+        "device-disabled workload authorization",
+    )?;
+
+    let malformed = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest {
+            extra_headers: &[(WORKLOAD_AUTHORIZATION_HEADER, "Bearer malformed token")],
+            ..ProxyRequest::get(devices[0].id, services.forward, REQUEST_TARGET)
+        },
+    )
+    .await?;
+    require_not_success(&malformed, "malformed workload authorization")?;
+    require_backend_quiet(
+        resources
+            .backend_a
+            .as_mut()
+            .ok_or_else(|| HarnessError::Process("backend A disappeared".to_owned()))?,
+        "malformed workload authorization",
+    )?;
+
+    let duplicate = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest {
+            extra_headers: &[
+                (WORKLOAD_AUTHORIZATION_HEADER, WORKLOAD_AUTHORIZATION),
+                (WORKLOAD_AUTHORIZATION_HEADER, WORKLOAD_AUTHORIZATION),
+            ],
+            ..ProxyRequest::get(devices[0].id, services.forward, REQUEST_TARGET)
+        },
+    )
+    .await?;
+    require_not_success(&duplicate, "duplicate workload authorization")?;
+    require_backend_quiet(
+        resources
+            .backend_a
+            .as_mut()
+            .ok_or_else(|| HarnessError::Process("backend A disappeared".to_owned()))?,
+        "duplicate workload authorization",
+    )?;
 
     let response_b = request_once(
         harness,
@@ -675,7 +840,7 @@ async fn exercise_group_proxy(
         consumer_addr,
         &authorized.name,
         ProxyRequest {
-            extra_headers: &[("x-client-id", device_header.as_str())],
+            extra_headers: &[("x-exit-node-id", device_header.as_str())],
             ..ProxyRequest::group_get(services.group_id, services.group_service_id, REQUEST_TARGET)
         },
     )
@@ -686,7 +851,7 @@ async fn exercise_group_proxy(
         consumer_addr,
         &authorized.name,
         ProxyRequest {
-            extra_headers: &[("x-client-group-id", group_header.as_str())],
+            extra_headers: &[("x-exit-node-group-id", group_header.as_str())],
             ..ProxyRequest::get(devices[0].id, services.group_service_id, REQUEST_TARGET)
         },
     )
@@ -827,11 +992,50 @@ fn assert_observed(
         || observed.method != method
         || observed.target != target
         || observed.body != body
+        || observed.authorization != AuthorizationObservation::Missing
         || observed.forbidden_headers
     {
         return Err(HarnessError::Http(format!(
             "backend observation mismatch for {backend}: shape_or_policy_mismatch"
         )));
+    }
+    Ok(())
+}
+
+fn assert_workload_observed(
+    observed: &ObservedRequest,
+    backend: &str,
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> Result<()> {
+    if observed.backend != backend
+        || observed.method != method
+        || observed.target != target
+        || observed.body != body
+        || observed.authorization != AuthorizationObservation::Workload
+        || observed.host.as_deref() != Some(ENVOY_HOST)
+        || observed.forbidden_headers
+    {
+        return Err(HarnessError::Http(
+            "backend did not receive the opted-in workload authorization and Host".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn assert_envoy_host(observed: &ObservedRequest) -> Result<()> {
+    if observed.host.as_deref() != Some(ENVOY_HOST) {
+        return Err(HarnessError::Http(
+            "backend did not receive the configured Envoy Host".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn require_backend_quiet(backend: &mut Backend, context: &str) -> Result<()> {
+    if backend.has_pending() {
+        return Err(HarnessError::Http(format!("{context} reached the backend")));
     }
     Ok(())
 }
@@ -954,7 +1158,7 @@ async fn request_with_auth(
     match selector {
         ProxySelector::Device(device_id) => {
             headers.insert(
-                tunnel_http_forward::proxy::CLIENT_ID,
+                tunnel_http_forward::proxy::EXIT_NODE_ID,
                 device_id.to_string().parse().map_err(|error| {
                     HarnessError::Http(format!("consumer client header: {error}"))
                 })?,
@@ -962,7 +1166,7 @@ async fn request_with_auth(
         }
         ProxySelector::Group(group_id) => {
             headers.insert(
-                "x-client-group-id",
+                "x-exit-node-group-id",
                 group_id.to_string().parse().map_err(|error| {
                     HarnessError::Http(format!("consumer group header: {error}"))
                 })?,
@@ -979,7 +1183,7 @@ async fn request_with_auth(
         );
     }
     for (name, value) in extra_headers {
-        headers.insert(
+        headers.append(
             http::header::HeaderName::from_bytes(name.as_bytes())
                 .map_err(|error| HarnessError::Http(format!("consumer header name: {error}")))?,
             http::HeaderValue::from_str(value)
@@ -1024,12 +1228,13 @@ async fn connect_consumer(
     roots
         .add(CertificateDer::from(ca_der.to_vec()))
         .map_err(|error| HarnessError::Http(format!("consumer CA: {error}")))?;
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|error| HarnessError::Http(format!("consumer TLS versions: {error}")))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|error| HarnessError::Http(format!("consumer TLS versions: {error}")))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let tcp = TcpStream::connect(address)
         .await
         .map_err(HarnessError::Io)?;
@@ -1051,7 +1256,7 @@ async fn connect_consumer(
 async fn connect_device(
     harness: &RunningHarness,
     device: &crate::DeviceFixture,
-    services: &[(Uuid, SocketAddr)],
+    services: &[(Uuid, SocketAddr, Option<String>, bool)],
     edge_addr: SocketAddr,
 ) -> Result<ConnectedDevice> {
     let directory = tempfile::tempdir().map_err(HarnessError::Io)?;
@@ -1065,7 +1270,7 @@ async fn connect_device(
         crate::c11_capture::record_sentinel("filesystem_path", path.to_string_lossy().as_bytes())?;
     }
     let mut exports = std::collections::BTreeMap::new();
-    for (service_id, upstream) in services {
+    for (service_id, upstream, host_header, forward_authorization) in services {
         exports.insert(
             service_id.to_string(),
             LocalExport {
@@ -1077,6 +1282,9 @@ async fn connect_device(
                 fs: None,
                 proxy: Some(HttpProxyConfig {
                     upstream: format!("http://{upstream}"),
+                    upstreams: vec![],
+                    host_header: host_header.clone(),
+                    forward_authorization: *forward_authorization,
                 }),
             },
         );
@@ -1103,7 +1311,7 @@ async fn connect_device(
     })?;
     let mut handle = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect(ConnectOptions::new(config)),
+        tunnel_exit_node::connect(ConnectOptions::new(config)),
     )
     .await
     .map_err(|_| HarnessError::Timeout("HTTP proxy device startup timed out".to_owned()))?
@@ -1189,7 +1397,16 @@ struct ObservedRequest {
     method: String,
     target: String,
     body: Vec<u8>,
+    authorization: AuthorizationObservation,
+    host: Option<String>,
     forbidden_headers: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AuthorizationObservation {
+    Missing,
+    Workload,
+    Other,
 }
 
 struct Backend {
@@ -1316,15 +1533,33 @@ async fn serve_backend_connection(
                 .map(|path| path.as_str().to_owned())
                 .unwrap_or_else(|| "/".to_owned());
             let method = parts.method.to_string();
+            let mut authorization_values = parts.headers.get_all(header::AUTHORIZATION).iter();
+            let authorization = match authorization_values.next() {
+                None => AuthorizationObservation::Missing,
+                Some(value)
+                    if authorization_values.next().is_none()
+                        && value.to_str().ok() == Some(WORKLOAD_AUTHORIZATION) =>
+                {
+                    AuthorizationObservation::Workload
+                }
+                Some(_) => AuthorizationObservation::Other,
+            };
+            let host = parts
+                .headers
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
             let forbidden_names: HashSet<&str> = [
-                "authorization",
-                "x-client-id",
-                "x-client-group-id",
+                "x-authorization",
+                "x-exit-node-id",
+                "x-exit-node-group-id",
                 "x-service-id",
                 "x-destination-host",
                 "x-destination-scheme",
                 "x-agent-tunnel-owner",
                 "x-agent-tunnel-principal-binding",
+                "cookie",
+                "proxy-authorization",
             ]
             .into_iter()
             .collect();
@@ -1347,6 +1582,8 @@ async fn serve_backend_connection(
                     method,
                     target: target.clone(),
                     body,
+                    authorization,
+                    host,
                     forbidden_headers,
                 })
                 .await;

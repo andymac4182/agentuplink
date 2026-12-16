@@ -11,6 +11,22 @@ GATE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GATE)
 
 
+class ArtifactTests(unittest.TestCase):
+    def test_uses_cargo_paths_instead_of_a_hard_coded_profile_layout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, kind in (("m6_online_authority", "test"), ("tunnel-relay", "bin")):
+                path = root / ("build/fixture/1234567890abcdef/out" if kind == "test" else "bin") / name
+                path.parent.mkdir(parents=True)
+                path.touch()
+                record = json.dumps({"reason": "compiler-artifact", "target": {"name": name, "kind": [kind]},
+                                     "profile": {"test": kind == "test"}, "executable": str(path)}).encode()
+                self.assertEqual(GATE.cargo_binary(record, name, test=kind == "test"), path.resolve())
+                for invalid in [b"", record + b"\n" + record, record.replace(b'"compiler-artifact"', b'"other"')]:
+                    with self.assertRaises(GATE.GateError):
+                        GATE.cargo_binary(invalid, name, test=kind == "test")
+
+
 class OwnershipTests(unittest.TestCase):
     def setUp(self):
         self.owner = "a" * 32

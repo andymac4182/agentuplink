@@ -19,8 +19,8 @@ use chrono::Utc;
 use std::{net::SocketAddr, path::Path, time::Duration};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
-use tunnel_client::{ConnectOptions, ConnectionHandle, ConnectionTransport};
 use tunnel_core::RotationConfig;
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle, ConnectionTransport};
 use uuid::Uuid;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -229,10 +229,10 @@ async fn connect_device(
     })?;
     let mut handle = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect(ConnectOptions {
+        tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: CancellationToken::new(),
-            profile: tunnel_client::TransportProfile::M2,
+            profile: tunnel_exit_node::TransportProfile::M2,
         }),
     )
     .await

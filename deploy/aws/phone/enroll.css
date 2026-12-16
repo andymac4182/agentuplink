@@ -114,6 +114,19 @@ code, pre { font-family: var(--font-mono); }
 .eyebrow { margin-bottom: 13px; letter-spacing: .055em; color: var(--accent-text); }
 h1 { font-size: clamp(32px, 5.1vw, 59px); }
 .lede { max-width: 40ch; margin: 16px 0 24px; color: var(--text-muted); font-size: 19px; }
+.roles { margin-top: 22px; }
+.roles h2 { margin-bottom: 10px; font-size: 18px; }
+.role-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.role-grid article { min-width: 0; padding: 11px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-raised); }
+.role-kicker { display: block; margin-bottom: 4px; color: var(--accent-text); font: 600 11px/1.4 var(--font-mono); letter-spacing: .04em; text-transform: uppercase; }
+.role-grid p { color: var(--text-muted); font-size: 12px; }
+.setup-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; margin-top: 14px; }
+.setup-option { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-raised); }
+.setup-option h3 { margin: 2px 0 8px; font-size: 16px; }
+.setup-option p { margin: 7px 0; }
+.setup-option ol { margin: 8px 0 0; padding-left: 19px; color: var(--text-muted); font-size: 13px; }
+.setup-option li + li { margin-top: 6px; }
+.setup-safety { margin-top: 13px; padding: 10px 11px; border-left: 3px solid var(--success); background: var(--success-soft); color: var(--text-muted); font-size: 13px; }
 .journey { margin-top: 24px; }
 .journey h2 { margin-bottom: 11px; font-size: 18px; }
 .prerequisites summary { cursor: pointer; color: var(--accent-text); font-weight: 650; }
@@ -207,6 +220,12 @@ legend { margin-bottom: 8px; padding: 0; color: var(--text-faint); font: 600 12p
 .command-block { display: grid; gap: 8px; margin-top: 11px; }
 .command-output { display: block; padding: 10px; overflow-wrap: anywhere; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-raised); color: var(--text); font-size: 11px; line-height: 1.5; }
 .command-block .button { justify-self: start; }
+.command-inspect { justify-self: start; font-size: 13px; }
+.guest-options { margin-top: 13px; border-top: 1px solid var(--line); }
+.guest-options summary { padding-top: 11px; color: var(--link); font-size: 13px; font-weight: 650; cursor: pointer; }
+.guest-options .command-block { margin-top: 9px; }
+.compatibility-note { margin-top: 11px; color: var(--text-muted); font-size: 13px; }
+.script-link { margin-top: 10px; font-size: 13px; }
 .config-preview { margin-top: 13px; border-top: 1px solid var(--line); }
 .config-preview summary { padding: 11px 0 3px; color: var(--link); font-size: 13px; font-weight: 650; cursor: pointer; }
 .config-output {
@@ -285,6 +304,8 @@ legend { margin-bottom: 8px; padding: 0; color: var(--text-faint); font: 600 12p
   .workspace { padding: 17px; }
   .lede { font-size: 16px; margin: 10px 0 0; }
   .eyebrow { margin-bottom: 8px; }
+  .role-grid { grid-template-columns: 1fr; }
+  .setup-options { grid-template-columns: 1fr; }
   #computer-setup { margin-top: 12px; }
 }
 
@@ -305,4 +326,180 @@ legend { margin-bottom: 8px; padding: 0; color: var(--text-faint); font: 600 12p
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
+}
+
+/* Visual system shared with the interactive demo: warm paper, deep ink,
+   teal routing, and copper actions. */
+:root {
+  --bg: #fbf8f2;
+  --bg-raised: #fffdf8;
+  --bg-sunken: #f1ece3;
+  --text: #0b1c30;
+  --text-muted: #4d5863;
+  --text-faint: #69747c;
+  --line: #bfd0ca;
+  --line-strong: #52706e;
+  --accent: #b44810;
+  --accent-text: #006a68;
+  --accent-soft: #fff0e4;
+  --link: #006a68;
+  --focus: #b44810;
+  --success: #007f71;
+  --success-soft: #e4f4ee;
+  --warning: #945600;
+  --warning-soft: #fff1d2;
+  --button-bg: #b44810;
+  --button-text: #fffdf8;
+  --button-hover: #923b0b;
+  --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --radius: 18px;
+  --shadow: 0 18px 42px rgb(11 28 48 / .08);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #101a22;
+    --bg-raised: #172631;
+    --bg-sunken: #1e3039;
+    --text: #f2f5f1;
+    --text-muted: #b9c8ca;
+    --text-faint: #98acae;
+    --line: #38535a;
+    --line-strong: #70918e;
+    --accent: #e06c2a;
+    --accent-text: #66d3c6;
+    --accent-soft: #3c2821;
+    --link: #72d9ce;
+    --focus: #f08a4e;
+    --success: #72d9bd;
+    --success-soft: #1d3d38;
+    --warning: #f0c56b;
+    --warning-soft: #443721;
+    --button-bg: #e06c2a;
+    --button-text: #101a22;
+    --button-hover: #f08a4e;
+    --shadow: 0 18px 42px rgb(0 0 0 / .24);
+  }
+}
+
+html { min-width: 320px; }
+body {
+  min-height: 100vh;
+  background:
+    radial-gradient(circle at 8% 4%, rgb(0 106 104 / .06), transparent 28rem),
+    radial-gradient(circle at 92% 96%, rgb(180 72 16 / .06), transparent 30rem),
+    var(--bg);
+  color: var(--text);
+}
+h1, h2, h3, h4 { font-weight: 760; line-height: 1.06; letter-spacing: -.04em; text-wrap: balance; }
+.page-shell { width: min(1160px, calc(100% - 2 * var(--gutter))); }
+.topbar { min-height: 83px; border-bottom-color: var(--line); }
+.brand { gap: 10px; font-size: 23px; font-weight: 780; letter-spacing: -.04em; }
+.brand-mark { width: 36px; height: 36px; background: transparent; color: var(--accent); }
+.brand-mark svg { width: 35px; height: 35px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 3.5; }
+.topbar-meta { gap: 18px; }
+.content-grid { grid-template-columns: minmax(0, 1fr) minmax(360px, .88fr); gap: 32px; padding-block: clamp(38px, 6vw, 82px) 46px; }
+.intro, .workspace {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 26px;
+  background: linear-gradient(145deg, rgb(255 253 248 / .96), var(--bg-raised));
+  box-shadow: var(--shadow);
+}
+.intro { padding: clamp(27px, 4.5vw, 48px); }
+.workspace { padding: clamp(23px, 3.5vw, 34px); border-top-width: 1px; }
+.eyebrow { margin-bottom: 15px; color: var(--accent-text); letter-spacing: .12em; }
+h1 { max-width: 12ch; font-size: clamp(39px, 6.2vw, 68px); }
+.lede { max-width: 42ch; margin: 18px 0 27px; font-size: clamp(18px, 2.3vw, 23px); line-height: 1.35; }
+.roles { margin-top: 28px; }
+.roles h2, .journey h2 { margin-bottom: 13px; font-size: 21px; }
+.role-grid { gap: 11px; }
+.role-grid article, .setup-option {
+  padding: 15px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--bg-raised);
+}
+.role-kicker { color: var(--accent-text); font-weight: 700; letter-spacing: .08em; }
+.role-grid p { line-height: 1.45; }
+.prerequisites { padding: 16px; border-color: var(--line); border-radius: 15px; background: var(--bg-sunken); }
+.prerequisites summary { color: var(--link); }
+.setup-options { gap: 11px; }
+.setup-option { background: rgb(255 253 248 / .7); }
+.setup-option h3 { margin-top: 4px; }
+.setup-safety { border-radius: 0 11px 11px 0; background: var(--success-soft); }
+.journey { margin-top: 30px; }
+.journey-list { gap: 7px; }
+.journey-list li { padding: 10px 11px; border-radius: 0 11px 11px 0; }
+.journey-list li.is-current { background: var(--accent-soft); }
+.journey-next { border-radius: 0 11px 11px 0; background: var(--bg-sunken); }
+.workspace-heading { margin-bottom: 21px; padding-bottom: 17px; }
+.workspace-heading h2 { font-size: clamp(24px, 3vw, 31px); }
+.session-badge, .count-label { padding: 5px 10px; }
+.panel-copy { line-height: 1.5; }
+label, .field-label { margin-top: 17px; margin-bottom: 7px; font-weight: 760; }
+input[type="password"], input[type="text"], input[type="number"] {
+  min-height: 52px;
+  padding: 10px 13px;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 12px;
+}
+.button {
+  min-height: 52px;
+  border-radius: 13px;
+  font-size: 16px;
+  font-weight: 760;
+  transition: background-color .16s ease, border-color .16s ease, transform .16s ease;
+}
+.button:hover { transform: translateY(-1px); }
+.button-primary { background: var(--button-bg); }
+.button-primary:hover { background: var(--button-hover); }
+.button-secondary { border-color: var(--line-strong); }
+.button-danger { border-color: var(--accent); color: var(--accent-text); }
+.button-small { min-height: 38px; padding: 8px 11px; font-size: 13px; }
+.scope-summary { padding: 14px; border-radius: 14px; background: var(--bg-sunken); }
+.scope-option { padding: 12px 13px; border-radius: 12px; }
+.scope-option:has(input:checked) { border-color: var(--line-strong); background: var(--success-soft); }
+.invite-notice { border-left-width: 4px; border-radius: 0 14px 14px 0; background: var(--bg-sunken); }
+.command-output, .config-output, .test-result-body { border-radius: 11px; background: var(--bg-sunken); }
+.client-card { padding: 17px; border-radius: 15px; background: var(--bg-raised); }
+.client-card.is-warning { border-color: var(--warning); }
+.phase-badge { padding: 5px 8px; }
+.confirm-panel { border-radius: 13px; background: var(--bg-sunken); }
+.test-result { padding-top: 16px; }
+.admin-footer { margin-top: 28px; padding-top: 18px; }
+.footer { padding: 18px 0 30px; }
+
+@media (prefers-color-scheme: dark) {
+  .intro, .workspace { background: linear-gradient(145deg, rgb(23 38 49 / .98), var(--bg-raised)); }
+  .setup-option { background: rgb(23 38 49 / .7); }
+}
+
+@media (max-width: 900px) {
+  .content-grid { grid-template-columns: minmax(0, 1fr); gap: 21px; padding-block: 30px 38px; }
+  .intro { padding: 29px; }
+  h1 { max-width: 14ch; }
+}
+
+@media (max-width: 620px) {
+  .topbar { min-height: 68px; padding-block: 9px; }
+  .topbar-meta { gap: 10px; }
+  .brand { font-size: 21px; }
+  .intro, .workspace { border-radius: 21px; }
+  .intro { padding: 24px 21px; }
+  .workspace { padding: 22px 19px; }
+  .lede { margin-top: 14px; font-size: 18px; }
+  .workspace-heading { margin-bottom: 17px; padding-bottom: 14px; }
+  .role-grid, .setup-options { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 430px) {
+  :root { --gutter: 12px; }
+  .topbar { align-items: flex-start; flex-wrap: wrap; }
+  .topbar-meta { width: 100%; justify-content: space-between; }
+  .guide-link, .admin-label { font-size: 12px; }
+  h1 { font-size: clamp(38px, 12vw, 52px); }
+  .scope-summary { grid-template-columns: 1fr; }
+  .admin-footer { align-items: stretch; flex-direction: column; }
+  .admin-footer .button { width: 100%; }
 }

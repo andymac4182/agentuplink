@@ -1,5 +1,5 @@
 export interface ClientOptions {
-  /** The client profile in the TOML `tunnel-client` reads. Its `[credentials]` paths are not read. */
+  /** The client profile in the TOML `tunnel-exit-node` reads. Its `[credentials]` paths are not read. */
   profileToml: string
   /** Device certificate chain, PEM. */
   certificatePem: string
@@ -34,7 +34,7 @@ export type ClientEvent =
 
 /**
  * The cause codes a rejection of `wait()` or a throw of `startClient` carries
- * as `code`: the vocabulary of the `tunnel-client` executable's exit causes.
+ * as `code`: the vocabulary of the `tunnel-exit-node` executable's exit causes.
  * The list names the ones an embedded client can meet; treat any other
  * string as terminal too.
  */

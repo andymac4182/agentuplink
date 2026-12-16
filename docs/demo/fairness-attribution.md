@@ -28,8 +28,8 @@ fairness phase:
 ## Local
 
 ```sh
-cargo build --release --locked -p tunnel-relay -p tunnel-client -p tunnel-deadman -p tunnel-mcp-fixture
-mkdir -p /tmp/fair-bins && cp target/release/tunnel-relay target/release/tunnel-client \
+cargo build --release --locked -p tunnel-relay -p tunnel-exit-node -p tunnel-deadman -p tunnel-mcp-fixture
+mkdir -p /tmp/fair-bins && cp target/release/tunnel-relay target/release/tunnel-exit-node \
   target/release/tunnel-deadman target/release/tunnel-mcp-fixture /tmp/fair-bins/
 
 # M6-C183: B timed on the driver loop and from its own process, same flood.

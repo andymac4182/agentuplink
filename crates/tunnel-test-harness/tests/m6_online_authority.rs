@@ -26,13 +26,13 @@ use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
 use tunnel_catalog::{Catalog, OwnerToken, RedisCatalog};
-use tunnel_client::{
-    ConnectConfig, ConnectOptions, ConnectionHandle, CredentialConfig, LimitsConfig, LocalExport,
-    LocalExportKind, SessionInfo, connect,
-};
 use tunnel_cluster::membership::{
     MembershipPolicy, MembershipVerifier, MembershipVersionState, PrivateEndpointPolicy,
     SignedMembershipCheckpoint, TrustedPublisherKey,
+};
+use tunnel_exit_node::{
+    ConnectConfig, ConnectOptions, ConnectionHandle, CredentialConfig, LimitsConfig, LocalExport,
+    LocalExportKind, SessionInfo, connect,
 };
 use tunnel_relay::membership_runtime::{
     CheckpointAuthority, CheckpointAuthorityError, CheckpointRequest, HttpsCheckpointAuthority,
@@ -56,7 +56,7 @@ mod publication_observer;
 mod recovery;
 use authority_fault_proxy::FaultProxy;
 use common::{
-    FixtureFiles, ProcessConfigFixture, RedisTlsProxy, free_tcp_addr, jwks_json,
+    FixtureFiles, ProcessConfigFixture, RedisTlsProxy, built_binary_path, free_tcp_addr, jwks_json,
     parse_plaintext_upstream, relay_binary_path, toml_path, toml_string, wait_for_exit,
     wait_for_ready,
 };
@@ -83,18 +83,8 @@ fn authority_binary() -> GateResult<PathBuf> {
             Err("TUNNEL_AUTHORITY_BIN is not a file")
         };
     }
-    let executable = env::current_exe().map_err(|_| "test executable path")?;
-    let directory = executable.parent().ok_or("test executable directory")?;
-    [
-        directory.join("tunnel-authority"),
-        directory
-            .parent()
-            .ok_or("test target directory")?
-            .join("tunnel-authority"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
-    .ok_or("build tunnel-authority before running this gate")
+    built_binary_path("tunnel-authority")
+        .map_err(|_| "build tunnel-authority before running this gate")
 }
 
 async fn command(binary: &Path, args: &[String]) -> GateResult {
@@ -971,7 +961,7 @@ impl Fixture {
                 ))
                 .map_err(|_| "canary server root")?;
             let mut tls = ClientConfig::builder_with_provider(
-                rustls::crypto::ring::default_provider().into(),
+                rustls::crypto::aws_lc_rs::default_provider().into(),
             )
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|_| "canary TLS policy")?

@@ -2,7 +2,7 @@
 
 This recipe shows the finite (unary) echo running through a real local relay
 and a real `connect`. The relay is `tunnel-relay serve` and the device is
-`tunnel-client connect`, and every request goes device → relay → consumer.
+`tunnel-exit-node connect`, and every request goes device → relay → consumer.
 It covers the task rows this branch changed:
 
 - the connector's OPEN journal is reclaimed, so one device session serves
@@ -28,7 +28,7 @@ export TEST_REDIS_URL=redis://127.0.0.1:63790/
 export TUNNEL_CATALOG_REDIS_URL=$TEST_REDIS_URL
 export CARGO_TARGET_DIR="$PWD/target"
 cargo build --locked --workspace --bins
-export TUNNEL_CLIENT_BIN="$CARGO_TARGET_DIR/debug/tunnel-client"
+export TUNNEL_EXIT_NODE_BIN="$CARGO_TARGET_DIR/debug/tunnel-exit-node"
 ```
 
 ## 1. More than twice the retention through one session, across rotations
@@ -91,7 +91,7 @@ the session up with `OpenRetentionFull`. This test runs on the real session
 loop, over WebSockets:
 
 ```sh
-cargo test --locked -p tunnel-client --lib -- \
+cargo test --locked -p tunnel-exit-node --lib -- \
   an_owner_that_never_forgets_makes_the_session_give_up_with_a_typed_cause
 ```
 

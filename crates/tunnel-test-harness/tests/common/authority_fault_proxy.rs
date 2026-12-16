@@ -214,7 +214,7 @@ async fn connection(mut client: TcpStream, upstream: SocketAddr, control: Contro
             let slot =
                 control
                     .attempt_slots
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |slots| {
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |slots| {
                         slots.checked_sub(1)
                     });
             if slot.is_err() || control.attempts.try_send(attempt.clone()).is_err() {

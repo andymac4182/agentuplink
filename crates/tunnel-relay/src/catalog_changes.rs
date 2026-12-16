@@ -269,7 +269,9 @@ struct NewService {
     #[serde(default)]
     http_forward_profile: Option<String>,
     #[serde(default)]
-    client_group_id: Option<String>,
+    exit_node_group_id: Option<String>,
+    #[serde(default)]
+    forward_authorization: bool,
     #[serde(default)]
     fs_case_sensitivity: Option<String>,
 }
@@ -604,9 +606,12 @@ impl ServicePlan {
             self.service.service_id,
             self.service.service_type
         );
+        // The boolean opt-in is included only when true; missing and false
+        // remain absent from the catalog and from this dry-run summary.
         for capability in [
             crate::http::forward::HTTP_FORWARD_PROFILE_CAPABILITY,
-            crate::provisioning::CLIENT_GROUP_ID_CAPABILITY,
+            crate::provisioning::EXIT_NODE_GROUP_ID_CAPABILITY,
+            crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY,
             crate::FS_CASE_SENSITIVITY_CAPABILITY,
         ] {
             if let Some(value) = self
@@ -616,6 +621,15 @@ impl ServicePlan {
                 .and_then(serde_json::Value::as_str)
             {
                 summary.push_str(&format!(" {capability}={value}"));
+            } else if capability == crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY
+                && self
+                    .service
+                    .capabilities
+                    .get(capability)
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            {
+                summary.push_str(" forward_authorization=true");
             }
         }
         summary.push_str(&format!(
@@ -644,7 +658,8 @@ pub fn plan_add_service(
         display_name: service.display_name.clone(),
         operations: service.operations.clone(),
         http_forward_profile: service.http_forward_profile,
-        client_group_id: service.client_group_id,
+        exit_node_group_id: service.exit_node_group_id,
+        forward_authorization: service.forward_authorization,
         fs_case_sensitivity: service.fs_case_sensitivity,
     };
     let capabilities = service_capabilities(&section, &operations, served_profiles)?;
@@ -739,7 +754,7 @@ fn served_profiles(config: &ServeConfig) -> &[String] {
 /// Redis-run fence: a change is only written where a relay is serving.
 async fn connect(config: &ServeConfig) -> Result<RedisCatalog, ProvisioningError> {
     Ok(redis_connection::connect(
-        &config.redis_url,
+        &config.redis_endpoint()?,
         &config.redis_namespace,
         &config.deployment_incarnation,
         &tls_material(config),
@@ -1257,7 +1272,7 @@ mod tests {
     }
 
     fn certificate(san: &str) -> String {
-        let key = rcgen::KeyPair::generate().expect("generate key");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("generate key");
         let mut params = rcgen::CertificateParams::default();
         params.subject_alt_names.push(rcgen::SanType::URI(
             san.to_owned().try_into().expect("URI SAN"),
@@ -1270,12 +1285,12 @@ mod tests {
             BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
             KeyUsagePurpose, SanType,
         };
-        let ca_key = KeyPair::generate().expect("ca key");
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("ca key");
         let mut ca_params = CertificateParams::default();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let ca = ca_params.self_signed(&ca_key).expect("ca certificate");
-        let leaf_key = KeyPair::generate().expect("leaf key");
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("leaf key");
         let mut leaf_params = CertificateParams::default();
         leaf_params.subject_alt_names.push(SanType::URI(
             format!("urn:agent-tunnel:device:{device_id}")
@@ -1284,7 +1299,11 @@ mod tests {
         ));
         leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let leaf = leaf_params
-            .signed_by(&leaf_key, &ca, &ca_key)
+            .signed_by(
+                &leaf_key,
+                &rcgen::Issuer::from_ca_cert_der(ca.der(), &ca_key)
+                    .expect("synthetic certificate authority"),
+            )
             .expect("leaf certificate");
         (leaf.pem(), ca.pem())
     }
@@ -1419,13 +1438,27 @@ mod tests {
             .expect_err("untrusted renewal chain");
         assert!(wrong_ca.to_string().contains("certificate"), "{wrong_ca}");
 
-        let oversized = certificate.repeat(64);
+        // Cross the DER limit while staying below the separate PEM file
+        // bound. A fixed repeat count trips the wrong guard for ML-DSA.
+        let der_bytes = tunnel_transport::pem::certs(&mut certificate.as_bytes())
+            .next()
+            .expect("one leaf")
+            .expect("valid PEM")
+            .as_ref()
+            .len();
+        let oversized =
+            certificate.repeat(crate::provisioning::MAX_RENEWAL_CHAIN_DER_BYTES / der_bytes + 1);
+        assert!(oversized.len() <= crate::provisioning::MAX_PROVISIONING_FILE_BYTES as usize);
         let too_large =
             common(oversized.as_bytes(), ca.as_bytes()).expect_err("oversized renewal chain");
         assert!(too_large.to_string().contains("DER"), "{too_large}");
+        let above_pem_cap =
+            vec![b' '; crate::provisioning::MAX_PROVISIONING_FILE_BYTES as usize + 1];
+        let pem_error = common(&above_pem_cap, ca.as_bytes()).expect_err("PEM file too large");
+        assert!(pem_error.to_string().contains("PEM"), "{pem_error}");
 
         let peer = {
-            let key = rcgen::KeyPair::generate().expect("peer key");
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("peer key");
             let mut params = rcgen::CertificateParams::default();
             params.subject_alt_names.push(rcgen::SanType::URI(
                 "urn:agent-tunnel:peer:relay-01"
@@ -1538,22 +1571,70 @@ mod tests {
             "proxy.toml",
             &format!(
                 "{base}type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
-                 http_forward_profile = \"http-proxy-v1\"\nclient_group_id = \"{group}\"\n"
+                 http_forward_profile = \"http-proxy-v1\"\nexit_node_group_id = \"{group}\"\n"
             ),
         );
         let plan =
             plan_add_service(&proxy, &["http-proxy-v1".to_owned()]).expect("proxy group service");
         assert_eq!(
-            plan.service.capabilities[crate::provisioning::CLIENT_GROUP_ID_CAPABILITY],
+            plan.service.capabilities[crate::provisioning::EXIT_NODE_GROUP_ID_CAPABILITY],
             serde_json::Value::String(group.into())
         );
-        assert!(plan.summary().contains(&format!("client_group_id={group}")));
+        assert!(
+            plan.summary()
+                .contains(&format!("exit_node_group_id={group}"))
+        );
+        let forwarding = write(
+            &dir.0,
+            "proxy-forward-authorization.toml",
+            &format!(
+                "{base}type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
+                 http_forward_profile = \"http-proxy-v1\"\nforward_authorization = true\n"
+            ),
+        );
+        let plan = plan_add_service(&forwarding, &["http-proxy-v1".to_owned()])
+            .expect("proxy authorization forwarding opt-in");
+        assert_eq!(
+            plan.service.capabilities[crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY],
+            serde_json::Value::Bool(true)
+        );
+        assert!(plan.summary().contains("forward_authorization=true"));
+        let no_forwarding = write(
+            &dir.0,
+            "proxy-no-forward-authorization.toml",
+            &format!(
+                "{base}type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
+                 http_forward_profile = \"http-proxy-v1\"\n"
+            ),
+        );
+        let plan = plan_add_service(&no_forwarding, &["http-proxy-v1".to_owned()])
+            .expect("proxy without authorization forwarding");
+        assert!(
+            plan.service
+                .capabilities
+                .get(crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY)
+                .is_none()
+        );
+        let mcp_forwarding = write(
+            &dir.0,
+            "mcp-forward-authorization.toml",
+            &format!(
+                "{base}type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
+                 http_forward_profile = \"mcp-2025-11-25\"\nforward_authorization = true\n"
+            ),
+        );
+        assert!(
+            plan_add_service(&mcp_forwarding, &["mcp-2025-11-25".to_owned()])
+                .expect_err("authorization forwarding on MCP")
+                .to_string()
+                .contains("applies only")
+        );
         let invalid_profile = write(
             &dir.0,
             "invalid-group-profile.toml",
             &format!(
                 "{base}type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
-                 http_forward_profile = \"mcp-2025-11-25\"\nclient_group_id = \"{group}\"\n"
+                 http_forward_profile = \"mcp-2025-11-25\"\nexit_node_group_id = \"{group}\"\n"
             ),
         );
         assert!(

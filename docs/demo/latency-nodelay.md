@@ -15,8 +15,8 @@ both builds. Use a Linux host or the hosted workflow for the comparison.
 
 ```sh
 # Build the product binaries once per build to compare.
-cargo build --release --locked -p tunnel-relay -p tunnel-client -p tunnel-mcp-fixture
-mkdir -p /tmp/nodelay-bins && cp target/release/tunnel-relay target/release/tunnel-client \
+cargo build --release --locked -p tunnel-relay -p tunnel-exit-node -p tunnel-mcp-fixture
+mkdir -p /tmp/nodelay-bins && cp target/release/tunnel-relay target/release/tunnel-exit-node \
   target/release/tunnel-mcp-fixture /tmp/nodelay-bins/
 
 # Serial echo latency: one worker, 25 s (about 500 -- 10,000 requests).

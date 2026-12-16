@@ -8,8 +8,8 @@
 //! second test, the relay is sent SIGTERM while it **reports** that phase,
 //! and must stop in order:
 //!
-//! * **The phase is pinned, not raced.** A `tunnel-client` built with
-//!   `--features test-hooks` reads `TUNNEL_CLIENT_TEST_HOLD`, a list of
+//! * **The phase is pinned, not raced.** A `tunnel-exit-node` built with
+//!   `--features test-hooks` reads `TUNNEL_EXIT_NODE_TEST_HOLD`, a list of
 //!   inbound rotation message kinds it drops (and `candidate-dial`, which
 //!   withholds the candidate data socket), so both state machines stop
 //!   advancing at a chosen step and stay there until the overlap deadline.
@@ -18,7 +18,7 @@
 //!   hook exists only in that build; the shipped client has no such
 //!   variable.
 //! * **The phase is witnessed before the signal.** The client's phase is
-//!   read through `tunnel-client status --json` -- the supervisor IPC this
+//!   read through `tunnel-exit-node status --json` -- the supervisor IPC this
 //!   row adds -- and the relay's from its private metrics listener's
 //!   `tunnel_relay_sessions_by_rotation_phase`, also added here. The signal
 //!   is sent only once the side being stopped reports the case's phase.
@@ -38,9 +38,9 @@
 //! and each test `m606-shutdown matrix ok`, so a filtered or skipped run
 //! cannot be read as a pass. Ignored in the ordinary workspace run (Redis,
 //! and a client built with the hook); `scripts/m6-shutdown-phases-verify.sh`
-//! builds both and runs it. Deployment helpers are copied from
-//! `m6_reconnect_process.rs`, as that file copies them, so neither gate's
-//! evidence moves with the other.
+//! builds both and runs it. The ML-DSA fixture issuer is shared with the
+//! reconnect and provisioning gates; the remaining deployment helpers stay
+//! local to each gate so neither gate's evidence moves with the other.
 
 #![cfg(unix)]
 
@@ -67,6 +67,10 @@ use serde_json::Value;
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use uuid::Uuid;
+
+#[path = "common/m6_device_certificate.rs"]
+mod m6_device_certificate;
+use m6_device_certificate::{issue_mldsa_device_certificate, write_mldsa_device_ca};
 
 const ISSUER: &str = "https://issuer.m606.invalid/";
 const AUDIENCE: &str = "agent-tunnel";
@@ -138,6 +142,8 @@ fn toml_string(value: &Path) -> String {
     format!("\"{}\"", value.display())
 }
 
+/// Issue the synthetic device authority with AWS-LC ML-DSA-65 material so the
+/// process gate exercises the same certificate algorithm as the device CSR.
 /// Synthetic server PKI for the relay's two listeners and the Redis TLS
 /// endpoint.  One leaf serves all three: the gate is about provisioning, not
 /// about listener identity separation.
@@ -148,7 +154,7 @@ struct ServerPki {
 }
 
 fn server_pki() -> ServerPki {
-    let ca_key = KeyPair::generate().expect("server CA key");
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("server CA key");
     let mut ca_params = CertificateParams::default();
     ca_params
         .distinguished_name
@@ -156,7 +162,7 @@ fn server_pki() -> ServerPki {
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let ca = ca_params.self_signed(&ca_key).expect("server CA");
-    let leaf_key = KeyPair::generate().expect("server leaf key");
+    let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("server leaf key");
     let mut leaf_params =
         CertificateParams::new(vec!["localhost".to_owned()]).expect("server leaf params");
     leaf_params
@@ -167,8 +173,9 @@ fn server_pki() -> ServerPki {
     ));
     leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), &ca_key).expect("server CA issuer");
     let leaf = leaf_params
-        .signed_by(&leaf_key, &ca, &ca_key)
+        .signed_by(&leaf_key, &issuer)
         .expect("server leaf");
     ServerPki {
         ca_pem: ca.pem(),
@@ -284,7 +291,8 @@ impl Drop for NamespaceGuard {
 }
 
 /// The identity issuer stand-in: an RSA key from `openssl genpkey`, published
-/// to the relay as a one-key JWKS.
+/// to the relay as a one-key JWKS. This remains a deliberate classical RS256
+/// compatibility fixture; transport and device certificates use ML-DSA-65.
 fn oidc_issuer(dir: &Path) -> (jsonwebtoken::EncodingKey, PathBuf) {
     let key = dir.join("oidc-key.pem");
     step(
@@ -361,7 +369,7 @@ async fn consumer_post(
             .map_err(|error| error.to_string())?;
     }
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|error| error.to_string())?
@@ -472,8 +480,8 @@ impl Deployment {
     /// private metrics listener this gate reads the relay's phase from.
     async fn provision(label: &str) -> Self {
         let redis_url = env::var("TEST_REDIS_URL").expect("TEST_REDIS_URL (plaintext) is required");
-        let client_bin = PathBuf::from(env::var_os("TUNNEL_CLIENT_BIN").expect(
-            "TUNNEL_CLIENT_BIN must name a tunnel-client built with --features test-hooks",
+        let client_bin = PathBuf::from(env::var_os("TUNNEL_EXIT_NODE_BIN").expect(
+            "TUNNEL_EXIT_NODE_BIN must name a tunnel-exit-node built with --features test-hooks",
         ));
         let relay_bin = env::var_os("TUNNEL_RELAY_BIN")
             .map(PathBuf::from)
@@ -552,7 +560,7 @@ impl Deployment {
         let client_config = work.join("device/client.toml");
         fs::write(&client_config, client_toml).expect("client config");
         step(
-            "device key and CSR (tunnel-client credentials create)",
+            "device key and CSR (tunnel-exit-node credentials create)",
             Command::new(&client_bin)
                 .args(["credentials", "create", "--config"])
                 .arg(&client_config)
@@ -560,44 +568,19 @@ impl Deployment {
         );
         let device_ca_key = work.join("device-ca-key.pem");
         let device_ca = work.join("device-ca.pem");
-        step(
-            "device CA (openssl req -x509)",
-            Command::new("openssl")
-                .args([
-                    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-                ])
-                .args(["-subj", "/CN=M6-06 synthetic device CA", "-keyout"])
-                .arg(&device_ca_key)
-                .arg("-out")
-                .arg(&device_ca)
-                .stderr(Stdio::null()),
-        );
-        let extensions = work.join("device-ext.cnf");
-        fs::write(
-            &extensions,
-            format!(
-                "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n\
-                 subjectAltName=URI:urn:agent-tunnel:device:{device}\n"
-            ),
-        )
-        .expect("extensions");
+        write_mldsa_device_ca(&device_ca, &device_ca_key, "M6-06 synthetic device CA");
         let device_cert = work.join("device/device-cert.pem");
-        step(
-            "issue device certificate (openssl x509 -req)",
-            Command::new("openssl")
-                .args(["x509", "-req", "-in"])
-                .arg(work.join("device/device.csr"))
-                .arg("-CA")
-                .arg(&device_ca)
-                .arg("-CAkey")
-                .arg(&device_ca_key)
-                .args(["-CAcreateserial", "-days", "1", "-extfile"])
-                .arg(&extensions)
-                .arg("-out")
-                .arg(&device_cert),
+        issue_mldsa_device_certificate(
+            &work.join("device/device.csr"),
+            &device_ca,
+            &device_ca_key,
+            &device_cert,
+            device,
+            None,
+            None,
         );
         step(
-            "certificate import (tunnel-client credentials import)",
+            "certificate import (tunnel-exit-node credentials import)",
             Command::new(&client_bin)
                 .args(["credentials", "import", "--config"])
                 .arg(&client_config)
@@ -712,7 +695,7 @@ impl Deployment {
     }
 
     /// Start `connect --json` in its own process group, holding the named
-    /// rotation steps (`TUNNEL_CLIENT_TEST_HOLD`, a `test-hooks` build only).
+    /// rotation steps (`TUNNEL_EXIT_NODE_TEST_HOLD`, a `test-hooks` build only).
     fn connect(&self, hold: &str) -> Client {
         let mut command = Command::new(&self.client_bin);
         command
@@ -724,7 +707,7 @@ impl Deployment {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if !hold.is_empty() {
-            command.env("TUNNEL_CLIENT_TEST_HOLD", hold);
+            command.env("TUNNEL_EXIT_NODE_TEST_HOLD", hold);
         }
         let mut child = command.spawn().expect("spawn connect");
         let (collect_events, events) = Collected::channel();
@@ -769,7 +752,7 @@ impl Deployment {
     }
 
     /// The client's rotation phase, read through its own supervisor IPC:
-    /// `tunnel-client status --json`, the surface this row adds.
+    /// `tunnel-exit-node status --json`, the surface this row adds.
     fn client_phase(&self) -> Option<String> {
         let output = Command::new(&self.client_bin)
             .args(["status", "--config"])
@@ -824,7 +807,7 @@ fn set_rotation(document: &str) -> String {
     set_key(&document, "overlap_seconds", "10")
 }
 
-/// A running `tunnel-client connect --json`: its events and stderr.
+/// A running `tunnel-exit-node connect --json`: its events and stderr.
 struct Client {
     process: Running,
     events: Collected<(Instant, Value)>,
@@ -1188,13 +1171,13 @@ async fn run_matrix(side: Side) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and a test-hooks TUNNEL_CLIENT_BIN; run by scripts/m6-shutdown-phases-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and a test-hooks TUNNEL_EXIT_NODE_BIN; run by scripts/m6-shutdown-phases-verify.sh"]
 async fn m606_sigterm_the_client_in_every_rotation_phase() {
     run_matrix(Side::Client).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and a test-hooks TUNNEL_CLIENT_BIN; run by scripts/m6-shutdown-phases-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and a test-hooks TUNNEL_EXIT_NODE_BIN; run by scripts/m6-shutdown-phases-verify.sh"]
 async fn m606_sigterm_the_relay_in_every_rotation_phase() {
     run_matrix(Side::Relay).await;
 }

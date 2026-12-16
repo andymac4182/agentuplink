@@ -37,7 +37,7 @@ from packaging.version import Version
 
 
 TOOL_VERSION = "26.3"
-EXPECTED_COUNTS = {"npm": 147, "python": 32}
+EXPECTED_COUNTS = {"npm": 171, "python": 39}
 INPUTS = (
     "deny.toml",
     "tests/mcp-sdk-conformance/package.json",
@@ -214,7 +214,13 @@ def npm_record(item, cache):
         for count, member in enumerate(tar, 1):
             total_size += member.size
             require(count <= 100000 and total_size <= MAX_DOWNLOAD * 10, "npm-expanded-archive-too-large")
-            if member.name == "package/package.json":
+            # Most npm archives use package/package.json.  A few official
+            # packages, including @types/node, preserve a generated top-level
+            # directory name.  Keep the same single-file and identity checks,
+            # while accepting only one safe top-level package.json.
+            parts = PurePosixPath(member.name).parts
+            if (len(parts) == 2 and parts[1] == "package.json"
+                    and parts[0] not in {"", ".", "..", "/"} and member.isfile()):
                 entries.append(member)
         require(len(entries) == 1 and entries[0].isfile()
                 and entries[0].size <= MAX_METADATA, "npm-missing-or-duplicate-metadata")

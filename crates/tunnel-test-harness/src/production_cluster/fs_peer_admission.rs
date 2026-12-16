@@ -19,7 +19,7 @@ use std::time::Duration;
 use chrono::Utc;
 use tempfile::TempDir;
 use tokio::time::{Instant, sleep, timeout};
-use tunnel_client::{
+use tunnel_exit_node::{
     ConnectOptions, FsExportSettings, LocalExport, LocalExportKind, http_forward::HttpHandlers,
 };
 use tunnel_fs_ninep::{Message, flags::O_RDONLY};
@@ -239,7 +239,7 @@ fn with_cleanup(primary: HarnessError, cluster: Result<()>, harness: Result<()>)
 }
 
 struct Connector {
-    handle: tunnel_client::ConnectionHandle,
+    handle: tunnel_exit_node::ConnectionHandle,
     _profile: DeviceProfile,
     _profile_dir: TempDir,
 }
@@ -736,7 +736,7 @@ async fn start_connector(
         .map_err(|error| HarnessError::InvalidInput(format!("M4-80 device config: {error}")))?;
     let mut handle = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect_with_http_handlers(
+        tunnel_exit_node::connect_with_http_handlers(
             ConnectOptions::new(profile.config.clone()),
             HttpHandlers::new(),
         ),

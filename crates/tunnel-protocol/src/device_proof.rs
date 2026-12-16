@@ -38,8 +38,8 @@ pub const MAX_DEVICE_PROOF_MESSAGE_BYTES: usize = 28 * 1024;
 pub const MAX_DEVICE_PROOF_CHAIN: usize = 4;
 /// Largest total DER size of a proof's certificate chain.
 pub const MAX_DEVICE_PROOF_CHAIN_BYTES: usize = 16 * 1024;
-/// Largest signature a proof may carry (an RSA-8192 signature is 1024 bytes).
-pub const MAX_DEVICE_PROOF_SIGNATURE_BYTES: usize = 1024;
+/// Largest signature a proof may carry (an ML-DSA-65 signature is 3,309 bytes).
+pub const MAX_DEVICE_PROOF_SIGNATURE_BYTES: usize = 3_309;
 /// Largest relay hostname (the DNS limit).
 pub const MAX_DEVICE_PROOF_HOSTNAME_BYTES: usize = 253;
 /// How long each side waits for the other's half of the exchange.
@@ -406,7 +406,7 @@ fn decode_nonce(value: &str) -> Result<[u8; DEVICE_PROOF_NONCE_BYTES], DevicePro
         return Err(DeviceProofError::Nonce);
     }
     let mut nonce = [0_u8; DEVICE_PROOF_NONCE_BYTES];
-    for (slot, pair) in nonce.iter_mut().zip(bytes.chunks_exact(2)) {
+    for (slot, pair) in nonce.iter_mut().zip(bytes.as_chunks::<2>().0) {
         let high = hex_value(pair[0]).ok_or(DeviceProofError::Nonce)?;
         let low = hex_value(pair[1]).ok_or(DeviceProofError::Nonce)?;
         *slot = (high << 4) | low;
@@ -641,6 +641,30 @@ mod tests {
             )
             .is_err(),
             "identifiers are bounded"
+        );
+    }
+
+    #[test]
+    fn ml_dsa_65_proof_fits_with_a_full_chain_but_larger_signatures_fail() {
+        let mut proof = DeviceProof::new(
+            "p",
+            "c",
+            "device-1",
+            "relay.example.test",
+            DeviceProofRole::Control,
+            1,
+            &vec![vec![0x30; MAX_DEVICE_PROOF_CHAIN_BYTES / 2]; 2],
+            0x0905,
+            &[7; 3_309],
+        );
+        let message = DeviceProofMessage::DeviceProof(proof.clone());
+        let encoded = encode_device_proof_message(&message).expect("encode ML-DSA-65 proof");
+        assert_eq!(decode_device_proof_message(&encoded), Ok(message));
+        proof.signature = STANDARD.encode([7; 3_310]);
+        assert_eq!(proof.signature_bytes(), Err(DeviceProofError::Signature));
+        assert_eq!(
+            encode_device_proof_message(&DeviceProofMessage::DeviceProof(proof)),
+            Err(DeviceProofError::Signature)
         );
     }
 

@@ -12,11 +12,11 @@ const ERROR_TEXT = {
   forbidden: 'This admin action is not available.',
   invalid_name: 'Use 1 to 32 ASCII letters, numbers, spaces, underscores or hyphens.',
   invalid_request: 'Check the form and try again.',
-  not_found: 'That client is no longer available. Refresh the page.',
+  not_found: 'That exit node is no longer available. Refresh the page.',
   expired: 'That invitation or session has expired. Create a new invitation.',
   busy: 'The enrollment service is busy. Try again shortly.',
   unavailable: 'The enrollment service is unavailable. Try again shortly.',
-  uncertain: 'The request outcome is uncertain. Reconcile the client before retrying.'
+  uncertain: 'The request outcome is uncertain. Reconcile the exit node before retrying.'
 };
 
 const byId = id => document.getElementById(id);
@@ -117,19 +117,19 @@ function updateJourney() {
   const uncertain = session.clients.some(client => client.phase === 'uncertain');
   const hasTerminal = session.clients.some(client => ['expired', 'denied', 'revoked'].includes(client.phase));
   let step = 'prepare';
-  let message = 'Sign in to invite a device. If you already have an invitation, follow the computer setup steps.';
+  let message = 'Sign in to invite an exit node. If you already have an invitation, follow the computer setup steps.';
   if (session.ready && !session.clients.length && !session.invites.size) {
     step = 'invite';
-    message = 'Name your device and choose whether it should join the test group.';
+    message = 'Name your exit node and choose whether it should join the test group.';
   } else if (session.ready && (pending || session.invites.size)) {
     step = 'verify';
-    message = 'Run the helper on the new computer. Compare the device ID and fingerprint before approving.';
+    message = 'Run the helper on the new computer. Compare the exit-node ID and fingerprint before approving.';
   } else if (session.ready && uncertain) {
     step = 'verify';
-    message = 'The relay could not confirm registration. Stop the client and revoke its access before trying again.';
+    message = 'The relay could not confirm registration. Stop the exit node and revoke its access before trying again.';
   } else if (session.ready && active) {
     step = 'test';
-    message = 'Choose Test client. When you’re done, press Control-C in the client terminal and revoke the device here.';
+    message = 'Choose Test exit node. When you’re done, press Control-C in the exit-node terminal and revoke it here.';
   } else if (session.ready && hasTerminal) {
     step = 'invite';
     message = 'Create a new invitation to try again.';
@@ -242,7 +242,7 @@ function configText(client) {
   const edge = session.edge || '<assigned-cloudfront-hostname>';
   const port = loopbackPort() || 19485;
   const lines = [
-    '# Assigned Agent Uplink demo client. Paths are relative to this TOML file.',
+    '# Assigned Agent Uplink exit-node profile. Paths are relative to this TOML file.',
     '# The helper chooses its own available port. This preview uses a synthetic loopback service.',
     `device_id = "${client.device}"`,
     `relay_url = "wss://${edge}/v1/tunnel/control"`,
@@ -257,8 +257,8 @@ function configText(client) {
     'server_ca = "credentials/viewer-server-roots.pem"',
     '',
     client.grouped
-      ? `# client_group_id = "${session.group || '<assigned group UUID>'}" # set at relay`
-      : '# Optional client_group_id is set at relay.',
+      ? `# exit_node_group_id = "${session.group || '<assigned group UUID>'}" # set at relay`
+      : '# Optional exit_node_group_id is set at relay.',
     `[exports."${session.service || '<assigned service UUID>'}"]`,
     'type = "http-forward"',
     '',
@@ -269,7 +269,7 @@ function configText(client) {
 }
 
 function configFilename(client) {
-  const safeName = client.name.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'agent-uplink-client';
+  const safeName = client.name.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'agent-uplink-exit-node';
   return `${safeName}.toml`;
 }
 
@@ -300,13 +300,13 @@ function createConfigBlock(client) {
   const details = document.createElement('details');
   details.className = 'config-preview';
   const summary = document.createElement('summary');
-  summary.textContent = 'Assigned client.toml preview';
+  summary.textContent = 'Assigned profile (client.toml) preview';
   details.append(summary);
-  appendText(details, 'p', 'Manual setup only. It contains assigned IDs and relative credential paths, never a private key or invitation code.', 'helper-text');
+  appendText(details, 'p', 'Manual setup only. It contains the exit-node ID and relative credential paths, never a private key or invitation code.', 'helper-text');
   const output = document.createElement('pre');
   output.className = 'config-output';
   output.tabIndex = 0;
-  output.setAttribute('aria-label', 'Assigned client configuration preview');
+  output.setAttribute('aria-label', 'Assigned exit-node configuration preview');
   output.textContent = config;
   details.append(output);
   const actions = document.createElement('div');
@@ -377,11 +377,17 @@ function createCodeBlock(code, device) {
   return block;
 }
 
-function createCommandBlock(command) {
+function enrollmentOrigin() {
+  const origin = window.location.origin;
+  return typeof origin === 'string' && /^https?:\/\/[^/]+$/i.test(origin) ? origin : '';
+}
+
+function createCommandBlock(command, inspect = false) {
   const block = document.createElement('div');
   block.className = 'command-block';
   const output = document.createElement('code');
   output.className = 'command-output';
+  output.setAttribute('aria-label', 'Copyable enrollment command');
   output.textContent = command;
   block.append(output);
   const copy = document.createElement('button');
@@ -390,11 +396,40 @@ function createCommandBlock(command) {
   copy.textContent = 'Copy command';
   copy.addEventListener('click', () => copyCode(command, copy, output));
   block.append(copy);
+  if (inspect) {
+    const link = document.createElement('a');
+    link.className = 'command-inspect';
+    const origin = enrollmentOrigin();
+    link.href = origin ? `${origin}/enroll.sh` : '/enroll.sh';
+    link.target = '_blank';
+    link.rel = 'noreferrer';
+    link.textContent = 'Inspect enroll.sh first';
+    block.append(link);
+  }
   return block;
 }
 
-const guestCommand = `python3 -I -B ~/Downloads/agentuplink-enroll.pyz --server https://${window.location.host} --client ./bin/tunnel-client --key-policy prefer-hardware`;
-byId('guest-command').append(createCommandBlock(guestCommand));
+function renderGuestCommands() {
+  const target = byId('guest-command');
+  const origin = enrollmentOrigin();
+  if (!origin) {
+    appendText(target, 'p', 'Open this page from the HTTPS demo URL to get the enrollment command.', 'error-text');
+    return;
+  }
+  const command = suffix => `curl -qfsS ${origin}/enroll.sh${suffix ? ` | bash -s -- --key-policy ${suffix}` : ' | bash'}`;
+  target.append(createCommandBlock(command(), true));
+  const options = document.createElement('details');
+  options.className = 'guest-options';
+  const summary = document.createElement('summary');
+  summary.textContent = 'Optional key policy commands';
+  options.append(summary);
+  appendText(options, 'p', 'The default is prefer-hardware. Choose one explicit policy only when the computer requires it.', 'helper-text');
+  options.append(createCommandBlock(command('require-hardware')));
+  options.append(createCommandBlock(command('software')));
+  target.append(options);
+}
+
+renderGuestCommands();
 
 function renderInvitations() {
   elements.inviteNotices.replaceChildren();
@@ -404,16 +439,16 @@ function renderInvitations() {
     const notice = document.createElement('article');
     notice.className = 'invite-notice';
     appendText(notice, 'h3', 'Single-use invitation for ' + invite.name);
-    appendText(notice, 'p', 'On the prepared Mac, open Enroll a new client.command. On another computer, download the helper first and run this command. Enter the invitation when prompted.');
+    appendText(notice, 'p', 'Run the copied command on the exit-node computer, enter this invitation at its hidden prompt, then compare the exit-node ID and fingerprint here before approval. The private key stays on that computer.');
     const instructions = document.createElement('a');
     instructions.href = '#computer-setup';
-    instructions.textContent = 'Show computer setup and download the helper';
+    instructions.textContent = 'Show the one-command exit-node setup';
     instructions.addEventListener('click', () => { byId('computer-setup').open = true; });
     notice.append(instructions);
     notice.append(createCodeBlock(code, invite.device));
     const details = document.createElement('p');
     details.className = 'helper-text';
-    details.textContent = `Device ${invite.device} · Expires ${formatEpoch(invite.expires_at)}`;
+    details.textContent = `Exit node ${invite.device} · Expires ${formatEpoch(invite.expires_at)}`;
     notice.append(details, createConfigBlock({device: invite.device, name: invite.name, grouped: invite.grouped}));
     elements.inviteNotices.append(notice);
   }
@@ -425,11 +460,11 @@ function appendConfirm(card, client, mode, onConfirm) {
   const text = mode === 'approve'
     ? 'Compare the full fingerprint with the one on the new computer. If they match, enter the eight characters shown in its terminal.'
     : mode === 'revoke'
-      ? 'Revocation stops this client and cannot be undone from this page.'
+      ? 'Revocation stops this exit node and cannot be undone from this page.'
       : 'Cancel this invitation before approving it.';
   appendText(panel, 'p', text);
   const label = mode === 'deny' ? null : appendText(panel, 'label', mode === 'approve'
-    ? 'Matching code from the computer' : 'Type the client name to confirm');
+    ? 'Matching code from the exit node' : 'Type the exit-node name to confirm');
   let input;
   if (label) {
     input = document.createElement('input');
@@ -461,7 +496,7 @@ function appendConfirm(card, client, mode, onConfirm) {
     if (input && (mode === 'approve'
       ? !client.fingerprint || input.value.trim().replace('-', '').toUpperCase() !== client.fingerprint.slice(0, 8)
       : input.value.trim() !== client.name)) {
-      confirmError.textContent = mode === 'approve' ? 'The code does not match. Check the device.' : 'The name does not match.';
+      confirmError.textContent = mode === 'approve' ? 'The code does not match. Check the exit node.' : 'The name does not match.';
       input.focus();
       return;
     }
@@ -497,8 +532,8 @@ function appendTestResult(card, data) {
     ? data.client : typeof payload?.client === 'string' && payload.client.length <= 128 ? payload.client : '';
   if (responder) appendText(result, 'p', 'Answered by ' + responder, 'responder');
   appendText(result, 'p', String(data.status).startsWith('2')
-    ? 'Success. Stop the client terminal when the demo is done, then revoke this record.'
-    : 'Retry only after checking the client terminal and relay state.', 'card-message');
+    ? 'Success. Stop the exit-node terminal when the demo is done, then revoke this record.'
+    : 'Retry only after checking the exit-node terminal and relay state.', 'card-message');
   card.append(result);
 }
 
@@ -523,7 +558,7 @@ async function testClient(client, kind, card, button) {
 
 async function approveClient(client, panel, button) {
   if (!client.fingerprint) {
-    setError(elements.adminError, 'The device fingerprint is not available yet. Refresh the state.');
+    setError(elements.adminError, 'The exit-node fingerprint is not available yet. Refresh the state.');
     return;
   }
   setButtonBusy(button, true, 'Approving…');
@@ -574,7 +609,7 @@ function appendClientCard(client) {
   const head = document.createElement('div');
   head.className = 'client-card-head';
   const heading = document.createElement('div');
-  appendText(heading, 'p', client.grouped ? 'Test group member' : 'This client only', 'client-kind');
+  appendText(heading, 'p', client.grouped ? 'Test group member' : 'This exit node only', 'client-kind');
   appendText(heading, 'h4', client.name);
   head.append(heading);
   appendText(head, 'span', phaseLabel(client.phase), 'phase-badge is-' + client.phase);
@@ -582,7 +617,7 @@ function appendClientCard(client) {
 
   const details = document.createElement('dl');
   details.className = 'client-details';
-  appendDetail(details, 'Device ID', client.device, true);
+  appendDetail(details, 'Exit-node ID', client.device, true);
   if (client.fingerprint) appendDetail(details, 'SHA-256 fingerprint', client.fingerprint, true);
   appendDetail(details, client.phase === 'active' ? 'Certificate expires' : 'Expires', formatEpoch(client.expires_at));
   card.append(details);
@@ -590,7 +625,7 @@ function appendClientCard(client) {
 
   if (client.phase === 'invited' || client.phase === 'pending') {
     appendText(card, 'p', client.phase === 'pending'
-      ? 'Compare this device ID and fingerprint with the computer before approval. Keep the terminal open.'
+      ? 'Compare this exit-node ID and fingerprint with the computer before approval. Keep the terminal open.'
       : 'Waiting for the computer to send its signing request. If you lose the invitation, deny it and create a new one.', 'card-message');
     const actions = document.createElement('div');
     actions.className = 'client-actions';
@@ -611,7 +646,7 @@ function appendClientCard(client) {
     const actions = document.createElement('div');
     actions.className = 'client-actions';
     const test = document.createElement('button');
-    test.type = 'button'; test.className = 'button button-primary button-small'; test.textContent = 'Test client';
+    test.type = 'button'; test.className = 'button button-primary button-small'; test.textContent = 'Test exit node';
     test.addEventListener('click', () => testClient(client, 'device', card, test));
     actions.append(test);
     if (client.grouped && session.group) {
@@ -627,7 +662,7 @@ function appendClientCard(client) {
     });
     card.append(actions, revoke);
   } else if (client.phase === 'issuing') {
-    appendText(card, 'p', 'The fingerprint was accepted. The relay is issuing the one-hour certificate. Keep the client terminal open.', 'card-message');
+    appendText(card, 'p', 'The fingerprint was accepted. The relay is issuing the one-hour certificate. Keep the exit-node terminal open.', 'card-message');
   } else if (client.phase === 'uncertain') {
     appendText(card, 'p', 'The last enrollment action has an uncertain outcome. Reconcile it with the operator before trying again.', 'card-message');
     const revoke = document.createElement('button');
@@ -637,7 +672,7 @@ function appendClientCard(client) {
     });
     const actions = document.createElement('div'); actions.className = 'client-actions'; actions.append(revoke); card.append(actions);
   } else {
-    appendText(card, 'p', `This client is ${phaseLabel(client.phase).toLowerCase()}. Create a new invitation when it is ready for another enrollment.`, 'card-message');
+    appendText(card, 'p', `This exit node is ${phaseLabel(client.phase).toLowerCase()}. Create a new invitation when it is ready for another enrollment.`, 'card-message');
   }
   return card;
 }
@@ -650,7 +685,7 @@ function renderClients() {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
     appendText(empty, 'span', '+', 'empty-mark');
-    appendText(empty, 'p', 'No clients yet. Create an invitation to begin.');
+    appendText(empty, 'p', 'No exit nodes yet. Create an invitation to begin.');
     elements.clientList.append(empty);
     return;
   }

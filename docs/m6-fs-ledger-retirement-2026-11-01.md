@@ -258,7 +258,7 @@ Root-final observation SHA256:
 
 Source review confirms a fixture lifetime defect. The shared
 `test_actor_with_control_capacity` helper creates `_status_receiver` in
-`crates/tunnel-client/src/m2_runtime.rs:9765` but returns only the actor,
+`crates/tunnel-exit-node/src/m2_runtime.rs:9765` but returns only the actor,
 carrier key, carrier receiver and control receiver. Its local watch receiver
 is dropped on return. `publish_status` uses `self.status.send(status)` at
 line 2719. Pinned Tokio 1.53.3's `sync/watch.rs:1046–1071` documents and
@@ -376,7 +376,7 @@ The continuation first preserves all four b800502f fingerprint files and the
 executable dep-info file: five independent single-link `0400` backups totalling
 4,816 bytes. Every backup and its directory is fsynced and verified before the
 manifest and unlink intent are durably recorded. Only the exact 16-byte
-`test-lib-tunnel_client` marker is unlinked. Marker absence and the other four
+`test-lib-tunnel_exit_node` marker is unlinked. Marker absence and the other four
 unchanged origins are verified before Cargo runs. No other cache invalidation
 or automatic restoration occurs. Backup-manifest SHA256:
 `dfeb634a58422a0cda9b12ea03bd2e654d3b2d35ec65a6f1493c50c4939b70a7`.
@@ -408,7 +408,7 @@ These are owned-command wall times, rounded to milliseconds. Libtest reports
 Overall continuation elapsed time is 68.150 seconds, including preservation,
 resource/integrity checks and final recording.
 
-The Clippy command is `cargo clippy --locked --offline -p tunnel-client --lib
+The Clippy command is `cargo clippy --locked --offline -p tunnel-exit-node --lib
 --tests --message-format=json -- -D warnings`. Its source/package-bound normal
 library and test-library metadata artifacts both report `fresh: false`, with
 a unique successful build-finished message. This proves scoped strict Clippy

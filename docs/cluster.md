@@ -1,25 +1,41 @@
 # Relay clustering, identity, and owner routing
 
-Status: M7 implementation in progress, 2026-09-10. Component and synthetic
-three-relay tests do not yet prove the complete production routing gate.
-M1 implements Axum consumer HTTPS and device mTLS WebSockets; M7 adds signed
-membership, owner routing/fencing, and the private HTTP/3 peer path. Automatic
-Redis promotion, rollback detection, and production enrollment remain outside
-the supported profile. See [M7 evidence](m7-verification.md).
+Status note (historical): M7 implementation was in progress on 2026-09-10.
+Component and synthetic three-relay tests did not then prove the complete
+production routing gate; this document does not imply current hosted
+verification. M1 implements Axum consumer HTTPS and strict direct device mTLS
+WebSockets; M7 adds signed membership, owner routing/fencing, and the private
+HTTP/3 peer path. Automatic Redis promotion, rollback detection, and production
+enrollment remain outside the supported profile. See [M7 evidence](m7-verification.md).
+
+The current checkout uses Rust 1.100.1 and the AWS-LC provider; dated test
+results below remain historical evidence. The declared M7 gate is locally
+verified, while follow-up rows remain open; no hosted verification is claimed.
 
 The current M1 Redis layout keeps owner fields and their expiry in durable device hashes without a Redis TTL. Complete incarnation/run-ID checks and logical expiry make stale owner fields non-authoritative; separate TTL-bound ownership/presence/ticket namespaces below remain M7 work. Ordinary startup only verifies existing authority metadata. Explicit bootstrap/recovery requires operator approval, a new incarnation after a changed Redis run, and external reconciliation of catalog and revocation history. M1 verifies same-dataset AOF restart; it cannot detect arbitrary backup rollback or prove catalog freshness from an incarnation change alone.
 
 ## Decisions and deployment boundary
 
 - The public web server is Axum. The direct device listener uses mTLS. It accepts WebSockets by default. [MASQUE](device-transports.md) adds HTTP/3 on UDP and HTTP/2 on TCP at the same device port. Each carrier passes the same authenticated messages to the session owner.
+- Direct device and private-peer TLS use the AWS-LC provider, TLS 1.3,
+  strict ML-DSA-65 certificate-chain validation, and the
+  `X25519MLKEM768` hybrid key exchange only. CloudFront viewer passthrough is
+  the explicit classical-mTLS exception: it is the WebSocket/HTTP/1.1
+  compatibility profile and does not weaken direct device or peer admission.
 - Each relay additionally exposes a private HTTP/3 listener over QUIC with mutual TLS. HTTP/3 support is a separate transport adapter; do not assume Axum's ordinary server listener supplies it.
 - The single authoritative Redis deployment is the only shared storage authority. Its durable catalog namespace stores tenants, memberships, identities, grants, device certificate registrations and revocation versions; separate ephemeral namespaces store signed-directory cache state, presence, owner leases and one-use tickets. Redis never carries private keys, file contents, screenshots, MCP/ACP bodies, or tunnel replay buffers.
-- Relay serving configuration must use an authenticated `rediss://` Redis URL. The low-level catalog API remains transport-agnostic only so the disposable local test harness can use loopback plaintext Redis; `redis://` is rejected at the `tunnel-relay serve` configuration boundary and is not a production profile.
+- Relay serving configuration must use an authenticated `rediss://` Redis URL. For a managed service, use the writable primary DNS endpoint with cluster mode disabled (and database 0 where required); `clustercfg`, serverless and read-only ElastiCache endpoints are rejected. The low-level catalog API remains transport-agnostic only so the disposable local test harness can use loopback plaintext Redis; `redis://` is rejected at the `tunnel-relay serve` configuration boundary and is not a production profile.
 - Durable catalog records have no lease TTL and remain independent of deployment incarnation. Ephemeral ownership/presence/ticket records are TTL-bound and incarnation-scoped. There is no second shared storage service or per-node local catalog dependency in the supported profile.
 - One relay owns a device connection epoch. Public ingress forwards echo, HTTP services, 9P sessions and device sockets directly to that owner over HTTP/3. The owner alone pairs control/data attachments, admits streams, and coordinates rotation.
 - Multiple relays, users, devices, and consumers are an initial product requirement. A single relay is a development configuration using the same interfaces.
 - Initially support one authoritative Redis primary without automatic promotion. Relay failure is recoverable through fresh device sessions; transparent coordination-store failover is a separate safety gate.
 - Cluster membership is operator authority. Device enrollment and user/service authorization are separate authorities; a relay certificate cannot enroll a device or substitute for a consumer grant.
+
+In an end-user deployment, the Redis primary, relay/authority and any public
+Node server run on controlled server hosts. Each enrolled desktop runs
+`tunnel-exit-node` (or `client-napi`) and dials out; its private key never moves
+to a relay. The Rust package is named `tunnel-exit-node` and is imported as
+`tunnel_exit_node`; `tunnel_core` is only the legacy configuration crate.
 
 ```mermaid
 flowchart LR

@@ -26,34 +26,38 @@
 
 use agent_client_protocol::schema::ProtocolVersion;
 
+// Keep the exact wire-contract dependency in Cargo.lock. Its public client
+// and server features are intentionally off in this I/O-free profile crate.
+use agent_client_protocol_http as _;
+
 /// The pinned core SDK crate.
 pub const CORE_CRATE: &str = "agent-client-protocol";
-/// Exact version; the manifest requires `=2.1.0`.
-pub const CORE_VERSION: &str = "2.1.0";
+/// Exact version; the manifest requires `=5.9.0`.
+pub const CORE_VERSION: &str = "5.9.0";
 /// `Cargo.lock` checksum, equal to the crates.io index `cksum` and to the
 /// SHA-256 of the downloaded `.crate` archive.
-pub const CORE_CHECKSUM: &str = "6395d81d91fd2ee93f48ea31cfc511356e75b9061ca0389cefd0308507cc11ba";
+pub const CORE_CHECKSUM: &str = "850c00c4b4b8c11da040463d1ccffa079e2714e19179c3d859a4fdb9c662e186";
 
 /// The pinned HTTP/WebSocket transport crate.
 pub const HTTP_CRATE: &str = "agent-client-protocol-http";
-pub const HTTP_VERSION: &str = "2.1.0";
-pub const HTTP_CHECKSUM: &str = "5f0d39290be11146183166d4d077013b94a204516c9ecbbb058a234c28c5babc";
+pub const HTTP_VERSION: &str = "5.9.0";
+pub const HTTP_CHECKSUM: &str = "2373310e827a581576a24f84db268ca22896368acf3d02f7665ef804a837f12c";
 
 /// The wire-format schema crate.  It is not named in this crate's manifest:
-/// the core SDK requires it as `=1.7.0`, and it is the crate the normative v1
+/// the core SDK requires it as `=1.25.0`, and it is the crate the normative v1
 /// method names and the `StopReason` vocabulary actually live in, so it is
 /// pinned here too and checked in the lockfile.
 pub const SCHEMA_CRATE: &str = "agent-client-protocol-schema";
-pub const SCHEMA_VERSION: &str = "1.7.0";
+pub const SCHEMA_VERSION: &str = "1.25.0";
 pub const SCHEMA_CHECKSUM: &str =
-    "ca98360c7bb8cc97d7acd49e2a8a851c3f7bee6b2f0535036d8ab86b5fcd223d";
+    "8da5b5b7c498fc876f75aa003443fb4b54874685079833a92917e99815ffafb7";
 
-/// The upstream commit both 2.1.0 crates were published from, read from the
+/// The upstream commit both 5.9.0 crates were published from, read from the
 /// `.cargo_vcs_info.json` inside each published `.crate` archive.
-pub const SDK_VCS_COMMIT: &str = "726c5030bfaa88cfdac2fb1f71a63abb331ce586";
-/// The upstream commit `agent-client-protocol-schema` 1.7.0 was published
+pub const SDK_VCS_COMMIT: &str = "ba6ead7e57b622fa7bc8ceb07c9c7a93dec3ddd0";
+/// The upstream commit `agent-client-protocol-schema` 1.25.0 was published
 /// from, from its own `.cargo_vcs_info.json`.
-pub const SCHEMA_VCS_COMMIT: &str = "272bf799f35a258c6a4107a0410ed361e83683d3";
+pub const SCHEMA_VCS_COMMIT: &str = "2326d480c710350a8fc88c6b73e759befccec3f2";
 /// `github.com/agentclientprotocol/rust-sdk`.
 pub const SDK_REPOSITORY: &str = "https://github.com/agentclientprotocol/rust-sdk";
 
@@ -97,7 +101,7 @@ const _: () = assert!(LATEST_PROTOCOL_VERSION.as_u16() == crate::PROTOCOL_VERSIO
 /// that the feature is off in this build, not an assumption.
 #[must_use]
 pub fn enabled_client_method_keys() -> Vec<String> {
-    keys_of(&agent_client_protocol::schema::v1::CLIENT_METHOD_NAMES)
+    keys_of(&agent_client_protocol::v1::schema::CLIENT_METHOD_NAMES)
 }
 
 /// The member names of the compiled `AgentMethodNames` table, for the same
@@ -105,7 +109,7 @@ pub fn enabled_client_method_keys() -> Vec<String> {
 /// set are each behind their own unstable feature.
 #[must_use]
 pub fn enabled_agent_method_keys() -> Vec<String> {
-    keys_of(&agent_client_protocol::schema::v1::AGENT_METHOD_NAMES)
+    keys_of(&agent_client_protocol::v1::schema::AGENT_METHOD_NAMES)
 }
 
 fn keys_of<T: serde::Serialize>(value: &T) -> Vec<String> {

@@ -1,6 +1,6 @@
 # Device WebSockets through CloudFront
 
-An enrolled client opens two outbound WebSockets to the distribution on
+An enrolled exit node opens two outbound WebSockets to the distribution on
 443. CloudFront connects to the relay’s device listener on 9443. Each new
 WebSocket, including a replacement during rotation, repeats authentication.
 Once connected, the relay can send requests back over the open data socket.
@@ -12,16 +12,26 @@ The [HTTP proxy](http-proxy.md) is one application of this device ingress.
 The direct [WebSocket and MASQUE](device-transports.md) configurations
 remain available on other listeners.
 
+## What the CloudFront exception covers
+
+The CloudFront exit-node profile requires TLS 1.3 and `X25519MLKEM768`
+on the viewer leg. It uses the P-256 client key that the edge can request,
+including on every replacement WebSocket. Direct deployments instead require
+[ML-DSA-65 credentials](direct-pki.md). The authenticated origin connection
+negotiates separately. Its TLS group cannot be inferred from the viewer.
+See the [AWS support brief](aws-pqc-compatibility.md) for the measurements,
+the remaining signature limits and the questions for AWS.
+
 ## Trust on each connection
 
 | Connection | Proof and decision |
 | --- | --- |
-| Client → CloudFront | The client validates the distribution hostname and certificate. CloudFront requests the client certificate and checks proof of possession during TLS. Passthrough leaves certificate trust to the relay. CloudFront can forward a request with no certificate. |
+| Exit node → CloudFront | The exit node validates the distribution hostname and certificate. In the configured passthrough mode, CloudFront requests the client certificate but leaves the viewer trust decision to the relay and forwards the RFC 9440 fields. A connection with no certificate is not authorized. |
 | CloudFront → relay | CloudFront verifies the public origin server certificate and presents a dedicated client certificate from ACM in Northern Virginia. The relay requires the origin client CA and an allowed SHA-256 public key pin before it serves HTTP/1.1. |
 | Viewer → relay via that connection | CloudFront replaces incoming certificate fields. The relay validates the viewer certificate chain, time, client usage and device URI for **each request**. It consumes the fields before routing. A missing or invalid chain returns 403. |
 | Relay → Redis | On control HELLO the relay checks enrollment, device, active credential and key binding. The data upgrade also requires the one-use ticket and same device identity. Revocation and ownership checks still apply. Use a dedicated Redis trust root and authenticated TLS. |
 | Caller → relay | The caller verifies the relay HTTPS hostname. For the HTTP proxy the relay validates the signed bearer token and requires the tenant’s exact device, service and operation grant. CloudFront never handles this bearer token. |
-| Client → service | The client selects the configured origin. For HTTPS it checks the server name and public certificate chain. Plain HTTP has no TLS protection. The proxy supplies no upstream credentials. |
+| Exit node → service | The exit node selects the configured origin. For HTTPS it checks the server name and public certificate chain. Plain HTTP has no TLS protection. The proxy supplies no upstream credentials unless the separately opted-in workload mapping is enabled. |
 
 CloudFront terminates TLS. It can read the tunnel and is trusted to report
 viewer identity accurately. A certificate header alone cannot prove key
@@ -30,6 +40,23 @@ origin configuration under the same administrative control. Use the
 CloudFront origin-facing prefix list as a network restriction in addition
 to authentication. A shared address range cannot identify a distribution.
 Do not share the pinned certificate with any other origin client.
+
+### Direct TLS versus CloudFront
+
+These are separate trust policies, not interchangeable deployment switches.
+With direct device TLS, the exit node verifies the relay's hostname and
+certificate and the relay terminates device mTLS itself, including the device
+identity and protocol key proof. No CloudFront certificate headers are
+accepted or needed. The caller's HTTPS connection to the consumer listener is
+also direct to the relay (or to a separately reviewed TLS terminator).
+
+With CloudFront, the relay instead authenticates a dedicated CloudFront
+origin-client certificate and SPKI pin, then validates the per-request viewer
+certificate headers. The distribution is trusted to report the viewer
+certificate and is therefore part of the device identity boundary. This mode
+is restricted to the dedicated HTTP/1.1 WebSocket origin; it is not direct
+mTLS and it does not carry the public HTTP/3/MASQUE device transport. Keep
+`device_masque = false` and do not combine CloudFront with `[embedded]`.
 
 ## Configuration
 
@@ -73,6 +100,26 @@ Configure the distribution with these settings.
   `[embedded]` on this relay. The private HTTP/3 peer listener uses
   different identities and stays off the public distribution.
 
+The CloudFront and HTTP-proxy gates are independent. A relay serving the
+proxy must also have this dedicated consumer profile; do not mix it with MCP,
+ACP or another public consumer profile:
+
+```toml
+[http_forward]
+profiles = ["http-proxy-v1"]
+```
+
+Each selected catalog service must use `type = "http-forward"`,
+`http_forward_profile = "http-proxy-v1"` and `operations = ["http:invoke"]`.
+If a workload credential is needed, set `forward_authorization = true` in
+both that service record and the matching fixed device export, then grant the
+tenant user that service on each eligible device. This does not forward the
+relay bearer: `Authorization` on the caller's consumer request is consumed by
+the relay, while `X-Authorization` is carried separately and mapped to
+upstream `Authorization` only by the exit. CloudFront sees only the short-lived
+device WebSocket ticket on the device listener; it must never be used as a
+place to pass the caller's relay bearer or an origin credential.
+
 The relay accepts a single [RFC 9440](https://www.rfc-editor.org/rfc/rfc9440.html)
 `Client-Cert` byte sequence and an optional ordered list of intermediates
 in one or more `Client-Cert-Chain` fields. The combined limit is four
@@ -89,7 +136,7 @@ require the same pinned origin, trusted chain and device authorization.
 
 ```sh
 tunnel-relay check-serve-config --config examples/cloudfront-relay.toml
-tunnel-client config check --config examples/http-proxy-client.toml
+tunnel-exit-node config check --config examples/http-proxy-client.toml
 ```
 
 These commands check structure. They cannot establish live trust or

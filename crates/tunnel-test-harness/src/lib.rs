@@ -103,11 +103,11 @@ pub use fixture::{
 pub use harness::{Harness, HarnessOptions, MCP_GATE_SERVICES, McpServiceFixture, RunningHarness};
 pub use oidc::{OidcClaims, OidcFixture, OidcTokenOptions, RsaFixtureKey};
 pub use pki::{
-    CertificateAuthority, CertificateMaterial, CertificateProfile, CertificateRole, FixturePki,
-    Validity,
+    CertificateAlgorithm, CertificateAuthority, CertificateMaterial, CertificateProfile,
+    CertificateRole, FixturePki, Validity,
 };
 #[cfg(unix)]
-pub use process::{ManagedProcess, ProcessSpec};
+pub use process::{ManagedProcess, ProcessSpec, built_binary_path};
 #[cfg(unix)]
 pub use proxy::{
     ConnectionId, Direction, FaultAction, FaultRule, FaultScript, ProxyConfig, ProxyConnection,

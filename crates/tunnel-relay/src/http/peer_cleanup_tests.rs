@@ -98,7 +98,7 @@ struct FixturePki {
 
 impl FixturePki {
     fn new() -> Self {
-        let ca_key = KeyPair::generate().expect("peer CA key");
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("peer CA key");
         let mut params = CertificateParams::default();
         params
             .distinguished_name
@@ -114,7 +114,7 @@ impl FixturePki {
     }
 
     fn issue_peer(&self, node_id: &str) -> Leaf {
-        let key = KeyPair::generate().expect("peer leaf key");
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("peer leaf key");
         let mut params =
             CertificateParams::new(vec!["localhost".to_owned()]).expect("peer leaf parameters");
         params
@@ -131,7 +131,11 @@ impl FixturePki {
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
         let certificate = params
-            .signed_by(&key, &self.ca, &self.ca_key)
+            .signed_by(
+                &key,
+                &rcgen::Issuer::from_ca_cert_der(self.ca.der(), &self.ca_key)
+                    .expect("synthetic certificate authority"),
+            )
             .expect("peer leaf certificate");
         Leaf {
             certificate_pem: certificate.pem(),

@@ -1,7 +1,7 @@
 # shellcheck shell=sh
 #
 # One assertion, shared by every script that assembles a directory of tunnel
-# binaries: **a bundle that contains `tunnel-client` contains a working
+# binaries: **a bundle that contains `tunnel-exit-node` contains a working
 # `tunnel-deadman` beside it.**
 #
 # This is a property of the product, not a packaging preference, which is why
@@ -39,7 +39,7 @@
 # deliberately identical so the two cannot drift into disagreeing about what
 # counts as a sentinel.
 
-CLIENT_BUNDLE_CLIENT_BIN=tunnel-client
+CLIENT_BUNDLE_CLIENT_BIN=tunnel-exit-node
 CLIENT_BUNDLE_SENTINEL_BIN=tunnel-deadman
 
 # Fail on CONTEXT's behalf, naming the witness so a harness can require this

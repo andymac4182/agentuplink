@@ -42,7 +42,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
-use tunnel_client::{ConnectOptions, TransportProfile};
+use tunnel_exit_node::{ConnectOptions, TransportProfile};
 use tunnel_protocol::MAX_PAYLOAD_LEN;
 
 const ROTATION: tunnel_core::RotationConfig = tunnel_core::RotationConfig {
@@ -314,7 +314,7 @@ pub async fn verify() -> Result<RemoteBodyLimitEvidence> {
 struct Resources {
     profile_root: Option<TempDir>,
     profile: Option<DeviceProfile>,
-    client: Option<tunnel_client::ConnectionHandle>,
+    client: Option<tunnel_exit_node::ConnectionHandle>,
     streams: Vec<ConsumerStream>,
 }
 
@@ -666,7 +666,7 @@ async fn run_inner(
     })?;
     let client = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect(ConnectOptions {
+        tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: tokio_util::sync::CancellationToken::new(),
             profile: TransportProfile::M2,

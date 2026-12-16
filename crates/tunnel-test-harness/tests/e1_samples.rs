@@ -759,7 +759,8 @@ struct LocalRelay {
     running: RunningRelay,
     ingress: EmbeddedIngress,
     terminator: SocketAddr,
-    pki: FixturePki,
+    /// Classical CA trusted by Electron's external TLS stack.
+    server_pki: FixturePki,
     topology: FixtureTopology,
     oidc: OidcFixture,
 }
@@ -767,6 +768,7 @@ struct LocalRelay {
 async fn local_relay() -> Gate<LocalRelay> {
     let text = |error: tunnel_test_harness::HarnessError| error.to_string();
     let pki = FixturePki::new().map_err(text)?;
+    let server_pki = FixturePki::new_classical().map_err(text)?;
     let topology = FixtureTopology::new(&pki).map_err(text)?;
     let oidc = OidcFixture::new("https://issuer.e1-samples.test/", "agent-tunnel-samples")
         .map_err(text)?;
@@ -812,7 +814,7 @@ async fn local_relay() -> Gate<LocalRelay> {
     .map_err(|error| format!("embedded relay: {error}"))?;
     let ingress = running.embedded().ok_or("ingress")?.clone();
 
-    let server = pki.issue_server("localhost").map_err(text)?;
+    let server = server_pki.issue_server("localhost").map_err(text)?;
     let tls = tunnel_transport::load_server_config_from_pem(
         server.certificate_pem.as_bytes(),
         server.private_key_pem.as_bytes(),
@@ -840,7 +842,7 @@ async fn local_relay() -> Gate<LocalRelay> {
         running,
         ingress,
         terminator,
-        pki,
+        server_pki,
         topology,
         oidc,
     })
@@ -902,7 +904,7 @@ async fn electron_sample_alone() -> Gate {
         &work_path,
         &profile,
         device,
-        &deployment.pki.server_ca.certificate_pem,
+        &deployment.server_pki.server_ca.certificate_pem,
     )?;
     let ready = electron.wait("ready").await?;
     require(
@@ -1028,10 +1030,10 @@ fn the_example_client_profile_is_a_valid_key_proof_profile() {
     let text = fs::read_to_string(example("electron-app").join("client.example.toml"))
         .expect("client.example.toml");
     let profile =
-        tunnel_client::ConnectConfig::parse(&text).expect("the client accepts the example");
+        tunnel_exit_node::ConnectConfig::parse(&text).expect("the client accepts the example");
     assert_eq!(
         profile.connection.device_auth,
-        tunnel_client::DeviceAuth::KeyProof
+        tunnel_exit_node::DeviceAuth::KeyProof
     );
     assert!(
         profile

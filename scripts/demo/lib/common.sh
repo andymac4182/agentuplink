@@ -366,7 +366,7 @@ demo_explain_unreachable() {
     503:DEVICE_OFFLINE)
       if [ "$DEMO_MODE" = remote ]; then
         demo_info "the live relay's device is not connected. Start it in another terminal:"
-        demo_info "  tunnel-client connect --config $DEMO_REMOTE_DIR/device/client.toml --json"
+        demo_info "  tunnel-exit-node connect --config $DEMO_REMOTE_DIR/device/client.toml --json"
       else
         demo_info "the device is not connected: scripts/demo/status.sh, then down.sh + up.sh"
       fi ;;

@@ -463,7 +463,7 @@ pub(super) struct CliShutdownJoin {
     pub graceful_exit: bool,
 }
 
-/// Interrupt the real `tunnel-client` CLI and *measure* its join.
+/// Interrupt the real `tunnel-exit-node` CLI and *measure* its join.
 ///
 /// `ManagedProcess::shutdown` force-kills once the supplied budget expires,
 /// so a connector that ignored the interrupt shows up as both an over-bound

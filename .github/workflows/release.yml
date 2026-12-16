@@ -97,11 +97,11 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
-          rustup toolchain install 1.95.0 --profile minimal --target "${{ matrix.target }}"
+          rustup toolchain install 1.100.1 --profile minimal --target "${{ matrix.target }}"
       - name: Test packaging
         run: python3 scripts/test_package_release.py
       - name: Fetch locked dependencies and licence sources
-        run: cargo +1.95.0 fetch --locked
+        run: cargo +1.100.1 fetch --locked
       - name: Build release binaries
         # The relay is not built for device-half targets: Windows (task row
         # M6-C83 -- it has never run there and refuses to start) and every
@@ -126,7 +126,7 @@ jobs:
             packages+=(-p "$binary")
           done
           # The shipped CLI supports all carriers. Profiles still default to WebSocket.
-          cargo +1.95.0 build --release --locked --target "${{ matrix.target }}" "${packages[@]}" --features tunnel-client/masque --bins
+          cargo +1.100.1 build --release --locked --target "${{ matrix.target }}" "${packages[@]}" --features tunnel-exit-node/masque --bins
       # There is deliberately no smoke test of `target/` here any more: the
       # `verify` job below runs every probe it ran, and more, against the
       # unpacked archive on a runner that never built it (M6-C13).

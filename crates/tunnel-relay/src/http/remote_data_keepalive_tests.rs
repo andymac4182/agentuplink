@@ -59,7 +59,7 @@ struct ProvingDevice {
 
 impl ProvingDevice {
     fn new() -> Self {
-        let authority_key = KeyPair::generate().expect("authority key");
+        let authority_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("authority key");
         let mut params = CertificateParams::default();
         params
             .distinguished_name
@@ -70,7 +70,7 @@ impl ProvingDevice {
             .self_signed(&authority_key)
             .expect("authority certificate");
 
-        let key = KeyPair::generate().expect("device key");
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("device key");
         let mut params = CertificateParams::default();
         params
             .distinguished_name
@@ -82,7 +82,11 @@ impl ProvingDevice {
         ));
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let certificate = params
-            .signed_by(&key, &authority, &authority_key)
+            .signed_by(
+                &key,
+                &rcgen::Issuer::from_ca_cert_der(authority.der(), &authority_key)
+                    .expect("synthetic certificate authority"),
+            )
             .expect("device certificate");
         let config = crate::http::DeviceKeyProofConfig::new(authority.pem().as_bytes(), [HOSTNAME])
             .expect("key proof configuration");

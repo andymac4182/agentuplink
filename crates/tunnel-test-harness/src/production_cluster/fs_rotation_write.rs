@@ -2,7 +2,7 @@
 //! data-socket rotations**, holding a **`Twrite`** across the first and a
 //! **`Tflush`** across the second, over the real cluster: a consumer WSS
 //! session through the owning relay's public route, the owner actor, the
-//! device data WebSocket and `tunnel-client`'s filesystem export.
+//! device data WebSocket and `tunnel-exit-node`'s filesystem export.
 //!
 //! # The clause
 //!
@@ -134,10 +134,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use tokio::time::{sleep, timeout};
-use tunnel_client::{
+use tunnel_core::RotationConfig;
+use tunnel_exit_node::{
     ConnectOptions, FsExportSettings, LocalExport, LocalExportKind, http_forward::HttpHandlers,
 };
-use tunnel_core::RotationConfig;
 use tunnel_fs_ninep::{
     Message,
     flags::{O_RDONLY, O_RDWR},
@@ -831,7 +831,7 @@ async fn run(
     // registry is empty.
     let mut client = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect_with_http_handlers(
+        tunnel_exit_node::connect_with_http_handlers(
             ConnectOptions::new(device_profile.config.clone()),
             HttpHandlers::new(),
         ),
@@ -916,7 +916,7 @@ async fn wait_fs_stream(cluster: &ProductionCluster, session_id: &str) -> Result
 
 /// Settle the carrier and return the data socket's proxy connection id.
 async fn settled_data_connection(
-    client: &tunnel_client::ConnectionHandle,
+    client: &tunnel_exit_node::ConnectionHandle,
     proxy: &ProxyHandle,
 ) -> Result<ConnectionId> {
     let deadline = Instant::now() + WAIT;
@@ -1038,7 +1038,7 @@ async fn exercise(
     cluster: &ProductionCluster,
     harness: &RunningHarness,
     proxy: &ProxyHandle,
-    client: &tunnel_client::ConnectionHandle,
+    client: &tunnel_exit_node::ConnectionHandle,
     target_path: &Path,
     tenant_id: Uuid,
     device_id: Uuid,

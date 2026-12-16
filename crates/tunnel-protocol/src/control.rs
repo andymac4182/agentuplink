@@ -73,7 +73,7 @@ pub const CONTROL_OWNER_BUSY_CLOSE_REASON: &str = "OWNER_BUSY";
 pub const CONTROL_IDENTITY_REJECTED_CLOSE_CODE: u16 = 1008;
 /// Task row M6-C68: how often a relay sends a WebSocket Ping on an admitted
 /// device control socket.  Every device answers a WebSocket Ping with a Pong
-/// (RFC 6455 section 5.5.2; `tunnel-client` does so explicitly), so a live
+/// (RFC 6455 section 5.5.2; `tunnel-exit-node` does so explicitly), so a live
 /// path produces an inbound frame at least this often even when idle.  It is
 /// also well under the idle timeouts of the NATs and TCP proxies a device's
 /// path crosses, so the pings keep such a path from being reaped.
@@ -94,7 +94,7 @@ pub const DEVICE_CONTROL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration
 //   two consecutive Pongs (a transient stall) before it is evicted;
 // * the idle timeout is at most 30 s, so the relay's eviction plus its bounded
 //   5 s disconnect hand-off ends well inside the 60 s a reconnecting
-//   `tunnel-client` keeps retrying `OWNER_BUSY` (`OWNER_BUSY_RECONNECT_WINDOW`,
+//   `tunnel-exit-node` keeps retrying `OWNER_BUSY` (`OWNER_BUSY_RECONNECT_WINDOW`,
 //   which asserts the same relation from its side).
 const _: () = {
     assert!(DEVICE_CONTROL_PING_INTERVAL.as_secs() >= 1);

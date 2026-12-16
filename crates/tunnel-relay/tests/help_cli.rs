@@ -1,6 +1,6 @@
 //! `--help` on every relay subcommand prints the help and exits 0.
 //!
-//! Demo-readiness defect D6 was found on `tunnel-client connect --help`,
+//! Demo-readiness defect D6 was found on `tunnel-exit-node connect --help`,
 //! which exited 2; the relay's subcommands fell through to the same usage
 //! error. The relay runs only on Unix, so this runs only there.
 #![cfg(unix)]

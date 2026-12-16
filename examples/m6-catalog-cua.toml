@@ -12,7 +12,7 @@
 #   [http_forward]
 #   profiles = ["computer-v1"]
 #
-# The device runs a tunnel-client built with `--features cua`, with
+# The device runs a tunnel-exit-node built with `--features cua`, with
 # AGENT_TUNNEL_CUA_LANE_B=1 in its environment, and an export table named by
 # service.id:
 #

@@ -43,12 +43,12 @@ use hyper::body::Frame;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{sleep, timeout};
-use tunnel_client::http_forward::{
+use tunnel_core::RotationConfig;
+use tunnel_exit_node::http_forward::{
     DeviceHttpDiagnostics, DeviceHttpExchangeRecord, HttpExport, HttpHandler, HttpHandlerError,
     HttpHandlerFuture, HttpHandlers,
 };
-use tunnel_client::{ConnectOptions, LocalExport, LocalExportKind};
-use tunnel_core::RotationConfig;
+use tunnel_exit_node::{ConnectOptions, LocalExport, LocalExportKind};
 use tunnel_http_bridge::{BridgeConfig, ChannelBody, HandlerCancellation, Profile};
 use tunnel_http_forward::{HttpVersion, Method, Occurrence, RequestPolicy, ResponsePolicy};
 use tunnel_relay::http_forward_diagnostics::{
@@ -674,8 +674,9 @@ impl GateHandlerState {
 
 fn response_with(
     content_type: &'static str,
-    body: tunnel_client::http_forward::HttpBody,
-) -> std::result::Result<http::Response<tunnel_client::http_forward::HttpBody>, HttpHandlerError> {
+    body: tunnel_exit_node::http_forward::HttpBody,
+) -> std::result::Result<http::Response<tunnel_exit_node::http_forward::HttpBody>, HttpHandlerError>
+{
     http::Response::builder()
         .status(200)
         .header("content-type", content_type)
@@ -684,7 +685,7 @@ fn response_with(
         .map_err(|_| HttpHandlerError)
 }
 
-fn owned_body(bytes: Vec<u8>) -> tunnel_client::http_forward::HttpBody {
+fn owned_body(bytes: Vec<u8>) -> tunnel_exit_node::http_forward::HttpBody {
     http_body_util::Full::new(Bytes::from(bytes))
         .map_err(|never| match never {})
         .boxed()
@@ -817,7 +818,7 @@ struct Gate<'a> {
     device_diagnostics: DeviceHttpDiagnostics,
     hold: HttpRelayHold,
     proxy: ProxyHandle,
-    client: &'a tunnel_client::ConnectionHandle,
+    client: &'a tunnel_exit_node::ConnectionHandle,
     device_id: uuid::Uuid,
     base: String,
     token: String,
@@ -2252,7 +2253,7 @@ async fn run(
     let device_diagnostics = handlers.diagnostics();
     let client = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect_with_http_handlers(
+        tunnel_exit_node::connect_with_http_handlers(
             ConnectOptions::new(device_profile.config.clone()),
             handlers,
         ),

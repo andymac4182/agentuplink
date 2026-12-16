@@ -114,7 +114,7 @@ The copies are mode 0555 on temporary storage, not a durable evidence archive.
 | `m6_online_authority` | `7907920bc66d34773efdcb6dfa04fe95e094a72c5792e4e8e0e872d065447bf8` |
 | `tunnel-authority` | `ee9a90fe702ccfc7e29d6338faac39c88dc700665031cbde72e18a18df786f60` |
 | `tunnel-relay` | `f2f63844878b30a01621d56ac741460d85fa7599be7d28a502ec6cbf47a342dc` |
-| `tunnel-client` | `06ac01a56d741394d76f33ba41836ae6d03f6372577f38847e9edfd01249a0bf` |
+| `tunnel-exit-node` | `06ac01a56d741394d76f33ba41836ae6d03f6372577f38847e9edfd01249a0bf` |
 | `tunnel-deadman` | `d385132c1532d12edae403c2bced260246e9e0454a5dd7051970bfd95eba08d9` |
 | `tunnel-test-harness` | `1d3760fe064a1ccfff2bf1b3f564a0f72612dc78ae53d4bf4701ba6f98114000` |
 

@@ -42,8 +42,8 @@ enum ExampleParser {
     /// `tunnel_relay::provisioning::ProvisioningRecords`: the records document
     /// `provision-catalog --records PATH` reads (task row M6-C21).
     CatalogRecords,
-    /// A `tunnel-client` type. Covered by the matching walk in
-    /// `crates/tunnel-client/tests/example_configs.rs`; the relay crate cannot
+    /// A `tunnel-exit-node` type. Covered by the matching walk in
+    /// `crates/tunnel-exit-node/tests/example_configs.rs`; the relay crate cannot
     /// construct those parsers.
     Client,
 }
@@ -148,7 +148,7 @@ fn every_checked_in_example_is_classified_and_parsed_by_its_serving_parser() {
                 );
             }
             ExampleParser::Client => {
-                // Asserted by the tunnel-client walk. Confirm only that the
+                // Asserted by the tunnel-exit-node walk. Confirm only that the
                 // relay parsers do not silently accept a client document, so a
                 // misclassified file cannot pass both walks vacuously.
                 assert!(

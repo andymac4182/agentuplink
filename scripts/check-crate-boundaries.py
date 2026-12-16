@@ -25,6 +25,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / "Cargo.lock"
+WORKSPACE_MANIFEST = ROOT / "Cargo.toml"
+TOOLCHAIN_FILE = ROOT / "rust-toolchain.toml"
 VENDOR = ROOT / "vendor"
 PATCHES = ("h3", "h3-quinn", "quinn-proto")
 TREE_LINE = re.compile(r"^(\d+)([A-Za-z0-9_-]+) v\S+")
@@ -46,20 +48,59 @@ class Fixture:
     features: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
+def workspace_edition() -> str:
+    """Use the root package edition for every independent consumer."""
+    try:
+        document = tomllib.loads(WORKSPACE_MANIFEST.read_text(encoding="utf-8"))
+        edition = document["workspace"]["package"]["edition"]
+    except (KeyError, OSError, tomllib.TOMLDecodeError) as error:
+        raise GateError(f"cannot read workspace edition from {WORKSPACE_MANIFEST}: {error}") from error
+    if not isinstance(edition, str) or not edition:
+        raise GateError(f"workspace edition is invalid in {WORKSPACE_MANIFEST}")
+    return edition
+
+
+def root_toolchain() -> str:
+    """Pin Cargo invocations to the repository's Rust toolchain."""
+    try:
+        document = tomllib.loads(TOOLCHAIN_FILE.read_text(encoding="utf-8"))
+        channel = document["toolchain"]["channel"]
+    except (KeyError, OSError, tomllib.TOMLDecodeError) as error:
+        raise GateError(f"cannot read root toolchain from {TOOLCHAIN_FILE}: {error}") from error
+    if not isinstance(channel, str) or not channel:
+        raise GateError(f"root toolchain channel is invalid in {TOOLCHAIN_FILE}")
+    return channel
+
+
+def root_environment() -> dict[str, str]:
+    env = os.environ.copy()
+    # Independent roots do not inherit Cargo's workspace toolchain discovery.
+    # Always use the checked-in pin (currently Rust 1.100.1), including CI.
+    env["RUSTUP_TOOLCHAIN"] = root_toolchain()
+    return env
+
+
 DEVICE_SOURCE = """\
 fn main() {
-    let _: Option<tunnel_client::ConnectOptions> = None;
-    let _: Option<tunnel_client::ConnectCancellation> = None;
+    let _: Option<tunnel_exit_node::ConnectOptions> = None;
+    let _: Option<tunnel_exit_node::ConnectCancellation> = None;
     let _: Option<tunnel_identity::TlsIdentity> = None;
     let _: Option<tunnel_device_key::HardwareKey> = None;
-    let _ = tunnel_client::DeviceKeyPolicy::RequireHardware;
-    let _ = tunnel_client::credentials::generate_device_csr_with_policy;
-    let _ = tunnel_client::credentials::PinnedCredentials::from_device_key;
+    let _ = tunnel_exit_node::DeviceKeyPolicy::RequireHardware;
+    let _ = tunnel_exit_node::credentials::generate_device_csr_with_policy;
+    let _ = tunnel_exit_node::credentials::PinnedCredentials::from_device_key;
     let _: Option<tunnel_identity::SpkiSha256> = None;
     let _: Option<tunnel_fs_core::VirtualPath> = None;
     let _: Option<tunnel_fs_ninep::record::Record> = None;
     let _: Option<tunnel_fs_ninep::record::RecordDecoder> = None;
     let _ = tunnel_identity::spki_sha256_from_der(&[]);
+    let _ = tunnel_identity::load_direct_device_client_config_from_pem_with_alpn;
+    let _ = tunnel_identity::load_direct_device_server_config_from_pem_with_alpn;
+    let _ = tunnel_identity::KeyProofSigner::new_ml_dsa_65;
+    let _ = tunnel_identity::KeyProofVerifier::from_ml_dsa_65_client_ca_pem;
+    let _ = tunnel_identity::require_ml_dsa_65_root_certificates;
+    let _ = tunnel_identity::verify_ml_dsa_65_device_certificate_chain_pem;
+    let _ = tunnel_identity::process_provider_is_aws_lc_rs;
     let _: Option<tunnel_fs_provider::record::RecordDecoder> =
         None::<tunnel_fs_ninep::record::RecordDecoder>;
     let _ = tunnel_fs_core::default_limits();
@@ -67,9 +108,25 @@ fn main() {
 }
 """
 
+CALLER_SOURCE = """\
+fn main() {
+    let _: Option<tunnel_caller::Caller> = None;
+    let _: Option<tunnel_caller::CallerConfig> = None;
+    let _: Option<tunnel_caller::Origin> = None;
+    let _: Option<tunnel_caller::Trust> = None;
+    let _: Option<tunnel_caller::Target> = None;
+    let _: Option<tunnel_caller::ServiceRoute> = None;
+    let _: Option<tunnel_caller::CallRequest> = None;
+    let _: Option<tunnel_caller::CallResponse> = None;
+    let _: Option<tunnel_http_forward::Profile> = None;
+    let _ = tunnel_identity::process_provider_is_aws_lc_rs;
+    let _ = tunnel_identity::require_ml_dsa_65_root_certificates;
+}
+"""
+
 CUA_DEVICE_SOURCE = """\
 fn main() {
-    let _: Option<tunnel_client::ConnectOptions> = None;
+    let _: Option<tunnel_exit_node::ConnectOptions> = None;
     let _: Option<tunnel_cua_device::DeviceState> = None;
     let _: Option<tunnel_cua_device::Dispatcher> = None;
 }
@@ -133,46 +190,46 @@ RELAY_STACK = names("axum", "tunnel-relay", "tunnel-transport", *PATCHES, "quinn
 FIXTURES = (
     Fixture(
         "m0-20-device-consumer",
-        ("tunnel-client", "tunnel-device-key", "tunnel-identity", "tunnel-fs-core", "tunnel-fs-ninep", "tunnel-fs-provider"),
+        ("tunnel-exit-node", "tunnel-device-key", "tunnel-identity", "tunnel-fs-core", "tunnel-fs-ninep", "tunnel-fs-provider"),
         DEVICE_SOURCE,
-        {"tunnel-client": names("tunnel-device-key", "tunnel-identity", "tunnel-fs-ninep")},
+        {"tunnel-exit-node": names("tunnel-device-key", "tunnel-identity", "tunnel-fs-ninep")},
         {},
         {
-            "tunnel-client": RELAY_STACK | names("tunnel-cua-device", "tunnel-cua-fixture", "tunnel-masque"),
+            "tunnel-exit-node": RELAY_STACK | names("tunnel-cua-device", "tunnel-cua-fixture", "tunnel-masque"),
             "tunnel-identity": RELAY_STACK | names("tokio", "tunnel-device-key"),
-            "tunnel-device-key": RELAY_STACK | names("tokio", "tunnel-client", "tunnel-identity", "tunnel-catalog"),
+            "tunnel-device-key": RELAY_STACK | names("tokio", "tunnel-exit-node", "tunnel-identity", "tunnel-catalog"),
         },
     ),
     Fixture(
         "m0-20-cua-device-consumer",
-        ("tunnel-client", "tunnel-cua-device"),
+        ("tunnel-exit-node", "tunnel-cua-device"),
         CUA_DEVICE_SOURCE,
-        {"tunnel-client": names("tunnel-cua-device")},
+        {"tunnel-exit-node": names("tunnel-cua-device")},
         {},
-        {"tunnel-client": RELAY_STACK | names("tunnel-cua-fixture")},
-        features={"tunnel-client": ("cua",)},
+        {"tunnel-exit-node": RELAY_STACK | names("tunnel-cua-fixture")},
+        features={"tunnel-exit-node": ("cua",)},
     ),
     Fixture(
         "m0-23-masque-consumer",
-        ("tunnel-client", "tunnel-masque"),
+        ("tunnel-exit-node", "tunnel-masque"),
         """fn main() {
-    let _ = tunnel_client::ConnectionTransport::Masque;
-    let _ = tunnel_client::ConnectionTransport::MasqueH2;
-    let _ = tunnel_client::ConnectionTransport::Auto;
+    let _ = tunnel_exit_node::ConnectionTransport::Masque;
+    let _ = tunnel_exit_node::ConnectionTransport::MasqueH2;
+    let _ = tunnel_exit_node::ConnectionTransport::Auto;
     let _ = tunnel_masque::connect;
     let _ = tunnel_masque::connect_h2;
     let _ = tunnel_masque::Role::Data;
     let _: Option<tunnel_masque::Socket> = None;
 }
 """,
-        {"tunnel-client": names("tunnel-masque"), "tunnel-masque": names("tunnel-identity")},
+        {"tunnel-exit-node": names("tunnel-masque"), "tunnel-masque": names("tunnel-identity")},
         {"tunnel-masque": names(*PATCHES)},
         {
             package: names("axum", "tunnel-relay", "tunnel-transport", "tunnel-cua-fixture")
-            for package in ("tunnel-client", "tunnel-masque")
+            for package in ("tunnel-exit-node", "tunnel-masque")
         },
         patches=True,
-        features={"tunnel-client": ("masque",)},
+        features={"tunnel-exit-node": ("masque",)},
     ),
     Fixture(
         "m0-20-services-consumer",
@@ -210,6 +267,25 @@ FIXTURES = (
         {"tunnel-relay": names(*PATCHES)},
         {"tunnel-relay": names("tunnel-fs-provider", "tunnel-fs-host", "tunnel-device-key")},
         patches=True,
+    ),
+    Fixture(
+        "m0-24-caller-consumer",
+        ("tunnel-caller", "tunnel-http-forward", "tunnel-identity"),
+        CALLER_SOURCE,
+        {"tunnel-caller": names("tunnel-http-forward", "tunnel-identity")},
+        {},
+        {
+            "tunnel-caller": RELAY_STACK | names(
+                "tunnel-exit-node",
+                "tunnel-masque",
+                "tunnel-catalog",
+                "tunnel-cluster",
+                "tunnel-cua-device",
+                "tunnel-cua-fixture",
+                "tunnel-fs-host",
+                "tunnel-fs-provider",
+            ),
+        },
     ),
 )
 
@@ -266,7 +342,7 @@ def manifest(fixture: Fixture) -> str:
         "[package]",
         f"name = {json.dumps(fixture.name)}",
         'version = "0.0.0"',
-        'edition = "2024"',
+        f"edition = {json.dumps(workspace_edition())}",
         "publish = false",
         "",
         "[dependencies]",
@@ -296,11 +372,9 @@ def check_fixture(
         (root / "Cargo.toml").write_text(manifest(fixture), encoding="utf-8")
         (root / "src" / "main.rs").write_text(fixture.source, encoding="utf-8")
         shutil.copy2(LOCK, root / "Cargo.lock")
-        env = os.environ.copy()
         # Cargo runs outside ROOT for the consumer. Rustup would otherwise
         # ignore the workspace pin and silently pick the host default.
-        toolchain = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))
-        env.setdefault("RUSTUP_TOOLCHAIN", toolchain["toolchain"]["channel"])
+        env = root_environment()
         env["CARGO_TARGET_DIR"] = str(target_dir)
 
         document = metadata(cargo, root, env)
@@ -360,7 +434,7 @@ def main(argv: list[str]) -> int:
     seed = lock_records(LOCK)
     with tempfile.TemporaryDirectory(prefix="m0-20-cargo-target-") as target_dir:
         # The authority is a binary and cannot be an external dependency.
-        packages, direct = tree(args.cargo, ROOT, "tunnel-authority", args.target, os.environ.copy())
+        packages, direct = tree(args.cargo, ROOT, "tunnel-authority", args.target, root_environment())
         if "tunnel-identity" not in direct or packages & RELAY_STACK:
             raise GateError(f"authority must use identity without relay transport: {sorted(packages & RELAY_STACK)}")
         for fixture in FIXTURES:

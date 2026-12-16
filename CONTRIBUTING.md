@@ -5,25 +5,36 @@ the matching protocol/design document, and the [M1 harness guide](docs/m1-harnes
 Keep implementation, planned behavior, and verified evidence separate in code,
 tests, and documentation.
 
-Hosted verification: [M1 CI checks](https://github.com/andymac4182/agent-tunnel/pull/10/checks).
+Historical hosted-check reference: [M1 CI checks](https://github.com/andymac4182/agent-tunnel/pull/10/checks).
+
+The current checkout is pinned to Rust 1.100.1 in `rust-toolchain.toml` (the
+workspace declares Rust 1.100 as its minimum). The hosted-check link above is
+historical provenance, not current hosted verification.
 
 ## Current verification evidence
 
-The local M1 gate passed on 2026-09-09 on macOS arm64 with Rust 1.95.0 and
+Historical local M1 evidence: the gate passed on 2026-09-09 on macOS arm64 with Rust 1.95.0 and
 Redis 8.4: formatting, strict Clippy, 62 workspace tests, five explicit Redis
 integration tests, the full real-socket/CLI/H3 acceptance harness and the
-same-dataset Redis AOF restart check. Hosted CI results are linked in this document. The [harness guide](docs/m1-harness.md) records the runnable boundary.
+same-dataset Redis AOF restart check. This does not establish current or hosted
+verification; rerun the commands below with Rust 1.100.1. The [harness guide](docs/m1-harness.md) records the runnable boundary.
 
 ## M1 boundaries
 
-The client has two configuration types. `tunnel-client config check --config
-PATH` parses the live `RuntimeConfig`; the legacy `tunnel-client check-config
+The current executable/package is `tunnel-exit-node`, and its Rust library is
+imported as `tunnel_exit_node`. The `tunnel_core` import is retained only for
+the legacy `ClientConfig`/`RotationConfig` compatibility surface; it is not a
+second client executable, and `tunnel-client` is not a current command. The
+client has two configuration types. `tunnel-exit-node config check --config
+PATH` parses the live `RuntimeConfig`; the legacy `tunnel-exit-node check-config
 [PATH]` command parses `tunnel_core::ClientConfig` and its historical rotation
 fields. The client provisions a private key and CSR locally, relies on an
 approved external issuer, and imports only a matching certificate chain plus a
-separate server CA bundle. It opens one mTLS control WebSocket and one mTLS
-data WebSocket. M1 closes both on transport failure and requires a fresh
-session; it does not rotate data sockets or replay retained operations.
+separate server CA bundle. The default path opens one mTLS control WebSocket
+and one mTLS data WebSocket. The current opt-in `masque` feature can carry the
+same pair over direct H3/H2 CONNECT-UDP; WebSocket remains the compatibility
+default. The historical M1 path closes both on transport failure and requires
+a fresh session; it does not rotate data sockets or replay retained operations.
 
 The relay's `serve --config PATH` command reads its OIDC issuer/audience/JWKS,
 `redis_url`, `redis_namespace`, `deployment_incarnation`, and TLS paths before
@@ -31,6 +42,13 @@ starting the consumer HTTPS and device mTLS listeners. Its `check-config [PATH]`
 command remains the legacy bootstrap validator. M1 exposes the synthetic `echo`
 export only. MCP, filesystem, ACP, and computer-use adapters are later
 milestones.
+
+Direct device sockets and private relay-peer HTTP/3 use the AWS-LC provider,
+TLS 1.3, strict ML-DSA-65 certificate-chain validation, and the
+`X25519MLKEM768` hybrid key exchange only. The CloudFront compatibility profile
+is an explicit classical-mTLS exception for WebSocket/HTTP/1.1 viewer
+passthrough; it must not be used as evidence for the direct device or peer
+profile.
 
 Redis is the M1 authority for tenant, user, membership, device, service, grant,
 and credential records. A Redis URL or namespace does not by itself establish
@@ -43,10 +61,17 @@ approved public-key pins, and body/deadline limits. It is separate from the M7
 three-relay cluster, Redis membership/key approval, ownership, fencing, and
 recovery work.
 
+For an end-user deployment, put Redis, the relay/authority and any public Node
+server on controlled server hosts. Install `tunnel-exit-node` (or embed
+`client-napi`) on each enrolled desktop; it dials out and keeps its private key
+there. A server-side relay never receives a desktop private key. Use a
+dedicated disposable VM for computer-use and acceptance tests, never a
+contributor's active desktop.
+
 ## Local checks
 
-Run from the repository root with the pinned Rust toolchain and committed
-lockfile:
+Run from the repository root with Rust 1.100.1 (the pinned toolchain) and the
+committed lockfile:
 
 ```sh
 cargo build --workspace --locked --bins
@@ -54,9 +79,9 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
-cargo run --locked -p tunnel-client -- \
+cargo run --locked -p tunnel-exit-node -- \
   config check --config examples/m1-client.toml
-cargo run --locked -p tunnel-client -- \
+cargo run --locked -p tunnel-exit-node -- \
   check-config examples/client.toml
 cargo run --locked -p tunnel-relay -- \
   check-config examples/relay.toml
@@ -86,8 +111,8 @@ evidence/redaction rules.
 
 When reporting a check, include the commit, toolchain, operating system, exact
 command, and result. The local M1 evidence above includes real HTTPS/WSS CLI
-traffic, admission negatives, and private H3 success/negative probes. Hosted
-CI remains pending. Do not turn a local unit test, an in-process router call,
+traffic, admission negatives, and private H3 success/negative probes. No
+current hosted verification is asserted here. Do not turn a local unit test, an in-process router call,
 or an unexecuted Redis job into a claim of real-socket acceptance.
 
 ## Redis persistence and recovery
@@ -114,6 +139,13 @@ backup/restore, access control, startup readiness, and the fail-closed result
 when authority is unavailable or its incarnation changes. Do not treat
 discovery, replica acknowledgement, or a Redis mutation as proof of relay
 identity, ownership, or application side effects.
+
+Production relay serving accepts only a verified `rediss://` endpoint. For a
+managed Redis service, use its writable primary DNS endpoint with cluster mode
+disabled (and database 0 where the provider requires it); do not use a
+cluster-mode, read-only, serverless or automatic-failover endpoint. The relay
+configuration validator rejects those ElastiCache endpoint forms and does not
+claim transparent Redis promotion.
 
 ## Test data and desktop safety
 
@@ -148,7 +180,8 @@ Use `--locked` for Cargo validation and keep `Cargo.lock` committed. CI must run
 formatting, strict Clippy, and workspace tests on the supported Linux, macOS,
 and Windows jobs, build the workspace binaries, and keep the Redis-backed M1
 acceptance result visible. The local acceptance and AOF restart results are
-recorded above; CI results are linked in this document. A green configuration check alone
+recorded above; historical CI links are provenance only, not current hosted
+verification. A green configuration check alone
 does not prove mTLS, tenant isolation, adapter compatibility, cluster routing,
 or release readiness.
 

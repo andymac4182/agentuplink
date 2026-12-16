@@ -480,24 +480,24 @@ async fn stop_client_until(
 fn revocation_terminal_observation(client: &ConnectionHandle) -> Option<bool> {
     let readiness = client.readiness();
     match &*readiness.borrow() {
-        tunnel_client::Readiness::Closed { reason } => Some(reason == "control read failed"),
+        tunnel_exit_node::Readiness::Closed { reason } => Some(reason == "control read failed"),
         _ => None,
     }
 }
 
 fn is_expected_revocation_stop(
-    error: &tunnel_client::ClientError,
-    readiness: &tunnel_client::Readiness,
+    error: &tunnel_exit_node::ClientError,
+    readiness: &tunnel_exit_node::Readiness,
 ) -> bool {
     matches!(
         error,
-        tunnel_client::ClientError::Transport {
+        tunnel_exit_node::ClientError::Transport {
             scope: "control read",
             ..
         }
     ) && matches!(
         readiness,
-        tunnel_client::Readiness::Closed { reason } if reason == "control read failed"
+        tunnel_exit_node::Readiness::Closed { reason } if reason == "control read failed"
     )
 }
 
@@ -758,7 +758,7 @@ impl super::ProductionCluster {
             })?;
             let client = timeout(
                 startup_remaining(startup_deadline, "tenant-A connector startup")?,
-                tunnel_client::connect(ConnectOptions {
+                tunnel_exit_node::connect(ConnectOptions {
                     config: profile.config,
                     cancellation: CancellationToken::new(),
                     profile: TransportProfile::M2,
@@ -855,7 +855,7 @@ impl super::ProductionCluster {
             revoked_spki = device_b.certificate.spki_fingerprint_sha256()?;
             let client_b = timeout(
                 startup_remaining(startup_deadline, "tenant-B connector startup")?,
-                tunnel_client::connect(ConnectOptions {
+                tunnel_exit_node::connect(ConnectOptions {
                     config: profile_b.config,
                     cancellation: CancellationToken::new(),
                     profile: TransportProfile::M2,
@@ -1076,7 +1076,7 @@ mod terminal_cleanup_tests {
         DeviceRevocationEvidence, is_expected_revocation_stop, validate_device_revocation_evidence,
     };
     use crate::acceptance_test_support::assert_rejected;
-    use tunnel_client::{ClientError, Readiness};
+    use tunnel_exit_node::{ClientError, Readiness};
 
     #[test]
     fn accepts_only_the_observed_revocation_terminal_result() {

@@ -75,7 +75,7 @@
 //! already exist, so this crate inherits rather than rebuilds them:
 //! [`tunnel_deadman::Deadman::arm`] warns once per process,
 //! [`tunnel_deadman::availability`] answers before any child exists, and
-//! `tunnel-client doctor` reports `process_containment` as a **degradation,
+//! `tunnel-exit-node doctor` reports `process_containment` as a **degradation,
 //! not a refusal** — it changes neither the verdict nor the exit code.
 //!
 //! The third layer was, until M6-C07, only nominally a layer: `doctor`

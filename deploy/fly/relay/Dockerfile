@@ -13,13 +13,13 @@
 # entrypoint writes them at start-up from Fly secrets (environment variables)
 # into a directory only the relay user can read.
 
-# Toolchain pinned to rust-toolchain.toml (1.95.0). The digest is the
+# Toolchain pinned to rust-toolchain.toml (1.100.1). The digest is the
 # multi-architecture index, so the same line builds arm64 locally and amd64 on
 # Fly's builders.
-FROM rust:1.95.0@sha256:f49565f188ee00bc2a18dd418183f2c5f23ef7d6e691890517ed341a598f67c3 AS build
+FROM rust:1.100.1@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS build
 # rust-toolchain.toml also lists rustfmt and clippy. Naming the toolchain here
 # stops rustup from downloading components a release build does not use.
-ENV RUSTUP_TOOLCHAIN=1.95.0 \
+ENV RUSTUP_TOOLCHAIN=1.100.1 \
     CARGO_TERM_COLOR=never
 ARG CARGO_BUILD_JOBS=2
 # Optional CA bundle for builders behind an HTTPS proxy. It is mounted only
@@ -41,7 +41,7 @@ RUN --mount=type=bind,source=.,target=/source,readonly \
  && python3 /source/scripts/container_notices.py stage --root /source --package tunnel-relay \
       --binary /usr/local/bin/tunnel-relay --output /usr/local/share/licenses/agentuplink
 
-FROM debian:trixie-slim@sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 # A fixed, unprivileged identity. The secrets directory is owner-only because
 # the relay's Redis TLS loader refuses a private key readable by anyone else,
 # and it sits under /var/lib because the loader also refuses any path with a

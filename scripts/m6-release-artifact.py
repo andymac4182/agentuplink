@@ -168,7 +168,7 @@ from package_release import GUIDE, stage_documents, unresolved_links  # noqa: E4
 # The pinned toolchain, asserted rather than hoped for.  A bundle built by a
 # different rustc is a different artifact; recording the version without
 # checking it would be a provenance field that proves nothing.
-PINNED_RUST = "1.95.0"
+PINNED_RUST = "1.100.1"
 
 # Floors.  Each exists because the corresponding "scanned nothing" failure is
 # indistinguishable from a pass without it.  Measured at ec663a7: the bundle
@@ -188,7 +188,7 @@ MIN_EMBEDDED_LICENCE_BYTES = 300_000
 
 # The binaries a tester needs, and why each is here.
 #
-#   tunnel-client   the device CLI -- the thing a tester runs.
+#   tunnel-exit-node   the device CLI -- the thing a tester runs.
 #   tunnel-relay    the server half; without it a tester has one end of a
 #                   tunnel.
 #   tunnel-authority the separate offline operator tool; its signing keys
@@ -201,7 +201,7 @@ MIN_EMBEDDED_LICENCE_BYTES = 300_000
 #
 # `tunnel-test-harness` and the three `*-fixture` binaries are deliberately
 # absent: they are test scaffolding, not something an outside tester runs.
-BUNDLE_BINARIES = ("tunnel-client", "tunnel-relay", "tunnel-deadman", "tunnel-authority")
+BUNDLE_BINARIES = ("tunnel-exit-node", "tunnel-relay", "tunnel-deadman", "tunnel-authority")
 
 # Configuration examples a tester needs in order to run the config checks at
 # all.  These are the same files CI dry-runs.
@@ -432,6 +432,22 @@ def stranger_env(workdir: Path) -> dict[str, str]:
         "HOME": str(workdir),
         "TMPDIR": str(workdir),
     }
+
+
+def documentation_env(home: Path) -> dict[str, str]:
+    """Expose only the chosen OpenSSL executable for the two PKI rehearsals.
+
+    The system command can be LibreSSL or OpenSSL 3.0. Adding the caller's
+    whole bin directory would also give the extracted bundle access to Cargo.
+    """
+    env = stranger_env(home)
+    openssl = shutil.which("openssl")
+    if openssl:
+        tools = home / "issuer-tools"
+        tools.mkdir(mode=0o700)
+        (tools / "openssl").symlink_to(Path(openssl).resolve(strict=True))
+        env["PATH"] = f"{tools}:{env['PATH']}"
+    return env
 
 
 def cargo_is_unreachable(env: dict[str, str]) -> bool:
@@ -1128,7 +1144,7 @@ def check_assets(bundle: Path) -> Result:
     # The sentinel, checked by replaying the product's own resolution rule and
     # then executing the result.
     #
-    # **Why not `tunnel-client doctor`, which is the surface that reports
+    # **Why not `tunnel-exit-node doctor`, which is the surface that reports
     # containment.**  When this check was written, doctor's answer could not
     # be read from an unpacked bundle at all: `inspect` built
     # `process_containment` before it even attempted to load the
@@ -1160,7 +1176,7 @@ def check_assets(bundle: Path) -> Result:
     # the thing the product deliberately does **not** do: it runs it.
     # Executing it is what tells an executable file of the right name from a
     # working sentinel.
-    client = bundle / "bin" / "tunnel-client"
+    client = bundle / "bin" / "tunnel-exit-node"
     sentinel = client.parent / "tunnel-deadman"
     if not sentinel.is_file():
         return Result("assets", False,
@@ -1232,7 +1248,7 @@ def check_assets(bundle: Path) -> Result:
 #: binary exactly when the hook is, so its absence from every bundled
 #: executable is the observable proof that no shipped binary can have its
 #: rotation held by an environment value.
-TEST_HOOK_MARKER = b"TUNNEL_CLIENT_TEST_HOLD"
+TEST_HOOK_MARKER = b"TUNNEL_EXIT_NODE_TEST_HOLD"
 
 
 def binaries_carrying_test_hooks(bundle: Path) -> list[str]:
@@ -1245,8 +1261,8 @@ def binaries_carrying_test_hooks(bundle: Path) -> list[str]:
 
 
 CLI_PROBES = (
-    ("tunnel-client", ["--help"], "tunnel-client"),
-    ("tunnel-client", ["--version"], "tunnel-client "),
+    ("tunnel-exit-node", ["--help"], "tunnel-exit-node"),
+    ("tunnel-exit-node", ["--version"], "tunnel-exit-node "),
     ("tunnel-relay", ["--help"], "tunnel-relay"),
     ("tunnel-authority", ["--help"], "sign-recovery-approval"),
 )
@@ -1295,7 +1311,7 @@ def check_cli(bundle: Path) -> Result:
                               witness="output-content")
 
         # A real config check, from the bundle, on the bundle's own example.
-        client = bundle / "bin" / "tunnel-client"
+        client = bundle / "bin" / "tunnel-exit-node"
         config = bundle / "examples" / "m1-client.toml"
         completed = run([str(client), "config", "check", "--config", str(config)],
                         cwd=work, env=env)
@@ -1607,7 +1623,7 @@ def check_targets(bundle: Path, manifest: Path | None = None) -> Result:
 # **The client exit-code table in docs/runtime.md is checked against the code
 # too.**  That table said of itself "nothing checks it against the code"; this
 # parses `Cause::code` and `Cause::exit_code` out of
-# `crates/tunnel-client/src/supervisor.rs` (the library module `Cause` moved to
+# `crates/tunnel-exit-node/src/supervisor.rs` (the library module `Cause` moved to
 # with the supervisor loop, task row E1-07) and requires every cause to sit in exactly
 # one table row whose status is the one the source selects.  A parse that
 # finds too few arms is a red, never a vacuous agreement.
@@ -1615,7 +1631,7 @@ def check_targets(bundle: Path, manifest: Path | None = None) -> Result:
 
 DOCS_OPERATOR = REPO / "docs" / "operator.md"
 DOCS_RUNTIME = REPO / "docs" / "runtime.md"
-DOCS_CLIENT_MAIN = REPO / "crates" / "tunnel-client" / "src" / "supervisor.rs"
+DOCS_CLIENT_MAIN = REPO / "crates" / "tunnel-exit-node" / "src" / "supervisor.rs"
 #: The name the guide calls the downloaded archive; the check stages the
 #: bundle under it, with a sidecar digest in the format `bundle` writes.
 DOCS_ARCHIVE_NAME = "agentuplink-bundle"
@@ -1637,7 +1653,7 @@ DOCS_PROSE_FENCES = ("toml", "text", "json")
 #: shape-only (`DOCS_SHAPE_ONLY_REFUSED_FLAGS`).
 DOCS_SHAPE_ONLY_PERMITTED = {
     ("tunnel-relay", "serve"),
-    ("tunnel-client", "connect"),
+    ("tunnel-exit-node", "connect"),
     ("tunnel-relay", "recovery-observe"),
     ("tunnel-relay", "recover"),
     ("tunnel-relay", "activate-first-incarnation"),
@@ -1685,7 +1701,8 @@ DOCS_PINNED_SECTIONS: dict[str, tuple[int, int, int]] = {
     # wrong-certificate `sed`, exit status only; `credentials create`; seven dry
     # runs, one of them a two-line refusal), 9 assertions, and the seven
     # Redis-writing day-2 commands as shape-only.
-    "2. Credential provisioning": (44, 51, 9),
+    # Point the rehearsal configuration at its generated public device CA.
+    "2. Credential provisioning": (45, 51, 9),
     # M6-C23 (reconnect): section 3.1's unreachable-relay rehearsal now
     # appends a bounded `[reconnect]` table (`printf`, exit status only) and
     # shows the backoff events of one retry (five assertion lines), then the
@@ -2002,8 +2019,8 @@ def shape_check(command: DocCommand, bundle: Path, work: Path,
         words = shlex.split(command.text.replace("\\\n", " "))
     except ValueError as error:
         return f"cannot be split as a shell command: {error}"
-    if not words or words[0] not in ("tunnel-client", "tunnel-relay"):
-        return ("a shape-only command must invoke tunnel-client or tunnel-relay; "
+    if not words or words[0] not in ("tunnel-exit-node", "tunnel-relay"):
+        return ("a shape-only command must invoke tunnel-exit-node or tunnel-relay; "
                 "nothing else can be shape-checked")
     if "--config" not in words or words.index("--config") + 1 >= len(words):
         return "has no --config PATH to replace, so it cannot be run safely"
@@ -2150,7 +2167,7 @@ def check_docs(bundle: Path, doc: Path | None = None, runtime_doc: Path | None =
         work = Path(tmp) / "download"
         home.mkdir()
         work.mkdir()
-        env = stranger_env(home)
+        env = documentation_env(home)
         if not cargo_is_unreachable(env):
             return Result("docs", False,
                           summary=f"cargo is still reachable on the narrowed PATH "
@@ -2205,13 +2222,15 @@ def check_docs(bundle: Path, doc: Path | None = None, runtime_doc: Path | None =
 #
 # * It first runs the whole `console` session exactly as `docs` does, then
 #   continues **in the directory the session left**: the rehearsal's device
-#   key, its certificate (signed by the rehearsal's throwaway CA), the client
-#   profile with that CA imported as its relay CA, and the records documents
-#   of sections 2.3 and 2.5 are the ones the guide's own commands produced.
-# * The relay's listener certificate is issued here by that same rehearsal
-#   CA (the guide says the rehearsal uses one CA for both), and the identity
-#   issuer is an RSA key from `openssl genpkey`, whose token this check signs
-#   with `openssl dgst`.  The relay configuration is the bundle's
+#   key, its ML-DSA-65 certificate (signed by the rehearsal's throwaway direct
+#   device CA), the client profile with that CA imported as its relay CA, and
+#   the records documents of sections 2.3 and 2.5 are the ones the guide's own
+#   commands produced.
+# * The direct device listener certificate is issued here by that same ML-DSA
+#   rehearsal CA.  Public consumer HTTPS and the Redis TLS forwarder use a
+#   separate ordinary WebPKI-shaped stand-in CA.  The identity issuer remains
+#   an RSA key from `openssl genpkey`, whose token this check signs with
+#   `openssl dgst`.  The relay configuration is the bundle's
 #   `examples/m1-relay.toml` with its placeholders filled in (it sets no
 #   `boot_id`; the filter below is for a bundle from before that).
 # * Each `sh shape-only` command that writes Redis or serves is taken **from
@@ -2243,7 +2262,7 @@ DOCS_REDIS_EXECUTED = {
     ("tunnel-relay", "revoke-device"),
     ("tunnel-relay", "revoke-credential"),
     ("tunnel-relay", "serve"),
-    ("tunnel-client", "connect"),
+    ("tunnel-exit-node", "connect"),
 }
 #: What each one-shot command must print, from the guide's prose: (exit
 #: status, fragments that must all appear).  `revoke-credential` names a
@@ -2403,14 +2422,37 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _openssl(args: list[str], cwd: Path, env: dict[str, str], stdin: bytes | None = None) -> bytes:
+def _openssl(args: list[str], cwd: Path, env: dict[str, str], stdin: bytes | None = None,
+             *, direct: bool = False) -> bytes:
     completed = subprocess.run(["openssl", *args], cwd=str(cwd), env=env, input=stdin,
                                capture_output=True, timeout=60, check=False)
     if completed.returncode != 0:
+        if direct or "ML-DSA-65" in args:
+            raise DocsRedisFailure(
+                "fixture-setup-failed",
+                "direct TLS fixtures require OpenSSL 3.5+ with ML-DSA-65 support",
+            )
         raise DocsRedisFailure("fixture-setup-failed",
                                f"openssl {args[0]} failed: "
                                f"{completed.stderr.decode(errors='replace')[:200]}")
     return completed.stdout
+
+
+def _require_ml_dsa_certificate(path: Path, cwd: Path, env: dict[str, str], label: str) -> None:
+    """Fail closed if the guide session did not issue a direct ML-DSA leaf/CA."""
+    try:
+        text = _openssl(["x509", "-in", str(path), "-text", "-noout"], cwd, env,
+                        direct=True).decode(errors="replace")
+    except DocsRedisFailure as error:
+        raise DocsRedisFailure(
+            "fixture-setup-failed",
+            f"{label} must be an ML-DSA-65 certificate; use OpenSSL 3.5+ for the direct TLS fixture",
+        ) from error
+    if "ML-DSA-65" not in text:
+        raise DocsRedisFailure(
+            "fixture-setup-failed",
+            f"{label} must be an ML-DSA-65 certificate; the guide session produced another key type",
+        )
 
 
 def _set_key(document: str, key: str, value: str) -> str:
@@ -2514,18 +2556,49 @@ def _prepare_deployment(root: Path, env: dict[str, str], redis_host: str, redis_
             raise DocsRedisFailure("session-state-missing",
                                    f"the session did not leave {needed.relative_to(root)}; "
                                    f"the guide's rehearsal changed shape")
-    # The relay's listener identity and the Redis TLS forwarder's, from the
-    # rehearsal CA (one CA for both, as section 2.1 says).
-    listener_key, listener_cert = base / "listener-key.pem", base / "listener-cert.pem"
-    (base / "listener-ext.cnf").write_text(
+    # The guide's direct-device CA and leaf must use the production algorithm;
+    # the bundled credentials command owns the device private key and CSR.
+    _require_ml_dsa_certificate(ca, base, env, "trial-ca/ca.pem")
+    _require_ml_dsa_certificate(root / "trial" / "device-cert.pem", base, env,
+                                "trial/device-cert.pem")
+
+    # Public consumer HTTPS and the Redis TLS forwarder intentionally use a
+    # separate normal-WebPKI-shaped stand-in.  This is not the direct-device
+    # trust root and does not weaken the ML-DSA listener path.
+    public_ca, public_ca_key = base / "public-ca.pem", base / "public-ca-key.pem"
+    _openssl(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+              "-nodes", "-days", "2", "-subj", "/CN=m6 docs-redis public CA",
+              "-addext", "basicConstraints=critical,CA:TRUE", "-addext",
+              "keyUsage=critical,keyCertSign,cRLSign", "-keyout", str(public_ca_key),
+              "-out", str(public_ca)], base, env)
+    listener_key, listener_cert = base / "public-listener-key.pem", base / "public-listener-cert.pem"
+    (base / "public-listener-ext.cnf").write_text(
         "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\n"
         "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n"
         "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n")
-    _openssl(["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
-              "-keyout", str(listener_key), "-out", str(base / "listener.csr")], base, env)
-    _openssl(["x509", "-req", "-in", str(base / "listener.csr"), "-CA", str(ca),
+    _openssl(["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+              "-nodes", "-subj", "/CN=localhost", "-keyout", str(listener_key),
+              "-out", str(base / "public-listener.csr")], base, env)
+    _openssl(["x509", "-req", "-in", str(base / "public-listener.csr"), "-CA",
+              str(public_ca), "-CAkey", str(public_ca_key), "-CAcreateserial", "-days", "1",
+              "-extfile", str(base / "public-listener-ext.cnf"), "-out", str(listener_cert)],
+             base, env)
+
+    # A direct relay/device endpoint needs its own ML-DSA-65 key and leaf,
+    # signed by the guide's direct-device CA; do not pass a digest flag.
+    device_listener_key = base / "device-listener-key.pem"
+    device_listener_cert = base / "device-listener-cert.pem"
+    _openssl(["req", "-new", "-newkey", "ML-DSA-65", "-nodes", "-subj",
+              "/CN=m6 docs-redis direct relay", "-keyout", str(device_listener_key),
+              "-out", str(base / "device-listener.csr")], base, env, direct=True)
+    (base / "device-listener-ext.cnf").write_text(
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n"
+        "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n"
+        "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n")
+    _openssl(["x509", "-req", "-in", str(base / "device-listener.csr"), "-CA", str(ca),
               "-CAkey", str(ca_key), "-CAcreateserial", "-days", "1",
-              "-extfile", str(base / "listener-ext.cnf"), "-out", str(listener_cert)], base, env)
+              "-extfile", str(base / "device-listener-ext.cnf"), "-out",
+              str(device_listener_cert)], base, env, direct=True)
     # The identity issuer stand-in and its one-key JWKS.
     issuer_key = base / "issuer-key.pem"
     _openssl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
@@ -2546,15 +2619,16 @@ def _prepare_deployment(root: Path, env: dict[str, str], redis_host: str, redis_
         ("oidc_jwks_path", _toml_string(jwks)),
         ("redis_url", json.dumps(f"rediss://localhost:{forwarder.port}/{database}")),
         ("redis_namespace", json.dumps(namespace)),
-        ("device_tls_cert_chain", _toml_string(listener_cert)),
-        ("device_tls_private_key", _toml_string(listener_key)),
+        ("device_tls_cert_chain", _toml_string(device_listener_cert)),
+        ("device_tls_private_key", _toml_string(device_listener_key)),
         ("device_tls_client_ca", _toml_string(ca)),
         ("consumer_tls_cert_chain", _toml_string(listener_cert)),
         ("consumer_tls_private_key", _toml_string(listener_key)),
         ("deployment_incarnation", json.dumps(namespace)),
     ):
         relay = _set_key(relay, key, value)
-    (base / "relay.toml").write_text(f"redis_tls_root_ca_path = {_toml_string(ca)}\n{relay}")
+    (base / "relay.toml").write_text(
+        f"redis_tls_root_ca_path = {_toml_string(public_ca)}\n{relay}")
     client = (root / "trial" / "client.toml").read_text()
     if "wss://relay.example.test/" not in client:
         raise DocsRedisFailure("session-state-missing",
@@ -2568,7 +2642,8 @@ def _prepare_deployment(root: Path, env: dict[str, str], redis_host: str, redis_
     canary = tomllib.loads(client)
     exports = canary.get("exports", {})
     return {
-        "forwarder": forwarder, "consumer": consumer, "ca": ca, "issuer_key": issuer_key,
+        "forwarder": forwarder, "consumer": consumer, "ca": public_ca,
+        "device_ca": ca, "issuer_key": issuer_key,
         "subject": catalog["user"]["oidc_subject"], "device": catalog["device"]["id"],
         "service": catalog["service"]["id"],
         "canary": next((table.get("device_canary") for table in exports.values()
@@ -2613,7 +2688,7 @@ def check_docs_redis(bundle: Path, archive: Path | None = None, redis_url: str |
         home, work = Path(tmp) / "home", Path(tmp) / "download"
         home.mkdir()
         work.mkdir()
-        env = stranger_env(home)
+        env = documentation_env(home)
         try:
             stage_archive(bundle, work, archive)
         except FileNotFoundError as error:
@@ -2649,7 +2724,7 @@ def check_docs_redis(bundle: Path, archive: Path | None = None, redis_url: str |
                                                f"{where} did not reach `tunnel-relay listening`: "
                                                f"{relay.lines[-5:]!r}")
                     continue
-                if key == ("tunnel-client", "connect"):
+                if key == ("tunnel-exit-node", "connect"):
                     device = _Background(mapped, root, env, Path(tmp) / "connect.log")
                     background.append(device)
                     echo_line = _echo_through(deployment, root, env, where, device)
@@ -2699,8 +2774,9 @@ def check_docs_redis(bundle: Path, archive: Path | None = None, redis_url: str |
     result.note(f"namespace {namespace}: {removed} key(s) deleted afterwards")
     result.note("the guide's `serve` refused the activated, unprovisioned namespace with "
                 "class=unprovisioned and wrote nothing (M6-C34)")
-    result.note("listener certificates and the identity issuer are this check's stand-ins, "
-                "issued by the rehearsal's throwaway CA and an openssl RSA key")
+    result.note("direct device CA, device leaf and relay listener use ML-DSA-65/TLS 1.3; "
+                "public consumer and Redis TLS use a separate WebPKI-shaped stand-in; "
+                "the identity issuer remains an openssl RSA key")
     return result
 
 
@@ -2849,7 +2925,7 @@ def control_provenance_binary_swapped(bundle: Path) -> tuple[bool, str]:
     """The hash proves the bytes; this proves the hash is checked against them."""
     with tempfile.TemporaryDirectory() as tmp:
         copy = copy_bundle(bundle, Path(tmp))
-        shutil.copy2(copy / "bin" / "tunnel-deadman", copy / "bin" / "tunnel-client")
+        shutil.copy2(copy / "bin" / "tunnel-deadman", copy / "bin" / "tunnel-exit-node")
         return expect_red("provenance", copy, "binary-digest-mismatch")
 
 
@@ -3138,7 +3214,7 @@ def control_cli_content_not_exit_status(bundle: Path) -> tuple[bool, str]:
     """
     with tempfile.TemporaryDirectory() as tmp:
         copy = copy_bundle(bundle, Path(tmp))
-        stub = copy / "bin" / "tunnel-client"
+        stub = copy / "bin" / "tunnel-exit-node"
         stub.write_text("#!/bin/sh\nexit 0\n")
         stub.chmod(stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         return expect_red("cli", copy, "output-content")
@@ -3153,7 +3229,7 @@ def control_cli_test_hook_in_shipped_binary(bundle: Path) -> tuple[bool, str]:
     """
     with tempfile.TemporaryDirectory() as tmp:
         copy = copy_bundle(bundle, Path(tmp))
-        client = copy / "bin" / "tunnel-client"
+        client = copy / "bin" / "tunnel-exit-node"
         client.write_bytes(client.read_bytes() + TEST_HOOK_MARKER)
         return expect_red("cli", copy, "test-hook-in-shipped-binary")
 
@@ -3761,7 +3837,7 @@ def _expect_red_at(needle: str, bundle: Path, witness: str, **kwargs) -> tuple[b
     red would carry the right witness for the wrong reason.  The first draft
     of the silent-client control did exactly that -- it went red at the
     `shasum -c` step, because the stub no longer matched `SHA256SUMS`, and
-    never reached a `tunnel-client` command at all.
+    never reached a `tunnel-exit-node` command at all.
     """
     ok, detail = expect_red("docs", bundle, witness, **kwargs)
     if ok and needle not in detail:
@@ -3817,9 +3893,9 @@ def control_docs_the_shipped_copy_is_executed(bundle: Path) -> tuple[bool, str]:
     the check still read the checkout's guide it would stay green.
     """
     command = _first_session_command(
-        lambda c: c.text.startswith("tunnel-client config check") and "exit=" not in c.text)
+        lambda c: c.text.startswith("tunnel-exit-node config check") and "exit=" not in c.text)
     if command is None:
-        return False, "the guide documents no plain `tunnel-client config check` to rename"
+        return False, "the guide documents no plain `tunnel-exit-node config check` to rename"
     with tempfile.TemporaryDirectory() as tmp:
         copy = copy_bundle(bundle, Path(tmp))
         shipped = copy / GUIDE
@@ -3841,15 +3917,15 @@ def control_docs_the_shipped_copy_is_executed(bundle: Path) -> tuple[bool, str]:
 def control_docs_renamed_subcommand(bundle: Path) -> tuple[bool, str]:
     """A documented command the binary no longer accepts must go red.
 
-    Renames the subcommand of the first documented `tunnel-client` command
+    Renames the subcommand of the first documented `tunnel-exit-node` command
     that asserts success without `echo "exit=$?"` -- the shape of an operator
     doc left behind by a CLI rename.  The session must stop there with the
     command's own non-zero exit, not merely miss some later output.
     """
     command = _first_session_command(
-        lambda c: c.text.startswith("tunnel-client config check") and "exit=" not in c.text)
+        lambda c: c.text.startswith("tunnel-exit-node config check") and "exit=" not in c.text)
     if command is None:
-        return False, "the guide documents no plain `tunnel-client config check` to rename"
+        return False, "the guide documents no plain `tunnel-exit-node config check` to rename"
     with tempfile.TemporaryDirectory() as tmp:
         doc = _doc_copy(tmp, lambda text: _replace_at_line(
             text, command.line, "config check", "config verify"))
@@ -3859,14 +3935,14 @@ def control_docs_renamed_subcommand(bundle: Path) -> tuple[bool, str]:
 
 def control_docs_wrong_expected_output(bundle: Path) -> tuple[bool, str]:
     """Output the binary does not print must go red, so content is asserted."""
-    command = _first_session_command(lambda c: c.text.startswith("tunnel-client --version"))
+    command = _first_session_command(lambda c: c.text.startswith("tunnel-exit-node --version"))
     if command is None or not command.expected:
-        return False, "the guide documents no `tunnel-client --version` transcript"
+        return False, "the guide documents no `tunnel-exit-node --version` transcript"
     expected = command.expected[0]
     with tempfile.TemporaryDirectory() as tmp:
         doc = _doc_copy(tmp, lambda text: text.replace(
             f"$ {command.text}\n{expected}\n",
-            f"$ {command.text}\ntunnel-client printed-something-else\n", 1))
+            f"$ {command.text}\ntunnel-exit-node printed-something-else\n", 1))
         return _expect_red_at(f"docs/operator.md:{command.line} ", bundle,
                               "documented-output-missing", doc=doc)
 
@@ -3875,25 +3951,25 @@ def control_docs_silent_binary(bundle: Path) -> tuple[bool, str]:
     """A client that exits 0 printing nothing must not satisfy the guide."""
     with tempfile.TemporaryDirectory() as tmp:
         copy = copy_bundle(bundle, Path(tmp))
-        stub = copy / "bin" / "tunnel-client"
+        stub = copy / "bin" / "tunnel-exit-node"
         stub.write_text("#!/bin/sh\nexit 0\n")
         stub.chmod(stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         # Re-list the stub in SHA256SUMS, as a tampered bundle would, so the
         # guide's own `shasum -c` step passes and the session reaches the
-        # first `tunnel-client` command -- the one this control is about.
+        # first `tunnel-exit-node` command -- the one this control is about.
         sums = copy / SHA256SUMS
         lines = [line for line in sums.read_text().splitlines()
-                 if not line.endswith("  bin/tunnel-client")]
-        lines.append(f"{sha256_file(stub)}  bin/tunnel-client")
+                 if not line.endswith("  bin/tunnel-exit-node")]
+        lines.append(f"{sha256_file(stub)}  bin/tunnel-exit-node")
         sums.write_text("\n".join(sorted(lines)) + "\n")
-        return _expect_red_at("`tunnel-client --version`", copy,
+        return _expect_red_at("`tunnel-exit-node --version`", copy,
                               "documented-output-missing")
 
 
 def control_docs_unclassified_block(bundle: Path) -> tuple[bool, str]:
     """A shell block that is neither executed nor shape-checked must go red."""
     with tempfile.TemporaryDirectory() as tmp:
-        doc = _doc_copy(tmp, lambda text: text + "\n```sh\ntunnel-client --version\n```\n")
+        doc = _doc_copy(tmp, lambda text: text + "\n```sh\ntunnel-exit-node --version\n```\n")
         return expect_red("docs", bundle, "unclassified-block", doc=doc)
 
 
@@ -3901,7 +3977,7 @@ def control_docs_block_asserting_nothing(bundle: Path) -> tuple[bool, str]:
     """A transcript that runs a product binary and asserts no output must go red."""
     with tempfile.TemporaryDirectory() as tmp:
         doc = _doc_copy(tmp, lambda text: text +
-                        "\n```console\n$ tunnel-client --version\n$ true\nx\n```\n")
+                        "\n```console\n$ tunnel-exit-node --version\n$ true\nx\n```\n")
         return expect_red("docs", bundle, "block-asserts-nothing", doc=doc)
 
 
@@ -3944,13 +4020,13 @@ def _control_retag(bundle: Path, marker: str, new_tag: str) -> tuple[bool, str]:
 
 def control_docs_misspelled_tag(bundle: Path) -> tuple[bool, str]:
     """`consol` on the diagnostics block was skipped silently; it must fail."""
-    return _control_retag(bundle, "$ tunnel-client doctor --config trial/absent.toml",
+    return _control_retag(bundle, "$ tunnel-exit-node doctor --config trial/absent.toml",
                           "```consol")
 
 
 def control_docs_untagged_fence(bundle: Path) -> tuple[bool, str]:
     """A fence with no tag at all was skipped silently; it must fail."""
-    return _control_retag(bundle, "$ tunnel-client doctor --config trial/absent.toml", "```")
+    return _control_retag(bundle, "$ tunnel-exit-node doctor --config trial/absent.toml", "```")
 
 
 def control_docs_misspelled_credentials_tag(bundle: Path) -> tuple[bool, str]:
@@ -3978,13 +4054,13 @@ def control_docs_dry_run_demoted_to_shape_only(bundle: Path) -> tuple[bool, str]
     """`provision-catalog --dry-run` contacts no Redis, so although the command
     is on the shape-only list, the dry run may not hide behind it (M6-C21)."""
     text = read_exact(DOCS_OPERATOR)
-    marker = "$ tunnel-relay provision-catalog --config examples/m1-relay.toml"
+    marker = "$ tunnel-relay provision-catalog --config trial/direct.toml"
     edited, _ = _retag_block_containing(text, marker, "```sh shape-only")
     start = edited.index("```sh shape-only\n$ cp examples/m6-catalog.toml")
     end = edited.index("```", start + 3)
     edited = (edited[:start]
               + "```sh shape-only\ntunnel-relay provision-catalog --config "
-                "examples/m1-relay.toml --records trial/catalog.toml --dry-run\n"
+                "trial/direct.toml --records trial/catalog.toml --dry-run\n"
               + edited[end:])
     with tempfile.TemporaryDirectory() as tmp:
         doc = _doc_copy(tmp, lambda _: edited)
@@ -4006,14 +4082,14 @@ def control_docs_sections_deleted(bundle: Path) -> tuple[bool, str]:
 
 def control_docs_command_moved_to_prose(bundle: Path) -> tuple[bool, str]:
     """A `config check` moved out of its transcript into prose must fail."""
-    line = ("$ tunnel-client config check --config trial/client.toml\n"
+    line = ("$ tunnel-exit-node config check --config trial/client.toml\n"
             "Runtime client configuration is valid.\n")
     def move(text: str) -> str:
         if line not in text:
             raise AssertionError("the guide no longer has the config check transcript")
         text = text.replace(line, "", 1)
         return text.replace("### 2.2 Relay listener identities",
-                            "Run `tunnel-client config check --config trial/client.toml`.\n\n"
+                            "Run `tunnel-exit-node config check --config trial/client.toml`.\n\n"
                             "### 2.2 Relay listener identities", 1)
     with tempfile.TemporaryDirectory() as tmp:
         doc = _doc_copy(tmp, move)
@@ -4028,7 +4104,7 @@ def control_docs_assertion_eroded(bundle: Path) -> tuple[bool, str]:
         return False, "the guide has no PROVENANCE.txt transcript to erode"
     with tempfile.TemporaryDirectory() as tmp:
         doc = _doc_copy(tmp, lambda text: text.replace(
-            "rustc_version: rustc 1.95.0 ...\n", "...\n", 1))
+            "rustc_version: rustc 1.100.1 ...\n", "...\n", 1))
         return _expect_red_at(f"(line {command.line})", bundle, "assertion-eroded", doc=doc)
 
 

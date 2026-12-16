@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Red-then-green evidence for one rule: **a bundle that contains
-`tunnel-client` contains a working `tunnel-deadman` beside it.**
+`tunnel-exit-node` contains a working `tunnel-deadman` beside it.**
 
 This is M6-C06's evidence.  The rule itself lives in
 `scripts/client-bundle-sentinel.sh`, shared by every script that assembles a
@@ -54,7 +54,7 @@ from `docs/testing.md`.
 Usage:
 
     python3 scripts/m6-guard-client-bundle-sentinel.py \\
-        --client-bin target/debug/tunnel-client
+        --client-bin target/debug/tunnel-exit-node
     python3 scripts/m6-guard-client-bundle-sentinel.py --list
     python3 scripts/m6-guard-client-bundle-sentinel.py --check-anchors
 """
@@ -302,7 +302,7 @@ def stage_rule_bundle(staging: Path, client: Path, deadman: Path, plant: str) ->
         return staging / "absent-directory"
     bundle = staging / "bin"
     bundle.mkdir(parents=True)
-    shutil.copy2(client, bundle / "tunnel-client")
+    shutil.copy2(client, bundle / "tunnel-exit-node")
     target = bundle / "tunnel-deadman"
     if plant == "absent":
         return bundle
@@ -422,7 +422,7 @@ def require_declared_witnesses(selected: list[tuple[Suite, Case]]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--client-bin", help="a built tunnel-client")
+    parser.add_argument("--client-bin", help="a built tunnel-exit-node")
     parser.add_argument("--deadman-bin", help="a built tunnel-deadman")
     parser.add_argument("--case", help="substring of a case name")
     parser.add_argument("--suite", help="one suite name")

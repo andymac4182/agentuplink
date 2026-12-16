@@ -13,6 +13,8 @@ etc=/etc/agentuplink
 src=$root/source/deploy/aws
 stage=$root/host/enrollment
 commit=$root/enrollment-started
+enroll_script=$root/enroll.sh
+enroll_template=$src/enroll.sh.in
 
 : "${DEMO_DOMAIN:?set the issued public hostname}"
 : "${EDGE_DOMAIN:?set the CloudFront hostname}"
@@ -31,6 +33,10 @@ test -s "$etc/relay/relay.toml"
 test -s "$etc/relay/credentials/device-ca.pem"
 test -s "$etc/relay/credentials/oidc-jwks.json"
 test -s "$etc/phone/tester.json"
+test -s "$enroll_template"
+test -f "$enroll_script"
+test ! -L "$enroll_script"
+test "$(stat -c '%u' "$enroll_script")" = 0
 test -s "/etc/letsencrypt/live/$DEMO_DOMAIN/fullchain.pem"
 test -s "/etc/letsencrypt/live/$DEMO_DOMAIN/privkey.pem"
 test ! -e "$etc/phone/enrollment.json"
@@ -50,13 +56,71 @@ for file in \
     test -s "$file"
 done
 for file in \
-    "$src/package-enrollment.py" "$src/enrollment.cjs" "$src/phone-server.cjs" \
+    "$src/enrollment.cjs" "$src/phone-server.cjs" \
     "$src/phone/app.js" "$src/phone/app.css" "$src/phone/index.html" \
     "$src/phone/enroll.html" "$src/phone/enroll.js" "$src/phone/enroll.css"; do
     test -s "$file"
 done
 test "$(stat -c '%a' "$stage/private-ca/demo-enrollment-ca-key.pem")" = 600
 test "$(stat -c '%a' "$stage/private-ca/demo-enrollment-test-1-key.pem")" = 600
+
+# The operator renders this launcher with render-enrollment.sh from the
+# attestation-verified release checksums. Validate it before creating users,
+# writing service files, or mutating the catalog. The complete rendered file
+# is compared with enroll.sh.in so the four target-specific pins and the
+# release/domain pins cannot be silently replaced with a lookalike script.
+python3 -I - "$enroll_script" "$enroll_template" "$DEMO_DOMAIN" <<'PY'
+from pathlib import Path
+import re
+import stat
+import sys
+
+script_path, template_path, demo_domain = sys.argv[1:]
+script_path = Path(script_path)
+template_path = Path(template_path)
+try:
+    script = script_path.read_text(encoding="utf-8")
+    template = template_path.read_text(encoding="utf-8")
+except (OSError, UnicodeDecodeError):
+    raise SystemExit(2)
+if len(script.encode("utf-8")) > 1_048_576:
+    raise SystemExit(2)
+if stat.S_IMODE(script_path.stat().st_mode) & 0o022:
+    raise SystemExit(2)
+host = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+if not re.fullmatch(rf"(?:{host}\.)+[a-z]{{2,63}}", demo_domain):
+    raise SystemExit(2)
+domain_matches = re.findall(r"^DEMO_DOMAIN='([^']+)'$", script, flags=re.MULTILINE)
+release_matches = re.findall(r"^RELEASE_TAG='([^']+)'$", script, flags=re.MULTILINE)
+if domain_matches != [demo_domain]:
+    raise SystemExit(2)
+if len(release_matches) != 1 or not re.fullmatch(
+    r"v[0-9]+\.[0-9]+\.[0-9]+-main\.[1-9][0-9]*\.[a-f0-9]{12}",
+    release_matches[0],
+):
+    raise SystemExit(2)
+if re.search(r"@[A-Z0-9_]+@", script):
+    raise SystemExit(2)
+pin_matches = re.findall(
+    r"^\s*expected_sha256='([0-9a-f]{64})'\s*$", script, flags=re.MULTILINE
+)
+template_tokens = re.findall(
+    r"^\s*expected_sha256='(@SHA256_[A-Z0-9_]+@)'\s*$",
+    template,
+    flags=re.MULTILINE,
+)
+if len(pin_matches) != 4 or len(template_tokens) != 4:
+    raise SystemExit(2)
+expected = template.replace("@DEMO_DOMAIN@", demo_domain).replace(
+    "@RELEASE_TAG@", release_matches[0]
+)
+for token, pin in zip(template_tokens, pin_matches):
+    expected = expected.replace(token, pin)
+if script != expected:
+    raise SystemExit(2)
+PY
+test "$(grep -Fxc "DEMO_DOMAIN='$DEMO_DOMAIN'" "$enroll_script")" = 1
+bash -n "$enroll_script"
 
 python3 -I - "$DEMO_DOMAIN" "$EDGE_DOMAIN" "$verifier" "$stage/metadata.json" \
     "$etc/phone/tester.json" "$stage/relay/oidc-jwks.json" <<'PY'
@@ -224,6 +288,7 @@ settings = {
     "service": metadata["service"],
     "group": metadata["group"],
     "relay_config": "/etc/agentuplink/enrollment/relay.toml",
+    "issuance_profile": "cloudfront-classical-p256",
     "ca_certificate": "/etc/agentuplink/enrollment/demo-enrollment-ca.pem",
     "ca_key": "/etc/agentuplink/enrollment/demo-enrollment-ca-key.pem",
     "token_key": "/etc/agentuplink/enrollment/demo-enrollment-test-1-key.pem",
@@ -327,6 +392,19 @@ run_relay check-serve-config --config relay/relay.toml >/dev/null
 run_relay add-user --config relay/relay.toml \
     --records relay/enrollment/add-user.toml --dry-run >/dev/null
 
+# Install the operator-reviewed launcher and the phone assets before the
+# one-shot catalog mutation. The phone serves this exact file at /enroll.sh;
+# no zipapp is assembled or downloaded by this host installer.
+install -m 644 -o root -g root "$enroll_script" "$bin/phone/enroll.sh"
+test ! -L "$bin/phone/enroll.sh"
+test "$(stat -c '%u' "$bin/phone/enroll.sh")" = 0
+test "$(stat -c '%a' "$bin/phone/enroll.sh")" = 644
+install -m 644 "$src/enrollment.cjs" "$src/phone-server.cjs" "$bin/"
+install -m 644 \
+    "$src/phone/app.js" "$src/phone/app.css" "$src/phone/index.html" \
+    "$src/phone/enroll.html" "$src/phone/enroll.js" "$src/phone/enroll.css" \
+    "$bin/phone/"
+
 # From this point the catalog mutation is committed exactly once. A failure
 # keeps the marker and operation log so Redis can be reconciled before retry.
 cd "$root"
@@ -337,16 +415,6 @@ mkdir "$commit"
         --config relay/relay.toml --records relay/enrollment/add-user.toml
 ) >"$commit/add-user.log" 2>&1
 touch "$commit/catalog-ready"
-
-install -m 644 "$src/enrollment.cjs" "$src/phone-server.cjs" "$bin/"
-install -m 644 \
-    "$src/phone/app.js" "$src/phone/app.css" "$src/phone/index.html" \
-    "$src/phone/enroll.html" "$src/phone/enroll.js" "$src/phone/enroll.css" \
-    "$bin/phone/"
-python3 -I -B "$src/package-enrollment.py" \
-    "$bin/phone/agentuplink-enroll.pyz" >/dev/null
-chown root:root "$bin/phone/agentuplink-enroll.pyz"
-chmod 644 "$bin/phone/agentuplink-enroll.pyz"
 
 systemctl restart agentuplink-relay.service
 curl -q -fsS --noproxy '*' --max-time 5 --retry 8 --retry-connrefused \
@@ -361,9 +429,8 @@ curl -q -fsS --noproxy '*' --max-time 5 --retry 8 --retry-delay 1 \
 grep -q 'Admin enrollment' "$incoming/enroll.html"
 curl -q -fsS --noproxy '*' --max-time 5 --retry 8 --retry-delay 1 \
     --retry-connrefused --resolve "$DEMO_DOMAIN:443:127.0.0.1" \
-    "https://$DEMO_DOMAIN/agentuplink-enroll.pyz" \
-    -o "$incoming/agentuplink-enroll.pyz"
-cmp -s "$bin/phone/agentuplink-enroll.pyz" "$incoming/agentuplink-enroll.pyz"
+    "https://$DEMO_DOMAIN/enroll.sh" -o "$incoming/enroll.sh"
+cmp -s "$bin/phone/enroll.sh" "$incoming/enroll.sh"
 
 # A phone-account inventory request proves the socket owner/mode, the accepted
 # service instance, the settings paths and the empty durable receipt set.

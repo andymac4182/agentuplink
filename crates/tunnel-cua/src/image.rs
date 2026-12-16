@@ -181,7 +181,7 @@ pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
     let groups = bytes.len() / 4;
-    for (index, group) in bytes.chunks_exact(4).enumerate() {
+    for (index, group) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let last = index + 1 == groups;
         let padding = group.iter().rev().take_while(|&&byte| byte == b'=').count();
         if padding > 2 || (padding > 0 && !last) {

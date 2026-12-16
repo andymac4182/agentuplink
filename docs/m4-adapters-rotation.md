@@ -7,15 +7,15 @@ outcomes under grant revocation. The first failed attempt and its gate-only
 contract correction remain recorded below. This local result does not replace
 final aggregate or hosted acceptance.
 
-The gate uses the installed Files SDK 2.4.0, Mastra 1.65.0, AI SDK 7.0.94
-with `@ai-sdk/provider` 4.0.11, and just-bash 3.4.2. Four isolated Node children
+The gate uses the installed Files SDK 3.2.2, Mastra 1.89.0, AI SDK 7.1.7
+with `@ai-sdk/provider` 4.0.41, and just-bash 3.6.4. Four isolated Node children
 use the shared client sources and verified consumer TLS. Mastra uses its real
 Agent/Workspace tool loop; the AI upload uses `ai.uploadFile` and the real
 FilesV4 instance supplies download. Scripted models require no model service.
 
 ## Running it
 
-Use Node **24.21.0**, pinned in `packages/client/.node-version`, Rust **1.95.0**
+Use Node **24.21.0**, pinned in `packages/client/.node-version`, Rust **1.100.1**
 and the committed lockfiles. Install dependencies before starting the fixture:
 
 ```sh
@@ -35,6 +35,10 @@ exact framework dependencies first. Existing platform checks remain present.
 Allow a quiet fixture/build window: the scenario has a 480-second bound plus
 bounded setup and joined cleanup. A missed staging window is a failure, not
 a reason to retry mutations, force rotation, or accelerate the policy.
+
+Node 24.21.0 is the fixed M4 harness baseline. The newer `@agentuplink/sdk`
+profile uses Node 26.15.0 for current SDK and hybrid TLS checks; it is not a
+requirement for this gate.
 
 ## What the checker requires
 
@@ -109,7 +113,8 @@ five non-owner sessions accounted for 4,096 bytes. All four adapters then
 completed the owner-local workload across one scheduled 300-second rotation,
 with eight more exchanges, 20,480 additional bytes and no replay. The
 revocation check refused new admission without allocating a stream. The
-older runs below predate non-owner forwarding.
+older runs below predate non-owner forwarding and retain their historical
+dependency/runtime snapshots; they are not claims about today's package pins.
 
 At the source implementation stage on 2026-10-31, official Node 24.21.0 passed
 the full package check: lint, strict typecheck, build, distribution lint,

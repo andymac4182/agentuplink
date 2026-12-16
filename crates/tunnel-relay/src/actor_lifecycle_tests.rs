@@ -569,7 +569,7 @@ async fn shutdown_joins_siblings_after_first_listener_error() {
 }
 
 fn test_server_config() -> Arc<rustls::ServerConfig> {
-    let key = KeyPair::generate().expect("lifecycle TLS key");
+    let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("lifecycle TLS key");
     let params = CertificateParams::new(vec!["localhost".to_owned()])
         .expect("lifecycle TLS certificate parameters");
     let certificate = params.self_signed(&key).expect("lifecycle TLS certificate");
@@ -2205,7 +2205,7 @@ async fn welcome_for(hello: tunnel_protocol::Hello) -> tunnel_protocol::Welcome 
 /// does not know the feature gets the feature list it always got, so the
 /// WELCOME an older connector receives is unchanged; and a newer connector
 /// facing an owner that does not list it never sends the message (the
-/// connector's half is `tunnel-client`'s
+/// connector's half is `tunnel-exit-node`'s
 /// `a_connector_does_not_report_to_an_owner_that_did_not_list_the_feature`).
 #[tokio::test]
 async fn the_candidate_failed_feature_is_listed_only_for_a_connector_that_named_it() {

@@ -6,7 +6,7 @@ loaded at `serve` startup through `tunnel_relay::redis_connection::connect`;
 the relay does not put PEM bytes, private keys, or credentials in Redis or
 TOML.
 
-The minimal top-level TOML fields are optional:
+A self-hosted catalog can use a dedicated CA and a relay client identity.
 
 ```toml
 redis_url = "rediss://redis.example.test:6379/0"
@@ -15,8 +15,8 @@ redis_tls_client_cert_path = "/etc/agent-tunnel/redis/relay-client-chain.pem"
 redis_tls_client_key_path = "/etc/agent-tunnel/redis/relay-client-key.pem"
 ```
 
-When all three fields are omitted, the existing M1 connection profile remains
-in use. A root CA path may be supplied by itself to replace the default trust
+When the three certificate paths are omitted, the client uses its normal
+server trust roots and sends no client certificate. A root CA path may be supplied by itself to replace the default trust
 roots. The client certificate and private key paths must be supplied together;
 their pair enables Redis mTLS. Supplying any Redis TLS material selects the
 verified `rediss://` profile and rejects `redis://` and the redis-rs
@@ -29,17 +29,72 @@ loader reads the bytes into bounded catalog TLS options and never includes
 paths, URLs, PEM data, or backend error details in `Debug` or user-facing
 errors.
 
-The startup integration passes the configured values as
-`RedisTlsMaterialPaths`:
+## Pick the TLS policy for this connection
+
+The tunnel and the catalog have separate TLS sessions. For the self-hosted
+AWS demo, [the issuer](../deploy/aws/prepare.py) generates a separate
+ML-DSA-65 CA and ML-DSA-65 server and client identities. Its private
+[OpenSSL build](../deploy/aws/build-openssl.sh) restricts the Redis listener
+to TLS 1.3, `X25519MLKEM768` and `mldsa65`. This policy applies only to the
+dedicated demo Redis service. No system library is replaced.
+
+Verify a new configuration on a disposable database with the same library
+and a native Redis linked to `libssl.so.3`. Run these commands in a subshell
+from the root of a Linux checkout after the [demo setup](../deploy/aws/README.md).
+The verifier creates its own credentials and selects a free loopback port.
+It checks a successful authenticated PING and requires refusal of a classical
+key exchange and a client without a certificate.
+
+```sh
+(
+  tls=/opt/agentuplink/runtime/openssl-3.5.10
+  export PATH="$tls/bin:$PATH" LD_LIBRARY_PATH="$tls/lib"
+  python3 -I -B deploy/aws/verify-redis-tls.py
+)
+```
+
+## Amazon ElastiCache for Valkey
+
+Use a node-based replication group with cluster mode disabled and in-transit
+encryption required. Use the primary endpoint's DNS name on database 0, a
+password-authenticated ACL user and the standard CA roots. Reader,
+`clustercfg` and Serverless endpoints do not fit the single-writer model.
+AWS [documents the current TLS limits](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/in-transit-encryption.html)
+for hybrid key exchange and mutual TLS. Do not attach the demo's Redis client
+certificate or its private CA to that connection. IAM token refresh and
+transparent failover are outside this profile.
+
+Put the complete `rediss://` URL, with percent-encoded credentials, in a
+regular owner-only file managed by the deployment. A final newline is allowed.
+Set exactly one of `redis_url_path` and `redis_url`. Never log the secret URL.
+
+```toml
+redis_url_path = "/run/agentuplink/redis.url"
+redis_namespace = "production"
+```
+
+Require no eviction. A new Redis run ID fences admission. Follow
+[recovery and restart checks](operator.md#4-service-installation-upgrade-backup-and-recovery) before resuming traffic.
+The relay must have the commands and scripting permissions needed by the
+catalog. Test the chosen engine and parameter group before production.
+[Local Valkey tests](../scripts/test-valkey-tls.py) cover a named ACL user,
+CA verification, durable catalog writes, revocation and restart with a
+disposable container. A live managed endpoint is a separate acceptance step.
+
+## Rust API
+
+Resolve `redis_url_path` through `ServeConfig::redis_endpoint` so deployments
+using a secret file and inline URLs follow the same validation rules.
 
 ```rust
+let endpoint = config.redis_endpoint()?;
 let redis_tls = RedisTlsMaterialPaths {
     root_ca_path: config.redis_tls_root_ca_path.clone(),
     client_cert_path: config.redis_tls_client_cert_path.clone(),
     client_key_path: config.redis_tls_client_key_path.clone(),
 };
 let catalog = tunnel_relay::redis_connection::connect(
-    &config.redis_url,
+    &endpoint,
     &config.redis_namespace,
     &config.deployment_incarnation,
     &redis_tls,

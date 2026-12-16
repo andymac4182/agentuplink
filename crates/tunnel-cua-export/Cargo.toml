@@ -14,7 +14,7 @@ publish.workspace = true
 # here. That is not only tidiness: a probe implemented in this crate would give
 # it a socket, and the only backend Lane A may speak to is the fixture.
 [dependencies]
-tokio = { version = "1.48", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 tunnel-cua = { path = "../tunnel-cua" }
 # The parent-death sentinel. It closes the **trigger** half of process-group
 # containment -- the group kill happening at all when this process is
@@ -27,7 +27,7 @@ tunnel-deadman = { path = "../tunnel-deadman" }
 [target.'cfg(unix)'.dependencies]
 # Safe process-group signalling, exactly as `tunnel-mcp-export` and
 # `tunnel-acp-export` do it, so this crate keeps `forbid(unsafe_code)`.
-rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
+rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
 
 # The end-to-end supervision tests live in `tunnel-cua-fixture/tests`, because
 # only the crate that defines the fixture binary can exec it. That is the same
@@ -36,9 +36,9 @@ rustix = { version = "1.1", default-features = false, features = ["process", "st
 # Tests only: a probe's dispatch payload is JSON, and this crate deliberately
 # does not parse one in production -- the health verdict is read from a typed
 # `Dispatch`, never from a body.
-serde_json = "1.0"
-tempfile = "3.21"
-tokio = { version = "1.48", features = [
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+tokio = { version = "1.54.2", features = [
     "fs",
     "io-util",
     "macros",

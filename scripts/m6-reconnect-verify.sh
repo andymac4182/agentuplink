@@ -1,10 +1,10 @@
 #!/bin/sh
-# Task row M6-C23: `tunnel-client connect` reconnects after losing its relay,
+# Task row M6-C23: `tunnel-exit-node connect` reconnects after losing its relay,
 # proved with shipped binaries against a real Redis.
 #
 #   TEST_REDIS_URL=redis://127.0.0.1:63790/ scripts/m6-reconnect-verify.sh
 #
-# 1. Builds `tunnel-relay` and `tunnel-client` into the caller's target
+# 1. Builds `tunnel-relay` and `tunnel-exit-node` into the caller's target
 #    directory, so the gate never runs a stale client.
 # 2. Runs `crates/tunnel-relay/tests/m6_reconnect_process.rs`: a relay
 #    SIGKILLed and restarted, then stopped with SIGTERM and restarted, under a
@@ -49,16 +49,16 @@ export TEST_REDIS_URL
 
 target_dir=${CARGO_TARGET_DIR:-$(pwd)/target}
 if [ -n "${M6_RECONNECT_BIN_DIR:-}" ]; then
-  export TUNNEL_CLIENT_BIN="$M6_RECONNECT_BIN_DIR/tunnel-client"
+  export TUNNEL_EXIT_NODE_BIN="$M6_RECONNECT_BIN_DIR/tunnel-exit-node"
   export TUNNEL_RELAY_BIN="$M6_RECONNECT_BIN_DIR/tunnel-relay"
 else
-  export TUNNEL_CLIENT_BIN="$target_dir/debug/tunnel-client"
+  export TUNNEL_EXIT_NODE_BIN="$target_dir/debug/tunnel-exit-node"
 fi
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/m6-reconnect-verify.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-echo "m6-reconnect-verify: build tunnel-relay and tunnel-client" >&2
-cargo build --locked -p tunnel-relay -p tunnel-client --bins
+echo "m6-reconnect-verify: build tunnel-relay and tunnel-exit-node" >&2
+cargo build --locked -p tunnel-relay -p tunnel-exit-node --bins
 
 echo "m6-reconnect-verify: reconnect gates" >&2
 cargo test -p tunnel-relay --test m6_reconnect_process --locked -- --ignored --nocapture --test-threads=1 \
@@ -68,7 +68,7 @@ for needle in "test result: ok. 10 passed" "m6c23-reconnect ok label=restart non
   "m6c23-reconnect ok label=late-relay nonce=" "m6c23-reconnect ok label=not-yet-valid nonce=" \
   "m6c23-reconnect ok label=expired nonce=" "relay_tls_refusal_logged=true" "m6c23-reconnect ok label=identity nonce=" "relay_refusal_logged=true" "m6c38-protocol ok nonce=" "m6c23-reconnect ok label=issuer nonce=" \
   "m6c68-liveness ok label=cut-path nonce=" "m6c105-held-ack ok label=held-ack nonce=" \
-  "client=$TUNNEL_CLIENT_BIN"; do
+  "client=$TUNNEL_EXIT_NODE_BIN"; do
   if ! grep -q -- "$needle" "$scratch/reconnect.log"; then
     echo "m6-reconnect-verify: FAILED: output lacks '$needle'" >&2
     exit 1

@@ -144,7 +144,7 @@ If the second publish fails after the first succeeded, fix the cause and re-run 
 
   ```sh
   if [ "$(uname -s)" = Darwin ]; then export CARGO_PROFILE_RELEASE_STRIP=none; fi
-  cargo +1.95.0 build --locked --release -p relay-napi -p client-napi
+  cargo +1.100.1 build --locked --release -p relay-napi -p client-napi
   node scripts/napi-pack.cjs --package client-napi \
        --prebuild darwin-arm64=target/release/libclient_napi.dylib --out dist
   npm publish --dry-run --access public ./dist/agentuplink-client-napi-0.1.0.tgz

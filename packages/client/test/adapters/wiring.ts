@@ -94,7 +94,14 @@ export interface FilesErrorOptions {
  * ambiguous outcome would be making a claim nobody can support. Every
  * assertion about it here is that it stayed unset.
  */
-export type StandInFilesErrorCode = 'NotFound' | 'Unauthorized' | 'Conflict' | 'ReadOnly' | 'Provider';
+export type StandInFilesErrorCode =
+  | 'NotFound'
+  | 'Unauthorized'
+  | 'Conflict'
+  | 'ReadOnly'
+  | 'Invalid'
+  | 'Unsupported'
+  | 'Provider';
 
 export class StandInFilesError extends Error {
   readonly code: StandInFilesErrorCode;
@@ -126,7 +133,7 @@ export class StandInFilesError extends Error {
 }
 
 /**
- * Upstream's own retry predicate, copied from `files-sdk` 2.4.0's
+ * Upstream's own retry predicate, copied from `files-sdk` 3.2.2's
  * `internal/retry.ts` so a suite that cannot load the package can still ask the
  * question the package asks:
  *

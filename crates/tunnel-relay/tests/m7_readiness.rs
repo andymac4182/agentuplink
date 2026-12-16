@@ -924,7 +924,7 @@ mod rekey {
 
     impl Pki {
         fn new() -> Self {
-            let ca_key = rcgen::KeyPair::generate().expect("CA key");
+            let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("CA key");
             let mut params = rcgen::CertificateParams::default();
             params
                 .distinguished_name
@@ -943,7 +943,7 @@ mod rekey {
         }
 
         fn peer(&self, node: &str) -> Leaf {
-            let key = rcgen::KeyPair::generate().expect("leaf key");
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("leaf key");
             let mut params =
                 rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
             params.subject_alt_names.push(rcgen::SanType::URI(
@@ -956,9 +956,9 @@ mod rekey {
                 rcgen::ExtendedKeyUsagePurpose::ServerAuth,
                 rcgen::ExtendedKeyUsagePurpose::ClientAuth,
             ];
-            let certificate = params
-                .signed_by(&key, &self.ca, &self.ca_key)
-                .expect("leaf");
+            let issuer =
+                rcgen::Issuer::from_ca_cert_der(self.ca.der(), &self.ca_key).expect("CA issuer");
+            let certificate = params.signed_by(&key, &issuer).expect("leaf");
             Leaf {
                 chain: format!("{}{}", certificate.pem(), self.ca_pem),
                 key: key.serialize_pem(),

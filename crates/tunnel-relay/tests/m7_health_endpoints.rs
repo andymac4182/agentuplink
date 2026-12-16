@@ -424,7 +424,7 @@ async fn pinned_peer_runtime(
 
 fn local_pin() -> SpkiSha256 {
     let mut bytes = [0_u8; 32];
-    for (index, chunk) in SPKI_SHA256.as_bytes().chunks_exact(2).enumerate() {
+    for (index, chunk) in SPKI_SHA256.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let text = std::str::from_utf8(chunk).expect("ascii digest");
         bytes[index] = u8::from_str_radix(text, 16).expect("hex digest");
     }

@@ -8,15 +8,15 @@ device → relay → consumer; nothing reads the export directly.
 ```
 packages/client/demo/adapters-demo.ts (node)
     --HTTPS + WSS, bearer token-->  tunnel-relay serve
-    --mTLS device WebSocket-->      tunnel-client connect  -->  the exported directory
+    --mTLS device WebSocket-->      tunnel-exit-node connect  -->  the exported directory
 ```
 
 | Adapter | Framework, exact pin | What the demo does through the framework's own API |
 | --- | --- | --- |
-| Files SDK | `files-sdk` 2.4.0 | `new Files({ adapter: createFilesAdapter(...) })`: paginated `list`, `head`, `download` (hashed), `upload`, `exists`, `upload` then `delete` |
-| just-bash | `just-bash` 3.4.2 | `new Bash({ fs: new TunnelJustBashFilesystem(...) })`: `ls`, `find` piped to `xargs md5sum`, `cat` piped to `wc -l`, `grep -c`, and an `echo >` redirect that writes on the device |
-| Mastra | `@mastra/core` 1.65.0 | an `Agent` whose `Workspace` is `TunnelMastraFilesystem`; a scripted model calls the workspace's own `mastra_workspace_list_files`, `mastra_workspace_read_file` and `mastra_workspace_write_file` tools |
-| AI SDK | `ai` 7.0.94, `@ai-sdk/provider` 4.0.11 | the real `generateText` tool loop over `createFilesystemTools` (`list_directory`, a bounded and truncated `read_file`, `stat`, `write_file` twice — the second refused as `EEXIST`); then `FilesV4` through the real `ai.uploadFile`, with `getFileMetadata` and `downloadFile` |
+| Files SDK | `files-sdk` 3.2.2 | `new Files({ adapter: createFilesAdapter(...) })`: paginated `list`, `head`, `download` (hashed), `upload`, `exists`, `upload` then `delete` |
+| just-bash | `just-bash` 3.6.4 | `new Bash({ fs: new TunnelJustBashFilesystem(...) })`: `ls`, `find` piped to `xargs md5sum`, `cat` piped to `wc -l`, `grep -c`, and an `echo >` redirect that writes on the device |
+| Mastra | `@mastra/core` 1.89.0 | an `Agent` whose `Workspace` is `TunnelMastraFilesystem`; a scripted model calls the workspace's own `mastra_workspace_list_files`, `mastra_workspace_read_file` and `mastra_workspace_write_file` tools |
+| AI SDK | `ai` 7.1.7, `@ai-sdk/provider` 4.0.41 | the real `generateText` tool loop over `createFilesystemTools` (`list_directory`, a bounded and truncated `read_file`, `stat`, `write_file` twice — the second refused as `EEXIST`); then `FilesV4` through the real `ai.uploadFile`, with `getFileMetadata` and `downloadFile` |
 
 **No LLM and no API key.** Both agents use `MockLanguageModelV4` from `ai/test`
 driven by a script (`packages/client/demo/scripted-model.ts`): the script
@@ -26,9 +26,12 @@ offers the tools, validates the input against each tool's schema, calls
 
 ## Prerequisites
 
-- `cargo` (Rust 1.95.0 from `rust-toolchain.toml`), `node` ≥ 24 (24.21.0 is
-  pinned in `packages/client/.node-version`), `npm`, `openssl`, `python3`,
+- `cargo` (Rust 1.100.1 from `rust-toolchain.toml`), Node 24.21.0 pinned in
+  `packages/client/.node-version`, `npm`, `openssl`, `python3`,
   `curl`.
+- This M4 demo intentionally keeps the Node 24.21.0 baseline. The newer
+  `@agentuplink/sdk` profile uses Node 26.15.0 for its current SDK and hybrid
+  TLS checks; that newer runtime is not required by this adapter demo.
 - One Redis, in this order of preference:
   - `docker`, for a disposable TLS-only Redis (`redis:8.4.0-alpine`) — the
     default;
@@ -45,7 +48,7 @@ offers the tools, validates the input against each tool's schema, calls
     namespace is unique; on exit the keys under `tunnel-catalog:<namespace>:`
     are deleted directly against the shared Redis, and the run fails if that
     deletion fails or any other key still names the namespace.
-- Free disk for a debug build of `tunnel-relay` and `tunnel-client`.
+- Free disk for a debug build of `tunnel-relay` and `tunnel-exit-node`.
 
 ## Run it
 
@@ -64,7 +67,7 @@ DEMO_BIN_DIR=/path/to/target/debug scripts/adapters-demo.sh
 
 The script:
 
-1. builds `tunnel-relay` and `tunnel-client` (`cargo build --locked`) and runs
+1. builds `tunnel-relay` and `tunnel-exit-node` (`cargo build --locked`) and runs
    `npm ci` in `packages/client` if the four frameworks are not installed;
 2. generates a relay CA and listener certificate, a device CA, and an identity
    issuer key with its JWKS, all in a temporary directory outside the
@@ -74,12 +77,12 @@ The script:
    `docs/guide/chapter-1.md`, `data/numbers.csv` (500 rows),
    `data/blob.bin` (200 KiB, byte *i* = *i* mod 251) and empty `outbox/` and
    `uploads/` directories;
-5. enrols the device (`tunnel-client credentials create` / `import`), with
+5. enrols the device (`tunnel-exit-node credentials create` / `import`), with
    an fs export whose capabilities are `read`, `write`, `list`, `delete`;
 6. provisions the catalog (`tunnel-relay activate-first-incarnation`,
    `provision-catalog`) with a grant of `fs:connect`, `fs:read`, `fs:list`,
    `fs:write`, `fs:delete`, starts `tunnel-relay serve` and
-   `tunnel-client connect`, and waits for the descriptor to say `online`;
+   `tunnel-exit-node connect`, and waits for the descriptor to say `online`;
 7. checks that an unprovisioned subject is refused `401`;
 8. runs the consumer, `packages/client/demo/adapters-demo.ts`, with the relay
    CA in `NODE_EXTRA_CA_CERTS` (TLS verification is never disabled) and the
@@ -102,7 +105,7 @@ A transcript per adapter, then one line per check. Abridged from a run at
 `5dc41f7` on macOS arm64:
 
 ```
-== AI SDK 7.0.94: generateText over createFilesystemTools, scripted model
+== AI SDK 7.1.7: generateText over createFilesystemTools, scripted model
   tools offered on step 1: ["list_directory","read_file","stat","write_file"]
   tool list_directory({"path":"/data"})
     -> {"ok":true,"path":"/data","entries":[{"name":"blob.bin","kind":"file"},{"name":"numbers.csv","kind":"file"}],"truncated":false}

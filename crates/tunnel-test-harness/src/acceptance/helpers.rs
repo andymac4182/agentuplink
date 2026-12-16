@@ -17,8 +17,10 @@ use tokio::{
     time::{Duration, timeout},
 };
 use tokio_rustls::TlsConnector;
-use tunnel_client::{ConnectConfig, CredentialConfig, LimitsConfig, LocalExport, LocalExportKind};
 use tunnel_core::RotationConfig;
+use tunnel_exit_node::{
+    ConnectConfig, CredentialConfig, LimitsConfig, LocalExport, LocalExportKind,
+};
 use uuid::Uuid;
 
 // Echo responses include a device canary and a small JSON error envelope.  A
@@ -209,7 +211,7 @@ pub(crate) fn write_device_profile(
 
     // Keep the file intentionally explicit rather than relying on a second
     // serializer path in the test harness.  This is the exact shape accepted
-    // by `tunnel-client config check`/`check-config`.
+    // by `tunnel-exit-node config check`/`check-config`.
     let config_text = format!(
         "device_id = {device_id}\nrelay_url = {relay_url}\n\n[credentials]\nclient_certificate = {certificate}\nclient_key = {key}\nserver_ca = {server_ca}\n\n[exports.{service}]\ntype = \"echo\"\ndevice_canary = {canary}\n",
         device_id = toml_string(&config.device_id),
@@ -322,7 +324,7 @@ fn consumer_connector(server_ca_der: &[u8]) -> Result<TlsConnector> {
         .add(CertificateDer::from(server_ca_der.to_vec()))
         .map_err(|error| HarnessError::Http(format!("adding relay CA: {error}")))?;
     let client_config =
-        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|error| HarnessError::Http(format!("configuring consumer TLS: {error}")))?
             .with_root_certificates(roots)

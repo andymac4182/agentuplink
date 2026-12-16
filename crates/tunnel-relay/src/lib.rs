@@ -49,8 +49,8 @@ pub use actor::{
 pub use cloudfront::{CloudFrontConfig, CloudFrontOptions};
 pub use config::{
     ClusterConfig, DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER, EmbeddedConfig,
-    HttpForwardServeConfig, MAX_PENDING_OPERATIONS_PER_OWNER_CEILING, PrivateEndpointPolicyConfig,
-    RecoveryConfig, RelayLimits, RelayOptions, ServeConfig,
+    HttpForwardServeConfig, MAX_PENDING_OPERATIONS_PER_OWNER_CEILING, OidcJwksSource,
+    PrivateEndpointPolicyConfig, RecoveryConfig, RelayLimits, RelayOptions, ServeConfig,
 };
 pub use consumer_write_diagnostics::{
     ConsumerIngressKind, ConsumerWriteDiagnosticSnapshot, ConsumerWriteScope,

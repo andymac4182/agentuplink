@@ -1,6 +1,6 @@
 //! E1-33: retained recovery across a held cut of the owner's peer path.
 //!
-//! One real three-relay cluster and one real `tunnel-client connect
+//! One real three-relay cluster and one real `tunnel-exit-node connect
 //! --no-reconnect` process per episode.  The device's control socket is on
 //! the owner (`relay-a`) and its data socket rides a non-owner ingress, so
 //! the data carrier and every recovery candidate reach the owner over the
@@ -40,7 +40,7 @@
 //!   beyond the three candidates is ever dialled.
 //!
 //! The same two outcomes are then driven through the embedded entry point,
-//! `tunnel_client::supervisor::run` with `Resilience::Unattended`, in this
+//! `tunnel_exit_node::supervisor::run` with `Resilience::Unattended`, in this
 //! process and with no CLI: `embedded_released_mid_episode` must recover the
 //! same session with no `Disconnected` event, and `embedded_held_past_budget`
 //! must use all three attempts, report one retryable `Disconnected` for the
@@ -51,7 +51,7 @@
 //! is unready and answers the candidate's upgrade `503 CLUSTER_UNREADY`,
 //! and since E1-34 the connector dials such a candidate again inside the
 //! same attempt.  One attempt is therefore one *or more* sockets, bounded by
-//! [`tunnel_client::max_candidate_dials`] of its deadline (seven under this
+//! [`tunnel_exit_node::max_candidate_dials`] of its deadline (seven under this
 //! fixture's two-second attempt deadline).  The owner's own device listener
 //! stays ready during the cut -- only traffic *to* its peer endpoint is
 //! dropped -- so a candidate routed there attaches at once and the cut is
@@ -133,23 +133,23 @@ const IN_FLIGHT_DELAY: Duration = Duration::from_secs(5);
 const IN_FLIGHT_OBSERVATION_BOUND: Duration = Duration::from_secs(3);
 /// Quiet window after the outcome in which the fanout must accept nothing.
 const RECONNECT_QUIET_WINDOW: Duration = Duration::from_millis(1_500);
-/// `tunnel-client`'s published exit status for a retryable transport or
+/// `tunnel-exit-node`'s published exit status for a retryable transport or
 /// session failure.
 const RETRYABLE_EXIT_CODE: i32 = 4;
 
 /// The most sockets one recovery attempt can dial whatever its deadline: the
 /// ticket's lifetime bounds the redials.
 fn attempt_dial_ceiling() -> u64 {
-    u64::from(tunnel_client::max_candidate_dials(Duration::from_millis(
-        tunnel_protocol::rotation::ATTACHMENT_TICKET_TTL_MS,
-    )))
+    u64::from(tunnel_exit_node::max_candidate_dials(
+        Duration::from_millis(tunnel_protocol::rotation::ATTACHMENT_TICKET_TTL_MS),
+    ))
 }
 
 /// The most sockets an attempt with this start and deadline can dial.
 fn attempt_dial_bound(start_ms: u64, deadline_ms: u64) -> u64 {
-    u64::from(tunnel_client::max_candidate_dials(Duration::from_millis(
-        deadline_ms.saturating_sub(start_ms),
-    )))
+    u64::from(tunnel_exit_node::max_candidate_dials(
+        Duration::from_millis(deadline_ms.saturating_sub(start_ms)),
+    ))
 }
 
 /// The device fanout schedule of a held-cut episode: the owner for the
@@ -1461,9 +1461,9 @@ struct EmbeddedObserver {
     dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
-impl tunnel_client::supervisor::Observer for EmbeddedObserver {
-    fn event(&mut self, event: tunnel_client::supervisor::Event<'_>) {
-        use tunnel_client::supervisor::Event;
+impl tunnel_exit_node::supervisor::Observer for EmbeddedObserver {
+    fn event(&mut self, event: tunnel_exit_node::supervisor::Event<'_>) {
+        use tunnel_exit_node::supervisor::Event;
         let seen = match event {
             Event::Ready {
                 session_id,
@@ -1751,7 +1751,7 @@ async fn run_embedded_episode(
     harness: &RunningHarness,
     held: bool,
 ) -> Result<HeldCutEmbeddedEvidence> {
-    use tunnel_client::supervisor::{
+    use tunnel_exit_node::supervisor::{
         self, OfflineStop, ReconnectNow, Resilience, StopChannel, SupervisorIpcMode,
         SupervisorOptions,
     };
@@ -2482,7 +2482,7 @@ async fn run_graceful_departure(
     cluster: &mut ProductionCluster,
     harness: &RunningHarness,
 ) -> Result<GracefulDepartureEvidence> {
-    use tunnel_client::supervisor::{
+    use tunnel_exit_node::supervisor::{
         self, OfflineStop, ReconnectNow, Resilience, StopChannel, SupervisorIpcMode,
         SupervisorOptions,
     };

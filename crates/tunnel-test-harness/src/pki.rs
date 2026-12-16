@@ -1,7 +1,7 @@
 use crate::error::{HarnessError, Result};
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose, SanType,
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, SanType,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -24,6 +24,30 @@ impl fmt::Display for CertificateRole {
             Self::Device => "device",
             Self::Peer => "peer",
         })
+    }
+}
+
+/// Signature algorithm used by synthetic TLS identities.
+///
+/// ML-DSA-65 is the default for the harness's direct rustls paths.  A
+/// classical profile remains available for compatibility fixtures whose other
+/// endpoint is an external OpenSSL consumer, such as an Envoy or Redis build.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CertificateAlgorithm {
+    /// AWS-LC ML-DSA-65, used by direct TLS 1.3 relay, device and peer paths.
+    #[default]
+    MlDsa65,
+    /// NIST P-256 ECDSA, used only where a non-rustls compatibility endpoint
+    /// cannot consume ML-DSA certificates.
+    EcdsaP256,
+}
+
+impl CertificateAlgorithm {
+    fn rcgen(self) -> &'static rcgen::SignatureAlgorithm {
+        match self {
+            Self::MlDsa65 => &rcgen::PKCS_ML_DSA_65,
+            Self::EcdsaP256 => &rcgen::PKCS_ECDSA_P256_SHA256,
+        }
     }
 }
 
@@ -113,8 +137,9 @@ pub struct CertificateAuthority {
 
 struct IssuingAuthority {
     public: CertificateAuthority,
-    certificate: Certificate,
+    params: CertificateParams,
     key_pair: KeyPair,
+    algorithm: CertificateAlgorithm,
 }
 
 /// Parameters for a leaf certificate.  The role controls EKU and issuer.
@@ -220,6 +245,7 @@ pub struct FixturePki {
     server_issuer: IssuingAuthority,
     device_issuer: IssuingAuthority,
     peer_issuer: IssuingAuthority,
+    algorithm: CertificateAlgorithm,
 }
 
 impl fmt::Debug for FixturePki {
@@ -233,12 +259,38 @@ impl fmt::Debug for FixturePki {
 }
 
 impl FixturePki {
+    /// Build an ML-DSA-65 fixture PKI for direct rustls TLS 1.3 paths.
     pub fn new() -> Result<Self> {
-        let server_issuer =
-            create_authority(CertificateRole::Server, "Agent Tunnel fixture server CA")?;
-        let device_issuer =
-            create_authority(CertificateRole::Device, "Agent Tunnel fixture device CA")?;
-        let peer_issuer = create_authority(CertificateRole::Peer, "Agent Tunnel fixture peer CA")?;
+        Self::new_with_algorithm(CertificateAlgorithm::MlDsa65)
+    }
+
+    /// Build a classical P-256 fixture PKI for an external OpenSSL endpoint.
+    ///
+    /// This is intentionally explicit.  New direct relay, WSS and QUIC tests
+    /// should use [`FixturePki::new`], while compatibility tests that launch
+    /// an external TLS implementation can opt into this profile at their
+    /// boundary.
+    pub fn new_classical() -> Result<Self> {
+        Self::new_with_algorithm(CertificateAlgorithm::EcdsaP256)
+    }
+
+    /// Build a fixture PKI with an explicit certificate signature algorithm.
+    pub fn new_with_algorithm(algorithm: CertificateAlgorithm) -> Result<Self> {
+        let server_issuer = create_authority(
+            CertificateRole::Server,
+            "Agent Tunnel fixture server CA",
+            algorithm,
+        )?;
+        let device_issuer = create_authority(
+            CertificateRole::Device,
+            "Agent Tunnel fixture device CA",
+            algorithm,
+        )?;
+        let peer_issuer = create_authority(
+            CertificateRole::Peer,
+            "Agent Tunnel fixture peer CA",
+            algorithm,
+        )?;
         Ok(Self {
             server_ca: server_issuer.public.clone(),
             device_ca: device_issuer.public.clone(),
@@ -246,7 +298,13 @@ impl FixturePki {
             server_issuer,
             device_issuer,
             peer_issuer,
+            algorithm,
         })
+    }
+
+    /// The signature algorithm used by this fixture's roots and leaves.
+    pub fn algorithm(&self) -> CertificateAlgorithm {
+        self.algorithm
     }
 
     pub fn issue(&self, profile: CertificateProfile) -> Result<CertificateMaterial> {
@@ -350,8 +408,13 @@ impl Default for FixturePki {
     }
 }
 
-fn create_authority(role: CertificateRole, common_name: &str) -> Result<IssuingAuthority> {
-    let key_pair = KeyPair::generate().map_err(|error| HarnessError::Pki(error.to_string()))?;
+fn create_authority(
+    role: CertificateRole,
+    common_name: &str,
+    algorithm: CertificateAlgorithm,
+) -> Result<IssuingAuthority> {
+    let key_pair = KeyPair::generate_for(algorithm.rcgen())
+        .map_err(|error| HarnessError::Pki(error.to_string()))?;
     let mut params = CertificateParams::default();
     params
         .distinguished_name
@@ -370,8 +433,9 @@ fn create_authority(role: CertificateRole, common_name: &str) -> Result<IssuingA
             certificate_der: der.clone(),
             fingerprint_sha256: digest_hex(&der),
         },
-        certificate,
+        params,
         key_pair,
+        algorithm,
     })
 }
 
@@ -379,7 +443,8 @@ fn issue_leaf(
     profile: CertificateProfile,
     issuer: &IssuingAuthority,
 ) -> Result<CertificateMaterial> {
-    let key_pair = KeyPair::generate().map_err(|error| HarnessError::Pki(error.to_string()))?;
+    let key_pair = KeyPair::generate_for(issuer.algorithm.rcgen())
+        .map_err(|error| HarnessError::Pki(error.to_string()))?;
     let mut params = if profile.dns_names.is_empty() {
         CertificateParams::default()
     } else {
@@ -407,8 +472,9 @@ fn issue_leaf(
             ExtendedKeyUsagePurpose::ClientAuth,
         ],
     };
+    let ca = Issuer::from_params(&issuer.params, &issuer.key_pair);
     let certificate = params
-        .signed_by(&key_pair, &issuer.certificate, &issuer.key_pair)
+        .signed_by(&key_pair, &ca)
         .map_err(|error| HarnessError::Pki(error.to_string()))?;
     let der = certificate.der().to_vec();
     Ok(CertificateMaterial {
@@ -436,4 +502,31 @@ fn hex_decode(value: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|index| u8::from_str_radix(&value[index..index + 2], 16).ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_fixture_uses_ml_dsa_65_for_roots_and_leaves() {
+        let pki = FixturePki::new().expect("ML-DSA fixture PKI");
+        assert_eq!(pki.algorithm(), CertificateAlgorithm::MlDsa65);
+        let leaf = pki
+            .issue_server("localhost")
+            .expect("ML-DSA server certificate");
+        let key = KeyPair::from_pem(&leaf.private_key_pem).expect("ML-DSA private key PEM");
+        assert_eq!(key.algorithm(), &rcgen::PKCS_ML_DSA_65);
+    }
+
+    #[test]
+    fn classical_fixture_is_explicit_for_compatibility_endpoints() {
+        let pki = FixturePki::new_classical().expect("classical fixture PKI");
+        assert_eq!(pki.algorithm(), CertificateAlgorithm::EcdsaP256);
+        let leaf = pki
+            .issue_server("localhost")
+            .expect("classical server certificate");
+        let key = KeyPair::from_pem(&leaf.private_key_pem).expect("classical private key PEM");
+        assert_eq!(key.algorithm(), &rcgen::PKCS_ECDSA_P256_SHA256);
+    }
 }

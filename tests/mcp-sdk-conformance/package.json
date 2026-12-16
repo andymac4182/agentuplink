@@ -9,11 +9,13 @@
     "node": ">=24.0.0"
   },
   "devDependencies": {
-    "@modelcontextprotocol/conformance": "0.2.0-alpha.11",
-    "@modelcontextprotocol/sdk": "1.32.0",
-    "cors": "2.8.5",
-    "express": "5.2.1",
-    "tsx": "4.23.15",
-    "zod": "4.6.6"
+    "@modelcontextprotocol/conformance": "0.1.16",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@types/node": "24.19.5",
+    "cors": "2.8.6",
+    "express": "5.3.0",
+    "tsx": "4.23.16",
+    "typescript": "7.0.2",
+    "zod": "4.6.7"
   }
 }

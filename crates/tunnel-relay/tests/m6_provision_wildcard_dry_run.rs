@@ -37,7 +37,7 @@ fn dry_run(work: &Path, name: &str, service: &str, grant: &str) -> Output {
         .as_str()
         .expect("[device].certificate");
 
-    let ca_key = rcgen::KeyPair::generate().expect("device CA key");
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("device CA key");
     let mut ca_params = rcgen::CertificateParams::default();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![
@@ -47,7 +47,7 @@ fn dry_run(work: &Path, name: &str, service: &str, grant: &str) -> Output {
     let ca = ca_params
         .self_signed(&ca_key)
         .expect("device CA certificate");
-    let key = rcgen::KeyPair::generate().expect("device key");
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("device key");
     let mut params = rcgen::CertificateParams::default();
     params.subject_alt_names.push(rcgen::SanType::URI(
         format!("urn:agent-tunnel:device:{device}")
@@ -55,9 +55,8 @@ fn dry_run(work: &Path, name: &str, service: &str, grant: &str) -> Output {
             .expect("device role SAN"),
     ));
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-    let certificate = params
-        .signed_by(&key, &ca, &ca_key)
-        .expect("device certificate");
+    let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), &ca_key).expect("device CA issuer");
+    let certificate = params.signed_by(&key, &issuer).expect("device certificate");
     let dir = work.join(name);
     fs::create_dir_all(&dir).expect("case dir");
     fs::write(dir.join(certificate_name), certificate.pem()).expect("write certificate");

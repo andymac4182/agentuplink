@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <meta name="description" content="Admin enrollment for the Agent Uplink private HTTP proxy demo.">
-  <title>Enroll a client | Agent Uplink</title>
+  <meta name="description" content="Enroll an exit node for the Agent Uplink private HTTP proxy demo.">
+  <title>Enroll an exit node | Agent Uplink</title>
   <link rel="stylesheet" href="/enroll.css">
   <script src="/enroll.js" defer></script>
 </head>
@@ -14,7 +14,9 @@
   <div class="page-shell">
     <header class="topbar">
       <a class="brand" href="https://agentuplink.dev/">
-        <span class="brand-mark" aria-hidden="true">↗</span>Agent Uplink
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" focusable="false"><path d="M7 25 25 7M10 7h15v15" /></svg>
+        </span>Agent Uplink
       </a>
       <div class="topbar-meta">
         <span class="admin-label">Admin enrollment</span>
@@ -24,32 +26,57 @@
 
     <main id="main" class="content-grid">
       <section class="intro" aria-labelledby="page-title">
-        <p class="eyebrow">HTTP PROXY / DEVICE SETUP</p>
+        <p class="eyebrow">HTTP PROXY / EXIT-NODE SETUP</p>
         <h1 id="page-title">Connect your computer</h1>
-        <p class="lede">Try a request to a sample service running on your own Mac or Linux computer. Its private key stays on that computer.</p>
+        <p class="lede">Connect a Mac or Linux computer as an exit node for the sample HTTP service. Its private key stays on that computer.</p>
+        <section class="roles" aria-labelledby="roles-title">
+          <h2 id="roles-title">Two roles, one careful handoff</h2>
+          <div class="role-grid">
+            <article>
+              <span class="role-kicker">Admin browser</span>
+              <p>Stay on this phone or browser to create the invitation, compare the exit-node identity, approve it, test it, and revoke it.</p>
+            </article>
+            <article>
+              <span class="role-kicker">Exit-node terminal</span>
+              <p>Run the helper on the computer that will serve the demo. It creates the private key there and keeps the terminal open.</p>
+            </article>
+          </div>
+        </section>
         <details class="prerequisites" id="computer-setup">
-          <summary>Already have an invitation?</summary>
-          <p>Start here on the computer you want to connect. You only need your one-time code. Leave the admin sign-in to the person who invited you.</p>
-          <ol>
-            <li>On the prepared demo Mac, open <strong>Enroll a new client.command</strong> and skip to step 4.</li>
-            <li>On another computer, install Python 3.11 or newer and OpenSSL. <a href="https://agentuplink.dev/docs/downloads">Download and verify the client</a> for your system. Extract it and open a terminal in the folder containing <code>bin/tunnel-client</code>.</li>
-            <li><a href="/agentuplink-enroll.pyz" download>Download the enrollment helper</a> to Downloads. Run the command below.</li>
-            <li>Enter the one-time code in the terminal. Compare the device ID and verification code with the admin before they approve.</li>
-            <li>Keep that terminal open. Ask the admin to test the client, then press Control-C to stop. A new invitation is needed after an hour.</li>
-          </ol>
-          <div id="guest-command"></div>
-          <p>The command uses Secure Enclave or a TPM when available. Check the key storage shown in your terminal. For hardware only, change <code>prefer-hardware</code> to <code>require-hardware</code> before you start.</p>
-          <p>Expired or already used? Ask the admin for a fresh invitation. Never send the private key or the profile folder.</p>
+          <summary>Set up the exit node</summary>
+          <p>Choose one path below. The admin stays on this phone or browser and sends the one-time invitation. No earlier visit to a download page is needed.</p>
+          <div class="setup-options">
+            <article class="setup-option">
+              <span class="role-kicker">Prepared Mac</span>
+              <h3>Use the installed helper</h3>
+              <ol>
+                <li>Run <code>agentuplink-enroll</code> in Terminal, or use the prepared Mac’s enrollment shortcut.</li>
+                <li>It creates a new exit-node ID and private key on this Mac, then prompts for the invitation without putting the code in shell history.</li>
+                <li>Leave the terminal open. Compare the ID and short fingerprint with the admin before approval.</li>
+              </ol>
+            </article>
+            <article class="setup-option">
+              <span class="role-kicker">New Mac or Linux</span>
+              <h3>Run one Bash command</h3>
+              <p>Copy the command below to download the official <code>tunnel-exit-node</code> release into a private directory. It verifies the rendered SHA-256 pin before running it.</p>
+              <div id="guest-command"></div>
+              <p class="helper-text">CloudFront requests a P-256 client certificate. This exception applies to the demo edge. Direct deployments require ML-DSA-65. Here, the default tries Secure Enclave or TPM hardware and can fall back to a software key. Optional commands below require hardware or choose software explicitly.</p>
+            </article>
+          </div>
+          <p class="compatibility-note"><strong>Trust and compatibility</strong> The operator renders <code>enroll.sh</code> with a release tag and SHA-256 checksum. Your computer checks that pin locally; it does not perform a GitHub attestation check. Apple Silicon or Intel Mac and Linux x86_64 or arm64 with glibc are supported. Windows is not supported for this helper.</p>
+          <p class="script-link"><a href="https://agentuplink.dev/docs/downloads">Read the official exit-node download and verification notes</a>. The command above already performs the checksum check for this demo.</p>
+          <p class="setup-safety">Each enrollment creates a unique exit-node identity. The private key never leaves the computer; the admin approves the public-key proof after comparing the exit-node ID and fingerprint. The approved certificate expires after one hour. The terminal prints a resume command for manual restart; there is no automatic renewal.</p>
+          <p>After the test, press Control-C and ask the admin to revoke the exit node. Never send the private key or profile folder.</p>
         </details>
         <section class="journey" aria-labelledby="journey-title">
           <h2 id="journey-title">How it works</h2>
           <ol id="journey-steps" class="journey-list">
             <li data-journey-step="prepare"><span>01</span><div><strong>Sign in</strong><p>Use the demo admin password here.</p></div></li>
-            <li data-journey-step="invite"><span>02</span><div><strong>Invite</strong><p>Name a client and choose who can handle requests.</p></div></li>
-            <li data-journey-step="verify"><span>03</span><div><strong>Verify</strong><p>Check that the device ID and code match the terminal.</p></div></li>
-            <li data-journey-step="test"><span>04</span><div><strong>Test</strong><p>Send a request and look for the client that replied.</p></div></li>
+            <li data-journey-step="invite"><span>02</span><div><strong>Invite</strong><p>Name an exit node and choose who can handle requests.</p></div></li>
+            <li data-journey-step="verify"><span>03</span><div><strong>Verify</strong><p>Check that the exit-node ID and code match the terminal.</p></div></li>
+            <li data-journey-step="test"><span>04</span><div><strong>Test</strong><p>Send a request and look for the exit node that replied.</p></div></li>
           </ol>
-          <p id="journey-next" class="journey-next" role="status" aria-live="polite">Sign in to invite a device.</p>
+          <p id="journey-next" class="journey-next" role="status" aria-live="polite">Sign in to invite an exit node.</p>
         </section>
       </section>
 
@@ -61,21 +88,21 @@
           </div>
           <span id="login-badge" class="session-badge">Signed out</span>
         </div>
-        <p class="panel-copy">Sign in to invite a computer and approve its key. On the prepared Mac, open <strong>Copy enrollment password.command</strong> and paste the password here.</p>
+        <p class="panel-copy">Sign in to invite an exit node and approve its key. On the prepared Mac, run <code>agentuplink-password</code> or use the password shortcut, then paste the password here.</p>
         <form id="login-form" novalidate>
           <label for="password-input">Password</label>
           <input id="password-input" name="password" type="password" autocomplete="current-password" required>
           <button id="login-button" class="button button-primary button-wide" type="submit">Sign in</button>
         </form>
         <p id="login-error" class="error-text" role="alert" hidden></p>
-        <p class="helper-text">Only share the one-time invitation. Keep the admin password private.</p>
+        <p class="helper-text">Only share the one-time invitation. Keep the admin password private and out of commands or URLs.</p>
       </section>
 
       <section id="admin-view" class="workspace" aria-labelledby="admin-title" hidden>
         <div class="workspace-heading">
           <div>
-            <p class="eyebrow">DEVICE SETUP</p>
-            <h2 id="admin-title">Invite a client</h2>
+            <p class="eyebrow">EXIT-NODE SETUP</p>
+          <h2 id="admin-title">Invite an exit node</h2>
           </div>
           <span id="admin-badge" class="session-badge is-ready">Ready</span>
         </div>
@@ -83,7 +110,7 @@
         <form id="invite-form" class="invite-form" novalidate>
           <fieldset>
             <legend>New invitation</legend>
-            <label for="name-input">Client name</label>
+            <label for="name-input">Exit-node name</label>
             <input id="name-input" name="name" type="text" placeholder="Office Mac" maxlength="32" autocomplete="off" pattern="[A-Za-z0-9 _-]{1,32}" required>
             <p class="helper-text">Choose a name you’ll recognize, like Office Mac.</p>
 
@@ -91,14 +118,14 @@
             <div class="scope-options">
               <label class="scope-option">
                 <input type="radio" name="grouped" value="false" checked>
-                <span><strong>This client only</strong><small>Route to this enrolled device</small></span>
+                <span><strong>This exit node only</strong><small>Route to this enrolled exit node</small></span>
               </label>
               <label class="scope-option">
                 <input type="radio" name="grouped" value="true">
                 <span><strong>Join test group</strong><small>Let the relay choose an authorized member</small></span>
               </label>
             </div>
-            <p class="helper-text">Each invitation reserves a new client ID for the sample status service. To try load balancing, invite two clients to the same test group.</p>
+            <p class="helper-text">Each invitation reserves a new exit-node ID for the sample status service. To try load balancing, invite two exit nodes to the same test group.</p>
             <button id="invite-button" class="button button-primary button-wide" type="submit">Create invitation</button>
           </fieldset>
         </form>
@@ -110,14 +137,14 @@
           <div class="section-heading">
             <div>
               <p class="eyebrow">DEVICE INVENTORY</p>
-              <h3 id="clients-title">Clients</h3>
+              <h3 id="clients-title">Exit nodes</h3>
             </div>
             <span id="client-count" class="count-label">0</span>
           </div>
           <div id="client-list" class="client-list">
             <div class="empty-state">
               <span class="empty-mark" aria-hidden="true">+</span>
-              <p>No clients yet. Create an invitation to begin.</p>
+              <p>No exit nodes yet. Create an invitation to begin.</p>
             </div>
           </div>
         </section>
@@ -155,7 +182,7 @@
       <noscript><p class="error-text noscript-note">JavaScript is required to manage enrollment.</p></noscript>
     </main>
 
-    <footer class="footer">Private demo access · one-hour device certificates · no automatic renewal</footer>
+    <footer class="footer">Private demo access · one-hour exit-node certificates · no automatic renewal</footer>
   </div>
 </body>
 </html>

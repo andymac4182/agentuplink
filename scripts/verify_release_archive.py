@@ -344,24 +344,24 @@ def check_cli(root: Path, target: str, work: Path) -> Result:
     env = stranger_env(work)
     if shutil.which("cargo", path=env["PATH"]) is not None:
         return fail("cli", "environment-not-scrubbed", f"cargo is reachable on {env['PATH']!r}")
-    client = root / "bin" / exe(target, "tunnel-client")
+    client = root / "bin" / exe(target, "tunnel-exit-node")
     manifest = json.loads((root / "release.json").read_text(encoding="utf-8"))
     base = re.match(r"v([0-9]+\.[0-9]+\.[0-9]+)-", manifest["version"])
     probes = 0
     completed = probe(client, ["--help"], work)
     probes += 1
     if completed.returncode != 0 or "Usage:" not in completed.stdout:
-        return fail("cli", "help", f"tunnel-client --help exited {completed.returncode}")
+        return fail("cli", "help", f"tunnel-exit-node --help exited {completed.returncode}")
     completed = probe(client, ["--version"], work)
     probes += 1
-    if completed.returncode != 0 or completed.stdout.strip() != f"tunnel-client {base.group(1) if base else '?'}":
-        return fail("cli", "version", f"tunnel-client --version printed {completed.stdout.strip()!r} "
+    if completed.returncode != 0 or completed.stdout.strip() != f"tunnel-exit-node {base.group(1) if base else '?'}":
+        return fail("cli", "version", f"tunnel-exit-node --version printed {completed.stdout.strip()!r} "
                                       f"for release {manifest['version']}")
     for args in CLIENT_SUBCOMMAND_HELP:
         completed = probe(client, args, work)
         probes += 1
         if completed.returncode != 0 or "Usage:" not in completed.stdout:
-            return fail("cli", "subcommand-help", f"tunnel-client {' '.join(args)} exited {completed.returncode}")
+            return fail("cli", "subcommand-help", f"tunnel-exit-node {' '.join(args)} exited {completed.returncode}")
     example = root / "examples" / "m1-client.toml"
     completed = probe(client, ["config", "check", "--config", str(example), "--json"], work)
     probes += 1
@@ -605,7 +605,7 @@ def controls(root: Path, archive: Path, checksum: Path, target: str,
 
     def wrong_arch(tmp):
         copy = _copy(root, tmp)
-        client = copy / "bin" / exe(target, "tunnel-client")
+        client = copy / "bin" / exe(target, "tunnel-exit-node")
         data = bytearray(client.read_bytes())
         fmt, _ = binary_format(client)
         if fmt == "elf":
@@ -647,7 +647,7 @@ def controls(root: Path, archive: Path, checksum: Path, target: str,
 
     def help_broken(tmp):
         copy = _copy(root, tmp)
-        client = copy / "bin" / exe(target, "tunnel-client")
+        client = copy / "bin" / exe(target, "tunnel-exit-node")
         # A wrapper that answers --help/--version like the client but exits
         # 2 on a subcommand --help, as the pre-D6 client did.
         if os.name == "nt":
@@ -689,7 +689,7 @@ def controls(root: Path, archive: Path, checksum: Path, target: str,
 
         def reader(binary, os_name):
             found = read_dependencies(binary, os_name)
-            return found + [planted] if binary.name == exe(target, "tunnel-client") else found
+            return found + [planted] if binary.name == exe(target, "tunnel-exit-node") else found
         return check_portability(root, target, reader=reader)
     expect("a planted import the clean OS lacks", "non-system-dependency", planted_import)
     return out

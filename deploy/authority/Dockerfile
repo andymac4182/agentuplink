@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Build from the repository root. No runtime secrets belong in the context.
-FROM rust:1.95.0@sha256:f49565f188ee00bc2a18dd418183f2c5f23ef7d6e691890517ed341a598f67c3 AS build
-ENV RUSTUP_TOOLCHAIN=1.95.0 CARGO_TERM_COLOR=never
+FROM rust:1.100.1@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS build
+ENV RUSTUP_TOOLCHAIN=1.100.1 CARGO_TERM_COLOR=never
 ARG CARGO_BUILD_JOBS=2
 # Bind the allowlisted source read-only for this build. It need not occupy a
 # separate intermediate image layer; keep generated files in the target cache.
@@ -21,7 +21,7 @@ RUN --mount=type=bind,source=.,target=/source,readonly \
       --package tunnel-authority --binary /usr/local/bin/tunnel-authority \
       --output /usr/local/share/licenses/agentuplink
 
-FROM debian:trixie-slim@sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN useradd --system --uid 10002 --user-group --home-dir /var/lib/agentuplink-authority \
       --shell /usr/sbin/nologin authority \
  && install -d -m 0700 -o authority -g authority /var/lib/agentuplink-authority \

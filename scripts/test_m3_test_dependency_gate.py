@@ -26,11 +26,11 @@ gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)
 
 
-def tar_package(metadata):
+def tar_package(metadata, root="package"):
     output = io.BytesIO()
     data = json.dumps(metadata).encode()
     with tarfile.open(fileobj=output, mode="w:gz") as archive:
-        info = tarfile.TarInfo("package/package.json")
+        info = tarfile.TarInfo(f"{root}/package.json")
         info.size = len(data)
         archive.addfile(info, io.BytesIO(data))
     return output.getvalue()
@@ -51,6 +51,7 @@ class Fixture:
         self.root = root
         self.cache = root / "cache"
         self.files = {}
+        self.npm_root = "package"
         self.npm_package = {"name": "example", "version": "1.0.0", "license": "MIT"}
         self.manifest = {"name": "fixture", "version": "0.0.0", "license": "SEE LICENSE IN ../../LICENSE",
                          "devDependencies": {"example": "1.0.0"}}
@@ -72,7 +73,7 @@ class Fixture:
     def prepare(self):
         self.files = {}
         npm_url = "https://registry.npmjs.org/example/-/example-1.0.0.tgz"
-        data = tar_package(self.npm_package)
+        data = tar_package(self.npm_package, self.npm_root)
         self.files[npm_url] = data
         entry = self.lock["packages"].setdefault("node_modules/example", {})
         entry.update({"version": "1.0.0", "resolved": npm_url,
@@ -157,6 +158,15 @@ class CompleteGateControls(unittest.TestCase):
     def test_npm_identity_mismatch_rejects_even_when_hash_matches(self):
         self.fixture.npm_package["name"] = "impostor"
         self.rejects("npm-artifact-identity-mismatch")
+
+    def test_npm_generated_top_level_metadata_root_is_accepted(self):
+        self.fixture.npm_root = "node v24.19"
+        report = self.result()
+        self.assertTrue(report["passed"], report["errors"])
+
+    def test_npm_nested_metadata_root_is_rejected(self):
+        self.fixture.npm_root = "package/inner"
+        self.rejects("npm-missing-or-duplicate-metadata")
 
     def test_npm_hash_mutation_rejects(self):
         self.fixture.prepare()

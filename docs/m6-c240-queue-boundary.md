@@ -10,7 +10,7 @@ changed. No intentionally inconsistent counters or guard bypass is used to
 manufacture a failing baseline.
 
 The tests live in
-`crates/tunnel-client/src/m2_runtime/tests/c240_queue_boundary.rs`, included only
+`crates/tunnel-exit-node/src/m2_runtime/tests/c240_queue_boundary.rs`, included only
 by the existing `#[cfg(test)]` module. The fixture validates the minimum allowed
 256 KiB queue configuration before any traffic and gives the empty carrier
 budget that same ceiling. Its actual reserved critical capacity is 64 KiB,
@@ -57,8 +57,8 @@ original source-derived hypothesis, not a repaired runtime defect.
 The exact commands were:
 
 ```sh
-cargo test --locked -p tunnel-client --lib c240_ --message-format=json -- --test-threads=1 --nocapture
-cargo clippy --locked -p tunnel-client --lib --tests -- -D warnings
+cargo test --locked -p tunnel-exit-node --lib c240_ --message-format=json -- --test-threads=1 --nocapture
+cargo clippy --locked -p tunnel-exit-node --lib --tests -- -D warnings
 cargo fmt --all -- --check
 ```
 
@@ -73,16 +73,16 @@ Local evidence is retained outside the repository in
 `/workspace/agentuplink-review-artifacts/c240-boundary-proof-7b1ab7ee`.
 `inputs.json` records the clean source, exact commands, environment and protected
 relay executable. `validation-result.json` records all command receipts and log
-hashes. Cargo JSON identified `tunnel_client-b800502f004801af`; its SHA-256 was
+hashes. Cargo JSON identified `tunnel_exit_node-b800502f004801af`; its SHA-256 was
 identical before Clippy, after Clippy and after the create-only copy to
-`binaries/tunnel-client-unit-tests`:
+`binaries/tunnel-exit-node-unit-tests`:
 `90b3921372ef816b003e311a322eb4273d52524951fe52e12e6a86bb23e9f0ce`.
 The protected C94 relay test executable also remained unchanged.
 
 | Validated input | SHA-256 |
 | --- | --- |
-| `crates/tunnel-client/src/m2_runtime.rs` | `af1e5044565239e0a9222d744ea67005a8ebd3a2f6313d182d7f777e5a883271` |
-| `crates/tunnel-client/src/m2_runtime/tests/c240_queue_boundary.rs` | `cd80088048f1b4fdb8056ff3eba1852972ea7cdf53f975a4927adb41854140a5` |
+| `crates/tunnel-exit-node/src/m2_runtime.rs` | `af1e5044565239e0a9222d744ea67005a8ebd3a2f6313d182d7f777e5a883271` |
+| `crates/tunnel-exit-node/src/m2_runtime/tests/c240_queue_boundary.rs` | `cd80088048f1b4fdb8056ff3eba1852972ea7cdf53f975a4927adb41854140a5` |
 | `Cargo.lock` | `e255f401d45e150b41b86cb69094366fcc9b0ffc4f420caabc52fb02630e0399` |
 | `rust-toolchain.toml` | `97aab3493c1fb14fe9a21c760433577f434714f5725bbb176e67048dde581afe` |
 
@@ -97,7 +97,7 @@ valid accounted input.
 
 A separate source-only continuation from exact `bd93cfbd828a2d23415e5e406120f9a70e9e92c0`
 adds six `c240_actor_` tests in
-`crates/tunnel-client/src/m2_runtime/tests/c240_actor_loop.rs`. The earlier
+`crates/tunnel-exit-node/src/m2_runtime/tests/c240_actor_loop.rs`. The earlier
 handler proof and its recorded run are unchanged. At this preparation
 observation the new tests were **not compiled or executed yet**. Pinned-toolchain formatting of the two changed
 Rust files and diff whitespace checks are source checks only.
@@ -182,10 +182,10 @@ The actual compiler output and frozen copy remained byte-identical after the
 attempt. Exact commands were:
 
 ```sh
-cargo test --locked --offline -p tunnel-client --lib --no-run --message-format=json
+cargo test --locked --offline -p tunnel-exit-node --lib --no-run --message-format=json
 # The independent copy of the one Cargo-selected executable:
-tunnel-client-c240-tests --list
-tunnel-client-c240-tests c240_ --test-threads=1 --nocapture
+tunnel-exit-node-c240-tests --list
+tunnel-exit-node-c240-tests c240_ --test-threads=1 --nocapture
 ```
 
 The first overall validation attempt is **failed**, not passed: immediately

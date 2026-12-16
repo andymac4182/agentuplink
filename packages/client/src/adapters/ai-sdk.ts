@@ -1,7 +1,7 @@
 /**
  * The AI SDK adapter: a managed file-object view over one granted export.
  *
- * `@ai-sdk/provider` 4.0.11 — the exact version `ai` 7.0.94 depends on —
+ * `@ai-sdk/provider` 4.0.41 — the exact version `ai` 7.1.7 depends on —
  * defines `FilesV4`, which `ai.uploadFile({ api, ... })` accepts directly. This
  * module implements it over the shared client, with **type-only** imports of
  * the upstream declarations, so `tsc` checks it against the installed package's

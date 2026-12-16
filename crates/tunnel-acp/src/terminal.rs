@@ -27,7 +27,7 @@
 //! alternative — a wildcard that reports success — is the shape that makes a
 //! protocol upgrade silently start claiming completions it never verified.
 
-use agent_client_protocol::schema::v1::StopReason;
+use agent_client_protocol::v1::schema::StopReason;
 
 /// What ended an ACP operation, as the bridge observed it.
 ///

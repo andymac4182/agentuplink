@@ -6,7 +6,7 @@ TypeScript client. The consumer never talks to the device directly: every byte
 goes consumer → relay → device and back.
 
 ```text
-packages/client (node)                 tunnel-relay serve              tunnel-client connect
+packages/client (node)                 tunnel-relay serve              tunnel-exit-node connect
   connectFilesystem ──HTTPS descriptor──▶ consumer listener
   just-bash Bash     ──WSS 9P2000.L─────▶ (bearer token)   ──mTLS WSS──▶ export root (read + list)
   Mastra Workspace                        Redis catalog (TLS)
@@ -19,12 +19,12 @@ packages/client (node)                 tunnel-relay serve              tunnel-cl
 2. The **shared client** (`connectFilesystem`) fetches the descriptor, upgrades
    to `agent-tunnel.9p.v1` with a bearer token, then lists, stats, reads and
    walks the whole tree.
-3. A real **just-bash** `Bash` (3.4.2) over `TunnelJustBashFilesystem` runs
+3. A real **just-bash** `Bash` (3.6.4) over `TunnelJustBashFilesystem` runs
    `ls`, `find`, `cat | wc -l` and `md5sum` against the remote export.
-4. A real **Mastra** `Workspace` (`@mastra/core` 1.65.0) over
+4. A real **Mastra** `Workspace` (`@mastra/core` 1.89.0) over
    `TunnelMastraFilesystem`, using Mastra's own error classes, lists the tree
    recursively, stats and reads a file, and answers `exists`.
-5. A real **Files SDK** `Files` (`files-sdk` 2.4.0) over `createFilesAdapter`
+5. A real **Files SDK** `Files` (`files-sdk` 3.2.2) over `createFilesAdapter`
    lists every key, then `head`s and downloads a 200 KiB binary file.
 6. The export **refuses** what the grant does not allow: a write (shared
    client, Mastra, Files SDK and a bash redirection), a path climbing out of
@@ -40,10 +40,12 @@ packages/client (node)                 tunnel-relay serve              tunnel-cl
 
 ## Prerequisites
 
-- Rust toolchain from `rust-toolchain.toml` (for `cargo build`), or prebuilt
-  `tunnel-relay` and `tunnel-client` in one directory.
-- Node 24 (`packages/client/.node-version`) and npm. The script runs `npm ci`
+- Rust 1.100.1 from `rust-toolchain.toml` (for `cargo build`), or prebuilt
+  `tunnel-relay` and `tunnel-exit-node` in one directory.
+- Node 24.21.0 (`packages/client/.node-version`) and npm. The script runs `npm ci`
   in `packages/client` once if `just-bash` or `@mastra/core` is missing.
+- The M4 filesystem demo stays on Node 24.21.0 for repeatability. Node 26.15.0
+  is the newer `@agentuplink/sdk` profile and is not needed here.
 - `openssl`, `python3`, `curl`.
 - A Redis. The relay refuses a plaintext Redis, so the script offers three
   ways, in this order of preference:
@@ -75,7 +77,7 @@ Options:
 
 | Variable | Effect |
 | --- | --- |
-| `DEMO_BIN_DIR` | Use `tunnel-relay` and `tunnel-client` from this directory instead of building |
+| `DEMO_BIN_DIR` | Use `tunnel-relay` and `tunnel-exit-node` from this directory instead of building |
 | `DEMO_PLAINTEXT_REDIS` | `host:port` of a plaintext Redis to front with the script's TLS terminator (no Docker) |
 | `DEMO_REDIS_URL`, `DEMO_REDIS_CA` | Use an existing TLS Redis instead of starting a container |
 | `DEMO_REDIS_IMAGE` | The Redis image for the disposable container (default `redis:8.4.0-alpine`) |
@@ -96,14 +98,14 @@ Each step uses the same commands [operator.md](../operator.md) and
 | Step | Command |
 | --- | --- |
 | Relay listener CA and leaf (`127.0.0.1`, `localhost`), device CA, issuer key and JWKS | `openssl` |
-| Device key and CSR | `tunnel-client credentials create --config client.toml --csr-out device.csr` |
+| Device key and CSR | `tunnel-exit-node credentials create --config client.toml --csr-out device.csr` |
 | Device certificate with `URI:urn:agent-tunnel:device:<id>` | `openssl x509 -req` |
-| Certificate import | `tunnel-client credentials import --certificate device-cert.pem --server-ca relay-ca.pem` |
+| Certificate import | `tunnel-exit-node credentials import --certificate device-cert.pem --server-ca relay-ca.pem` |
 | Relay config check | `tunnel-relay check-serve-config --config relay.toml` |
 | First incarnation | `tunnel-relay activate-first-incarnation --config relay.toml` |
 | Tenant, user, device, `fs` service, `read`+`list` grant | `tunnel-relay provision-catalog --config relay.toml --records catalog.toml` |
 | Relay | `tunnel-relay serve --config relay.toml` (waits for `/readyz`) |
-| Device | `tunnel-client connect --config client.toml` with an `[exports.<service>.fs]` table, `capabilities = ["read", "list"]` |
+| Device | `tunnel-exit-node connect --config client.toml` with an `[exports.<service>.fs]` table, `capabilities = ["read", "list"]` |
 | Consumer token | an RS256 JWT with `scope: "fs:connect"`, signed by the demo issuer key, written to a `0600` file (never on a command line) |
 | Consumer | `node packages/client/demo/filesystem-demo.ts` with `NODE_EXTRA_CA_CERTS=relay-ca.pem` |
 | Revocation, while the consumer's session is live | `tunnel-relay revoke-grant --config relay.toml --tenant T --user U --device D --service S` |
@@ -119,7 +121,7 @@ Trimmed; UUIDs, ports, the nonce and the README hash vary per run.
 
 ```text
 fs-demo nonce=fs-demo-20260925T131315Z-97510 head=... uncommitted_paths=0
-ok binaries: .../tunnel-relay, .../tunnel-client
+ok binaries: .../tunnel-relay, .../tunnel-exit-node
 ok disposable Redis container fs-demo-redis-97510, TLS only, on 127.0.0.1:54107
 ok export root with 6 files, 4 directories and one escaping symlink
 ok device ... enrolled; its key never left .../device
@@ -242,7 +244,7 @@ exit=1
 
 | Symptom | Cause and fix |
 | --- | --- |
-| `FAILED prerequisite: 'node' is not on PATH` | Install Node 24 (`packages/client/.node-version`). |
+| `FAILED prerequisite: 'node' is not on PATH` | Install Node 24.21.0 (`packages/client/.node-version`). |
 | `npm ci` fails | The client's dev dependencies are exact-pinned in `packages/client/package-lock.json` and need the npm registry once. Run `cd packages/client && npm ci` by hand to see the error. |
 | `FAILED Redis did not start`, or the run stalls at `== Redis (TLS only)` | Docker is not running, is overloaded, or the image is missing (`docker pull redis:8.4.0-alpine`). Run without Docker: `DEMO_PLAINTEXT_REDIS=127.0.0.1:6379 scripts/fs-demo.sh` against any local Redis. |
 | `FAILED revoke-grant exited ...` | The script prints its output; the relay config or the namespace is wrong, which the earlier provisioning steps would normally have caught. |

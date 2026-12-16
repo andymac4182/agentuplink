@@ -671,11 +671,12 @@ async fn open_pending_owner_wss(
             server_ca_der.to_vec(),
         ))
         .map_err(|error| HarnessError::Http(format!("pending-owner WSS CA: {error}")))?;
-    let tls = ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|error| HarnessError::Http(format!("pending-owner WSS TLS: {error}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let tls =
+        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|error| HarnessError::Http(format!("pending-owner WSS TLS: {error}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(tls));
     let stream = timeout_at(
         deadline,

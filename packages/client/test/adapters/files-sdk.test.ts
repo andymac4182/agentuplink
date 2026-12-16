@@ -99,10 +99,10 @@ describe('keys are relative, and the namespace refuses the rest', () => {
 describe('the advertised capability surface matches what the methods do', () => {
   it('advertises no metadata, no cache control, no server copy and no signed URL', async () => {
     const { adapter } = await adapterOver();
-    assert.equal(adapter.supportsMetadata, false);
-    assert.equal(adapter.supportsCacheControl, false);
-    assert.equal(adapter.supportsServerSideCopy, false);
-    assert.deepEqual(adapter.signedUrl, { supported: false });
+    assert.equal(adapter.capabilities?.metadata, false);
+    assert.equal(adapter.capabilities?.cacheControl, false);
+    assert.equal(adapter.capabilities?.serverSideCopy, false);
+    assert.deepEqual(adapter.capabilities?.signedUrl, { supported: false });
     // Absent entirely, so upstream fails every compare-and-set before I/O
     // rather than this adapter emulating one with a stat.
     assert.equal(adapter.conditional, undefined);
@@ -126,7 +126,7 @@ describe('the advertised capability surface matches what the methods do', () => 
 
   it('refuses a delimiter it does not implement, having advertised the one it does', async () => {
     const { adapter } = await adapterOver({ 'a.txt': 'x' });
-    assert.equal(adapter.supportsDelimiter, true);
+    assert.equal(adapter.capabilities?.delimiter, 'slash');
     const error = await failure(async () => adapter.list({ delimiter: '|' }));
     assert.equal(error.code, 'Provider');
     assert.match(error.message, /ENOTSUP \(list:delimiter\)/u);
@@ -156,11 +156,11 @@ describe('objects over a real socket', () => {
     assert.equal(result.etag, undefined);
   });
 
-  it('heads without reading, and the body accessors read when asked', async () => {
+  it('heads metadata without reading, while downloads read the body', async () => {
     const { adapter, wired } = await adapterOver({ 'notes.txt': 'hello world' });
     const head = await adapter.head('notes.txt');
     assert.equal(head.size, 11);
-    assert.equal(head.type, 'application/octet-stream');
+    assert.equal(head.contentType, 'application/octet-stream');
     assert.equal(head.etag, undefined);
     assert.equal(head.metadata, undefined);
     assert.equal(
@@ -168,7 +168,7 @@ describe('objects over a real socket', () => {
       false,
       'head must not read the body',
     );
-    assert.equal(await head.text(), 'hello world');
+    assert.equal(await (await adapter.download('notes.txt')).text(), 'hello world');
     assert.ok(wired.connection.received.some((message) => message.kind === 'Tread'));
   });
 

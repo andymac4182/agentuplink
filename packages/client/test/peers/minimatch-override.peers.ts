@@ -67,11 +67,11 @@ function probe(mode: 'split' | 'dedupe'): unknown {
 describe('just-bash minimatch override', () => {
   it('resolves the fixed matcher from just-bash and declares the consuming-root override', () => {
     const manifest = JSON.parse(readFileSync(bashRequire.resolve('minimatch/package.json'), 'utf8'));
-    assert.equal(manifest.version, '11.0.10');
+    assert.equal(manifest.version, '11.0.13');
     const root = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
-    assert.deepEqual(root.overrides['just-bash'], { minimatch: '11.0.10' });
-    assert.equal(root.peerDependencies['just-bash'], '3.4.2');
-    assert.equal(root.devDependencies['just-bash'], '3.4.2');
+    assert.deepEqual(root.overrides['just-bash'], { minimatch: '11.0.13' });
+    assert.equal(root.peerDependencies['just-bash'], '3.6.4');
+    assert.equal(root.devDependencies['just-bash'], '3.6.4');
     assert.equal(typeof matcher.minimatch, 'function');
   });
 
@@ -108,10 +108,10 @@ describe('just-bash minimatch override', () => {
       cwd: '/docs',
       defenseInDepth: { excludeViolationTypes: [...REQUIRED_DEFENSE_EXCLUSIONS] },
     });
-    const text = await bash.exec("ls '*.txt'");
+    const text = await bash.exec('ls *.txt');
     assert.equal(text.exitCode, 0, text.stderr);
     assert.equal(text.stdout, 'a.txt\n');
-    const brace = await bash.exec("ls '*.{txt,md}'");
+    const brace = await bash.exec('ls *.{txt,md}');
     assert.equal(brace.exitCode, 0, brace.stderr);
     assert.deepEqual(brace.stdout.trim().split(/\s+/u).sort(), ['a.txt', 'b.md']);
     const absent = await bash.exec("ls '*.absent'");

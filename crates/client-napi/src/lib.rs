@@ -3,8 +3,8 @@
 //!
 //! The client dials out itself; nothing here touches a socket.  This crate
 //! turns a profile and three PEM strings into the library's supervisor
-//! options, starts `tunnel_client::supervisor::run` -- the loop the
-//! `tunnel-client` executable runs: reconnect, backoff, credential pinning,
+//! options, starts `tunnel_exit_node::supervisor::run` -- the loop the
+//! `tunnel-exit-node` executable runs: reconnect, backoff, credential pinning,
 //! export wiring -- and forwards its events to JavaScript.  There is no
 //! protocol logic here.
 //!
@@ -35,7 +35,7 @@ use napi::{
 use napi_derive::napi;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
-use tunnel_client::{
+use tunnel_exit_node::{
     ClientError, ConnectConfig,
     credentials::{CredentialError, PinnedCredentials},
     supervisor::{
@@ -45,8 +45,8 @@ use tunnel_client::{
     supervisor_ipc::SupervisorStatus,
 };
 
-/// A cause code -- the `tunnel-client` executable's vocabulary
-/// (`tunnel_client::supervisor::Cause::code`) -- as the `code` property of
+/// A cause code -- the `tunnel-exit-node` executable's vocabulary
+/// (`tunnel_exit_node::supervisor::Cause::code`) -- as the `code` property of
 /// the JavaScript error `startClient` throws.
 pub struct CauseCode(&'static str);
 
@@ -66,7 +66,7 @@ fn refused(error: ClientError) -> Error<CauseCode> {
 /// The terminal cause that ended the client, as `wait()` reports it.
 #[napi(object)]
 pub struct Failure {
-    /// The cause code, in the `tunnel-client` executable's vocabulary:
+    /// The cause code, in the `tunnel-exit-node` executable's vocabulary:
     /// `CREDENTIAL_ERROR`, `TRANSPORT_ERROR`, `OWNER_BUSY`, `CANCELLED`, ...
     pub code: String,
     /// A bounded human-readable message.  No payload or credential.
@@ -76,7 +76,7 @@ pub struct Failure {
 /// What the host supplies to run a client.
 #[napi(object)]
 pub struct ClientOptions {
-    /// The client profile, in the TOML the `tunnel-client` executable reads
+    /// The client profile, in the TOML the `tunnel-exit-node` executable reads
     /// (`device_id`, `relay_url`, `[connection]`, `[exports.*]`, ...).  Its
     /// `[credentials]` paths are required by the format and are not read.
     pub profile_toml: String,
@@ -386,7 +386,7 @@ impl Observer for Forward {
 #[napi]
 pub fn create_device_csr(device_id: String) -> Result<DeviceCsr, CauseCode> {
     let (private_key_pem, csr_pem) =
-        tunnel_client::credentials::generate_device_csr(&device_id).map_err(csr_error)?;
+        tunnel_exit_node::credentials::generate_device_csr(&device_id).map_err(csr_error)?;
     Ok(DeviceCsr {
         private_key_pem,
         csr_pem,

@@ -96,7 +96,11 @@ pub async fn verify_ts_connection_limit() -> Result<TsConnectionLimitEvidence, H
     }
     let scratch = tempfile::tempdir().map_err(HarnessError::Io)?;
 
-    let key = KeyPair::generate().map_err(|error| HarnessError::Pki(error.to_string()))?;
+    // This certificate is consumed by stock Node/OpenSSL in the connection
+    // limit gate. Keep its classical key explicit; the harness's direct
+    // rustls fixtures use ML-DSA-65 through `FixturePki::new`.
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|error| HarnessError::Pki(error.to_string()))?;
     let mut params = CertificateParams::default();
     params
         .distinguished_name
@@ -121,7 +125,7 @@ pub async fn verify_ts_connection_limit() -> Result<TsConnectionLimitEvidence, H
     let roots = tunnel_transport::require_root_certificates(certificate_pem.as_bytes())
         .map_err(|error| HarnessError::Pki(format!("fixture roots: {error}")))?;
     let mut client_config = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|error| HarnessError::Pki(error.to_string()))?

@@ -827,7 +827,7 @@ fn server_only_tls(harness: &RunningHarness) -> Result<Arc<ClientConfig>> {
             harness.pki.server_ca.certificate_der.clone(),
         ))
         .map_err(|error| HarnessError::Pki(format!("adding server CA: {error}")))?;
-    ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+    ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| HarnessError::Pki(format!("configuring TLS 1.3: {error}")))
         .map(|builder| builder.with_root_certificates(roots).with_no_client_auth())

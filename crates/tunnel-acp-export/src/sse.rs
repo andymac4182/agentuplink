@@ -86,7 +86,7 @@ pub fn no_body(status: StatusCode) -> Response<ExportBody> {
 ///
 /// **No `Acp-Session-Id` (task row M8-C05).**  The pinned SDK's own server
 /// sets that header on every session-scoped SSE response it serves
-/// (`agent-client-protocol-http` 2.1.0 `src/http_server.rs`, `handle_get`).
+/// (`agent-client-protocol-http` 5.9.0 `src/http_server.rs`, `handle_get`).
 /// This bridge follows the RFD instead, which names only `Acp-Connection-Id`
 /// on responses and returns a new session's identifier in the `session/new`
 /// response body.  The consequence is recorded rather than hidden: **this
@@ -150,8 +150,11 @@ pub struct StreamSender {
 
 impl StreamSender {
     /// Send bytes, waiting for queue room.  `Err` once the body was dropped.
-    pub async fn send(&self, bytes: Bytes) -> Result<(), ()> {
-        self.tx.send(Ok(bytes)).await.map_err(|_| ())
+    pub async fn send(&self, bytes: Bytes) -> Result<(), StreamFailure> {
+        self.tx
+            .send(Ok(bytes))
+            .await
+            .map_err(|_| StreamFailure::Interrupted)
     }
 
     /// Fail the body.  Never a clean end: a broken ACP stream must not look

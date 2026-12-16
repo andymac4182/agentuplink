@@ -1,0 +1,48 @@
+{
+  "name": "@agentuplink/sdk",
+  "version": "0.1.0",
+  "description": "Dependency-free Node SDK boundaries for Agent Uplink exit nodes, relays and HTTP consumers",
+  "license": "MIT",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "require": "./index.js"
+    },
+    "./client": {
+      "types": "./client.d.ts",
+      "require": "./client.js"
+    },
+    "./exit-node": {
+      "types": "./exit-node.d.ts",
+      "require": "./exit-node.js"
+    },
+    "./relay": {
+      "types": "./relay.d.ts",
+      "require": "./relay.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "client.js",
+    "client.d.ts",
+    "exit-node.js",
+    "exit-node.d.ts",
+    "relay.js",
+    "relay.d.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.cjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

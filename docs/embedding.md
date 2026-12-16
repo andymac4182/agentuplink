@@ -1,6 +1,14 @@
 # Embedding the relay in Node and the client in Electron
 
-Status: implemented and merged to `main`; the E1 task rows in [tasks.md](tasks.md) say what is verified and by which gate, and which rows are open. This document is the **reference** for the two addons' behaviour. For the path from nothing to a working deployment (prerequisites, a complete configuration, cluster setup, load balancer, Electron packaging and signing, troubleshooting, known limits) read the [integration guide](embedding-guide.md). Nothing here changes the standalone `tunnel-relay` and `tunnel-client` executables or the mTLS device listener.
+Status: the E1 task rows in [tasks.md](tasks.md) say what is implemented,
+verified and still open. Dated run identifiers in this document are historical
+evidence and do not imply current hosted verification. The current checkout is
+pinned to Rust 1.100.1. This document is the **reference** for the two addons'
+behaviour. For the path from nothing to a working deployment (prerequisites, a
+complete configuration, cluster setup, load balancer, Electron packaging and
+signing, troubleshooting, known limits) read the [integration guide](embedding-guide.md).
+Nothing here changes the standalone `tunnel-relay` and `tunnel-exit-node`
+executables or the mTLS device listener.
 
 Two native addons, built with napi-rs, carry the existing Rust code into a host process. They hold no protocol logic.
 
@@ -16,13 +24,26 @@ Two native addons, built with napi-rs, carry the existing Rust code into a host 
 - Several Node instances run behind the load balancer, so **every instance runs in cluster mode**: its own private UDP peer listener and peer certificate, signed membership, the checkpoint authority, and the shared Redis over TLS, exactly as [cluster.md](cluster.md) and [authority.md](authority.md) describe for the executable. A device's control and data sockets may land on different instances; the private HTTP/3 peer path joins them.
 - The load balancer must allow WebSocket upgrades and must not buffer them. Its idle timeout must exceed 10 s: the relay sends a WebSocket Ping on every device control **and data** socket every 10 s, which is what keeps an idle device connected through it.
 
+For end-user deployment, the Node relay, Redis primary, authority and public
+HTTP server run on controlled server hosts. The enrolled desktop runs
+`client-napi` inside Electron (or `tunnel-exit-node` directly), dials out, and
+retains its private key locally; no server-side relay receives that key. Keep
+computer-use and acceptance fixtures on a dedicated disposable VM, not an
+operator's active desktop.
+
+Direct device WebSocket/MASQUE and private peer TLS use AWS-LC, TLS 1.3,
+strict ML-DSA-65 certificate-chain validation and the `X25519MLKEM768` hybrid
+key exchange only. CloudFront viewer/origin passthrough is the explicit
+classical-mTLS WebSocket/HTTP/1.1 compatibility exception; it is not the
+direct-device or private-peer profile.
+
 ## Relay configuration
 
 An embedded relay reads the same `ServeConfig` file as `tunnel-relay serve`, with an `[embedded]` table and without listener TLS material:
 
 ```toml
 # ... oidc_*, redis_*, node_id, deployment_incarnation, [cluster], [recovery] as for serve ...
-device_tls_client_ca = "device-ca.pem"   # the authority device key proofs must chain to
+device_tls_client_ca = "device-ca.pem"   # strict ML-DSA-65 CA for device key proofs
 
 [embedded]
 relay_hostnames = ["app.example.com"]    # the public names devices dial; signed into every proof
@@ -149,7 +170,10 @@ process.on('SIGHUP', async () => {
 The relay is not changed. Your server authenticates the user however it already does, then signs a short-lived (about 60 s) **RS256** token the relay's ordinary OIDC verifier accepts, and replaces the caller's credentials with it before forwarding:
 
 - claims: `iss`, `aud`, `sub`, `iat`, `exp`, the `scope` for what this user may do (`echo:invoke`, for example; a token without the route's scope is refused `403`), matching the relay's `oidc_issuer` / `oidc_audience` and the catalog's user binding. The relay requires `iss`, `aud`, `sub` and `exp`, honours `nbf` and `scope`, and reads no other claim: `iat` is ignored, and so is a `tenant_id` claim, because the tenant comes from the catalog user found by (`iss`, `sub`);
-- the public key goes in the JWKS file `oidc_jwks_path` names on every instance; the private key stays in your server;
+- `oidc_jwks_path` may name one local JWKS file or one to eight distinct HTTPS
+  JWKS URLs on every instance; remote keys refresh every five minutes and keep
+  the last complete set for at most 15 minutes after a failed refresh. The
+  private signing key stays in your server;
 - never forward the user's own cookie or bearer token to the relay.
 
 The [Node sample](../examples/node-server/README.md#consumer-login-and-refresh) provides a login callback for HTTP and upgrades, a signer that caps expiry at the verified login deadline, and a separate public metadata route. The host refreshes its own login and issues a new relay token on each admission. An open socket keeps its original deadline. Reconnect for a fresh admission and reconcile ambiguous operations before retrying.
@@ -177,7 +201,7 @@ client.wait().then(
 
 `startClient` validates its arguments before anything runs and throws an error whose `code` is `INVALID_CONFIG` and whose message names the key, never its value: `options` must be an object; `profileToml`, `certificatePem`, `privateKeyPem` and `serverCaPem` must be non-empty strings of at most 1 048 576 characters; `reconnect` must be a boolean or absent; `onEvent` must be a function or absent; and a key that is not one of those five is refused, so a typo (`reconect`) is not silently ignored. PEM text that is not a usable credential is `CREDENTIAL_ERROR`, and a profile the client refuses is `INVALID_CONFIG`.
 
-The profile is the TOML `tunnel-client` reads, with:
+The profile is the TOML `tunnel-exit-node` reads, with:
 
 ```toml
 [connection]
@@ -187,7 +211,7 @@ device_auth = "key-proof"            # required behind a TLS terminator; default
 
 **What ends an embedded client, and what never does.** Terminal is reserved for what an authenticated relay stated about this device (revoked, unknown, key proof rejected, certificate refused) and for host configuration the client can prove wrong by itself. Everything else is retried, at the profile's maximum delay when it is unlikely to clear soon, with a stable `code` in every `disconnected` and `backoff` event so the application can show it:
 
-| Condition | Embedded client (`client-napi`) | `tunnel-client connect` |
+| Condition | Embedded client (`client-napi`) | `tunnel-exit-node connect` |
 |---|---|---|
 | The endpoint's certificate does not validate against `serverCaPem`: unknown issuer, wrong name, bad signature (a captive portal, an intercepting proxy, a mis-routed address) | retried at the maximum delay, `RELAY_UNTRUSTED` | terminal `CREDENTIAL_ERROR`, exit 3 |
 | The key-proof profile is TLS 1.3 only and the terminator negotiated less | retried at the maximum delay, `TLS_VERSION_UNSUPPORTED` | terminal `PROTOCOL_ERROR`, exit 1 |
@@ -201,7 +225,7 @@ The first two rows differ because nobody attends an embedded device: an untruste
 - **Credentials stay in memory.** Pass the PEM text (from the OS credential store, for example); the profile's credential paths are required by the format and are not read. No profile lock or supervisor socket is used, so run one client per device.
 - **Run it in a `utilityProcess`**, not the main process: `utilityProcess.fork(path.join(__dirname, 'tunnel-worker.js'))`, and exchange events over its message port. The client then cannot stall the UI, and a fault in it cannot take the application down.
 - **Unpack the native files.** In electron-builder set `asarUnpack` for `**/*.node` and for the `tunnel-deadman` executable; an executable cannot be spawned from inside an asar archive. The package needs no other change to be loaded from a packaged application: Electron redirects the package's `client-napi.node` to `app.asar.unpacked` (checked by the packaged cases of the gate below, with the library beside `index.js`; an installed package has it under `prebuilds/<platform>-<arch>/`, which the same `**/*.node` pattern unpacks). Do unpack it: left inside the archive it still loads, but not from that file: Electron maps a copy it extracts somewhere else. Set `TUNNEL_DEADMAN_BIN` to the unpacked path (`process.resourcesPath/app.asar.unpacked/...`) before starting the client, so supervised child processes are still ended if the application dies.
-- The client supervisor is the library's (`tunnel_client::supervisor::run`), the same loop the CLI runs. A key proof the relay refused on its merits (`DEVICE_PROOF_REJECTED`) or a revoked device ends it with a terminal `CREDENTIAL_ERROR`; network loss, a relay restart, an owner failure and every other close during the key proof (a proof that did not arrive in time, for example) are retried with bounded backoff.
+- The client supervisor is the library's (`tunnel_exit_node::supervisor::run`), the same loop the CLI runs. A key proof the relay refused on its merits (`DEVICE_PROOF_REJECTED`) or a revoked device ends it with a terminal `CREDENTIAL_ERROR`; network loss, a relay restart, an owner failure and every other close during the key proof (a proof that did not arrive in time, for example) are retried with bounded backoff.
 - Computer-control (CUA) exports are never enabled through the addon.
 - **The addon loads only its own binary**, from inside its own package directory: `client-napi.node` beside the package's `index.js` (a local build), or else `prebuilds/<platform>-<arch>/client-napi.node` (a published package). No environment variable or option names another library. See [Building and loading](#building-and-loading).
 
@@ -213,7 +237,7 @@ The first two rows differ because nobody attends an embedded device: an untruste
 - **`wait()` resolves** when the client stopped because `stop()` was called, in any phase: with a live session, during a connect attempt, or while waiting to reconnect.
 - **Ordering.** Every event has been passed to `onEvent` before `wait()` (or the promise of `stop()`) settles, and none is passed afterwards. For an ordered stop the last one is `stopped`, and it is never dropped, however full the event queue is. An `async` callback has been called by then, not awaited.
 - **`reconnectNow()` after a resume or a network change.** While the client waits to reconnect (`state` is `backoff`) the call ends that wait and the next attempt starts at once. In any other state it does nothing and is not remembered, and it changes no retry counter. Call it from `powerMonitor`'s `resume` event and when a renderer reports `online`: the wait is timed by a monotonic clock that, on macOS, does not advance while the machine sleeps, so after a wake most of a long wait would still be ahead. A session that was live when the machine slept needs no call: the client ends a socket on which the relay's keepalive has stopped arriving after 25 s (`socket_receive_timeouts` in `status()` counts those) and reconnects.
-- **`wait()` rejects** when a terminal cause ended the client. The error's `code` is the cause code, the same vocabulary as the `tunnel-client` exit causes; its message is `CODE: message`. Read `code`; do not parse the message. `startClient` throws with a `code` too.
+- **`wait()` rejects** when a terminal cause ended the client. The error's `code` is the cause code, the same vocabulary as the `tunnel-exit-node` exit causes; its message is `CODE: message`. Read `code`; do not parse the message. `startClient` throws with a `code` too.
 
   | `code` | Meaning for the host |
   |---|---|
@@ -238,12 +262,16 @@ The first two rows differ because nobody attends an embedded device: an untruste
 - **The event queue is bounded.** At most `EVENT_QUEUE_CAPACITY` (128) events are held in native memory while the JavaScript thread is busy, and the client never waits for JavaScript. Past the bound events are dropped: `status` events first, then the oldest, so the newest events (the client's last state) are the ones delivered when the thread is free again. The final `stopped` event is not subject to this: it has a slot of its own. `JSON.parse(client.status()).events_dropped` counts the drops; `client.status()` is always the current state.
 - **The private key** is held in one native buffer that is wiped when the client no longer needs it. The JavaScript string you passed is not wiped (V8 owns it); drop your references to it.
 
+The hosted-run identifiers in the Electron evidence below are historical
+records of configured jobs. They are retained for provenance and do not assert
+that hosted verification is currently available or passing.
+
 ### Electron utilityProcess smoke
 
 `crates/tunnel-test-harness/tests/e1_electron_utility.rs` runs the addon in a real Electron `utilityProcess` (task rows E1-15 and E1-17), from a source directory and from a packaged layout. It is an explicit gate, not part of `cargo test --workspace`:
 
 ```sh
-(cd tests/electron-host && npm ci && node node_modules/electron/install.js)   # Electron 45.6.1; the binary is ~130 MB to download, ~260 MB unpacked
+(cd tests/electron-host && npm ci && node node_modules/electron/install.js)   # Electron 45.7.0; the binary is ~130 MB to download, ~260 MB unpacked
 CARGO_PROFILE_DEV_STRIP=none cargo build --locked -p client-napi
 CARGO_PROFILE_DEV_STRIP=none cargo test --locked -p tunnel-test-harness --test e1_electron_utility -- --ignored --nocapture
 ```
@@ -290,17 +318,17 @@ Not covered. The layout is unsigned beyond the ad-hoc linker signatures Electron
 
 | Platform | Source directory | Packaged | Evidence |
 |---|---|---|---|
-| macOS arm64 (`macos-latest`) | 5 cases | 2 cases | local (all seven); hosted job `e1-electron` succeeded, which requires `test result: ok. 7 passed; 0 failed`, in runs 47660678638 (`249536a9`) and 47665994417 (`6c1ca75b`) |
-| Linux x86-64 (`ubuntu-latest`, `xvfb-run`, sandbox on) | 5 cases | 2 cases | hosted job `e1-electron` succeeded, which requires `test result: ok. 7 passed; 0 failed`, in runs 47660678638 (`249536a9`) and 47665994417 (`6c1ca75b`), with the TCP driver channel |
-| Windows x86-64 (`windows-latest`) | 5 cases | 2 cases | hosted job `e1-electron` succeeded, which requires `test result: ok. 7 passed; 0 failed`, in runs 47660678638 (`249536a9`) and 47665994417 (`6c1ca75b`), with the TCP driver channel. The earlier run 47657189995 failed all five cases that existed then on the stdin channel (above) |
+| macOS arm64 (`macos-latest`) | 5 cases | 2 cases | local (all seven); historical hosted job `e1-electron` record required `test result: ok. 7 passed; 0 failed` in runs 47660678638 (`249536a9`) and 47665994417 (`6c1ca75b`) |
+| Linux x86-64 (`ubuntu-latest`, `xvfb-run`, sandbox on) | 5 cases | 2 cases | historical hosted job `e1-electron` record required `test result: ok. 7 passed; 0 failed` in runs 47660678638 (`249536a9`) and 47665994417 (`6c1ca75b`), with the TCP driver channel |
+| Windows x86-64 (`windows-latest`) | 5 cases | 2 cases | historical hosted job `e1-electron` record required `test result: ok. 7 passed; 0 failed` in runs 47660678638 (`249536a9`) and 47665994417 (`6c1ca75b`), with the TCP driver channel. The earlier run 47657189995 failed all five cases that existed then on the stdin channel (above) |
 
-The hosted job is `e1-electron` in `.github/workflows/ci.yml` ("E1 Electron utility process, unpackaged and packaged"); it requires `test result: ok. 7 passed; 0 failed` on each runner, and runs `npm ci` and `npm audit --audit-level=high` in `tests/electron-host`. What the failed Windows run did show, because it got that far: the workspace's Windows code compiles (the harness fixture subset, the gate); the embedded relay starts in the test process; Electron starts from the source directory and from the packaged layout (`app.isPackaged` true, `getAppPath()` the `app.asar`, so the copy, the rename and the archive are accepted there); a utility process starts and says `hello`, from `app.asar/utility.js` when packaged; the PowerShell process listing runs and names the test process (about 2 s a listing); stdout carries the events. **Since then the job has passed on Windows with all seven cases (the two runs in the table), so the following list describes what that failed run left unproven, not the present state; what each case asserts on Windows was not re-read line by line against this list.** Unproven by the failed run, because every case ended before reaching it: the addon loading under `electron.exe` and anything after it (key proof, echo, status, the second instance, the ordered stop and exit codes); the mapped-library check (`process.report` paths there); the three orphan checks seeing a live run (helpers carrying `--user-data-dir`, parent links) and finding nothing afterwards; `taskkill` ending a failed run; and the TCP driver channel itself, including a reset being read as `ECONNRESET`.
+The historical hosted job was `e1-electron` in `.github/workflows/ci.yml` ("E1 Electron utility process, unpackaged and packaged"); its configured contract requires `test result: ok. 7 passed; 0 failed` on each runner, and runs `npm ci` and `npm audit --audit-level=high` in `tests/electron-host`. What the failed Windows run did show, because it got that far: the workspace's Windows code compiles (the harness fixture subset, the gate); the embedded relay starts in the test process; Electron starts from the source directory and from the packaged layout (`app.isPackaged` true, `getAppPath()` the `app.asar`, so the copy, the rename and the archive are accepted there); a utility process starts and says `hello`, from `app.asar/utility.js` when packaged; the PowerShell process listing runs and names the test process (about 2 s a listing); stdout carries the events. **The later passing records are historical too; the following list describes what that failed run left unproven, not a current hosted state.** Unproven by the failed run, because every case ended before reaching it: the addon loading under `electron.exe` and anything after it (key proof, echo, status, the second instance, the ordered stop and exit codes); the mapped-library check (`process.report` paths there); the three orphan checks seeing a live run (helpers carrying `--user-data-dir`, parent links) and finding nothing afterwards; `taskkill` ending a failed run; and the TCP driver channel itself, including a reset being read as `ECONNRESET`.
 
 What differs by platform:
 
 - **"No process of the run is left"** has three parts. (1) No process carries the run's user-data directory on its command line (Chromium passes it to every helper). (2) No process that descended from the Electron main process while the client was up is still there, by process id and command line. (3) Electron's process group is empty. Parts 1 and 2 run everywhere; the listing is `ps` on Unix and `Get-CimInstance Win32_Process` on Windows. **Part 3 is Unix only: a Windows process has no process group**, and nothing replaces it there (a job object would, but needs either `unsafe` or a new dependency). Each part is first required to see the run while it is up, so none can pass over nothing. **A parent link is an id, not a process, and on Windows it can be stale:** Windows does not give an orphan a new parent, and it reuses process ids, so a long-lived orphan of something else keeps naming an id that a process of the run may later be given. Hosted run 48820381238 failed one packaged case that way: the MSVC compiler's telemetry process (`VCTIP.EXE`), left by the build step earlier in the job, named as its parent the id the Electron utility process then held, was counted as a fourth descendant while the client was up, and was still there afterwards. The Windows listing therefore carries each process's creation time (`Win32_Process.CreationDate`), and a link is followed only from a parent to a child created no earlier than it; a link with a time missing on either side is followed, so a missing time can add a process to the check and never remove one, and the listing must give the test process's own creation time or the case fails. The Unix listing carries no times and follows every link, as before: an orphan there is given a living parent at once (`init` or a subreaper), so a link never names a process that has gone, and `ps` start times are whole seconds in a locale-dependent form. No process is excused by name. The parser and the descendant computation are functions of text and of a table, with cases that run on every platform without Electron (the reused id, a genuine chain, missing times, both listing forms); **the Windows listing command itself, and the rule against a live Windows process table, have not run anywhere yet** and first run in the hosted Windows job. Run once by hand on macOS with a stray `sleep` started by the main process: parts 2 and 3 failed the case, part 1 alone would not have.
 - **Ending a failed run:** a kill of the process group on Unix; on Windows `taskkill /T /F` on the main process, then on whatever still carries the user-data directory.
-- **Windows runs an embedded relay in the test process.** `tunnel-relay` is not supported on Windows (task row M6-C83) and its own tests are excluded there; the gate uses only the embedded relay with the memory catalog, which touches none of the file stores that failed on Windows. It has run there in the two passing hosted runs in the table above. If it does not start, the Windows job fails at `deploy()`, before Electron.
+- **Windows runs an embedded relay in the test process.** `tunnel-relay` is not supported on Windows (task row M6-C83) and its own tests are excluded there; the gate uses only the embedded relay with the memory catalog, which touches none of the file stores that failed on Windows. It ran there in the two historical hosted records in the table above. If it does not start, the Windows job fails at `deploy()`, before Electron.
 - The harness library (`tunnel-test-harness`) is otherwise Unix-only; on Windows it now compiles its fixture subset (PKI, OIDC issuer, catalog topology, the addon package layout, the asar writer) and nothing else.
 
 ## Building and loading

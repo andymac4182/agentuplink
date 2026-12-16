@@ -61,11 +61,11 @@
   },
   "dependencies": {},
   "peerDependencies": {
-    "@ai-sdk/provider": "4.0.11",
-    "@mastra/core": "1.65.0",
-    "ai": "7.0.94",
-    "files-sdk": "2.4.0",
-    "just-bash": "3.4.2"
+    "@ai-sdk/provider": "4.0.41",
+    "@mastra/core": "1.89.0",
+    "ai": "7.1.7",
+    "files-sdk": "3.2.2",
+    "just-bash": "3.6.4"
   },
   "peerDependenciesMeta": {
     "@ai-sdk/provider": { "optional": true },
@@ -76,20 +76,22 @@
   },
   "overrides": {
     "@mastra/core": {
-      "@modelcontextprotocol/server": "2.3.0"
+      "@modelcontextprotocol/server": "2.5.0"
     },
     "just-bash": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.13"
     }
   },
   "devDependencies": {
-    "@ai-sdk/provider": "4.0.11",
-    "@mastra/core": "1.65.0",
-    "@types/node": "24.10.1",
-    "ai": "7.0.94",
-    "files-sdk": "2.4.0",
-    "just-bash": "3.4.2",
-    "typescript": "5.9.3",
-    "zod": "4.6.6"
+    "@ai-sdk/provider": "4.0.41",
+    "@mastra/core": "1.89.0",
+    "@modelcontextprotocol/server": "2.5.0",
+    "@types/node": "24.19.5",
+    "ai": "7.1.7",
+    "files-sdk": "3.2.2",
+    "just-bash": "3.6.4",
+    "minimatch": "11.0.13",
+    "typescript": "7.0.2",
+    "zod": "4.6.7"
   }
 }

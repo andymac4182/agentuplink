@@ -445,7 +445,7 @@ fn an_initialize_negotiates_its_version_in_both_directions() {
 
 #[test]
 fn a_v2_prompt_acknowledgement_is_never_read_as_a_v1_turn_completion() {
-    use agent_client_protocol::schema::v1::StopReason;
+    use agent_client_protocol::v1::schema::StopReason;
 
     // v1: the prompt response carries the stop reason.
     assert_eq!(
@@ -496,7 +496,7 @@ fn a_v2_prompt_acknowledgement_is_never_read_as_a_v1_turn_completion() {
 /// variant of its `StopReason` round-trips through the real reader.
 #[test]
 fn the_stop_reason_vocabulary_is_the_pinned_crates() {
-    use agent_client_protocol::schema::v1::StopReason;
+    use agent_client_protocol::v1::schema::StopReason;
     for reason in [
         StopReason::EndTurn,
         StopReason::MaxTokens,

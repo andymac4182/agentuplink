@@ -1,7 +1,7 @@
 #!/bin/sh
 # The supervised CUA backend for the M5 Lane B demo. Runs INSIDE the Tart
 # guest only, as the unprivileged `cua` user that owns the X session; the
-# tunnel-client CUA export starts it (never a person, never on the host).
+# tunnel-exit-node CUA export starts it (never a person, never on the host).
 #
 # usage: cua-backend-supervised.sh ADDRESS_FILE [BACKEND]
 #

@@ -39,7 +39,7 @@ with tarfile.open("archive", "r:gz") as archive:
                     ciRun=tag.split(".")[-2], channel="development")
     if json.load(archive.extractfile("release.json")) != expected:
         sys.exit("release manifest mismatch")
-    for name in ("tunnel-relay", "tunnel-client", "tunnel-deadman"):
+    for name in ("tunnel-relay", "tunnel-exit-node", "tunnel-deadman"):
         item = archive.getmember("bin/" + name)
         if not item.isfile() or not 0 < item.size <= 256 * 1024 * 1024:
             sys.exit("invalid release member")
@@ -48,7 +48,7 @@ with tarfile.open("archive", "r:gz") as archive:
 PY
 # The staging directory shares the destination filesystem. Each running
 # process retains its original executable until an explicit service restart.
-for file in tunnel-client tunnel-deadman tunnel-relay; do
+for file in tunnel-exit-node tunnel-deadman tunnel-relay; do
     chmod 755 "$file"
     mv -f "$file" "/opt/agentuplink/$file"
 done

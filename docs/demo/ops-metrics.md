@@ -1,7 +1,7 @@
 # Demo: relay metrics, including the rotation-freeze hold
 
 What this shows: a real `tunnel-relay serve` with a private `metrics_bind`
-listener, a real `tunnel-client connect` device session through it, one echo
+listener, a real `tunnel-exit-node connect` device session through it, one echo
 served device → relay → consumer, one refused consumer request, and a
 `GET /metrics` scrape of that relay. The scrape carries the rotation-freeze
 hold series (task row M6-C106) next to the M6-C24 series, with no identifier
@@ -14,22 +14,22 @@ deployed relay.
 
 - A disposable plaintext Redis. The examples use `redis://127.0.0.1:63790/`;
   the test gives itself a unique namespace, so a shared instance is fine.
-- The repository at the branch under test, Rust 1.95.0 (pinned).
+- The repository at the branch under test, Rust 1.100.1 (pinned).
 
 ```sh
 export TEST_REDIS_URL=redis://127.0.0.1:63790/
 export TUNNEL_CATALOG_REDIS_URL=$TEST_REDIS_URL
-cargo build --locked -p tunnel-relay -p tunnel-client --bins
-export TUNNEL_CLIENT_BIN=$PWD/target/debug/tunnel-client
+cargo build --locked -p tunnel-relay -p tunnel-exit-node --bins
+export TUNNEL_EXIT_NODE_BIN=$PWD/target/debug/tunnel-exit-node
 ```
 
-(With a custom `CARGO_TARGET_DIR`, point `TUNNEL_CLIENT_BIN` there instead.)
+(With a custom `CARGO_TARGET_DIR`, point `TUNNEL_EXIT_NODE_BIN` there instead.)
 
 ## 2. Run the demo
 
 The M6-C24 process test provisions a relay configuration with
 `metrics_bind` on loopback, starts `tunnel-relay serve` and
-`tunnel-client connect` as separate processes, serves an echo through the
+`tunnel-exit-node connect` as separate processes, serves an echo through the
 relay, sends one request for a subject that has no catalog user, and then
 scrapes `/metrics`:
 
@@ -95,8 +95,8 @@ it does not is a relay defect.
 
 | Symptom | Cause and fix |
 | --- | --- |
-| `requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN` or the test is skipped with `0 passed` | The test is `#[ignore]`d; pass `--ignored` and export both variables |
-| `echo not served: HTTP 503` until the deadline | The device did not connect; the panic message includes its `connect` log. Check that Redis is reachable and that `TUNNEL_CLIENT_BIN` is the client built from the same tree |
+| `requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN` or the test is skipped with `0 passed` | The test is `#[ignore]`d; pass `--ignored` and export both variables |
+| `echo not served: HTTP 503` until the deadline | The device did not connect; the panic message includes its `connect` log. Check that Redis is reachable and that `TUNNEL_EXIT_NODE_BIN` is the client built from the same tree |
 | `no tunnel_relay_rotation_freeze_hold_...` | The relay binary predates M6-C106; rebuild `tunnel-relay` from this branch |
 | `the scrape leaked ...` | A label or value rendered an identifier: a real defect, report it |
 | A relay refuses to start with `unknown field metrics_bind` | That binary predates M6-C24; remove the key or use a newer relay |

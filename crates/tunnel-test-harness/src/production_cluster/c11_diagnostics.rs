@@ -141,7 +141,7 @@ const CASES: [MatrixCase; 8] = [
         stage: FaultStage::Redis,
         outcome: RunOutcome::Success,
         required_sentinels: PRODUCTION_SENTINELS,
-        // `run_redis_partition` uses two library `tunnel_client::connect`
+        // `run_redis_partition` uses two library `tunnel_exit_node::connect`
         // sessions (pre-partition and recovery); it does not call
         // `start_cli_smoke`/`ManagedProcess::spawn`.  The C11 child capture
         // therefore has no managed-process role for this case.

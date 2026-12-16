@@ -1,0 +1,6 @@
+# The release-image builder stages a smaller context, then this allowlist is a
+# second guard against accidentally copying release docs, credentials or a
+# developer checkout into the runtime image.
+*
+!bin/
+!bin/tunnel-relay

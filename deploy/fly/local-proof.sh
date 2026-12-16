@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Local proof of the Fly.io deployment (docs/deploy-fly.md, task row M6-C70).
 #
-#   TUNNEL_CLIENT=/path/to/tunnel-client deploy/fly/local-proof.sh
+#   TUNNEL_EXIT_NODE=/path/to/tunnel-exit-node deploy/fly/local-proof.sh
 #
 # Runs the two images from deploy/fly with Docker, as close to the Fly topology
 # as one machine allows:
@@ -14,7 +14,7 @@
 #   - provisioning runs in one-off containers of the relay image with the
 #     records copied in, as deploy-fly.md 6.2's `fly machine run --restart no
 #     --detach --file-local ...` does before the machine is destroyed.
-# A real tunnel-client on the host connects with a device certificate and a
+# A real tunnel-exit-node on the host connects with a device certificate and a
 # consumer request is echoed through it. Then `docker stop` must end the relay
 # with its orderly SIGTERM path (exit 0), not a kill.
 #
@@ -24,7 +24,7 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-client=${TUNNEL_CLIENT:?set TUNNEL_CLIENT to a host tunnel-client binary}
+client=${TUNNEL_EXIT_NODE:?set TUNNEL_EXIT_NODE to a host tunnel-exit-node binary}
 # Free loopback ports, unless given: other local relays often hold the usual ones.
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 consumer_port=${CONSUMER_PORT:-$(free_port)}
@@ -80,30 +80,39 @@ docker image inspect "$relay_image" "$redis_image" --format '{{.RepoTags}} {{.Id
 echo "== keys (generated now, in $work)"
 pki=$work/pki
 mkdir -m 700 "$pki"
+direct_openssl() {
+  if ! openssl "$@" 2>/dev/null; then
+    fail "TLS fixtures require OpenSSL 3.5+ with ML-DSA-65 support"
+  fi
+}
 ca() {
-  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$2" \
+  direct_openssl req -x509 -newkey ML-DSA-65 -nodes -days 2 -subj "/CN=$2" \
     -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
-    -keyout "$pki/$1-key.pem" -out "$pki/$1.pem" 2>/dev/null
+    -addext subjectKeyIdentifier=hash -keyout "$pki/$1-key.pem" -out "$pki/$1.pem"
 }
 server_cert() { # name ca san
-  openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$1" \
-    -keyout "$pki/$1-key.pem" -out "$pki/$1.csr" 2>/dev/null
-  printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=%s\n' "$3" > "$pki/$1.ext"
-  openssl x509 -req -in "$pki/$1.csr" -CA "$pki/$2.pem" -CAkey "$pki/$2-key.pem" \
-    -CAcreateserial -days 1 -extfile "$pki/$1.ext" -out "$pki/$1.pem" 2>/dev/null
+  direct_openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=$1" \
+    -keyout "$pki/$1-key.pem" -out "$pki/$1.csr"
+  printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\nsubjectAltName=%s\n' "$3" > "$pki/$1.ext"
+  direct_openssl x509 -req -in "$pki/$1.csr" -CA "$pki/$2.pem" -CAkey "$pki/$2-key.pem" \
+    -CAcreateserial -days 1 -extfile "$pki/$1.ext" -out "$pki/$1.pem"
 }
-ca relay-ca "Synthetic relay server CA $nonce"
+ca relay-ca "Synthetic direct relay CA $nonce"
 ca device-ca "Synthetic device CA $nonce"
+ca consumer-ca "Synthetic consumer CA $nonce"
 ca redis-ca "Synthetic Redis CA $nonce"
 server_cert device-server relay-ca "IP:127.0.0.1,DNS:localhost,DNS:agentuplink-relay.fly.dev"
-server_cert consumer-server relay-ca "IP:127.0.0.1,DNS:localhost,DNS:agentuplink-relay.fly.dev"
+server_cert consumer-server consumer-ca "IP:127.0.0.1,DNS:localhost,DNS:agentuplink-relay.fly.dev"
 server_cert redis-server redis-ca "DNS:agentuplink-redis.internal"
+direct_openssl verify -CAfile "$pki/relay-ca.pem" "$pki/device-server.pem"
+direct_openssl verify -CAfile "$pki/consumer-ca.pem" "$pki/consumer-server.pem"
+openssl verify -CAfile "$pki/redis-ca.pem" "$pki/redis-server.pem" >/dev/null
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$pki/oidc-key.pem" 2>/dev/null
 modulus=$(openssl rsa -noout -modulus -in "$pki/oidc-key.pem" | sed 's/^Modulus=//')
 n=$(printf '%s' "$modulus" | python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read()))' | b64url)
 printf '{"keys":[{"kid":"m6c60-issuer","kty":"RSA","alg":"RS256","n":"%s","e":"AQAB"}]}' "$n" > "$pki/oidc-jwks.json"
 redis_password=$(openssl rand -hex 24)
-ok "generated 3 CAs, 3 server certificates, an issuer key and a ${#redis_password}-character Redis password"
+ok "generated 4 ML-DSA-65 CAs, 3 server certificates, an issuer key and a ${#redis_password}-character Redis password"
 
 # The env files are what `fly secrets import` reads: NAME=VALUE per line.
 umask 077
@@ -210,8 +219,10 @@ overlap_seconds = 30
 EOF
 "$client" credentials create --config "$device_dir/client.toml" --csr-out device.csr
 printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=URI:urn:agent-tunnel:device:%s\n' "$dev" > "$pki/device.ext"
-openssl x509 -req -in "$device_dir/device.csr" -CA "$pki/device-ca.pem" -CAkey "$pki/device-ca-key.pem" \
-  -CAcreateserial -days 1 -extfile "$pki/device.ext" -out "$device_dir/device-cert.pem" 2>/dev/null
+direct_openssl x509 -req -in "$device_dir/device.csr" -CA "$pki/device-ca.pem" \
+  -CAkey "$pki/device-ca-key.pem" -CAcreateserial -days 1 \
+  -extfile "$pki/device.ext" -out "$device_dir/device-cert.pem"
+direct_openssl verify -CAfile "$pki/device-ca.pem" "$device_dir/device-cert.pem"
 "$client" credentials import --config "$device_dir/client.toml" --certificate device-cert.pem --server-ca "$pki/relay-ca.pem"
 "$client" doctor --config "$device_dir/client.toml" --json | grep -q '"ok":true' || fail "doctor"
 ok "device key created on the host, certificate issued with the device role SAN, imported"
@@ -270,7 +281,7 @@ start_relay() {
   docker run -d --name "$relay" --memory 256m --network "$net" --env-file "$work/relay.env" \
     -p "127.0.0.1:$consumer_port:8443" -p "127.0.0.1:$device_port:9443" "$relay_image" >/dev/null
 }
-readyz() { curl -sS --max-time 3 --cacert "$pki/relay-ca.pem" "https://127.0.0.1:$consumer_port/readyz" 2>/dev/null || true; }
+readyz() { curl -sS --max-time 3 --cacert "$pki/consumer-ca.pem" "https://127.0.0.1:$consumer_port/readyz" 2>/dev/null || true; }
 wait_ready() {
   for _ in $(seq 1 100); do
     [ "$(readyz)" = '{"status":"ready"}' ] && return 0
@@ -291,7 +302,7 @@ ok "tunnel-relay is PID 1 as uid 10001 and holds no AT_ secret variable in its e
 
 # TLS 1.3 reports a missing client certificate after the handshake, on the
 # first read, so send one byte and print what the server said.
-noauth=$(printf 'x' | openssl s_client -connect "127.0.0.1:$device_port" -servername localhost \
+noauth=$(printf 'x' | openssl s_client -tls1_3 -groups X25519MLKEM768 -connect "127.0.0.1:$device_port" -servername localhost \
   -CAfile "$pki/relay-ca.pem" -quiet 2>&1 | grep -i -E "alert|error" | head -2 | tr '\n' ' ' || true)
 echo "device listener without a client certificate: ${noauth:-no alert text}"
 case "$noauth" in *"certificate required"*) ok "the device listener refuses a TLS client with no certificate" ;; *) fail "device listener accepted a client with no certificate" ;; esac
@@ -315,7 +326,7 @@ mint_token() { # SUB: a synthetic RS256 token from the proof's own issuer key
 token=$(mint_token m6c60-user)
 payload="m6c60-payload-$nonce"
 echo_once() {
-  curl -sS --max-time 10 --cacert "$pki/relay-ca.pem" -o "$work/echo.body" -w '%{http_code}' \
+  curl -sS --max-time 10 --cacert "$pki/consumer-ca.pem" -o "$work/echo.body" -w '%{http_code}' \
     -H "Authorization: Bearer $token" --data-binary "$payload" \
     "https://127.0.0.1:$consumer_port/v1/devices/$dev/services/$svc/echo" 2>/dev/null || true
 }
@@ -372,16 +383,20 @@ mkdir -p "$device2_dir"
 sed -e "s/$dev/$dev2/" -e "s/$svc/$svc2/" -e "s/$canary/$canary2/" "$device_dir/client.toml" > "$device2_dir/client.toml"
 "$client" credentials create --config "$device2_dir/client.toml" --csr-out device.csr
 printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=URI:urn:agent-tunnel:device:%s\n' "$dev2" > "$pki/device2.ext"
-openssl x509 -req -in "$device2_dir/device.csr" -CA "$pki/device-ca.pem" -CAkey "$pki/device-ca-key.pem" \
-  -CAcreateserial -days 1 -extfile "$pki/device2.ext" -out "$device2_dir/device-cert.pem" 2>/dev/null
+direct_openssl x509 -req -in "$device2_dir/device.csr" -CA "$pki/device-ca.pem" \
+  -CAkey "$pki/device-ca-key.pem" -CAcreateserial -days 1 \
+  -extfile "$pki/device2.ext" -out "$device2_dir/device-cert.pem"
+direct_openssl verify -CAfile "$pki/device-ca.pem" "$device2_dir/device-cert.pem"
 "$client" credentials import --config "$device2_dir/client.toml" --certificate device-cert.pem --server-ca "$pki/relay-ca.pem"
 cp "$device2_dir/device-cert.pem" "$day2/device-2-cert.pem"
 # A third device, only so revoke-credential has an active credential to revoke.
-openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=m6c91 device 3" \
-  -keyout "$pki/device3-key.pem" -out "$pki/device3.csr" 2>/dev/null
+direct_openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=m6c91 device 3" \
+  -keyout "$pki/device3-key.pem" -out "$pki/device3.csr"
 printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=URI:urn:agent-tunnel:device:%s\n' "$dev3" > "$pki/device3.ext"
-openssl x509 -req -in "$pki/device3.csr" -CA "$pki/device-ca.pem" -CAkey "$pki/device-ca-key.pem" \
-  -CAcreateserial -days 1 -extfile "$pki/device3.ext" -out "$day2/device-3-cert.pem" 2>/dev/null
+direct_openssl x509 -req -in "$pki/device3.csr" -CA "$pki/device-ca.pem" \
+  -CAkey "$pki/device-ca-key.pem" -CAcreateserial -days 1 \
+  -extfile "$pki/device3.ext" -out "$day2/device-3-cert.pem"
+direct_openssl verify -CAfile "$pki/device-ca.pem" "$day2/device-3-cert.pem"
 # The user's file name carries a space, `$(...)`, a backquote and a quote, and
 # the display names shell syntax: the path must reach tunnel-relay verbatim,
 # and nothing in a records file is ever evaluated.
@@ -457,7 +472,7 @@ ok "add-user, add-device, add-service and set-grant wrote the namespace; a dupli
 client2_pid=$!
 token2=$(mint_token m6c91-tester-2)
 echo2_once() {
-  curl -sS --max-time 10 --cacert "$pki/relay-ca.pem" -o "$work/echo2.body" -w '%{http_code}' \
+  curl -sS --max-time 10 --cacert "$pki/consumer-ca.pem" -o "$work/echo2.body" -w '%{http_code}' \
     -H "Authorization: Bearer $token2" --data-binary "$payload" \
     "https://127.0.0.1:$consumer_port/v1/devices/$dev2/services/$svc2/echo" 2>/dev/null || true
 }
@@ -522,7 +537,7 @@ echo "relay after docker stop: $state after ${elapsed} ms (docker would kill at 
 [ "$state" = "exit=0 oom=false" ] || fail "relay did not exit 0 on SIGTERM"
 docker logs "$relay" 2>&1 | grep -q "tunnel-relay stopped: signal=SIGTERM" || fail "no orderly stop line"
 ok "orderly SIGTERM stop, exit 0, in ${elapsed} ms with one device connected"
-# A tunnel-client with reconnect (M6-C23) does not exit when the relay stops:
+# A tunnel-exit-node with reconnect (M6-C23) does not exit when the relay stops:
 # it backs off and retries. Give it 5 s, then stop it, so this wait is bounded.
 for _ in $(seq 1 10); do
   kill -0 "$client_pid" 2>/dev/null || break

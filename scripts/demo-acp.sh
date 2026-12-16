@@ -8,7 +8,7 @@
 #
 # Every hop is a shipped binary in its own process: `tunnel-relay serve` (the
 # relay, provisioned from examples/m6-catalog-acp.toml with the shipped
-# commands), `tunnel-client connect` (the device, holding the ACP export), the
+# commands), `tunnel-exit-node connect` (the device, holding the ACP export), the
 # agent `tunnel-acp-fixture agent` (started by the device, never by the
 # relay), and `acp-demo-client` (the consumer, built from
 # agent-client-protocol-http =2.1.0).  The bring-up is the M6-C57 gate's,
@@ -30,12 +30,12 @@ fi
 export TEST_REDIS_URL TUNNEL_CATALOG_REDIS_URL
 
 target_dir=${CARGO_TARGET_DIR:-$(pwd)/target}
-export TUNNEL_CLIENT_BIN="$target_dir/debug/tunnel-client"
+export TUNNEL_EXIT_NODE_BIN="$target_dir/debug/tunnel-exit-node"
 export TUNNEL_ACP_FIXTURE_BIN="$target_dir/debug/tunnel-acp-fixture"
 export TUNNEL_ACP_DEMO_CLIENT_BIN="$target_dir/debug/acp-demo-client"
 
-echo "demo-acp: build tunnel-relay, tunnel-client, the ACP agent and the demo client" >&2
-cargo build --locked -p tunnel-relay -p tunnel-client -p tunnel-acp-fixture --bins
+echo "demo-acp: build tunnel-relay, tunnel-exit-node, the ACP agent and the demo client" >&2
+cargo build --locked -p tunnel-relay -p tunnel-exit-node -p tunnel-acp-fixture --bins
 # Its own command: the pinned client's reqwest must not join the build above.
 cargo build --locked -p tunnel-acp-fixture --features interop --bin acp-demo-client
 

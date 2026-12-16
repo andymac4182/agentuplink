@@ -33,8 +33,8 @@ function pages(directory, enrollment = false) {
       ['/enroll', ['text/html; charset=utf-8', read('enroll.html')]],
       ['/enroll.css', ['text/css; charset=utf-8', read('enroll.css')]],
       ['/enroll.js', ['text/javascript; charset=utf-8', read('enroll.js')]],
-      ...(fs.existsSync(path.join(directory, 'agentuplink-enroll.pyz')) ?
-        [['/agentuplink-enroll.pyz', ['application/octet-stream', read('agentuplink-enroll.pyz')]]] : []),
+      ...(fs.existsSync(path.join(directory, 'enroll.sh')) ?
+        [['/enroll.sh', ['text/plain; charset=utf-8', read('enroll.sh')]]] : []),
     ] : []),
   ]);
 }
@@ -69,22 +69,93 @@ function validateTargets(targets) {
 
   if (targets.length === 2 && targets.every(validDirectTarget)) {
     if (targets[0].device === targets[1].device || targets[0].service === targets[1].service) {
-      throw new Error('Configure two distinct enrolled demo clients');
+      throw new Error('Configure two distinct enrolled exit nodes');
     }
     return targets.map(target => Object.freeze({...target}));
   }
 
   const grouped = targets.length === 4 && validGroupTarget(targets[0]) &&
     targets.slice(1).every(validDirectTarget);
-  if (!grouped) throw new Error('Configure two direct clients or one four-target client group');
+  if (!grouped) throw new Error('Configure two direct exit nodes or one four-target exit node group');
 
   const [group, clientA, clientB, local] = targets;
   if (clientA.service !== group.service || clientB.service !== group.service ||
       local.service === group.service ||
       new Set([clientA.device, clientB.device, local.device]).size !== 3) {
-    throw new Error('Configure group members and the local client with distinct services');
+    throw new Error('Configure group members and the local exit node with distinct services');
   }
   return targets.map(target => Object.freeze({...target}));
+}
+
+// This issuer is synthetic, confined to the two hosted Envoy routes. The
+// browser can select an approved service, never supply claims or a token.
+function configureGateways(targets, gateway) {
+  if (!gateway) return null;
+  const {services, key} = gateway;
+  if (targets.length !== 4 || !exactKeys(services, ['orders', 'reports']) ||
+      !Object.values(services).every(canonicalUuid) || services.orders === services.reports ||
+      targets.some(t => Object.values(services).includes(t.service)) ||
+      key?.type !== 'private' || key.asymmetricKeyType !== 'rsa' ||
+      !(key.asymmetricKeyDetails?.modulusLength >= 2048)) {
+    throw new Error('Invalid hosted gateway configuration');
+  }
+  const allowed = Object.freeze({...services});
+  return {
+    services: allowed,
+    name(id) { return Object.keys(allowed).find(name => allowed[name] === id); },
+    issue(time) {
+      const iat = Math.floor(time / 1000);
+      const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+      const input = encode({typ: 'JWT', alg: 'RS256', kid: 'ci-demo'}) + '.' + encode({
+        iss: 'https://ci.example.invalid', aud: 'agentuplink-envoy-demo',
+        sub: 'repo:example/demo:ref:refs/heads/main', iat, nbf: iat, exp: iat + 90,
+        jti: crypto.randomUUID(),
+      });
+      return input + '.' + crypto.sign('RSA-SHA256', Buffer.from(input), key).toString('base64url');
+    },
+  };
+}
+
+// Reconstruct the tiny public response. Never echo an Envoy error, arbitrary
+// backend JSON, headers or either bearer credential to the browser.
+function gatewayReply(result, service, route) {
+  const {status, elapsed_ms} = result;
+  if (status !== 200) {
+    return {status: Number.isInteger(status) && status >= 400 && status <= 599 ? status : 502,
+      elapsed_ms, body: 'Gateway request was refused or unavailable.'};
+  }
+  const body = JSON.parse(result.body);
+  if (body.status !== 'ok' || body.service !== service || body.exchanged !== true ||
+      !['Envoy 1', 'Envoy 2'].includes(body.gateway) || body.path !== '/status' ||
+      body.detail !== (route === '/status?detail=1' ? 1 : undefined)) {
+    throw new Error('Unexpected gateway response');
+  }
+  return {status, elapsed_ms, body: JSON.stringify({
+    status: 'ok', service, gateway: body.gateway, exchanged: true, path: '/status', detail: body.detail,
+  })};
+}
+
+function readLive(role) {
+  // A fixed, small regular file in a per-unit runtime directory. Never follow
+  // a link or block the event loop waiting on a pipe.
+  const fd = fs.openSync('/run/agentuplink-live-' + role + '/status.json',
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    if (!fs.fstatSync(fd).isFile()) return null;
+    const bytes = Buffer.alloc(1025);
+    const length = fs.readSync(fd, bytes, 0, bytes.length, null);
+    return length < bytes.length ? JSON.parse(bytes.toString('utf8', 0, length)) : null;
+  } finally { fs.closeSync(fd); }
+}
+
+function liveNode(read, role, time) {
+  try {
+    const {observed, ready, expires, generation, rotations, candidate, phase} = read(role);
+    if (![observed, expires, generation, rotations].every(n => Number.isSafeInteger(n) && n >= 0) ||
+        observed > time || time - observed > 12 || typeof ready !== 'boolean' ||
+        typeof candidate !== 'boolean' || !['active', 'rotating', 'offline'].includes(phase)) return null;
+    return {observed, ready, expires, generation, rotations, candidate, phase};
+  } catch { return null; }
 }
 
 function validateRunRequest(data) {
@@ -144,7 +215,7 @@ async function readBody(req, limit = 999) {
 
 // Connect exclusively to the local relay. Use its public DNS identity for
 // TLS verification. No URL parsing, redirect following or cookie forwarding.
-function callRelay(domain, token, target, route) {
+function callRelay(domain, token, target, route, workload) {
   const started = performance.now();
   return new Promise((resolve, reject) => {
     const outgoing = https.request({
@@ -152,8 +223,9 @@ function callRelay(domain, token, target, route) {
       method: 'GET', agent: false, minVersion: 'TLSv1.3', signal: AbortSignal.timeout(15000),
       headers: {
         Host: domain + ':8443', Authorization: 'Bearer ' + token,
-        ...(target.group ? {'X-Client-Group-ID': target.group} : {'X-Client-ID': target.device}),
+        ...(target.group ? {'X-Exit-Node-Group-ID': target.group} : {'X-Exit-Node-ID': target.device}),
         'X-Service-ID': target.service, Accept: 'application/json',
+        ...(workload ? {'X-Authorization': 'Bearer ' + workload} : {}),
       },
     }, response => {
       const chunks = [];
@@ -174,9 +246,14 @@ function callRelay(domain, token, target, route) {
   });
 }
 
-function createTester({domain, targets, assets, dispatch = callRelay, now = Date.now, enrollment}) {
+function createTester({domain, targets, assets, dispatch = callRelay, now = Date.now, enrollment,
+  gateway, live = readLive}) {
   if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) throw new Error('Configure a public demo domain');
   const configuredTargets = validateTargets(targets);
+  const gateways = configureGateways(configuredTargets, gateway);
+  const browserTargets = gateways ? configuredTargets.map(target =>
+    target.service === configuredTargets[0].service ? {...target, gateways: gateways.services} : target
+  ) : configuredTargets;
   const sessions = new Map();
   const buckets = new Map();
   // The standalone host passes false until the optional issuer is installed.
@@ -204,18 +281,21 @@ function createTester({domain, targets, assets, dispatch = callRelay, now = Date
   function describe(s) {
     if (!s) return {state: 'signed_out'};
     const expires_in = Math.ceil((s.until - now()) / 1000);
-    return s.token ? {state: 'ready', expires_in, targets: configuredTargets}
+    return s.token ? {state: 'ready', expires_in, targets: browserTargets}
       : {state: 'pending', expires_in, code: s.code};
   }
   function setCookie(res, id, seconds) {
     res.setHeader('Set-Cookie', COOKIE + '=' + id + '; Path=/; Max-Age=' + seconds +
       '; Secure; HttpOnly; SameSite=Strict');
   }
-  async function run(s, token, target, route) {
+  async function run(s, token, target, route, service) {
     if (s.busy || inFlight >= MAX_CALLS) return null;
     ++inFlight;
     s.busy = true;
-    try { return await dispatch(domain, token, target, route); }
+    try {
+      if (!service) return await dispatch(domain, token, target, route);
+      return gatewayReply(await dispatch(domain, token, target, route, gateways.issue(now())), service, route);
+    }
     finally { --inFlight; s.busy = false; }
   }
 
@@ -225,15 +305,19 @@ function createTester({domain, targets, assets, dispatch = callRelay, now = Date
     const get = req.method === 'GET';
     if (get && assets.has(route)) {
       const [type, bytes] = assets.get(route);
-      if (route === '/agentuplink-enroll.pyz') {
-        res.setHeader('Content-Disposition', 'attachment; filename="agentuplink-enroll.pyz"');
-      }
       return reply(res, 200, bytes, type);
     }
     if (get && route === '/favicon.ico') return reply(res, 204);
     expire();
     if (registrar && route.startsWith('/api/enroll/')) return registrar.handle(req, res);
     if (get && route === '/api/session') return reply(res, 200, describe(current(req)));
+    if (get && route === '/api/live') {
+      if (!current(req)?.token) return reply(res, 401);
+      if (!admitted(req.socket.remoteAddress, 'live', 120)) return reply(res, 429);
+      const time = Math.floor(now() / 1000);
+      const nodes = ['device', 'replica'].map(role => liveNode(live, role, time));
+      return reply(res, 200, {now: time, nodes});
+    }
     if (req.method !== 'POST') return reply(res, 404);
     if (req.headers.origin !== 'https://' + domain) return reply(res, 403);
     let data;
@@ -287,16 +371,21 @@ function createTester({domain, targets, assets, dispatch = callRelay, now = Date
     if (route !== '/api/run') return reply(res, 404);
     if (!s?.token) return reply(res, 401);
     const requested = validateRunRequest(data);
-    const target = requested?.kind === 'group'
-      ? configuredTargets.find(t => t.group === requested.group && t.service === requested.service)
-      : requested?.kind === 'device'
-        ? configuredTargets.find(t => t.device === requested.device && t.service === requested.service)
-        : null;
-    if (!target) {
+    if (!requested) return reply(res, 400);
+    const target = configuredTargets.find(t => requested.kind === 'group'
+      ? t.group === requested.group : t.device === requested.device);
+    if (!target) return reply(res, 400);
+    const service = gateways?.name(requested.service);
+    if (service) {
+      if (target.service !== configuredTargets[0].service || requested.path === '/') {
+        return reply(res, 400);
+      }
+    } else if (target.service !== requested.service) {
       return reply(res, 400);
     }
     if (!admitted(ip, 'run', 40)) return reply(res, 429);
-    const response = await run(s, s.token, target, requested.path);
+    const response = await run(s, s.token, service ? {...target, service: requested.service} : target,
+      requested.path, service);
     if (!response) return reply(res, 429);
     expire();
     if (sessions.get(s.id) !== s) return reply(res, 401);
@@ -314,12 +403,20 @@ if (require.main === module) {
   const config = JSON.parse(fs.readFileSync(path.join(root, 'tester.json'), 'utf8'));
   const enrollmentPath = path.join(root, 'enrollment.json');
   const enrollment = fs.existsSync(enrollmentPath) && JSON.parse(fs.readFileSync(enrollmentPath, 'utf8'));
-  const tester = createTester({...config, enrollment, assets: pages(path.join(__dirname, 'phone'), !!enrollment)});
+  const assets = pages(path.join(__dirname, 'phone'), !!enrollment);
+  if (enrollment && !assets.has('/enroll.sh')) throw Error('missing pinned enrollment launcher');
+  const gatewayPath = path.join(root, 'gateway.json');
+  const gateway = fs.existsSync(gatewayPath) && {
+    services: JSON.parse(fs.readFileSync(gatewayPath, 'utf8')),
+    key: crypto.createPrivateKey(fs.readFileSync(path.join(root, 'workload-key.pem'))),
+  };
+  const tester = createTester({...config, enrollment, gateway, assets});
   setInterval(tester.expire, 5000).unref();
   const server = https.createServer({
     key: fs.readFileSync(path.join(root, 'key.pem')),
     cert: fs.readFileSync(path.join(root, 'fullchain.pem')),
-    minVersion: 'TLSv1.2', handshakeTimeout: 6000, headersTimeout: 6000,
+    minVersion: 'TLSv1.3', ecdhCurve: 'X25519MLKEM768:X25519:prime256v1',
+    handshakeTimeout: 6000, headersTimeout: 6000,
     requestTimeout: 10000, keepAliveTimeout: 3000, maxHeaderSize: 8192,
   }, tester.handle);
   server.maxConnections = 96;

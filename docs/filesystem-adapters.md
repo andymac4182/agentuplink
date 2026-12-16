@@ -1,22 +1,45 @@
 # SDK adapter implementation plan
 
-Status: design ready for implementation, 2026-09-09; **amended 2026-09-17 — all four adapters are now implemented against installed, exact-pinned published packages** (task row M4-14, *implemented awaiting verification*). The [filesystem endpoint contract](filesystem-api.md) is authoritative. External SDK facts were pinned in the linked research notes from *source* snapshots; what an installed artifact actually contains is recorded in [Pinned packages, as installed](#pinned-packages-as-installed) below, including the three places the artifact differs from what this plan assumed.
+Status: **implemented**, with the current local adapter profile updated 2026-12-16. All four adapters are implemented against the installed, exact-pinned published packages (task row M4-14), and the local relay/device demo and rotation gate exercise them. The [filesystem endpoint contract](filesystem-api.md) is authoritative. External SDK facts were pinned in the linked research notes from *source* snapshots; those historical snapshots remain explicitly labeled below.
 
-The `@agent-tunnel/*` names below remain **proposed package names**. The adapters ship as export subpaths of `packages/client` — `@agent-tunnel/client/files-sdk`, `/mastra`, `/just-bash`, `/ai-sdk` — rather than as four published packages, because splitting one lockfile and one offline test command into five is packaging work that changes no interface and would have to be undone to keep `npm test` runnable with `node_modules` deleted. The ownership table's *contents* are implemented as written; only the artifact boundary is deferred.
+The `@agent-tunnel/*` names in the design examples remain **proposed package names**. The adapters ship as export subpaths of `packages/client` — `@agent-tunnel/client/files-sdk`, `/mastra`, `/just-bash`, `/ai-sdk` — rather than as four published packages. The ownership table's *contents* are implemented as written; only the artifact boundary is deferred.
 
-## Pinned packages, as installed
+## Current repository pins (2026-12-16)
 
-Verified 2026-09-17 against the npm registry and against the installed trees in `packages/client/node_modules`, with `packages/client/package-lock.json` committed. Every version this plan named exists; one it left as a range is now exact.
+The current implementation is authoritative in `packages/client/package.json` and
+its committed lockfile:
+
+| Package | Exact current pin |
+| --- | --- |
+| `files-sdk` | 3.2.2 |
+| `@mastra/core` | 1.89.0 |
+| `just-bash` | 3.6.4 |
+| `ai` | 7.1.7 |
+| `@ai-sdk/provider` | 4.0.41 |
+
+`packages/client` requires Node `>=24.0.0` and pins Node 24.21.0 in
+`.node-version`; the M4 harness and adapter demos use that fixed baseline.
+The newer `@agentuplink/sdk` profile uses Node 26.15.0 for current SDK and
+hybrid TLS checks, but that runtime is not required by the M4 adapter profile.
+The workspace Rust toolchain is 1.100.1. Historical package observations below
+are retained for provenance and are not current dependency instructions.
+
+## Historical installed-tree snapshot (2026-09-17)
+
+Verified 2026-09-17 against the npm registry and against the installed trees in `packages/client/node_modules`, with `packages/client/package-lock.json` committed. This section intentionally preserves the earlier research snapshot; it is not the current pin table above.
 
 | Package | Pinned | Exists | What the installed artifact actually declares |
 | --- | --- | --- | --- |
-| `files-sdk` | 2.4.0 | yes (latest is 2.5.0) | `Adapter<Raw>` requires `name`, `raw`, `upload`, `download`, `head`, `exists`, `delete`, `copy`, `list`, `url`, `signedUploadUrl`, exactly as planned, with `move`, `deleteMany`, `resumableUpload` and `conditional` optional. `FilesErrorCode` is `NotFound`, `Unauthorized`, `Conflict`, `ReadOnly`, `Provider`. |
-| `@mastra/core` | 1.65.0 | yes (latest is 1.67.0) | `WorkspaceFilesystem` has exactly the eleven asynchronous operations the plan counts, plus `id`/`name`/`provider`, optional `readOnly`/`basePath`/`icon`, and the optional lifecycle. `engines.node` is `>=22.13.0`. |
-| `just-bash` | 3.4.2 | yes (it is latest) | `IFileSystem` is the eighteen methods [testing.md](testing.md) lists plus synchronous `resolvePath`/`getAllPaths` and optional `readFileBytes`/`readdirWithFileTypes`. `engines.node` is `>=20.18.1`. |
-| `ai` | 7.0.94 | yes (latest is 7.0.105) | `uploadFile` accepts a `FilesV4` or a `ProviderV4`, calls `uploadFile` **once** and rethrows, with no `maxRetries` option — as the plan states. `engines.node` is `>=22`. |
+| `files-sdk` | 2.4.0 | yes (registry reported 2.5.0 as latest at the snapshot) | `Adapter<Raw>` requires `name`, `raw`, `upload`, `download`, `head`, `exists`, `delete`, `copy`, `list`, `url`, `signedUploadUrl`, exactly as planned, with `move`, `deleteMany`, `resumableUpload` and `conditional` optional. `FilesErrorCode` is `NotFound`, `Unauthorized`, `Conflict`, `ReadOnly`, `Provider`. |
+| `@mastra/core` | 1.65.0 | yes (registry reported 1.67.0 as latest at the snapshot) | `WorkspaceFilesystem` has exactly the eleven asynchronous operations the plan counts, plus `id`/`name`/`provider`, optional `readOnly`/`basePath`/`icon`, and the optional lifecycle. `engines.node` is `>=22.13.0`. |
+| `just-bash` | 3.4.2 | yes (it was latest at the snapshot) | `IFileSystem` is the eighteen methods [testing.md](testing.md) lists plus synchronous `resolvePath`/`getAllPaths` and optional `readFileBytes`/`readdirWithFileTypes`. `engines.node` is `>=20.18.1`. |
+| `ai` | 7.0.94 | yes (registry reported 7.0.105 as latest at the snapshot) | `uploadFile` accepts a `FilesV4` or a `ProviderV4`, calls `uploadFile` **once** and rethrows, with no `maxRetries` option — as the plan states. `engines.node` is `>=22`. |
 | `@ai-sdk/provider` | **4.0.11** | yes | The plan named only a peer range. 4.0.11 is the exact version `ai` 7.0.94 depends on, so it is the pin: any other would pair `ai.uploadFile` with a **different `FilesV4`** than the adapter was compiled against. It does not make the tree single-copy — the committed tree already holds three (`4.0.11`, and `4.0.4` and `3.0.14` nested under `@mastra/core`) — it makes the copy the helper reaches the copy the adapter was checked against. `FilesV4` requires `specificationVersion: 'v4'`, `provider` and `uploadFile`; metadata, download and delete are optional. |
 
-The intersection of the pinned `engines` is **Node 22.13 or newer**, which is what the plan's matrix says. `packages/client` itself requires Node 24 for its own type-stripping test runner; that is this repository's tooling choice and not a consumer requirement.
+The historical intersection of the pinned `engines` was **Node 22.13 or
+newer**, which is what the original matrix says. `packages/client` now pins
+Node 24.21.0 for its own type-stripping test runner; that is this repository's
+tooling choice and not a consumer requirement.
 
 ### Three differences from what this plan assumed
 
@@ -30,13 +53,13 @@ Two smaller observations, recorded because they are easy to get wrong: `ai.uploa
 
 | Consumer | Native integration seam | Planned binding | What the endpoint does not imply |
 | --- | --- | --- | --- |
-| Files SDK 2.4.0 | `Adapter<Raw>` passed to `new Files({ adapter })` | `createFilesAdapter({ remote })` maps object keys to regular files | Its native `createFilesClient({ endpoint })` speaks a different HTTP protocol |
-| Mastra `@mastra/core` 1.65.0 source | `WorkspaceFilesystem`, preferably extending `MastraFilesystem` | `TunnelMastraFilesystem` supplied to `Workspace({ filesystem })` or `mounts` | No automatic mount inside a native shell/sandbox |
-| just-bash 3.4.2 source | `IFileSystem` supplied to `Bash({ fs })` | `TunnelJustBashFilesystem` | No host shell execution; interpretation remains in the consumer |
-| AI SDK `ai` 7.0.94 source | `FilesV4` from `@ai-sdk/provider` | `createFilesApi` for managed upload objects | No directory API and no model-provider access to tunnel object IDs |
+| Files SDK 3.2.2 | `Adapter<Raw>` passed to `new Files({ adapter })` | `createFilesAdapter({ remote })` maps object keys to regular files | Its native `createFilesClient({ endpoint })` speaks a different HTTP protocol |
+| Mastra `@mastra/core` 1.89.0 | `WorkspaceFilesystem`, preferably extending `MastraFilesystem` | `TunnelMastraFilesystem` supplied to `Workspace({ filesystem })` or `mounts` | No automatic mount inside a native shell/sandbox |
+| just-bash 3.6.4 | `IFileSystem` supplied to `Bash({ fs })` | `TunnelJustBashFilesystem` | No host shell execution; interpretation remains in the consumer |
+| AI SDK `ai` 7.1.7 | `FilesV4` from `@ai-sdk/provider` 4.0.41 | `createFilesApi` for managed upload objects | No directory API and no model-provider access to tunnel object IDs |
 | AI SDK file/browsing tools | `tool` / `files-sdk/ai-sdk` / bounded Bash tools | Tools close over an authorized shared client or adapter | File attachments alone do not create a live filesystem |
 
-Source references: [Files SDK](research/files-sdk.md), [Mastra](research/mastra.md), [AI SDK](research/ai-sdk.md), [just-bash and 9P mapping](integrations.md). The full initial matrix targets **Node 22.13 or newer**, subject to the intersection of the pinned packages' engines. Do not force one experimental package's transitive just-bash version onto the primary adapter; test package combinations separately.
+Source references: [Files SDK](research/files-sdk.md), [Mastra](research/mastra.md), [AI SDK](research/ai-sdk.md), [just-bash and 9P mapping](integrations.md). The historical initial matrix targeted **Node 22.13 or newer**; the current `packages/client` tooling baseline is Node 24.21.0. Do not force one experimental package's transitive just-bash version onto the primary adapter; test package combinations separately.
 
 ## Packages, ownership, and API surface
 
@@ -194,7 +217,7 @@ The rule the four share: **no adapter emits a failure its framework would classi
 
 ### Named limits of the implemented adapters
 
-* **`appendFile` is unsupported in every view that has one.** Gate 5 does not advertise `nativeAppend`. Mastra's `appendFile` and shell `>>` both fail with an explicit unsupported-operation error rather than a stat-then-positioned-write, which is the race the contract forbids. In `just-bash` 3.4.2 a redirect-target failure **rejects out of `exec`** rather than becoming a shell exit status, so a consumer must catch it.
+* **`appendFile` is unsupported in every view that has one.** Gate 5 does not advertise `nativeAppend`. Mastra's `appendFile` and shell `>>` both fail with an explicit unsupported-operation error rather than a stat-then-positioned-write, which is the race the contract forbids. In the current `just-bash` 3.6.4 adapter a redirect-target failure **rejects out of `exec`** rather than becoming a shell exit status, so a consumer must catch it.
 * **Recursive directory copy is refused, not composed.** The shared client's `copy` is a bounded file read and write; Mastra's `copyFile({ recursive: true })` and `cp -r` are refused rather than half-copying a tree.
 * **`lstat` is `stat` and `realpath` is the identity**, for as long as `symlinks` is absent from the feature set. Named rather than implied.
 * **`readFileBytes` is not implemented.** Its `ByteString` return type is branded and only upstream's own constructors produce one; upstream declares the method optional and falls back to `readFileBuffer`.

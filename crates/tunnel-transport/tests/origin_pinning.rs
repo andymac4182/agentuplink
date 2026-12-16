@@ -35,15 +35,16 @@ struct Pki {
 }
 
 fn pki() -> TestResult<Pki> {
-    let ca_key = KeyPair::generate()?;
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
     let mut ca_params = CertificateParams::default();
     ca_params
         .distinguished_name
         .push(DnType::CommonName, "synthetic CloudFront origin CA");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = ca_params.self_signed(&ca_key)?;
+    let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), &ca_key)?;
 
-    let server_key = KeyPair::generate()?;
+    let server_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
     let mut server_params = CertificateParams::default();
     server_params
         .distinguished_name
@@ -51,21 +52,21 @@ fn pki() -> TestResult<Pki> {
     server_params
         .subject_alt_names
         .push(SanType::DnsName(SERVER_NAME.try_into()?));
-    let server = server_params.signed_by(&server_key, &ca, &ca_key)?;
+    let server = server_params.signed_by(&server_key, &issuer)?;
 
-    let client_key = KeyPair::generate()?;
+    let client_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
     let mut client_params = CertificateParams::default();
     client_params
         .distinguished_name
         .push(DnType::CommonName, "generic edge certificate");
-    let client = client_params.signed_by(&client_key, &ca, &ca_key)?;
+    let client = client_params.signed_by(&client_key, &issuer)?;
 
-    let wrong_client_key = KeyPair::generate()?;
+    let wrong_client_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
     let mut wrong_client_params = CertificateParams::default();
     wrong_client_params
         .distinguished_name
         .push(DnType::CommonName, "another generic edge certificate");
-    let wrong_client = wrong_client_params.signed_by(&wrong_client_key, &ca, &ca_key)?;
+    let wrong_client = wrong_client_params.signed_by(&wrong_client_key, &issuer)?;
 
     Ok(Pki {
         ca_pem: ca.pem(),
@@ -87,7 +88,7 @@ fn client_config(
 ) -> TestResult<Arc<rustls::ClientConfig>> {
     let roots = require_root_certificates(pki.ca_pem.as_bytes())?;
     let builder = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_root_certificates(roots);

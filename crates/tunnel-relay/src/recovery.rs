@@ -1429,7 +1429,7 @@ pub fn load_trusted_recovery_keys(
 fn decode_public_key(encoded: &str) -> Option<[u8; 32]> {
     let bytes = if encoded.len() == 64 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         let mut bytes = [0_u8; 32];
-        for (index, chunk) in encoded.as_bytes().chunks_exact(2).enumerate() {
+        for (index, chunk) in encoded.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let high = (chunk[0] as char).to_digit(16)? as u8;
             let low = (chunk[1] as char).to_digit(16)? as u8;
             bytes[index] = high << 4 | low;

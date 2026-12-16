@@ -10,7 +10,7 @@
     "start:express": "node server-express.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=24.0.0"
   },
   "dependencies": {
     "@agentuplink/relay-napi": "0.1.0",

@@ -223,7 +223,7 @@ fn neighbouring_header_spellings_are_refused_in_both_directions() {
 
 #[test]
 fn the_session_header_refusal_is_a_disclosed_divergence_from_the_pinned_sdk() {
-    // `agent-client-protocol-http` 2.1.0 `http_server.rs:410-413` inserts
+    // `agent-client-protocol-http` 5.9.0 `http_server.rs` inserts
     // `HEADER_SESSION_ID` on every session-scoped SSE response `handle_get`
     // serves.  This profile follows the RFD instead and refuses it.
     //
@@ -362,7 +362,7 @@ fn the_rfd_shorthand_resolves_but_is_not_itself_an_accepted_method() {
     // fails here rather than passing against a string in this repository.
     assert_eq!(
         resolve_rfd_shorthand(RFD_PERMISSION_SHORTHAND),
-        Some(agent_client_protocol::schema::v1::CLIENT_METHOD_NAMES.session_request_permission)
+        Some(agent_client_protocol::v1::schema::CLIENT_METHOD_NAMES.session_request_permission)
     );
 
     assert!(is_accepted_method("session/request_permission"));
@@ -383,8 +383,8 @@ fn the_rfd_shorthand_resolves_but_is_not_itself_an_accepted_method() {
 
 #[test]
 fn the_method_set_is_exact_and_comes_from_the_pinned_schema() {
-    let agent = agent_client_protocol::schema::v1::AGENT_METHOD_NAMES;
-    let client = agent_client_protocol::schema::v1::CLIENT_METHOD_NAMES;
+    let agent = agent_client_protocol::v1::schema::AGENT_METHOD_NAMES;
+    let client = agent_client_protocol::v1::schema::CLIENT_METHOD_NAMES;
     let expected = [
         agent.initialize,
         agent.session_new,

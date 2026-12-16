@@ -129,7 +129,7 @@ function invalid(message) {
 // contents where a path was meant, say -- is refused, not copied.
 const MAX_OPTION_LENGTH = 1024 * 1024
 
-// `tunnel-client` validates the UUID again in native code.  Keeping this
+// `tunnel-exit-node` validates the UUID again in native code.  Keeping this
 // narrow check in the JavaScript boundary makes wrong-type and malformed
 // requests deterministic even before a native call, while never echoing the
 // supplied identifier in an error.  Both canonical and hyphen-less UUID

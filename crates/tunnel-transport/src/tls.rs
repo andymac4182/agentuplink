@@ -9,10 +9,10 @@ pub fn load_peer_server_config_from_pem(
     private_key_pem: &[u8],
     peer_ca_pem: &[u8],
 ) -> Result<quinn::ServerConfig, TlsConfigError> {
-    let tls = load_server_config_from_pem_with_alpn(
+    let tls = load_direct_device_server_config_from_pem_with_alpn(
         certificate_pem,
         private_key_pem,
-        Some(peer_ca_pem),
+        peer_ca_pem,
         &[b"h3"],
     )?;
     load_quinn_server_config(tls)
@@ -25,7 +25,7 @@ pub fn load_peer_client_config_from_pem(
     private_key_pem: &[u8],
     server_ca_pem: &[u8],
 ) -> Result<quinn::ClientConfig, TlsConfigError> {
-    let tls = load_client_config_from_pem_with_alpn(
+    let tls = load_direct_device_client_config_from_pem_with_alpn(
         certificate_pem,
         private_key_pem,
         server_ca_pem,

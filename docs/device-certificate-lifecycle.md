@@ -6,13 +6,29 @@ owns the machine, which tenant it belongs to, or which services it may expose.
 A trusted issuer signs the device certificate. The relay admits only a device
 whose issued identity also has an active catalog registration.
 
+## Certificate profiles
+
+Direct exit nodes and private HTTP/3 peers require TLS 1.3, hybrid
+`X25519MLKEM768` key exchange and ML-DSA-65 keys and signatures throughout
+their private certificate chains. The embedded key-proof profile also
+requires an ML-DSA-65 exit-node key and certificate. Use OpenSSL 3.5 or
+newer for the CSR and certificate checks. Keep private trust roots for
+exit nodes and peers separate.
+
+The [CloudFront demo](cloudfront.md) has a specific exception. Its exit nodes
+dial `wss://<distribution>.cloudfront.net/v1/tunnel/control` without an HTTP
+proxy and use P-256 for viewer mTLS. The demo issuer requires the
+`cloudfront-classical-p256` profile for that deployment. CloudFront has an
+independent classical origin identity. A failed direct handshake never selects
+this mode. See the [per-connection AWS findings](aws-pqc-compatibility.md).
+
 ## First connection today
 
 1. An operator authenticates the owner through a separate trusted channel,
    assigns a fresh device UUID in that tenant and supplies the relay URL and
    server trust bundle. Verify that trust bundle independently. Use a different
    ID for every member of an [active-active group](http-proxy.md#active-active-client-groups).
-2. The device runs `tunnel-client credentials create --config client.toml --csr-out device.csr`.
+2. The device runs `tunnel-exit-node credentials create --config client.toml --csr-out device.csr`.
    It keeps the private key locally and sends just the CSR to the operator.
 3. The operator checks the CSR signature and compares the SHA-256 fingerprint
    of its public key against the fingerprint displayed locally by the intended
@@ -58,7 +74,11 @@ cannot issue certificates, enroll clients, or grant services.
 
 ## Where the device key lives
 
-Choose a policy **before** creating the CSR. In the [configuration
+Choose a policy **before** creating the CSR. The built-in Secure Enclave
+and TPM providers sign with P-256. Only the CloudFront exception accepts
+these identities. Direct profiles use software ML-DSA-65 for `software` and
+`prefer-hardware`. They reject `require-hardware` before creating a key.
+The following table describes the P-256 compatibility path. In the [configuration
 generator](https://agentuplink.dev/docs/configure), select the key storage
 mode, or add `key_policy` to the existing `[credentials]` table.
 
@@ -77,8 +97,8 @@ server_ca = "credentials/relay-server-ca.pem"
 | `require-hardware` | Stop if the provider cannot create and sign with a key. | Refuse any software key. |
 
 A hardware profile stores an opaque reference at `client_key` even if its name
-ends in `.pem`. Keep the reference private to the client account. The device
-reopens it locally for mTLS and protocol key proofs. Each time it opens a key,
+ends in `.pem`. Keep the reference private to the client account. The exit node
+reopens it locally for CloudFront mTLS. Each time it opens a key,
 the client checks its public point and verifies a test signature. The leaf
 certificate must match the key. Re-enroll on replacement hardware. Changing
 the policy text alone cannot move an existing private key into hardware.
@@ -93,11 +113,10 @@ the policy text alone cannot move an existing private key into hardware.
   TPM-wrapped signing key bound to the TPM and its parent. A provider
   permission or signing error stops enrollment. Use `require-hardware` on
   managed devices so missing tools cannot trigger a software enrollment.
-- **Windows.** A Rust embedding can use the current user's Microsoft Platform
-  Crypto Provider. Use `credentials::generate_device_csr_with_policy` and
-  `PinnedCredentials::from_device_key` with the same policy and a private
-  application store. Retiring a persisted Windows key needs explicit deletion
-  after the last signer stops. The file provisioning commands remain Unix-only.
+- **Windows.** The file provisioning commands are Unix-only. The Microsoft
+  Platform Crypto Provider integration supports P-256. Its current keys
+  do not satisfy direct ML-DSA-65 enrollment. An embedding using a persisted
+  Windows key must delete it explicitly after its last signer stops.
 
 The storage choice is enforced locally. The issuer still sees only a CSR.
 [Proof of physical device identity](#what-one-device-means) requires a
@@ -116,8 +135,9 @@ confer no enrollment rights. Keep the password on the operator side.
    invitation is created. The server stores a digest of a single-use
    code with a ten-minute deadline. The enrolling user needs only this
    invitation, never the admin password.
-2. The helper consumes the invitation over HTTPS. It generates a local
-   P-256 key and submits only the signed CSR for the assigned UUID.
+2. The Bash helper downloads the pinned exit-node binary. The binary consumes
+   the invitation over HTTPS, creates a local CloudFront P-256 key and sends
+   only the signed CSR for the assigned UUID.
    Compare the full public-key fingerprint and ID independently. The
    short matching code is a prompt to check the intended computer.
 3. On approval, a separate local instance of `tunnel-relay demo-enrollment`

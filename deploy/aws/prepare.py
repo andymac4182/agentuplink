@@ -38,6 +38,8 @@ OIDC_AUDIENCE = "agent-tunnel"
 OIDC_SUBJECT = "http-demo-user"
 OIDC_SCOPE = "http:invoke"
 OIDC_KID = "offline-demo-issuer-1"
+ML_DSA_65 = "ML-DSA-65"
+CLASSICAL_P256 = "P-256"
 
 
 class PrepareError(RuntimeError):
@@ -138,24 +140,42 @@ def _new_output(raw: str) -> Path:
     return output
 
 
-def _ca(key: Path, certificate: Path, common_name: str) -> None:
+def _ca(
+    key: Path,
+    certificate: Path,
+    common_name: str,
+    *,
+    algorithm: str = ML_DSA_65,
+    pathlen: int = 0,
+) -> None:
+    if algorithm == ML_DSA_65:
+        key_args = ["-newkey", "ML-DSA-65"]
+        digest_args: list[str] = []
+    elif algorithm == CLASSICAL_P256:
+        key_args = [
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+        ]
+        digest_args = ["-sha256"]
+    else:
+        _fail("unsupported synthetic certificate algorithm")
+    subject = common_name.replace("/", r"\/")
     _run_openssl(
         [
             "req",
             "-x509",
             "-new",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
             "-nodes",
-            "-sha256",
+            *key_args,
+            *digest_args,
             "-days",
             str(CERT_DAYS),
             "-subj",
-            f"/CN={common_name}",
+            f"/CN={subject}",
             "-addext",
-            "basicConstraints=critical,CA:TRUE,pathlen:1",
+            f"basicConstraints=critical,CA:TRUE,pathlen:{pathlen}",
             "-addext",
             "keyUsage=critical,keyCertSign,cRLSign",
             "-addext",
@@ -185,19 +205,36 @@ def _rsa_key(path: Path) -> None:
     os.chmod(path, 0o600)
 
 
-def _openssl_key_csr(key: Path, csr: Path, common_name: str) -> None:
-    _run_openssl(
-        [
-            "req",
-            "-new",
+def _openssl_key_csr(
+    key: Path,
+    csr: Path,
+    common_name: str,
+    *,
+    algorithm: str = ML_DSA_65,
+) -> None:
+    if algorithm == ML_DSA_65:
+        key_args = ["-newkey", "ML-DSA-65"]
+        digest_args: list[str] = []
+    elif algorithm == CLASSICAL_P256:
+        key_args = [
             "-newkey",
             "ec",
             "-pkeyopt",
             "ec_paramgen_curve:P-256",
+        ]
+        digest_args = ["-sha256"]
+    else:
+        _fail("unsupported synthetic certificate algorithm")
+    subject = common_name.replace("/", r"\/")
+    _run_openssl(
+        [
+            "req",
+            "-new",
             "-nodes",
-            "-sha256",
+            *key_args,
+            *digest_args,
             "-subj",
-            f"/CN={common_name}",
+            f"/CN={subject}",
             "-keyout",
             str(key),
             "-out",
@@ -208,11 +245,88 @@ def _openssl_key_csr(key: Path, csr: Path, common_name: str) -> None:
     os.chmod(csr, 0o644)
 
 
-def _extensions(usage: str, san: str) -> str:
+def _csr_algorithm(csr: Path) -> str | None:
+    try:
+        text = _run_openssl(["req", "-in", str(csr), "-noout", "-text"]).decode(
+            "utf-8"
+        )
+    except (PrepareError, UnicodeDecodeError):
+        return None
+    fields = {line.strip() for line in text.splitlines()}
+    if "Public Key Algorithm: ML-DSA-65" in fields:
+        return ML_DSA_65
+    if "Public Key Algorithm: id-ecPublicKey" in fields and "ASN1 OID: prime256v1" in fields:
+        return CLASSICAL_P256
+    return None
+
+
+def _config_is_cloudfront(client_config: Path) -> bool:
+    """Recognize only the explicit legacy CloudFront viewer profile."""
+    try:
+        document = tomllib.loads(client_config.read_text(encoding="utf-8"))
+        relay_url = document.get("relay_url")
+        connection = document.get("connection", {})
+        if not isinstance(relay_url, str) or not isinstance(connection, dict):
+            return False
+        parsed = urlsplit(relay_url)
+        port = parsed.port
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, AttributeError, ValueError):
+        return False
+    host = parsed.hostname
+    prefix = host.removesuffix(".cloudfront.net") if isinstance(host, str) else ""
+    return (
+        connection.get("transport", "websocket") == "websocket"
+        and connection.get("device_auth", "mtls") == "mtls"
+        and connection.get("proxy") is None
+        and parsed.scheme == "wss"
+        and parsed.username is None
+        and parsed.password is None
+        and port in (None, 443)
+        and parsed.query == ""
+        and parsed.fragment == ""
+        and parsed.path == "/v1/tunnel/control"
+        and isinstance(host, str)
+        and host == host.lower()
+        and host.endswith(".cloudfront.net")
+        and 3 <= len(prefix) <= 63
+        and prefix[0].isascii()
+        and prefix[0].isalnum()
+        and prefix[-1].isascii()
+        and prefix[-1].isalnum()
+        and all(
+            char.isascii() and (char.islower() or char.isdigit() or char == "-")
+            for char in prefix
+        )
+    )
+
+
+def _config_certificate_algorithm(client_config: Path) -> str:
+    """Select the named CloudFront exception or the direct ML-DSA profile."""
+    return CLASSICAL_P256 if _config_is_cloudfront(client_config) else ML_DSA_65
+
+
+def _config_device_name(client_config: Path) -> str:
+    try:
+        document = tomllib.loads(client_config.read_text(encoding="utf-8"))
+        device_id = document.get("device_id")
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, AttributeError):
+        return "demo-device"
+    if isinstance(device_id, str) and device_id:
+        return f"device/{device_id}"
+    return "demo-device"
+
+
+def _extensions(usage: str, san: str, *, algorithm: str = ML_DSA_65) -> str:
+    if algorithm not in (ML_DSA_65, CLASSICAL_P256):
+        _fail("unsupported synthetic certificate algorithm")
+    if usage == "client" or algorithm == ML_DSA_65:
+        key_usage = "keyUsage=critical,digitalSignature"
+    else:
+        key_usage = "keyUsage=critical,digitalSignature,keyEncipherment"
     return "\n".join(
         [
             "basicConstraints=critical,CA:FALSE",
-            "keyUsage=critical,digitalSignature" if usage == "client" else "keyUsage=critical,digitalSignature,keyEncipherment",
+            key_usage,
             f"extendedKeyUsage={usage}Auth",
             f"subjectAltName={san}",
             "subjectKeyIdentifier=hash",
@@ -231,9 +345,18 @@ def _issue_leaf(
     scratch: Path,
     usage: str,
     san: str,
+    *,
+    algorithm: str = ML_DSA_65,
 ) -> None:
-    _openssl_key_csr(key, csr, common_name)
-    _sign(csr, ca_certificate, ca_key, certificate, _extensions(usage, san), scratch)
+    _openssl_key_csr(key, csr, common_name, algorithm=algorithm)
+    _sign(
+        csr,
+        ca_certificate,
+        ca_key,
+        certificate,
+        _extensions(usage, san, algorithm=algorithm),
+        scratch,
+    )
 
 
 def _sign(
@@ -337,7 +460,8 @@ def _validate_upstream(value: str) -> str:
 def _make_device_key(device: Path, client_config: Path) -> Path:
     key = device / "credentials/device-key.pem"
     csr = device / "credentials/device.csr"
-    client_binary = REPO_ROOT / "target/debug/tunnel-client"
+    client_binary = REPO_ROOT / "target/debug/tunnel-exit-node"
+    algorithm = _config_certificate_algorithm(client_config)
     if client_binary.is_file() and os.access(client_binary, os.X_OK):
         _run_binary(
             client_binary,
@@ -350,8 +474,15 @@ def _make_device_key(device: Path, client_config: Path) -> Path:
                 "credentials/device.csr",
             ],
         )
+        if _csr_algorithm(csr) != algorithm:
+            _fail(f"credential creation did not produce {algorithm}")
     else:
-        _openssl_key_csr(key, csr, "demo-device")
+        _openssl_key_csr(
+            key,
+            csr,
+            _config_device_name(client_config),
+            algorithm=algorithm,
+        )
     if not key.is_file() or not csr.is_file():
         _fail("device credential creation did not produce a key and CSR")
     return csr
@@ -477,12 +608,14 @@ tls-cert-file redis-server-cert.pem
 tls-key-file redis-server-key.pem
 tls-ca-cert-file redis-ca.pem
 tls-auth-clients yes
-tls-protocols "TLSv1.2 TLSv1.3"
+tls-protocols "TLSv1.3"
 tls-replication yes
 tls-cluster yes
 appendonly yes
 appendfsync always
 no-appendfsync-on-rewrite no
+aof-load-truncated no
+maxmemory-policy noeviction
 dir .
 """,
     )
@@ -532,7 +665,7 @@ def _verify_available_binaries(root: Path) -> None:
                 "relay/records.toml",
                 "--dry-run",
             ], cwd=root)
-    client = REPO_ROOT / "target/debug/tunnel-client"
+    client = REPO_ROOT / "target/debug/tunnel-exit-node"
     if (root / "device/client.toml").exists() and client.is_file() and os.access(client, os.X_OK):
         _run_binary(client, ["config", "check", "--config", "device/client.toml"], cwd=root)
 
@@ -545,19 +678,30 @@ def _prepare_client(root: Path, hostname: str, upstream: str, scratch: Path) -> 
     device_ca_key = private / "device-ca-key.pem"
     device_ca_cert = private / "device-ca.pem"
     issuer_key = private / "oidc-issuer-key.pem"
-    _ca(device_ca_key, device_ca_cert, "Agent Uplink synthetic device CA")
+    client_config = device / "client.toml"
     _rsa_key(issuer_key)
-    # The device profile is written before credentials create so the
-    # built client can generate its normal ECDSA/PKCS#8 key and CSR.
+    # The profile is written before credentials create so the built client can
+    # select its direct ML-DSA or explicit CloudFront compatibility key.
     _write_device_config(root, device_id, service_id, hostname, upstream)
-    device_csr = _make_device_key(device, device / "client.toml")
+    certificate_algorithm = _config_certificate_algorithm(client_config)
+    _ca(
+        device_ca_key,
+        device_ca_cert,
+        "Agent Uplink synthetic device CA",
+        algorithm=certificate_algorithm,
+    )
+    device_csr = _make_device_key(device, client_config)
     device_cert = device / "credentials/device-cert.pem"
     _sign(
         device_csr,
         device_ca_cert,
         device_ca_key,
         device_cert,
-        _extensions("client", f"URI:urn:agent-tunnel:device:{device_id}"),
+        _extensions(
+            "client",
+            f"URI:urn:agent-tunnel:device:{device_id}",
+            algorithm=certificate_algorithm,
+        ),
         scratch,
     )
     _write(
@@ -573,6 +717,51 @@ def _prepare_client(root: Path, hostname: str, upstream: str, scratch: Path) -> 
     _write_records(root, tenant_id, user_id, device_id, service_id)
 
 
+def _prepare_redis_identity(directory: Path, private: Path, scratch: Path) -> None:
+    """Issue only Redis identities, independently of the CloudFront exception."""
+    redis_ca_key = private / "redis-ca-key.pem"
+    redis_ca_cert = private / "redis-ca.pem"
+    _ca(
+        redis_ca_key,
+        redis_ca_cert,
+        "Agent Uplink synthetic Redis CA",
+        algorithm=ML_DSA_65,
+    )
+    # The Redis identities use a third, independent issuer.
+    redis_server_key = directory / "redis-server-key.pem"
+    redis_server_csr = scratch / "redis-server.csr"
+    redis_server_cert = directory / "redis-server-cert.pem"
+    _issue_leaf(
+        redis_server_key,
+        redis_server_csr,
+        redis_server_cert,
+        "redis-localhost",
+        redis_ca_cert,
+        redis_ca_key,
+        scratch,
+        "server",
+        "DNS:localhost,IP:127.0.0.1",
+        algorithm=ML_DSA_65,
+    )
+    redis_client_key = directory / "redis-client-key.pem"
+    redis_client_csr = scratch / "redis-client.csr"
+    redis_client_cert = directory / "redis-client-cert.pem"
+    _issue_leaf(
+        redis_client_key,
+        redis_client_csr,
+        redis_client_cert,
+        "relay-redis-client",
+        redis_ca_cert,
+        redis_ca_key,
+        scratch,
+        "client",
+        "URI:urn:agent-tunnel:redis-client",
+        algorithm=ML_DSA_65,
+    )
+
+    _copy(redis_ca_cert, directory / "redis-ca.pem")
+
+
 def _prepare_host(root: Path, scratch: Path) -> None:
     acm, private, relay = root / "import-to-acm", root / "private-ca", root / "relay"
     for path in (acm, relay / "redis", relay / "operator-supplied"):
@@ -582,10 +771,13 @@ def _prepare_host(root: Path, scratch: Path) -> None:
 
     origin_ca_key = private / "origin-client-ca-key.pem"
     origin_ca_cert = private / "origin-client-ca.pem"
-    redis_ca_key = private / "redis-ca-key.pem"
-    redis_ca_cert = private / "redis-ca.pem"
-    _ca(origin_ca_key, origin_ca_cert, "Agent Uplink synthetic CloudFront origin CA")
-    _ca(redis_ca_key, redis_ca_cert, "Agent Uplink synthetic Redis CA")
+    # CloudFront origin mTLS is an explicit classical compatibility path.
+    _ca(
+        origin_ca_key,
+        origin_ca_cert,
+        "Agent Uplink synthetic CloudFront origin CA",
+        algorithm=CLASSICAL_P256,
+    )
     origin_key = acm / "cloudfront-origin-client-key.pem"
     origin_csr = scratch / "origin-client.csr"
     origin_cert = acm / "cloudfront-origin-client-cert.pem"
@@ -599,6 +791,7 @@ def _prepare_host(root: Path, scratch: Path) -> None:
         scratch,
         "client",
         "DNS:cloudfront-origin-client.invalid",
+        algorithm=CLASSICAL_P256,
     )
     _write(
         acm / "cloudfront-origin-client-chain.pem",
@@ -607,37 +800,7 @@ def _prepare_host(root: Path, scratch: Path) -> None:
     _copy(origin_ca_cert, acm / "cloudfront-origin-client-ca.pem")
     origin_pin = _spki_from_certificate(origin_cert)
 
-    # The Redis identities use a third, independent issuer.
-    redis_server_key = relay / "redis/redis-server-key.pem"
-    redis_server_csr = scratch / "redis-server.csr"
-    redis_server_cert = relay / "redis/redis-server-cert.pem"
-    _issue_leaf(
-        redis_server_key,
-        redis_server_csr,
-        redis_server_cert,
-        "redis-localhost",
-        redis_ca_cert,
-        redis_ca_key,
-        scratch,
-        "server",
-        "DNS:localhost,IP:127.0.0.1",
-    )
-    redis_client_key = relay / "redis/redis-client-key.pem"
-    redis_client_csr = scratch / "redis-client.csr"
-    redis_client_cert = relay / "redis/redis-client-cert.pem"
-    _issue_leaf(
-        redis_client_key,
-        redis_client_csr,
-        redis_client_cert,
-        "relay-redis-client",
-        redis_ca_cert,
-        redis_ca_key,
-        scratch,
-        "client",
-        "URI:urn:agent-tunnel:redis-client",
-    )
-
-    _copy(redis_ca_cert, relay / "redis/redis-ca.pem")
+    _prepare_redis_identity(relay / "redis", private, scratch)
     _copy(origin_ca_cert, relay / "credentials/origin-client-ca.pem")
     _write_relay_config(root, namespace, incarnation, origin_pin)
     _write_redis_config(root)

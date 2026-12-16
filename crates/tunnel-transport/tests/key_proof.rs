@@ -24,7 +24,7 @@ struct Authority {
 
 impl Authority {
     fn new(name: &str) -> Self {
-        let key = KeyPair::generate().expect("authority key");
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("authority key");
         let mut params = CertificateParams::default();
         params.distinguished_name.push(DnType::CommonName, name);
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -42,16 +42,16 @@ impl Authority {
     }
 
     fn issue_for(&self, role_uri: &str, usage: ExtendedKeyUsagePurpose) -> Leaf {
-        let key = KeyPair::generate().expect("leaf key");
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("leaf key");
         let mut params = CertificateParams::default();
         params.distinguished_name.push(DnType::CommonName, "leaf");
         params.subject_alt_names.push(SanType::URI(
             role_uri.to_owned().try_into().expect("role URI"),
         ));
         params.extended_key_usages = vec![usage];
-        let certificate = params
-            .signed_by(&key, &self.certificate, &self.key)
-            .expect("leaf certificate");
+        let issuer = rcgen::Issuer::from_ca_cert_der(self.certificate.der(), &self.key)
+            .expect("authority issuer");
+        let certificate = params.signed_by(&key, &issuer).expect("leaf certificate");
         Leaf {
             der: certificate.der().clone(),
             pem: certificate.pem(),

@@ -8,7 +8,7 @@ unchanged. A passing seeded-control job is not a license approval.
 
 ## Measured result
 
-At **2026-10-31T14:46:00+10:00**, the strict live run exited **1**:
+At **2026-12-16T14:45:42+00:00**, the strict live run exited **1**:
 
 ```text
 M3-50 FAIL: 3 blocker(s)
@@ -17,11 +17,17 @@ python:pywin32==312;sys_platform == "win32": unknown-legacy-license
 python:typing-extensions==4.16.0;: disallowed-license: PSF-2.0
 ```
 
-It covered **147 npm lock entries** (including nonhost optional packages) and
-**32 Python pins / 31 names**. Both `rpds-py` versions and their distinct Python
-version markers were preserved. The Windows-only `pywin32` and Emscripten-only
-`httpx2-jsfetch` were included. All npm archive declarations satisfy the current
-allowlist. The Python entries other than the three above satisfy it.
+It covered **171 npm lock entries** (including nonhost optional packages) and
+**39 Python pins / 31 names**. The current npm manifest adds `@types/node` and
+TypeScript 7.0.2, while the lock also carries the 20 platform-specific
+TypeScript packages, `express`'s nested `content-type`, and `undici-types`.
+The conformance package is 0.1.16 and the SDK is 1.32.2 in this snapshot. The
+new npm declarations are MIT or Apache-2.0 and all 171 artifact declarations
+match their lock entries. The Python lock retains both `rpds-py` versions and
+their distinct markers, adds the Windows-only `pywin32` and Emscripten-only
+`httpx2-jsfetch` branches, and keeps the three blockers below as the only
+policy failures. The report contains 210 independently checked package
+records.
 
 [The review evidence](../tests/mcp-sdk-conformance/dependency-license-review.json)
 records the exact policy, lock and manifest SHA256 values, selected blocker
@@ -29,7 +35,7 @@ archive and metadata SHA256 values, declared license-file hashes, and the live
 advisory source hashes. This is a dated review snapshot, not an offline approval
 or a reusable clean bill of health.
 
-The npm audit returned zero known findings for all 147 entries. The **32 exact
+The npm audit returned zero known findings for all 171 entries. The **39 exact
 PyPI release JSON responses** each had an empty `vulnerabilities` field. These
 are npm's configured public registry advisory feed and PyPI's release-level
 vulnerability data, respectively; this does not claim that every advisory
@@ -69,7 +75,43 @@ declaration into a legal opinion. The manual component inspection below is why
 the unresolved `pywin32` declaration must not be normalized away. The separate
 client npm graph, CUA tooling, Rust graph and OS/container image packages are
 outside this check. The parser tool's own hash-locked dependency is also
-separate from the 32-pin MCP fixture graph.
+separate from the 39-pin MCP fixture graph. npm metadata is accepted only from
+one safe top-level `package.json` in each archive, followed by exact name and
+version identity checks; this covers the generated `node v24.19/package.json`
+layout used by `@types/node` without broadening archive traversal.
+
+## Independent rerun and Rust cross-check
+
+The current evidence was reproduced from the checked-in manifests, lockfiles,
+`deny.toml`, `LICENSE`, and the hash-pinned `packaging==26.3` tool. The strict
+run produced the report linked above with the three blockers, 210 package
+records, and the current input SHA-256 values. The deterministic controls pass
+with 34 tests. Re-running the same command with a fresh cache is required when
+any input hash or the checker script hash changes.
+
+For this snapshot, the reproducibility witnesses are `package.json`
+`bb0caa54940c1aea2126980ffcad88db660b5592d233f31df3a39bdd5954dbd5`,
+`package-lock.json`
+`5942c567d8052061ec15d55a5ff837cd16852eeca025bf0ff5bac111a03a14ab`,
+`python/requirements.txt`
+`e38090cb774436e4b80040240fff25f47c3f4ce34a6d5426746bb1fbfd283f74`,
+`deny.toml`
+`3add6bf15b5b3fa4e711245ef2bd2e8e58c21e648749ea07e882af5ba3f02ae8`,
+`LICENSE`
+`e7a62762fe3dccd3c9e1a1fa3d2a0a2850b07a48ca48072542f3e5f2b66450ea`, and
+checker script `52904872834b50c993a7c7d53afbedc78ad56fe46f711ef2eea4e588add25fc5`.
+
+The Rust lock was checked separately rather than folded into this M3 result.
+The M6 dependency check passed `licenses`, `bans`, and `sources` with
+`cargo-deny 0.19.6`: 354 crates examined, zero errors, and 33/33 workspace
+members present. The offline check deliberately did not claim fresh RustSec
+advisory coverage because its local database was stale. The regenerated Rust
+notice pass emitted 335 registry crates; all 13 current resolved crates without
+packaged notice files have exact source/checksum/VCS-bound supplements, and
+`scripts/test_container_notices.py` passed all 14 tests. These results are
+reproducibility evidence for the current lock, not an M3 license approval.
+The current `Cargo.lock` SHA-256 is
+`1d6e61ddb73bb7df72732ee863ea3628f15048b0e06468808a5165f522a77842`.
 
 ## Policy decisions needed
 

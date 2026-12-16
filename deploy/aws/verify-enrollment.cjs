@@ -26,7 +26,7 @@ const targets = [
   {name: 'Hosted group', group, service},
   {name: 'Hosted A', device: '33333333-3333-4333-8333-333333333333', service},
   {name: 'Hosted B', device: '44444444-4444-4444-8444-444444444444', service},
-  {name: 'Local client', device: '55555555-5555-4555-8555-555555555555', service: localService},
+  {name: 'Local exit node', device: '55555555-5555-4555-8555-555555555555', service: localService},
 ];
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -101,6 +101,45 @@ async function assertBrowserStorage(page, context, secrets, label) {
   assertSafe(JSON.stringify(storage), `${label} web storage`, secrets);
   const state = await context.storageState();
   assertSafe(JSON.stringify(state), `${label} storage state`, secrets);
+}
+
+async function verifyGuestCommands(page, base, secrets) {
+  const setup = page.locator('#computer-setup');
+  await setup.locator(':scope > summary').click();
+  const commands = await setup.locator('.command-output').allTextContents();
+  assert.deepEqual(commands, [
+    `curl -qfsS ${base}/enroll.sh | bash`,
+    `curl -qfsS ${base}/enroll.sh | bash -s -- --key-policy require-hardware`,
+    `curl -qfsS ${base}/enroll.sh | bash -s -- --key-policy software`,
+  ], 'guest command policies changed');
+  const inspect = setup.locator('.command-inspect').first();
+  assert.equal(await inspect.getAttribute('href'), `${base}/enroll.sh`);
+  assert.equal(await inspect.getAttribute('target'), '_blank');
+  assert.equal(await setup.locator('.command-inspect').count(), 1, 'enroll.sh should have one inspect link');
+  assert.match(await setup.textContent(), /SHA-256 pin/);
+  assert.match(await setup.textContent(), /does not perform a GitHub attestation check/);
+  assert.match(await setup.textContent(), /unique exit-node identity/);
+  assert.match(await setup.textContent(), /one hour/);
+  assert.match(await setup.textContent(), /no automatic renewal/);
+  assert.match(await setup.textContent(), /No earlier visit to a download page/);
+  assert.match(await setup.textContent(), /Windows is not supported/);
+  assert.equal(await setup.locator('a[href="https://agentuplink.dev/docs/downloads"]').count(), 1);
+  assert.match(await setup.textContent(), /agentuplink-enroll/);
+  assert.match(await page.locator('#login-view').textContent(), /agentuplink-password/);
+  assert.match(await setup.textContent(), /tunnel-exit-node/);
+  assert.doesNotMatch(await setup.textContent(), /python|openssl|jq/i);
+  assert.equal(await setup.locator('.setup-option').count(), 2, 'prepared and new-computer paths should be distinct');
+  assertSafe(commands.join('\n'), 'guest command', secrets);
+
+  const copy = setup.locator('.command-block').first().getByRole('button', {name: 'Copy command'});
+  await copy.click();
+  await waitFor(async () => {
+    let clipboard = '';
+    try { clipboard = await page.evaluate(() => navigator.clipboard?.readText() || ''); } catch { /* fallback selects */ }
+    const selected = await page.evaluate(() => window.getSelection()?.toString() || '');
+    return clipboard === commands[0] || selected === commands[0] ||
+      ['Copied', 'Code selected'].includes((await copy.textContent())?.trim());
+  }, 'guest command copy did not complete');
 }
 
 function invitationValue(text) {
@@ -213,7 +252,7 @@ async function waitForCard(page, device, phase) {
   await waitFor(async () => {
     const badge = card.locator('.phase-badge').first();
     return (await badge.textContent().catch(() => ''))?.trim().toLowerCase() === phase;
-  }, `client ${device} did not reach ${phase}`);
+  }, `exit node ${device} did not reach ${phase}`);
   return card;
 }
 
@@ -225,7 +264,7 @@ async function verifyConfig(page, container, expected, secrets, directory, label
   assert.match(config, new RegExp(`device_id = "${expected.device}"`));
   assert.match(config, new RegExp(`wss://${edge.replaceAll('.', '\\.')}/v1/tunnel/control`));
   assert.match(config, new RegExp(`\\[exports\\."${expected.service}"\\]`));
-  if (expected.grouped) assert.match(config, new RegExp(`client_group_id = "${group}"`));
+  if (expected.grouped) assert.match(config, new RegExp(`exit_node_group_id = "${group}"`));
   assertSafe(config, `${label} config preview`, [...secrets]);
 
   const copy = details.getByRole('button', {name: 'Copy config'});
@@ -298,7 +337,7 @@ async function approveFromUi(page, invitation, fingerprint, dashed = false) {
   await panel.waitFor({state: 'visible'});
   const input = panel.locator('input').first();
   const label = panel.locator('label').first();
-  assert.equal(await label.textContent(), 'Matching code from the computer', 'approval should request the short fingerprint code');
+  assert.equal(await label.textContent(), 'Matching code from the exit node', 'approval should request the short fingerprint code');
   assert.equal(await input.getAttribute('maxlength'), '9', 'approval should allow a short code with an optional dash');
   const code = dashed ? `${fingerprint.slice(0, 4)}-${fingerprint.slice(4, 8)}` : fingerprint.slice(0, 8);
   await input.fill(code);
@@ -317,7 +356,7 @@ async function denyFromUi(page, invitation) {
 }
 
 async function testClient(page, card, kind, secrets) {
-  const button = card.getByRole('button', {name: kind === 'group' ? 'Test group' : 'Test client', exact: true});
+  const button = card.getByRole('button', {name: kind === 'group' ? 'Test group' : 'Test exit node', exact: true});
   await button.click();
   const result = card.locator('.test-result').first();
   await result.waitFor({state: 'visible'});
@@ -334,7 +373,7 @@ async function revokeFromUi(page, invitation) {
   await panel.waitFor({state: 'visible'});
   const input = panel.locator('input').first();
   const label = panel.locator('label').first();
-  assert.equal(await label.textContent(), 'Type the client name to confirm', 'revoke should request the exact device name');
+  assert.equal(await label.textContent(), 'Type the exit-node name to confirm', 'revoke should request the exact device name');
   assert.equal(await input.getAttribute('maxlength'), '32', 'revoke should bound the confirmation name');
   await input.fill(invitation.name);
   await panel.getByRole('button', {name: 'Confirm revoke', exact: true}).click();
@@ -391,6 +430,7 @@ async function verifyViewport(browser, fixture, width, height, runNumber) {
     await page.locator('#login-button').waitFor({state: 'visible'});
     await page.locator('#journey-next').filter({hasText: 'If you already have an invitation'}).waitFor();
     assert.equal(await page.locator('#password-input').inputValue(), 'fixture-autofill');
+    await verifyGuestCommands(page, fixture.base, secrets);
     await assertResponsive(page, width, `${width}px enrollment entry`);
     assert.equal(new URL(page.url()).pathname, '/enroll');
     assertSafe(page.url(), 'enrollment URL', secrets);

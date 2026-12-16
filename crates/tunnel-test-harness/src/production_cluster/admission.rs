@@ -1,7 +1,7 @@
 //! M7 public negative-admission and selected-owner fault acceptance.
 //!
 //! This module deliberately uses the production three-relay fixture, the
-//! fixture's real Redis authority, the built `tunnel-client` process, and the
+//! fixture's real Redis authority, the built `tunnel-exit-node` process, and the
 //! public consumer HTTPS listener.  It does not add a route or an adapter
 //! endpoint.  Every negative is classified from the bounded public error
 //! envelope and from relay application-dispatch counters; no request body,
@@ -1739,7 +1739,7 @@ pub(super) async fn public_echo_request(request: PublicEchoRequest<'_>) -> Resul
         .add(CertificateDer::from(server_ca_der.to_vec()))
         .map_err(|error| HarnessError::Http(format!("admission echo CA: {error}")))?;
     let client_config = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|error| HarnessError::Http(format!("admission echo TLS: {error}")))?
@@ -1851,7 +1851,7 @@ pub(super) async fn open_public_stream_with_authorization(
         .add(CertificateDer::from(server_ca_der.to_vec()))
         .map_err(|error| HarnessError::Http(format!("admission consumer CA: {error}")))?;
     let tls = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|error| HarnessError::Http(format!("admission consumer TLS: {error}")))?

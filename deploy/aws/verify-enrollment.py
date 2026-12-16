@@ -36,7 +36,7 @@ import prepare  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RELAY_BINARY = REPO_ROOT / "target/debug/tunnel-relay"
-CLIENT_BINARY = REPO_ROOT / "target/debug/tunnel-client"
+CLIENT_BINARY = REPO_ROOT / "target/debug/tunnel-exit-node"
 ENROLLMENT_KID = "demo-enrollment-test-1"
 ENROLLMENT_ISSUER = "https://issuer.demo.invalid/"
 ENROLLMENT_SUBJECT = "demo-enrollment-tester"
@@ -72,49 +72,55 @@ def _checked(
 
 
 def _write_enrollment_ca(root: Path) -> tuple[Path, Path]:
-    """Create the dedicated P-256 issuer CA required by the Rust demo issuer."""
+    """Create the dedicated ML-DSA-65 issuer CA for direct enrollment."""
     private = root / "private-ca"
     key = private / "demo-enrollment-ca-key.pem"
     certificate = private / "demo-enrollment-ca.pem"
-    prepare._run_openssl(
-        [
-            "req",
-            "-x509",
-            "-new",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
-            "-nodes",
-            "-sha256",
-            "-days",
-            "45",
-            "-subj",
-            "/CN=Agent Uplink demo enrollment CA",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE,pathlen:0",
-            "-addext",
-            "keyUsage=critical,keyCertSign",
-            "-addext",
-            "subjectKeyIdentifier=hash",
-            "-keyout",
-            str(key),
-            "-out",
-            str(certificate),
-        ]
+    prepare._ca(
+        key,
+        certificate,
+        "Agent Uplink demo enrollment CA",
+        algorithm=prepare.ML_DSA_65,
+        pathlen=0,
     )
-    os.chmod(key, 0o600)
-    os.chmod(certificate, 0o644)
     return certificate, key
 
 
-def _merge_device_ca(layout: local_demo.Layout, enrollment_ca: Path) -> Path:
-    """Keep the fixture CA and append the temporary enrollment trust root."""
+def _write_cloudfront_enrollment_ca(root: Path) -> tuple[Path, Path]:
+    """Create the explicit classical CA for the CloudFront demo profile."""
+    private = root / "private-ca"
+    key = private / "demo-cloudfront-enrollment-ca-key.pem"
+    certificate = private / "demo-cloudfront-enrollment-ca.pem"
+    prepare._ca(
+        key,
+        certificate,
+        "Agent Uplink demo enrollment CA",
+        algorithm=prepare.CLASSICAL_P256,
+        pathlen=0,
+    )
+    return certificate, key
+
+
+def _write_device_ca_bundle(
+    layout: local_demo.Layout, name: str, *certificates: Path
+) -> Path:
+    """Write one algorithm-homogeneous device trust bundle."""
     credentials = layout.root / "relay/credentials"
-    bundle = credentials / "device-ca-with-enrollment.pem"
-    old = (credentials / "device-ca.pem").read_bytes()
-    prepare._write(bundle, old + enrollment_ca.read_bytes())
+    bundle = credentials / name
+    data = b"\n".join(path.read_bytes().rstrip() for path in certificates)
+    prepare._write(bundle, data + b"\n")
+    return bundle
+
+
+def _merge_device_ca(layout: local_demo.Layout, *enrollment_cas: Path) -> Path:
+    """Keep the direct fixture root and append direct ML-DSA issuer roots."""
     config = layout.root / "relay/relay.toml"
+    bundle = _write_device_ca_bundle(
+        layout,
+        "device-ca-with-enrollment.pem",
+        layout.root / "relay/credentials/device-ca.pem",
+        *enrollment_cas,
+    )
     text = config.read_text(encoding="utf-8")
     text = local_demo._replace_once(
         text,
@@ -124,6 +130,36 @@ def _merge_device_ca(layout: local_demo.Layout, enrollment_ca: Path) -> Path:
     )
     prepare._write(config, text)
     return bundle
+
+
+def _write_cloudfront_relay_config(
+    layout: local_demo.Layout, enrollment_ca: Path
+) -> Path:
+    """Make a parser-valid CloudFront view for the explicit compatibility test."""
+    certificate = layout.root / "import-to-acm/cloudfront-origin-client-cert.pem"
+    pin = prepare._spki_from_certificate(certificate)
+    cloudfront_ca = _write_device_ca_bundle(
+        layout,
+        "device-ca-with-cloudfront-enrollment.pem",
+        enrollment_ca,
+    )
+    source = layout.root / "relay/relay.toml"
+    destination = layout.root / "relay/cloudfront-relay.toml"
+    text = source.read_text(encoding="utf-8")
+    text = local_demo._replace_once(
+        text,
+        r'^device_tls_client_ca = "[^"]+"$',
+        'device_tls_client_ca = "relay/credentials/' + cloudfront_ca.name + '"',
+        label="CloudFront device CA",
+    )
+    text = text.rstrip() + "\n\n"
+    text += (
+        "[cloudfront]\n"
+        'origin_client_ca = "relay/credentials/origin-client-ca.pem"\n'
+        f'origin_client_spki_sha256 = ["{pin}"]\n'
+    )
+    prepare._write(destination, text)
+    return destination
 
 
 def _merge_enrollment_jwks(layout: local_demo.Layout, token_key: Path) -> None:
@@ -170,6 +206,7 @@ role = "member"
 class EnrollmentFixture:
     owner: str
     settings: Path
+    cloudfront_settings: Path
     token_key: Path
     receipts: Path
     ca_certificate: Path
@@ -180,27 +217,52 @@ class EnrollmentFixture:
 def _prepare_enrollment(layout: local_demo.Layout) -> EnrollmentFixture:
     owner = str(uuid.uuid4())
     ca_certificate, ca_key = _write_enrollment_ca(layout.root)
+    cloudfront_ca_certificate, cloudfront_ca_key = _write_cloudfront_enrollment_ca(
+        layout.root
+    )
     _merge_device_ca(layout, ca_certificate)
+    cloudfront_relay_config = _write_cloudfront_relay_config(
+        layout, cloudfront_ca_certificate
+    )
     token_key = layout.root / "private-ca/demo-enrollment-test-1-key.pem"
     prepare._rsa_key(token_key)
     receipts = layout.root / "enrollment/receipts"
     prepare._mkdir(receipts.parent)
     prepare._mkdir(receipts)
     add_user = _write_add_user(layout, owner)
+    common = {
+        "tenant": _tenant(layout),
+        "owner": owner,
+        "service": layout.service_id,
+        "group": layout.group_id,
+        "relay_config": "relay/relay.toml",
+        "token_key": "private-ca/demo-enrollment-test-1-key.pem",
+        "receipts": "enrollment/receipts",
+    }
     settings = layout.root / "enrollment/settings.json"
     prepare._write(
         settings,
         json.dumps(
             {
-                "tenant": _tenant(layout),
-                "owner": owner,
-                "service": layout.service_id,
-                "group": layout.group_id,
-                "relay_config": "relay/relay.toml",
+                **common,
                 "ca_certificate": "private-ca/demo-enrollment-ca.pem",
                 "ca_key": "private-ca/demo-enrollment-ca-key.pem",
-                "token_key": "private-ca/demo-enrollment-test-1-key.pem",
-                "receipts": "enrollment/receipts",
+                "issuance_profile": "ml-dsa-65",
+            },
+            separators=(",", ":"),
+        ),
+        mode=0o600,
+    )
+    cloudfront_settings = layout.root / "enrollment/cloudfront-settings.json"
+    prepare._write(
+        cloudfront_settings,
+        json.dumps(
+            {
+                **common,
+                "relay_config": str(cloudfront_relay_config.relative_to(layout.root)),
+                "ca_certificate": "private-ca/demo-cloudfront-enrollment-ca.pem",
+                "ca_key": "private-ca/demo-cloudfront-enrollment-ca-key.pem",
+                "issuance_profile": "cloudfront-classical-p256",
             },
             separators=(",", ":"),
         ),
@@ -209,6 +271,7 @@ def _prepare_enrollment(layout: local_demo.Layout) -> EnrollmentFixture:
     return EnrollmentFixture(
         owner=owner,
         settings=settings,
+        cloudfront_settings=cloudfront_settings,
         token_key=token_key,
         receipts=receipts,
         ca_certificate=ca_certificate,
@@ -360,7 +423,7 @@ def _enroll_one(
         # waiting at the same time. Recheck the key binding at approval too.
         other = str(uuid.uuid4())
         _checked(
-            ["openssl", "req", "-new", "-sha256", "-batch", "-subj", "/CN=device\\/" + other,
+            ["openssl", "req", "-new", "-batch", "-subj", "/CN=device\\/" + other,
              "-key", "credentials/device-key.pem", "-out", "credentials/second.csr"],
             cwd=config.parent,
             label="second synthetic signing request",
@@ -468,6 +531,7 @@ def _run_enroll_cli(
     expected_invitation = enroll.normalize_invitation(invitation).replace("-", "")
     state = _EnrollCliState(device=device, claim=uuid.uuid4().hex * 2)
     output = layout.root / f"enrollment/cli-{device[:8]}"
+    cloudfront_settings = fixture.cloudfront_settings
 
     original_post_json = enroll.EnrollmentClient.post_json
     original_viewer_roots = enroll.viewer_roots
@@ -485,7 +549,7 @@ def _run_enroll_cli(
             # There is no public claim route in the private demo issuer. The
             # inventory probe keeps this stub tied to the live local issuer.
             if _issuer_request(
-                issuer_binary, fixture.settings, layout, {"kind": "inventory"}
+                issuer_binary, cloudfront_settings, layout, {"kind": "inventory"}
             ) is None:
                 _fail("local issuer did not answer the synthetic claim")
             return {
@@ -504,7 +568,7 @@ def _run_enroll_cli(
                 _fail("enroll.py submitted an invalid CSR")
             inspected = _issuer_request(
                 issuer_binary,
-                fixture.settings,
+                cloudfront_settings,
                 layout,
                 {"kind": "inspect", "device": state.device, "csr": csr},
             )
@@ -523,7 +587,7 @@ def _run_enroll_cli(
                 _fail("enroll.py collected before submitting its CSR")
             approved_response = _issuer_request(
                 issuer_binary,
-                fixture.settings,
+                cloudfront_settings,
                 layout,
                 {
                     "kind": "approve",
@@ -568,7 +632,7 @@ def _run_enroll_cli(
         if state.approved:
             _issuer_request(
                 issuer_binary,
-                fixture.settings,
+                cloudfront_settings,
                 layout,
                 {"kind": "revoke", "device": state.device},
             )
@@ -636,9 +700,9 @@ def _status_request(
         _fail("status request selector is ambiguous")
     headers = ["X-Service-ID: " + layout.service_id]
     if device is not None:
-        headers.append("X-Client-ID: " + device)
+        headers.append("X-Exit-Node-ID: " + device)
     if group is not None:
-        headers.append("X-Client-Group-ID: " + group)
+        headers.append("X-Exit-Node-Group-ID: " + group)
     try:
         result = subprocess.run(
             [
@@ -653,7 +717,7 @@ def _status_request(
                 "--max-time",
                 "6",
                 "--cacert",
-                str(layout.relay_ca),
+                str(layout.consumer_ca),
                 "-H",
                 "@-",
                 "-H",

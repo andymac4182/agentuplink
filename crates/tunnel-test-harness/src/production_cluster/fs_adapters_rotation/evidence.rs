@@ -354,11 +354,11 @@ pub fn validate_fs_adapters_rotation_evidence(e: &FsAdaptersRotationEvidence) ->
 
 pub(super) fn expected_versions() -> BTreeMap<String, String> {
     [
-        ("files-sdk", "2.4.0"),
-        ("@mastra/core", "1.65.0"),
-        ("ai", "7.0.94"),
-        ("just-bash", "3.4.2"),
-        ("@ai-sdk/provider", "4.0.11"),
+        ("files-sdk", "3.2.2"),
+        ("@mastra/core", "1.89.0"),
+        ("ai", "7.1.7"),
+        ("just-bash", "3.6.4"),
+        ("@ai-sdk/provider", "4.0.41"),
     ]
     .into_iter()
     .map(|(name, version)| (name.into(), version.into()))
@@ -370,6 +370,23 @@ mod tests {
     use super::*;
     use crate::production_cluster::fs_adapters_rotation::driver::NativeWrite;
     use tunnel_protocol::rotation_control::RotationAttemptIdentity;
+
+    #[test]
+    fn rotation_witnesses_match_the_committed_peer_and_lockfile_versions() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../../packages/client/package.json"))
+                .expect("client manifest");
+        let lock: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../packages/client/package-lock.json"
+        ))
+        .expect("client lockfile");
+        for (name, version) in expected_versions() {
+            assert_eq!(manifest["peerDependencies"][&name], version, "{name}");
+            assert_eq!(manifest["devDependencies"][&name], version, "{name}");
+            let entry = format!("node_modules/{name}");
+            assert_eq!(lock["packages"][entry]["version"], version, "{name}");
+        }
+    }
 
     fn valid() -> FsAdaptersRotationEvidence {
         let mut e = FsAdaptersRotationEvidence {

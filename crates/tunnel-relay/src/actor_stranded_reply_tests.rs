@@ -124,7 +124,7 @@ fn device_identity() -> DeviceIdentity {
 /// A device TLS identity parsed by the transport crate's own leaf parser
 /// from a synthetic self-signed certificate carrying the device role URI.
 fn tls_identity() -> tunnel_transport::TlsIdentity {
-    let key = rcgen::KeyPair::generate().expect("synthetic key");
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("synthetic key");
     let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
     params.subject_alt_names.push(rcgen::SanType::URI(
         format!("urn:agent-tunnel:device:{DEVICE}")

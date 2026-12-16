@@ -6,7 +6,7 @@
 //! and `consumer-a-2`), each holding its own bearer token and its own grant
 //! on the same device and the same MCP services, drive raw HTTP through
 //! non-owner ingress (relay-c), the peer HTTP/3 hop, the owner actor
-//! (relay-a), the rotating device data WebSocket and `tunnel-client`'s
+//! (relay-a), the rotating device data WebSocket and `tunnel-exit-node`'s
 //! configured MCP exports against the deterministic `tunnel-mcp-fixture`
 //! stdio server.  A third principal (`owner-a`) exists only to have its
 //! grant revoked, so the isolation and correlation principals stay usable.
@@ -53,9 +53,9 @@ use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
-use tunnel_client::ConnectOptions;
-use tunnel_client::http_forward::{DeviceHttpDiagnostics, HttpHandlers, McpExportDiagnostics};
 use tunnel_core::RotationConfig;
+use tunnel_exit_node::ConnectOptions;
+use tunnel_exit_node::http_forward::{DeviceHttpDiagnostics, HttpHandlers, McpExportDiagnostics};
 use tunnel_mcp_export::ExportDiagnostics;
 
 use super::http_forward_real_path::{ConsumerStream, connect_consumer, request};
@@ -1268,8 +1268,8 @@ fn id_matches(message: &Value, literal: &str) -> bool {
 
 struct Gate<'a> {
     cluster: &'a mut ProductionCluster,
-    config: tunnel_client::ConnectConfig,
-    client: Option<tunnel_client::ConnectionHandle>,
+    config: tunnel_exit_node::ConnectConfig,
+    client: Option<tunnel_exit_node::ConnectionHandle>,
     device_diagnostics: DeviceHttpDiagnostics,
     mcp_diagnostics: McpExportDiagnostics,
     session_id: String,
@@ -1317,7 +1317,7 @@ impl Gate<'_> {
         self.mcp_diagnostics = handlers.mcp_diagnostics_source();
         let client = timeout(
             STARTUP_TIMEOUT,
-            tunnel_client::connect_with_http_handlers(
+            tunnel_exit_node::connect_with_http_handlers(
                 ConnectOptions::new(self.config.clone()),
                 handlers,
             ),
@@ -1358,7 +1358,7 @@ impl Gate<'_> {
 
     /// Sample the connector's OPEN journal occupancy continuously, so a peak
     /// between two cases cannot be missed (M7-C82).
-    fn watch_journal(&mut self, client: &tunnel_client::ConnectionHandle) {
+    fn watch_journal(&mut self, client: &tunnel_exit_node::ConnectionHandle) {
         use std::sync::atomic::Ordering;
         let peak = std::sync::Arc::clone(&self.journal_peak);
         let freeze = Arc::clone(&self.freeze);
@@ -2870,7 +2870,7 @@ impl Gate<'_> {
 
 /// The device runtime configuration: the harness device profile plus one
 /// `[exports.<service>.mcp]` stdio table per service this gate drives,
-/// parsed and validated by `tunnel-client` exactly as `connect` loads it.
+/// parsed and validated by `tunnel-exit-node` exactly as `connect` loads it.
 fn device_config_text(
     base: &str,
     services: &[(&'static str, uuid::Uuid, &'static str)],
@@ -3049,7 +3049,7 @@ async fn run(
     let mut http_backend = HttpBackend::start(&fixture, &http_marker_dir, true).await?;
     let base = std::fs::read_to_string(&device_profile.config_path).map_err(HarnessError::Io)?;
     let text = device_config_text(&base, &wanted, &fixture, &marker_dirs, &http_backend)?;
-    let mut config = tunnel_client::ConnectConfig::parse(&text)
+    let mut config = tunnel_exit_node::ConnectConfig::parse(&text)
         .map_err(|error| HarnessError::InvalidInput(format!("device config: {error}")))?;
     config.rotation = ISOLATION_ROTATION;
     config

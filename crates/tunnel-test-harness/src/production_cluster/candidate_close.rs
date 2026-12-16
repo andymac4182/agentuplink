@@ -1,7 +1,7 @@
 //! E1-63 (items 1 and 4): a rotation candidate closed after its WebSocket
 //! upgrade, and the late `DATA_READY` that can follow one, over real sockets.
 //!
-//! One real three-relay cluster and one real `tunnel-client connect
+//! One real three-relay cluster and one real `tunnel-exit-node connect
 //! --no-reconnect` process per episode, as in the E1-33 held-cut gates whose
 //! fixture this reuses.  The device's control socket is on the owner
 //! (`relay-a`), its data socket rides `relay-c`, and the first scheduled
@@ -796,8 +796,7 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<CandidateCloseEpisod
     let mut owner_held_candidate = false;
     let mut ready_withheld_until_reported = false;
     let released_at;
-    let closed_at;
-    match mode {
+    let closed_at = match mode {
         Mode::IngressCannotRoute => {
             // Cut `relay-b` off from the owner, then let it see the dial.  It
             // is still ready: nothing has told it otherwise yet.
@@ -836,7 +835,7 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<CandidateCloseEpisod
                 }
                 sleep(POLL).await;
             }
-            closed_at = Instant::now();
+            Instant::now()
         }
         Mode::LateDataReady => {
             // Withhold the owner's control messages first, so that the
@@ -878,9 +877,9 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<CandidateCloseEpisod
             if !cluster.device_fanout.close_route(CANDIDATE_ROUTE)? {
                 return Err(refused(scope, "the candidate route was already closed"));
             }
-            closed_at = Instant::now();
+            Instant::now()
         }
-    }
+    };
     let flow_at_close = cluster
         .device_fanout
         .route_flow(CANDIDATE_ROUTE)

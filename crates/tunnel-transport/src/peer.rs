@@ -1059,7 +1059,7 @@ const CONNECTION_EVICTED: u64 = u64::MAX;
 /// Count one request open against a pooled connection's use counter.
 /// Returns `false` when idle eviction has already claimed the connection.
 fn record_connection_use(uses: &AtomicU64) -> bool {
-    uses.fetch_update(Ordering::AcqRel, Ordering::Acquire, |uses| {
+    uses.try_update(Ordering::AcqRel, Ordering::Acquire, |uses| {
         (uses != CONNECTION_EVICTED).then(|| uses.saturating_add(1).min(CONNECTION_EVICTED - 1))
     })
     .is_ok()

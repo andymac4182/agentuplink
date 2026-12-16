@@ -2,7 +2,7 @@
 #
 # Copy it to client.toml in the application's configuration directory (see
 # README.md) and replace every value.  It is the profile format the
-# `tunnel-client` executable reads; docs/runtime.md is the reference.  An
+# `tunnel-exit-node` executable reads; docs/runtime.md is the reference.  An
 # unknown key is an error, not ignored.  Nothing secret is written here.
 
 # This device's id in the relay's catalog (a UUID there).  It must be the

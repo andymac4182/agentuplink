@@ -58,18 +58,20 @@ jobs:
       CARGO_PROFILE_RELEASE_DEBUG: "0"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Install Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Bootstrap pinned OpenSSL 3.5.10 for ML-DSA fixtures
+        uses: ./.github/actions/setup-openssl-35
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Host
         run: |
           uptime; nproc; free -m; lscpu | head -20; python3 --version; openssl version
           docker version --format '{{.Server.Version}}'
       - name: Build release binaries
         run: |
-          cargo +1.95.0 build --release --locked -p tunnel-relay -p tunnel-client \
+          cargo +1.100.1 build --release --locked -p tunnel-relay -p tunnel-exit-node \
             -p tunnel-deadman -p tunnel-mcp-fixture --bins
           mkdir -p "$RUNNER_TEMP/bin"
-          cp target/release/tunnel-relay target/release/tunnel-client \
+          cp target/release/tunnel-relay target/release/tunnel-exit-node \
             target/release/tunnel-deadman target/release/tunnel-mcp-fixture "$RUNNER_TEMP/bin/"
           sha256sum "$RUNNER_TEMP"/bin/*
       - name: Pull the dedicated chaos Redis image

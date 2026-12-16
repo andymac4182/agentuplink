@@ -1,8 +1,7 @@
 /**
- * The scoped Mastra override changes its installed MCP server SDK, not the
- * filesystem adapter. Exercise the actual replacement SDK in addition to the
- * unchanged Mastra Agent contract in contract.peers.ts. Mastra core imports
- * this SDK only for ElicitRequest/ElicitResult/ServerContext types; its own
+ * The client keeps this MCP server SDK as an explicit dev-only contract
+ * fixture; current Mastra no longer carries it transitively. Exercise the
+ * actual SDK in addition to the Mastra Agent contract in contract.peers.ts.
  * MCPServerBase is abstract, not an HTTP server implementation.
  */
 import { strict as assert } from 'node:assert';
@@ -104,12 +103,12 @@ function fixture() {
   };
 }
 
-describe('Mastra MCP server SDK override', () => {
-  it('resolves the fixed SDK from Mastra and retains its referenced context types', async () => {
+describe('MCP server SDK peer contract', () => {
+  it('resolves the explicit SDK fixture and retains the referenced context types', async () => {
     const require = createRequire(import.meta.url);
     const mastraRequire = createRequire(require.resolve('@mastra/core'));
     const manifest = JSON.parse(readFileSync(resolve(dirname(mastraRequire.resolve('@modelcontextprotocol/server')), '../package.json'), 'utf8'));
-    assert.equal(manifest.version, '2.3.0');
+    assert.equal(manifest.version, '2.5.0');
     assert.equal(typeof mastraContextParts, 'function');
     assert.deepEqual(await elicitation({ message: 'synthetic', requestedSchema: { type: 'object', properties: {} } }), { action: 'decline' });
   });

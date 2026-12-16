@@ -23,11 +23,11 @@ publish.workspace = true
 # one.  That scan reads manifest text, so do not spell those feature names in
 # a comment here.
 [dependencies]
-agent-client-protocol = { version = "=2.1.0", default-features = false }
-agent-client-protocol-http = { version = "=2.1.0", default-features = false }
-http = "1"
+agent-client-protocol = { version = "=5.9.0", default-features = false }
+agent-client-protocol-http = { version = "=5.9.0", default-features = false }
+http = "1.6.0"
 serde = { workspace = true }
-serde_json = "1.0"
+serde_json = "1.0.157"
 tunnel-http-forward = { path = "../tunnel-http-forward" }
 
 [dev-dependencies]

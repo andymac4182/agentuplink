@@ -290,7 +290,7 @@ mod platform {
         fn create(directory: &'a Directory) -> Result<Self> {
             for _ in 0..TEMP_ATTEMPTS {
                 let sequence = NEXT_TEMP
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     .map_err(|_| "authority temporary name counter exhausted")?;
                 let name = OsString::from(format!(
                     ".authority-state-{}-{sequence}.tmp",

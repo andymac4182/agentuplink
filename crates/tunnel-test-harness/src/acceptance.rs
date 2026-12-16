@@ -21,7 +21,7 @@ use std::{
 };
 use tokio::time::{sleep, timeout};
 use tunnel_catalog::{Catalog, DeviceSummary};
-use tunnel_client::{ConnectConfig, ConnectOptions, ConnectionHandle, TransportProfile};
+use tunnel_exit_node::{ConnectConfig, ConnectOptions, ConnectionHandle, TransportProfile};
 use tunnel_relay::RelayLimits;
 use uuid::Uuid;
 
@@ -257,7 +257,7 @@ async fn connect_all(
     clients: &mut Vec<ConnectionHandle>,
 ) -> Result<()> {
     for profile in profiles {
-        let mut handle = tunnel_client::connect(m1_options(profile.config.clone()))
+        let mut handle = tunnel_exit_node::connect(m1_options(profile.config.clone()))
             .await
             .map_err(|error| {
                 HarnessError::Process(format!("device connector failed to connect: {error}"))
@@ -948,7 +948,7 @@ async fn verify_proxy_drop_and_fresh_session(
         loop {
             if matches!(
                 &*readiness.borrow(),
-                tunnel_client::Readiness::Closed { .. }
+                tunnel_exit_node::Readiness::Closed { .. }
             ) {
                 return true;
             }
@@ -992,7 +992,7 @@ async fn verify_proxy_drop_and_fresh_session(
     // establish a fresh epoch after the proxy-induced pair failure.
     profiles[0].config.relay_url =
         format!("wss://localhost:{}/v1/tunnel/control", device_addr.port());
-    let mut fresh = tunnel_client::connect(m1_options(profiles[0].config.clone()))
+    let mut fresh = tunnel_exit_node::connect(m1_options(profiles[0].config.clone()))
         .await
         .map_err(|error| {
             HarnessError::Process(format!("fresh post-proxy connector failed: {error}"))
@@ -1067,7 +1067,7 @@ async fn verify_disconnect_and_fresh_session(
         sleep(Duration::from_millis(100)).await;
     }
 
-    let mut fresh = tunnel_client::connect(m1_options(profiles[index].config.clone()))
+    let mut fresh = tunnel_exit_node::connect(m1_options(profiles[index].config.clone()))
         .await
         .map_err(|error| {
             HarnessError::Process(format!("fresh connector failed to connect: {error}"))
@@ -1189,7 +1189,7 @@ async fn verify_cli_smoke(
     let mut fresh = None;
     let retry_started = Instant::now();
     while retry_started.elapsed() < Duration::from_secs(10) {
-        match tunnel_client::connect(m1_options(profile.config.clone())).await {
+        match tunnel_exit_node::connect(m1_options(profile.config.clone())).await {
             Ok(mut candidate) => match timeout(REQUEST_TIMEOUT, candidate.wait_ready()).await {
                 Ok(Ok(_)) => {
                     fresh = Some(candidate);
@@ -1234,7 +1234,7 @@ const CLI_SIGTERM_STOP_BOUND: Duration = Duration::from_secs(3);
 
 async fn stop_cli_with_sigterm(process: crate::ManagedProcess) -> Result<()> {
     let pid = process.id().ok_or_else(|| {
-        HarnessError::Process("tunnel-client exited before its SIGTERM stop".to_owned())
+        HarnessError::Process("tunnel-exit-node exited before its SIGTERM stop".to_owned())
     })?;
     let signalled = Instant::now();
     let kill = std::process::Command::new("/bin/kill")
@@ -1274,12 +1274,12 @@ async fn stop_cli_with_sigterm(process: crate::ManagedProcess) -> Result<()> {
         .map_err(|error| HarnessError::Process(format!("reaping CLI smoke process: {error}")))?;
     let Some(status) = status else {
         return Err(HarnessError::Timeout(format!(
-            "tunnel-client did not stop within {CLI_SIGTERM_STOP_BOUND:?} of SIGTERM; forced stop status {reaped}"
+            "tunnel-exit-node did not stop within {CLI_SIGTERM_STOP_BOUND:?} of SIGTERM; forced stop status {reaped}"
         )));
     };
     if !status.success() {
         return Err(HarnessError::Process(format!(
-            "tunnel-client SIGTERM stop exited {status}, not the orderly 0"
+            "tunnel-exit-node SIGTERM stop exited {status}, not the orderly 0"
         )));
     }
     let stopped = stdout
@@ -1292,7 +1292,7 @@ async fn stop_cli_with_sigterm(process: crate::ManagedProcess) -> Result<()> {
         });
     if !stopped {
         return Err(HarnessError::Process(
-            "tunnel-client SIGTERM stop printed no `stopped` event naming SIGTERM".to_owned(),
+            "tunnel-exit-node SIGTERM stop printed no `stopped` event naming SIGTERM".to_owned(),
         ));
     }
     eprintln!(
@@ -1316,7 +1316,7 @@ async fn drive_cli_process(
     while started.elapsed() < Duration::from_secs(20) {
         if let Some(status) = process.try_wait()? {
             return Err(HarnessError::Process(format!(
-                "tunnel-client connect exited before live readiness with {status}"
+                "tunnel-exit-node connect exited before live readiness with {status}"
             )));
         }
         if let Ok(response) = consumer_request(
@@ -1337,42 +1337,26 @@ async fn drive_cli_process(
         sleep(Duration::from_millis(200)).await;
     }
     Err(HarnessError::Timeout(
-        "tunnel-client connect did not become live within 20 seconds".to_owned(),
+        "tunnel-exit-node connect did not become live within 20 seconds".to_owned(),
     ))
 }
 
 fn client_binary_path() -> Result<std::path::PathBuf> {
-    if let Some(path) = std::env::var_os("TUNNEL_CLIENT_BIN") {
+    if let Some(path) = std::env::var_os("TUNNEL_EXIT_NODE_BIN") {
         let path = std::path::PathBuf::from(path);
         if path.is_file() {
             return Ok(path);
         }
         return Err(HarnessError::Process(format!(
-            "TUNNEL_CLIENT_BIN does not point to a file: {}",
+            "TUNNEL_EXIT_NODE_BIN does not point to a file: {}",
             path.display()
         )));
     }
-    let mut candidates = Vec::new();
-    if let Ok(current) = std::env::current_exe()
-        && let Some(parent) = current.parent()
-    {
-        candidates.push(parent.join("tunnel-client"));
-        candidates.push(parent.join("tunnel-client.exe"));
-        if let Some(target_dir) = parent.parent() {
-            candidates.push(target_dir.join("tunnel-client"));
-            candidates.push(target_dir.join("tunnel-client.exe"));
-        }
-    }
-    candidates.push(std::path::PathBuf::from("target/debug/tunnel-client"));
-    candidates.push(std::path::PathBuf::from("target/debug/tunnel-client.exe"));
-    candidates
-        .into_iter()
-        .find(|path| path.is_file())
-        .ok_or_else(|| {
-            HarnessError::Process(
-                "built tunnel-client binary is missing next to the test executable".to_owned(),
-            )
-        })
+    crate::process::built_binary_path("tunnel-exit-node").map_err(|error| {
+        HarnessError::Process(format!(
+            "built tunnel-exit-node binary is unavailable: {error}"
+        ))
+    })
 }
 
 async fn stop_clients(clients: &mut Vec<ConnectionHandle>) -> Result<()> {

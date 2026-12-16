@@ -66,6 +66,8 @@ pub const CREDENTIAL_QUERY_PARAMETERS: &[&str] = &[
     "client_secret",
     "auth",
     "authorization",
+    "x-authorization",
+    "x_authorization",
     "session_token",
     "x-amz-security-token",
     "x-amz-signature",
@@ -696,6 +698,11 @@ pub fn validate_headers(headers: &[HeaderField], policy: &HeaderPolicy) -> Resul
         let Some(occurrence) = policy.occurrence(&field.name) else {
             return Err(HeaderRule::NotAllowed);
         };
+        if field.name == crate::proxy::WORKLOAD_AUTHORIZATION
+            && !crate::proxy::valid_workload_authorization(&field.value)
+        {
+            return Err(HeaderRule::ValueCharacter);
+        }
         if occurrence == Occurrence::Singleton
             && headers[..index].iter().any(|seen| seen.name == field.name)
         {

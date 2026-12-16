@@ -10,17 +10,21 @@
 #
 # Everything is synthetic and local: a throwaway PKI and identity issuer made
 # with openssl, a TLS Redis in a new Docker container of its own (the relay
-# refuses a plaintext catalog), the shipped `tunnel-relay` and `tunnel-client`
+# refuses a plaintext catalog), the shipped `tunnel-relay` and `tunnel-exit-node`
 # binaries configured from the shipped examples, the repository's
 # deterministic MCP server (`tunnel-mcp-fixture`) as the device's MCP server,
 # and the pinned official Rust MCP SDK (rmcp 3.11.0, via
 # `tunnel-test-harness mcp-demo-client`) as the cloud-side client.  Traffic
 # goes client -> relay consumer listener (HTTPS + bearer token) -> device
-# WebSocket (mTLS) -> tunnel-client -> MCP server over stdio.  Nothing
+# WebSocket (mTLS) -> tunnel-exit-node -> MCP server over stdio.  Nothing
 # bypasses the relay.
 #
-# Requirements: cargo, openssl, python3, and either docker with the
-# redis:8.4.0-alpine image or a plaintext test Redis (DEMO_PLAIN_REDIS).
+# Requirements: cargo, OpenSSL >= 3.5 with ML-DSA-65 support, python3, and
+# either docker with the redis:8.4.0-alpine image or a plaintext test Redis
+# (DEMO_PLAIN_REDIS). Direct device mTLS uses ML-DSA-65. Consumer and Redis
+# fixtures remain separate classical RSA certificates for SDK, curl and Python
+# compatibility. The MCP fixture backend is local stdio and has no separate
+# backend TLS identity.
 set -eu
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -39,6 +43,15 @@ issuer="https://issuer.demo.agentuplink.test/"
 audience="agent-tunnel"
 
 say() { echo "demo-mcp: $*" >&2; }
+require_mldsa65() {
+  probe="$1/.mldsa-65-probe"
+  if ! openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=agent-uplink ML-DSA capability probe" \
+    -keyout "${probe}-key.pem" -out "${probe}.csr" >/dev/null 2>&1; then
+    say "OpenSSL >= 3.5 with ML-DSA-65 support is required for direct device mTLS (found: $(openssl version 2>/dev/null || echo unknown))"
+    exit 1
+  fi
+  rm -f "${probe}-key.pem" "${probe}.csr"
+}
 free_port() {
   python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
 }
@@ -88,8 +101,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # 1. Build the shipped binaries, the demo MCP server and the demo client.
-say "build tunnel-relay, tunnel-client, tunnel-mcp-fixture and tunnel-test-harness"
-(cd "$repo" && cargo build --locked -p tunnel-relay -p tunnel-client \
+say "build tunnel-relay, tunnel-exit-node, tunnel-mcp-fixture and tunnel-test-harness"
+(cd "$repo" && cargo build --locked -p tunnel-relay -p tunnel-exit-node \
   -p tunnel-mcp-fixture -p tunnel-test-harness --bins)
 bin=${CARGO_TARGET_DIR:-$repo/target}/debug
 mkdir -p "$work/device" "$work/redis"
@@ -98,22 +111,41 @@ chmod 700 "$work"
 # is under /var -> /private/var, so work from the physical path.
 work=$(cd "$work" && pwd -P)
 say "work directory $work (profile $profile)"
+require_mldsa65 "$work"
 
-# 2. A synthetic server PKI: one CA and one leaf for localhost/127.0.0.1,
-#    used by the relay's two listeners and by the demo Redis.
+# 2. A synthetic PKI. The direct device listener uses ML-DSA-65 server and
+#    device roots. Consumer HTTPS and Redis have separate classical RSA roots
+#    because the external SDK, curl and Python fixtures need them.
 cat > "$work/server-ext.cnf" <<'EOF'
 basicConstraints=CA:FALSE
 keyUsage=digitalSignature
 extendedKeyUsage=serverAuth
 subjectAltName=DNS:localhost,IP:127.0.0.1
 EOF
-openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Agent Uplink demo server CA" \
+openssl req -x509 -newkey ML-DSA-65 -nodes -days 2 -subj "/CN=Agent Uplink demo direct server CA" \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
   -keyout "$work/server-ca-key.pem" -out "$work/server-ca.pem" 2>/dev/null
-openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" \
+openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=localhost" \
   -keyout "$work/relay-key.pem" -out "$work/relay.csr" 2>/dev/null
 openssl x509 -req -in "$work/relay.csr" -CA "$work/server-ca.pem" -CAkey "$work/server-ca-key.pem" \
   -CAcreateserial -days 1 -extfile "$work/server-ext.cnf" -out "$work/relay-cert.pem" 2>/dev/null
 cat "$work/relay-cert.pem" "$work/server-ca.pem" > "$work/relay-cert-chain.pem"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Agent Uplink demo consumer CA" \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+  -keyout "$work/consumer-ca-key.pem" -out "$work/consumer-ca.pem" 2>/dev/null
+openssl req -new -newkey rsa:2048 -nodes -subj "/CN=localhost" \
+  -keyout "$work/consumer-key.pem" -out "$work/consumer.csr" 2>/dev/null
+openssl x509 -req -in "$work/consumer.csr" -CA "$work/consumer-ca.pem" -CAkey "$work/consumer-ca-key.pem" \
+  -CAcreateserial -days 1 -extfile "$work/server-ext.cnf" -out "$work/consumer-cert.pem" 2>/dev/null
+cat "$work/consumer-cert.pem" "$work/consumer-ca.pem" > "$work/consumer-cert-chain.pem"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Agent Uplink demo Redis CA" \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+  -keyout "$work/redis-ca-key.pem" -out "$work/redis-ca.pem" 2>/dev/null
+openssl req -new -newkey rsa:2048 -nodes -subj "/CN=localhost" \
+  -keyout "$work/redis-key.pem" -out "$work/redis.csr" 2>/dev/null
+openssl x509 -req -in "$work/redis.csr" -CA "$work/redis-ca.pem" -CAkey "$work/redis-ca-key.pem" \
+  -CAcreateserial -days 1 -extfile "$work/server-ext.cnf" -out "$work/redis-cert.pem" 2>/dev/null
+cat "$work/redis-cert.pem" "$work/redis-ca.pem" > "$work/redis-cert-chain.pem"
 
 # 3. A TLS Redis of the demo's own.  With DEMO_PLAIN_REDIS=host:port, a TLS
 #    front (the conformance suite's redis_tls_proxy.py) is put before that
@@ -121,8 +153,8 @@ cat "$work/relay-cert.pem" "$work/server-ca.pem" > "$work/relay-cert-chain.pem"
 #    namespace mcp-demo-<nonce>, are purged on exit.
 if [ -n "$plain_redis" ]; then
   say "TLS front for the plaintext test Redis at $plain_redis (namespace mcp-demo-$nonce)"
-  python3 "$repo/tests/mcp-sdk-conformance/redis_tls_proxy.py" serve "$work/relay-cert-chain.pem" \
-    "$work/relay-key.pem" "${plain_redis%:*}" "${plain_redis##*:}" "$work/redis-port" \
+  python3 "$repo/tests/mcp-sdk-conformance/redis_tls_proxy.py" serve "$work/redis-cert-chain.pem" \
+    "$work/redis-key.pem" "${plain_redis%:*}" "${plain_redis##*:}" "$work/redis-port" \
     >"$work/redis-proxy.log" 2>&1 &
   proxy_pid=$!
   attempt=0
@@ -134,9 +166,9 @@ if [ -n "$plain_redis" ]; then
   done
   redis_port=$(cat "$work/redis-port")
 else
-cp "$work/relay-cert.pem" "$work/redis/cert.pem"
-cp "$work/relay-key.pem" "$work/redis/key.pem"
-cp "$work/server-ca.pem" "$work/redis/ca.pem"
+cp "$work/redis-cert.pem" "$work/redis/cert.pem"
+cp "$work/redis-key.pem" "$work/redis/key.pem"
+cp "$work/redis-ca.pem" "$work/redis/ca.pem"
 chmod 644 "$work/redis/"*.pem  # synthetic key; the container's redis user must read it
 redis_port=$(free_port)
 say "start TLS Redis container $container on 127.0.0.1:$redis_port"
@@ -192,15 +224,16 @@ export = (f'[exports."{service}"]\ntype = "http-forward"\n\n'
 open(path, "w").write(text[:start] + export + text[end:])
 PY
 mkdir -p "$work/device/mcp-workspace"
-say "device key and CSR (tunnel-client credentials create)"
-"$bin/tunnel-client" credentials create --config "$work/device/client.toml" --csr-out device.csr >/dev/null
-openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Agent Uplink demo device CA" \
+say "device key and CSR (tunnel-exit-node credentials create)"
+"$bin/tunnel-exit-node" credentials create --config "$work/device/client.toml" --csr-out device.csr >/dev/null
+openssl req -x509 -newkey ML-DSA-65 -nodes -days 2 -subj "/CN=Agent Uplink demo device CA" \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
   -keyout "$work/device-ca-key.pem" -out "$work/device-ca.pem" 2>/dev/null
 printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=URI:urn:agent-tunnel:device:%s\n' \
   "$device_id" > "$work/device-ext.cnf"
 openssl x509 -req -in "$work/device/device.csr" -CA "$work/device-ca.pem" -CAkey "$work/device-ca-key.pem" \
   -CAcreateserial -days 1 -extfile "$work/device-ext.cnf" -out "$work/device/device-cert.pem" 2>/dev/null
-"$bin/tunnel-client" credentials import --config "$work/device/client.toml" \
+"$bin/tunnel-exit-node" credentials import --config "$work/device/client.toml" \
   --certificate device-cert.pem --server-ca "$work/server-ca.pem" >/dev/null
 
 # 7. The relay: the shipped relay example plus the MCP profile.
@@ -214,11 +247,11 @@ set_key "$work/relay.toml" redis_namespace "\"mcp-demo-$nonce\""
 set_key "$work/relay.toml" device_tls_cert_chain "\"$work/relay-cert-chain.pem\""
 set_key "$work/relay.toml" device_tls_private_key "\"$work/relay-key.pem\""
 set_key "$work/relay.toml" device_tls_client_ca "\"$work/device-ca.pem\""
-set_key "$work/relay.toml" consumer_tls_cert_chain "\"$work/relay-cert-chain.pem\""
-set_key "$work/relay.toml" consumer_tls_private_key "\"$work/relay-key.pem\""
+set_key "$work/relay.toml" consumer_tls_cert_chain "\"$work/consumer-cert-chain.pem\""
+set_key "$work/relay.toml" consumer_tls_private_key "\"$work/consumer-key.pem\""
 set_key "$work/relay.toml" deployment_incarnation "\"mcp-demo-$nonce\""
 {
-  printf 'redis_tls_root_ca_path = "%s"\n' "$work/server-ca.pem"
+  printf 'redis_tls_root_ca_path = "%s"\n' "$work/redis-ca.pem"
   cat "$work/relay.toml"
   printf '\n[http_forward]\nprofiles = ["%s"]\npublic_url = "https://localhost:%s"\n' "$profile" "$consumer_port"
 } > "$work/relay.toml.new"
@@ -244,8 +277,8 @@ until grep -q '^tunnel-relay listening' "$work/relay.log"; do
   if [ "$attempt" -ge 120 ] || ! kill -0 "$relay_pid" 2>/dev/null; then cat "$work/relay.log" >&2; exit 1; fi
   sleep 0.25
 done
-say "connect the device (tunnel-client connect)"
-RUST_LOG=${RUST_LOG:-warn} "$bin/tunnel-client" connect --config "$work/device/client.toml" >"$work/connect.log" 2>&1 &
+say "connect the device (tunnel-exit-node connect)"
+RUST_LOG=${RUST_LOG:-warn} "$bin/tunnel-exit-node" connect --config "$work/device/client.toml" >"$work/connect.log" 2>&1 &
 device_pid=$!
 attempt=0
 until grep -q '^Connected:' "$work/connect.log"; do
@@ -267,10 +300,10 @@ url="https://localhost:$consumer_port/v1/devices/$device_id/services/$service_id
 say "MCP endpoint: $url"
 say "run the MCP client (tunnel-test-harness mcp-demo-client, rmcp 3.11.0)"
 AGENTUPLINK_TOKEN=$(cat "$work/consumer-token") "$bin/tunnel-test-harness" mcp-demo-client \
-  --url "$url" --ca "$work/server-ca.pem" --profile "$client_profile"
+  --url "$url" --ca "$work/consumer-ca.pem" --profile "$client_profile"
 say "ok: the device's MCP server answered a real MCP client through the relay"
 if [ "${DEMO_KEEP:-0}" = 1 ]; then
   say "endpoint:     $url"
-  say "server CA:    $work/server-ca.pem"
+  say "consumer CA:  $work/consumer-ca.pem"
   say "bearer token: $work/consumer-token (valid one hour, scope http:invoke)"
 fi

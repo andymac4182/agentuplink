@@ -7,20 +7,20 @@
 #   M3SC_PLAIN_REDIS=127.0.0.1:63790 ...            # TLS-front an existing plaintext Redis
 #
 # Pinned in tests/mcp-sdk-conformance (never a runtime dependency):
-#   * the official MCP TypeScript SDK   @modelcontextprotocol/sdk 1.32.0 (npm lockfile)
+#   * the official MCP TypeScript SDK   @modelcontextprotocol/sdk 1.32.2 (npm lockfile)
 #   * the official MCP Python SDK       mcp 2.2.0 (uv/pip hash-locked requirements.txt)
-#   * the official MCP conformance suite @modelcontextprotocol/conformance 0.2.0-alpha.11
+#   * the official MCP conformance suite @modelcontextprotocol/conformance 0.1.16
 #   * the suite's reference "everything" server, fetched from
 #     modelcontextprotocol/conformance at REFERENCE_COMMIT and SHA-256 checked
 #
 # Three relays share one TLS Redis endpoint (`tunnel-relay serve` refuses a
 # plaintext catalog; see step 4), each in its own nonce-named namespace, each
-# with one device (`tunnel-client connect`) exporting one mcp-2025-11-25
+# with one device (`tunnel-exit-node connect`) exporting one mcp-2025-11-25
 # service:
 #   reference  the suite's reference server (Streamable HTTP backend on
 #              loopback): the TypeScript SDK's cases and the conformance
-#              suite.  It refuses the Python SDK's initialize (M3-47), which
-#              is checked as a known upstream incompatibility;
+#              suite.  The stable reference server accepts the Python SDK's
+#              initialize; the former M3-47 incompatibility is no longer run;
 #   sdkserver  ts-sdk-server.mjs, a plain server on the pinned TypeScript SDK
 #              with the reference server's names: initialize, tools,
 #              resources, prompts, progress and log notifications, for both
@@ -30,7 +30,7 @@
 #              server after dispatch, and the Python session's close after
 #              it must be clean (M3-48, fixed).
 # Every client goes client -> relay consumer listener (HTTPS + bearer token)
-# -> device WebSocket (mTLS) -> tunnel-client -> MCP server.  Nothing
+# -> device WebSocket (mTLS) -> tunnel-exit-node -> MCP server.  Nothing
 # bypasses the relay.  The conformance suite also runs directly against the
 # reference server, so a relay-only failure is attributable.
 #
@@ -40,18 +40,21 @@
 # (each of which must still fail, so a stale entry is red too).
 #
 # Requirements: cargo, node >= 24 with npm, uv (or python3 >= 3.10 with
-# venv/pip), openssl, curl, and either a plaintext test Redis
+# venv/pip), OpenSSL >= 3.5 with ML-DSA-65 support, curl, and either a plaintext test Redis
 # (M3SC_PLAIN_REDIS or TEST_REDIS_URL) or docker.  Network access to npm, PyPI and
-# raw.githubusercontent.com for the pinned, hash-checked installs.
+# raw.githubusercontent.com for the pinned, hash-checked installs. The MCP
+# backends are loopback HTTP or local stdio and have no separate TLS identity.
 set -eu
 
-REFERENCE_COMMIT=c321dd32035556e6769d3724a8ee97d87c3faaac   # conformance 0.2.0-alpha.11 gitHead
-REFERENCE_SHA256=488ddabf5573078dbc4c21d980701ba05033ad83316bdbde20005228151a5205
+REFERENCE_COMMIT=21a9a2febd7100d7c17ac1021ee7f2ed9f66a1e0   # conformance 0.1.16 gitHead
+REFERENCE_SHA256=1b81d249da3ac9261980fc76401585446325f5a77e393fd87646f1d8bbfea680
 REFERENCE_URL=https://raw.githubusercontent.com/modelcontextprotocol/conformance/$REFERENCE_COMMIT/examples/servers/typescript/everything-server.ts
 # The CI Redis image, by digest.
 REDIS_IMAGE=${M3SC_REDIS_IMAGE:-redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798}
-# Fewer scenarios than this means the suite did not really run.
-CONFORMANCE_SCENARIO_FLOOR=31
+# Fewer active scenarios than this means the suite did not really run. The
+# stable CLI lists two additional pending scenarios; the gate invokes the
+# active suite explicitly below.
+CONFORMANCE_SCENARIO_FLOOR=30
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 suite="$repo/tests/mcp-sdk-conformance"
@@ -68,6 +71,14 @@ start_epoch=$(date +%s)
 
 say() { echo "m3-sdk-conformance: $*" >&2; }
 fail() { say "FAIL: $*"; exit 1; }
+require_mldsa65() {
+  probe="$1/.mldsa-65-probe"
+  if ! openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=agent-uplink ML-DSA capability probe" \
+    -keyout "${probe}-key.pem" -out "${probe}.csr" >/dev/null 2>&1; then
+    fail "OpenSSL >= 3.5 with ML-DSA-65 support is required for direct device mTLS (found: $(openssl version 2>/dev/null || echo unknown))"
+  fi
+  rm -f "${probe}-key.pem" "${probe}.csr"
+}
 free_port() {
   python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
 }
@@ -125,12 +136,13 @@ chmod 700 "$work"
 # under /var -> /private/var), so work from the physical path.
 work=$(cd "$work" && pwd -P)
 log="$work/logs/m3-sdk-conformance.log"
+require_mldsa65 "$work"
 echo "nonce=$nonce head=$head" > "$log"
 say "nonce=$nonce head=$head work=$work"
 
 # 1. Binaries: the shipped relay and device, and the rmcp fixture server.
-say "build tunnel-relay, tunnel-client and tunnel-mcp-fixture"
-(cd "$repo" && cargo build --locked -p tunnel-relay -p tunnel-client -p tunnel-mcp-fixture --bins) \
+say "build tunnel-relay, tunnel-exit-node and tunnel-mcp-fixture"
+(cd "$repo" && cargo build --locked -p tunnel-relay -p tunnel-exit-node -p tunnel-mcp-fixture --bins) \
   >"$work/logs/build.log" 2>&1 || { tail -30 "$work/logs/build.log" >&2; fail "cargo build"; }
 bin=${CARGO_TARGET_DIR:-$repo/target}/debug
 
@@ -152,7 +164,7 @@ fi
 python_sdk=$("$venv/bin/python" -c 'import importlib.metadata as m; print(m.version("mcp"))')
 [ "$python_sdk" = 2.2.0 ] || fail "python mcp is $python_sdk, not the pinned 2.2.0"
 ts_sdk=$(node -p 'require(process.argv[1]).version' "$suite/node_modules/@modelcontextprotocol/sdk/package.json")
-[ "$ts_sdk" = 1.32.0 ] || fail "@modelcontextprotocol/sdk is $ts_sdk, not the pinned 1.32.0"
+[ "$ts_sdk" = 1.32.2 ] || fail "@modelcontextprotocol/sdk is $ts_sdk, not the pinned 1.32.2"
 say "fetch the reference server at $REFERENCE_COMMIT"
 mkdir -p "$suite/.reference"
 curl -sSfL "$REFERENCE_URL" -o "$suite/.reference/everything-server.ts.part" \
@@ -160,29 +172,51 @@ curl -sSfL "$REFERENCE_URL" -o "$suite/.reference/everything-server.ts.part" \
 got=$(openssl dgst -sha256 -r "$suite/.reference/everything-server.ts.part" | cut -d' ' -f1)
 [ "$got" = "$REFERENCE_SHA256" ] || fail "reference server sha256 $got != pinned $REFERENCE_SHA256"
 mv "$suite/.reference/everything-server.ts.part" "$suite/.reference/everything-server.ts"
-echo "sdk typescript=@modelcontextprotocol/sdk@$ts_sdk python=mcp@$python_sdk conformance=0.2.0-alpha.11 reference=$REFERENCE_COMMIT" >> "$log"
+echo "sdk typescript=@modelcontextprotocol/sdk@$ts_sdk python=mcp@$python_sdk conformance=0.1.16 reference=$REFERENCE_COMMIT" >> "$log"
 
-# 3. Synthetic PKI: one server CA (relay listeners and Redis), one device CA.
+# 3. Synthetic PKI: ML-DSA-65 roots and leaves for the direct device listener,
+#    plus separate classical RSA roots for consumer HTTPS and Redis. The SDK
+#    and Python clients never need to parse the direct ML-DSA certificate.
 cat > "$work/server-ext.cnf" <<'EOF'
 basicConstraints=CA:FALSE
 keyUsage=digitalSignature
 extendedKeyUsage=serverAuth
 subjectAltName=DNS:localhost,IP:127.0.0.1
+authorityKeyIdentifier=keyid,issuer
 EOF
 # Python >= 3.13 verifies strictly (VERIFY_X509_STRICT) and refuses a CA
 # without keyUsage, which a bare `openssl req -x509` omits (task row M3-48).
 ca_ext="-addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign"
 # shellcheck disable=SC2086
-openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=m3sc synthetic server CA" $ca_ext \
+openssl req -x509 -newkey ML-DSA-65 -nodes -days 2 -subj "/CN=m3sc synthetic direct server CA" \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+  -addext subjectKeyIdentifier=hash \
   -keyout "$work/server-ca-key.pem" -out "$work/server-ca.pem" 2>/dev/null
-openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" \
+openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=localhost" \
   -keyout "$work/relay-key.pem" -out "$work/relay.csr" 2>/dev/null
 openssl x509 -req -in "$work/relay.csr" -CA "$work/server-ca.pem" -CAkey "$work/server-ca-key.pem" \
   -CAcreateserial -days 1 -extfile "$work/server-ext.cnf" -out "$work/relay-cert.pem" 2>/dev/null
 cat "$work/relay-cert.pem" "$work/server-ca.pem" > "$work/relay-cert-chain.pem"
-# shellcheck disable=SC2086
-openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=m3sc synthetic device CA" $ca_ext \
+openssl req -x509 -newkey ML-DSA-65 -nodes -days 2 -subj "/CN=m3sc synthetic device CA" \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+  -addext subjectKeyIdentifier=hash \
   -keyout "$work/device-ca-key.pem" -out "$work/device-ca.pem" 2>/dev/null
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=m3sc synthetic consumer CA" $ca_ext \
+  -addext subjectKeyIdentifier=hash \
+  -keyout "$work/consumer-ca-key.pem" -out "$work/consumer-ca.pem" 2>/dev/null
+openssl req -new -newkey rsa:2048 -nodes -subj "/CN=localhost" \
+  -keyout "$work/consumer-key.pem" -out "$work/consumer.csr" 2>/dev/null
+openssl x509 -req -in "$work/consumer.csr" -CA "$work/consumer-ca.pem" -CAkey "$work/consumer-ca-key.pem" \
+  -CAcreateserial -days 1 -extfile "$work/server-ext.cnf" -out "$work/consumer-cert.pem" 2>/dev/null
+cat "$work/consumer-cert.pem" "$work/consumer-ca.pem" > "$work/consumer-cert-chain.pem"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=m3sc synthetic Redis CA" $ca_ext \
+  -addext subjectKeyIdentifier=hash \
+  -keyout "$work/redis-ca-key.pem" -out "$work/redis-ca.pem" 2>/dev/null
+openssl req -new -newkey rsa:2048 -nodes -subj "/CN=localhost" \
+  -keyout "$work/redis-key.pem" -out "$work/redis.csr" 2>/dev/null
+openssl x509 -req -in "$work/redis.csr" -CA "$work/redis-ca.pem" -CAkey "$work/redis-ca-key.pem" \
+  -CAcreateserial -days 1 -extfile "$work/server-ext.cnf" -out "$work/redis-cert.pem" 2>/dev/null
+cat "$work/redis-cert.pem" "$work/redis-ca.pem" > "$work/redis-cert-chain.pem"
 
 # 4. A TLS Redis endpoint.  With M3SC_PLAIN_REDIS=host:port, or CI's
 #    TEST_REDIS_URL=redis://host:port/, a TLS front (redis_tls_proxy.py) is put
@@ -197,7 +231,7 @@ if [ -n "$plain_redis" ]; then
   plain_host=${plain_redis%:*}
   plain_port=${plain_redis##*:}
   say "TLS front for the plaintext test Redis at $plain_host:$plain_port (keys namespaced by $nonce)"
-  python3 "$suite/redis_tls_proxy.py" serve "$work/relay-cert-chain.pem" "$work/relay-key.pem" \
+  python3 "$suite/redis_tls_proxy.py" serve "$work/redis-cert-chain.pem" "$work/redis-key.pem" \
     "$plain_host" "$plain_port" "$work/redis-port" >"$work/logs/redis-proxy.log" 2>&1 &
   proxy_pid=$!
   pids="$pids $proxy_pid"
@@ -211,9 +245,9 @@ if [ -n "$plain_redis" ]; then
 else
   container="m3-sdk-conformance-$nonce"
   mkdir -p "$work/redis"
-  cp "$work/relay-cert.pem" "$work/redis/cert.pem"
-  cp "$work/relay-key.pem" "$work/redis/key.pem"
-  cp "$work/server-ca.pem" "$work/redis/ca.pem"
+  cp "$work/redis-cert.pem" "$work/redis/cert.pem"
+  cp "$work/redis-key.pem" "$work/redis/key.pem"
+  cp "$work/redis-ca.pem" "$work/redis/ca.pem"
   chmod 644 "$work/redis/"*.pem   # synthetic; the container's redis user must read it
   chmod 755 "$work/redis"
   redis_port=$(free_port)
@@ -293,13 +327,13 @@ export = (f'[exports."{service}"]\ntype = "http-forward"\n\n'
           f'[exports."{service}".mcp.backend]\n{backend}')
 open(path, "w").write(text[:start] + export + text[end:])
 PY
-  "$bin/tunnel-client" credentials create --config "$dir/device/client.toml" --csr-out device.csr \
+  "$bin/tunnel-exit-node" credentials create --config "$dir/device/client.toml" --csr-out device.csr \
     >"$work/logs/$name-credentials.log" 2>&1 || { cat "$work/logs/$name-credentials.log" >&2; fail "$name credentials create"; }
   printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=URI:urn:agent-tunnel:device:%s\n' \
     "$device_id" > "$dir/device-ext.cnf"
   openssl x509 -req -in "$dir/device/device.csr" -CA "$work/device-ca.pem" -CAkey "$work/device-ca-key.pem" \
     -CAcreateserial -days 1 -extfile "$dir/device-ext.cnf" -out "$dir/device/device-cert.pem" 2>/dev/null
-  "$bin/tunnel-client" credentials import --config "$dir/device/client.toml" \
+  "$bin/tunnel-exit-node" credentials import --config "$dir/device/client.toml" \
     --certificate device-cert.pem --server-ca "$work/server-ca.pem" >>"$work/logs/$name-credentials.log" 2>&1 \
     || { cat "$work/logs/$name-credentials.log" >&2; fail "$name credentials import"; }
 
@@ -313,12 +347,12 @@ PY
   set_key "$dir/relay.toml" device_tls_cert_chain "\"$work/relay-cert-chain.pem\""
   set_key "$dir/relay.toml" device_tls_private_key "\"$work/relay-key.pem\""
   set_key "$dir/relay.toml" device_tls_client_ca "\"$work/device-ca.pem\""
-  set_key "$dir/relay.toml" consumer_tls_cert_chain "\"$work/relay-cert-chain.pem\""
-  set_key "$dir/relay.toml" consumer_tls_private_key "\"$work/relay-key.pem\""
+  set_key "$dir/relay.toml" consumer_tls_cert_chain "\"$work/consumer-cert-chain.pem\""
+  set_key "$dir/relay.toml" consumer_tls_private_key "\"$work/consumer-key.pem\""
   set_key "$dir/relay.toml" node_id "\"m3sc-$name\""
   set_key "$dir/relay.toml" deployment_incarnation "\"$nonce-$name\""
   {
-    printf 'redis_tls_root_ca_path = "%s"\n' "$work/server-ca.pem"
+    printf 'redis_tls_root_ca_path = "%s"\n' "$work/redis-ca.pem"
     cat "$dir/relay.toml"
     printf '\n[http_forward]\nprofiles = ["%s"]\n' "$profile"
   } > "$dir/relay.toml.new"
@@ -337,7 +371,7 @@ PY
   relay_pid=$!
   pids="$pids $relay_pid"
   wait_for_line "$work/logs/$name-relay.log" '^tunnel-relay listening' "$relay_pid" "the $name relay"
-  RUST_LOG=${RUST_LOG:-warn} "$bin/tunnel-client" connect --config "$dir/device/client.toml" >"$work/logs/$name-connect.log" 2>&1 &
+  RUST_LOG=${RUST_LOG:-warn} "$bin/tunnel-exit-node" connect --config "$dir/device/client.toml" >"$work/logs/$name-connect.log" 2>&1 &
   device_pid=$!
   pids="$pids $device_pid"
   wait_for_line "$work/logs/$name-connect.log" '^Connected:' "$device_pid" "the $name device"
@@ -363,7 +397,8 @@ if [ "${M3SC_HOLD:-0}" = 1 ]; then
     echo "SDKSERVER_URL=$sdkserver_url"
     echo "FIXTURE_URL=$fixture_url"
     echo "FIXTURE_WORKSPACE=$fixture_workspace"
-    echo "SERVER_CA=$work/server-ca.pem"
+    echo "CONSUMER_CA=$work/consumer-ca.pem"
+    echo "DEVICE_SERVER_CA=$work/server-ca.pem"
     echo "TOKEN_FILE=$work/consumer-token"
     echo "PYTHON=$venv/bin/python"
   } > "$work/stack.env"
@@ -384,26 +419,24 @@ run_case_set() { # label command...
   fi
 }
 say "TypeScript SDK $ts_sdk through the relay"
-run_case_set ts-reference env AGENTUPLINK_TOKEN="$token" NODE_EXTRA_CA_CERTS="$work/server-ca.pem" \
+run_case_set ts-reference env AGENTUPLINK_TOKEN="$token" NODE_EXTRA_CA_CERTS="$work/consumer-ca.pem" \
   node "$suite/ts-client.ts" reference "$reference_url"
-run_case_set ts-sdkserver env AGENTUPLINK_TOKEN="$token" NODE_EXTRA_CA_CERTS="$work/server-ca.pem" \
+run_case_set ts-sdkserver env AGENTUPLINK_TOKEN="$token" NODE_EXTRA_CA_CERTS="$work/consumer-ca.pem" \
   node "$suite/ts-client.ts" reference "$sdkserver_url"
-run_case_set ts-fixture env AGENTUPLINK_TOKEN="$token" NODE_EXTRA_CA_CERTS="$work/server-ca.pem" \
+run_case_set ts-fixture env AGENTUPLINK_TOKEN="$token" NODE_EXTRA_CA_CERTS="$work/consumer-ca.pem" \
   node "$suite/ts-client.ts" fixture "$fixture_url" "$fixture_workspace"
 say "Python SDK $python_sdk through the relay"
 for mode in legacy auto; do
-  run_case_set "py-$mode-sdkserver" env AGENTUPLINK_TOKEN="$token" AGENTUPLINK_CA="$work/server-ca.pem" \
+  run_case_set "py-$mode-sdkserver" env AGENTUPLINK_TOKEN="$token" AGENTUPLINK_CA="$work/consumer-ca.pem" \
     "$venv/bin/python" "$suite/python/py_client.py" reference "$mode" "$sdkserver_url"
-  run_case_set "py-$mode-known-m3-47" env AGENTUPLINK_TOKEN="$token" AGENTUPLINK_CA="$work/server-ca.pem" \
-    "$venv/bin/python" "$suite/python/py_client.py" known-m3-47 "$mode" "$reference_url"
-  run_case_set "py-$mode-fixture" env AGENTUPLINK_TOKEN="$token" AGENTUPLINK_CA="$work/server-ca.pem" \
+  run_case_set "py-$mode-fixture" env AGENTUPLINK_TOKEN="$token" AGENTUPLINK_CA="$work/consumer-ca.pem" \
     "$venv/bin/python" "$suite/python/py_client.py" fixture "$mode" "$fixture_url" "$fixture_workspace"
 done
 # The relay's own DNS-rebinding answer: any request carrying Origin (which a
 # browser always sends) is refused before admission, naming the header.  This
 # stands in for the conformance suite's dns-rebinding-protection scenario,
 # which cannot run through the relay (task row M3-49).
-origin_reply=$(curl -sS --cacert "$work/server-ca.pem" -o - -w ' status=%{http_code}' \
+origin_reply=$(curl -sS --cacert "$work/consumer-ca.pem" -o - -w ' status=%{http_code}' \
   -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' -H 'Origin: http://evil.example.com' \
   --data '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$reference_url" 2>&1 || true)
@@ -419,14 +452,23 @@ cat "$results" >> "$log"
 # 9. The conformance suite: directly against the reference server, then
 #    through the relay (the preload adds the bearer token for the relay origin).
 conformance="$suite/node_modules/@modelcontextprotocol/conformance/dist/index.js"
-say "conformance suite 0.2.0-alpha.11 (--spec-version 2025-11-25), direct"
-(cd "$work" && node "$conformance" server --url "http://127.0.0.1:$ref_port/mcp" --spec-version 2025-11-25 \
+say "conformance suite 0.1.16 (--spec-version 2025-11-25), direct"
+(cd "$work" && node "$conformance" server --suite active --url "http://127.0.0.1:$ref_port/mcp" --spec-version 2025-11-25 \
   -o "$work/conformance-direct") >"$work/logs/conformance-direct.log" 2>&1 || true
 say "conformance suite through the relay"
 (cd "$work" && AGENTUPLINK_RELAY_ORIGIN="$reference_origin" AGENTUPLINK_TOKEN="$token" \
-  NODE_EXTRA_CA_CERTS="$work/server-ca.pem" NODE_OPTIONS="--import $suite/preload.mjs" \
-  node "$conformance" server --url "$reference_url" --spec-version 2025-11-25 \
+  NODE_EXTRA_CA_CERTS="$work/consumer-ca.pem" NODE_OPTIONS="--import $suite/preload.mjs" \
+  AGENTUPLINK_SEP1699=stock node "$conformance" server --suite active --url "$reference_url" --spec-version 2025-11-25 \
   -o "$work/conformance-relay") >"$work/logs/conformance-relay.log" 2>&1 || true
+
+# M3-54. Keep the stock run intact. Exercise concurrent streams again with
+# exactly the negotiated version, requiring all three requests to succeed.
+say "SEP-1699 through the relay with the negotiated 2025-11-25 header"
+(cd "$work" && AGENTUPLINK_RELAY_ORIGIN="$reference_origin" AGENTUPLINK_TOKEN="$token" \
+  NODE_EXTRA_CA_CERTS="$work/consumer-ca.pem" NODE_OPTIONS="--import $suite/preload.mjs" \
+  AGENTUPLINK_SEP1699=profile node "$conformance" server --scenario server-sse-multiple-streams \
+  --url "$reference_url" --spec-version 2025-11-25 -o "$work/conformance-profile") \
+  >"$work/logs/conformance-profile.log" 2>&1 || failed=1
 
 python3 - "$work/conformance-direct" "$work/conformance-relay" "$suite/relay-expected-failures.txt" \
   "$CONFORMANCE_SCENARIO_FLOOR" >>"$log" 2>"$work/logs/conformance-verdict.txt" <<'PY' || failed=1
@@ -469,6 +511,21 @@ for scenario in sorted(set(direct) | set(relay)):
     ok_r = sum(1 for _, s in r or [] if s == "SUCCESS")
     print(f"conformance scenario={scenario} direct={dn}({ok_d}/{len(d or [])}) "
           f"relay={rn}({ok_r}/{len(r or [])}){' failed_checks=' + ','.join(failing) if failing else ''}{tag}")
+# A timeout, any other refusal or a stale suite must fail this gate.
+work = os.path.dirname(relay_dir)
+target = "server-sse-multiple-streams"
+check_id = "server-accepts-multiple-post-streams"
+profile = load(os.path.join(work, "conformance-profile"))
+if [(i, s) for i, s in relay.get(target, []) if s not in ("SUCCESS", "INFO", "WARNING")] != [(check_id, "FAILURE")]:
+    bad.append("SEP-1699: unexpected stock failure")
+if set(profile) != {target} or not passed(profile[target]) or (check_id, "SUCCESS") not in profile[target]:
+    bad.append("SEP-1699: failed with the negotiated 2025-11-25 version")
+for label, outcome in (("relay", "unsupported-version"), ("profile", "accepted")):
+    with open(os.path.join(work, "logs", f"conformance-{label}.log")) as report:
+        observed = sorted(line.strip() for line in report if line.startswith("sep1699 "))
+    if observed != [f"sep1699 {outcome} id={i}" for i in (1000, 1001, 1002)]:
+        bad.append(f"SEP-1699: expected three {outcome} responses ({label})")
+    print(f"conformance SEP-1699 {label} {outcome}={len(observed)}/3")
 for scenario in expected:
     if scenario not in relay:
         bad.append(f"{scenario}: listed as an expected relay failure but did not run")
@@ -497,4 +554,4 @@ if [ -n "${M3SC_LOG_COPY:-}" ]; then cp "$log" "$M3SC_LOG_COPY"; fi
 [ "$sdk_known" -eq 0 ] || { say "$sdk_known known results; none may be excused (M3-48 is fixed)"; failed=1; }
 [ "$sdk_pass" -ge 70 ] || { say "only $sdk_pass SDK cases passed; expected at least 70"; failed=1; }
 [ "$failed" = 0 ] || fail "see $work/logs"
-say "ok: the pinned TypeScript and Python MCP SDKs and the conformance suite work through the relay"
+say "ok: SDK cases passed and conformance matched the recorded scope including SEP-1699"

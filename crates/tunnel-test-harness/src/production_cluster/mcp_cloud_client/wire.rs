@@ -251,7 +251,7 @@ impl Sidecar {
             .add(CertificateDer::from(ca_der.to_vec()))
             .map_err(|error| HarnessError::Http(format!("sidecar CA: {error}")))?;
         let config = rustls::ClientConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
+            rustls::crypto::aws_lc_rs::default_provider().into(),
         )
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| HarnessError::Http(format!("sidecar TLS: {error}")))?
@@ -365,7 +365,8 @@ pub struct WireCounts {
     pub unexplained_refusal: Option<String>,
     /// Standalone GETs refused with 503 and sent again.
     pub standalone_retries: u64,
-    /// POSTs answered 404 for an attached legacy session.
+    /// POSTs or attached-session GETs answered as expired for a legacy
+    /// session.
     pub session_expired: u64,
     /// POST responses carrying `Mcp-Session-Id`.
     pub session_headers: u64,
@@ -432,7 +433,8 @@ enum WireEvent {
     Post { key: String },
     /// A POST response carrying `Mcp-Session-Id`.
     SessionHeader,
-    /// A POST answered 404 for an attached legacy session.
+    /// A POST or attached-session GET answered as expired for a legacy
+    /// session.
     SessionExpired,
     /// A POST that failed at the transport, with its truncated summary.
     PostFailure { summary: String },
@@ -509,6 +511,18 @@ fn call_key(value: &serde_json::Value) -> Option<String> {
         Some(format!("tools/call:{tool}"))
     } else {
         Some(method.to_owned())
+    }
+}
+
+fn record_session_expired<E>(ledger: &WireLedger, error: &StreamableHttpError<E>) -> bool
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    if matches!(error, StreamableHttpError::SessionExpired) {
+        ledger.record(WireEvent::SessionExpired);
+        true
+    } else {
+        false
     }
 }
 
@@ -863,11 +877,10 @@ impl CountingHttpClient {
                 ))
             }
             Ok(other) => Ok(other),
-            Err(StreamableHttpError::SessionExpired) => {
-                self.ledger.record(WireEvent::SessionExpired);
-                Err(StreamableHttpError::SessionExpired)
-            }
             Err(error) => {
+                if record_session_expired(&self.ledger, &error) {
+                    return Err(error);
+                }
                 let summary = error.to_string().chars().take(200).collect::<String>();
                 self.ledger.record(WireEvent::PostFailure { summary });
                 Err(error)
@@ -1038,6 +1051,12 @@ impl StreamableHttpClient for CountingHttpClient {
                 if standalone {
                     self.ledger.record(WireEvent::StandaloneRefused);
                 }
+                // The legacy client can learn that its session expired from
+                // the standalone GET before it ever posts again.  Count that
+                // typed response just like the POST 404 path so recovery
+                // evidence describes the wire event that caused
+                // re-initialization.
+                record_session_expired(&self.ledger, &error);
                 Err(error)
             }
         }
@@ -1145,23 +1164,12 @@ pub(crate) fn fixture_binary_path() -> Result<PathBuf> {
             "TUNNEL_MCP_FIXTURE_BIN does not point to a file".into(),
         ));
     }
-    let mut candidates = Vec::new();
-    if let Ok(current) = std::env::current_exe()
-        && let Some(parent) = current.parent()
-    {
-        candidates.push(parent.join("tunnel-mcp-fixture"));
-        if let Some(target_dir) = parent.parent() {
-            candidates.push(target_dir.join("tunnel-mcp-fixture"));
-        }
-    }
-    candidates
-        .into_iter()
-        .find(|path| path.is_file())
-        .and_then(|path| path.canonicalize().ok())
-        .ok_or_else(|| {
-            HarnessError::Process(
-                "built tunnel-mcp-fixture binary is missing next to the harness executable; run `cargo build --locked -p tunnel-mcp-fixture`".into(),
-            )
+    crate::process::built_binary_path("tunnel-mcp-fixture")
+        .and_then(|path| path.canonicalize().map_err(HarnessError::Io))
+        .map_err(|error| {
+            HarnessError::Process(format!(
+                "built tunnel-mcp-fixture binary is unavailable; run `cargo build --locked -p tunnel-mcp-fixture`: {error}"
+            ))
         })
 }
 
@@ -1471,6 +1479,20 @@ mod tests {
         // Still inside the coincidence window after the freeze ends.
         watch.record("active", 4);
         assert!(watch.coincides());
+    }
+
+    #[test]
+    fn session_expiry_is_counted_for_post_or_get_errors() {
+        let ledger = WireLedger::default();
+        let error = StreamableHttpError::<std::io::Error>::SessionExpired;
+        assert!(record_session_expired(&ledger, &error));
+        assert_eq!(ledger.counts().session_expired, 1);
+
+        let other = StreamableHttpError::<std::io::Error>::UnexpectedServerResponse(
+            std::borrow::Cow::Borrowed("404"),
+        );
+        assert!(!record_session_expired(&ledger, &other));
+        assert_eq!(ledger.counts().session_expired, 1);
     }
 
     #[test]

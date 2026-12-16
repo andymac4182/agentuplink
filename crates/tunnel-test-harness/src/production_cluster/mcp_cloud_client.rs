@@ -2,8 +2,8 @@
 //! consumer with a bearer token, drives both pinned MCP profiles against
 //! both device export kinds through non-owner ingress (relay-c), the peer
 //! HTTP/3 hop, the owner actor (relay-a), the rotating device data
-//! WebSocket and `tunnel-client`, which serves the exports from its own
-//! `[exports.<id>.mcp]` configuration exactly as `tunnel-client connect`
+//! WebSocket and `tunnel-exit-node`, which serves the exports from its own
+//! `[exports.<id>.mcp]` configuration exactly as `tunnel-exit-node connect`
 //! does.  The relays serve the profiles from `[http_forward] profiles`, and
 //! each catalog service selects its profile with `http_forward_profile`.
 //!
@@ -53,9 +53,9 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use rmcp::transport::{StreamableHttpClientTransport, UnixSocketHttpClient};
 use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
 use tokio::time::{sleep, timeout};
-use tunnel_client::ConnectOptions;
-use tunnel_client::http_forward::{DeviceHttpDiagnostics, HttpHandlers, McpExportDiagnostics};
 use tunnel_core::RotationConfig;
+use tunnel_exit_node::ConnectOptions;
+use tunnel_exit_node::http_forward::{DeviceHttpDiagnostics, HttpHandlers, McpExportDiagnostics};
 use tunnel_mcp_export::ExportDiagnostics;
 use tunnel_relay::http_forward_diagnostics::HttpRotationObservation;
 use tunnel_relay::{RelaySessionSnapshot, RelaySnapshot};
@@ -879,9 +879,9 @@ type Client = RunningService<RoleClient, GateClient>;
 struct Gate<'a> {
     cluster: &'a mut ProductionCluster,
     /// The device runtime configuration each device session connects with.
-    config: tunnel_client::ConnectConfig,
+    config: tunnel_exit_node::ConnectConfig,
     tenant_id: uuid::Uuid,
-    client: Option<tunnel_client::ConnectionHandle>,
+    client: Option<tunnel_exit_node::ConnectionHandle>,
     device_diagnostics: DeviceHttpDiagnostics,
     mcp_diagnostics: McpExportDiagnostics,
     sidecar: Sidecar,
@@ -917,8 +917,8 @@ impl Gate<'_> {
             .ok_or_else(|| HarnessError::Process("owner session is missing".into()))
     }
 
-    /// Start a fresh `tunnel-client` session with the MCP exports registered
-    /// exactly as `tunnel-client connect` registers them, wait for it to be
+    /// Start a fresh `tunnel-exit-node` session with the MCP exports registered
+    /// exactly as `tunnel-exit-node connect` registers them, wait for it to be
     /// ready and for its owner claim, and return the owner node.
     async fn connect_device(&mut self) -> Result<String> {
         let handlers = HttpHandlers::new()
@@ -928,7 +928,7 @@ impl Gate<'_> {
         self.mcp_diagnostics = handlers.mcp_diagnostics_source();
         let client = timeout(
             STARTUP_TIMEOUT,
-            tunnel_client::connect_with_http_handlers(
+            tunnel_exit_node::connect_with_http_handlers(
                 ConnectOptions::new(self.config.clone()),
                 handlers,
             ),
@@ -2035,7 +2035,7 @@ impl Gate<'_> {
 
 /// The device runtime configuration: the harness device profile's file plus
 /// one `[exports.<service>.mcp]` table per seeded MCP service, parsed and
-/// validated by `tunnel-client` exactly as `tunnel-client connect` loads it.
+/// validated by `tunnel-exit-node` exactly as `tunnel-exit-node connect` loads it.
 fn device_config_text(
     base: &str,
     combos: &[Combo],
@@ -2225,7 +2225,7 @@ async fn run(
     )?;
     let base = std::fs::read_to_string(&device_profile.config_path).map_err(HarnessError::Io)?;
     let text = device_config_text(&base, &combos, &fixture, &backends)?;
-    let mut config = tunnel_client::ConnectConfig::parse(&text)
+    let mut config = tunnel_exit_node::ConnectConfig::parse(&text)
         .map_err(|error| HarnessError::InvalidInput(format!("device config: {error}")))?;
     config.rotation = MCP_GATE_ROTATION;
     config

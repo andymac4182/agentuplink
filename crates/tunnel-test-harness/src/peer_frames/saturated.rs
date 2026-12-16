@@ -37,7 +37,7 @@
 //! # Why this is a separate gate rather than an extension of
 //! `verify-m7-queue-saturation`
 //!
-//! That gate's saturated carrier is an actual `tunnel-client` process's mTLS
+//! That gate's saturated carrier is an actual `tunnel-exit-node` process's mTLS
 //! data socket, blackholed by pausing one direction of a TCP proxy in front of
 //! the owner's device listener.  The fixture does not terminate that TLS
 //! session, so it cannot place a reordered, duplicated or post-FIN frame on

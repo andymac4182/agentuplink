@@ -26,8 +26,8 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::SharedCatalog;
-use tunnel_client::{ConnectOptions, LocalExport, LocalExportKind, TransportProfile};
 use tunnel_core::RotationConfig;
+use tunnel_exit_node::{ConnectOptions, LocalExport, LocalExportKind, TransportProfile};
 use tunnel_relay::{CloudFrontOptions, ListenerSocketOptions, Relay, RelayOptions, RunningRelay};
 use tunnel_transport::SpkiSha256;
 use uuid::Uuid;
@@ -51,7 +51,7 @@ type ConsumerSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 ///
 /// The gate uses only loopback listeners, synthetic Redis authority, fixture
 /// certificates and bounded echo records.  It deliberately exercises a real
-/// `tunnel-client` control/data pair, including one accelerated M2 data
+/// `tunnel-exit-node` control/data pair, including one accelerated M2 data
 /// rotation, rather than calling a relay handler directly.
 pub async fn verify() -> Result<()> {
     let rotation = RotationConfig {
@@ -247,7 +247,7 @@ async fn run_connected_flow(
     let cancellation = CancellationToken::new();
     let mut handle = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect(ConnectOptions {
+        tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: cancellation.clone(),
             profile: TransportProfile::M2,
@@ -699,7 +699,7 @@ fn optional_viewer_server_config(
         .ok_or_else(|| HarnessError::Pki("CloudFront viewer private key was missing".to_owned()))?;
     let roots = tunnel_transport::require_root_certificates(viewer_ca_pem)
         .map_err(|error| HarnessError::Pki(format!("CloudFront viewer CA: {error}")))?;
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
         Arc::new(provider),
@@ -708,7 +708,7 @@ fn optional_viewer_server_config(
     .build()
     .map_err(|error| HarnessError::Pki(format!("CloudFront viewer verifier: {error}")))?;
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|error| HarnessError::Pki(format!("CloudFront viewer TLS versions: {error}")))?
@@ -1161,7 +1161,7 @@ async fn probe_rejected(
 }
 
 struct ClientProfile {
-    config: tunnel_client::ConnectConfig,
+    config: tunnel_exit_node::ConnectConfig,
     _directory: TempDir,
 }
 
@@ -1204,10 +1204,10 @@ fn write_client_profile(
             proxy: None,
         },
     );
-    let config = tunnel_client::ConnectConfig {
+    let config = tunnel_exit_node::ConnectConfig {
         device_id: device_id.to_string(),
         relay_url: format!("wss://localhost:{}/v1/tunnel/control", proxy_addr.port()),
-        credentials: tunnel_client::CredentialConfig {
+        credentials: tunnel_exit_node::CredentialConfig {
             client_certificate: certificate_path.clone(),
             client_key: key_path.clone(),
             server_ca: server_ca_path.clone(),
@@ -1215,7 +1215,7 @@ fn write_client_profile(
             pinned: None,
         },
         exports,
-        limits: tunnel_client::LimitsConfig::default(),
+        limits: tunnel_exit_node::LimitsConfig::default(),
         rotation,
         reconnect: Default::default(),
         supervisor: Default::default(),
@@ -1381,7 +1381,7 @@ fn consumer_tls(server_ca_der: &[u8]) -> Result<Arc<ClientConfig>> {
         .add(CertificateDer::from(server_ca_der.to_vec()))
         .map_err(|error| HarnessError::Pki(format!("CloudFront consumer CA: {error}")))?;
     let config =
-        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|error| HarnessError::Pki(format!("CloudFront consumer TLS: {error}")))?
             .with_root_certificates(roots)

@@ -3,19 +3,20 @@
 //! the tunnel.
 //!
 //! Every step that an operator or a device owner performs is a `tunnel-relay`
-//! or `tunnel-client` process: device key and CSR (`credentials create`),
+//! or `tunnel-exit-node` process: device key and CSR (`credentials create`),
 //! certificate import (`credentials import`), a records dry run, first
 //! incarnation activation, catalog provisioning, `serve` and `connect`.  No
 //! harness or catalog library call writes Redis.  What stands in for the
 //! outside world is stated, not hidden:
 //!
-//! * **the device certificate issuer** is `openssl x509 -req`, exactly as
-//!   docs/operator.md rehearses it;
+//! * **the device certificate issuer** is an AWS-LC ML-DSA-65 rcgen fixture,
+//!   matching the shipped credential CSR;
 //! * **the relay's server certificates and the Redis TLS endpoint** come from
 //!   a synthetic CA built here, and Redis TLS is a local forwarder in front of
 //!   the plaintext `TEST_REDIS_URL` because `serve` accepts only `rediss://`;
 //! * **the identity issuer** is an RSA key from `openssl genpkey` whose public
-//!   half is the relay's JWKS; this test signs the consumer's access token;
+//!   half is the relay's JWKS; this deliberately retains the classical RS256
+//!   OIDC compatibility path while signing the consumer's access token;
 //! * **the consumer** is an HTTPS request made from this test;
 //! * **the M6-C57 backends** are the repository's synthetic MCP server and
 //!   ACP agent (`TUNNEL_MCP_FIXTURE_BIN`, `TUNNEL_ACP_FIXTURE_BIN`) and a
@@ -23,7 +24,7 @@
 //!
 //! The gate is ignored by the ordinary workspace run because it needs a
 //! disposable Redis (`TEST_REDIS_URL`) and a freshly built client
-//! (`TUNNEL_CLIENT_BIN`); `scripts/m6-provisioning-verify.sh` builds both
+//! (`TUNNEL_EXIT_NODE_BIN`); `scripts/m6-provisioning-verify.sh` builds both
 //! binaries and runs it.  Each step names itself on failure, and the run
 //! prints `m6c21-e2e ok nonce=...` only after the echo returned the device's
 //! canary and the bytes sent, so a filtered or skipped run cannot be read as a
@@ -49,6 +50,10 @@ use rcgen::{
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use uuid::Uuid;
+
+#[path = "common/m6_device_certificate.rs"]
+mod m6_device_certificate;
+use m6_device_certificate::{issue_mldsa_device_certificate, write_mldsa_device_ca};
 
 const ISSUER: &str = "https://issuer.m6c21.invalid/";
 const AUDIENCE: &str = "agent-tunnel";
@@ -138,7 +143,7 @@ struct ServerPki {
 }
 
 fn server_pki() -> ServerPki {
-    let ca_key = KeyPair::generate().expect("server CA key");
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("server CA key");
     let mut ca_params = CertificateParams::default();
     ca_params
         .distinguished_name
@@ -146,7 +151,7 @@ fn server_pki() -> ServerPki {
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let ca = ca_params.self_signed(&ca_key).expect("server CA");
-    let leaf_key = KeyPair::generate().expect("server leaf key");
+    let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("server leaf key");
     let mut leaf_params =
         CertificateParams::new(vec!["localhost".to_owned()]).expect("server leaf params");
     leaf_params
@@ -157,8 +162,9 @@ fn server_pki() -> ServerPki {
     ));
     leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), &ca_key).expect("server CA issuer");
     let leaf = leaf_params
-        .signed_by(&leaf_key, &ca, &ca_key)
+        .signed_by(&leaf_key, &issuer)
         .expect("server leaf");
     ServerPki {
         ca_pem: ca.pem(),
@@ -467,7 +473,7 @@ fn consumer_tls(server_ca_pem: &str) -> Result<rustls::ClientConfig, String> {
             .map_err(|error| error.to_string())?;
     }
     Ok(rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|error| error.to_string())?
@@ -800,7 +806,6 @@ struct Provisioned {
     server_ca: PathBuf,
     device_ca: PathBuf,
     device_ca_key: PathBuf,
-    extensions: PathBuf,
     dry: String,
     upstream: SocketAddr,
     database: u32,
@@ -955,8 +960,8 @@ async fn provision_and_serve_with(
         env::var("TEST_REDIS_URL").expect("TEST_REDIS_URL (plaintext) is required")
     });
     let client_bin = PathBuf::from(
-        env::var_os("TUNNEL_CLIENT_BIN")
-            .expect("TUNNEL_CLIENT_BIN must name a freshly built tunnel-client"),
+        env::var_os("TUNNEL_EXIT_NODE_BIN")
+            .expect("TUNNEL_EXIT_NODE_BIN must name a freshly built tunnel-exit-node"),
     );
     // `TUNNEL_RELAY_BIN` points the gate at another relay build, such as a
     // release bundle's `bin/`; by default it is the one Cargo built for it.
@@ -1037,54 +1042,29 @@ async fn provision_and_serve_with(
     let client_config = work.join("device/client.toml");
     fs::write(&client_config, client_toml).expect("client config");
     step(
-        "device key and CSR (tunnel-client credentials create)",
+        "device key and CSR (tunnel-exit-node credentials create)",
         Command::new(&client_bin)
             .args(["credentials", "create", "--config"])
             .arg(&client_config)
             .args(["--csr-out", "device.csr"]),
     );
 
-    // --- The issuer's step: sign the CSR with the device role SAN. ---
+    // --- The issuer's step: sign the ML-DSA CSR with the device role SAN. ---
     let device_ca_key = work.join("device-ca-key.pem");
     let device_ca = work.join("device-ca.pem");
-    step(
-        "device CA (openssl req -x509)",
-        Command::new("openssl")
-            .args([
-                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-            ])
-            .args(["-subj", "/CN=M6-C21 synthetic device CA", "-keyout"])
-            .arg(&device_ca_key)
-            .arg("-out")
-            .arg(&device_ca)
-            .stderr(Stdio::null()),
-    );
-    let extensions = work.join("device-ext.cnf");
-    fs::write(
-        &extensions,
-        format!(
-            "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n\
-             subjectAltName=URI:urn:agent-tunnel:device:{device}\n"
-        ),
-    )
-    .expect("extensions");
+    write_mldsa_device_ca(&device_ca, &device_ca_key, "M6-C21 synthetic device CA");
     let device_cert = work.join("device/device-cert.pem");
-    step(
-        "issue device certificate (openssl x509 -req)",
-        Command::new("openssl")
-            .args(["x509", "-req", "-in"])
-            .arg(work.join("device/device.csr"))
-            .arg("-CA")
-            .arg(&device_ca)
-            .arg("-CAkey")
-            .arg(&device_ca_key)
-            .args(["-CAcreateserial", "-days", "1", "-extfile"])
-            .arg(&extensions)
-            .arg("-out")
-            .arg(&device_cert),
+    issue_mldsa_device_certificate(
+        &work.join("device/device.csr"),
+        &device_ca,
+        &device_ca_key,
+        &device_cert,
+        device,
+        None,
+        None,
     );
     step(
-        "certificate import (tunnel-client credentials import)",
+        "certificate import (tunnel-exit-node credentials import)",
         Command::new(&client_bin)
             .args(["credentials", "import", "--config"])
             .arg(&client_config)
@@ -1319,7 +1299,6 @@ async fn provision_and_serve_with(
         server_ca,
         device_ca,
         device_ca_key,
-        extensions,
         dry,
         upstream,
         database,
@@ -1331,7 +1310,7 @@ async fn provision_and_serve_with(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-provisioning-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-provisioning-verify.sh"]
 async fn m6c21_shipped_binaries_provision_one_relay_and_one_device_end_to_end() {
     let Provisioned {
         relay,
@@ -1350,7 +1329,6 @@ async fn m6c21_shipped_binaries_provision_one_relay_and_one_device_end_to_end() 
         server_ca,
         device_ca,
         device_ca_key,
-        extensions,
         dry,
         upstream,
         database,
@@ -1475,28 +1453,23 @@ async fn m6c21_shipped_binaries_provision_one_relay_and_one_device_end_to_end() 
     let stranger_config = work.join("stranger/client.toml");
     fs::copy(&client_config, &stranger_config).expect("stranger profile");
     step(
-        "stranger key and CSR (tunnel-client credentials create)",
+        "stranger key and CSR (tunnel-exit-node credentials create)",
         Command::new(&client_bin)
             .args(["credentials", "create", "--config"])
             .arg(&stranger_config)
             .args(["--csr-out", "device.csr"]),
     );
-    step(
-        "issue stranger certificate (openssl x509 -req)",
-        Command::new("openssl")
-            .args(["x509", "-req", "-in"])
-            .arg(work.join("stranger/device.csr"))
-            .arg("-CA")
-            .arg(&device_ca)
-            .arg("-CAkey")
-            .arg(&device_ca_key)
-            .args(["-CAcreateserial", "-days", "1", "-extfile"])
-            .arg(&extensions)
-            .arg("-out")
-            .arg(work.join("stranger/device-cert.pem")),
+    issue_mldsa_device_certificate(
+        &work.join("stranger/device.csr"),
+        &device_ca,
+        &device_ca_key,
+        &work.join("stranger/device-cert.pem"),
+        device,
+        None,
+        None,
     );
     step(
-        "stranger certificate import (tunnel-client credentials import)",
+        "stranger certificate import (tunnel-exit-node credentials import)",
         Command::new(&client_bin)
             .args(["credentials", "import", "--config"])
             .arg(&stranger_config)
@@ -1780,7 +1753,7 @@ async fn run_sequential_echoes(run: EchoRun) -> EchoRunResult {
 /// `503 DEVICE_REJECTED` until the device restarted.  The run sends more
 /// than twice the retention, so a fix that merely doubled it stays red.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-provisioning-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-provisioning-verify.sh"]
 async fn m7c92_sequential_unary_echoes_outlive_the_connector_open_retention() {
     let required = 2 * CONNECTOR_OPEN_RETENTION + 44;
     let result = run_sequential_echoes(EchoRun {
@@ -1814,7 +1787,7 @@ async fn m7c92_sequential_unary_echoes_outlive_the_connector_open_retention() {
 /// fit inside the connector's 128-entry retention: this gate is red for the
 /// rotation defect alone, never for M7-C92's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-provisioning-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-provisioning-verify.sh"]
 async fn m7c93_unary_echoes_in_flight_cross_data_rotations() {
     let max_echoes = CONNECTOR_OPEN_RETENTION - 8;
     let result = run_sequential_echoes(EchoRun {
@@ -1937,7 +1910,7 @@ const MCP_HEADERS: [(&str, &str); 2] = [
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL, TUNNEL_CLIENT_BIN and TUNNEL_MCP_FIXTURE_BIN; run by scripts/m6-provisioning-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL, TUNNEL_EXIT_NODE_BIN and TUNNEL_MCP_FIXTURE_BIN; run by scripts/m6-provisioning-verify.sh"]
 async fn m6c57_provisioned_mcp_service_answers_initialize_and_a_tool_call() {
     let (fixture, device, client_log, client_stderr) =
         serve_kind("m6c57-mcp", ServiceKind::Mcp).await;
@@ -2161,7 +2134,7 @@ async fn m6c57_provisioned_mcp_service_answers_initialize_and_a_tool_call() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL, TUNNEL_CLIENT_BIN and TUNNEL_ACP_FIXTURE_BIN; run by scripts/m6-provisioning-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL, TUNNEL_EXIT_NODE_BIN and TUNNEL_ACP_FIXTURE_BIN; run by scripts/m6-provisioning-verify.sh"]
 async fn m6c57_provisioned_acp_service_answers_initialize() {
     let (fixture, device, client_log, client_stderr) =
         serve_kind("m6c57-acp", ServiceKind::Acp).await;
@@ -2261,7 +2234,7 @@ async fn m6c57_provisioned_acp_service_answers_initialize() {
 /// one whole session through a real relay to the device's ACP export.
 ///
 /// Same bring-up as [`m6c57_provisioned_acp_service_answers_initialize`] --
-/// shipped `tunnel-relay` and `tunnel-client` processes, the shipped ACP
+/// shipped `tunnel-relay` and `tunnel-exit-node` processes, the shipped ACP
 /// records example, the repository's synthetic ACP agent on the device -- but
 /// the consumer is `acp-demo-client`, built from `agent-client-protocol` /
 /// `agent-client-protocol-http` `=2.1.0`, run as its own process with a bearer
@@ -2275,7 +2248,7 @@ async fn m6c57_provisioned_acp_service_answers_initialize() {
 /// notification handler, the permission request through its callback), and
 /// the **agent's own marker file** must record the cancellation it received.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL, TUNNEL_CLIENT_BIN, TUNNEL_ACP_FIXTURE_BIN and TUNNEL_ACP_DEMO_CLIENT_BIN; run by scripts/demo-acp.sh"]
+#[ignore = "requires TEST_REDIS_URL, TUNNEL_EXIT_NODE_BIN, TUNNEL_ACP_FIXTURE_BIN and TUNNEL_ACP_DEMO_CLIENT_BIN; run by scripts/demo-acp.sh"]
 async fn m8_acp_demo_official_client_runs_a_session_through_the_relay() {
     let demo_client = PathBuf::from(env::var_os("TUNNEL_ACP_DEMO_CLIENT_BIN").expect(
         "TUNNEL_ACP_DEMO_CLIENT_BIN must name acp-demo-client \
@@ -2577,7 +2550,7 @@ mod ninep {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-provisioning-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-provisioning-verify.sh"]
 async fn m6c57_provisioned_fs_service_serves_a_file_read() {
     let (fixture, device, client_log, client_stderr) =
         serve_kind("m6c57-fs", ServiceKind::Fs).await;
@@ -2754,7 +2727,7 @@ fn namespace_get(fixture: &Provisioned, key: &str) -> String {
 /// identity, the second device's credential, the grants, the revocations --
 /// is asserted through the relay, not read back from Redis.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-provisioning-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-provisioning-verify.sh"]
 async fn m6c31_day2_catalog_changes_take_effect_on_a_serving_relay() {
     let mut fixture = provision_and_serve("m6c31-e2e", None).await;
     let nonce = fixture.nonce.clone();
@@ -2898,37 +2871,23 @@ async fn m6c31_day2_catalog_changes_take_effect_on_a_serving_relay() {
     let config_b = dir_b.join("client.toml");
     fs::write(&config_b, profile_b).expect("device b profile");
     step(
-        "device b key and CSR (tunnel-client credentials create)",
+        "device b key and CSR (tunnel-exit-node credentials create)",
         Command::new(&fixture.client_bin)
             .args(["credentials", "create", "--config"])
             .arg(&config_b)
             .args(["--csr-out", "device.csr"]),
     );
-    let extensions_b = fixture.work.join("device-b-ext.cnf");
-    fs::write(
-        &extensions_b,
-        format!(
-            "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n\
-             subjectAltName=URI:urn:agent-tunnel:device:{device_b}\n"
-        ),
-    )
-    .expect("device b extensions");
-    step(
-        "issue device b certificate (openssl x509 -req)",
-        Command::new("openssl")
-            .args(["x509", "-req", "-in"])
-            .arg(dir_b.join("device.csr"))
-            .arg("-CA")
-            .arg(&fixture.device_ca)
-            .arg("-CAkey")
-            .arg(&fixture.device_ca_key)
-            .args(["-CAcreateserial", "-days", "1", "-extfile"])
-            .arg(&extensions_b)
-            .arg("-out")
-            .arg(dir_b.join("device-cert.pem")),
+    issue_mldsa_device_certificate(
+        &dir_b.join("device.csr"),
+        &fixture.device_ca,
+        &fixture.device_ca_key,
+        &dir_b.join("device-cert.pem"),
+        device_b,
+        None,
+        None,
     );
     step(
-        "device b certificate import (tunnel-client credentials import)",
+        "device b certificate import (tunnel-exit-node credentials import)",
         Command::new(&fixture.client_bin)
             .args(["credentials", "import", "--config"])
             .arg(&config_b)
@@ -3827,7 +3786,7 @@ fn m6c65_serve_refused(fixture: &Provisioned, expected: &str) -> String {
 /// refusal is proved able to fail by defeating its own check (recorded in
 /// docs/tasks.md).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Docker and TUNNEL_CLIENT_BIN; run by scripts/m6-redis-restart-verify.sh"]
+#[ignore = "requires Docker and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-redis-restart-verify.sh"]
 async fn m6c65_redis_restart_keeps_the_namespace_and_refuses_lost_data() {
     let mut redis = DockerRedis::start(&Uuid::new_v4().simple().to_string());
     let mut fixture = provision_and_serve_with(
@@ -4337,7 +4296,7 @@ async fn m6c67_stays_unready(step: &str, fixture: &Provisioned, duration: Durati
 /// empty Redis is refused as `unbound` and stays not ready.  Before M6-C67
 /// every step after the first answered `200`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Docker and TUNNEL_CLIENT_BIN; run by scripts/m6-redis-restart-verify.sh"]
+#[ignore = "requires Docker and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-redis-restart-verify.sh"]
 async fn m6c67_single_relay_readyz_follows_the_redis_authority() {
     let nonce = Uuid::new_v4().simple().to_string();
     let mut redis = DockerRedis::start_named("m6ops-c67", "agent-tunnel.m6ops-c67-owner", &nonce);
@@ -4484,7 +4443,7 @@ fn m6c24_value(text: &str, series: &str) -> Option<u64> {
 /// issuer, Redis URL, token).  The public consumer listener must still answer
 /// `/metrics` with `404`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-provisioning-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-provisioning-verify.sh"]
 async fn m6c24_private_metrics_report_aggregates_and_no_identifier() {
     let metrics = free_port();
     let fixture = provision_and_serve_with(

@@ -1,10 +1,10 @@
 # Demo: an MCP server on your computer, used through the relay
 
 This is the MCP demo recipe. An MCP server runs on the "device", the computer
-running `tunnel-client`. `tunnel-client` exports it through a relay. A real
+running `tunnel-exit-node`. `tunnel-exit-node` exports it through a relay. A real
 MCP client, standing in for a cloud agent, then uses the server through the
 relay's public HTTPS endpoint. The traffic goes from the client to the relay,
-then over the device's mTLS WebSocket to `tunnel-client`, and from there to
+then over the device's mTLS WebSocket to `tunnel-exit-node`, and from there to
 the MCP server over stdio. Nothing bypasses the relay, and the device opens no
 inbound port.
 
@@ -44,7 +44,7 @@ Each step uses the shipped binaries and the shipped example files, as
 [the operator guide](../operator.md) describes. Every key, certificate and
 token is synthetic and made for the run. The steps are:
 
-1. It builds `tunnel-relay`, `tunnel-client`, `tunnel-mcp-fixture` (the MCP
+1. It builds `tunnel-relay`, `tunnel-exit-node`, `tunnel-mcp-fixture` (the MCP
    server) and `tunnel-test-harness` (the MCP client).
 2. It creates a throwaway server CA and a certificate for `localhost` and
    `127.0.0.1`, used by both relay listeners and the demo Redis.
@@ -56,13 +56,13 @@ token is synthetic and made for the run. The steps are:
    one device, one `http-forward` service and one `http:invoke` grant.
 6. It sets up the device: `examples/m1-client.toml` with one MCP export.
    The export's backend is `tunnel-mcp-fixture stdio`. The script then runs
-   `tunnel-client credentials create`, signs the CSR with a throwaway device
-   CA, and runs `tunnel-client credentials import`.
+   `tunnel-exit-node credentials create`, signs the CSR with a throwaway device
+   CA, and runs `tunnel-exit-node credentials import`.
 7. It sets up the relay: `examples/m1-relay.toml` plus an `[http_forward]`
    table that names the profile and `public_url`.
 8. It runs `tunnel-relay activate-first-incarnation`, then
    `tunnel-relay provision-catalog`.
-9. It starts `tunnel-relay serve` and `tunnel-client connect`, and waits for
+9. It starts `tunnel-relay serve` and `tunnel-exit-node connect`, and waits for
    `Connected:`.
 10. It signs a consumer token (RS256, `scope = "http:invoke"`, valid for one
     hour) and runs the MCP client against
@@ -122,7 +122,7 @@ nonces vary from run to run:
 
 ```text
 demo-mcp: start the relay (tunnel-relay serve) on https://localhost:59271
-demo-mcp: connect the device (tunnel-client connect)
+demo-mcp: connect the device (tunnel-exit-node connect)
 demo-mcp: MCP endpoint: https://localhost:59271/v1/devices/33333333-3333-4333-8333-333333333333/services/55555555-5555-4555-8555-555555555555/http/mcp
 demo-mcp: run the MCP client (tunnel-test-harness mcp-demo-client, rmcp 3.4.0)
 mcp-demo: step=unauthenticated status=401 challenge=Bearer resource_metadata="https://localhost:59271/.well-known/oauth-protected-resource/v1/devices/33333333-3333-4333-8333-333333333333/services/55555555-5555-4555-8555-555555555555/http/mcp", scope="http:invoke"

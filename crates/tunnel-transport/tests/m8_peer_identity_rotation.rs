@@ -44,7 +44,7 @@ struct Pki {
 
 impl Pki {
     fn new(name: &str) -> Self {
-        let ca_key = KeyPair::generate().expect("rotation CA key");
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("rotation CA key");
         let mut params = CertificateParams::default();
         params.distinguished_name.push(DnType::CommonName, name);
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -60,7 +60,7 @@ impl Pki {
     }
 
     fn issue(&self, role_uri: &str, dns: &[&str]) -> Leaf {
-        let key = KeyPair::generate().expect("rotation leaf key");
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("rotation leaf key");
         let mut params = CertificateParams::new(
             dns.iter()
                 .map(|name| (*name).to_owned())
@@ -78,8 +78,10 @@ impl Pki {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
+        let issuer = rcgen::Issuer::from_ca_cert_der(self.ca.der(), &self.ca_key)
+            .expect("rotation CA issuer");
         let certificate = params
-            .signed_by(&key, &self.ca, &self.ca_key)
+            .signed_by(&key, &issuer)
             .expect("rotation leaf certificate");
         Leaf {
             chain_pem: format!("{}{}", certificate.pem(), self.ca_pem),

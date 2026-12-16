@@ -5,7 +5,7 @@
 //   `app.listen(PORT)`, which would otherwise listen on every interface.
 // * AGENTUPLINK_RELAY_ORIGIN plus AGENTUPLINK_TOKEN add
 //   `Authorization: Bearer <token>` to every global `fetch` aimed at that
-//   origin.  The conformance suite (0.2.0-alpha.11) has no option to send a
+//   origin.  The conformance suite (0.1.16) has no option to send a
 //   credential, and the relay's consumer listener requires one.  Requests to
 //   any other origin, and requests that already carry Authorization, are
 //   left untouched.  The token is never printed.
@@ -33,6 +33,28 @@ if (origin && token) {
     const headers = new Headers(input instanceof Request ? input.headers : undefined);
     new Headers(init?.headers).forEach((value, name) => headers.set(name, value));
     if (!headers.has('authorization')) headers.set('authorization', `Bearer ${token}`);
+    // The pinned 0.1.16 SEP-1699 case advertises 2025-11-25 but sends
+    // three POSTs with 2025-03-26. Record the real refusals. Only a second,
+    // explicitly labelled run of that single case may correct the header.
+    const mode = process.env.AGENTUPLINK_SEP1699;
+    if (mode && init?.method === 'POST' && headers.get('mcp-protocol-version') === '2025-03-26'
+        && headers.has('mcp-session-id') && typeof init.body === 'string') {
+      const { method, id } = JSON.parse(init.body);
+      if (method === 'tools/list' && [1000, 1001, 1002].includes(id)) {
+        if (mode === 'profile') headers.set('mcp-protocol-version', '2025-11-25');
+        return inner(input, { ...init, headers }).then(async response => {
+          if (mode === 'stock' && response.status === 400) {
+            const rejection = await response.clone().json();
+            if (rejection.error?.code === -32022 && rejection.id === id) {
+              console.error(`sep1699 unsupported-version id=${id}`);
+            }
+          } else if (mode === 'profile' && response.status === 200) {
+            console.error(`sep1699 accepted id=${id}`);
+          }
+          return response;
+        });
+      }
+    }
     return inner(input, { ...init, headers });
   };
 }

@@ -281,6 +281,14 @@ impl HttpForwardExports {
             .get(HTTP_FORWARD_PROFILE_CAPABILITY)?
             .as_str()?;
         let mut export = self.exports.get(id)?.clone();
+        // A remote owner repeats this selection against its own catalog
+        // before decoding the peer's request. Never widen the shared profile.
+        if id == tunnel_http_forward::proxy::PROFILE_ID && forwards_workload(capabilities) {
+            tunnel_http_forward::proxy::allow_workload_authorization(
+                &mut Arc::make_mut(&mut export.profile).request,
+            )
+            .ok()?;
+        }
         export.interposer = self.interposer.clone();
         Some(export)
     }
@@ -2019,7 +2027,7 @@ enum PublicForwardTarget {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HttpProxySelector {
-    Client(Uuid),
+    ExitNode(Uuid),
     Group(Uuid),
 }
 
@@ -2054,14 +2062,18 @@ pub(crate) fn is_http_proxy_only(exports: &HttpForwardExports) -> bool {
 /// that should be dispatched through the proxy fallback.
 pub(crate) fn has_http_proxy_headers(headers: &http::HeaderMap) -> bool {
     [
-        tunnel_http_forward::proxy::CLIENT_ID,
-        tunnel_http_forward::proxy::CLIENT_GROUP_ID,
+        tunnel_http_forward::proxy::EXIT_NODE_ID,
+        tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID,
         tunnel_http_forward::proxy::SERVICE_ID,
+        tunnel_http_forward::proxy::WORKLOAD_AUTHORIZATION,
         // These names were never a supported relay target.  Keep them in the
         // proxy-header gate so an attempted override cannot accidentally make
         // a health request look like an ordinary probe.
         "x-destination-host",
         "x-destination-scheme",
+        // A request using retired selectors must not receive a health 200.
+        "x-client-id",
+        "x-client-group-id",
     ]
     .into_iter()
     .any(|name| headers.contains_key(name))
@@ -2082,6 +2094,31 @@ fn singleton_proxy_header<'a>(
         .to_str()
         .map(Some)
         .map_err(|_| HttpProxyTargetError::MalformedHeader)
+}
+
+/// A workload credential never authenticates the caller to the relay.
+/// Reject a second copy of the caller's own token, even under another scheme.
+fn validate_proxy_credentials(headers: &http::HeaderMap) -> Result<bool, HttpProxyTargetError> {
+    use tunnel_http_forward::proxy::{WORKLOAD_AUTHORIZATION, valid_workload_authorization};
+    singleton_proxy_header(headers, "authorization")?;
+    let Some(value) = singleton_proxy_header(headers, WORKLOAD_AUTHORIZATION)? else {
+        return Ok(false);
+    };
+    if !valid_workload_authorization(value)
+        || value
+            .split_once(' ')
+            .is_some_and(|(_, token)| token == forwarded_bearer_token(headers))
+    {
+        return Err(HttpProxyTargetError::MalformedHeader);
+    }
+    Ok(true)
+}
+
+pub(super) fn forwards_workload(capabilities: &serde_json::Value) -> bool {
+    capabilities
+        .get(crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY)
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
 }
 
 fn proxy_target_error() -> Response {
@@ -2133,28 +2170,36 @@ fn parse_http_proxy_target(
     {
         return Err(HttpProxyTargetError::InvalidTarget);
     }
-    if headers.contains_key("x-destination-host") || headers.contains_key("x-destination-scheme") {
+    if [
+        "x-destination-host",
+        "x-destination-scheme",
+        "x-client-id",
+        "x-client-group-id",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
+    {
         return Err(HttpProxyTargetError::InvalidTarget);
     }
     let service_id = singleton_proxy_header(headers, tunnel_http_forward::proxy::SERVICE_ID)?
         .ok_or(HttpProxyTargetError::MissingHeader)?;
     let service_id = parse_uuid(service_id).map_err(|()| HttpProxyTargetError::MalformedHeader)?;
-    let client_id = singleton_proxy_header(headers, tunnel_http_forward::proxy::CLIENT_ID)?;
-    let client_group_id =
-        singleton_proxy_header(headers, tunnel_http_forward::proxy::CLIENT_GROUP_ID)?;
-    let selector = match (client_id, client_group_id) {
+    let exit_node_id = singleton_proxy_header(headers, tunnel_http_forward::proxy::EXIT_NODE_ID)?;
+    let exit_node_group_id =
+        singleton_proxy_header(headers, tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID)?;
+    let selector = match (exit_node_id, exit_node_group_id) {
         (Some(_), Some(_)) => return Err(HttpProxyTargetError::InvalidTarget),
         (None, None) => return Err(HttpProxyTargetError::MissingHeader),
-        (Some(client_id), None) => HttpProxySelector::Client(
-            parse_uuid(client_id).map_err(|()| HttpProxyTargetError::MalformedHeader)?,
+        (Some(exit_node_id), None) => HttpProxySelector::ExitNode(
+            parse_uuid(exit_node_id).map_err(|()| HttpProxyTargetError::MalformedHeader)?,
         ),
-        (None, Some(client_group_id)) => {
-            let client_group_id =
-                parse_uuid(client_group_id).map_err(|()| HttpProxyTargetError::MalformedHeader)?;
-            if client_group_id.is_nil() {
+        (None, Some(exit_node_group_id)) => {
+            let exit_node_group_id = parse_uuid(exit_node_group_id)
+                .map_err(|()| HttpProxyTargetError::MalformedHeader)?;
+            if exit_node_group_id.is_nil() {
                 return Err(HttpProxyTargetError::InvalidTarget);
             }
-            HttpProxySelector::Group(client_group_id)
+            HttpProxySelector::Group(exit_node_group_id)
         }
     };
     Ok(HttpProxyTarget {
@@ -2166,8 +2211,8 @@ fn parse_http_proxy_target(
 
 fn strip_proxy_selectors(headers: &mut http::HeaderMap) {
     for name in [
-        tunnel_http_forward::proxy::CLIENT_ID,
-        tunnel_http_forward::proxy::CLIENT_GROUP_ID,
+        tunnel_http_forward::proxy::EXIT_NODE_ID,
+        tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID,
         tunnel_http_forward::proxy::SERVICE_ID,
     ] {
         headers.remove(name);
@@ -2180,7 +2225,7 @@ pub(super) fn proxy_group_capability_matches(
 ) -> bool {
     let expected_group_id = group_id.to_string();
     capabilities
-        .get(crate::provisioning::CLIENT_GROUP_ID_CAPABILITY)
+        .get(crate::provisioning::EXIT_NODE_GROUP_ID_CAPABILITY)
         .and_then(serde_json::Value::as_str)
         == Some(expected_group_id.as_str())
         && capabilities
@@ -2289,6 +2334,14 @@ async fn http_forward_route_inner(
         }
     };
     let bearer_token = forwarded_bearer_token(headers).to_owned();
+    let workload = if proxy_only {
+        let Ok(workload) = validate_proxy_credentials(headers) else {
+            return proxy_target_error();
+        };
+        workload
+    } else {
+        false
+    };
     let (device_id, service, proxy_path, group) = match target {
         PublicForwardTarget::ServicePath { device, service } => {
             let Ok(id) = parse_uuid(&device) else {
@@ -2311,12 +2364,13 @@ async fn http_forward_route_inner(
                 return proxy_target_error();
             };
             let (device_id, group) = match target.selector {
-                HttpProxySelector::Client(id) => (id, None),
-                HttpProxySelector::Group(group_id) => match super::client_group::select_device(
+                HttpProxySelector::ExitNode(id) => (id, None),
+                HttpProxySelector::Group(group_id) => match super::exit_node_group::select_device(
                     &state,
                     &validated.consumer,
                     group_id,
                     target.service_id,
+                    workload,
                 )
                 .await
                 {
@@ -2354,6 +2408,7 @@ async fn http_forward_route_inner(
     }
     let now = Utc::now();
     if !grant.permissions.allows(crate::HTTP_FORWARD_OPERATION)
+        || (workload && !forwards_workload(&capabilities))
         || grant.valid_until <= now
         || validated.expires_at <= now
     {
@@ -2427,6 +2482,12 @@ async fn http_forward_route_inner(
     strip_public_credentials(&mut parts.headers);
     if is_http_proxy {
         strip_proxy_selectors(&mut parts.headers);
+        if let Some(value) = parts
+            .headers
+            .get_mut(tunnel_http_forward::proxy::WORKLOAD_AUTHORIZATION)
+        {
+            value.set_sensitive(true);
+        }
     }
     strip_default_client_headers(&mut parts.headers, &export.profile.request.headers);
     // M3-04: the device cannot see the authenticated principal, so the
@@ -4198,11 +4259,11 @@ mod tests {
         assert_eq!(export_path(&other), None);
     }
 
-    fn proxy_headers(client_id: Uuid, service_id: Uuid) -> http::HeaderMap {
+    fn proxy_headers(exit_node_id: Uuid, service_id: Uuid) -> http::HeaderMap {
         let mut headers = http::HeaderMap::new();
         headers.insert(
-            tunnel_http_forward::proxy::CLIENT_ID,
-            http::HeaderValue::from_str(&client_id.to_string()).unwrap(),
+            tunnel_http_forward::proxy::EXIT_NODE_ID,
+            http::HeaderValue::from_str(&exit_node_id.to_string()).unwrap(),
         );
         headers.insert(
             tunnel_http_forward::proxy::SERVICE_ID,
@@ -4214,7 +4275,7 @@ mod tests {
     fn proxy_group_headers(group_id: Uuid, service_id: Uuid) -> http::HeaderMap {
         let mut headers = http::HeaderMap::new();
         headers.insert(
-            tunnel_http_forward::proxy::CLIENT_GROUP_ID,
+            tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID,
             http::HeaderValue::from_str(&group_id.to_string()).unwrap(),
         );
         headers.insert(
@@ -4226,16 +4287,16 @@ mod tests {
 
     #[test]
     fn http_proxy_target_requires_exact_ids_and_preserves_path_query() {
-        let client_id = Uuid::from_u128(0x1111);
+        let exit_node_id = Uuid::from_u128(0x1111);
         let service_id = Uuid::from_u128(0x2222);
         let target = parse_http_proxy_target(
             &http::Method::GET,
             http::Version::HTTP_11,
             &http::Uri::from_static("/original/path?foo=bar&foo=baz"),
-            &proxy_headers(client_id, service_id),
+            &proxy_headers(exit_node_id, service_id),
         )
         .expect("valid proxy target");
-        assert_eq!(target.selector, HttpProxySelector::Client(client_id));
+        assert_eq!(target.selector, HttpProxySelector::ExitNode(exit_node_id));
         assert_eq!(target.service_id, service_id);
         assert_eq!(target.path_and_query, "/original/path?foo=bar&foo=baz");
     }
@@ -4257,13 +4318,13 @@ mod tests {
 
     #[test]
     fn http2_proxy_target_ignores_pseudo_field_authority_and_scheme() {
-        let client_id = Uuid::from_u128(0x1111);
+        let exit_node_id = Uuid::from_u128(0x1111);
         let service_id = Uuid::from_u128(0x2222);
         let target = parse_http_proxy_target(
             &http::Method::GET,
             http::Version::HTTP_2,
             &http::Uri::from_static("https://relay.example/original/path?foo=bar"),
-            &proxy_headers(client_id, service_id),
+            &proxy_headers(exit_node_id, service_id),
         )
         .expect("HTTP/2 pseudo-fields are not an upstream override");
         assert_eq!(target.path_and_query, "/original/path?foo=bar");
@@ -4271,24 +4332,24 @@ mod tests {
 
     #[test]
     fn http_proxy_target_rejects_missing_duplicate_and_malformed_ids() {
-        let client_id = Uuid::from_u128(0x1111);
+        let exit_node_id = Uuid::from_u128(0x1111);
         let service_id = Uuid::from_u128(0x2222);
         let uri = http::Uri::from_static("/");
 
         let mut missing = http::HeaderMap::new();
         missing.insert(
-            tunnel_http_forward::proxy::CLIENT_ID,
-            http::HeaderValue::from_str(&client_id.to_string()).unwrap(),
+            tunnel_http_forward::proxy::EXIT_NODE_ID,
+            http::HeaderValue::from_str(&exit_node_id.to_string()).unwrap(),
         );
         assert_eq!(
             parse_http_proxy_target(&http::Method::GET, http::Version::HTTP_11, &uri, &missing),
             Err(HttpProxyTargetError::MissingHeader)
         );
 
-        let mut duplicate_client = proxy_headers(client_id, service_id);
+        let mut duplicate_client = proxy_headers(exit_node_id, service_id);
         duplicate_client.append(
-            tunnel_http_forward::proxy::CLIENT_ID,
-            http::HeaderValue::from_str(&client_id.to_string()).unwrap(),
+            tunnel_http_forward::proxy::EXIT_NODE_ID,
+            http::HeaderValue::from_str(&exit_node_id.to_string()).unwrap(),
         );
         assert_eq!(
             parse_http_proxy_target(
@@ -4300,7 +4361,7 @@ mod tests {
             Err(HttpProxyTargetError::DuplicateHeader)
         );
 
-        let mut duplicate_service = proxy_headers(client_id, service_id);
+        let mut duplicate_service = proxy_headers(exit_node_id, service_id);
         duplicate_service.append(
             tunnel_http_forward::proxy::SERVICE_ID,
             http::HeaderValue::from_str(&service_id.to_string()).unwrap(),
@@ -4315,9 +4376,9 @@ mod tests {
             Err(HttpProxyTargetError::DuplicateHeader)
         );
 
-        let mut malformed_client = proxy_headers(client_id, service_id);
+        let mut malformed_client = proxy_headers(exit_node_id, service_id);
         malformed_client.insert(
-            tunnel_http_forward::proxy::CLIENT_ID,
+            tunnel_http_forward::proxy::EXIT_NODE_ID,
             http::HeaderValue::from_static("not-a-uuid"),
         );
         assert_eq!(
@@ -4330,7 +4391,7 @@ mod tests {
             Err(HttpProxyTargetError::MalformedHeader)
         );
 
-        let mut malformed_service = proxy_headers(client_id, service_id);
+        let mut malformed_service = proxy_headers(exit_node_id, service_id);
         malformed_service.insert(
             tunnel_http_forward::proxy::SERVICE_ID,
             http::HeaderValue::from_static("not-a-uuid"),
@@ -4348,12 +4409,12 @@ mod tests {
 
     #[test]
     fn http_proxy_target_rejects_destination_overrides_and_non_origin_requests() {
-        let client_id = Uuid::from_u128(0x1111);
+        let exit_node_id = Uuid::from_u128(0x1111);
         let service_id = Uuid::from_u128(0x2222);
         let uri = http::Uri::from_static("/");
 
         for name in ["x-destination-host", "x-destination-scheme"] {
-            let mut headers = proxy_headers(client_id, service_id);
+            let mut headers = proxy_headers(exit_node_id, service_id);
             headers.insert(name, http::HeaderValue::from_static("override"));
             assert_eq!(
                 parse_http_proxy_target(&http::Method::GET, http::Version::HTTP_11, &uri, &headers,),
@@ -4362,7 +4423,7 @@ mod tests {
             );
         }
 
-        let mut upgrade = proxy_headers(client_id, service_id);
+        let mut upgrade = proxy_headers(exit_node_id, service_id);
         upgrade.insert(
             http::header::UPGRADE,
             http::HeaderValue::from_static("websocket"),
@@ -4372,7 +4433,7 @@ mod tests {
             Err(HttpProxyTargetError::InvalidTarget)
         );
 
-        let mut connection_upgrade = proxy_headers(client_id, service_id);
+        let mut connection_upgrade = proxy_headers(exit_node_id, service_id);
         connection_upgrade.insert(
             http::header::CONNECTION,
             http::HeaderValue::from_static("keep-alive, Upgrade"),
@@ -4392,7 +4453,7 @@ mod tests {
                 &http::Method::CONNECT,
                 http::Version::HTTP_11,
                 &uri,
-                &proxy_headers(client_id, service_id),
+                &proxy_headers(exit_node_id, service_id),
             ),
             Err(HttpProxyTargetError::InvalidTarget)
         );
@@ -4401,7 +4462,7 @@ mod tests {
                 &http::Method::GET,
                 http::Version::HTTP_11,
                 &http::Uri::from_static("http://upstream.example/path"),
-                &proxy_headers(client_id, service_id),
+                &proxy_headers(exit_node_id, service_id),
             ),
             Err(HttpProxyTargetError::InvalidTarget)
         );
@@ -4410,7 +4471,7 @@ mod tests {
                 &http::Method::GET,
                 http::Version::HTTP_11,
                 &http::Uri::from_static("*"),
-                &proxy_headers(client_id, service_id),
+                &proxy_headers(exit_node_id, service_id),
             ),
             Err(HttpProxyTargetError::InvalidTarget)
         );
@@ -4418,14 +4479,14 @@ mod tests {
 
     #[test]
     fn http_proxy_target_rejects_group_selector_conflicts_duplicates_and_nil() {
-        let client_id = Uuid::from_u128(0x1111);
+        let exit_node_id = Uuid::from_u128(0x1111);
         let group_id = Uuid::from_u128(0x2222);
         let service_id = Uuid::from_u128(0x3333);
         let uri = http::Uri::from_static("/");
 
-        let mut both = proxy_headers(client_id, service_id);
+        let mut both = proxy_headers(exit_node_id, service_id);
         both.insert(
-            tunnel_http_forward::proxy::CLIENT_GROUP_ID,
+            tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID,
             http::HeaderValue::from_str(&group_id.to_string()).unwrap(),
         );
         assert_eq!(
@@ -4435,7 +4496,7 @@ mod tests {
 
         let mut duplicate_group = proxy_group_headers(group_id, service_id);
         duplicate_group.append(
-            tunnel_http_forward::proxy::CLIENT_GROUP_ID,
+            tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID,
             http::HeaderValue::from_str(&group_id.to_string()).unwrap(),
         );
         assert_eq!(
@@ -4450,7 +4511,7 @@ mod tests {
 
         let mut malformed_group = proxy_group_headers(group_id, service_id);
         malformed_group.insert(
-            tunnel_http_forward::proxy::CLIENT_GROUP_ID,
+            tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID,
             http::HeaderValue::from_static("not-a-uuid"),
         );
         assert_eq!(
@@ -4488,10 +4549,11 @@ mod tests {
             .expect("valid mixed profile set");
         assert!(!is_http_proxy_only(&mixed));
 
-        let client_id = Uuid::from_u128(0x1111);
+        let exit_node_id = Uuid::from_u128(0x1111);
         let service_id = Uuid::from_u128(0x2222);
         assert!(has_http_proxy_headers(&proxy_headers(
-            client_id, service_id
+            exit_node_id,
+            service_id
         )));
         assert!(has_http_proxy_headers(&proxy_group_headers(
             Uuid::from_u128(0x3333),
@@ -4504,15 +4566,111 @@ mod tests {
     }
 
     #[test]
+    fn proxy_credentials_are_distinct_singletons() {
+        use tunnel_http_forward::proxy::WORKLOAD_AUTHORIZATION;
+        let mut headers = http::HeaderMap::new();
+        headers.insert("authorization", "Bearer caller.test".parse().unwrap());
+        assert_eq!(validate_proxy_credentials(&headers), Ok(false));
+        for invalid in [
+            "Bearer caller.test",
+            "Basic caller.test",
+            "Bearer ",
+            "Bearer multiple,fields",
+        ] {
+            headers.insert(WORKLOAD_AUTHORIZATION, invalid.parse().unwrap());
+            assert!(validate_proxy_credentials(&headers).is_err());
+        }
+        let workload = http::HeaderValue::from_static("Bearer workload.test");
+        headers.insert(WORKLOAD_AUTHORIZATION, workload.clone());
+        assert_eq!(validate_proxy_credentials(&headers), Ok(true));
+        headers.append(WORKLOAD_AUTHORIZATION, workload.clone());
+        assert!(validate_proxy_credentials(&headers).is_err());
+        headers.insert(WORKLOAD_AUTHORIZATION, workload);
+        headers.append("authorization", "Bearer second.test".parse().unwrap());
+        assert!(validate_proxy_credentials(&headers).is_err());
+        strip_public_credentials(&mut headers);
+        assert!(has_http_proxy_headers(&headers));
+        assert!(headers.get("authorization").is_none());
+    }
+
+    #[test]
+    fn owner_and_ingress_select_a_separate_header_policy_for_each_service() {
+        use tunnel_http_forward::proxy::{PROFILE_ID, WORKLOAD_AUTHORIZATION, policies};
+        let proxy = HttpForwardExport::new(
+            Arc::new(policies(1024, 1024).unwrap()),
+            BridgeConfig::default(),
+        );
+        let exports = HttpForwardExports::new()
+            .with_profile(PROFILE_ID, proxy)
+            .unwrap()
+            .with_profile("mcp-2026-07-28", export())
+            .unwrap();
+        let allows = |caps| {
+            let selected = exports.select(&caps).unwrap();
+            assert!(
+                !selected
+                    .profile
+                    .response
+                    .headers
+                    .allows(WORKLOAD_AUTHORIZATION)
+            );
+            selected
+                .profile
+                .request
+                .headers
+                .allows(WORKLOAD_AUTHORIZATION)
+        };
+        let caps = serde_json::json!({"http_forward_profile": PROFILE_ID});
+        assert!(!allows(caps.clone()));
+        assert!(allows(
+            serde_json::json!({"http_forward_profile": PROFILE_ID, "forward_authorization": true})
+        ));
+        for bad in [
+            serde_json::json!(false),
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::json!(null),
+        ] {
+            assert!(!allows(
+                serde_json::json!({"http_forward_profile": PROFILE_ID, "forward_authorization": bad})
+            ));
+        }
+        assert!(!allows(
+            serde_json::json!({"http_forward_profile": "mcp-2026-07-28", "forward_authorization": true})
+        ));
+        assert!(!allows(caps));
+    }
+
+    #[test]
+    fn retired_client_selectors_never_select_an_exit_or_fall_through_to_health() {
+        let exit = Uuid::from_u128(123);
+        for retired in ["x-client-id", "x-client-group-id"] {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(retired, exit.to_string().parse().unwrap());
+            assert!(has_http_proxy_headers(&headers));
+            headers.extend(proxy_headers(exit, Uuid::from_u128(456)));
+            assert!(
+                parse_http_proxy_target(
+                    &http::Method::GET,
+                    http::Version::HTTP_11,
+                    &"/readyz".parse().unwrap(),
+                    &headers
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn proxy_selectors_are_removed_before_normalization() {
         let mut headers = proxy_headers(Uuid::from_u128(0x1111), Uuid::from_u128(0x2222));
         headers.insert(
-            tunnel_http_forward::proxy::CLIENT_GROUP_ID,
+            tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID,
             http::HeaderValue::from_static("33333333-3333-4333-8333-333333333333"),
         );
         strip_proxy_selectors(&mut headers);
-        assert!(!headers.contains_key(tunnel_http_forward::proxy::CLIENT_ID));
-        assert!(!headers.contains_key(tunnel_http_forward::proxy::CLIENT_GROUP_ID));
+        assert!(!headers.contains_key(tunnel_http_forward::proxy::EXIT_NODE_ID));
+        assert!(!headers.contains_key(tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID));
         assert!(!headers.contains_key(tunnel_http_forward::proxy::SERVICE_ID));
     }
 
@@ -4520,19 +4678,19 @@ mod tests {
     fn group_selector_requires_matching_group_and_proxy_profile_capabilities() {
         let group_id = Uuid::from_u128(0x1111);
         let capabilities = serde_json::json!({
-            "client_group_id": group_id.to_string(),
+            "exit_node_group_id": group_id.to_string(),
             "http_forward_profile": tunnel_http_forward::proxy::PROFILE_ID,
         });
         assert!(proxy_group_capability_matches(&capabilities, group_id));
 
         let wrong_group = serde_json::json!({
-            "client_group_id": Uuid::from_u128(0x2222).to_string(),
+            "exit_node_group_id": Uuid::from_u128(0x2222).to_string(),
             "http_forward_profile": tunnel_http_forward::proxy::PROFILE_ID,
         });
         assert!(!proxy_group_capability_matches(&wrong_group, group_id));
 
         let wrong_profile = serde_json::json!({
-            "client_group_id": group_id.to_string(),
+            "exit_node_group_id": group_id.to_string(),
             "http_forward_profile": "mcp-2026-07-28",
         });
         assert!(!proxy_group_capability_matches(&wrong_profile, group_id));

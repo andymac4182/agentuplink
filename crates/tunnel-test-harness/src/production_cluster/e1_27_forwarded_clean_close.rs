@@ -49,8 +49,8 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
-use tunnel_client::{ConnectOptions, TransportProfile};
 use tunnel_core::RotationConfig;
+use tunnel_exit_node::{ConnectOptions, TransportProfile};
 use tunnel_protocol::frame::{Frame, FrameKind};
 
 const PHASE: Duration = Duration::from_secs(15);
@@ -126,7 +126,7 @@ async fn run(cluster: &ProductionCluster, harness: &RunningHarness) -> Result<()
         .map_err(|error| failure("client config", error))?;
     let mut client = timeout(
         PHASE,
-        tunnel_client::connect(ConnectOptions {
+        tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: CancellationToken::new(),
             profile: TransportProfile::M2,

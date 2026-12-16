@@ -1,7 +1,7 @@
 //! M7-I06/I08 credential expiry during an active scheduled rotation.
 //!
 //! This acceptance command uses the production three-relay fixture and the
-//! built `tunnel-client` process;
+//! built `tunnel-exit-node` process;
 //! the application service remains the existing synthetic echo service.  It
 //! does not implement or claim a deployed adapter.
 //!

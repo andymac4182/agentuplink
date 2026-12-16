@@ -44,7 +44,9 @@ pub struct RedisTlsEvidence {
 /// URL. A fresh namespace is used for every catalog connection attempt.
 pub async fn verify(redis_url: &str) -> Result<RedisTlsEvidence> {
     let upstream = parse_plaintext_upstream(redis_url)?;
-    let pki = FixturePki::new()?;
+    // Redis/OpenSSL compatibility remains an explicit classical profile;
+    // direct rustls relay and peer fixtures use the ML-DSA default.
+    let pki = FixturePki::new_classical()?;
     let server = issue_forwarder_leaf(&pki)?;
     let client = pki
         .issue_peer("redis-tls-client")
@@ -109,7 +111,7 @@ async fn run_cases(
     let valid_url = format!("rediss://localhost:{}/0", forwarder.addr().port());
     connect_catalog(&valid_url, &valid_tls, "successful Redis TLS connection").await?;
 
-    let wrong_ca_pki = FixturePki::new()?;
+    let wrong_ca_pki = FixturePki::new_classical()?;
     let wrong_ca = RedisTlsOptions::with_root_cert_pem(
         wrong_ca_pki.server_ca.certificate_pem.as_bytes().to_vec(),
     )
@@ -129,7 +131,7 @@ async fn run_cases(
     )
     .await?;
 
-    let wrong_client_pki = FixturePki::new()?;
+    let wrong_client_pki = FixturePki::new_classical()?;
     let wrong_client = wrong_client_pki
         .issue_peer("wrong-redis-tls-client")
         .map_err(|error| HarnessError::Pki(error.to_string()))?;
@@ -401,7 +403,7 @@ mod tests {
     use rustls::{
         RootCertStore,
         client::{WebPkiServerVerifier, danger::ServerCertVerifier},
-        crypto::ring::default_provider,
+        crypto::aws_lc_rs::default_provider,
         pki_types::{CertificateDer, ServerName, UnixTime},
     };
     use std::sync::Arc;
@@ -448,7 +450,7 @@ mod tests {
     /// unusable.
     #[test]
     fn forwarder_leaf_is_refused_for_the_loopback_address() {
-        let pki = FixturePki::new().expect("fixture PKI");
+        let pki = FixturePki::new_classical().expect("fixture PKI");
         let leaf = issue_forwarder_leaf(&pki).expect("forwarder leaf");
         assert!(
             chain_verifies_for(&pki, &leaf.certificate_der, "localhost"),
@@ -470,7 +472,7 @@ mod tests {
     /// broke `verify-m7-redis-tls`.
     #[test]
     fn the_loopback_opt_in_leaf_verifies_for_the_address_and_the_name() {
-        let pki = FixturePki::new().expect("fixture PKI");
+        let pki = FixturePki::new_classical().expect("fixture PKI");
         let leaf = pki
             .issue_server_with_loopback_ip("loopback-opt-in")
             .expect("loopback leaf");

@@ -22,7 +22,7 @@ pub enum HarnessError {
     Proxy(String),
     Http(String),
     Process(String),
-    /// A managed `tunnel-client` CLI exited before it reached readiness.
+    /// A managed `tunnel-exit-node` CLI exited before it reached readiness.
     /// `code` is the process exit code when the CLI terminated normally, which
     /// maps onto the CLI's own closed typed-diagnostic vocabulary, and `None`
     /// when it died from a signal and carries no typed diagnostic.
@@ -65,11 +65,11 @@ impl fmt::Display for HarnessError {
                 match code {
                     Some(code) => write!(
                         f,
-                        "tunnel-client CLI exited before {stage} readiness: exit status: {code}"
+                        "tunnel-exit-node CLI exited before {stage} readiness: exit status: {code}"
                     )?,
                     None => write!(
                         f,
-                        "tunnel-client CLI exited before {stage} readiness without an exit code"
+                        "tunnel-exit-node CLI exited before {stage} readiness without an exit code"
                     )?,
                 }
                 match diagnostic_code {

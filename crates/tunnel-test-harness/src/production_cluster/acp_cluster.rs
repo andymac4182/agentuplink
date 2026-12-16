@@ -106,9 +106,9 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 use tunnel_catalog::RedisMembershipPublisher;
-use tunnel_client::http_forward::{AcpExportDiagnostics, HttpHandlers};
-use tunnel_client::{ConnectOptions, ConnectionHandle};
 use tunnel_core::RotationConfig;
+use tunnel_exit_node::http_forward::{AcpExportDiagnostics, HttpHandlers};
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle};
 use tunnel_relay::http_forward_diagnostics::{HopBytePair, HttpLiveHopRecord};
 use tunnel_relay::{MembershipReadiness, PeerInvalidationReason};
 
@@ -763,7 +763,7 @@ struct Gate<'h> {
     tenant_id: uuid::Uuid,
     device_id: uuid::Uuid,
     service_id: uuid::Uuid,
-    config: tunnel_client::ConnectConfig,
+    config: tunnel_exit_node::ConnectConfig,
     client: Option<ConnectionHandle>,
     session_id: String,
     acp_diagnostics: AcpExportDiagnostics,
@@ -811,7 +811,7 @@ struct Gate<'h> {
     b_tenant_id: uuid::Uuid,
     b_device_id: uuid::Uuid,
     b_service_id: uuid::Uuid,
-    b_config: tunnel_client::ConnectConfig,
+    b_config: tunnel_exit_node::ConnectConfig,
     b_client: Option<ConnectionHandle>,
     b_acp_diagnostics: AcpExportDiagnostics,
     b_base_uri: String,
@@ -826,8 +826,8 @@ impl Gate<'_> {
             .unwrap_or_default()
     }
 
-    /// Start a `tunnel-client` session with the ACP export registered exactly
-    /// as `tunnel-client connect` registers it, and wait for its owner claim.
+    /// Start a `tunnel-exit-node` session with the ACP export registered exactly
+    /// as `tunnel-exit-node connect` registers it, and wait for its owner claim.
     async fn connect_device(&mut self) -> Result<String> {
         let handlers = HttpHandlers::new()
             .with_acp_exports(&self.config)
@@ -835,7 +835,7 @@ impl Gate<'_> {
         self.acp_diagnostics = handlers.acp_diagnostics_source();
         let client = timeout(
             STARTUP_TIMEOUT,
-            tunnel_client::connect_with_http_handlers(
+            tunnel_exit_node::connect_with_http_handlers(
                 ConnectOptions::new(self.config.clone()),
                 handlers,
             ),
@@ -902,7 +902,7 @@ impl Gate<'_> {
         self.b_acp_diagnostics = handlers.acp_diagnostics_source();
         let client = timeout(
             STARTUP_TIMEOUT,
-            tunnel_client::connect_with_http_handlers(
+            tunnel_exit_node::connect_with_http_handlers(
                 ConnectOptions::new(self.b_config.clone()),
                 handlers,
             ),
@@ -4276,7 +4276,7 @@ async fn run(
     let base = std::fs::read_to_string(&device_profile.config_path).map_err(HarnessError::Io)?;
     let fixture = fixture_binary_path()?;
     let text = device_config_text(&base, &acp_service.to_string(), &fixture, &workspace);
-    let mut config = tunnel_client::ConnectConfig::parse(&text)
+    let mut config = tunnel_exit_node::ConnectConfig::parse(&text)
         .map_err(|error| HarnessError::InvalidInput(format!("device config: {error}")))?;
     config.rotation = CLUSTER_ROTATION;
     config
@@ -4349,7 +4349,7 @@ async fn run(
         &fixture,
         workspace_b.path(),
     );
-    let mut config_b = tunnel_client::ConnectConfig::parse(&text_b)
+    let mut config_b = tunnel_exit_node::ConnectConfig::parse(&text_b)
         .map_err(|error| HarnessError::InvalidInput(format!("tenant-B device config: {error}")))?;
     config_b.rotation = CLUSTER_ROTATION;
     config_b

@@ -33,7 +33,7 @@ const WRITE_UNKNOWN: &str = "demo catalog write outcome unknown; reconcile befor
 
 const HTTP_FORWARD_PROFILE_CAPABILITY: &str = "http_forward_profile";
 const OPERATIONS_CAPABILITY: &str = "operations";
-const CLIENT_GROUP_ID_CAPABILITY: &str = "client_group_id";
+const EXIT_NODE_GROUP_ID_CAPABILITY: &str = "exit_node_group_id";
 
 /// Maximum bytes read from an operator configuration or certificate input.
 const MAX_INPUT_BYTES: u64 = MAX_PROVISIONING_FILE_BYTES;
@@ -190,6 +190,14 @@ pub(super) async fn revoke(
     Ok(())
 }
 
+/// Derive the exception boundary from the same validated relay configuration
+/// used at registration. An issuance setting alone cannot enable classical
+/// certificates on a direct listener.
+pub(super) fn uses_cloudfront(path: &Path) -> Result<bool, &'static str> {
+    let config = load_config(path)?;
+    Ok(config.cloudfront.is_some() && serves_http_proxy(&config))
+}
+
 fn load_config(path: &Path) -> Result<ServeConfig, &'static str> {
     let bytes = read_bounded(path).map_err(|_| CONFIG_ERROR)?;
     let input = std::str::from_utf8(&bytes).map_err(|_| CONFIG_ERROR)?;
@@ -232,7 +240,7 @@ fn service_capabilities(scope: &Scope, grouped: bool) -> serde_json::Value {
         "http_forward_profile": tunnel_http_forward::proxy::PROFILE_ID,
     });
     if grouped {
-        capabilities[CLIENT_GROUP_ID_CAPABILITY] =
+        capabilities[EXIT_NODE_GROUP_ID_CAPABILITY] =
             serde_json::Value::String(scope.group.to_string());
     }
     capabilities
@@ -266,7 +274,7 @@ fn is_demo_service(service: &ServiceRecord, scope: &Scope, device: Uuid) -> bool
         return false;
     }
 
-    match capabilities.get(CLIENT_GROUP_ID_CAPABILITY) {
+    match capabilities.get(EXIT_NODE_GROUP_ID_CAPABILITY) {
         Some(serde_json::Value::String(group)) => {
             !scope.group.is_nil() && group == &scope.group.to_string() && capabilities.len() == 3
         }
@@ -286,7 +294,7 @@ async fn connect_catalog(config: &ServeConfig) -> Result<RedisCatalog, &'static 
         client_key_path: config.redis_tls_client_key_path.clone(),
     };
     redis_connection::connect(
-        &config.redis_url,
+        &config.redis_endpoint().map_err(|_| AUTHORITY_ERROR)?,
         &config.redis_namespace,
         &config.deployment_incarnation,
         &material,
@@ -346,10 +354,10 @@ mod tests {
             standalone[HTTP_FORWARD_PROFILE_CAPABILITY],
             tunnel_http_forward::proxy::PROFILE_ID
         );
-        assert!(standalone.get(CLIENT_GROUP_ID_CAPABILITY).is_none());
+        assert!(standalone.get(EXIT_NODE_GROUP_ID_CAPABILITY).is_none());
 
         let grouped = service_capabilities(&scope(GROUP), true);
-        assert_eq!(grouped[CLIENT_GROUP_ID_CAPABILITY], GROUP.to_string());
+        assert_eq!(grouped[EXIT_NODE_GROUP_ID_CAPABILITY], GROUP.to_string());
     }
 
     #[test]

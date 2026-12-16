@@ -117,7 +117,7 @@ async fn main() -> std::process::ExitCode {
             let workspace = PathBuf::from(&arguments[1]);
             match arguments[3].as_str() {
                 // This runtime, torn down when `main` returns: the flavour
-                // `tunnel-client` runs on, where whether the supervisor task
+                // `tunnel-exit-node` runs on, where whether the supervisor task
                 // is polled first is a race.
                 "multi" => {
                     tunnel_mcp_fixture::run_supervise_then_return(&workspace, wait_for_reap).await;

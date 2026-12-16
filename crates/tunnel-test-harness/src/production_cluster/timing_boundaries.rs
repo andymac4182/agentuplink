@@ -38,8 +38,8 @@ use tunnel_catalog::{
     DeviceIdentity, DeviceListFilter, DeviceSummary, GrantSnapshot, GrantSpec, OwnerClaim,
     OwnerClaimRequest, OwnerToken, SharedCatalog, SignedMembershipRecord,
 };
-use tunnel_client::{ConnectOptions, ConnectionHandle, TransportProfile};
 use tunnel_core::RotationConfig;
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle, TransportProfile};
 use uuid::Uuid;
 
 /// The relay's current defaults are intentionally named here so a future
@@ -1356,18 +1356,18 @@ async fn cleanup_connector(client: &ConnectionHandle, label: &str) -> Vec<String
 }
 
 fn is_expected_rotation_deadline_stop(
-    error: &tunnel_client::ClientError,
-    readiness: &tunnel_client::Readiness,
+    error: &tunnel_exit_node::ClientError,
+    readiness: &tunnel_exit_node::Readiness,
 ) -> bool {
     matches!(
         error,
-        tunnel_client::ClientError::Transport {
+        tunnel_exit_node::ClientError::Transport {
             scope: "control read",
             ..
         }
     ) && matches!(
         readiness,
-        tunnel_client::Readiness::Closed { reason } if reason == "control read failed"
+        tunnel_exit_node::Readiness::Closed { reason } if reason == "control read failed"
     )
 }
 
@@ -2297,7 +2297,7 @@ async fn run_lease_withdrawal(
 
     let mut fresh = timeout(
         super::STARTUP_TIMEOUT,
-        tunnel_client::connect(ConnectOptions {
+        tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: CancellationToken::new(),
             profile: TransportProfile::M2,
@@ -3238,7 +3238,7 @@ fn rotation_timeout_diagnostics(
     barrier: &RotationBarrier,
     expected_session_id: &str,
     expected_epoch: u64,
-    status: &tunnel_client::ConnectionStatus,
+    status: &tunnel_exit_node::ConnectionStatus,
     snapshot: Option<&RelaySnapshot>,
 ) -> String {
     let barrier = format!(
@@ -3351,10 +3351,12 @@ fn rotation_timeout_diagnostics(
     format!("{barrier}; {cli}; {relay}; cli_stop_supervisor_error=reported_by_cleanup_epilogue")
 }
 
-async fn connect_rotation_client(config: tunnel_client::ConnectConfig) -> Result<ConnectionHandle> {
+async fn connect_rotation_client(
+    config: tunnel_exit_node::ConnectConfig,
+) -> Result<ConnectionHandle> {
     timeout(
         super::STARTUP_TIMEOUT,
-        tunnel_client::connect(ConnectOptions {
+        tunnel_exit_node::connect(ConnectOptions {
             config,
             cancellation: CancellationToken::new(),
             profile: TransportProfile::M2,
@@ -3536,7 +3538,7 @@ async fn wait_for_public_unready(consumer_addr: SocketAddr, server_ca_der: &[u8]
 #[cfg(test)]
 mod terminal_cleanup_tests {
     use super::is_expected_rotation_deadline_stop;
-    use tunnel_client::{ClientError, Readiness};
+    use tunnel_exit_node::{ClientError, Readiness};
 
     #[test]
     fn accepts_only_the_authoritative_deadline_control_terminal() {

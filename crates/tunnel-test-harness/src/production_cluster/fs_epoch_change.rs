@@ -2,7 +2,7 @@
 //! while the device's **control session is replaced and the owner claim takes
 //! a strictly greater epoch**, over the real cluster: a consumer WSS session
 //! through the owning relay's public route, the owner actor, the device data
-//! WebSocket and `tunnel-client`'s filesystem export.
+//! WebSocket and `tunnel-exit-node`'s filesystem export.
 //!
 //! This is M4-06's *control-epoch change* clause.  [`docs/filesystem-api.md`]
 //! names it in the same sentence as this gate's predecessor's event:
@@ -40,7 +40,7 @@
 //! quietly answered.
 //!
 //! **The epoch change is genuinely acquired, not simulated.**  Nothing here
-//! writes an epoch number.  `tunnel-client` has no automatic reconnect — its
+//! writes an epoch number.  `tunnel-exit-node` has no automatic reconnect — its
 //! documented transport-failure policy is to "close control and data and
 //! require a fresh session" — so the gate stops the connector, waits for the
 //! authoritative catalog to report the owner *released*, and starts a second
@@ -109,7 +109,7 @@
 use std::time::{Duration, Instant};
 
 use tokio::time::{sleep, timeout};
-use tunnel_client::{
+use tunnel_exit_node::{
     ConnectOptions, FsExportSettings, LocalExport, LocalExportKind, http_forward::HttpHandlers,
 };
 use tunnel_fs_ninep::{GETATTR_BASIC, Message, flags::O_RDONLY};
@@ -837,7 +837,7 @@ async fn run(
     // the epoch it claims.
     let mut first = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect_with_http_handlers(
+        tunnel_exit_node::connect_with_http_handlers(
             ConnectOptions::new(device_profile.config.clone()),
             HttpHandlers::new(),
         ),
@@ -846,7 +846,7 @@ async fn run(
     .map_err(|_| HarnessError::Timeout("fs epoch change device startup timed out".into()))?
     .map_err(|error| HarnessError::Process(format!("fs epoch change device: {error}")))?;
 
-    let mut second_client: Option<tunnel_client::ConnectionHandle> = None;
+    let mut second_client: Option<tunnel_exit_node::ConnectionHandle> = None;
     let scenario = async {
         let session = timeout(STARTUP_TIMEOUT, first.wait_ready())
             .await
@@ -905,9 +905,9 @@ async fn exercise(
     cluster: &ProductionCluster,
     harness: &RunningHarness,
     proxy: &ProxyHandle,
-    first: &tunnel_client::ConnectionHandle,
-    second_client: &mut Option<tunnel_client::ConnectionHandle>,
-    config: &tunnel_client::ConnectConfig,
+    first: &tunnel_exit_node::ConnectionHandle,
+    second_client: &mut Option<tunnel_exit_node::ConnectionHandle>,
+    config: &tunnel_exit_node::ConnectConfig,
     tenant_id: Uuid,
     device_id: Uuid,
     service: Uuid,
@@ -1121,7 +1121,7 @@ async fn exercise(
 
     let mut replacement = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect_with_http_handlers(
+        tunnel_exit_node::connect_with_http_handlers(
             ConnectOptions::new(config.clone()),
             HttpHandlers::new(),
         ),

@@ -3,7 +3,7 @@
 //! through the gate-2 `forward`/`serve` bridge (M8 chunk 3).
 //!
 //! The client is `agent-client-protocol` / `agent-client-protocol-http`
-//! `=2.1.0` — the same artifacts `tunnel-acp` pins for the profile tables, so
+//! `=5.9.0` — the same artifacts `tunnel-acp` pins for the profile tables, so
 //! this is the first thing in this repository that is interoperability
 //! evidence rather than a table asserting itself.  It speaks cleartext HTTP/2
 //! with prior knowledge to a loopback gateway, because the pinned profile
@@ -43,13 +43,14 @@ mod common;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use agent_client_protocol::Agent;
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema::{
     ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
     SessionNotification, StopReason, TextContent,
 };
-use agent_client_protocol::{Agent, ConnectionTo};
 use agent_client_protocol_http::HttpClient;
 use common::{acp_export, gateway, http2_client, sse_payloads, within};
 use serde_json::Value;
@@ -99,12 +100,12 @@ async fn the_pinned_client_completes_a_v1_conversation_with_a_permission_callbac
     let outcome: Arc<OnceLock<StopReason>> = Arc::new(OnceLock::new());
     let seen_stop = Arc::clone(&outcome);
 
-    let client = HttpClient::with_endpoint_and_client(&endpoint, http2_client())
+    let client = HttpClient::from_http_client(&endpoint, http2_client())
         .expect("the pinned client accepts the gateway endpoint");
 
     within(
         agent_client_protocol::Client
-            .builder()
+            .v1()
             .on_receive_notification(
                 async move |notification: SessionNotification, _context| {
                     let _ = updates.send(update_text(&notification));
@@ -290,10 +291,10 @@ async fn the_pinned_clients_own_delete_ends_the_child() {
     let observed = Arc::clone(&pids);
     let live = export.clone();
 
-    let client = HttpClient::with_endpoint_and_client(&endpoint, http2_client()).expect("endpoint");
+    let client = HttpClient::from_http_client(&endpoint, http2_client()).expect("endpoint");
     within(
         agent_client_protocol::Client
-            .builder()
+            .v1()
             .on_receive_notification(
                 async move |_notification: SessionNotification, _context| Ok(()),
                 agent_client_protocol::on_receive_notification!(),

@@ -41,11 +41,11 @@ use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{
     Catalog, CatalogError, RedisCatalog, RedisMembershipPublisher, SignedMembershipRecord,
 };
-use tunnel_client::{
+use tunnel_core::RotationConfig;
+use tunnel_exit_node::{
     ConnectConfig, ConnectOptions, CredentialConfig, LimitsConfig, LocalExport, LocalExportKind,
     connect,
 };
-use tunnel_core::RotationConfig;
 use tunnel_test_harness::cluster_fixture::{
     FixturePeerKey, MembershipRecordOptions, RelayNodeFixture, TestMembershipAuthority,
 };
@@ -80,6 +80,10 @@ const EXCHANGE_DEADLINE: Duration = Duration::from_secs(8);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(8);
 const TRANSITION_DEADLINE: Duration = Duration::from_secs(25);
 const PEER_PROBE_DEADLINE: Duration = Duration::from_secs(4);
+// Quinn keeps a closed QUIC connection until its bounded three-PTO close
+// timer expires.  Two seconds is enough on an idle host but can expire before
+// the runtime gets three loss-probe turns while the full M8 gate is busy.
+const PEER_PROBE_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 const RECORD_LIFETIME_SECONDS: i64 = 55;
 /// B's convergence hold: the configuration floor, twice this fixture's 2 s
@@ -361,7 +365,7 @@ struct RekeyFixture {
     b_next_key_pem: String,
     client_config: ConnectConfig,
     processes: Vec<RelayProcessSlot>,
-    client: Option<tunnel_client::ConnectionHandle>,
+    client: Option<tunnel_exit_node::ConnectionHandle>,
     next_a_version: u64,
 }
 
@@ -769,21 +773,25 @@ impl RekeyFixture {
 
     /// Dial relay B's private listener afresh as relay A, approving only
     /// `pin`: accepted exactly when B's new handshake presents it.
-    async fn b_presents(&self, pin: SpkiSha256) -> Result<PeerProbeOutcome> {
+    async fn b_presents(&self, pin: SpkiSha256, phase: &str) -> Result<PeerProbeOutcome> {
         probe_relay_peer(
             self.b_peer_bind,
             &self.a_credential,
             &self.peer_ca_pem,
+            [self.old_spki, self.new_spki],
             pin,
             PEER_PROBE_DEADLINE,
         )
         .await
+        .map_err(|error| {
+            HarnessError::Process(format!("peer probe {phase} expected {pin}: {error}"))
+        })
     }
 
     async fn wait_b_presents(&self, pin: SpkiSha256, phase: &str, deadline: Instant) -> Result<()> {
         let end = (Instant::now() + TRANSITION_DEADLINE).min(deadline);
         loop {
-            let outcome = self.b_presents(pin).await?;
+            let outcome = self.b_presents(pin, phase).await?;
             if outcome.accepted() {
                 return Ok(());
             }
@@ -1027,8 +1035,8 @@ impl RekeyFixture {
         let initial_owner = self.owner(deadline).await?;
         self.echo_via_a_until("rekey-initial", deadline).await?;
         let canary_initial = true;
-        let old_presented_initially = self.b_presents(self.old_spki).await?;
-        let new_presented_initially = self.b_presents(self.new_spki).await?;
+        let old_presented_initially = self.b_presents(self.old_spki, "initial-old").await?;
+        let new_presented_initially = self.b_presents(self.new_spki, "initial-new").await?;
 
         let b_sampler = ReadinessSampler::start(self.b_consumer_bind, self.server_ca_der.clone());
         let a_sampler = ReadinessSampler::start(self.a_consumer_bind, self.server_ca_der.clone());
@@ -1042,7 +1050,9 @@ impl RekeyFixture {
         )
         .await?;
         let mismatched_refused = !self.b_stderr().contains("peer identity staged");
-        let new_presented_after_refusal = self.b_presents(self.new_spki).await?;
+        let new_presented_after_refusal = self
+            .b_presents(self.new_spki, "after-mismatched-trigger")
+            .await?;
 
         // ---- phase 1b: the operator fixes the key; the trigger stages -----
         std::fs::write(&self.b_next_key_path, self.b_next_key_pem.as_bytes())?;
@@ -1055,16 +1065,16 @@ impl RekeyFixture {
         // unapproved successor must still not serve.  A condition, not a
         // fixed sleep: the checkpoint authority counts every reconcile.
         self.wait_reconciles(4, deadline).await?;
-        let new_presented_while_staged = self.b_presents(self.new_spki).await?;
-        let old_presented_while_staged = self.b_presents(self.old_spki).await?;
+        let new_presented_while_staged = self.b_presents(self.new_spki, "staged-new").await?;
+        let old_presented_while_staged = self.b_presents(self.old_spki, "staged-old").await?;
 
         // ---- phase 2: the publisher approves both; B switches -------------
         self.refresh_a().await?;
         self.publish_b(2, &[&self.old_key, &self.new_key]).await?;
         self.wait_b_presents(self.new_spki, "switch", deadline)
             .await?;
-        let new_presented_after_switch = self.b_presents(self.new_spki).await?;
-        let old_presented_after_switch = self.b_presents(self.old_spki).await?;
+        let new_presented_after_switch = self.b_presents(self.new_spki, "switched-new").await?;
+        let old_presented_after_switch = self.b_presents(self.old_spki, "switched-old").await?;
         self.wait_b_logged(&["peer identity switched"], "switch log", deadline)
             .await?;
         let switch_logged = true;
@@ -1083,8 +1093,8 @@ impl RekeyFixture {
         let retired_logged = true;
         let canary_after_retirement_attempts =
             self.echo_via_a_until("rekey-retired", deadline).await?;
-        let new_presented_after_retirement = self.b_presents(self.new_spki).await?;
-        let old_presented_after_retirement = self.b_presents(self.old_spki).await?;
+        let new_presented_after_retirement = self.b_presents(self.new_spki, "retired-new").await?;
+        let old_presented_after_retirement = self.b_presents(self.old_spki, "retired-old").await?;
         let final_owner = self.owner(deadline).await?;
         let device_generation_final = self.device_generation()?;
         let (b_readiness_samples, b_unready_samples) = b_sampler.stop().await?;
@@ -1249,7 +1259,8 @@ async fn probe_relay_peer(
     relay_peer_bind: SocketAddr,
     credential: &PeerCredential,
     peer_ca_pem: &str,
-    relay_spki: SpkiSha256,
+    approved_spkis: [SpkiSha256; 2],
+    expected_spki: SpkiSha256,
     deadline: Duration,
 ) -> Result<PeerProbeOutcome> {
     let client_config = load_peer_client_config_from_pem(
@@ -1260,51 +1271,73 @@ async fn probe_relay_peer(
     .map_err(|error| HarnessError::Pki(format!("{} peer client TLS: {error}", credential.label)))?;
     let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint.set_default_client_config(client_config);
-    let pins = ApprovedPeerPins::new([relay_spki])
+    let pins = ApprovedPeerPins::new(approved_spkis)
         .map_err(|error| HarnessError::Pki(format!("relay pin set: {error}")))?;
     let client = PeerClient::new(endpoint.clone(), pins, PeerTransportLimits::default())
         .map_err(|error| HarnessError::Process(format!("peer client: {error}")))?;
-    let outcome = timeout(deadline, async {
-        let connection = match client
-            .connect(PeerDestination::new(relay_peer_bind, "localhost"))
-            .await
-        {
-            Ok(connection) => connection,
-            Err(error) => {
-                return Ok::<_, HarnessError>(PeerProbeOutcome::Rejected(classify(&error)));
+    let outcome =
+        timeout(deadline, async {
+            let connection = match client
+                .connect(PeerDestination::new(relay_peer_bind, "localhost"))
+                .await
+            {
+                Ok(connection) => connection,
+                Err(error) => {
+                    return Ok::<_, HarnessError>(PeerProbeOutcome::Rejected(classify(&error)));
+                }
+            };
+            if connection.peer_identity().spki_sha256() != expected_spki {
+                let _ = connection.shutdown().await;
+                return Ok(PeerProbeOutcome::Rejected("spki_mismatch".to_owned()));
             }
-        };
-        let request = Request::builder()
-            .method("GET")
-            .uri("https://localhost/internal/v1/health")
-            .body(())
-            .map_err(|error| HarnessError::Http(format!("peer health request: {error}")))?;
-        let mut stream = match connection.open(request).await {
-            Ok(stream) => stream,
-            Err(error) => return Ok(PeerProbeOutcome::Rejected(classify(&error))),
-        };
-        if let Err(error) = stream.finish().await {
-            return Ok(PeerProbeOutcome::Rejected(classify(&error)));
-        }
-        match stream.recv_response().await {
-            Ok(response) if response.status().is_success() => Ok(PeerProbeOutcome::Accepted),
-            Ok(response) => Ok(PeerProbeOutcome::Rejected(format!(
-                "status_{}",
-                response.status().as_u16()
-            ))),
-            Err(error) => Ok(PeerProbeOutcome::Rejected(classify(&error))),
-        }
-    })
-    .await
-    .unwrap_or(Ok(PeerProbeOutcome::Rejected("timeout".to_owned())))?;
+            let request = Request::builder()
+                .method("GET")
+                .uri("https://localhost/internal/v1/health")
+                .body(())
+                .map_err(|error| HarnessError::Http(format!("peer health request: {error}")))?;
+            let mut stream = match connection.open(request).await {
+                Ok(stream) => stream,
+                Err(error) => return Ok(PeerProbeOutcome::Rejected(classify(&error))),
+            };
+            if let Err(error) = stream.finish().await {
+                return Ok(PeerProbeOutcome::Rejected(classify(&error)));
+            }
+            let status = match stream.recv_response().await {
+                Ok(response) => response.status(),
+                Err(error) => return Ok(PeerProbeOutcome::Rejected(classify(&error))),
+            };
+            // The peer health route has an empty response body, but observing its
+            // end-of-body is still part of a clean HTTP/3 stream teardown.  A
+            // header-only probe leaves the h3 stream live while PeerClient tries
+            // to drain its connection, so the endpoint can never become idle.
+            while let Some(_chunk) = stream.recv_chunk().await.map_err(|error| {
+                HarnessError::Process(format!("peer health response body: {error}"))
+            })? {}
+            if status.is_success() {
+                Ok(PeerProbeOutcome::Accepted)
+            } else {
+                Ok(PeerProbeOutcome::Rejected(format!(
+                    "status_{}",
+                    status.as_u16()
+                )))
+            }
+        })
+        .await
+        .unwrap_or(Ok(PeerProbeOutcome::Rejected("timeout".to_owned())))?;
+    endpoint.close(quinn::VarInt::from_u32(0), b"probe done");
     client
         .shutdown()
         .await
         .map_err(|error| HarnessError::Process(format!("peer client shutdown: {error}")))?;
-    endpoint.close(quinn::VarInt::from_u32(0), b"probe done");
-    timeout(Duration::from_secs(2), endpoint.wait_idle())
+    drop(client);
+    timeout(PEER_PROBE_DRAIN_DEADLINE, endpoint.wait_idle())
         .await
-        .map_err(|_| HarnessError::Timeout("peer probe endpoint drain".into()))?;
+        .map_err(|_| {
+            HarnessError::Timeout(format!(
+                "peer probe endpoint drain (open_connections={})",
+                endpoint.open_connections()
+            ))
+        })?;
     Ok(outcome)
 }
 
@@ -1619,7 +1652,7 @@ fn write_client_config(
     Ok(config)
 }
 
-async fn connect_fresh(config: &ConnectConfig) -> Result<tunnel_client::ConnectionHandle> {
+async fn connect_fresh(config: &ConnectConfig) -> Result<tunnel_exit_node::ConnectionHandle> {
     timeout(
         CONNECT_DEADLINE,
         connect(ConnectOptions::new(config.clone())),
@@ -1744,7 +1777,7 @@ async fn post_echo(probe: EchoProbe<'_>) -> Result<(u16, Vec<u8>)> {
         .add(CertificateDer::from(server_ca_der.to_vec()))
         .map_err(|error| HarnessError::Http(format!("{phase} echo root: {error}")))?;
     let client_config =
-        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|error| HarnessError::Http(format!("{phase} echo TLS: {error}")))?
             .with_root_certificates(roots)

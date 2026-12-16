@@ -9,6 +9,6 @@
     "node": ">=24.0.0"
   },
   "devDependencies": {
-    "electron": "45.6.1"
+    "electron": "45.7.0"
   }
 }

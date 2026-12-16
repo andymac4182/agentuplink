@@ -5,7 +5,7 @@
 #
 #   scripts/m6-redis-restart-verify.sh
 #
-# 1. Builds `tunnel-relay` and `tunnel-client` into the caller's target
+# 1. Builds `tunnel-relay` and `tunnel-exit-node` into the caller's target
 #    directory, so the gate never runs a stale client.
 # 2. Runs `m6c65_redis_restart_keeps_the_namespace_and_refuses_lost_data`
 #    (`crates/tunnel-relay/tests/m6_provisioning_process.rs`).  It starts its
@@ -52,16 +52,16 @@ fi
 
 target_dir=${CARGO_TARGET_DIR:-$(pwd)/target}
 if [ -n "${M6_REDIS_RESTART_BIN_DIR:-}" ]; then
-  export TUNNEL_CLIENT_BIN="$M6_REDIS_RESTART_BIN_DIR/tunnel-client"
+  export TUNNEL_EXIT_NODE_BIN="$M6_REDIS_RESTART_BIN_DIR/tunnel-exit-node"
   export TUNNEL_RELAY_BIN="$M6_REDIS_RESTART_BIN_DIR/tunnel-relay"
 else
-  export TUNNEL_CLIENT_BIN="$target_dir/debug/tunnel-client"
+  export TUNNEL_EXIT_NODE_BIN="$target_dir/debug/tunnel-exit-node"
 fi
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/m6-redis-restart-verify.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-echo "m6-redis-restart-verify: build tunnel-relay and tunnel-client" >&2
-cargo build --locked -p tunnel-relay -p tunnel-client --bins
+echo "m6-redis-restart-verify: build tunnel-relay and tunnel-exit-node" >&2
+cargo build --locked -p tunnel-relay -p tunnel-exit-node --bins
 
 echo "m6-redis-restart-verify: Redis restart gate (M6-C65)" >&2
 cargo test -p tunnel-relay --test m6_provisioning_process --locked -- --ignored --nocapture \
@@ -75,7 +75,7 @@ for needle in "test result: ok. 1 passed" "m6c65-unattended ok nonce=" "relay_re
   "m6c65-reattest-refused ok nonce=" \
   "m6c65-rollback ok nonce=" "class=continuity" \
   "m6c65-empty ok nonce=" "class=unbound" \
-  "client=$TUNNEL_CLIENT_BIN"; do
+  "client=$TUNNEL_EXIT_NODE_BIN"; do
   if ! grep -q -- "$needle" "$scratch/restart.log"; then
     echo "m6-redis-restart-verify: FAILED: output lacks '$needle'" >&2
     exit 1
@@ -89,7 +89,7 @@ cargo test -p tunnel-relay --test m6_provisioning_process --locked -- --ignored 
 cat "$scratch/readyz.log"
 for needle in "test result: ok. 1 passed" "m6c67-paused ok nonce=" \
   "m6c67-restart ok nonce=" "run_changed" "relay_restarts=0" \
-  "m6c67-empty ok nonce=" "unbound" "client=$TUNNEL_CLIENT_BIN"; do
+  "m6c67-empty ok nonce=" "unbound" "client=$TUNNEL_EXIT_NODE_BIN"; do
   if ! grep -q -- "$needle" "$scratch/readyz.log"; then
     echo "m6-redis-restart-verify: FAILED: readiness output lacks '$needle'" >&2
     exit 1

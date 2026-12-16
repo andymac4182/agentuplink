@@ -28,6 +28,7 @@ import tomllib
 import uuid
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import prepare  # noqa: E402
 from status import Service, Status  # noqa: E402
@@ -36,10 +37,10 @@ from status import Service, Status  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PREPARE = Path(__file__).with_name("prepare.py").resolve()
 RELAY_BINARY = REPO_ROOT / "target/debug/tunnel-relay"
-CLIENT_BINARY = REPO_ROOT / "target/debug/tunnel-client"
+CLIENT_BINARY = REPO_ROOT / "target/debug/tunnel-exit-node"
 HTTP_METHOD = "http-proxy-v1"
-CLIENT_GROUP_HEADER = "X-Client-Group-ID"
-CLIENT_ID_HEADER = "X-Client-ID"
+EXIT_NODE_GROUP_HEADER = "X-Exit-Node-Group-ID"
+EXIT_NODE_ID_HEADER = "X-Exit-Node-ID"
 SERVICE_ID_HEADER = "X-Service-ID"
 
 
@@ -176,6 +177,7 @@ class Layout:
     client_a_id: str
     client_b_id: str
     group_id: str
+    consumer_ca: Path
     client_a_config: Path
     client_b_config: Path
     records: Path
@@ -184,14 +186,44 @@ class Layout:
     set_grant: Path
 
 
-def _write_server_tls(root: Path, scratch: Path) -> Path:
-    """Create a local relay CA and two server leaves with an IP SAN."""
+def _write_server_tls(root: Path, scratch: Path) -> tuple[Path, Path]:
+    """Create direct ML-DSA device TLS and classical consumer TLS identities."""
     private = root / "private-ca"
     relay_credentials = root / "relay/credentials"
-    ca_key = private / "local-relay-ca-key.pem"
-    ca_certificate = private / "local-relay-ca.pem"
-    prepare._ca(ca_key, ca_certificate, "Agent Uplink local relay CA")
-    for name in ("device-server", "consumer-server"):
+    device_ca_key = private / "local-device-ca-key.pem"
+    device_ca_certificate = private / "local-device-ca.pem"
+    consumer_ca_key = private / "local-consumer-ca-key.pem"
+    consumer_ca_certificate = private / "local-consumer-ca.pem"
+    # The device listener is a direct endpoint: use the same ML-DSA-65
+    # profile as direct exit-node credentials and keep its trust root separate.
+    prepare._ca(
+        device_ca_key,
+        device_ca_certificate,
+        "Agent Uplink local device CA",
+        algorithm=prepare.ML_DSA_65,
+    )
+    # curl/Node consume the public listener through ordinary HTTPS. Keep this
+    # independent classical identity for client compatibility.
+    prepare._ca(
+        consumer_ca_key,
+        consumer_ca_certificate,
+        "Agent Uplink local consumer CA",
+        algorithm=prepare.CLASSICAL_P256,
+    )
+    for name, ca_certificate, ca_key, algorithm in (
+        (
+            "device-server",
+            device_ca_certificate,
+            device_ca_key,
+            prepare.ML_DSA_65,
+        ),
+        (
+            "consumer-server",
+            consumer_ca_certificate,
+            consumer_ca_key,
+            prepare.CLASSICAL_P256,
+        ),
+    ):
         key = relay_credentials / f"{name}-key.pem"
         csr = scratch / f"{name}.csr"
         certificate = scratch / f"{name}.pem"
@@ -205,12 +237,13 @@ def _write_server_tls(root: Path, scratch: Path) -> Path:
             scratch,
             "server",
             "IP:127.0.0.1",
+            algorithm=algorithm,
         )
         prepare._write(
             relay_credentials / f"{name}-chain.pem",
             certificate.read_bytes() + ca_certificate.read_bytes(),
         )
-    return ca_certificate
+    return device_ca_certificate, consumer_ca_certificate
 
 
 def _rewrite_relay_config(
@@ -293,6 +326,51 @@ def _rewrite_client_config(
     prepare._write(path, text)
 
 
+def _prepare_direct_client(root: Path, config: Path, scratch: Path) -> None:
+    """Replace the staged CloudFront viewer credential with a direct one."""
+    device = root / "device"
+    credentials = device / "credentials"
+    for name in (
+        "device-key.pem",
+        "device.csr",
+        "device-cert.pem",
+        "device-cert-chain.pem",
+        "device-ca.pem",
+    ):
+        (credentials / name).unlink(missing_ok=True)
+
+    ca_key = root / "private-ca/device-ca-key.pem"
+    ca_certificate = root / "private-ca/device-ca.pem"
+    prepare._ca(
+        ca_key,
+        ca_certificate,
+        "Agent Uplink synthetic direct device CA",
+        algorithm=prepare.ML_DSA_65,
+    )
+    csr = prepare._make_device_key(device, config)
+    certificate = credentials / "device-cert.pem"
+    prepare._sign(
+        csr,
+        ca_certificate,
+        ca_key,
+        certificate,
+        prepare._extensions(
+            "client",
+            f"URI:urn:agent-tunnel:device:{tomllib.loads(config.read_text(encoding='utf-8'))['device_id']}",
+            algorithm=prepare.ML_DSA_65,
+        ),
+        scratch,
+    )
+    prepare._write(
+        credentials / "device-cert-chain.pem",
+        certificate.read_bytes() + ca_certificate.read_bytes(),
+    )
+    csr.unlink(missing_ok=True)
+    prepare._copy(ca_certificate, credentials / "device-ca.pem")
+    prepare._copy(ca_certificate, root / "relay/credentials/device-ca.pem")
+    prepare._copy(certificate, root / "relay/credentials/device-cert.pem")
+
+
 def _prepare_second_client(
     root: Path,
     *,
@@ -324,7 +402,11 @@ def _prepare_second_client(
         device_ca_certificate,
         device_ca_key,
         certificate,
-        prepare._extensions("client", f"URI:urn:agent-tunnel:device:{device_id}"),
+        prepare._extensions(
+            "client",
+            f"URI:urn:agent-tunnel:device:{device_id}",
+            algorithm=prepare.ML_DSA_65,
+        ),
         scratch,
     )
     prepare._write(credentials / "device-cert-chain.pem", certificate.read_bytes() + device_ca_certificate.read_bytes())
@@ -348,7 +430,7 @@ def _write_catalog_changes(
     marker = 'http_forward_profile = "http-proxy-v1"\n'
     if text.count(marker) != 1:
         _fail("generated catalog did not contain one HTTP proxy service")
-    text = text.replace(marker, marker + f'client_group_id = "{group_id}"\n')
+    text = text.replace(marker, marker + f'exit_node_group_id = "{group_id}"\n')
     prepare._write(records, text)
 
     add_device = root / "relay/add-device-b.toml"
@@ -373,7 +455,7 @@ type = "http-forward"
 display_name = "Local demo B status"
 operations = ["http:invoke"]
 http_forward_profile = "{HTTP_METHOD}"
-client_group_id = "{group_id}"
+exit_node_group_id = "{group_id}"
 ''',
     )
     set_grant = root / "relay/set-grant-b.toml"
@@ -422,7 +504,7 @@ def _build_layout(root: Path) -> Layout:
     status_b_port = _free_port(used)
     with tempfile.TemporaryDirectory(dir=bundle / "private-ca") as temporary:
         scratch = Path(temporary)
-        relay_ca = _write_server_tls(bundle, scratch)
+        relay_ca, consumer_ca = _write_server_tls(bundle, scratch)
         _rewrite_relay_config(
             bundle,
             consumer_port=consumer_port,
@@ -436,6 +518,7 @@ def _build_layout(root: Path) -> Layout:
             device_port=device_port,
             upstream_port=status_a_port,
         )
+        _prepare_direct_client(bundle, client_a_config, scratch)
         prepare._copy(relay_ca, bundle / "device/credentials/relay-server-ca.pem")
         client_b_config = _prepare_second_client(
             bundle,
@@ -462,6 +545,7 @@ def _build_layout(root: Path) -> Layout:
         status_a_port=status_a_port,
         status_b_port=status_b_port,
         relay_ca=relay_ca,
+        consumer_ca=consumer_ca,
         service_id=service_id,
         client_a_id=client_a_id,
         client_b_id=client_b_id,
@@ -553,7 +637,7 @@ class LocalDemo:
         self._wait_for_direct("b")
 
     def _consumer_tls_ready(self) -> bool:
-        context = ssl.create_default_context(cafile=str(self.layout.relay_ca))
+        context = ssl.create_default_context(cafile=str(self.layout.consumer_ca))
         try:
             with socket.create_connection(("127.0.0.1", self.layout.consumer_port), timeout=0.5) as raw:
                 with context.wrap_socket(raw, server_hostname="127.0.0.1"):
@@ -596,11 +680,11 @@ class LocalDemo:
     def probe(self, selector: str) -> str | None:
         token = self._fresh_token()
         if selector == "a":
-            selector_header = (CLIENT_ID_HEADER, self.layout.client_a_id)
+            selector_header = (EXIT_NODE_ID_HEADER, self.layout.client_a_id)
         elif selector == "b":
-            selector_header = (CLIENT_ID_HEADER, self.layout.client_b_id)
+            selector_header = (EXIT_NODE_ID_HEADER, self.layout.client_b_id)
         elif selector == "group":
-            selector_header = (CLIENT_GROUP_HEADER, self.layout.group_id)
+            selector_header = (EXIT_NODE_GROUP_HEADER, self.layout.group_id)
         else:
             raise ValueError(selector)
         headers = (
@@ -620,7 +704,7 @@ class LocalDemo:
                     "--max-time",
                     "6",
                     "--cacert",
-                    str(self.layout.relay_ca),
+                    str(self.layout.consumer_ca),
                     "-H",
                     "@-",
                     "-H",

@@ -223,7 +223,7 @@ commit that has M6-C65 for any of this; `main-721ed2a` does not.
 ## 2. Before you start
 
 You need flyctl (this was written against `v0.4.106`), `openssl`, and a
-`tunnel-client` for the Mac from a release bundle ([operator.md](operator.md#1-download-and-verify)).
+`tunnel-exit-node` for the Mac from a release bundle ([operator.md](operator.md#1-download-and-verify)).
 
 ```text
 fly version
@@ -263,60 +263,44 @@ mkdir -m 700 ~/agentuplink-fly && cd ~/agentuplink-fly
 
 ### 3.1 Certificate authorities and server certificates
 
-The alpha ships no certificate authority. The commands below make throwaway
-ones, as [operator.md](operator.md#21-device-credentials) does; use your own
-issuer if you have one. Three separate CAs: one for the relay's server
-certificates, one for device certificates, one for Redis.
+Use a private issuer for a deployment. For a rehearsal, generate four
+independent ML-DSA-65 trust roots with OpenSSL 3.5 or later. Use a curl build
+with the same TLS support for the consumer checks. Stock macOS LibreSSL
+cannot run this procedure. The direct listener and the pinned Redis image
+require TLS 1.3 with `X25519MLKEM768`. Specify the same group when testing the
+consumer connection. Use the DNS names that clients will actually verify.
 
-```text
-for ca in relay-ca device-ca redis-ca; do
-  openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=agentuplink $ca" \
+```sh
+umask 077
+for ca in relay-ca device-ca consumer-ca redis-ca; do
+  openssl req -x509 -newkey ML-DSA-65 -nodes -days 365 -subj "/CN=agentuplink $ca" \
     -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
-    -addext subjectKeyIdentifier=hash -keyout $ca-key.pem -out $ca.pem
+    -addext subjectKeyIdentifier=hash -keyout "$ca-key.pem" -out "$ca.pem"
 done
 server_cert() {  # NAME CA SAN DAYS
-  openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$1" -keyout $1-key.pem -out $1.csr
-  printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\nsubjectAltName=%s\n' "$3" > $1.ext
-  openssl x509 -req -in $1.csr -CA $2.pem -CAkey $2-key.pem -CAcreateserial -days $4 -extfile $1.ext -out $1.pem
+  openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=$1" -keyout "$1-key.pem" -out "$1.csr"
+  printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\nsubjectAltName=%s\n' "$3" > "$1.ext"
+  openssl x509 -req -in "$1.csr" -CA "$2.pem" -CAkey "$2-key.pem" -CAcreateserial \
+    -days "$4" -extfile "$1.ext" -out "$1.pem"
+  openssl verify -CAfile "$2.pem" -purpose sslserver "$1.pem"
 }
 server_cert relay-server relay-ca DNS:agentuplink-relay.fly.dev 90
+server_cert consumer-server consumer-ca DNS:agentuplink-relay.fly.dev 90
 server_cert redis-server redis-ca DNS:agentuplink-redis.internal 365
 openssl rand -hex 24 > redis-password.txt
 ```
 
-The key identifiers (`subjectKeyIdentifier` on the CAs, and
-`subjectKeyIdentifier` plus `authorityKeyIdentifier=keyid` on each leaf) matter
-to strict clients: Python 3.13 and later refuse a server certificate whose
-authority key identifier has no key ID. OpenSSL 3 adds them by default;
-macOS's own `openssl` (LibreSSL) does not, and writes an authority key
-identifier without the key ID unless told (M6-C137). The live relay's
-certificate already carries both, so nothing deployed changes.
+Exit nodes trust `relay-ca.pem`. Use `device-ca.pem` to sign the exit nodes'
+CSRs, and configure the relay to trust that CA. Callers trust `consumer-ca.pem`.
+The relay verifies Redis against `redis-ca.pem`. Only the server certificate and
+its leaf key belong on each listener. Keep all CA private keys with the issuer.
 
-**Prefer an ECDSA P-256 relay server certificate (M6-C194).** A full TLS
-handshake with an RSA-2048 server key cost the relay about 605 µs of CPU,
-against about 79 µs with ECDSA P-256 (measured in memory on an M1 Pro,
-[operator.md section 2.2](operator.md#22-relay-listener-identities)), and
-every consumer connection, including each one refused `CONNECTION_LIMIT`,
-pays it. For the relay server certificate replace the key and extensions
-above with:
-
-```text
-openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=relay-server" \
-  -keyout relay-server-key.pem -out relay-server.csr
-printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\nsubjectAltName=%s\n' \
-  DNS:agentuplink-relay.fly.dev > relay-server.ext
-openssl x509 -req -in relay-server.csr -CA relay-ca.pem -CAkey relay-ca-key.pem -CAcreateserial \
-  -days 90 -extfile relay-server.ext -out relay-server.pem
-```
-
-The CA can stay RSA. The deployed relay's certificate is not changed by this
-recommendation; the next rotation (section 6.5) is the time to switch.
-
-The relay certificate lasts 90 days and the Redis one 365, because replacing
-the Redis certificate restarts Redis (section 6.5). This uses one server
-certificate for both relay listeners; the relay accepts
-separate ones (section 4 names both pairs). Anyone calling the consumer listener
-must trust `relay-ca.pem`, because the certificate is not from a public CA.
+Replace both relay listener leaves before 90 days and the Redis leaf before
+365 days or the CA expiry, whichever comes first. Redis rotation needs a
+restart and the continuity checks in section 6.5. If a public browser must
+reach the consumer listener, provision a browser-trusted chain there and
+assess its supported algorithms separately. The direct listener always
+requires its own ML-DSA-65 chain.
 
 ### 3.2 The consumer identity issuer
 
@@ -399,8 +383,8 @@ b64() { base64 < "$1" | tr -d '\n'; }
   echo "AT_DEVICE_TLS_CERT_CHAIN_B64=$(b64 relay-server.pem)"
   echo "AT_DEVICE_TLS_KEY_B64=$(b64 relay-server-key.pem)"
   echo "AT_DEVICE_CLIENT_CA_B64=$(b64 device-ca.pem)"
-  echo "AT_CONSUMER_TLS_CERT_CHAIN_B64=$(b64 relay-server.pem)"
-  echo "AT_CONSUMER_TLS_KEY_B64=$(b64 relay-server-key.pem)"
+  echo "AT_CONSUMER_TLS_CERT_CHAIN_B64=$(b64 consumer-server.pem)"
+  echo "AT_CONSUMER_TLS_KEY_B64=$(b64 consumer-server-key.pem)"
   echo "AT_OIDC_JWKS_B64=$(b64 oidc-jwks.json)"
 } | fly secrets import -a agentuplink-relay --stage
 fly secrets list -a agentuplink-redis
@@ -505,8 +489,8 @@ has no M6-C65 either (section 6.4).
 **Devices should run a pre-release built from `a8f105d` or later.** None
 was published when the relay was upgraded (2026-09-27 09:44 +10:00); the
 newest, `v0.1.0-main.36276174369.628dcb0edc35`, has the same relay code but
-lacks M6-C196 in `tunnel-client` (the M7-C95 give-up clock at the live-stream
-limit). The demo Mac's device runs a `tunnel-client` release build from
+lacks M6-C196 in `tunnel-exit-node` (the M7-C95 give-up clock at the live-stream
+limit). The demo Mac's device runs a `tunnel-exit-node` release build from
 `a8f105d` itself (section 6.3). Until 2026-09-27 the pairing was
 `v0.1.0-main.36139324781.6830ba79bdf6` with `fly-upgrade-b59db9a`: device and
 relay built from the same commit (demo-smoke defect D12, M6-C103). An older
@@ -749,14 +733,14 @@ Expect one machine, both checks passing, and `tunnel-relay listening:
 consumer=0.0.0.0:8443 device=0.0.0.0:9443` in the log. From the Mac:
 
 ```text
-curl --cacert ~/agentuplink-fly/relay-ca.pem https://agentuplink-relay.fly.dev/readyz
-tunnel-client connect --config ~/agentuplink-fly/device/client.toml --json
+curl --tlsv1.3 --curves X25519MLKEM768 --cacert ~/agentuplink-fly/consumer-ca.pem https://agentuplink-relay.fly.dev/readyz
+tunnel-exit-node connect --config ~/agentuplink-fly/device/client.toml --json
 ```
 
 In a second terminal, with a token from your issuer (section 3.2):
 
 ```text
-curl --cacert ~/agentuplink-fly/relay-ca.pem \
+curl --tlsv1.3 --curves X25519MLKEM768 --cacert ~/agentuplink-fly/consumer-ca.pem \
   -H "Authorization: Bearer $TOKEN" --data-binary hello \
   https://agentuplink-relay.fly.dev/v1/devices/<device UUID>/services/<service UUID>/echo
 ```
@@ -790,7 +774,7 @@ the `721ed2a` relay also worked. On Fly:
 - The log showed `tunnel-relay listening: consumer=0.0.0.0:8443
   device=0.0.0.0:9443` and then `tunnel-relay Redis restart continuity:
   interval_seconds=5`, and both checks passed.
-- From the Mac, with a `tunnel-client` built from `af23c2f`: `/readyz`
+- From the Mac, with a `tunnel-exit-node` built from `af23c2f`: `/readyz`
   returned `200`, the device reached `active`, and 150 of 150 echoes on
   one session returned `200`.
 - After `fly machine restart --signal SIGTERM`, the device went through
@@ -829,7 +813,7 @@ in place (it was running), and the device reconnected by itself each time.
   registry.fly.io/agentuplink-relay:main-6830ba7 --ha=false` logged `stopping`
   and `stopped: signal=SIGTERM`, then `listening` and `Redis restart
   continuity: interval_seconds=5`; both checks passed and `/readyz` answered
-  `200`. With `tunnel-client` from `v0.1.0-main.36139324781.6830ba79bdf6`:
+  `200`. With `tunnel-exit-node` from `v0.1.0-main.36139324781.6830ba79bdf6`:
   `ready` and `active`, then 150 of 150 echoes `200` with the canary; a token
   without `echo:invoke` got `403 FORBIDDEN` "the consumer access token does not
   grant this route's scope" (M6-C53; `main-77bfd28` answered `401`), and no
@@ -966,7 +950,7 @@ did not change (`recapture.log`, `fly machine list`).
   `/readyz` `200` right after the deploy were observed in session, no log
   kept; both checks show passing in `recapture.log` at 10:00:38.
 - **Old client across the upgrade.** The demo device, still on the `6830ba7`
-  `tunnel-client`, logged `disconnected TRANSPORT_ERROR`, backoff 756 ms,
+  `tunnel-exit-node`, logged `disconnected TRANSPORT_ERROR`, backoff 756 ms,
   `disconnected DEADLINE_EXCEEDED`, backoff 1,159 ms, `reconnecting`,
   `reconnected`, `ready` without a restart (its `connect-http.log` lines
   2862 to 2869, extracted into `recapture.log`; that log has no timestamps,
@@ -974,7 +958,7 @@ did not change (`recapture.log`, `fly machine list`).
   is the SIGTERM that replaced it). The echoes and the `tools/call
   demo_page` returning `200` on that client were observed in session, no log
   kept.
-- **New client.** A release build of `tunnel-client` from `a8f105d`, sha256
+- **New client.** A release build of `tunnel-exit-node` from `a8f105d`, sha256
   `465af0cb551d7847493bc3fc5b93d529e99f0a6ec924e22716e7c38ad42a5e79`
   (`recapture.log`), replaced the device process with the same profile and
   flags (`connect --config ~/agentuplink-fly/device/client.toml --json`). The
@@ -1030,12 +1014,12 @@ stopped: signal=SIGTERM`. `fly machine restart` sends SIGINT unless told
 otherwise; the relay handles SIGINT the same orderly way (measured on Fly:
 `stopping`, `stopped`, exit `0`), but SIGTERM is the production path. A
 restart ends every device session, and the device reconnects by itself if
-its `tunnel-client` comes from a release that has reconnect (`main` at or
+its `tunnel-exit-node` comes from a release that has reconnect (`main` at or
 after PR #94, M6-C23). **The device bundle must come from such a release.**
 From the coordinator's `fly logs` and `connect --json` output on
 2026-09-23:
 
-- With a `tunnel-client` release build from `721ed2a`, `fly machine restart
+- With a `tunnel-exit-node` release build from `721ed2a`, `fly machine restart
   <relay machine id> --signal SIGTERM` logged `stopping: signal=SIGTERM`,
   `stopped: signal=SIGTERM` and then `listening`. The device's
   `connect --json` output went `TRANSPORT_ERROR`, backoff, `reconnecting`,
@@ -1215,13 +1199,13 @@ Section 3.1 issues the relay's server certificate for 90 days and the CAs for
 the operator's same-device `add-credential` replacement flow. Read from the
 code, not measured:
 
-- **The relay's server certificate** (`relay-server.pem`) expires on day 91.
-  The relay keeps serving it; every new TLS handshake from a device or a
+- **Both relay server certificates** (`relay-server.pem` and `consumer-server.pem`) expire on day 91.
+  The relay keeps serving the existing certificates. Every new TLS handshake from a device or a
   consumer is then refused by the client, because rustls checks the validity
   window. `connect` fails to reach the relay, and `curl` reports an expired
   certificate. Sessions already open are not affected until they reconnect.
-  To rotate: issue a new `relay-server.pem` from the same `relay-ca.pem`
-  (section 3.1's `server_cert` line) and set the four relay certificate
+  Issue a new relay and consumer leaf under each original CA (section 3.1).
+  Set the four relay certificate
   secrets again with `fly secrets import -a agentuplink-relay` **without**
   `--stage`. That restarts the relay machine, which ends every device session;
   devices must reconnect. Redis is not touched, so the namespace survives.
@@ -1269,7 +1253,7 @@ code, not measured:
 
 Measured on Fly on 2026-09-25 (task row M6-C15), with the relay on
 `main-77bfd28` and one device. It replaces the Redis password and TLS
-certificate, all three CAs, the relay's server certificate, the consumer
+certificate, all four CAs, the relay's server certificate, the consumer
 issuer's signing key and the device's key and certificate, keeps the
 namespace, and ended with 150 of 150 echoes. **The relay was
 unavailable for about two minutes and ten seconds**, from step 2 to step 6.
@@ -1297,7 +1281,8 @@ fallback path, each device means:
 When this was measured, the catalog held one device and no tester. With
 testers enrolled, schedule the rotation with them. The relay CA and the
 consumer signing key are also in every device's and consumer's hands, so
-rotating those needs every device to import the new `relay-ca.pem` and every
+rotating those needs each device to import the new `relay-ca.pem`, callers to trust
+`consumer-ca.pem` and every
 token issuer to switch keys.
 
 0. Copy the whole credentials directory to a dated backup (`cp -Rp`, mode
@@ -1305,7 +1290,7 @@ token issuer to switch keys.
    new into a fresh subdirectory with section 3.1's commands, a new JWKS kid
    (section 3.2) and a new device (section 6.6's onboarding, with a new
    device UUID and service UUID). Check each new certificate against its new
-   CA with `openssl verify`, and run `tunnel-client doctor` on the new
+   CA with `openssl verify`, and run `tunnel-exit-node doctor` on the new
    profile, before anything touches Fly.
 1. Stage all eight relay secrets from the new files with
    `fly secrets import -a agentuplink-relay --stage` (section 4). The
@@ -1334,9 +1319,9 @@ token issuer to switch keys.
    digest. Use the new ID from here on.
 7. Register the new device with `add-device`, `add-service` and `set-grant`
    (section 6.6, dry runs first). Keep `add-device`'s `credential=`.
-8. From the Mac: `/readyz` with the new `relay-ca.pem`, connect the new
+8. From the Mac: `/readyz` with the new `consumer-ca.pem`, connect the new
    profile, then 150 echoes with a token signed by the new key. Also check
-   that the old credentials now fail: `curl --cacert <old relay-ca.pem>`
+   that the old credentials now fail: `curl --cacert <old consumer-ca.pem>`
    fails certificate verification, a token signed with the old key gets
    `401`, and the old device's `connect` exits `3` with "unknown CA".
    Restart the relay with `--signal SIGTERM` and check the device reconnects
@@ -1483,7 +1468,7 @@ oneoff() {
 
 Free, on the Mac: the tester's user, device and grant. The tester creates the
 device key and certificate request on their own machine with
-`tunnel-client credentials create`, exactly as in [operator.md section
+`tunnel-exit-node credentials create`, exactly as in [operator.md section
 2.1](operator.md#21-device-credentials), with their own device UUID and export
 (service) UUID in the profile, and sends you only the request; save it as
 `~/agentuplink-fly/tester-2/device.csr`. Sign it with
@@ -1552,7 +1537,7 @@ conflict: user already exists`; nothing was written, so fix the document and
 run that step again. Each write is one Redis script, so it happened completely
 or not at all.
 
-The tester then runs `tunnel-client connect` with their profile, and a token
+The tester then runs `tunnel-exit-node connect` with their profile, and a token
 from your issuer with their `sub` and `echo:invoke` gets `200` from the echo
 of section 6.3 on their device and service. Nothing on the relay restarts.
 
@@ -1619,7 +1604,7 @@ argument are refused. `PROOF_PREFIX` names the containers, network and volume
 (default `m6c60`).
 
 ```text
-TUNNEL_CLIENT=/path/to/tunnel-client deploy/fly/local-proof.sh
+TUNNEL_EXIT_NODE=/path/to/tunnel-exit-node deploy/fly/local-proof.sh
 ```
 
 Measured on the committed tree: log nonce
@@ -1636,7 +1621,7 @@ development differ only in the stop time.
 | `/readyz` through the published consumer port | `{"status":"ready"}` |
 | PID 1 in the relay container | `tunnel-relay`, uid 10001, no `AT_` variable in its environment |
 | Device listener, TLS client without a certificate | `tlsv13 alert certificate required` |
-| Host `tunnel-client` with its device certificate, then a consumer echo | HTTP 200, body = canary + payload |
+| Host `tunnel-exit-node` with its device certificate, then a consumer echo | HTTP 200, body = canary + payload |
 | `docker stop -t 60` on the relay with the device connected | `tunnel-relay stopping: signal=SIGTERM`, `stopped: signal=SIGTERM`, exit `0`, 407 ms |
 | The device when the relay stopped | At `b459155`: exit `4`, `TRANSPORT_ERROR`, retryable. At `332cf39`, a client with reconnect (M6-C23): it does not exit, it backs off and retries; the proof stops it after 5 s (M6-C92), exit `130`, `CANCELLED` "while waiting to reconnect (attempt 3, after TRANSPORT_ERROR)" |
 | A second relay on the same Redis | serves; the device reconnects and echoes |
@@ -1647,7 +1632,7 @@ development differ only in the stop time.
 
 **Re-run for M6-C91** on the committed tree: log nonce
 `m6c60-proof-20260924T111646Z-86279`, head `332cf39`, 0 uncommitted paths,
-arm64 relay image `ddb0496c8ea8`, a `tunnel-client` built from the same tree,
+arm64 relay image `ddb0496c8ea8`, a `tunnel-exit-node` built from the same tree,
 exit `0`. Every check above that the script asserts passed again. The three
 rows above that changed with the newer binaries (the device when the relay
 stopped, the relay across a Redis restart, a fresh relay on the restarted

@@ -33,13 +33,14 @@ struct Endpoints {
 }
 
 fn endpoints(server_limits: &PeerTransportLimits) -> TestResult<Endpoints> {
-    let ca_key = KeyPair::generate()?;
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
     let ca = ca_params.self_signed(&ca_key)?;
+    let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), &ca_key)?;
     let issue = |node: &str| -> TestResult<(String, String, crate::SpkiSha256)> {
-        let key = KeyPair::generate()?;
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
         let mut params = CertificateParams::new(vec!["localhost".into()])?;
         params.subject_alt_names.push(SanType::URI(
             format!("urn:agent-tunnel:peer:{node}").try_into()?,
@@ -49,7 +50,7 @@ fn endpoints(server_limits: &PeerTransportLimits) -> TestResult<Endpoints> {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        let cert = params.signed_by(&key, &ca, &ca_key)?;
+        let cert = params.signed_by(&key, &issuer)?;
         Ok((
             format!("{}{}", cert.pem(), ca.pem()),
             key.serialize_pem(),

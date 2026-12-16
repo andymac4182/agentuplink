@@ -443,8 +443,10 @@ pub(crate) fn tls_config(server_ca_der: &[u8]) -> Result<rustls::ClientConfig> {
     roots
         .add(CertificateDer::from(server_ca_der.to_vec()))
         .map_err(|error| HarnessError::Http(format!("consumer CA: {error}")))?;
-    rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|error| HarnessError::Http(format!("consumer TLS: {error}")))
-        .map(|builder| builder.with_root_certificates(roots).with_no_client_auth())
+    rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|error| HarnessError::Http(format!("consumer TLS: {error}")))
+    .map(|builder| builder.with_root_certificates(roots).with_no_client_auth())
 }

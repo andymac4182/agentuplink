@@ -534,10 +534,10 @@ use crate::{
     wire::{self, MAX_BODY_BYTES, MAX_CONTROL_BYTES},
 };
 
-mod client_group;
 pub(crate) mod cloudfront;
 /// Key proof in protocol on the device routes (task row E1-04).
 pub(crate) mod device_proof;
+mod exit_node_group;
 pub(crate) mod forward;
 /// The filesystem endpoint: descriptor, WSS upgrade and byte pump.
 pub(crate) mod fs;
@@ -751,7 +751,7 @@ pub(crate) struct HttpState {
     pub(crate) scoped_admission: Arc<ScopedAdmission>,
     /// Per-ingress scheduling hints only. Membership and grants are read on
     /// every request from the authenticated tenant's catalog.
-    group_turns: Arc<client_group::Turns>,
+    group_turns: Arc<exit_node_group::Turns>,
     /// Optional cluster forwarding context.  `None` preserves the local M1/M2
     /// listener behavior for single-relay deployments and existing tests.
     pub(crate) peer: Option<Arc<PeerRuntime>>,
@@ -3120,7 +3120,7 @@ async fn data(
     // `Authorization` header (after the readiness gate and device
     // authentication, before the socket limit) and nothing is done with it
     // until `on_upgrade`, after the `101`.  The connector
-    // relies on that (task row E1-34, `tunnel-client`
+    // relies on that (task row E1-34, `tunnel-exit-node`
     // `candidate_redial::DialFailure::RefusedBeforeUpgrade`): it redials a
     // candidate answered `429` or `503` with the same ticket, and keeps
     // admitting streams when those redials give up, because no relay can

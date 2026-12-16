@@ -714,7 +714,7 @@ impl Revocations {
         .await
         .map_err(|_| "credential probe deadline")?;
         match connected {
-            Err(tunnel_client::ClientError::Credential(_)) if denied => Ok(()),
+            Err(tunnel_exit_node::ClientError::Credential(_)) if denied => Ok(()),
             Err(_) => Err("credential probe did not reach required authenticated outcome"),
             Ok(mut handle) => {
                 let ready = timeout(PROCESS_BOUND, handle.wait_ready()).await;

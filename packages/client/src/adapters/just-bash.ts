@@ -1,7 +1,7 @@
 /**
  * The just-bash adapter: one granted export, seen as a shell's `IFileSystem`.
  *
- * `just-bash` 3.4.2's `IFileSystem` is handed to `new Bash({ fs })`. The shell
+ * `just-bash` 3.6.4's `IFileSystem` is handed to `new Bash({ fs })`. The shell
  * runs **in the consumer**; this adapter provides only the filesystem it reads
  * and writes. A VFS adapter does not expose the remote machine's installed
  * programs, and no host command executes anywhere.
@@ -56,7 +56,7 @@
  *
  * ## `Bash` must be constructed with one defense-in-depth exclusion
  *
- * just-bash 3.4.2 monkey-patches dangerous globals for the duration of a script
+ * just-bash 3.6.4 monkey-patches dangerous globals for the duration of a script
  * and **blocks `globalThis.setTimeout`**. A remote filesystem cannot work under
  * that: the shared client arms a timer for every request's deadline, so the
  * first `cat` fails with `security violation: globalThis.setTimeout is blocked
@@ -99,7 +99,7 @@ import { failureRecord, isAmbiguous, summarize, type OperationFailure } from './
 
 /**
  * Three of `IFileSystem`'s own option types are **not re-exported** by
- * `just-bash` 3.4.2's package root.
+ * `just-bash` 3.6.4's package root.
  *
  * `ReadFileOptions`, `WriteFileOptions` and `DirentEntry` are declared in
  * `dist/fs/interface.d.ts` and used in the interface's signatures, but the

@@ -29,8 +29,8 @@ use tempfile::{TempDir, tempdir};
 use tokio::time::{sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{OwnerToken, RedisMembershipPublisher};
-use tunnel_client::{ConnectOptions, ConnectionHandle, TransportProfile};
 use tunnel_cluster::membership::SignedMembershipRecord;
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle, TransportProfile};
 use tunnel_relay::{
     MembershipReadiness, MembershipUnreadyReason, PeerConsumerDiagnosticRole, PeerProbeState,
     PeerTransportDiagnosticOutcome, RelaySnapshot, StreamTerminalCause, StreamTerminalEvent,
@@ -1778,10 +1778,10 @@ fn is_exact_cluster_unready(body: Option<&[u8]>) -> bool {
         && value.get("execution").and_then(serde_json::Value::as_str) == Some("not_dispatched")
 }
 
-async fn connect_client(config: tunnel_client::ConnectConfig) -> Result<ConnectionHandle> {
+async fn connect_client(config: tunnel_exit_node::ConnectConfig) -> Result<ConnectionHandle> {
     timeout(
         super::STARTUP_TIMEOUT,
-        tunnel_client::connect(ConnectOptions {
+        tunnel_exit_node::connect(ConnectOptions {
             config,
             cancellation: CancellationToken::new(),
             profile: TransportProfile::M2,

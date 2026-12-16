@@ -375,8 +375,10 @@ async fn read_hash(
     }
     let bytes = reply_bytes(&values)?;
     let mut fields = values
-        .chunks_exact(2)
-        .map(|pair| (pair[0].clone(), pair[1].clone()))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[key, value]| (key.clone(), value.clone()))
         .collect::<Vec<_>>();
     fields.sort();
     Ok(Some((fields, bytes)))
@@ -467,8 +469,10 @@ async fn read_zset(
     }
     let bytes = reply_bytes(&values)?;
     let mut members = values
-        .chunks_exact(2)
-        .map(|pair| (pair[0].clone(), pair[1].clone()))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[key, value]| (key.clone(), value.clone()))
         .collect::<Vec<_>>();
     members.sort();
     Ok(Some((members, bytes)))

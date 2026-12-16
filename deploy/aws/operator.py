@@ -24,6 +24,36 @@ export PYTHONDONTWRITEBYTECODE=1
 scripts="$PWD/app/deploy/aws"
 """
 
+TERMINAL_NAMES = {
+    "Approve phone": "agentuplink-approve",
+    "Call hosted group": "agentuplink-call",
+    "Copy enrollment password": "agentuplink-password",
+    "Enroll a new client": "agentuplink-enroll",
+    "Start local client": "agentuplink-start",
+    "Test two clients locally": "agentuplink-local-test",
+}
+
+
+def install_terminal_shortcuts(base, labels):
+    """Link to the same Finder launchers without changing shell profiles or PATH."""
+    directory = Path.home() / ".local" / "bin"
+    for folder in (directory.parent, directory):
+        folder.mkdir(mode=0o700, exist_ok=True)
+        info = folder.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError("Use a private, user-owned terminal shortcut directory")
+    pending = {}
+    for label in labels:
+        dest = directory / TERMINAL_NAMES[label]
+        target = base / (label + ".command")
+        if dest.is_symlink() and dest.readlink() == target:
+            continue
+        if os.path.lexists(dest):
+            raise FileExistsError(dest.name)
+        pending[dest] = target
+    for dest, target in pending.items():
+        dest.symlink_to(target)
+
 
 def _put(path, data, mode):
     tmp = path.with_name("." + path.name + "." + secrets.token_hex(8))
@@ -39,18 +69,18 @@ def _group_command(domain, group, service):
     for value in (group, service):
         if not value or str(uuid.UUID(value)) != value:
             raise ValueError("Use the assigned group and HTTP service UUIDs")
-    return f"""echo 'Making two requests to the same hosted group. Compare the client names.'
+    return f"""echo 'Making two requests to the same hosted group. Compare the exit node names.'
 for attempt in 1 2; do
   python3 -I -B "$scripts/prepare.py" token --bundle "$PWD" --ttl 60 |
     sed 's/^/Authorization: Bearer /' |
     curl -q --fail --show-error --silent --proto '=https' --max-time 20 \\
-      -H @- -H 'X-Client-Group-ID: {group}' -H 'X-Service-ID: {service}' \\
+      -H @- -H 'X-Exit-Node-Group-ID: {group}' -H 'X-Service-ID: {service}' \\
       'https://{domain}:8443/status?detail=1'
 done
 """
 
 
-def setup(root, domain, binary_dir, group=None, service=None):
+def setup(root, domain, binary_dir, group=None, service=None, *, terminal_shortcuts=False):
     group_command = _group_command(domain, group, service) if group or service else None
     base = root.expanduser().resolve(strict=True)
     if base.is_relative_to(REPO_ROOT) or base.stat().st_uid != os.getuid() or base.stat().st_mode & 0o077:
@@ -63,13 +93,11 @@ def setup(root, domain, binary_dir, group=None, service=None):
     scripts, examples, binaries = app / "deploy/aws", app / "examples", app / "target/debug"
     for directory in (scripts, examples, binaries):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for script in ("enroll.py", "prepare.py", "status.py", "approve.py", "local_demo.py", "viewer_roots.py"):
+    for script in ("prepare.py", "status.py", "approve.py", "local_demo.py", "viewer_roots.py"):
         _put(scripts / script, Path(__file__).with_name(script).read_text(), 0o600)
-    subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).with_name("package-enrollment.py")),
-                    str(scripts / "agentuplink-enroll.pyz")], check=True, stdout=subprocess.DEVNULL)
     for example in ("cloudfront-relay.toml", "m6-catalog-proxy.toml", "http-proxy-client.toml"):
         _put(examples / example, (REPO_ROOT / "examples" / example).read_text(), 0o600)
-    for name in ("tunnel-client", "tunnel-deadman", "tunnel-relay"):
+    for name in ("tunnel-exit-node", "tunnel-deadman", "tunnel-relay"):
         src = binary_dir / name
         if not os.access(src, os.X_OK):
             raise ValueError("Expected executable " + name)
@@ -96,15 +124,17 @@ echo 'Paste it only on that page, then clear the clipboard.'
 /usr/bin/pbcopy < enrollment-password.txt
 echo 'Password copied.'
 """,
-        "Enroll a new client": f'exec python3 -I -B "$scripts/agentuplink-enroll.pyz" --server https://{domain} --key-policy prefer-hardware --client "$PWD/app/target/debug/tunnel-client"\n',
+        "Enroll a new client": f"""guest=$(mktemp -d "$PWD/guest.XXXXXXXX")
+exec tunnel-exit-node demo enroll --server https://{domain} --key-policy prefer-hardware --out "$guest/profile"
+""",
         "Test two clients locally": 'exec python3 -B "$scripts/local_demo.py" --interactive\n',
         "Start local client": """python3 -I -B "$scripts/status.py" &
 backend=$!
 trap 'kill "$backend" 2>/dev/null || true' EXIT
 sleep 1
 kill -0 "$backend" || { echo 'Could not start the local test service.'; exit 1; }
-echo 'Keep this window open. Press Control-C to take the local client offline.'
-tunnel-client connect --config "$PWD/device/client.toml"
+echo 'Keep this window open. Press Control-C to take the local exit node offline.'
+tunnel-exit-node connect --config "$PWD/device/client.toml"
 """,
     }
     if group_command:
@@ -113,6 +143,8 @@ tunnel-client connect --config "$PWD/device/client.toml"
         dest = base / (label + ".command")
         _put(dest, HEADER + body, 0o700)
         subprocess.run(["/bin/zsh", "-n", str(dest)], check=True)
+    if terminal_shortcuts:
+        install_terminal_shortcuts(base, shortcuts)
 
 
 if __name__ == "__main__":
@@ -123,9 +155,16 @@ if __name__ == "__main__":
     parser.add_argument("--bin", type=Path, default=REPO_ROOT / "target/debug")
     parser.add_argument("--group", help="hosted group UUID for the optional curl shortcut")
     parser.add_argument("--service", help="hosted group service UUID for the optional curl shortcut")
+    parser.add_argument("--terminal-shortcuts", action="store_true",
+                        help="also link space-free commands under ~/.local/bin on the operator Mac")
     args = parser.parse_args()
     try:
-        setup(args.bundle, args.domain, args.bin, args.group, args.service)
+        setup(args.bundle, args.domain, args.bin, args.group, args.service,
+              terminal_shortcuts=args.terminal_shortcuts)
+    except FileExistsError:
+        sys.exit("Another shortcut exists. Check ~/.local/bin or use the Finder launchers in the bundle.")
     except (ValueError, OSError, subprocess.SubprocessError):
         sys.exit("Check the private bundle, server hostname and required binaries.")
+    if args.terminal_shortcuts:
+        print("Run ~/.local/bin/agentuplink-approve and enter the eight digits from your own phone.")
     print("Installed private demo shortcuts. Only enrollment-verifier.json goes to the demo host.")

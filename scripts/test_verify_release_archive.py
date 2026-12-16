@@ -61,7 +61,7 @@ class VerifierTests(unittest.TestCase):
         for name in ("/etc/passwd", "../outside", "bin/../../x", "C:\\Windows\\x", "C:/x"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 v.check_member_name(name)
-        v.check_member_name("bin/tunnel-client")
+        v.check_member_name("bin/tunnel-exit-node")
         v.check_member_name("docs/operator.md")
 
     def test_a_tar_with_a_symbolic_link_is_refused(self):

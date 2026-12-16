@@ -1,6 +1,6 @@
 # HTTP proxy
 
-The HTTP-only profile carries one request through `curl -> relay HTTPS :8443 -> established device WebSocket -> tunnel-client -> one fixed HTTP origin`. The relay authenticates the caller and selects the device and service from the request headers. The device uses the configured origin, so the caller cannot choose an upstream host, scheme, port, or path prefix.
+The HTTP-only profile carries one request through `curl -> relay HTTPS :8443 -> established device WebSocket -> tunnel-exit-node -> one fixed HTTP origin`. The relay authenticates the caller and selects the device and service from the request headers. The device uses the configured origin, so the caller cannot choose an upstream host, scheme, port, or path prefix.
 
 Use the [interactive walkthrough](https://agentuplink.dev/docs/http-proxy) and the checked-in [`cloudfront-relay.toml`](../examples/cloudfront-relay.toml), [`http-proxy-client.toml`](../examples/http-proxy-client.toml), and [`m6-catalog-proxy.toml`](../examples/m6-catalog-proxy.toml) examples.
 
@@ -28,7 +28,10 @@ profiles = ["http-proxy-v1"]
 
 The relay needs the consumer HTTPS certificate and device-listener certificate, private key, and client CA. A CloudFront origin deployment also uses an origin client CA and expected origin SPKI hash. Keep private keys and OIDC material outside source control.
 
-The device fixes the service origin
+The device fixes the service origin. A scalar `upstream` is sufficient for one
+origin; a bounded `upstreams` list gives that export an active-active pool.
+The `forward_authorization` switch is a separate, explicit opt-in for a
+workload credential and is not needed for ordinary proxying.
 
 ```toml
 [exports."88888888-8888-4888-8888-888888888888"]
@@ -36,22 +39,52 @@ type = "http-forward"
 
 [exports."88888888-8888-4888-8888-888888888888".proxy]
 upstream = "https://api.example.com"
+# Optional, and only when this service is allowed to forward
+# X-Authorization as the origin Authorization header.
+forward_authorization = true
 ```
 
-The origin is an absolute `http` or `https` origin with authority and no credentials, query, fragment, or non-root path prefix. HTTPS uses configured public roots and the origin server name. The relay removes the bearer token, cookies, and proxy selectors before the origin request. The consumer accepts HTTP/1.1 and HTTP/2, while the device-side origin request uses HTTP/1.1.
+The origin is an absolute `http` or `https` origin with authority and no credentials, query, fragment, or non-root path prefix. HTTPS uses configured public roots and the origin server name. `upstreams` must contain two to eight distinct origins of one scheme. `host_header`, when set, changes only the HTTP `Host` authority; DNS resolution, dialing and HTTPS SNI/certificate selection remain bound to the configured origin authority. A different `host_header` cannot make an HTTPS certificate valid. The consumer accepts HTTP/1.1 and HTTP/2, while the device-side origin request uses HTTP/1.1.
+
+The relay consumes the caller's `Authorization: Bearer ...` for OIDC and
+Redis authorization and never sends that relay bearer to the device, Envoy,
+ext_authz or the origin. An optional `X-Authorization: Bearer ...` is a
+separate workload credential. When `forward_authorization = true` is enabled
+in both the device export and the matching catalog service, the relay carries
+that field separately and the exit maps it to the origin `Authorization` only
+at the final hop. The exit may then use an upstream ext_authz exchange to
+replace it with a scoped credential. Without both opt-ins, the field is
+rejected. Cookies and proxy selectors are never forwarded.
+
+For a concrete two-exit/two-Envoy fixture with vhosts, an ext_authz exchange,
+and a pre-handoff upstream pool fallback, see
+[`examples/envoy/README.md`](../examples/envoy/README.md).
 
 ## Selectors, headers, and paths
 
 Send one service ID and exactly one client or client group. A direct call uses
 
 ```text
-X-Client-ID: 33333333-3333-4333-8333-333333333333
+X-Exit-Node-ID: 33333333-3333-4333-8333-333333333333
 X-Service-ID: 88888888-8888-4888-8888-888888888888
 ```
 
-The relay checks both UUIDs, tenant, OIDC identity, `http:invoke`, and Redis grant before dispatch. Selectors are consumed by the relay and do not reach the device origin. `X-Destination-Host` and `X-Destination-Scheme` are rejected.
+The relay checks both UUIDs, tenant, OIDC identity, `http:invoke`, and the
+Redis grant before dispatch. Selectors are consumed by the relay and do not
+reach the device origin. `X-Destination-Host` and `X-Destination-Scheme` are
+rejected. The service UUID is not a host selector: it must resolve to the
+selected device's `http-proxy-v1` service and its fixed export.
 
-The exact request allowlist is `accept`, `content-type`, `accept-language`, `if-modified-since`, `if-none-match`, and `range`. The exact response allowlist is `content-type`, `content-language`, `etag`, `last-modified`, `accept-ranges`, `content-range`, `cache-control`, and `retry-after`. Each is singleton. `Host` comes from the fixed origin. Cookies, authorization, proxy credentials, upgrades, redirects, and arbitrary forwarding headers are unavailable.
+The relay bearer and workload credential have deliberately different paths:
+
+| Field | Accepted by | Final destination |
+| --- | --- | --- |
+| `Authorization` | relay consumer | consumed by relay; never forwarded |
+| `X-Authorization` | relay only when both forward opt-ins are true | mapped by the exit to upstream `Authorization` |
+| `X-Exit-Node-ID` or `X-Exit-Node-Group-ID` | relay | consumed by relay |
+| `X-Service-ID` | relay | consumed by relay |
+
+The exact request allowlist is `accept`, `content-type`, `accept-language`, `if-modified-since`, `if-none-match`, and `range`. The exact response allowlist is `content-type`, `content-language`, `etag`, `last-modified`, `accept-ranges`, `content-range`, `cache-control`, and `retry-after`. Each is singleton. `Host` comes from the fixed origin. Cookies, the relay authorization, proxy credentials, upgrades, redirects, and arbitrary forwarding headers are unavailable; origin `Authorization` exists only through the explicit workload mapping described above.
 
 Use GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS. The target is a path beginning with `/`. Root, trailing slashes, nested paths, safe percent-encoded data and ordinary non-credential query keys retain their original bytes. Absolute URLs, authority-form targets, `*`, backslashes, controls, encoded traversal or delimiters, ambiguous paths, and credential query names fail closed. Avoid form-style `+` and `;` in queries.
 
@@ -65,7 +98,7 @@ Read the token without putting it in a process argument. The heredoc supplies th
 read -r -s TOKEN
 printf '\n'
 curl 'https://relay.example.test:8443/status?detail=1' \
-  -H 'X-Client-ID: 33333333-3333-4333-8333-333333333333' \
+  -H 'X-Exit-Node-ID: 33333333-3333-4333-8333-333333333333' \
   -H 'X-Service-ID: 88888888-8888-4888-8888-888888888888' \
   -H @- <<EOF
 Authorization: Bearer $TOKEN
@@ -94,7 +127,8 @@ Under `[service]` in each catalog record, use the same group UUID
 type = "http-forward"
 id = "88888888-8888-4888-8888-888888888888"
 http_forward_profile = "http-proxy-v1"
-client_group_id = "77777777-7777-4777-8777-777777777777"
+exit_node_group_id = "77777777-7777-4777-8777-777777777777"
+forward_authorization = true
 operations = ["http:invoke"]
 ```
 
@@ -111,7 +145,7 @@ Replace the direct client header in the curl example with the group header
 read -r -s TOKEN
 printf '\n'
 curl 'https://relay.example.test:8443/status?detail=1' \
-  -H 'X-Client-Group-ID: 77777777-7777-4777-8777-777777777777' \
+  -H 'X-Exit-Node-Group-ID: 77777777-7777-4777-8777-777777777777' \
   -H 'X-Service-ID: 88888888-8888-4888-8888-888888888888' \
   -H @- <<EOF
 Authorization: Bearer $TOKEN
@@ -138,22 +172,49 @@ in-flight response.
   or eviction resets the position. Sessions, grants and bearer tokens are
   never cached in that table.
 
+Redis remains the authoritative tenant catalog. A group only describes the
+eligible service members; it never grants access. The grant is still attached
+to one tenant user, one device and one service, and is checked again after a
+group member is selected. If that member belongs to another relay owner, the
+local relay uses the verified owner/peer route and repeats the service and
+grant checks there. It does not fall back to an arbitrary remote device or
+caller-selected host.
+
 Try the [interactive group walkthrough](https://agentuplink.dev/docs/http-proxy#groups).
-For a disposable local run on a Unix host with Python 3.11+, OpenSSL 3, curl
-and a TLS-enabled Redis server, run
+For a disposable local run on a Unix host with Python 3.11+, OpenSSL 3, curl,
+`redis-server`, and the pinned Rust toolchain, run
 
 ```sh
-cargo build --locked -p tunnel-client -p tunnel-relay
+cargo build --locked -p tunnel-exit-node -p tunnel-relay
 python3 -B deploy/aws/local_demo.py --check
 python3 -B deploy/aws/local_demo.py --interactive
 ```
 
 The local demo creates fresh test keys and uses direct loopback mTLS. It
-starts a relay, private Redis, two clients and two synthetic services. Press
-Enter to call the group, `a` or `b` to call a client directly, `1` or `2`
-to toggle a client and `q` to stop.
+starts a relay, private TLS Redis, two exit clients and two synthetic services.
+It binds only to loopback and creates its own temporary catalog; it does not
+use `TEST_REDIS_URL` or an operator's Redis database. Press Enter to call the
+group, `a` or `b` to call a client directly, `1` or `2` to toggle a client and
+`q` to stop.
 The [AWS demo](../deploy/aws/README.md) adds CloudFront in front of the device
 listener.
+
+The Envoy gate is separate from the relay-only demo. Run the offline service
+contract tests and then the real local two-exit/two-Envoy verifier from the
+repository root:
+
+```sh
+node --test examples/envoy/test-services.cjs
+cargo build --locked -p tunnel-exit-node -p tunnel-relay
+python3 -B examples/envoy/verify.py
+```
+
+The verifier requires Python 3.11+, OpenSSL 3, Node 20+, Docker with the
+already-present pinned images, `redis-server` and `curl`; it uses
+`--pull=never` and only ephemeral loopback ports. It is synthetic/local-only,
+does not contact AWS or a live issuer, and does not prove a hosted Envoy or
+CloudFront deployment. The fixture's ext_authz exchange is local JWT
+verification plus a scoped opaque token, not AWS STS.
 
 ## Provisioning
 

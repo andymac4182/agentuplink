@@ -45,15 +45,30 @@ mkdir -p "$data"
 chown redis:redis "$data"
 chmod 700 "$data"
 
+# The pinned Alpine image links OpenSSL 3.5. Scope the policy to this
+# server process. Clients still present their password inside verified TLS.
+cat > "$run/tls.cnf" <<'CONF'
+openssl_conf = app_conf
+config_diagnostics = 1
+[app_conf]
+ssl_conf = tls
+[tls]
+system_default = private_redis
+[private_redis]
+MinProtocol = TLSv1.3
+Groups = X25519MLKEM768
+SignatureAlgorithms = mldsa65
+CONF
+chown redis:redis "$run/tls.cnf"
+export OPENSSL_CONF="$run/tls.cnf"
+
 cat > "$run/redis.conf" <<CONF
-# TLS only: no plaintext port. Clients authenticate with the password; the
-# server certificate is checked by the relay against its redis-ca.pem.
 port 0
 tls-port 6379
 tls-cert-file $run/tls-chain.pem
 tls-key-file $run/tls-key.pem
 tls-auth-clients no
-tls-protocols "TLSv1.2 TLSv1.3"
+tls-protocols "TLSv1.3"
 # Fly's private network is IPv6 (<app>.internal); listen on both families.
 bind * -::*
 protected-mode yes

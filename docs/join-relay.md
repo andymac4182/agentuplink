@@ -15,7 +15,7 @@ and call the synthetic echo service through the relay. You do not run a
 relay, Redis or an identity issuer. To run your own relay, follow the
 [operator guide](operator.md) instead.
 
-Windows can run `tunnel-client` but cannot create or import device credentials
+Windows can run `tunnel-exit-node` but cannot create or import device credentials
 in this alpha, so this page needs Linux or macOS.
 
 ## 0. What you exchange with the operator
@@ -111,22 +111,22 @@ mark from the three binaries:
 xattr -dr com.apple.quarantine bin
 ```
 
-Keep the three binaries in `bin/` together: `tunnel-client` looks for
+Keep the three binaries in `bin/` together: `tunnel-exit-node` looks for
 `tunnel-deadman` beside itself. Put `bin/` on your `PATH`, in each terminal you
 use below:
 
 ```text
 export PATH="$PWD/bin:$PATH"
-tunnel-client --version
+tunnel-exit-node --version
 ```
 
-This prints `tunnel-client 0.1.0`. The heading of `tunnel-client --help` in
+This prints `tunnel-exit-node 0.1.0`. The heading of `tunnel-exit-node --help` in
 releases up to `f9f7abf` still reads "Agent Tunnel M1 connector" and calls
 rotation and resume future work; that text is stale, and the client rotates its
 data socket and reconnects by itself. In releases built after the D6 fix,
-`--help` after any subcommand (for example `tunnel-client connect --help`)
+`--help` after any subcommand (for example `tunnel-exit-node connect --help`)
 prints the usage and exits `0`; older releases print it and exit `2`, so use
-`tunnel-client --help` there.
+`tunnel-exit-node --help` there.
 
 ## 2. Write the device profile
 
@@ -157,7 +157,7 @@ gave you, or the relay refuses the device or every call. `device_canary` is
 any short string; the echo returns it in front of your payload. Then:
 
 ```text
-tunnel-client config check --config ~/agentuplink-device/client.toml
+tunnel-exit-node config check --config ~/agentuplink-device/client.toml
 ```
 
 Expect `Runtime client configuration is valid.`
@@ -165,7 +165,7 @@ Expect `Runtime client configuration is valid.`
 ## 3. Create your key and certificate request
 
 ```text
-tunnel-client credentials create --config ~/agentuplink-device/client.toml --csr-out device.csr
+tunnel-exit-node credentials create --config ~/agentuplink-device/client.toml --csr-out device.csr
 ```
 
 Paths in a profile, and paths given to `credentials`, resolve from the
@@ -181,8 +181,8 @@ Save the certificate the operator sends back as
 `~/agentuplink-device/device-cert.pem`, then:
 
 ```text
-tunnel-client credentials import --config ~/agentuplink-device/client.toml --certificate device-cert.pem --server-ca relay-ca.pem
-tunnel-client doctor --config ~/agentuplink-device/client.toml
+tunnel-exit-node credentials import --config ~/agentuplink-device/client.toml --certificate device-cert.pem --server-ca relay-ca.pem
+tunnel-exit-node doctor --config ~/agentuplink-device/client.toml
 ```
 
 Expect `Imported 1 client certificate(s) and 1 server CA certificate(s).`, then
@@ -200,7 +200,7 @@ Each one needs the operator to sign again ([operator.md section
 ## 5. Connect
 
 ```text
-tunnel-client connect --config ~/agentuplink-device/client.toml --json
+tunnel-exit-node connect --config ~/agentuplink-device/client.toml --json
 ```
 
 It runs in the foreground. Within about a second it prints a line with
@@ -217,7 +217,7 @@ outbound. When `connect` exits, its status says why
 
 | Exit | Code | What to do |
 | --- | --- | --- |
-| `7` | `OWNER_BUSY` | Another `connect` for this device is still running, here or on another computer. Stop it (`pgrep -fl "tunnel-client connect"`) and run again. After a relay crash the old session holds the device for up to 30 seconds |
+| `7` | `OWNER_BUSY` | Another `connect` for this device is still running, here or on another computer. Stop it (`pgrep -fl "tunnel-exit-node connect"`) and run again. After a relay crash the old session holds the device for up to 30 seconds |
 | `3` | `CREDENTIAL_ERROR` | The relay refused this device's identity. Check `device_id` and the export UUID with the operator; they must match the catalog |
 | `4` | `TRANSPORT_ERROR` | With `--no-reconnect`: the relay was unreachable or the session was lost. Check the URL, port 9443 and `relay-ca.pem` |
 | `1` | `PROTOCOL_ERROR` | A version mismatch with the relay, or, in releases up to `f9f7abf`, a known defect after a network stall with a request in flight ("STREAM_FORGET terminal proof did not converge before its deadline"; fixed on `main` by M6-C105, awaiting verification). Run `connect` again; a service manager should restart it on exit `1` |

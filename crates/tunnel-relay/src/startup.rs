@@ -10,13 +10,10 @@
 use std::{error::Error, fs, io::Cursor, sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use jsonwebtoken::{Algorithm, DecodingKey};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use tunnel_catalog::{
-    ApprovedJwk, CatalogConnectionFailure, OidcConfig, OidcVerifier, RedisCatalog, SharedCatalog,
-};
+use tunnel_catalog::{CatalogConnectionFailure, RedisCatalog, SharedCatalog};
 use tunnel_cluster::membership::TrustedPublisherKey;
 use tunnel_transport::{
     PeerClient, PeerTransportLimits, RotatingPeerIdentity, SharedPeerPins, SpkiSha256,
@@ -60,10 +57,10 @@ pub fn device_listener_tls(
         )?);
     }
     let device_ca = fs::read(&config.device_tls_client_ca)?;
-    Ok(tunnel_transport::load_server_config_from_pem(
+    Ok(tunnel_transport::load_direct_device_server_config_from_pem(
         &certificate,
         &key,
-        Some(&device_ca),
+        &device_ca,
     )?)
 }
 
@@ -210,19 +207,9 @@ fn bind_peer_endpoint(
     )?)
 }
 
-/// Build the OIDC verifier from the configured issuer, audience and JWKS
-/// file.
-///
-/// # Errors
-/// An unreadable or unapproved JWKS, or a refused OIDC configuration.
-pub fn oidc_verifier(config: &ServeConfig) -> Result<Arc<OidcVerifier>, StartupError> {
-    let jwks = parse_jwks(&fs::read(&config.oidc_jwks_path)?)?;
-    Ok(Arc::new(OidcVerifier::new(OidcConfig::new(
-        config.oidc_issuer.clone(),
-        config.oidc_audience.clone(),
-        jwks,
-    )?)?))
-}
+mod jwks;
+mod jwks_http;
+pub use jwks::{oidc_verifier, parse_jwks};
 
 /// Connect the Redis catalog and refuse a namespace that was activated but
 /// never provisioned (M6-C34), before anything can write to it.
@@ -236,7 +223,7 @@ pub async fn open_catalog(config: &ServeConfig) -> Result<RedisCatalog, StartupE
         client_key_path: config.redis_tls_client_key_path.clone(),
     };
     let catalog = redis_connection::connect(
-        &config.redis_url,
+        &config.redis_endpoint()?,
         &config.redis_namespace,
         &config.deployment_incarnation,
         &redis_tls_material,
@@ -283,7 +270,7 @@ pub async fn start_embedded_with_credentials(
     if config.embedded.is_none() {
         return Err("an embedded start requires the [embedded] table".into());
     }
-    let oidc = oidc_verifier(config)?;
+    let oidc = oidc_verifier(config).await?;
     let catalog = Arc::new(open_catalog(config).await?);
     let device_ca_pem = fs::read(&config.device_tls_client_ca)?;
     let credentials_catalog = Arc::downgrade(&catalog);
@@ -900,7 +887,7 @@ pub(crate) fn decode_hex_digest(value: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut bytes = [0_u8; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let high = hex_nibble(pair[0])?;
         let low = hex_nibble(pair[1])?;
         bytes[index] = (high << 4) | low;
@@ -915,48 +902,6 @@ fn hex_nibble(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
-}
-
-#[derive(Deserialize)]
-struct Jwks {
-    keys: Vec<Jwk>,
-}
-
-#[derive(Deserialize)]
-struct Jwk {
-    kid: String,
-    kty: String,
-    alg: Option<String>,
-    n: Option<String>,
-    e: Option<String>,
-}
-
-/// Parse an OIDC JWKS document into the approved RS256 keys.
-///
-/// # Errors
-/// A document that is not JSON, holds a key that is not RS256 RSA, or holds
-/// no key.
-pub fn parse_jwks(bytes: &[u8]) -> Result<Vec<ApprovedJwk>, StartupError> {
-    let jwks: Jwks = serde_json::from_slice(bytes)?;
-    let mut approved = Vec::with_capacity(jwks.keys.len());
-    for key in jwks.keys {
-        if key.kty != "RSA" || key.alg.as_deref().unwrap_or("RS256") != "RS256" {
-            return Err("OIDC JWKS contains a non-RS256 key; configure an approved RSA key".into());
-        }
-        let decoding = DecodingKey::from_rsa_components(
-            key.n.as_deref().ok_or("OIDC RSA key has no modulus")?,
-            key.e.as_deref().ok_or("OIDC RSA key has no exponent")?,
-        )?;
-        approved.push(ApprovedJwk::from_decoding_key(
-            key.kid,
-            Algorithm::RS256,
-            decoding,
-        )?);
-    }
-    if approved.is_empty() {
-        return Err("OIDC JWKS contains no approved keys".into());
-    }
-    Ok(approved)
 }
 
 #[cfg(test)]

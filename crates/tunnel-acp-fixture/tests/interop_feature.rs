@@ -8,8 +8,8 @@
 //! The lockfile cannot answer that — an optional dependency is locked whether
 //! or not any build enables it — so the manifest is the thing to read. A future
 //! edit that makes these unconditional, or that puts `interop` in `default`,
-//! turns this red instead of quietly putting a second `rustls` crypto provider
-//! and an `aws-lc-sys` C build back into every binary in the workspace.
+//! breaks this test. The ordinary build uses AWS-LC for the tunnel without
+//! bringing in the optional reference HTTP client and its dependency graph.
 
 use std::path::Path;
 
@@ -22,11 +22,11 @@ fn manifest() -> toml::Value {
 /// The dependencies that carry the pinned ACP client, and the exact versions
 /// they are pinned at.
 const INTEROP_DEPENDENCIES: [(&str, &str); 3] = [
-    ("agent-client-protocol", "=2.1.0"),
-    ("agent-client-protocol-http", "=2.1.0"),
+    ("agent-client-protocol", "=5.9.0"),
+    ("agent-client-protocol-http", "=5.9.0"),
     // Not an ACP crate: it is the transport `agent-client-protocol-http`'s
     // `client` feature requires, and the one that carries `rustls/aws-lc-rs`.
-    ("reqwest", "0.13"),
+    ("reqwest", "0.13.5"),
 ];
 
 #[test]

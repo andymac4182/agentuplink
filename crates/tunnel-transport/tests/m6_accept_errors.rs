@@ -37,7 +37,7 @@ impl Drop for RestoreLimit {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn descriptor_exhaustion_at_accept_does_not_end_the_listener() -> TestResult {
-    let key = KeyPair::generate()?;
+    let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
     let mut params = CertificateParams::default();
     params
         .subject_alt_names
@@ -49,7 +49,7 @@ async fn descriptor_exhaustion_at_accept_does_not_end_the_listener() -> TestResu
         None,
     )?;
     let mut client_config = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_root_certificates(require_root_certificates(certificate.pem().as_bytes())?)

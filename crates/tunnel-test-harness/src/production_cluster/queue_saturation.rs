@@ -149,8 +149,8 @@ use std::time::{Duration, Instant};
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
-use tunnel_client::{ConnectOptions, ConnectionHandle, ConnectionStatus, TransportProfile};
 use tunnel_core::RotationConfig;
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle, ConnectionStatus, TransportProfile};
 use uuid::Uuid;
 
 /// Rotation schedule for this gate.
@@ -980,6 +980,12 @@ struct TerminalObservation {
 }
 
 impl TerminalObservation {
+    /// M7-C109: the owner's latch and even an ACK can precede the
+    /// connector's terminal, which is what releases its admission slot.
+    fn slot_released(&self) -> bool {
+        self.anchors_terminal() && self.terminal_receipts == 1
+    }
+
     /// This sample carries exactly one relay first-terminal latch, and a
     /// still-present tombstone is terminal at the latched final emitted
     /// sequence.  A reclaimed stream (STREAM_FORGET after the connector's
@@ -1444,9 +1450,16 @@ async fn run_saturation(
         );
     }
     let mut previous = first_terminal.clone();
-    for _ in 0..TERMINAL_IMMUTABILITY_SAMPLES {
+    let receipt_deadline = Instant::now() + ADMISSION_TIMEOUT;
+    while terminal_observations < TERMINAL_IMMUTABILITY_SAMPLES || !previous.slot_released() {
         if !first_terminal_observation_immutable {
             break;
+        }
+        if Instant::now() >= receipt_deadline {
+            return Err(HarnessError::Process(format!(
+                "queue saturation waiting for connector termination: receipts={} observations={terminal_observations}",
+                previous.terminal_receipts
+            )));
         }
         sleep(TERMINAL_SAMPLE_INTERVAL).await;
         let again =
@@ -1469,8 +1482,7 @@ async fn run_saturation(
         previous = again;
     }
 
-    // The freed slot at the per-device cap must be usable again through the
-    // non-owner ingress.
+    // One attempt through the non-owner ingress. Never retry a refused OPEN.
     let fresh_stream_admitted_after_cancellation = match timeout(
         ADMISSION_TIMEOUT,
         open_consumer_stream(
@@ -1487,7 +1499,14 @@ async fn run_saturation(
             let _ = fresh.close().await;
             true
         }
-        Ok(Err(_)) | Err(_) => false,
+        Ok(Err(StreamConnectFailure::Status { status, .. })) => {
+            return Err(HarnessError::Process(format!(
+                "queue saturation fresh admission HTTP {status}: receipts={} observations={terminal_observations}",
+                previous.terminal_receipts
+            )));
+        }
+        Ok(Err(StreamConnectFailure::Harness(error))) => return Err(error),
+        Err(_) => false,
     };
 
     // A stream untouched by the cancellation must still work after the drain.
@@ -2109,10 +2128,9 @@ async fn read_terminal_observation(
     stream_id: u64,
 ) -> Result<TerminalObservation> {
     let snapshot = owner.snapshot().await?;
-    let session = snapshot
-        .sessions
-        .iter()
-        .find(|session| session.device_id == device_id.to_string());
+    let session = snapshot.sessions.iter().find(|session| {
+        session.device_id == device_id.to_string() && session.session_id == session_id
+    });
     let stream = session.and_then(|session| {
         session
             .streams
@@ -2157,12 +2175,19 @@ async fn read_terminal_observation(
         delivered_contiguous_connector_to_relay: stream
             .map_or(0, |stream| stream.delivered_contiguous_connector_to_relay),
         terminal_events,
-        latch,
         terminal_receipts: snapshot
             .stream_terminal_receipt_events
             .iter()
-            .filter(|event| event.stream_id == stream_id)
+            .filter(|event| {
+                event.stream_id == stream_id
+                    && event.device_id == device
+                    && event.session_id == session_id
+                    && latch
+                        .as_ref()
+                        .is_some_and(|l| l.operation_id == event.operation_id)
+            })
             .count(),
+        latch,
     })
 }
 
@@ -2259,10 +2284,10 @@ fn correlate_data_connection(
         })
 }
 
-async fn connect_client(config: tunnel_client::ConnectConfig) -> Result<ConnectionHandle> {
+async fn connect_client(config: tunnel_exit_node::ConnectConfig) -> Result<ConnectionHandle> {
     timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect(ConnectOptions {
+        tunnel_exit_node::connect(ConnectOptions {
             config,
             cancellation: CancellationToken::new(),
             profile: TransportProfile::M2,
@@ -2748,6 +2773,17 @@ mod tests {
             latch: Some(latch()),
             terminal_receipts: receipts,
         }
+    }
+
+    #[test]
+    fn owner_terminal_and_acks_do_not_prove_slot_release() {
+        let owner = terminal_sample(true, 1, 1, 1, 0);
+        assert!(owner.anchors_terminal());
+        assert!(!owner.slot_released());
+        assert!(!terminal_sample(true, 3, 2, 2, 0).slot_released());
+        assert!(terminal_sample(true, 3, 2, 2, 1).slot_released());
+        assert!(terminal_sample(false, 0, 0, 0, 1).slot_released());
+        assert!(!terminal_sample(false, 0, 0, 0, 2).slot_released());
     }
 
     #[test]

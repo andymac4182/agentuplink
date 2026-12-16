@@ -32,7 +32,7 @@ RUNTIME_TEXT = (
 )
 UNIX_EXAMPLES = [
     "examples/m1-client.toml", "examples/m1-relay.toml", "examples/m6-catalog.toml",
-    "examples/service/tunnel-client.service", "examples/service/tunnel-relay.service",
+    "examples/service/tunnel-exit-node.service", "examples/service/tunnel-relay.service",
 ]
 WINDOWS_EXAMPLES = ["examples/m1-client.toml"]
 
@@ -67,7 +67,7 @@ class PackagingTests(unittest.TestCase):
         for name in ("m1-client.toml", "m1-relay.toml", "m6-catalog.toml", "unnamed.toml"):
             (self.root / "examples" / name).write_text("# template")
         (self.root / "examples" / "service").mkdir()
-        for name in ("tunnel-client.service", "tunnel-relay.service"):
+        for name in ("tunnel-exit-node.service", "tunnel-relay.service"):
             (self.root / "examples" / "service" / name).write_text("# unit")
         (self.root / "secret.key").write_text("must not ship")
         for target in BUILT_TARGETS:
@@ -178,7 +178,7 @@ class PackagingTests(unittest.TestCase):
                 with tarfile.open(file) as archive:
                     names = archive.getnames()
                     manifest = json.load(archive.extractfile("release.json"))
-                    self.assertTrue(archive.getmember("bin/tunnel-client").mode & 0o111)
+                    self.assertTrue(archive.getmember("bin/tunnel-exit-node").mode & 0o111)
             elif file.suffix == ".zip":
                 with zipfile.ZipFile(file) as archive:
                     names = archive.namelist()
@@ -434,7 +434,7 @@ class PackagingTests(unittest.TestCase):
             with tarfile.open(archive) as handle:
                 names = handle.getnames()
                 readme = handle.extractfile("README.txt").read().decode()
-            self.assertIn("bin/tunnel-client", names)
+            self.assertIn("bin/tunnel-exit-node", names)
             self.assertIn("bin/tunnel-deadman", names)
             self.assertNotIn("bin/tunnel-relay", names)
             self.assertNotIn("bin/tunnel-authority", names)
@@ -463,7 +463,7 @@ class PackagingTests(unittest.TestCase):
 
     def test_tar_modes_do_not_depend_on_the_build_host(self):
         # A Windows runner's file system has no execute bits, so the release
-        # job's packaging test saw mode 0 for bin/tunnel-client. Simulate that
+        # job's packaging test saw mode 0 for bin/tunnel-exit-node. Simulate that
         # host here by clearing the execute bits before packaging: the archive
         # must still mark the binaries executable and nothing else, and must not
         # carry host bits the other way either (LICENSE is 0777 on this "host").

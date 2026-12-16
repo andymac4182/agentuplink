@@ -64,7 +64,7 @@
 //! building. [`ProviderStats`] is counters. Every error is a gate-1 [`FsError`](tunnel_fs_core::FsError)
 //! or a [`SessionErrorCode`](tunnel_fs_core::SessionErrorCode), both `Copy` over field-free enums.
 
-// Deliberately **not** `cfg(unix)`: `tunnel-client` names these on every
+// Deliberately **not** `cfg(unix)`: `tunnel-exit-node` names these on every
 // host, including one that serves no filesystem export.
 mod authority;
 #[cfg(unix)]

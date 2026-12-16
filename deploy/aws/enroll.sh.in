@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# This file is rendered by the deployment step. Do not run it before replacing
+# every @...@ value with an attestation-verified release pin.
+(
+set -eu
+set -o pipefail
+umask 077
+
+DEMO_DOMAIN='@DEMO_DOMAIN@'
+RELEASE_TAG='@RELEASE_TAG@'
+
+die() {
+    printf '%s\n' "enroll: $*" >&2
+    exit 1
+}
+
+select_release() {
+    local system machine
+    system=$(uname -s 2>/dev/null) || die 'could not identify the operating system'
+    machine=$(uname -m 2>/dev/null) || die 'could not identify the machine architecture'
+
+    case "$system:$machine" in
+        Darwin:arm64|Darwin:aarch64)
+            target=aarch64-apple-darwin
+            expected_sha256='@SHA256_AARCH64_APPLE_DARWIN@'
+            ;;
+        Darwin:x86_64|Darwin:amd64)
+            target=x86_64-apple-darwin
+            expected_sha256='@SHA256_X86_64_APPLE_DARWIN@'
+            ;;
+        Linux:x86_64|Linux:amd64)
+            target=x86_64-unknown-linux-gnu
+            expected_sha256='@SHA256_X86_64_UNKNOWN_LINUX_GNU@'
+            ;;
+        Linux:aarch64|Linux:arm64)
+            target=aarch64-unknown-linux-gnu
+            expected_sha256='@SHA256_AARCH64_UNKNOWN_LINUX_GNU@'
+            ;;
+        *)
+            die "unsupported platform: $system $machine"
+            ;;
+    esac
+}
+
+parse_options() {
+    key_policy=prefer-hardware
+    case "$#" in
+        0)
+            ;;
+        2)
+            [ "$1" = '--key-policy' ] || die 'usage: [--key-policy software|prefer-hardware|require-hardware]'
+            key_policy=$2
+            ;;
+        *)
+            die 'usage: [--key-policy software|prefer-hardware|require-hardware]'
+            ;;
+    esac
+
+    case "$key_policy" in
+        software|prefer-hardware|require-hardware)
+            ;;
+        *)
+            die 'key policy must be software, prefer-hardware, or require-hardware'
+            ;;
+    esac
+}
+
+validate_release_pins() {
+    case "$expected_sha256" in
+        @*|''|*[!0123456789abcdefABCDEF]*)
+            die 'the enrollment installer has no valid release checksum'
+            ;;
+    esac
+    [ "${#expected_sha256}" -eq 64 ] || die 'the enrollment installer has no valid release checksum'
+    case "$RELEASE_TAG" in
+        @*|'')
+            die 'the enrollment installer has no release pin'
+            ;;
+    esac
+    case "$DEMO_DOMAIN" in
+        @*|'')
+            die 'the enrollment installer has no server pin'
+            ;;
+    esac
+}
+
+verify_archive() {
+    validate_release_pins
+
+    if command -v shasum >/dev/null 2>&1; then
+        printf '%s  %s\n' "$expected_sha256" "$archive" | shasum -a 256 -c -
+    elif command -v sha256sum >/dev/null 2>&1; then
+        printf '%s  %s\n' "$expected_sha256" "$archive" | sha256sum -c -
+    else
+        die 'install shasum or sha256sum before enrolling'
+    fi
+}
+
+download_client() {
+    local bundle url
+    bundle="agentuplink-$RELEASE_TAG-$target.tar.gz"
+    url="https://github.com/andymac4182/agentuplink/releases/download/$RELEASE_TAG/$bundle"
+    curl -qfsSL --connect-timeout 15 --max-time 180 \
+        --proto '=https' --proto-redir '=https' "$url" -o "$archive" \
+        || die 'could not download the pinned client release'
+    verify_archive || {
+        rm -f "$archive"
+        die 'the downloaded client release failed its pinned checksum'
+    }
+
+    if ! tar -xOzf "$archive" bin/tunnel-exit-node >"$client"; then
+        rm -f "$client"
+        die 'the verified release did not contain bin/tunnel-exit-node'
+    fi
+    [ -s "$client" ] || die 'the verified tunnel-exit-node executable was empty'
+    chmod 700 "$client" || die 'could not make tunnel-exit-node executable'
+    rm -f "$archive" || die 'could not remove the downloaded release archive'
+}
+
+main() {
+    local root local_dir parent
+    parse_options "$@"
+    select_release
+    validate_release_pins
+
+    [ -n "${HOME:-}" ] || die 'HOME is not set'
+    root="$HOME/.local/share/agentuplink"
+    local_dir="$HOME/.local"
+    parent="$HOME/.local/share"
+    if [ -L "$local_dir" ] || { [ -e "$local_dir" ] && [ ! -d "$local_dir" ]; }; then
+        die 'the enrollment storage path is not a directory'
+    fi
+    if [ ! -e "$local_dir" ]; then
+        mkdir "$local_dir" || die 'could not create the private enrollment directory'
+        chmod 700 "$local_dir" || die 'could not protect the private enrollment directory'
+    fi
+    if [ -L "$parent" ] || { [ -e "$parent" ] && [ ! -d "$parent" ]; }; then
+        die 'the enrollment storage path is not a directory'
+    fi
+    if [ ! -e "$parent" ]; then
+        mkdir "$parent" || die 'could not create the private enrollment directory'
+        chmod 700 "$parent" || die 'could not protect the private enrollment directory'
+    fi
+    if [ -L "$root" ] || { [ -e "$root" ] && [ ! -d "$root" ]; }; then
+        die 'the enrollment storage path is not a directory'
+    fi
+    if [ ! -e "$root" ]; then
+        mkdir "$root" || die 'could not create the private enrollment directory'
+        chmod 700 "$root" || die 'could not protect the private enrollment directory'
+    fi
+    [ -d "$root" ] && [ ! -L "$root" ] || die 'the enrollment storage path is not a private directory'
+    dir=$(mktemp -d "$root/enroll.XXXXXXXXXX") || die 'could not create a private enrollment directory'
+    chmod 700 "$dir" || die 'could not protect the private enrollment directory'
+
+    archive="$dir/release.tar.gz"
+    client="$dir/tunnel-exit-node"
+    download_client
+
+    exec "$client" demo enroll \
+        --server "https://$DEMO_DOMAIN" \
+        --key-policy "$key_policy" \
+        --out "$dir/profile"
+}
+
+main "$@"
+)

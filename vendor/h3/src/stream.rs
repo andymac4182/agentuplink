@@ -14,7 +14,7 @@ use crate::{
     error::{internal_error::InternalConnectionError, Code},
     frame::FrameStream,
     proto::{
-        coding::{Decode as _, Encode},
+        coding::Encode,
         frame::{Frame, Settings},
         stream::StreamType,
         varint::VarInt,
@@ -34,6 +34,12 @@ where
     D: Into<WriteBuf<B>>,
     B: Buf,
 {
+    // This future is not cancel-safe: if a previous `write` was dropped between `send_data` and
+    // the completion of `poll_ready`, the transport still holds the rest of that buffer. Flush it
+    // first, so that `send_data` is never called while the stream is not ready. Transports treat
+    // that as a misuse and escalate it to closing the whole connection. When nothing is buffered,
+    // `poll_ready` is ready immediately.
+    future::poll_fn(|cx| stream.poll_ready(cx)).await?;
     stream.send_data(data)?;
     future::poll_fn(|cx| stream.poll_ready(cx)).await?;
 
@@ -324,9 +330,9 @@ where
                 Err(StreamErrorIncoming::StreamTerminated { error_code }) => {
                     Some(StreamEnd::Reset(error_code))
                 }
-                Err(StreamErrorIncoming::Unknown(err)) => {
+                Err(StreamErrorIncoming::Unknown(_err)) => {
                     #[cfg(feature = "tracing")]
-                    tracing::error!("Unknown error when reading stream {}", err);
+                    tracing::error!("Unknown error when reading stream {}", _err);
 
                     Some(StreamEnd::Other)
                 }
@@ -383,6 +389,7 @@ where
 
 enum StreamEnd {
     EndOfStream,
+    #[allow(dead_code)]
     Reset(u64),
     // if the quic layer returns an unknown error
     Other,
@@ -435,6 +442,16 @@ impl<S, B> BufRecvStream<S, B> {
             stream,
             _marker: PhantomData,
         }
+    }
+}
+
+impl<S, B> BufRecvStream<S, B>
+where
+    S: crate::quic::Is0rtt,
+{
+    /// Checks if the stream was opened in 0-RTT mode
+    pub(crate) fn is_0rtt(&self) -> bool {
+        self.stream.is_0rtt()
     }
 }
 
@@ -603,7 +620,7 @@ where
         // If there is data available *do not* poll for more data, as that may suspend indefinitely
         // if no more data is sent, causing data loss.
         if !p.has_remaining() {
-            let eos = ready!(p.poll_read(cx).map_err(|err| convert_to_std_io_error(err)))?;
+            let eos = ready!(p.poll_read(cx).map_err(convert_to_std_io_error))?;
             if eos {
                 return Poll::Ready(Ok(0));
             }
@@ -638,7 +655,7 @@ where
         // If there is data available *do not* poll for more data, as that may suspend indefinitely
         // if no more data is sent, causing data loss.
         if !p.has_remaining() {
-            let eos = ready!(p.poll_read(cx).map_err(|err| convert_to_std_io_error(err)))?;
+            let eos = ready!(p.poll_read(cx).map_err(convert_to_std_io_error))?;
             if eos {
                 return Poll::Ready(Ok(()));
             }
@@ -667,8 +684,7 @@ where
         mut buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let p = &mut *self;
-        p.poll_send(cx, &mut buf)
-            .map_err(|err| convert_to_std_io_error(err))
+        p.poll_send(cx, &mut buf).map_err(convert_to_std_io_error)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -677,8 +693,7 @@ where
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let p = &mut *self;
-        p.poll_finish(cx)
-            .map_err(|err| convert_to_std_io_error(err))
+        p.poll_finish(cx).map_err(convert_to_std_io_error)
     }
 }
 
@@ -693,8 +708,7 @@ where
         mut buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let p = &mut *self;
-        p.poll_send(cx, &mut buf)
-            .map_err(|err| convert_to_std_io_error(err))
+        p.poll_send(cx, &mut buf).map_err(convert_to_std_io_error)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -703,13 +717,12 @@ where
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let p = &mut *self;
-        p.poll_finish(cx)
-            .map_err(|err| convert_to_std_io_error(err))
+        p.poll_finish(cx).map_err(convert_to_std_io_error)
     }
 }
 
 fn convert_to_std_io_error(error: StreamErrorIncoming) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, error)
+    std::io::Error::other(error)
 }
 
 #[cfg(test)]

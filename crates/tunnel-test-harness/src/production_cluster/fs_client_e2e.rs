@@ -75,7 +75,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::time::{sleep, timeout};
-use tunnel_client::{
+use tunnel_exit_node::{
     ConnectOptions, ConnectionHandle, FsExportSettings, LocalExport, LocalExportKind,
     http_forward::HttpHandlers,
 };
@@ -155,8 +155,8 @@ pub struct DeviceLedger {
     pub bytes_written: u64,
 }
 
-impl From<&tunnel_client::FsCounters> for DeviceLedger {
-    fn from(counters: &tunnel_client::FsCounters) -> Self {
+impl From<&tunnel_exit_node::FsCounters> for DeviceLedger {
+    fn from(counters: &tunnel_exit_node::FsCounters) -> Self {
         Self {
             exchanges: counters.exchanges,
             mutations_refused: counters.mutations_refused,
@@ -900,7 +900,7 @@ async fn run(
 
     let mut client = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect_with_http_handlers(
+        tunnel_exit_node::connect_with_http_handlers(
             ConnectOptions::new(device_profile.config.clone()),
             HttpHandlers::new(),
         ),
@@ -965,7 +965,7 @@ async fn run(
         )?;
         let mut successor = timeout(
             STARTUP_TIMEOUT,
-            tunnel_client::connect_with_http_handlers(
+            tunnel_exit_node::connect_with_http_handlers(
                 ConnectOptions::new(handoff_profile.config.clone()),
                 HttpHandlers::new(),
             ),

@@ -11,9 +11,9 @@
 
 [package]
 edition = "2021"
-rust-version = "1.70"
+rust-version = "1.74"
 name = "h3-quinn"
-version = "0.0.10"
+version = "0.0.12"
 authors = ["Jean-Christophe BEGUE <jc.begue@pm.me>"]
 build = false
 autolib = false
@@ -47,24 +47,20 @@ path = "src/lib.rs"
 [dependencies.bytes]
 version = "1"
 
-[dependencies.futures]
+[dependencies.futures-util]
 version = "0.3.28"
+default-features = false
 
 [dependencies.h3]
-version = "0.0.8"
+version = "0.0.9"
 
 [dependencies.h3-datagram]
-version = "0.0.2"
+version = "0.0.3"
 optional = true
 
 [dependencies.quinn]
 version = "0.11.7"
 features = ["futures-io"]
-default-features = false
-
-[dependencies.tokio]
-version = "1"
-features = ["io-util"]
 default-features = false
 
 [dependencies.tokio-util]

@@ -46,14 +46,13 @@ use tunnel_test_harness::{FixturePki, FixtureTopology, node_addon::install_clien
 /// The bound on one scenario; `kill_on_drop` ends a node that outlives it.
 const SCENARIO_BOUND: Duration = Duration::from_secs(90);
 
-/// The client addon `cargo build -p client-napi` left beside this test's
-/// `deps` directory.
+/// The client addon `cargo build -p client-napi` left in Cargo's active
+/// profile directory.  The compile-time Cargo path remains stable when the
+/// test executable itself lives under `target/<profile>/build/.../out`.
 fn client_addon() -> PathBuf {
-    let executable = env::current_exe().expect("test executable");
-    let profile = executable
+    let profile = Path::new(env!("CARGO_BIN_EXE_tunnel-test-harness"))
         .parent()
-        .and_then(Path::parent)
-        .expect("test target directory");
+        .expect("Cargo harness profile directory");
     let path = profile.join(format!(
         "{}client_napi{}",
         env::consts::DLL_PREFIX,

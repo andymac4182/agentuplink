@@ -203,8 +203,11 @@ pub struct StreamSender {
 
 impl StreamSender {
     /// Send bytes, waiting for queue room.  `Err` when the body was dropped.
-    pub async fn send(&self, bytes: Bytes) -> Result<(), ()> {
-        self.tx.send(Ok(bytes)).await.map_err(|_| ())
+    pub async fn send(&self, bytes: Bytes) -> Result<(), StreamFailure> {
+        self.tx
+            .send(Ok(bytes))
+            .await
+            .map_err(|_| StreamFailure::Interrupted)
     }
 
     /// Fail the body (never a clean end).

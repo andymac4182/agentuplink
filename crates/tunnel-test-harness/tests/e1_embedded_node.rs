@@ -153,22 +153,9 @@ fn here(name: &str) -> String {
     )
 }
 
-/// A built artifact beside the test executable's `deps` directory.
+/// A built artifact in Cargo's active profile directory.
 fn built(name: &str) -> Gate<PathBuf> {
-    let executable = env::current_exe().map_err(|error| error.to_string())?;
-    let profile = executable
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("test target directory")?;
-    let path = profile.join(name);
-    if path.is_file() {
-        Ok(path)
-    } else {
-        fail(format!(
-            "{} is not built: run `cargo build -p tunnel-relay -p tunnel-authority -p tunnel-mcp-fixture -p relay-napi -p client-napi` first",
-            path.display()
-        ))
-    }
+    common::built_binary_path(name).map_err(|error| error.to_string())
 }
 
 fn addon(name: &str) -> Gate<PathBuf> {
@@ -1522,6 +1509,10 @@ async fn deploy(
     let node = env::var("NODE_BIN").unwrap_or_else(|_| "node".to_owned());
     let files = FixtureFiles::new().map_err(text)?;
     let pki = FixturePki::new().map_err(text)?;
+    // Envoy is an external OpenSSL/BoringSSL endpoint. Keep only the server
+    // certificates it consumes on the explicit classical compatibility
+    // profile; device and peer identities remain the ML-DSA default above.
+    let server_pki = FixturePki::new_classical().map_err(text)?;
     let suffix = Uuid::new_v4().simple().to_string();
     let deployment = format!("e1-deployment-{suffix}");
     let incarnation = INCARNATION.to_owned();
@@ -1582,7 +1573,7 @@ async fn deploy(
         "redis_namespace": namespace, "deployment_incarnation": incarnation, "revision": 1,
         "publisher_key_id": "e1-authority", "publisher_public_key": public, "nodes": nodes});
 
-    let redis_leaf = pki.issue_server("e1-redis").map_err(text)?;
+    let redis_leaf = server_pki.issue_server("e1-redis").map_err(text)?;
     let redis_tls = load_server_config_from_pem(
         redis_leaf.certificate_pem.as_bytes(),
         redis_leaf.private_key_pem.as_bytes(),
@@ -1597,7 +1588,11 @@ async fn deploy(
         relay_redis.replacen("rediss://", &format!("rediss://{username}:{password}@"), 1);
     let write = |name: &str, contents: &[u8]| files.write(name, contents).map_err(text);
     let redis_url = write("redis-url.txt", authority_redis.as_bytes())?;
-    let ca = write("server-ca.pem", pki.server_ca.certificate_pem.as_bytes())?;
+    let ca = write(
+        "server-ca.pem",
+        server_pki.server_ca.certificate_pem.as_bytes(),
+    )?;
+    let authority_ca = write("authority-ca.pem", pki.server_ca.certificate_pem.as_bytes())?;
     let peer_ca = write("peer-ca.pem", pki.peer_ca.certificate_pem.as_bytes())?;
     let device_ca = write("device-ca.pem", pki.device_ca.certificate_pem.as_bytes())?;
     let authority_leaf = pki.issue_server("e1-authority").map_err(text)?;
@@ -1737,6 +1732,16 @@ async fn deploy(
         }
         .render()
         .replace(
+            &format!(
+                "checkpoint_authority_trust_path = {}",
+                toml_path(&ca)
+            ),
+            &format!(
+                "checkpoint_authority_trust_path = {}",
+                toml_path(&authority_ca)
+            ),
+        )
+        .replace(
             "[cluster.endpoint_policy]",
             &format!(
                 "checkpoint_authority_client_cert_chain = {}\ncheckpoint_authority_client_private_key = {}\n\n[cluster.endpoint_policy]",
@@ -1811,7 +1816,7 @@ async fn deploy(
     }
 
     // Envoy: its certificate, its configuration, one container.
-    let lb_leaf = pki.issue_server("localhost").map_err(text)?;
+    let lb_leaf = server_pki.issue_server("localhost").map_err(text)?;
     let lb_cert = write("envoy/lb-cert.pem", lb_leaf.certificate_pem.as_bytes())?;
     write("envoy/lb-key.pem", lb_leaf.private_key_pem.as_bytes())?;
     let mut envoy_config = fs::read_to_string(here("envoy.yaml.template"))
@@ -1886,10 +1891,12 @@ async fn deploy(
 
     let mut roots = RootCertStore::empty();
     roots
-        .add(CertificateDer::from(pki.server_ca.certificate_der.clone()))
+        .add(CertificateDer::from(
+            server_pki.server_ca.certificate_der.clone(),
+        ))
         .map_err(|error| error.to_string())?;
     let tls = TlsConnector::from(Arc::new(
-        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
             .with_safe_default_protocol_versions()
             .map_err(|error| error.to_string())?
             .with_root_certificates(roots)

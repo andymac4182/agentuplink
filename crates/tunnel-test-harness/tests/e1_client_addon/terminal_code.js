@@ -1,6 +1,6 @@
 'use strict'
 // A terminal cause rejects `wait()` with an Error whose `code` is the cause
-// code -- the vocabulary of the `tunnel-client` executable -- so a host
+// code -- the vocabulary of the `tunnel-exit-node` executable -- so a host
 // never parses a message.  Errors thrown by `startClient` carry one too.
 
 const { assert, options, run } = require('./scenario')

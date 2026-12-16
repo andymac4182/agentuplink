@@ -963,7 +963,7 @@ async fn open_abandoned_upgrade(
         .add(CertificateDer::from(server_ca_der.to_vec()))
         .map_err(|error| HarnessError::Http(format!("abandoned-upgrade relay CA: {error}")))?;
     let config =
-        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|error| HarnessError::Http(format!("abandoned-upgrade TLS config: {error}")))?
             .with_root_certificates(roots)

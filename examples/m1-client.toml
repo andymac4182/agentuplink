@@ -1,4 +1,4 @@
-# M1 RuntimeConfig example for tunnel-client.
+# M1 RuntimeConfig example for tunnel-exit-node.
 # Paths are resolved relative to this file. Replace every placeholder before
 # using `connect`; this file does not contain a credential or private key.
 #
@@ -38,7 +38,7 @@ max_queue_bytes = 8388608
 grant_timeout_ms = 5000
 operation_timeout_ms = 30000
 
-# M2 data-socket rotation policy, applied by `tunnel-client connect`.
+# M2 data-socket rotation policy, applied by `tunnel-exit-node connect`.
 [rotation]
 interval_seconds = 300
 handshake_timeout_seconds = 10

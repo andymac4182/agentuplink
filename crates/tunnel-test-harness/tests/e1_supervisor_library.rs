@@ -4,8 +4,8 @@
 //! The host has no CLI and no profile directory: its credentials exist only
 //! in memory, it takes no profile lock and binds no supervisor socket, it
 //! installs no signal handler, and it learns what happens from events.  The
-//! loop under test is `tunnel_client::supervisor::run`, the same one
-//! `tunnel-client connect` calls.
+//! loop under test is `tunnel_exit_node::supervisor::run`, the same one
+//! `tunnel-exit-node connect` calls.
 //!
 //! The deployment is `e1_key_proof_client.rs`'s: one embedded relay behind a
 //! TLS terminator with no client authentication, so the device proves its
@@ -34,7 +34,7 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use tunnel_catalog::{ApprovedJwk, Catalog, MemoryCatalog, OidcConfig, OidcVerifier};
-use tunnel_client::{
+use tunnel_exit_node::{
     ConnectCancellation, ConnectConfig, ConnectionConfig, CredentialConfig, DeviceAuth,
     LocalExport, LocalExportKind, ReconnectConfig,
     credentials::PinnedCredentials,
@@ -255,8 +255,8 @@ impl Deployment {
             // The host's stop is an ordered stop in any phase.
             offline_stop: OfflineStop::Ordered,
             owner_busy_startup_grace: true,
-            reconnect_now: tunnel_client::supervisor::ReconnectNow::default(),
-            resilience: tunnel_client::supervisor::Resilience::Unattended,
+            reconnect_now: tunnel_exit_node::supervisor::ReconnectNow::default(),
+            resilience: tunnel_exit_node::supervisor::Resilience::Unattended,
         }
     }
 
@@ -701,7 +701,7 @@ fn offline_options(
     // The published delays: the first wait is at least half the delay, so a
     // stop request sent "during the backoff" finds one.  An unattended
     // host's first retry is spread from zero and could already be over.
-    options.resilience = tunnel_client::supervisor::Resilience::Published;
+    options.resilience = tunnel_exit_node::supervisor::Resilience::Published;
     options.config.validate().expect("valid offline profile");
     options.offline_stop = offline_stop;
     options

@@ -106,11 +106,9 @@ impl Snapshot {
             hash.update((record.payload.len() as u64).to_be_bytes());
             hash.update(&record.payload);
         }
-        (
-            self.records.len(),
-            self.bytes,
-            format!("{:x}", hash.finalize()),
-        )
+        let digest = hash.finalize();
+        let digest = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        (self.records.len(), self.bytes, digest)
     }
 
     /// Replace only durable keys in the original prefix. Excluded runtime

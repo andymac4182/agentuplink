@@ -21,7 +21,7 @@ tunnel-fs-core = { path = "../tunnel-fs-core" }
 # declared unsupported on Windows, so the dependency itself is Unix-only: a
 # Windows build of this crate is the declaration and nothing else.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "std"] }
 
 [features]
 # Off by default and never enabled by a shipped build.  It compiles in a

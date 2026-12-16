@@ -1,10 +1,11 @@
-//! Task row M6-C23: `tunnel-client connect` reconnects after losing its relay,
+//! Task row M6-C23: `tunnel-exit-node connect` reconnects after losing its relay,
 //! proved with the shipped binaries against a real Redis.
 //!
 //! The deployment is brought up exactly as `m6_provisioning_process.rs` does
-//! it (whose helpers are copied here rather than shared, so that gate's
-//! evidence is untouched): device key and CSR, an `openssl`-issued device
-//! certificate, `activate-first-incarnation`, `provision-catalog`, `serve`.
+//! it: device key and ML-DSA CSR, an rcgen-issued device certificate,
+//! `activate-first-incarnation`, `provision-catalog`, `serve`.  The ML-DSA
+//! fixture issuer is shared with the other M6 process gates; the remaining
+//! process setup stays local to this gate so its evidence remains independent.
 //! Then the relay is taken away underneath a running `connect`:
 //!
 //! * `m6c23_connect_reconnects_after_the_relay_is_killed_and_after_it_is_stopped`
@@ -48,8 +49,8 @@
 //!   M6-C38, the relay half against the real `serve`: a device, holding the
 //!   provisioned certificate, sends a HELLO naming protocol major 2 and must
 //!   be answered with the typed `1002 PROTOCOL_UNSUPPORTED` close (the client
-//!   half, the real `tunnel-client` exiting `1` on that close without a
-//!   backoff, is `crates/tunnel-client/tests/reconnect_cli.rs`), and the
+//!   half, the real `tunnel-exit-node` exiting `1` on that close without a
+//!   backoff, is `crates/tunnel-exit-node/tests/reconnect_cli.rs`), and the
 //!   relay must log one payload-free refusal line for it (M6-C52).  The
 //!   identity-mismatch case above also requires its refusal line.
 //!
@@ -105,6 +106,10 @@ use tokio::net::{TcpListener as TokioTcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tunnel_protocol::{DEVICE_CONTROL_IDLE_TIMEOUT, DEVICE_CONTROL_PING_INTERVAL};
 use uuid::Uuid;
+
+#[path = "common/m6_device_certificate.rs"]
+mod m6_device_certificate;
+use m6_device_certificate::{issue_mldsa_device_certificate, write_mldsa_device_ca};
 
 const ISSUER: &str = "https://issuer.m6c23.invalid/";
 const AUDIENCE: &str = "agent-tunnel";
@@ -215,7 +220,7 @@ struct ServerPki {
 }
 
 fn server_pki() -> ServerPki {
-    let ca_key = KeyPair::generate().expect("server CA key");
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("server CA key");
     let mut ca_params = CertificateParams::default();
     ca_params
         .distinguished_name
@@ -223,7 +228,7 @@ fn server_pki() -> ServerPki {
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let ca = ca_params.self_signed(&ca_key).expect("server CA");
-    let leaf_key = KeyPair::generate().expect("server leaf key");
+    let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("server leaf key");
     let mut leaf_params =
         CertificateParams::new(vec!["localhost".to_owned()]).expect("server leaf params");
     leaf_params
@@ -234,8 +239,9 @@ fn server_pki() -> ServerPki {
     ));
     leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), &ca_key).expect("server CA issuer");
     let leaf = leaf_params
-        .signed_by(&leaf_key, &ca, &ca_key)
+        .signed_by(&leaf_key, &issuer)
         .expect("server leaf");
     ServerPki {
         ca_pem: ca.pem(),
@@ -351,7 +357,8 @@ impl Drop for NamespaceGuard {
 }
 
 /// The identity issuer stand-in: an RSA key from `openssl genpkey`, published
-/// to the relay as a one-key JWKS.
+/// to the relay as a one-key JWKS. This remains a deliberate classical RS256
+/// compatibility fixture; transport and device certificates use ML-DSA-65.
 fn oidc_issuer(dir: &Path) -> (jsonwebtoken::EncodingKey, PathBuf) {
     let key = dir.join("oidc-key.pem");
     step(
@@ -458,7 +465,7 @@ async fn consumer_request(
             .map_err(|error| error.to_string())?;
     }
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|error| error.to_string())?
@@ -528,7 +535,7 @@ struct Deployment {
     subject: String,
     echo_path: String,
     /// What re-issuing the device certificate needs: the CSR, the device CA
-    /// and its key, the extensions file, and the path the profile reads.
+    /// and its key, the device identity, and the path the profile reads.
     reissue: Reissue,
     _namespace: NamespaceGuard,
     _workdir: Workdir,
@@ -539,8 +546,8 @@ impl Deployment {
     async fn provision(label: &str) -> Self {
         let redis_url = env::var("TEST_REDIS_URL").expect("TEST_REDIS_URL (plaintext) is required");
         let client_bin = PathBuf::from(
-            env::var_os("TUNNEL_CLIENT_BIN")
-                .expect("TUNNEL_CLIENT_BIN must name a freshly built tunnel-client"),
+            env::var_os("TUNNEL_EXIT_NODE_BIN")
+                .expect("TUNNEL_EXIT_NODE_BIN must name a freshly built tunnel-exit-node"),
         );
         let relay_bin = env::var_os("TUNNEL_RELAY_BIN")
             .map(PathBuf::from)
@@ -606,7 +613,7 @@ impl Deployment {
         let client_config = work.join("device/client.toml");
         fs::write(&client_config, client_toml).expect("client config");
         step(
-            "device key and CSR (tunnel-client credentials create)",
+            "device key and CSR (tunnel-exit-node credentials create)",
             Command::new(&client_bin)
                 .args(["credentials", "create", "--config"])
                 .arg(&client_config)
@@ -614,44 +621,19 @@ impl Deployment {
         );
         let device_ca_key = work.join("device-ca-key.pem");
         let device_ca = work.join("device-ca.pem");
-        step(
-            "device CA (openssl req -x509)",
-            Command::new("openssl")
-                .args([
-                    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-                ])
-                .args(["-subj", "/CN=M6-C23 synthetic device CA", "-keyout"])
-                .arg(&device_ca_key)
-                .arg("-out")
-                .arg(&device_ca)
-                .stderr(Stdio::null()),
-        );
-        let extensions = work.join("device-ext.cnf");
-        fs::write(
-            &extensions,
-            format!(
-                "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n\
-                 subjectAltName=URI:urn:agent-tunnel:device:{device}\n"
-            ),
-        )
-        .expect("extensions");
+        write_mldsa_device_ca(&device_ca, &device_ca_key, "M6-C23 synthetic device CA");
         let device_cert = work.join("device/device-cert.pem");
-        step(
-            "issue device certificate (openssl x509 -req)",
-            Command::new("openssl")
-                .args(["x509", "-req", "-in"])
-                .arg(work.join("device/device.csr"))
-                .arg("-CA")
-                .arg(&device_ca)
-                .arg("-CAkey")
-                .arg(&device_ca_key)
-                .args(["-CAcreateserial", "-days", "1", "-extfile"])
-                .arg(&extensions)
-                .arg("-out")
-                .arg(&device_cert),
+        issue_mldsa_device_certificate(
+            &work.join("device/device.csr"),
+            &device_ca,
+            &device_ca_key,
+            &device_cert,
+            device,
+            None,
+            None,
         );
         step(
-            "certificate import (tunnel-client credentials import)",
+            "certificate import (tunnel-exit-node credentials import)",
             Command::new(&client_bin)
                 .args(["credentials", "import", "--config"])
                 .arg(&client_config)
@@ -725,7 +707,7 @@ impl Deployment {
                 csr: work.join("device/device.csr"),
                 ca: device_ca,
                 ca_key: device_ca_key,
-                extensions,
+                device,
                 installed: work.join("device/credentials/device-cert-chain.pem"),
             },
             _namespace: namespace_guard,
@@ -879,7 +861,7 @@ struct Reissue {
     csr: PathBuf,
     ca: PathBuf,
     ca_key: PathBuf,
-    extensions: PathBuf,
+    device: Uuid,
     installed: PathBuf,
 }
 
@@ -888,30 +870,15 @@ impl Deployment {
     /// still matches) with the validity window `[not_before, not_after]`,
     /// unix seconds, and it replaces the certificate the profile reads.
     fn reissue_device_certificate(&self, not_before: i64, not_after: i64) {
-        let stamp = |unix: i64| {
-            chrono::DateTime::from_timestamp(unix, 0)
-                .expect("representable time")
-                .format("%Y%m%d%H%M%SZ")
-                .to_string()
-        };
         let issued = self.reissue.installed.with_extension("reissued.pem");
-        step(
-            "re-issue the device certificate (openssl x509 -req -not_before -not_after)",
-            Command::new("openssl")
-                .args(["x509", "-req", "-in"])
-                .arg(&self.reissue.csr)
-                .arg("-CA")
-                .arg(&self.reissue.ca)
-                .arg("-CAkey")
-                .arg(&self.reissue.ca_key)
-                .args(["-CAcreateserial", "-not_before"])
-                .arg(stamp(not_before))
-                .arg("-not_after")
-                .arg(stamp(not_after))
-                .arg("-extfile")
-                .arg(&self.reissue.extensions)
-                .arg("-out")
-                .arg(&issued),
+        issue_mldsa_device_certificate(
+            &self.reissue.csr,
+            &self.reissue.ca,
+            &self.reissue.ca_key,
+            &issued,
+            self.reissue.device,
+            Some(not_before),
+            Some(not_after),
         );
         fs::copy(&issued, &self.reissue.installed).expect("install re-issued certificate");
     }
@@ -949,7 +916,7 @@ impl<T> Collected<T> {
     }
 }
 
-/// A running `tunnel-client connect --json` and its timestamped events.
+/// A running `tunnel-exit-node connect --json` and its timestamped events.
 struct Client {
     process: Running,
     events: Collected<(Instant, Value)>,
@@ -1124,7 +1091,7 @@ fn wait_for_backoffs_since(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-reconnect-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-reconnect-verify.sh"]
 async fn m6c23_connect_reconnects_after_the_relay_is_killed_and_after_it_is_stopped() {
     let deployment = Deployment::provision("restart").await;
     let relay = deployment.serve("serve 1");
@@ -1299,7 +1266,7 @@ impl Deployment {
 /// fenced process still holds, the second for the device arriving at the
 /// process that replaced it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-reconnect-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-reconnect-verify.sh"]
 async fn m6c40_a_second_relay_of_the_node_takes_the_device_and_the_first_fails_closed() {
     let deployment = Deployment::provision("fence").await;
     let (first_relay, mut first_log) = deployment.serve_logged("first relay");
@@ -1488,7 +1455,7 @@ async fn m6c40_a_second_relay_of_the_node_takes_the_device_and_the_first_fails_c
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-reconnect-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-reconnect-verify.sh"]
 async fn m6c23_connect_started_before_its_relay_backs_off_until_the_relay_appears() {
     let deployment = Deployment::provision("late-relay").await;
     let mut client = deployment.connect();
@@ -1523,7 +1490,7 @@ async fn m6c23_connect_started_before_its_relay_backs_off_until_the_relay_appear
 /// client, reading its own certificate, finds it not yet valid, retries with
 /// a message naming the clock, and connects once it is valid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-reconnect-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-reconnect-verify.sh"]
 async fn m6c23_a_device_certificate_not_yet_valid_is_retried_until_it_is() {
     let deployment = Deployment::provision("not-yet-valid").await;
     let valid_from = unix_now() + 20;
@@ -1563,7 +1530,7 @@ async fn m6c23_a_device_certificate_not_yet_valid_is_retried_until_it_is() {
 /// alert, but past `notAfter` on the client's clock too, so terminal --
 /// exit `3`, `CREDENTIAL_ERROR` naming the expiry, no backoff.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-reconnect-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-reconnect-verify.sh"]
 async fn m6c23_an_expired_device_certificate_exits_three_without_retrying() {
     let deployment = Deployment::provision("expired").await;
     let now = unix_now();
@@ -1604,7 +1571,7 @@ async fn m6c23_an_expired_device_certificate_exits_three_without_retrying() {
 /// and the reconnect loop -- on, with its default policy apart from short
 /// delays -- exits `3` after that one attempt instead of backing off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-reconnect-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-reconnect-verify.sh"]
 async fn m6c23_an_identity_mismatch_exits_three_without_retrying() {
     let deployment = Deployment::provision("identity").await;
     let mismatched = deployment
@@ -1686,7 +1653,7 @@ fn wait_for_log_line(lines: &mut Collected<String>, needle: &str) -> String {
 /// another major; the client half of the row is proved with the real client
 /// binary against a stand-in relay (`reconnect_cli.rs`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-reconnect-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-reconnect-verify.sh"]
 async fn m6c38_a_hello_on_another_protocol_major_is_closed_typed() {
     use futures_util::{SinkExt as _, StreamExt as _};
     use tokio_tungstenite::{
@@ -1811,7 +1778,7 @@ fn expect_terminal_credential(client: &mut Client, step_name: &str, reason: &str
 /// `server_ca` did not sign the relay's certificate (this client refuses
 /// the relay: unknown issuer). Both are terminal: exit `3`, no backoff.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-reconnect-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-reconnect-verify.sh"]
 async fn m6c23_a_rogue_device_ca_and_a_wrong_server_ca_exit_three_without_retrying() {
     let deployment = Deployment::provision("issuer").await;
     let credentials = deployment
@@ -1841,32 +1808,16 @@ async fn m6c23_a_rogue_device_ca_and_a_wrong_server_ca_exit_three_without_retryi
     // Rogue device CA: the same CSR signed by a CA the relay does not trust.
     let rogue_key = credentials.join("rogue-ca-key.pem");
     let rogue_ca = credentials.join("rogue-ca.pem");
-    step(
-        "rogue CA (openssl req -x509)",
-        Command::new("openssl")
-            .args([
-                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-            ])
-            .args(["-subj", "/CN=M6-C23 synthetic rogue CA", "-keyout"])
-            .arg(&rogue_key)
-            .arg("-out")
-            .arg(&rogue_ca)
-            .stderr(Stdio::null()),
-    );
+    write_mldsa_device_ca(&rogue_ca, &rogue_key, "M6-C23 synthetic rogue CA");
     let rogue_cert = credentials.join("rogue-device-cert.pem");
-    step(
-        "rogue device certificate (openssl x509 -req)",
-        Command::new("openssl")
-            .args(["x509", "-req", "-in"])
-            .arg(&deployment.reissue.csr)
-            .arg("-CA")
-            .arg(&rogue_ca)
-            .arg("-CAkey")
-            .arg(&rogue_key)
-            .args(["-CAcreateserial", "-days", "1", "-extfile"])
-            .arg(&deployment.reissue.extensions)
-            .arg("-out")
-            .arg(&rogue_cert),
+    issue_mldsa_device_certificate(
+        &deployment.reissue.csr,
+        &rogue_ca,
+        &rogue_key,
+        &rogue_cert,
+        deployment.reissue.device,
+        None,
+        None,
     );
     let rogue_profile = deployment.client_config.with_file_name("rogue-ca.toml");
     fs::write(
@@ -1994,7 +1945,7 @@ const CUT_PATH_RECONNECT_BOUND: Duration =
 const _: () = assert!(CUT_PATH_RECONNECT_BOUND.as_secs() < 60);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-reconnect-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-reconnect-verify.sh"]
 async fn m6c68_a_relay_evicts_a_device_whose_path_vanished_and_admits_its_reconnect() {
     let deployment = Deployment::provision("cut-path").await;
     let proxy = CutPathProxy::start(deployment.device_listener).await;
@@ -2186,7 +2137,7 @@ const HELD_ACK_LOSS_BOUND: Duration = Duration::from_secs(15);
 const _: () = assert!(HELD_ACK_LOSS_BOUND.as_secs() < DEVICE_CONTROL_IDLE_TIMEOUT.as_secs());
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires TEST_REDIS_URL and TUNNEL_CLIENT_BIN; run by scripts/m6-reconnect-verify.sh"]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-reconnect-verify.sh"]
 async fn m6c105_a_forget_proof_starved_of_its_ack_reconnects_instead_of_exiting() {
     let deployment = Deployment::provision("held-ack").await;
     let proxy = HeldAckProxy::start(deployment.device_listener).await;

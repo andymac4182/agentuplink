@@ -700,9 +700,30 @@ impl RecoveryConfig {
     }
 }
 
-/// The on-disk `serve` configuration.  Secret material is referenced by path;
-/// it is never accepted inline in TOML or command arguments.
-#[derive(Clone, Debug, Deserialize)]
+/// One local JWKS file, one HTTPS URL or an array of HTTPS endpoints.
+/// All sources belong to the single issuer configured on this relay.
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+pub enum OidcJwksSource {
+    One(PathBuf),
+    Urls(Vec<String>),
+}
+
+impl From<PathBuf> for OidcJwksSource {
+    fn from(path: PathBuf) -> Self {
+        Self::One(path)
+    }
+}
+
+impl std::fmt::Debug for OidcJwksSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OidcJwksSource(<redacted>)")
+    }
+}
+
+/// The on-disk `serve` configuration. Use `redis_url_path` for a password
+/// or ACL credential. The legacy inline URL is also treated as sensitive.
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServeConfig {
     #[serde(default = "default_consumer_bind")]
@@ -719,8 +740,13 @@ pub struct ServeConfig {
     pub cloudfront: Option<crate::CloudFrontConfig>,
     pub oidc_issuer: String,
     pub oidc_audience: Vec<String>,
-    pub oidc_jwks_path: PathBuf,
+    #[serde(alias = "oidc_jwks_urls", alias = "jwks_path")]
+    pub oidc_jwks_path: OidcJwksSource,
+    #[serde(default)]
     pub redis_url: String,
+    /// A single owner-only line, instead of an inline `redis_url`.
+    #[serde(default)]
+    pub redis_url_path: Option<PathBuf>,
     pub redis_namespace: String,
     #[serde(default)]
     pub redis_tls_root_ca_path: Option<PathBuf>,
@@ -1180,7 +1206,47 @@ impl HttpForwardServeConfig {
     }
 }
 
+impl std::fmt::Debug for ServeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServeConfig")
+            .field("device_masque", &self.device_masque)
+            .field("embedded", &self.embedded.is_some())
+            .field("cluster", &self.cluster.is_some())
+            .field("has_redis_url_path", &self.redis_url_path.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl ServeConfig {
+    /// Resolve the authoritative endpoint only when opening a connection.
+    /// Offline config checks never open the URL file.
+    ///
+    /// # Errors
+    /// Refuse symlinks, broad permissions, oversized, malformed, or plaintext URLs.
+    pub fn redis_endpoint(
+        &self,
+    ) -> Result<zeroize::Zeroizing<String>, crate::redis_connection::RedisConnectionError> {
+        use crate::redis_connection::{RedisConnectionError, RedisTlsMaterialKind, read_material};
+        let invalid =
+            || RedisConnectionError::InvalidInput("expected one verified rediss:// endpoint");
+        let Some(path) = &self.redis_url_path else {
+            validate_redis_endpoint(&self.redis_url).map_err(|_| invalid())?;
+            return Ok(zeroize::Zeroizing::new(self.redis_url.clone()));
+        };
+        if !self.redis_url.is_empty() {
+            return Err(invalid());
+        }
+        let bytes =
+            zeroize::Zeroizing::new(read_material(path, RedisTlsMaterialKind::Endpoint, true)?);
+        let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+        let url = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(text);
+        validate_redis_endpoint(url).map_err(|_| invalid())?;
+        Ok(zeroize::Zeroizing::new(url.to_owned()))
+    }
+
     pub fn parse(input: &str) -> Result<Self, ConfigError> {
         let config: Self = toml::from_str(input)
             .map_err(|error| ConfigError::Toml(toml_error_summary(&error, input)))?;
@@ -1212,12 +1278,21 @@ impl ServeConfig {
         redis_tls_material
             .validate_shape()
             .map_err(ConfigError::Invalid)?;
-        if redis_tls_material.is_configured() && !self.redis_url.starts_with("rediss://") {
-            return Err(ConfigError::Invalid(
-                "Redis TLS material requires a rediss:// URL",
-            ));
+        if let Some(path) = &self.redis_url_path {
+            if !self.redis_url.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "specify either redis_url or redis_url_path",
+                ));
+            }
+            validate_config_path(path, "redis_url_path")?;
+        } else {
+            if redis_tls_material.is_configured() && !self.redis_url.starts_with("rediss://") {
+                return Err(ConfigError::Invalid(
+                    "Redis TLS material requires a rediss:// URL",
+                ));
+            }
+            validate_redis_endpoint(&self.redis_url)?;
         }
-        validate_redis_endpoint(&self.redis_url)?;
         if self.redis_namespace.len() > 128 {
             return Err(ConfigError::Invalid(
                 "redis_namespace must be at most 128 bytes",
@@ -1233,9 +1308,10 @@ impl ServeConfig {
                 "redis_namespace must contain 1..=96 ASCII letters, digits, dots, hyphens, or underscores",
             )
         })?;
-        if self.oidc_jwks_path.as_os_str().is_empty()
-            || self.device_tls_client_ca.as_os_str().is_empty()
-        {
+        self.oidc_jwks_path
+            .resolve()
+            .map_err(ConfigError::Invalid)?;
+        if self.device_tls_client_ca.as_os_str().is_empty() {
             return Err(ConfigError::Invalid("TLS and OIDC paths must not be empty"));
         }
         let listener_tls = [
@@ -1320,13 +1396,8 @@ impl ServeConfig {
             selected_tls
                 .validate_shape()
                 .map_err(ConfigError::Invalid)?;
-            let selected_url = recovery.redis_url.as_deref().unwrap_or(&self.redis_url);
-            if selected_tls.is_configured() && !selected_url.starts_with("rediss://") {
-                return Err(ConfigError::Invalid(
-                    "recovery Redis TLS material requires a rediss:// URL",
-                ));
-            }
-            validate_redis_endpoint(selected_url)?;
+            // RecoveryConfig::validate checks any override. Otherwise recovery
+            // inherits the already validated inline URL or the same private file.
         }
         if let Some(http_forward) = &self.http_forward {
             if self.embedded.is_some()
@@ -1931,9 +2002,34 @@ fn validate_redis_endpoint(endpoint: &str) -> Result<(), ConfigError> {
             "redis_url must use rediss://; plaintext redis:// is only supported by the disposable local test harness, not relay serve",
         ));
     };
-    if authority.is_empty() || authority.contains('#') {
+    let invalid = || {
+        ConfigError::Invalid(
+            "redis_url must identify a single verified TLS endpoint and optional database",
+        )
+    };
+    if authority.is_empty() || authority.contains(['#', '?', '\\']) {
+        return Err(invalid());
+    }
+    let url = url::Url::parse(endpoint).map_err(|_| invalid())?;
+    let host = url.host_str().ok_or_else(invalid)?;
+    let db = url.path().strip_prefix('/').unwrap_or(url.path());
+    if host.is_empty()
+        || host.contains('%')
+        || url.port() == Some(0)
+        || (!db.is_empty()
+            && (!db.bytes().all(|b| b.is_ascii_digit()) || db.parse::<i64>().is_err()))
+    {
+        return Err(invalid());
+    }
+    let host = host.to_ascii_lowercase();
+    if (host.ends_with(".cache.amazonaws.com") || host.ends_with(".cache.amazonaws.com.cn"))
+        && (!matches!(db, "" | "0")
+            || host.starts_with("clustercfg.")
+            || host.contains(".serverless.")
+            || host.contains("-ro."))
+    {
         return Err(ConfigError::Invalid(
-            "redis_url must be a bounded rediss:// URL with an authority",
+            "ElastiCache requires the writable node-based primary endpoint, cluster mode disabled and database 0",
         ));
     }
     Ok(())
@@ -2931,6 +3027,87 @@ profiles = ["http-proxy-v1"]
                 .to_string()
                 .contains("Redis TLS material requires a rediss:// URL")
         );
+    }
+
+    #[test]
+    fn redis_elasticache_requires_a_single_verified_tls_writer() {
+        let named = "catalog:example%3Aonly";
+        let default = ":example%40only";
+        let base = "rediss://redis.example.test:6379/0";
+        for url in [
+            &format!("rediss://{named}@primary.tenant.use1.cache.amazonaws.com:6379/0"),
+            &format!("rediss://{default}@primary.tenant.use1.cache.amazonaws.com:6379"),
+            "rediss://[::1]:6379/1",
+        ] {
+            let config = ServeConfig::parse(&valid_toml().replace(base, url)).unwrap();
+            assert_eq!(config.redis_endpoint().unwrap().as_str(), url);
+            assert!(!format!("{config:?}").contains("example"));
+        }
+        for url in [
+            &format!("rediss://{default}@/0"),
+            "rediss://primary.example:0",
+            "rediss://primary.example:70000",
+            "rediss://primary.example:6379/0?insecure=true",
+            "rediss://primary.example:6379/abc",
+            "rediss://primary.example:6379/-1",
+            "rediss://primary.example:6379/0/1",
+            "rediss://primary.example:6379/0#insecure",
+            "rediss://clustercfg.tenant.use1.cache.amazonaws.com:6379",
+            "rediss://tenant-ro.abcdef.use1.cache.amazonaws.com:6379",
+            "rediss://tenant.serverless.use1.cache.amazonaws.com:6379",
+            "rediss://primary.tenant.use1.cache.amazonaws.com:6379/1",
+        ] {
+            let error = ServeConfig::parse(&valid_toml().replace(base, url)).unwrap_err();
+            assert!(!error.to_string().contains("example"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redis_url_file_is_offline_checked_and_read_privately_on_connect() {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+        };
+        let directory = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("relay-endpoint-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("redacted-redis-url");
+        let selection = format!("redis_url_path = {:?}", path.to_str().unwrap());
+        let input = valid_toml().replace(
+            r#"redis_url = "rediss://redis.example.test:6379/0""#,
+            &selection,
+        );
+        let config = ServeConfig::parse(&input).unwrap();
+        assert!(config.redis_endpoint().is_err());
+        assert!(ServeConfig::parse(&format!("{}\n{selection}", valid_toml())).is_err());
+        assert!(ServeConfig::parse(&input.replace(&selection, "redis_url_path = \"\"")).is_err());
+        let userinfo = "user:example%40only";
+        let url = format!("rediss://{userinfo}@db.example.test:6379/0");
+        fs::write(&path, format!("{url}\r\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(config.redis_endpoint().is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(config.redis_endpoint().unwrap().as_str(), url);
+        let mut via_link = config.clone();
+        let link = directory.join("link");
+        symlink(&path, &link).unwrap();
+        via_link.redis_url_path = Some(link);
+        assert!(via_link.redis_endpoint().is_err());
+        for invalid in [
+            format!("{url}\n{url}"),
+            format!("{url}#insecure"),
+            format!("{url}{}", "x".repeat(2048)),
+            url.replacen("rediss", "redis", 1),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            let error = config.redis_endpoint().unwrap_err();
+            assert!(!format!("{config:?} {error}").contains("example"));
+            assert!(!format!("{config:?} {error}").contains("redacted-redis-url"));
+        }
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

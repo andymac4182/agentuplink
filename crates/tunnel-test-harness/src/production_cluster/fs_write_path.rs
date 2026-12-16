@@ -1,7 +1,7 @@
 //! Implementation gate 5 of `docs/filesystem-api.md` over the real cluster:
 //! **write grants and partial failure**, through a consumer WSS 9P2000.L
 //! session, a remote ingress, the owner actor and a separately forwarded device data
-//! WebSocket and `tunnel-client`'s filesystem export.
+//! WebSocket and `tunnel-exit-node`'s filesystem export.
 //!
 //! Gate 4's sibling gate proved the endpoint and the read path, and refused
 //! every mutation at three layers; every refusal it could produce was
@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use tokio::time::timeout;
-use tunnel_client::{
+use tunnel_exit_node::{
     ConnectOptions, FsExportSettings, LocalExport, LocalExportKind, http_forward::HttpHandlers,
 };
 use tunnel_fs_core::FsErrorCode;
@@ -617,7 +617,7 @@ async fn run(
 
     let mut client = timeout(
         STARTUP_TIMEOUT,
-        tunnel_client::connect_with_http_handlers(
+        tunnel_exit_node::connect_with_http_handlers(
             ConnectOptions::new(device_profile.config.clone()),
             HttpHandlers::new(),
         ),

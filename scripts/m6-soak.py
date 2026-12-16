@@ -95,6 +95,19 @@ def run(args: list[str], cwd: Path | None = None, stdin: bytes | None = None,
     return completed
 
 
+def openssl(args: list[str], *, direct: bool = False,
+            cwd: Path | None = None) -> subprocess.CompletedProcess:
+    """Run OpenSSL, explaining the direct-device algorithm requirement."""
+    try:
+        return run(["openssl", *args], cwd=cwd)
+    except SystemExit as error:
+        if direct or "ML-DSA-65" in args:
+            raise SystemExit(
+                "direct TLS fixtures require OpenSSL 3.5+ with ML-DSA-65 support"
+            ) from error
+        raise
+
+
 def b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
@@ -284,22 +297,52 @@ class Stack:
     # -- PKI and issuer
     def pki(self) -> None:
         w = self.work
-        run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3",
-             "-subj", "/CN=m6-03-soak synthetic server CA", "-addext",
-             "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-             "-keyout", w / "server-ca-key.pem", "-out", w / "server-ca.pem"])
-        (w / "server-ext.cnf").write_text(
+        # Public consumer HTTPS and the local Redis TLS forwarder use an
+        # ordinary WebPKI-shaped stand-in.  It is deliberately separate from
+        # the ML-DSA direct-device trust domain below.
+        openssl(["req", "-x509", "-newkey", "ec", "-pkeyopt",
+                 "ec_paramgen_curve:P-256", "-nodes", "-days", "3",
+                 "-subj", "/CN=m6-03-soak synthetic public CA", "-addext",
+                 "basicConstraints=critical,CA:TRUE", "-addext",
+                 "keyUsage=critical,keyCertSign,cRLSign", "-keyout",
+                 w / "public-ca-key.pem", "-out", w / "public-ca.pem"])
+        (w / "public-ext.cnf").write_text(
             "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\n"
             "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n"
             "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n")
-        run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
-             "-keyout", w / "server-key.pem", "-out", w / "server.csr"])
-        run(["openssl", "x509", "-req", "-in", w / "server.csr", "-CA", w / "server-ca.pem",
-             "-CAkey", w / "server-ca-key.pem", "-CAcreateserial", "-days", "2",
-             "-extfile", w / "server-ext.cnf", "-out", w / "server-cert.pem"])
-        run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3",
-             "-subj", "/CN=m6-03-soak synthetic device CA",
-             "-keyout", w / "device-ca-key.pem", "-out", w / "device-ca.pem"])
+        openssl(["req", "-new", "-newkey", "ec", "-pkeyopt",
+                 "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=localhost",
+                 "-keyout", w / "public-key.pem", "-out", w / "public.csr"])
+        openssl(["x509", "-req", "-in", w / "public.csr", "-CA", w / "public-ca.pem",
+                 "-CAkey", w / "public-ca-key.pem", "-CAcreateserial", "-days", "2",
+                 "-extfile", w / "public-ext.cnf", "-out", w / "public-cert.pem"])
+
+        device_ca_config = w / "device-ca.cnf"
+        device_ca_config.write_text(
+            "[req]\n"
+            "distinguished_name = distinguished_name\n"
+            "x509_extensions = v3_ca\n"
+            "prompt = no\n\n"
+            "[distinguished_name]\n"
+            "CN = m6-03-soak synthetic direct-device CA\n\n"
+            "[v3_ca]\n"
+            "basicConstraints = critical,CA:TRUE\n"
+            "keyUsage = critical,keyCertSign,cRLSign\n"
+            "subjectKeyIdentifier = hash\n")
+        openssl(["req", "-x509", "-newkey", "ML-DSA-65", "-nodes", "-days", "3",
+                 "-config", device_ca_config, "-extensions", "v3_ca", "-keyout",
+                 w / "device-ca-key.pem", "-out", w / "device-ca.pem"], direct=True)
+        (w / "device-relay-ext.cnf").write_text(
+            "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n"
+            "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n"
+            "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n")
+        openssl(["req", "-new", "-newkey", "ML-DSA-65", "-nodes", "-subj",
+                 "/CN=m6-03-soak direct relay", "-keyout", w / "device-relay-key.pem",
+                 "-out", w / "device-relay.csr"], direct=True)
+        openssl(["x509", "-req", "-in", w / "device-relay.csr", "-CA",
+                 w / "device-ca.pem", "-CAkey", w / "device-ca-key.pem", "-CAcreateserial",
+                 "-days", "2", "-extfile", w / "device-relay-ext.cnf", "-out",
+                 w / "device-relay-cert.pem"], direct=True)
         run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
              "-out", w / "issuer-key.pem"])
         modulus = run(["openssl", "rsa", "-in", w / "issuer-key.pem", "-noout", "-modulus"]
@@ -335,8 +378,8 @@ class Stack:
         log.write(f"nonce={self.nonce} head={head_sha()} forwarder\n")
         log.flush()
         self.forwarder = spawn(
-            [sys.executable, __file__, "forwarder", "--cert", str(self.work / "server-cert.pem"),
-             "--key", str(self.work / "server-key.pem"), "--port", str(self.forwarder_port),
+            [sys.executable, __file__, "forwarder", "--cert", str(self.work / "public-cert.pem"),
+             "--key", str(self.work / "public-key.pem"), "--port", str(self.forwarder_port),
              "--upstream", f"{self.redis[0]}:{self.redis[1]}"],
             stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         deadline = time.time() + 15
@@ -363,18 +406,18 @@ class Stack:
             ("oidc_jwks_path", tq(w / "jwks.json")),
             ("redis_url", json.dumps(f"rediss://localhost:{self.forwarder_port}/0")),
             ("redis_namespace", json.dumps(self.namespace)),
-            ("device_tls_cert_chain", tq(w / "server-cert.pem")),
-            ("device_tls_private_key", tq(w / "server-key.pem")),
+            ("device_tls_cert_chain", tq(w / "device-relay-cert.pem")),
+            ("device_tls_private_key", tq(w / "device-relay-key.pem")),
             ("device_tls_client_ca", tq(w / "device-ca.pem")),
-            ("consumer_tls_cert_chain", tq(w / "server-cert.pem")),
-            ("consumer_tls_private_key", tq(w / "server-key.pem")),
+            ("consumer_tls_cert_chain", tq(w / "public-cert.pem")),
+            ("consumer_tls_private_key", tq(w / "public-key.pem")),
             ("deployment_incarnation", json.dumps(self.namespace)),
             ("interval_seconds", str(self.rotation[0])),
             ("handshake_timeout_seconds", str(self.rotation[1])),
             ("overlap_seconds", str(self.rotation[2])),
         ):
             doc = set_key(doc, key, value)
-        top = (f"redis_tls_root_ca_path = {tq(w / 'server-ca.pem')}\n"
+        top = (f"redis_tls_root_ca_path = {tq(w / 'public-ca.pem')}\n"
                f"metrics_bind = \"127.0.0.1:{self.metrics_port}\"\n{self.relay_extra}")
         doc = f"{top}{doc}\n[http_forward]\nprofiles = [\"{MCP_PROFILE}\"]\n"
         self.relay_config = w / "relay.toml"
@@ -478,16 +521,16 @@ class Stack:
         doc += f"\n[supervisor]\nipc_path = {tq(ipc_dir / (name + '.sock'))}\n"
         config = d / "client.toml"
         config.write_text(doc)
-        run([self.bins / "tunnel-client", "credentials", "create", "--config", config,
+        run([self.bins / "tunnel-exit-node", "credentials", "create", "--config", config,
              "--csr-out", "device.csr"])
         (d / "ext.cnf").write_text(
             "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n"
             f"subjectAltName=URI:urn:agent-tunnel:device:{device_id}\n")
-        run(["openssl", "x509", "-req", "-in", d / "device.csr", "-CA", self.work / "device-ca.pem",
-             "-CAkey", self.work / "device-ca-key.pem", "-CAcreateserial", "-days", "2",
-             "-extfile", d / "ext.cnf", "-out", d / "device-cert.pem"])
-        run([self.bins / "tunnel-client", "credentials", "import", "--config", config,
-             "--certificate", "device-cert.pem", "--server-ca", self.work / "server-ca.pem"])
+        openssl(["x509", "-req", "-in", d / "device.csr", "-CA", self.work / "device-ca.pem",
+                 "-CAkey", self.work / "device-ca-key.pem", "-CAcreateserial", "-days", "2",
+                 "-extfile", d / "ext.cnf", "-out", d / "device-cert.pem"], direct=True)
+        run([self.bins / "tunnel-exit-node", "credentials", "import", "--config", config,
+             "--certificate", "device-cert.pem", "--server-ca", self.work / "device-ca.pem"])
         self.devices[name] = {"id": device_id, "dir": d, "config": config, "proc": None,
                               "starts": 0, "exports": dict(exports)}
         return d
@@ -585,7 +628,7 @@ class Stack:
         err.write(f"nonce={self.nonce} head={head_sha()} device={name} start={dev['starts']}\n")
         err.flush()
         dev["proc"] = spawn(
-            ["nice", "-n", "10", str(self.bins / "tunnel-client"), "connect", "--config",
+            ["nice", "-n", "10", str(self.bins / "tunnel-exit-node"), "connect", "--config",
              str(dev["config"]), "--json"], stdout=out, stderr=err, stdin=subprocess.DEVNULL,
             # M6-C190: each failed HTTP exchange's payload-free state goes to
             # stderr, and `close` extracts it for the artifact.
@@ -624,7 +667,7 @@ class Stack:
         out = []
         for path in sorted(self.run_dir.glob("device-*.stderr.log")):
             for line in path.read_text(errors="replace").splitlines():
-                _, marker, rest = line.partition("tunnel-client: http-exchange-failed ")
+                _, marker, rest = line.partition("tunnel-exit-node: http-exchange-failed ")
                 if marker:
                     try:
                         out.append({"source": path.name, **json.loads(rest)})
@@ -886,7 +929,7 @@ def classify(status: int, body: bytes) -> tuple[str, str]:
 
 
 def client_ctx(stack: Stack) -> ssl.SSLContext:
-    ctx = ssl.create_default_context(cafile=str(stack.work / "server-ca.pem"))
+    ctx = ssl.create_default_context(cafile=str(stack.work / "public-ca.pem"))
     ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
     return ctx
 

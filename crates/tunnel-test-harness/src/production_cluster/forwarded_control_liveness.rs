@@ -314,10 +314,10 @@ async fn run(
         &device.certificate.private_key_pem,
         &harness.pki.server_ca.certificate_pem,
     )?;
-    let client = tunnel_client::connect(tunnel_client::ConnectOptions {
+    let client = tunnel_exit_node::connect(tunnel_exit_node::ConnectOptions {
         config: profile.config,
         cancellation: CancellationToken::new(),
-        profile: tunnel_client::TransportProfile::M2,
+        profile: tunnel_exit_node::TransportProfile::M2,
     })
     .await
     .map_err(|e| failure("fresh connector", e))?;

@@ -164,7 +164,7 @@ def encode_commands(commands) -> bytes:
 class RedisConnection:
     def __init__(self, port: int, certificate: Path, password: str):
         context = ssl.create_default_context(cafile=str(certificate))
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         plain = socket.create_connection(("127.0.0.1", port), timeout=3)
         try:
             self.socket = context.wrap_socket(plain, server_hostname="localhost")
@@ -679,7 +679,7 @@ def run_gate(image_reference: str, output: Path) -> int:
             keys_path = Path(keys_dir).resolve()
             require(not artifacts.is_relative_to(keys_path), "artifacts must be outside temporary key storage")
             certificate, private_key, environment = (keys_path / name for name in ("cert.pem", "key.pem", "redis.env"))
-            run_command(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            run_command(["openssl", "req", "-x509", "-newkey", "ML-DSA-65",
                          "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext",
                          "subjectAltName=DNS:localhost,IP:127.0.0.1", "-keyout", str(private_key), "-out", str(certificate)])
             private_key.chmod(0o600)

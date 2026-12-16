@@ -2,7 +2,7 @@
 //! The ACP demo consumer: the **official pinned ACP client** running one
 //! session through a relay (`docs/demo/acp.md`).
 //!
-//! It is `agent-client-protocol` / `agent-client-protocol-http` `=2.1.0`, the
+//! It is `agent-client-protocol` / `agent-client-protocol-http` `=5.9.0`, the
 //! same artifacts `tunnel-acp` pins, speaking HTTP/2 over TLS to a relay's
 //! consumer listener with a bearer token.  Nothing here talks to the device:
 //! every byte goes consumer → relay → device data WebSocket → the device's ACP
@@ -41,13 +41,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use agent_client_protocol::Agent;
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionNotification, StopReason, TextContent,
 };
-use agent_client_protocol::{Agent, ConnectionTo};
+use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol_http::HttpClient;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -163,7 +164,7 @@ async fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let client = match HttpClient::with_endpoint_and_client(&arguments.url, http) {
+    let client = match HttpClient::from_http_client(&arguments.url, http) {
         Ok(client) => client,
         Err(error) => {
             eprintln!("demo: FAILED setup: the endpoint is not a URL: {error}");
@@ -175,14 +176,19 @@ async fn main() -> ExitCode {
     // permission callback): set means `OnPermission::HoldForCancel`.
     let hold_for_cancel = Arc::new(AtomicBool::new(false));
     let callback_mode = Arc::clone(&hold_for_cancel);
-    let (held_tx, mut held_rx) = mpsc::unbounded_channel::<()>();
+    // ACP 5.x answers a dropped request responder with an internal error.  Keep
+    // the responder owned by the session task until it has sent the explicit
+    // `session/cancel`, then answer the permission request as cancelled.  This
+    // preserves the fixture's cancellation evidence instead of turning it into
+    // the SDK's dropped-responder error path.
+    let (held_tx, mut held_rx) = mpsc::unbounded_channel::<Responder<RequestPermissionResponse>>();
     // The session task reports each failed step here, in order, and `main`
     // reads them once the session has finished.
     let (failed, mut failures) = mpsc::channel::<String>(FAILURE_QUEUE);
     let cwd = arguments.cwd.clone();
 
     let session = agent_client_protocol::Client
-        .builder()
+        .v1()
         .on_receive_notification(
             async move |notification: SessionNotification, _context| {
                 println!("demo: update {}", update_text(&notification));
@@ -242,11 +248,10 @@ async fn main() -> ExitCode {
                         ))
                     }
                     OnPermission::HoldForCancel => {
-                        // Not answered: the session task cancels the turn, and
-                        // `session/cancel` is what resolves this callback.
-                        // Dropping an individual responder sends nothing.
-                        drop(responder);
-                        let _ = held_tx.send(());
+                        // The session task cancels the turn and then answers
+                        // this still-owned responder explicitly.  Dropping it
+                        // would be an automatic internal error in ACP 5.x.
+                        let _ = held_tx.send(responder);
                         Ok(())
                     }
                 }
@@ -322,16 +327,19 @@ async fn main() -> ExitCode {
                     "permission".to_owned(),
                 ))],
             ));
-            if held_rx.recv().await.is_none() {
+            let Some(responder) = held_rx.recv().await else {
                 expect(
                     "prompt-cancel",
                     false,
                     "no permission callback arrived".to_owned(),
                 );
                 return Ok(());
-            }
+            };
             println!("demo: sending session/cancel");
             connection.send_notification(CancelNotification::new(id.clone()))?;
+            responder.respond(RequestPermissionResponse::new(
+                RequestPermissionOutcome::Cancelled,
+            ))?;
             let cancelled = pending.block_task().await?;
             expect(
                 "prompt-cancel",

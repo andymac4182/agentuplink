@@ -26,6 +26,11 @@ oidc_jwks_path = "/var/lib/agent-tunnel/secrets/oidc-jwks.json"
 redis_namespace = "agentuplink-fly-1"
 redis_tls_root_ca_path = "/var/lib/agent-tunnel/secrets/redis-ca.pem"
 
+# The direct device CA, device listener certificate and private key must be
+# ML-DSA-65 credentials for the TLS 1.3 direct-device profile. The consumer
+# certificate is a separate service-facing trust domain; the local proof uses
+# ML-DSA-65 there too, while public deployments may use their normal WebPKI
+# service certificate. Never reuse the Redis CA for either listener.
 device_tls_cert_chain = "/var/lib/agent-tunnel/secrets/device-server-chain.pem"
 device_tls_private_key = "/var/lib/agent-tunnel/secrets/device-server-key.pem"
 device_tls_client_ca = "/var/lib/agent-tunnel/secrets/device-client-ca.pem"

@@ -158,7 +158,7 @@ impl RefusalLogLimiter {
         let burst = u64::from(self.burst);
         let admitted = entry
             .state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 let mut started_ms = state >> ADMITTED_BITS;
                 let mut admitted = state & ADMITTED_MASK;
                 if now_ms.saturating_sub(started_ms) >= self.window_ms {

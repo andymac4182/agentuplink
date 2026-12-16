@@ -4,7 +4,8 @@ use jsonwebtoken::{
     Algorithm, AlgorithmFamily, DecodingKey, DecodingKeyKind, Validation, decode, decode_header,
 };
 use serde::Deserialize;
-use std::{collections::BTreeSet, error::Error, fmt, sync::Arc};
+use std::{collections::BTreeSet, error::Error, fmt, sync::Arc, time::Duration};
+use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
 
 /// Smallest RSA modulus accepted for RS256, in bits.  This is the floor that
@@ -182,9 +183,59 @@ impl OidcConfig {
     }
 }
 
+const MAX_OIDC_REFRESH_VALID_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// One immutable set of keys and its monotonic freshness deadline.  A
+/// refresh replaces this value as one watch message, so a verifier never sees
+/// a partially updated JWKS set.
+#[derive(Debug)]
+struct OidcKeySnapshot {
+    keys: Arc<[ApprovedJwk]>,
+    expires_at: Option<Instant>,
+}
+
+#[derive(Clone)]
+enum OidcKeySource {
+    Static(Arc<OidcKeySnapshot>),
+    Refreshable(watch::Receiver<Arc<OidcKeySnapshot>>),
+}
+
+/// Publishes complete, short-lived key snapshots to one or more shared
+/// [`OidcVerifier`] clones.  The caller owns fetching and validating its
+/// trusted JWKS URLs.  This publisher only accepts an already complete set of
+/// approved keys and never accepts token-provided key material.
+#[derive(Clone, Debug)]
+pub struct OidcKeyPublisher {
+    sender: watch::Sender<Arc<OidcKeySnapshot>>,
+    valid_for: Duration,
+}
+
+impl OidcKeyPublisher {
+    /// Atomically replace the current remote key set.  An invalid update is
+    /// rejected before the watch value or its freshness deadline changes.
+    pub fn replace(&self, keys: Vec<ApprovedJwk>) -> Result<(), OidcError> {
+        validate_key_set(&keys, true)?;
+        let snapshot = Arc::new(OidcKeySnapshot {
+            keys: Arc::from(keys.into_boxed_slice()),
+            expires_at: Some(Instant::now() + self.valid_for),
+        });
+        self.sender
+            .send(snapshot)
+            .map_err(|_| OidcError::InvalidConfiguration)
+    }
+
+    /// Resolves when every shared verifier clone has been dropped.  A JWKS
+    /// refresh task can select this future beside its fetch interval and stop
+    /// without owning a cancellation lock or a detached task.
+    pub async fn closed(&self) {
+        self.sender.closed().await;
+    }
+}
+
 #[derive(Clone)]
 pub struct OidcVerifier {
     config: Arc<OidcConfig>,
+    key_source: OidcKeySource,
 }
 
 impl fmt::Debug for OidcVerifier {
@@ -201,33 +252,45 @@ impl fmt::Debug for OidcVerifier {
 
 impl OidcVerifier {
     pub fn new(config: OidcConfig) -> Result<Self, OidcError> {
-        if config.issuer.trim().is_empty()
-            || config.audiences.is_empty()
-            || config
-                .audiences
-                .iter()
-                .any(|audience| audience.trim().is_empty())
-            || config.approved_keys.is_empty()
-            || config.approved_keys.len() > 32
-            || config.leeway_seconds > MAX_OIDC_LEEWAY_SECONDS
-            || !(256..=128 * 1024).contains(&config.max_token_bytes)
-        {
-            return Err(OidcError::InvalidConfiguration);
-        }
-        let mut keys = BTreeSet::new();
-        for key in &config.approved_keys {
-            if key.kid.trim().is_empty()
-                || !matches!(key.algorithm, Algorithm::RS256 | Algorithm::EdDSA)
-                || !keys.insert(key.kid.clone())
-            {
-                return Err(OidcError::InvalidConfiguration);
-            }
-        }
+        validate_config(&config)?;
+        let snapshot = Arc::new(OidcKeySnapshot {
+            keys: Arc::from(config.approved_keys.clone().into_boxed_slice()),
+            expires_at: None,
+        });
         Ok(Self {
             config: Arc::new(config),
+            key_source: OidcKeySource::Static(snapshot),
         })
     }
 
+    /// Construct a verifier whose RSA verification keys can be replaced by a
+    /// trusted JWKS refresh task.  Remote refresh deliberately accepts RS256
+    /// only.  The issuer, audiences and scope policy remain immutable in the
+    /// supplied config and all key sets are replaced as complete snapshots.
+    pub fn new_refreshable(
+        config: OidcConfig,
+        valid_for: std::time::Duration,
+    ) -> Result<(Self, OidcKeyPublisher), OidcError> {
+        validate_config(&config)?;
+        validate_refresh_duration(valid_for)?;
+        validate_key_set(&config.approved_keys, true)?;
+        let snapshot = Arc::new(OidcKeySnapshot {
+            keys: Arc::from(config.approved_keys.clone().into_boxed_slice()),
+            expires_at: Some(Instant::now() + valid_for),
+        });
+        let (sender, receiver) = watch::channel(snapshot);
+        let verifier = Self {
+            config: Arc::new(config),
+            key_source: OidcKeySource::Refreshable(receiver),
+        };
+        let publisher = OidcKeyPublisher { sender, valid_for };
+        Ok((verifier, publisher))
+    }
+
+    /// Return the immutable policy configuration.  In refreshable mode,
+    /// `approved_keys` is the bootstrap snapshot only.  Runtime signature
+    /// trust comes from the current immutable snapshot held by the watch;
+    /// callers must not use this accessor to inspect dynamic keys.
     pub fn config(&self) -> &OidcConfig {
         &self.config
     }
@@ -276,10 +339,13 @@ impl OidcVerifier {
         if !matches!(header.alg, Algorithm::RS256 | Algorithm::EdDSA) {
             return Err(OidcError::DisallowedAlgorithm);
         }
+        if self.key_source.is_refreshable() && header.alg != Algorithm::RS256 {
+            return Err(OidcError::DisallowedAlgorithm);
+        }
         let kid = header.kid.ok_or(OidcError::MissingKeyId)?;
-        let approved = self
-            .config
-            .approved_keys
+        let snapshot = self.current_key_snapshot()?;
+        let approved = snapshot
+            .keys
             .iter()
             .find(|key| key.kid == kid && key.algorithm == header.alg)
             .ok_or(OidcError::UnknownKey)?;
@@ -317,6 +383,9 @@ impl OidcVerifier {
                 _ => OidcError::InvalidToken,
             }
         })?;
+        if !snapshot.is_fresh() {
+            return Err(OidcError::UnknownKey);
+        }
         if decoded.claims.sub.trim().is_empty() || decoded.claims.iss != self.config.issuer {
             return Err(OidcError::ClaimsRejected);
         }
@@ -412,6 +481,78 @@ impl OidcVerifier {
             scopes: claims.scopes,
             expires_at: claims.expires_at,
         })
+    }
+}
+
+impl OidcKeySource {
+    fn is_refreshable(&self) -> bool {
+        matches!(self, Self::Refreshable(_))
+    }
+}
+
+impl OidcKeySnapshot {
+    fn is_fresh(&self) -> bool {
+        self.expires_at
+            .is_none_or(|expires_at| Instant::now() < expires_at)
+    }
+}
+
+impl OidcVerifier {
+    fn current_key_snapshot(&self) -> Result<Arc<OidcKeySnapshot>, OidcError> {
+        let snapshot = match &self.key_source {
+            OidcKeySource::Static(snapshot) => Arc::clone(snapshot),
+            OidcKeySource::Refreshable(receiver) => receiver.borrow().clone(),
+        };
+        if snapshot.is_fresh() {
+            Ok(snapshot)
+        } else {
+            // An expired refreshable snapshot is deliberately indistinguishable
+            // from a missing kid.  The verifier never falls back to bootstrap keys
+            // after the remote freshness deadline.
+            Err(OidcError::UnknownKey)
+        }
+    }
+}
+
+fn validate_config(config: &OidcConfig) -> Result<(), OidcError> {
+    if config.issuer.trim().is_empty()
+        || config.audiences.is_empty()
+        || config
+            .audiences
+            .iter()
+            .any(|audience| audience.trim().is_empty())
+        || config.leeway_seconds > MAX_OIDC_LEEWAY_SECONDS
+        || !(256..=128 * 1024).contains(&config.max_token_bytes)
+    {
+        return Err(OidcError::InvalidConfiguration);
+    }
+    validate_key_set(&config.approved_keys, false)
+}
+
+fn validate_key_set(keys: &[ApprovedJwk], remote_only: bool) -> Result<(), OidcError> {
+    if keys.is_empty() || keys.len() > 32 {
+        return Err(OidcError::InvalidConfiguration);
+    }
+    let mut kids = BTreeSet::new();
+    for key in keys {
+        if key.kid.trim().is_empty()
+            || !matches!(key.algorithm, Algorithm::RS256 | Algorithm::EdDSA)
+            || !kids.insert(key.kid.clone())
+        {
+            return Err(OidcError::InvalidConfiguration);
+        }
+        if remote_only && key.algorithm != Algorithm::RS256 {
+            return Err(OidcError::DisallowedAlgorithm);
+        }
+    }
+    Ok(())
+}
+
+fn validate_refresh_duration(valid_for: Duration) -> Result<(), OidcError> {
+    if valid_for.is_zero() || valid_for > MAX_OIDC_REFRESH_VALID_FOR {
+        Err(OidcError::InvalidConfiguration)
+    } else {
+        Ok(())
     }
 }
 
@@ -638,7 +779,12 @@ mod tests {
     use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, encode};
     use ring::signature::{Ed25519KeyPair, KeyPair as _};
     use serde_json::{Value, json};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{
+        fs,
+        path::PathBuf,
+        process::Command,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
 
     const ISSUER: &str = "https://issuer.test";
     const AUDIENCE: &str = "agent-tunnel";
@@ -704,6 +850,77 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
 
         fn sign(&self, header: &Header, claims: &Value) -> String {
             encode(header, claims, &EncodingKey::from_ed_der(&self.pkcs8)).expect("sign token")
+        }
+    }
+
+    /// Generate a disposable RSA issuer key without storing private material
+    /// in the repository.  Refreshable mode is deliberately RS256-only, so
+    /// these tests exercise the same algorithm and key parser as production.
+    struct RsaFixture {
+        directory: PathBuf,
+        private_pem: Vec<u8>,
+        public_pem: Vec<u8>,
+    }
+
+    impl RsaFixture {
+        fn generate() -> Self {
+            let directory =
+                std::env::temp_dir().join(format!("tunnel-catalog-oidc-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&directory).expect("create OIDC fixture directory");
+            let private_path = directory.join("issuer-key.pem");
+            let public_path = directory.join("issuer-public.pem");
+            let private = private_path.to_str().expect("private fixture path");
+            let public = public_path.to_str().expect("public fixture path");
+            let generated = Command::new("openssl")
+                .args([
+                    "genpkey",
+                    "-algorithm",
+                    "RSA",
+                    "-pkeyopt",
+                    "rsa_keygen_bits:2048",
+                    "-out",
+                    private,
+                ])
+                .output()
+                .expect("openssl is available for the RSA fixture");
+            assert!(
+                generated.status.success(),
+                "openssl RSA fixture generation failed"
+            );
+            let published = Command::new("openssl")
+                .args(["pkey", "-in", private, "-pubout", "-out", public])
+                .output()
+                .expect("openssl public-key export");
+            assert!(
+                published.status.success(),
+                "openssl RSA public-key export failed"
+            );
+            Self {
+                directory,
+                private_pem: fs::read(private_path).expect("read fixture private key"),
+                public_pem: fs::read(public_path).expect("read fixture public key"),
+            }
+        }
+
+        fn approved(&self, kid: &str) -> ApprovedJwk {
+            ApprovedJwk::from_rsa_pem(kid, &self.public_pem).expect("approved RSA fixture key")
+        }
+
+        fn sign(&self, kid: &str, claims: &Value) -> String {
+            let mut header = Header::new(Algorithm::RS256);
+            header.kid = Some(kid.to_owned());
+            encode(
+                &header,
+                claims,
+                &EncodingKey::from_rsa_pem(&self.private_pem).expect("fixture private key"),
+            )
+            .expect("sign RSA fixture token")
+        }
+    }
+
+    impl Drop for RsaFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.directory);
         }
     }
 
@@ -1224,7 +1441,7 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
             invalid_configuration,
         );
         // An HMAC secret is never a verification key, whatever it is labelled.
-        let secret = DecodingKey::from_secret(b"shared-secret");
+        let secret = DecodingKey::from_secret(b"shared-secret").expect("nonempty HMAC key");
         rejects(
             ApprovedJwk::from_decoding_key("hmac", Algorithm::RS256, secret.clone()),
             invalid_configuration,
@@ -1278,5 +1495,111 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
                 .and_then(OidcVerifier::new),
             invalid_configuration,
         );
+    }
+
+    #[tokio::test]
+    async fn refreshable_rsa_snapshot_replaces_as_one_set_and_expires_absolutely() {
+        let fixture = RsaFixture::generate();
+        let config = config(vec![fixture.approved("old-kid")]);
+        let (verifier, publisher) =
+            OidcVerifier::new_refreshable(config, Duration::from_millis(160))
+                .expect("refreshable RSA verifier");
+        let old_token = fixture.sign("old-kid", &claims());
+        verifier
+            .validate_token(&old_token)
+            .expect("bootstrap RSA key validates");
+
+        let unknown_before_refresh = fixture.sign("new-kid", &claims());
+        rejects(
+            verifier.validate_token(&unknown_before_refresh),
+            unknown_key,
+        );
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let ed25519 = EdKey::generate();
+        rejects(
+            publisher.replace(vec![ed25519.approved("not-rsa")]),
+            disallowed_algorithm,
+        );
+        verifier
+            .validate_token(&old_token)
+            .expect("invalid update leaves the old snapshot unchanged");
+
+        // The failed update did not extend the bootstrap snapshot's original
+        // deadline.  A valid refresh below is the only operation that resets
+        // freshness.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        rejects(verifier.validate_token(&old_token), unknown_key);
+
+        publisher
+            .replace(vec![fixture.approved("new-kid")])
+            .expect("replace with a complete RSA set");
+        let new_token = fixture.sign("new-kid", &claims());
+        rejects(verifier.validate_token(&old_token), unknown_key);
+        verifier
+            .validate_token(&new_token)
+            .expect("refreshed RSA key validates");
+        verifier
+            .clone()
+            .validate_token(&new_token)
+            .expect("shared verifier clone sees the same snapshot");
+
+        let unknown_after_refresh = fixture.sign("unknown-kid", &claims());
+        rejects(verifier.validate_token(&unknown_after_refresh), unknown_key);
+        rejects(
+            publisher.replace(vec![
+                fixture.approved("new-kid"),
+                fixture.approved("new-kid"),
+            ]),
+            invalid_configuration,
+        );
+        tokio::time::sleep(Duration::from_millis(190)).await;
+        rejects(verifier.validate_token(&new_token), unknown_key);
+    }
+
+    #[test]
+    fn refreshable_mode_requires_rs256_and_bounded_freshness() {
+        let ed25519 = EdKey::generate();
+        rejects(
+            OidcVerifier::new_refreshable(
+                config(vec![ed25519.approved(ED_KID)]),
+                Duration::from_secs(1),
+            ),
+            disallowed_algorithm,
+        );
+        let fixture = RsaFixture::generate();
+        rejects(
+            OidcVerifier::new_refreshable(config(vec![fixture.approved(RSA_KID)]), Duration::ZERO),
+            invalid_configuration,
+        );
+        rejects(
+            OidcVerifier::new_refreshable(
+                config(vec![fixture.approved(RSA_KID)]),
+                Duration::from_secs(24 * 60 * 60 + 1),
+            ),
+            invalid_configuration,
+        );
+    }
+
+    #[tokio::test]
+    async fn key_publisher_closed_waits_for_all_shared_verifiers() {
+        let fixture = RsaFixture::generate();
+        let (verifier, publisher) = OidcVerifier::new_refreshable(
+            config(vec![fixture.approved(RSA_KID)]),
+            Duration::from_secs(1),
+        )
+        .expect("refreshable RSA verifier");
+        let clone = verifier.clone();
+        let waiter_publisher = publisher.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_publisher.closed().await;
+        });
+        drop(clone);
+        drop(verifier);
+        drop(publisher);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("publisher closes after the verifier clones drop")
+            .expect("closed waiter task");
     }
 }

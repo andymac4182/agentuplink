@@ -472,7 +472,7 @@ impl RefuseGate {
     fn take(&self) -> bool {
         let took = self
             .pending
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pending| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |pending| {
                 pending.checked_sub(1)
             })
             .is_ok();

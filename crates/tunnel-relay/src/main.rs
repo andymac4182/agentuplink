@@ -55,7 +55,7 @@ const RUNTIME_SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_se
 /// and Windows *device* binaries. Refusing here, before any command, keeps a
 /// Windows build from starting a relay that cannot keep its own guarantees.
 #[cfg(not(unix))]
-const UNSUPPORTED_HOST: &str = "tunnel-relay: the relay runs only on Linux and macOS; on Windows, run the device binaries (tunnel-client) instead";
+const UNSUPPORTED_HOST: &str = "tunnel-relay: the relay runs only on Linux and macOS; on Windows, run the device binaries (tunnel-exit-node) instead";
 
 fn main() -> ExitCode {
     #[cfg(not(unix))]
@@ -96,7 +96,7 @@ async fn async_main() -> ExitCode {
         eprintln!("tunnel: {error}");
         return ExitCode::FAILURE;
     }
-    debug_assert!(tunnel_transport::process_provider_is_ring());
+    debug_assert!(tunnel_transport::process_provider_is_aws_lc_rs());
     init_tracing();
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
@@ -115,7 +115,7 @@ async fn async_main() -> ExitCode {
 }
 
 /// Exit status of a `serve` that a stop request ended before it could
-/// complete an orderly shutdown; the same value `tunnel-client` uses for
+/// complete an orderly shutdown; the same value `tunnel-exit-node` uses for
 /// `CANCELLED`.
 const SERVE_INTERRUPTED_EXIT: u8 = 130;
 
@@ -305,7 +305,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         [flag] if flag == OsStr::new("--help") || flag == OsStr::new("-h") => print_help(),
         // `--help`/`-h` after a known subcommand prints the help and exits
         // 0 rather than falling through to the usage error (demo-readiness
-        // defect D6, found on `tunnel-client connect --help`).
+        // defect D6, found on `tunnel-exit-node connect --help`).
         [command, rest @ ..]
             if RELAY_SUBCOMMANDS
                 .iter()
@@ -690,7 +690,14 @@ fn checked_recovery_config(config: &ServeConfig) -> Result<RecoveryWorkflowConfi
             .clone()
             .or_else(|| config.redis_tls_client_key_path.clone()),
     };
-    let redis_url = recovery.redis_url.as_deref().unwrap_or(&config.redis_url);
+    let endpoint;
+    let redis_url = match recovery.redis_url.as_deref() {
+        Some(url) => url,
+        None => {
+            endpoint = config.redis_endpoint()?;
+            endpoint.as_str()
+        }
+    };
     let deployment_incarnation = recovery
         .deployment_incarnation
         .as_deref()
@@ -813,7 +820,7 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
                 .into(),
         );
     }
-    let oidc = startup::oidc_verifier(&config).map_err(boxed)?;
+    let oidc = startup::oidc_verifier(&config).await.map_err(boxed)?;
     // M6-C34: `open_catalog` refuses a namespace that was activated but never
     // provisioned, before anything below (continuity token, cluster records,
     // listeners) can write to it and make `provision-catalog` refuse it as
