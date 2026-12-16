@@ -27,6 +27,7 @@ scripts="$PWD/app/deploy/aws"
 TERMINAL_NAMES = {
     "Approve phone": "agentuplink-approve",
     "Call hosted group": "agentuplink-call",
+    "Check hosted demo": "agentuplink-check",
     "Copy enrollment password": "agentuplink-password",
     "Enroll a new client": "agentuplink-enroll",
     "Start local client": "agentuplink-start",
@@ -93,7 +94,7 @@ def setup(root, domain, binary_dir, group=None, service=None, *, terminal_shortc
     scripts, examples, binaries = app / "deploy/aws", app / "examples", app / "target/debug"
     for directory in (scripts, examples, binaries):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for script in ("prepare.py", "status.py", "approve.py", "local_demo.py", "viewer_roots.py"):
+    for script in ("prepare.py", "status.py", "approve.py", "check-guest.py", "local_demo.py", "viewer_roots.py"):
         _put(scripts / script, Path(__file__).with_name(script).read_text(), 0o600)
     for example in ("cloudfront-relay.toml", "m6-catalog-proxy.toml", "http-proxy-client.toml"):
         _put(examples / example, (REPO_ROOT / "examples" / example).read_text(), 0o600)
@@ -139,6 +140,10 @@ tunnel-exit-node connect --config "$PWD/device/client.toml"
     }
     if group_command:
         shortcuts["Call hosted group"] = group_command
+        shortcuts["Check hosted demo"] = (
+            f'exec python3 -I -B "$scripts/check-guest.py" --domain {domain} '
+            f'--bundle "$PWD" --group {group} --service {service}\n'
+        )
     for label, body in shortcuts.items():
         dest = base / (label + ".command")
         _put(dest, HEADER + body, 0o700)
@@ -166,5 +171,5 @@ if __name__ == "__main__":
     except (ValueError, OSError, subprocess.SubprocessError):
         sys.exit("Check the private bundle, server hostname and required binaries.")
     if args.terminal_shortcuts:
-        print("Run ~/.local/bin/agentuplink-approve and enter the eight digits from your own phone.")
+        print("Run ~/.local/bin/agentuplink-approve for your browser or an invited guest.")
     print("Installed private demo shortcuts. Only enrollment-verifier.json goes to the demo host.")

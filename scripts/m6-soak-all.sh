@@ -13,20 +13,39 @@
 # fairness arguments (for example --flood-processes 2); M6_SOAK_DURATION sets the soak;
 # M6_SOAK_EXPERIMENTS selects a subset (default "chaos load fairness soak");
 # M6_SOAK_REDIS names the plaintext Redis (default 127.0.0.1:63790).
-set -u
+set -uf
+if [ "$#" -ne 3 ]; then
+  echo "usage: $0 BIN_DIR BIN_HEAD LOGS_DIR" >&2
+  exit 2
+fi
 bins=$1 head=$2 logs=$3
 here=$(cd "$(dirname "$0")" && pwd)
 max=${M6_SOAK_MAX_LOAD:-20}
 gate=${M6_SOAK_GATE:-}
 redis=${M6_SOAK_REDIS:-127.0.0.1:63790}
-load1() { python3 -c 'import os; print(os.getloadavg()[0])'; }
+mkdir -p "$logs" || exit 1
 quiet() {  # wait outside any gate slot, so a waiting run holds nothing
-  while python3 -c "import os,sys; sys.exit(0 if os.getloadavg()[0] >= $max else 1)"; do
-    sleep 30
-  done
+  python3 -c '
+import math, os, sys, time
+try:
+    limit = float(sys.argv[1])
+except ValueError:
+    limit = 0
+if not math.isfinite(limit) or limit <= 0:
+    sys.exit("M6_SOAK_MAX_LOAD must be positive and finite")
+while os.getloadavg()[0] >= limit:
+    time.sleep(30)
+' "$max" || exit 2
 }
 host() { echo "uptime=$(uptime) nproc=$(getconf _NPROCESSORS_ONLN)"; }
-for experiment in ${M6_SOAK_EXPERIMENTS:-chaos load fairness soak}; do
+experiments=${M6_SOAK_EXPERIMENTS:-chaos load fairness soak}
+selected=0
+for experiment in $experiments; do
+  selected=1
+  case "$experiment" in
+    chaos|load|fairness|soak) ;;
+    *) echo "m6-soak-all: unknown experiment $experiment" >&2; exit 2 ;;
+  esac
   [ "$experiment" = soak ] && continue
   quiet
   extra=""
@@ -42,11 +61,25 @@ for experiment in ${M6_SOAK_EXPERIMENTS:-chaos load fairness soak}; do
     nice -n 10 python3 "$here/m6-soak.py" "$experiment" --bin-dir "$bins" --bin-head "$head" \
       --logs "$logs" --redis "$redis" --max-load "$max" $extra > "$logs/$experiment-driver.log" 2>&1
   fi
-  echo "m6-soak-all: $experiment exit=$? $(date +%Y-%m-%dT%H:%M:%S%z) $(host)"
+  status=$?
+  echo "m6-soak-all: $experiment exit=$status $(date +%Y-%m-%dT%H:%M:%S%z) $(host)"
+  if [ "$status" -ne 0 ]; then
+    echo "m6-soak-all: stopping; $experiment did not produce a passing experiment" >&2
+    exit "$status"
+  fi
 done
-case " ${M6_SOAK_EXPERIMENTS:-chaos load fairness soak} " in *" soak "*) ;; *) exit 0;; esac
+if [ "$selected" -eq 0 ]; then
+  echo "m6-soak-all: no experiments selected" >&2
+  exit 2
+fi
+case " $experiments " in *" soak "*) ;; *) exit 0;; esac
 quiet
 echo "m6-soak-all: soak start $(date +%Y-%m-%dT%H:%M:%S%z) $(host)"
 nice -n 10 python3 "$here/m6-soak.py" soak --bin-dir "$bins" --bin-head "$head" --logs "$logs" \
   --redis "$redis" --max-load "$max" --duration "${M6_SOAK_DURATION:-7260}" > "$logs/soak-driver.log" 2>&1
-echo "m6-soak-all: soak exit=$? $(date +%Y-%m-%dT%H:%M:%S%z) $(host)"
+status=$?
+echo "m6-soak-all: soak exit=$status $(date +%Y-%m-%dT%H:%M:%S%z) $(host)"
+if [ "$status" -ne 0 ]; then
+  echo "m6-soak-all: soak did not produce a passing experiment" >&2
+fi
+exit "$status"

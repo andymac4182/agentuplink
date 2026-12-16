@@ -16,8 +16,8 @@ use http_body::{Body, Frame as BodyFrame};
 use tokio::sync::oneshot;
 use tunnel_http_bridge::Frame;
 use tunnel_http_bridge::{
-    BridgeConfig, ChannelBody, Execution, GatewayError, HandlerCancellation, Outcome, forward,
-    serve,
+    BridgeConfig, ChannelBody, Execution, GatewayError, HandlerCancellation, Outcome, PauseSignal,
+    begin_paused, forward, serve,
 };
 use tunnel_http_forward::{HttpErrorCode, RecordKind, encode_body, encode_record};
 
@@ -644,6 +644,101 @@ async fn deadline_before_headers_is_a_504_with_unknown_execution() {
     let device = within(running.device).await.unwrap();
     assert_eq!(device.error, Some(HttpErrorCode::DeadlineExceeded));
     assert_eq!(device.execution, Execution::Dispatched);
+}
+
+/// M4-47: a response DATA refusal at the relay's bounded budget is a scoped
+/// stream failure, not a request-admission refusal.  The actor's local reset
+/// makes its response carrier close without a connector RESET; after the
+/// request FIN has reached the bridge, both public profiles use the same
+/// mapping: the consumer receives 502 `HTTP_STREAM_INTERRUPTED` with
+/// `unknown` execution, and the bridge emits its ordered RESET after FIN.
+/// The existing RESET detail maps to `ADAPTER_FAILURE`; no new reason is
+/// introduced for pressure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m4_47_pressure_is_http_interrupted_unknown_for_forward_and_proxy_profiles() {
+    let interrupted =
+        tunnel_http_bridge::detail_from_reason(tunnel_protocol::reset_reason::ADAPTER_FAILURE);
+    assert_eq!(
+        tunnel_http_bridge::reset_reason_for(interrupted),
+        tunnel_protocol::reset_reason::ADAPTER_FAILURE
+    );
+    let profiles = [
+        ("http-forward/1", profile()),
+        (
+            "http-proxy-v1",
+            Arc::new(
+                tunnel_http_forward::proxy::policies(
+                    tunnel_http_forward::proxy::DEFAULT_REQUEST_BYTES,
+                    tunnel_http_forward::proxy::DEFAULT_RESPONSE_BYTES,
+                )
+                .expect("the pinned proxy profile is valid"),
+            ),
+        ),
+    ];
+
+    for (profile_name, profile) in profiles {
+        let Link {
+            to_device,
+            mut device_rx,
+            to_owner,
+            owner_rx,
+            ..
+        } = link(STREAM_CREDIT);
+        let (handle, head) = begin_paused(
+            request("GET", "/events", &[], empty_body()),
+            profile,
+            BridgeConfig::default(),
+            to_device,
+            owner_rx,
+            PauseSignal::never(),
+        );
+        loop {
+            match within(device_rx.recv()).await {
+                Some(Frame::Data(_)) => {}
+                Some(Frame::Fin) => break,
+                other => panic!("{profile_name}: request did not reach FIN: {other:?}"),
+            }
+        }
+        drop(to_owner);
+        let response = within(head).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{profile_name}");
+        assert_eq!(
+            response.extensions().get::<GatewayError>().copied(),
+            Some(GatewayError {
+                code: HttpErrorCode::StreamInterrupted,
+                execution: Execution::Unknown,
+            }),
+            "{profile_name}: typed public outcome"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store"),
+            "{profile_name}: gateway response is not cacheable"
+        );
+        assert_eq!(
+            within(collect(response.into_body())).await.unwrap(),
+            br#"{"error":{"code":"HTTP_STREAM_INTERRUPTED","execution":"unknown"}}"#,
+            "{profile_name}: sanitized public body"
+        );
+
+        let report = within(handle.report()).await;
+        assert_eq!(
+            within(device_rx.recv()).await,
+            Some(Frame::Reset(interrupted)),
+            "{profile_name}: bridge RESET follows request FIN"
+        );
+        assert_eq!(
+            report.error,
+            Some(HttpErrorCode::StreamInterrupted),
+            "{profile_name}"
+        );
+        assert_eq!(report.execution, Execution::Unknown, "{profile_name}");
+        assert_eq!(report.request, Outcome::Complete, "{profile_name}");
+        assert_eq!(report.response, Outcome::Aborted, "{profile_name}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

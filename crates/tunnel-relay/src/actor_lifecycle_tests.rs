@@ -1389,7 +1389,7 @@ async fn kept_owner_release_counts_releases_in_flight_at_the_deadline() {
         ))));
     }
     let shared: tunnel_catalog::SharedCatalog = Arc::new(catalog.clone());
-    let (attempted, abandoned) = super::release_backlog_until(
+    let counts = super::release_backlog_until(
         &shared,
         &mut drain,
         tokio::time::Instant::now() + Duration::from_millis(1_010),
@@ -1398,11 +1398,14 @@ async fn kept_owner_release_counts_releases_in_flight_at_the_deadline() {
     .await;
     assert!(backlog.is_empty());
     assert_eq!(
-        attempted + abandoned,
+        counts.settled + counts.failed + counts.abandoned,
         KEPT,
-        "{attempted} attempted and {abandoned} abandoned do not account for all {KEPT}"
+        "{} settled, {} failed and {} abandoned do not account for all {KEPT}",
+        counts.settled,
+        counts.failed,
+        counts.abandoned
     );
-    assert!(attempted > 0 && abandoned > 0);
+    assert!(counts.settled > 0 && counts.abandoned > 0);
 }
 
 /// **Task row M6-C187 (review of PR #215).** A deadline already passed
@@ -1420,7 +1423,14 @@ async fn kept_owner_release_past_its_deadline_starts_nothing() {
     let deadline = tokio::time::Instant::now();
     tokio::time::advance(Duration::from_millis(1)).await;
     let result = super::release_backlog_until(&shared, &mut drain, deadline, false).await;
-    assert_eq!(result, (0, 20));
+    assert_eq!(
+        result,
+        super::ReleaseCounts {
+            settled: 0,
+            failed: 0,
+            abandoned: 20,
+        }
+    );
     assert!(backlog.is_empty());
     assert_eq!(
         catalog.max_releases_in_flight.load(Ordering::Acquire),
@@ -1454,7 +1464,7 @@ async fn kept_owner_release_is_concurrent_and_bounded() {
     }
     let shared: tunnel_catalog::SharedCatalog = Arc::new(catalog.clone());
     let started = tokio::time::Instant::now();
-    let (released, abandoned) = super::release_backlog_until(
+    let counts = super::release_backlog_until(
         &shared,
         &mut drain,
         started + super::CLEANUP_SHUTDOWN_TIMEOUT,
@@ -1462,9 +1472,10 @@ async fn kept_owner_release_is_concurrent_and_bounded() {
     )
     .await;
     assert_eq!(
-        (released, abandoned),
-        (KEPT, 0),
-        "only {released} of {KEPT} kept owners released within {:?} at 20 ms each",
+        (counts.settled, counts.failed, counts.abandoned),
+        (KEPT, 0, 0),
+        "only {} of {KEPT} kept owners settled within {:?} at 20 ms each",
+        counts.settled,
         super::CLEANUP_SHUTDOWN_TIMEOUT
     );
     assert!(backlog.is_empty());

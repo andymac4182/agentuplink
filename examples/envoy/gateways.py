@@ -14,9 +14,11 @@ import socket
 import subprocess
 import time
 
-ENVOY = "envoyproxy/envoy@sha256:56da5afd7df364350ff92de4fb49a9b09957c17295f2899f0a31cd12c28770c2"
-NODE = "node@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496"
 DIRECTORY = Path(__file__).resolve().parent
+ENVOY = (DIRECTORY / "envoy-image.txt").read_text(encoding="ascii").strip()
+if not re.fullmatch(r"envoyproxy/envoy@sha256:[0-9a-f]{64}", ENVOY):
+    raise ValueError("Expected a pinned Envoy image digest")
+NODE = "node@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496"
 # SIGUSR2 turns off only the check service. Both application listeners remain
 # live, so a fail-open request would be observable in the application counts.
 START = """

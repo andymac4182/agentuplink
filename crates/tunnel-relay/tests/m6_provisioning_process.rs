@@ -3226,8 +3226,7 @@ async fn m6c31_day2_catalog_changes_take_effect_on_a_serving_relay() {
 
 /// The Redis image the gate runs (the Fly Redis image's base), pinned by
 /// digest as the M1 and M7 restart gates pin it.
-const M6C65_REDIS_IMAGE: &str =
-    "redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798";
+const M6C65_REDIS_IMAGE: &str = "public.ecr.aws/docker/library/redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798";
 /// Continuity interval the gate configures (`redis_restart_continuity_seconds`).
 const M6C65_CONTINUITY_SECONDS: u64 = 1;
 /// A device reconnect after a Redis restart can wait out the previous

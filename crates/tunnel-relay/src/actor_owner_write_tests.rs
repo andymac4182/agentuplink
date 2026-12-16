@@ -720,7 +720,12 @@ async fn a_release_the_authority_could_not_take_is_retried_until_it_answers() {
     let settled = catalog.release_calls.load(Ordering::Acquire);
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(catalog.release_calls.load(Ordering::Acquire), settled);
-    worker.shutdown().await;
+    assert!(
+        worker
+            .shutdown_until(tokio::time::Instant::now() + super::CLEANUP_SHUTDOWN_TIMEOUT)
+            .await,
+        "a release that eventually settled must permit clean shutdown"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -743,7 +748,12 @@ async fn a_failed_release_is_given_up_once_its_lease_would_have_lapsed() {
         current_session(&catalog, &request).await.as_deref(),
         Some("retry-window")
     );
-    worker.shutdown().await;
+    assert!(
+        !worker
+            .shutdown_until(tokio::time::Instant::now() + super::CLEANUP_SHUTDOWN_TIMEOUT)
+            .await,
+        "a release abandoned after its retry window must not report clean shutdown"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -785,7 +795,12 @@ async fn a_retried_release_never_touches_a_successor() {
         Some("retry-successor"),
         "the retried release is fenced on the predecessor's exact token"
     );
-    worker.shutdown().await;
+    assert!(
+        worker
+            .shutdown_until(tokio::time::Instant::now() + super::CLEANUP_SHUTDOWN_TIMEOUT)
+            .await,
+        "a fenced no-op release is a settled worker outcome"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -805,7 +820,12 @@ async fn a_claim_guard_whose_lookup_failed_is_retried_too() {
     catalog.set_owner_read(OwnerReadMode::Authoritative);
     tokio::time::sleep(super::OWNER_RELEASE_RETRY_INTERVAL + Duration::from_millis(100)).await;
     assert_eq!(current_session(&catalog, &request).await, None);
-    worker.shutdown().await;
+    assert!(
+        worker
+            .shutdown_until(tokio::time::Instant::now() + super::CLEANUP_SHUTDOWN_TIMEOUT)
+            .await,
+        "a claim cleanup that eventually settled must permit clean shutdown"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -820,7 +840,7 @@ async fn a_release_waiting_on_the_authority_does_not_hold_relay_shutdown() {
     let joined = worker
         .shutdown_until(started + super::CLEANUP_SHUTDOWN_TIMEOUT)
         .await;
-    assert!(joined, "the worker ended inside the shutdown deadline");
+    assert!(!joined, "an unsettled release must fail the worker outcome");
     assert!(started.elapsed() < Duration::from_secs(1));
     // Left to lease expiry, as every failed release was before.
     assert_eq!(

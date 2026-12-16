@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
 
-use crate::frame::{Frame, FrameError, FrameKind, MAX_PAYLOAD_LEN};
+use crate::frame::{Frame, FrameError, FrameKind};
 
 /// The two independent logical sequence spaces in a stream.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -144,8 +144,8 @@ impl SequenceLimits {
 /// Result of receiving a sequenced frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReceiveDisposition {
-    /// The frame advanced the contiguous receive cursor and is available from
-    /// [`StreamState::ready_frames`] for one adapter delivery.
+    /// The frame advanced the contiguous receive cursor. Unless the receiver
+    /// abandoned DATA, it is available for one adapter delivery.
     Accepted,
     /// The frame was accepted into the bounded gap buffer. It is not ready
     /// for adapter delivery until all preceding sequences arrive.
@@ -195,6 +195,57 @@ impl SequenceRange {
     }
 }
 
+/// A frame waiting for an immutable recovery fence. When a queue cannot
+/// retain DATA, preserve its original length and duplicate fingerprint, but
+/// defer sequence, credit, ACK and delivery decisions until classification.
+/// The caller bounds the number of held frames even with no payload.
+pub struct HeldFrame {
+    frame: Frame,
+    omitted: Option<FrameFingerprint>,
+}
+
+impl From<Frame> for HeldFrame {
+    fn from(frame: Frame) -> Self {
+        Self {
+            frame,
+            omitted: None,
+        }
+    }
+}
+
+impl HeldFrame {
+    /// Carrier metadata and any retained payload. To apply the original
+    /// frame always use [`StreamState::receive_held_frame`].
+    #[must_use]
+    pub fn frame(&self) -> &Frame {
+        &self.frame
+    }
+
+    #[must_use]
+    pub fn data_omitted(&self) -> bool {
+        self.omitted.is_some()
+    }
+
+    /// Release only DATA. Validate before stripping so the original framing
+    /// and payload size cannot be hidden by the memory-pressure path.
+    pub fn omit_data(&mut self) -> Result<(), FrameError> {
+        if self.frame.kind == FrameKind::Data && !self.data_omitted() {
+            self.frame.validate()?;
+            self.omitted = Some(FrameFingerprint::of(&self.frame));
+            self.frame.payload = Vec::new();
+        }
+        Ok(())
+    }
+}
+
+/// A gap still needs its original identity after a local stream failure
+/// releases the DATA payload. Never hash an emptied frame as a duplicate.
+#[derive(Clone, Debug)]
+struct ReorderedFrame {
+    frame: Frame,
+    fingerprint: FrameFingerprint,
+}
+
 /// A bounded view of one direction's sequence, credit, and retained-frame
 /// state.
 #[derive(Clone, Debug)]
@@ -219,8 +270,11 @@ pub struct DirectionState {
     replay: BTreeMap<u64, Frame>,
     replay_bytes: usize,
     /// Frames received above the contiguous cursor.
-    reorder: BTreeMap<u64, Frame>,
+    reorder: BTreeMap<u64, ReorderedFrame>,
     reorder_bytes: usize,
+    /// The adapter has irrevocably abandoned this direction. Sequence,
+    /// terminal, credit and duplicate checks still apply until FORGET.
+    discarding_data: bool,
     /// Contiguous frames retained until the adapter confirms handoff.
     ready: BTreeMap<u64, Frame>,
     ready_bytes: usize,
@@ -252,6 +306,7 @@ impl DirectionState {
             replay_bytes: 0,
             reorder: BTreeMap::new(),
             reorder_bytes: 0,
+            discarding_data: false,
             ready: BTreeMap::new(),
             ready_bytes: 0,
         }
@@ -353,6 +408,33 @@ impl DirectionState {
     #[must_use]
     pub const fn reorder_bytes(&self) -> usize {
         self.reorder_bytes
+    }
+
+    /// Whether the adapter has abandoned all further DATA in this direction.
+    #[must_use]
+    pub const fn discarding_data(&self) -> bool {
+        self.discarding_data
+    }
+
+    fn abandon_data(&mut self) -> usize {
+        self.discarding_data = true;
+        let mut discarded = 0;
+        self.ready.retain(|_, frame| {
+            if frame.kind != FrameKind::Data {
+                return true;
+            }
+            discarded += frame.payload.len();
+            false
+        });
+        self.ready_bytes -= discarded;
+        for pending in self.reorder.values_mut() {
+            if pending.frame.kind == FrameKind::Data {
+                let len = std::mem::take(&mut pending.frame.payload).len();
+                self.reorder_bytes -= len;
+                discarded += len;
+            }
+        }
+        discarded
     }
 
     /// Number of contiguous frames retained for adapter handoff.
@@ -527,47 +609,65 @@ impl DirectionState {
         }
     }
 
-    fn receive(&mut self, frame: &Frame) -> Result<ReceiveDisposition, SequenceError> {
-        let disposition = self.preflight_receive(frame)?;
+    fn receive(
+        &mut self,
+        frame: &Frame,
+        omitted: Option<FrameFingerprint>,
+    ) -> Result<(ReceiveDisposition, usize), SequenceError> {
+        if matches!(frame.kind, FrameKind::Ack | FrameKind::WindowUpdate) {
+            return Ok((ReceiveDisposition::Accepted, 0));
+        }
+        let fingerprint = omitted.unwrap_or_else(|| FrameFingerprint::of(frame));
+        let disposition = self.preflight_receive(frame, &fingerprint, omitted.is_some())?;
         if disposition == ReceiveDisposition::Duplicate {
-            return Ok(disposition);
+            return Ok((disposition, 0));
         }
-        match frame.kind {
-            FrameKind::Ack | FrameKind::WindowUpdate => Ok(ReceiveDisposition::Accepted),
-            FrameKind::Data | FrameKind::Fin | FrameKind::Reset => {
-                let expected =
-                    self.recv_contiguous
-                        .checked_add(1)
-                        .ok_or(SequenceError::CounterExhausted {
-                            counter: "recv_contiguous",
-                        })?;
-                if frame.sequence != expected {
-                    self.charge_received(frame)?;
-                    self.reorder_bytes += frame.payload.len();
-                    self.reorder.insert(frame.sequence, frame.clone());
-                    return Ok(disposition);
-                }
 
-                self.accept_contiguous(frame, true)?;
-                self.drain_reorder()?;
-                Ok(disposition)
-            }
+        // Charge the original wire length exactly once, including a gap
+        // whose payload has already been dropped. Duplicate, framing, ACK,
+        // terminal and credit checks all precede irreversible abandonment.
+        self.received_bytes = self.checked_received_bytes(&fingerprint)?;
+        let discarded = if omitted.is_some() {
+            self.abandon_data()
+        } else {
+            0
+        };
+        if disposition == ReceiveDisposition::Buffered {
+            let retained = if self.discarding_data && frame.kind == FrameKind::Data {
+                Frame {
+                    payload: Vec::new(),
+                    ..*frame
+                }
+            } else {
+                frame.clone()
+            };
+            self.reorder_bytes += retained.payload.len();
+            self.reorder.insert(
+                frame.sequence,
+                ReorderedFrame {
+                    frame: retained,
+                    fingerprint,
+                },
+            );
+        } else {
+            self.accept_contiguous(frame, fingerprint)?;
+            self.drain_reorder()?;
         }
+        Ok((disposition, discarded))
     }
 
     /// Validate the complete contiguous promotion before mutating any
     /// metadata or retaining payload bytes. This keeps receive atomic without
     /// cloning the bounded history maps on every frame.
-    fn preflight_receive(&self, frame: &Frame) -> Result<ReceiveDisposition, SequenceError> {
-        match frame.kind {
-            FrameKind::Ack | FrameKind::WindowUpdate => return Ok(ReceiveDisposition::Accepted),
-            FrameKind::Data | FrameKind::Fin | FrameKind::Reset => {}
-        }
-
-        let digest = FrameFingerprint::of(frame);
+    fn preflight_receive(
+        &self,
+        frame: &Frame,
+        digest: &FrameFingerprint,
+        omitted: bool,
+    ) -> Result<ReceiveDisposition, SequenceError> {
         if frame.sequence <= self.recv_contiguous {
             if let Some(previous) = self.fingerprints.get(&frame.sequence)
-                && *previous != digest
+                && previous != digest
             {
                 return Err(SequenceError::DuplicateConflict {
                     sequence: frame.sequence,
@@ -576,7 +676,7 @@ impl DirectionState {
             return Ok(ReceiveDisposition::Duplicate);
         }
         if let Some(previous) = self.reorder.get(&frame.sequence) {
-            if FrameFingerprint::of(previous) != digest {
+            if &previous.fingerprint != digest {
                 return Err(SequenceError::DuplicateConflict {
                     sequence: frame.sequence,
                 });
@@ -598,18 +698,19 @@ impl DirectionState {
                 });
             }
             self.validate_receive_terminal(frame.kind)?;
-            self.ensure_receive_capacity(frame)?;
-            let _ = self.checked_received_bytes(frame, self.received_bytes)?;
+            self.ensure_receive_capacity(frame, omitted)?;
             return Ok(ReceiveDisposition::Buffered);
         }
 
         let mut cursor = self.recv_contiguous;
         let mut terminal = self.receive_terminal;
-        let mut received_bytes = self.received_bytes;
-        let mut frame_count = self.reorder.len() + self.ready.len();
-        let mut buffered_bytes = self.reorder_bytes + self.ready_bytes;
+        // A contiguous discarded frame uses no slot. Gaps still need
+        // bounded metadata until their missing prefixes arrive. Promotion
+        // moves previously charged frames and never increases occupancy.
+        if !(frame.kind == FrameKind::Data && (self.discarding_data || omitted)) {
+            self.ensure_receive_capacity(frame, false)?;
+        }
         let mut current = Some(frame);
-        let mut is_new = true;
         while let Some(candidate) = current {
             let candidate_expected =
                 cursor
@@ -633,26 +734,6 @@ impl DirectionState {
                     });
                 }
             }
-            if is_new {
-                Self::ensure_receive_capacity_values(
-                    &self.limits,
-                    frame_count,
-                    buffered_bytes,
-                    candidate,
-                )?;
-                received_bytes = self.checked_received_bytes(candidate, received_bytes)?;
-                frame_count =
-                    frame_count
-                        .checked_add(1)
-                        .ok_or(SequenceError::CounterExhausted {
-                            counter: "reorder_frames",
-                        })?;
-                buffered_bytes = buffered_bytes.checked_add(candidate.payload.len()).ok_or(
-                    SequenceError::CounterExhausted {
-                        counter: "reorder_bytes",
-                    },
-                )?;
-            }
             cursor = candidate.sequence;
             match candidate.kind {
                 FrameKind::Fin => terminal = Some(Terminal::Fin),
@@ -662,8 +743,9 @@ impl DirectionState {
                 FrameKind::Data | FrameKind::Ack | FrameKind::WindowUpdate => {}
             }
             let next_sequence = cursor.checked_add(1);
-            current = next_sequence.and_then(|sequence| self.reorder.get(&sequence));
-            is_new = false;
+            current = next_sequence
+                .and_then(|sequence| self.reorder.get(&sequence))
+                .map(|pending| &pending.frame);
         }
         Ok(ReceiveDisposition::Accepted)
     }
@@ -676,7 +758,11 @@ impl DirectionState {
         }
     }
 
-    fn accept_contiguous(&mut self, frame: &Frame, charge: bool) -> Result<(), SequenceError> {
+    fn accept_contiguous(
+        &mut self,
+        frame: &Frame,
+        fingerprint: FrameFingerprint,
+    ) -> Result<(), SequenceError> {
         self.validate_receive_terminal(frame.kind)?;
         let expected =
             self.recv_contiguous
@@ -690,14 +776,12 @@ impl DirectionState {
                 actual: frame.sequence,
             });
         }
-        self.ensure_receive_capacity(frame)?;
-        if charge {
-            self.charge_received(frame)?;
-        }
         self.recv_contiguous = frame.sequence;
-        self.retain_fingerprint(frame.sequence, FrameFingerprint::of(frame));
-        self.ready_bytes += frame.payload.len();
-        self.ready.insert(frame.sequence, frame.clone());
+        self.retain_fingerprint(frame.sequence, fingerprint);
+        if !self.discarding_data || frame.kind != FrameKind::Data {
+            self.ready_bytes += frame.payload.len();
+            self.ready.insert(frame.sequence, frame.clone());
+        }
         match frame.kind {
             FrameKind::Fin => {
                 self.receive_terminal = Some(Terminal::Fin);
@@ -720,30 +804,27 @@ impl DirectionState {
                 // terminal state rather than an error for this drain.
                 return Ok(());
             };
-            let Some(frame) = self.reorder.remove(&expected) else {
+            let Some(pending) = self.reorder.remove(&expected) else {
                 return Ok(());
             };
-            self.reorder_bytes -= frame.payload.len();
-            self.accept_contiguous(&frame, false)?;
+            self.reorder_bytes -= pending.frame.payload.len();
+            self.accept_contiguous(&pending.frame, pending.fingerprint)?;
         }
     }
 
-    fn ensure_receive_capacity(&self, frame: &Frame) -> Result<(), SequenceError> {
+    fn ensure_receive_capacity(&self, frame: &Frame, omitted: bool) -> Result<(), SequenceError> {
         let current_frames = self.reorder.len() + self.ready.len();
         let current_bytes = self.reorder_bytes.checked_add(self.ready_bytes).ok_or(
             SequenceError::CounterExhausted {
                 counter: "reorder_bytes",
             },
         )?;
-        Self::ensure_receive_capacity_values(&self.limits, current_frames, current_bytes, frame)
-    }
-
-    fn ensure_receive_capacity_values(
-        limits: &SequenceLimits,
-        current_frames: usize,
-        current_bytes: usize,
-        frame: &Frame,
-    ) -> Result<(), SequenceError> {
+        let limits = &self.limits;
+        let retained_len = if frame.kind == FrameKind::Data && (self.discarding_data || omitted) {
+            0
+        } else {
+            frame.payload.len()
+        };
         let is_terminal = matches!(frame.kind, FrameKind::Fin | FrameKind::Reset);
         let frame_limit = limits
             .max_reorder_frames
@@ -757,11 +838,12 @@ impl DirectionState {
                 .ok_or(SequenceError::CounterExhausted {
                     counter: "reorder_frames",
                 })?;
-        let projected_bytes = current_bytes.checked_add(frame.payload.len()).ok_or(
-            SequenceError::CounterExhausted {
-                counter: "reorder_bytes",
-            },
-        )?;
+        let projected_bytes =
+            current_bytes
+                .checked_add(retained_len)
+                .ok_or(SequenceError::CounterExhausted {
+                    counter: "reorder_bytes",
+                })?;
         if projected_frames > frame_limit || projected_bytes > byte_limit {
             return Err(SequenceError::ReorderBufferFull {
                 frames: current_frames,
@@ -771,22 +853,13 @@ impl DirectionState {
         Ok(())
     }
 
-    fn checked_received_bytes(
-        &self,
-        frame: &Frame,
-        received_bytes: u64,
-    ) -> Result<u64, SequenceError> {
-        if frame.kind != FrameKind::Data {
-            return Ok(received_bytes);
+    fn checked_received_bytes(&self, fingerprint: &FrameFingerprint) -> Result<u64, SequenceError> {
+        if fingerprint.kind != FrameKind::Data {
+            return Ok(self.received_bytes);
         }
-        if frame.payload.len() > MAX_PAYLOAD_LEN {
-            return Err(SequenceError::Frame(FrameError::PayloadTooLarge {
-                length: frame.payload.len(),
-                maximum: MAX_PAYLOAD_LEN,
-            }));
-        }
-        let attempted = received_bytes
-            .checked_add(frame.payload.len() as u64)
+        let attempted = self
+            .received_bytes
+            .checked_add(fingerprint.payload_len as u64)
             .ok_or(SequenceError::CounterExhausted {
                 counter: "received_bytes",
             })?;
@@ -797,11 +870,6 @@ impl DirectionState {
             });
         }
         Ok(attempted)
-    }
-
-    fn charge_received(&mut self, frame: &Frame) -> Result<(), SequenceError> {
-        self.received_bytes = self.checked_received_bytes(frame, self.received_bytes)?;
-        Ok(())
     }
 
     fn retain_fingerprint(&mut self, sequence: u64, fingerprint: FrameFingerprint) {
@@ -1157,14 +1225,28 @@ impl StreamState {
         direction: Direction,
         frame: &Frame,
     ) -> Result<ReceiveDisposition, SequenceError> {
-        self.receive_frame_inner(direction, frame)
+        self.receive_frame_inner(direction, frame, None)
+            .map(|(disposition, _)| disposition)
+    }
+
+    /// Process a classified hold against the current cursors. An omitted
+    /// non-duplicate abandons DATA only in this direction. The second return
+    /// value counts previously retained DATA bytes to uncharge. Omitted
+    /// bytes were never reserved and are excluded from the return value.
+    pub fn receive_held_frame(
+        &mut self,
+        direction: Direction,
+        held: &HeldFrame,
+    ) -> Result<(ReceiveDisposition, usize), SequenceError> {
+        self.receive_frame_inner(direction, &held.frame, held.omitted)
     }
 
     fn receive_frame_inner(
         &mut self,
         direction: Direction,
         frame: &Frame,
-    ) -> Result<ReceiveDisposition, SequenceError> {
+        omitted: Option<FrameFingerprint>,
+    ) -> Result<(ReceiveDisposition, usize), SequenceError> {
         frame.validate()?;
         self.check_stream(frame)?;
         let opposite = direction.opposite().index();
@@ -1174,7 +1256,7 @@ impl StreamState {
                 last_emitted: self.directions[opposite].last_emitted,
             });
         }
-        let disposition = self.directions[direction.index()].receive(frame)?;
+        let disposition = self.directions[direction.index()].receive(frame, omitted)?;
         self.directions[opposite].apply_ack(frame.ack)?;
         if frame.kind == FrameKind::WindowUpdate {
             self.directions[opposite].apply_send_credit(frame.window)?;
@@ -1194,6 +1276,16 @@ impl StreamState {
         limit: u64,
     ) -> Result<(), SequenceError> {
         self.directions[direction.index()].apply_send_credit(limit)
+    }
+
+    /// Irrevocably abandon DATA delivery on an adapter failure. Returns the
+    /// number of retained DATA bytes released, including gaps. FIN and RESET
+    /// still require ordered delivery. This neither advances cursors nor
+    /// grants credit. After settling the failed adapter, the caller must
+    /// still mark each contiguous prefix consumed, even if it has no DATA.
+    #[must_use]
+    pub fn abandon_receive_data(&mut self, direction: Direction) -> usize {
+        self.directions[direction.index()].abandon_data()
     }
 
     /// Mark contiguous received records as handed to the adapter. This is
@@ -1970,6 +2062,180 @@ mod tests {
             state.direction(Direction::ConnectorToRelay).last_emitted(),
             1
         );
+    }
+
+    #[test]
+    fn omitted_data_does_not_apply_until_classified_and_still_checks_wire_identity() {
+        let mut state = StreamState::with_limits(7, 5, SequenceLimits::new(8, 128, 8, 2)).unwrap();
+        let direction = Direction::ConnectorToRelay;
+        state.receive_frame(direction, &data(1, 1)).unwrap();
+        state.receive_frame(direction, &data(3, 3)).unwrap();
+        let before = state.direction(direction).snapshot();
+        let omit = |frame: Frame| {
+            let mut held = HeldFrame::from(frame);
+            held.omit_data().unwrap();
+            held.omit_data().unwrap();
+            assert!(held.data_omitted());
+            assert_eq!(held.frame().payload.capacity(), 0);
+            held
+        };
+        let frame = Frame::data(EPOCH, GENERATION, 7, 2, 0, vec![9, 8, 7]);
+        let refused = omit(frame.clone());
+        assert_eq!(
+            state
+                .receive_held_frame(direction, &omit(data(3, 3)))
+                .unwrap(),
+            (ReceiveDisposition::Duplicate, 0),
+        );
+        assert!(matches!(
+            state.receive_held_frame(direction, &omit(data(3, 9))),
+            Err(SequenceError::DuplicateConflict { .. })
+        ));
+        let mut bad_ack = frame.clone();
+        bad_ack.ack = 1;
+        assert!(matches!(
+            state.receive_held_frame(direction, &omit(bad_ack)),
+            Err(SequenceError::AcknowledgementBeyondSent { .. })
+        ));
+        let mut too_much = frame.clone();
+        too_much.payload.push(1);
+        assert!(matches!(
+            state.receive_held_frame(direction, &omit(too_much)),
+            Err(SequenceError::CreditExceeded { .. })
+        ));
+        assert!(!state.direction(direction).discarding_data());
+        assert_eq!(state.direction(direction).snapshot(), before);
+        assert_eq!(
+            state.receive_held_frame(direction, &refused).unwrap(),
+            (ReceiveDisposition::Accepted, 2),
+        );
+        assert_eq!(state.direction(direction).recv_contiguous(), 3);
+        assert_eq!(state.direction(direction).received_bytes(), 5);
+        assert_eq!(state.direction(direction).ready_bytes(), 0);
+        assert_eq!(
+            state.receive_frame(direction, &frame).unwrap(),
+            ReceiveDisposition::Duplicate
+        );
+        assert!(matches!(
+            state.receive_frame(direction, &data(2, 9)),
+            Err(SequenceError::DuplicateConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn omitted_gaps_still_use_bounded_metadata_and_keep_terminal_order() {
+        let mut state = StreamState::with_limits(7, 4, SequenceLimits::new(8, 128, 1, 1)).unwrap();
+        let direction = Direction::ConnectorToRelay;
+        let mut malformed = HeldFrame::from(data(0, 1));
+        assert!(malformed.omit_data().is_err());
+        assert_eq!(malformed.frame().payload, [1]);
+        let mut gap = HeldFrame::from(data(2, 2));
+        gap.omit_data().unwrap();
+        assert_eq!(
+            state.receive_held_frame(direction, &gap).unwrap(),
+            (ReceiveDisposition::Buffered, 0)
+        );
+        assert!(matches!(
+            state.receive_frame(direction, &data(3, 3)),
+            Err(SequenceError::ReorderBufferFull { .. })
+        ));
+        let mut reset = HeldFrame::from(Frame::reset(
+            EPOCH,
+            GENERATION,
+            7,
+            3,
+            0,
+            crate::reset_reason::CANCELLED,
+        ));
+        reset.omit_data().unwrap();
+        assert!(!reset.data_omitted());
+        assert_eq!(
+            state.receive_held_frame(direction, &reset).unwrap(),
+            (ReceiveDisposition::Buffered, 0)
+        );
+        assert!(state.ready_frames(direction).is_empty());
+        state.receive_frame(direction, &data(1, 1)).unwrap();
+        assert_eq!(state.ready_frames(direction), [reset.frame().clone()]);
+        assert_eq!(state.direction(direction).received_bytes(), 2);
+        assert_eq!(state.direction(direction).recv_contiguous(), 3);
+    }
+
+    #[test]
+    fn abandoned_payload_uses_credit_without_using_buffer_capacity() {
+        let mut state = StreamState::with_limits(7, 7, SequenceLimits::new(8, 128, 8, 1)).unwrap();
+        let direction = Direction::ConnectorToRelay;
+        state.receive_frame(direction, &data(1, 1)).unwrap();
+        assert_eq!(state.abandon_receive_data(direction), 1);
+        for sequence in [2, 4, 3] {
+            let incoming = Frame::data(EPOCH, GENERATION, 7, sequence, 0, vec![1, 2]);
+            state.receive_frame(direction, &incoming).unwrap();
+            let receive = state.direction(direction);
+            assert_eq!(receive.ready_bytes() + receive.reorder_bytes(), 0);
+        }
+        let receive = state.direction(direction);
+        assert_eq!(
+            (receive.recv_contiguous(), receive.received_bytes()),
+            (4, 7)
+        );
+        assert_eq!(receive.reorder_len() + receive.ready_len(), 0);
+        assert!(matches!(
+            state.receive_frame(direction, &data(5, 3)),
+            Err(SequenceError::CreditExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn abandoned_data_preserves_gap_identity_credit_and_ordered_terminals() {
+        let mut state = StreamState::new(7, 5).expect("valid stream");
+        let direction = Direction::ConnectorToRelay;
+        for sequence in [1, 3] {
+            state.receive_frame(direction, &data(sequence, 4)).unwrap();
+        }
+        let reset = Frame::reset(EPOCH, GENERATION, 7, 7, 0, crate::reset_reason::CANCELLED);
+        state.receive_frame(direction, &reset).unwrap();
+        assert_eq!(state.abandon_receive_data(direction), 2);
+        assert_eq!(state.abandon_receive_data(direction), 0);
+        let receive = state.direction(direction);
+        assert!(receive.discarding_data());
+        assert_eq!((receive.reorder_len(), receive.reorder_bytes()), (2, 2));
+        assert_eq!((receive.ready_len(), receive.ready_bytes()), (0, 0));
+        assert_eq!(
+            (receive.recv_contiguous(), receive.delivered_contiguous()),
+            (1, 0)
+        );
+        assert!(!state.direction(direction.opposite()).discarding_data());
+
+        for sequence in [5, 2, 4] {
+            state.receive_frame(direction, &data(sequence, 4)).unwrap();
+            for prior in [1, 3, 5] {
+                assert_eq!(
+                    state.receive_frame(direction, &data(prior, 4)).unwrap(),
+                    ReceiveDisposition::Duplicate
+                );
+                assert!(matches!(
+                    state.receive_frame(direction, &data(prior, 7)),
+                    Err(SequenceError::DuplicateConflict { .. })
+                ));
+            }
+            assert_eq!(state.direction(direction).reorder_bytes(), 2);
+            assert!(state.ready_frames(direction).is_empty());
+        }
+        let receive = state.direction(direction);
+        assert_eq!((receive.received_bytes(), receive.receive_credit()), (5, 5));
+        assert!(matches!(
+            state.receive_frame(direction, &data(6, 4)),
+            Err(SequenceError::CreditExceeded { .. })
+        ));
+        let fin = Frame::fin(EPOCH, GENERATION, 7, 6, 0);
+        state.receive_frame(direction, &fin).unwrap();
+        assert_eq!(state.ready_frames(direction), [fin, reset]);
+        state.mark_delivered(direction, 7).unwrap();
+        assert_eq!(state.direction(direction).ready_bytes(), 0);
+        assert_eq!(state.direction(direction).recv_contiguous(), 7);
+        assert!(matches!(
+            state.receive_frame(direction, &data(8, 4)),
+            Err(SequenceError::AfterTerminal { .. })
+        ));
     }
 
     #[test]

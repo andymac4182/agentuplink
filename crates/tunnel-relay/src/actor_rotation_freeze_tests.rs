@@ -829,6 +829,149 @@ impl FreezeFixture {
     }
 }
 
+/// Build a retained-recovery attempt with a real attached candidate after the
+/// active carrier has been lost.  The returned receiver keeps the candidate's
+/// data sender live until the test reports its loss.
+async fn recovery_candidate_fixture(
+    label: &str,
+) -> (FreezeFixture, CarrierKey, mpsc::Receiver<DataOutbound>) {
+    let mut fixture = FreezeFixture::new(label, false);
+    let _active = fixture.write(b"recovery-anchor");
+    assert_eq!(sequenced(&drain_data(&mut fixture.old_rx)).len(), 1);
+    fixture.quiesce();
+    let _ = fixture.complete_barrier();
+    fixture.connector_frozen(2).await;
+    fixture
+        .actor
+        .disconnect_data(fixture.old_carrier.clone())
+        .await;
+    assert_eq!(fixture.phase(), RotationPhase::Recovering);
+    fixture.drain_control();
+
+    let recovery_attempt = fixture.rotation_status().attempt.expect("recovery attempt");
+    let candidate = CarrierKey {
+        session: fixture.key.clone(),
+        generation: recovery_attempt.new_generation,
+        connection_id: recovery_attempt.new_connection_id.clone(),
+    };
+    let (candidate_tx, candidate_rx) =
+        mpsc::channel(fixture.actor.options.limits.max_queue_messages);
+    let session = fixture
+        .actor
+        .sessions
+        .get_mut(&fixture.key.scope())
+        .expect("recovery session");
+    let rotation = session.rotation.as_mut().expect("recovery rotation");
+    rotation
+        .state
+        .reserve_recovery_socket(super::monotonic_millis())
+        .expect("recovery candidate socket");
+    rotation
+        .recovery
+        .as_mut()
+        .expect("recovery runtime")
+        .progress
+        .attach_candidate_for_test();
+    rotation.candidate = Some(DataCarrier {
+        context: candidate.context(),
+        tx: candidate_tx,
+    });
+    (fixture, candidate, candidate_rx)
+}
+
+/// Charge one recovery-held DATA frame and put it in the queue selected by the
+/// test.  `Frame::into()` intentionally leaves the concrete held-frame type to
+/// `RecoveryRuntime`, so this remains valid for both the payload-carrying and
+/// payload-free held representations.
+fn queue_recovery_hold(fixture: &mut FreezeFixture, candidate: &CarrierKey, unclassified: bool) {
+    let frame = Frame::data(
+        fixture.key.epoch,
+        candidate.generation,
+        STREAM_ID,
+        1,
+        0,
+        vec![0; 4],
+    );
+    let charged = frame.payload.len();
+    let session = fixture
+        .actor
+        .sessions
+        .get_mut(&fixture.key.scope())
+        .expect("recovery session");
+    let stream = session
+        .streams
+        .get_mut(&STREAM_ID)
+        .expect("recovery stream");
+    assert!(super::reserve_m2_inbound_bytes(
+        &session.queue_budget,
+        stream,
+        FrameKind::Data,
+        charged,
+    ));
+    let recovery = session
+        .rotation
+        .as_mut()
+        .and_then(|rotation| rotation.recovery.as_mut())
+        .expect("recovery runtime");
+    if unclassified {
+        recovery
+            .unclassified_frames
+            .push_back((candidate.clone(), frame.into(), charged));
+    } else {
+        recovery.deferred_bytes = recovery.deferred_bytes.saturating_add(charged);
+        recovery
+            .deferred_frames
+            .push_back((candidate.clone(), frame.into(), charged));
+    }
+}
+
+async fn assert_candidate_retry_releases_recovery_hold(unclassified: bool, label: &str) {
+    let (mut fixture, candidate, _candidate_rx) = recovery_candidate_fixture(label).await;
+    let budget_before = fixture.budget_used();
+    let stream_budget_before = fixture.stream().budget_bytes;
+    let cursors_before = fixture.retained_cursors();
+    queue_recovery_hold(&mut fixture, &candidate, unclassified);
+    assert!(fixture.budget_used() > budget_before);
+    assert!(fixture.stream().budget_bytes > stream_budget_before);
+
+    fixture.actor.disconnect_data(candidate.clone()).await;
+    assert!(
+        fixture.session_alive(),
+        "candidate loss keeps recovery alive"
+    );
+    assert!(fixture.actor.retry_recovery_after_candidate_loss(
+        &fixture.key,
+        &candidate.connection_id,
+        super::CandidateLoss::Attached,
+    ));
+    // Release the newly queued control messages before observing the data
+    // budget; the cleanup under test is the only remaining charge.
+    fixture.drain_control();
+
+    let session = fixture.session();
+    let recovery = session
+        .rotation
+        .as_ref()
+        .and_then(|rotation| rotation.recovery.as_ref())
+        .expect("replacement recovery runtime");
+    assert!(recovery.deferred_frames.is_empty());
+    assert_eq!(recovery.deferred_bytes, 0);
+    assert!(recovery.unclassified_frames.is_empty());
+    assert_eq!(fixture.budget_used(), budget_before);
+    assert_eq!(fixture.stream().budget_bytes, stream_budget_before);
+    assert_eq!(fixture.retained_cursors(), cursors_before);
+}
+
+#[tokio::test]
+async fn recovery_candidate_retry_releases_deferred_hold_budget() {
+    assert_candidate_retry_releases_recovery_hold(false, "retry-deferred-hold").await;
+}
+
+#[tokio::test]
+async fn recovery_candidate_retry_releases_unclassified_hold_budget() {
+    assert_candidate_retry_releases_recovery_hold(true, "retry-unclassified-hold").await;
+}
+
 #[tokio::test]
 async fn frozen_relay_writer_holds_consumer_records_until_committed() {
     let mut fixture = FreezeFixture::new("hold-records", false);
@@ -6181,6 +6324,85 @@ fn m4_47_saturate_data_lane(fixture: &FreezeFixture) -> usize {
     assert!(budget.reserve_data(room), "saturate the data lane");
     assert!(budget.data_exhausted(), "no data-lane headroom remains");
     room
+}
+
+#[tokio::test]
+async fn m4_47_overload_during_freeze_resets_only_after_activation() {
+    let mut fixture = FreezeFixture::new("m4-47-frozen", false);
+    let mut sent = fixture.write(b"sent");
+    assert_eq!(sequenced(&drain_data(&mut fixture.old_rx)).len(), 1);
+    fixture.quiesce();
+    assert!(fixture.complete_barrier().is_empty());
+    fixture.connector_frozen(1).await;
+    let mut parked = fixture.write(b"parked");
+    let budget = fixture.session().queue_budget.clone();
+    let held = m4_47_saturate_data_lane(&fixture);
+    let mut payload = 100u32.to_be_bytes().to_vec();
+    payload.extend([1; 100]);
+    let frame = Frame::data(
+        fixture.key.epoch,
+        fixture.attempt.old_generation,
+        STREAM_ID,
+        1,
+        1,
+        payload,
+    );
+    fixture
+        .actor
+        .inbound_m2_stream_data(fixture.old_carrier.clone(), frame, false)
+        .await;
+    assert!(
+        fixture.session_alive(),
+        "local pressure must not fence the device"
+    );
+    assert!(fixture.stream().terminal);
+    for (waiter, expected) in [(&mut sent, "unknown"), (&mut parked, "not_dispatched")] {
+        assert!(matches!(
+            waiter.try_recv(),
+            Ok(Err(EchoOutcome::Failure { code: "RESOURCE_EXHAUSTED", execution })) if execution == expected
+        ));
+    }
+    let old = drain_data(&mut fixture.old_rx);
+    assert!(sequenced(&old).is_empty());
+    assert!(old.iter().any(|item| matches!(item,
+        Observed::Frame(frame) if frame.kind == FrameKind::Ack && frame.ack == 1)));
+    assert_eq!(fixture.relay_last_emitted(), 1);
+    assert_eq!(fixture.stream().budget_bytes, 0);
+    budget.release(held);
+    fixture.connector_drained().await;
+    fixture.connector_committed().await;
+    let new = drain_data(&mut fixture.candidate_rx);
+    assert_eq!(
+        sequenced(&new),
+        [(FrameKind::Reset, 2, fixture.attempt.new_generation)]
+    );
+    assert_eq!(
+        fixture.stream().budget_bytes,
+        2,
+        "only RESET replay is retained"
+    );
+    fixture.retire_old_carrier().await;
+    let peer = Frame::reset(
+        fixture.key.epoch,
+        fixture.attempt.new_generation,
+        STREAM_ID,
+        2,
+        2,
+        tunnel_protocol::reset_reason::ADAPTER_FAILURE,
+    );
+    fixture
+        .actor
+        .inbound_m2_stream_data(fixture.candidate_carrier.clone(), peer, false)
+        .await;
+    assert!(fixture.session_alive());
+    drop(drain_data(&mut fixture.candidate_rx));
+    let forgets = FreezeFixture::stream_forgets(&fixture.drain_control());
+    assert_eq!(
+        forgets.len(),
+        1,
+        "both directions reached their terminal cursor"
+    );
+    assert_eq!(budget.used(), 0);
 }
 
 /// Task row M4-47, site 2: a unary echo's response DATA arrives, valid and

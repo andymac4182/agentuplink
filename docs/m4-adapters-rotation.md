@@ -15,7 +15,7 @@ FilesV4 instance supplies download. Scripted models require no model service.
 
 ## Running it
 
-Use Node **24.21.0**, pinned in `packages/client/.node-version`, Rust **1.100.1**
+Use Node **24.22.3**, pinned in `packages/client/.node-version`, Rust **1.100.1**
 and the committed lockfiles. Install dependencies before starting the fixture:
 
 ```sh
@@ -36,7 +36,7 @@ Allow a quiet fixture/build window: the scenario has a 480-second bound plus
 bounded setup and joined cleanup. A missed staging window is a failure, not
 a reason to retry mutations, force rotation, or accelerate the policy.
 
-Node 24.21.0 is the fixed M4 harness baseline. The newer `@agentuplink/sdk`
+Node 24.22.3 is the fixed M4 harness baseline. The newer `@agentuplink/sdk`
 profile uses Node 26.15.0 for current SDK and hybrid TLS checks; it is not a
 requirement for this gate.
 

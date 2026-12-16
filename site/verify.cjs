@@ -11,7 +11,7 @@ const path = require('node:path');
 const { chromium } = (() => { try { return require('playwright'); } catch { return require('playwright-core'); } })();
 
 const TOKENS = { light: 'rgb(251, 248, 242)', dark: 'rgb(11, 23, 36)' };
-const DOCS = ['', 'downloads', 'join', 'setup', 'architecture', 'http-proxy', 'tenant-routing', 'organization', 'sdks', 'containers', 'configure', 'mcp', 'acp', 'cua', 'filesystems', 'support'];
+const DOCS = ['', 'production', 'downloads', 'join', 'setup', 'architecture', 'http-proxy', 'tenant-routing', 'organization', 'sdks', 'containers', 'configure', 'mcp', 'acp', 'cua', 'filesystems', 'support'];
 const shots = process.env.SITE_SHOTS || os.tmpdir();
 
 (async () => {
@@ -30,11 +30,15 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     files['/http-proxy.js'] = 'http-proxy.js';
     for (const asset of ['request-path.js', 'request-path.css', 'tenant-routing.js', 'tenant-routing.css', 'configure.js', 'configure.css', 'configure-model.js']) files['/' + asset] = asset;
     files['/phone-qr.png'] = 'phone-qr.png';
-    const doc = route.match(/^\/docs(?:\/(index|downloads|join|setup|architecture|http-proxy|tenant-routing|organization|sdks|containers|configure|mcp|acp|cua|filesystems|support))?\/?$/);
-    if (doc) files[route] = `docs/${doc[1] || 'index'}.html`;
+    files['/agent-uplink-demo.pdf'] = 'agent-uplink-demo.pdf';
+    files['/production.css'] = 'production.css';
+    files['/production.js'] = 'production.js';
+    const doc = route.match(/^\/docs(?:\/([\w-]+))?\/?$/);
+    if (doc && (doc[1] === 'index' || DOCS.includes(doc[1] || ''))) files[route] = `docs/${doc[1] || 'index'}.html`;
     if (!files[route]) { res.writeHead(404).end(); return; }
     for (const { key, value } of headers) res.setHeader(key, value);
     res.setHeader('Content-Type', route.endsWith('.svg') ? 'image/svg+xml' : route.endsWith('.css') ? 'text/css' : route.endsWith('.js') ? 'text/javascript' : route.endsWith('.jpg') ? 'image/jpeg' : route.endsWith('.png') ? 'image/png' : 'text/html');
+    if (route.endsWith('.pdf')) res.setHeader('Content-Type', 'application/pdf');
     res.end(await fs.readFile(path.join(root, files[route])));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -111,8 +115,12 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert.equal(await page.locator('#phone + .hp-phone').count(), 1);
         const phone = page.locator('.hp-phone');
         assert.deepEqual(await phone.locator('a').evaluateAll(links => links.map(a => a.getAttribute('href'))), [
-          'https://demo.agentuplink.dev/', 'https://demo.agentuplink.dev/enroll', '/docs/configure',
+          'https://demo.agentuplink.dev/', '/docs/architecture', '/agent-uplink-demo.pdf', 'https://demo.agentuplink.dev/enroll', '/docs/configure',
         ]);
+        const guestGuide = await page.request.get(url('/agent-uplink-demo.pdf'));
+        assert.equal(guestGuide.status(), 200);
+        assert.match(guestGuide.headers()['content-type'], /^application\/pdf/);
+        assert.equal((await guestGuide.body()).subarray(0, 5).toString(), '%PDF-');
         // Keep the public instructions in sync with the actual demo without starting a pairing.
         const actions = await page.evaluate(source => {
           const template = document.createElement('template');
@@ -126,7 +134,8 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
           assert(guide.includes(label), 'Phone walkthrough is missing the current label ' + label);
         }
         assert.deepEqual(await phone.locator('code').allTextContents(), [
-          'agentuplink-approve', 'aws-demo', 'aws-demo-replica', 'local-demo', 'tunnel-exit-node', 'agentuplink-start',
+          'aws-demo', 'aws-demo-replica', 'local-demo', 'tunnel-exit-node',
+          'agentuplink-start', 'agentuplink-check', 'agentuplink-approve',
         ]);
         assert(await page.locator('.hp-phone img').evaluate(img => img.complete && img.naturalWidth === 468 && img.naturalHeight === 468));
         assert.equal(await background(page), TOKENS[colorScheme]);
@@ -399,6 +408,28 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     if (!only || only === 'http-proxy') await verifyHttpProxy();
     for (const width of [1440, 390, 320]) {
       const { context, page, failures } = await open({ viewport: { width, height: 920 } });
+      if (!only || only === 'production') {
+        await page.goto(url('/docs/production'), { waitUntil: 'networkidle' });
+        const report = page.locator('[data-rollout] output');
+        const progress = page.locator('[data-rollout] progress');
+        assert.equal(await report.textContent(), '0 of 9 checked');
+        await page.locator('[data-envoy]').focus();
+        await page.keyboard.press('Space');
+        assert.equal(await progress.getAttribute('max'), '11');
+        for (const box of await page.locator('[data-check]:visible').all()) await box.check();
+        assert.equal(await report.textContent(), 'All checks marked. Review the evidence with your operator.');
+        assert(await fits(page), 'AWS checks overflow at ' + width);
+        await page.locator('[data-envoy]').uncheck();
+        await page.locator('[data-envoy]').check();
+        assert.equal(await report.textContent(), '9 of 11 checked');
+        await page.locator('[data-clear]').click();
+        assert.equal(await report.textContent(), '0 of 11 checked');
+        await page.locator('[data-check]').first().check();
+        await page.reload({ waitUntil: 'networkidle' });
+        assert.equal(await report.textContent(), '0 of 9 checked');
+        await page.screenshot({ path: path.join(shots, 'agentuplink-production-' + width + '.png'), fullPage: true });
+        console.log('PASS AWS checklist at ' + width);
+      }
       if (!only || only === 'http-proxy') {
         await page.goto(url('/docs/http-proxy'), { waitUntil: 'networkidle' });
         await require('./verify-envoy.cjs')(page);

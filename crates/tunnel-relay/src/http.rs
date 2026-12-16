@@ -2029,7 +2029,7 @@ async fn handle_consumer_stream(
     }
     let _ = send_socket(
         &mut socket,
-        consumer_stream_close(registration.open_refusal()),
+        consumer_stream_close(registration.open_refusal(), registration.terminal_reason()),
     )
     .await;
     finish_consumer_task(
@@ -2087,10 +2087,30 @@ fn open_refusal_close_record(open_refusal: Option<&str>) -> Option<Vec<u8>> {
     Some(body)
 }
 
+/// The owner-side peer `Close` body for a public echo stream.  A connector
+/// refusal remains the pre-admission result and wins first.  An admitted
+/// stream that the actor closed for valid DATA overload uses the same existing
+/// 1013/`RESOURCE_EXHAUSTED` body; the peer record kind and body shape do not
+/// change, and the ingress still emits only the public close frame.
+fn owner_consumer_close_record(
+    open_refusal: Option<&str>,
+    terminal_reason: Option<StreamTerminalCause>,
+) -> Option<Vec<u8>> {
+    if let Some(body) = open_refusal_close_record(open_refusal) {
+        return Some(body);
+    }
+    if matches!(terminal_reason, Some(StreamTerminalCause::QueueExhausted)) {
+        open_refusal_close_record(Some("RESOURCE_EXHAUSTED"))
+    } else {
+        None
+    }
+}
+
 /// The coded close an ingress sends its consumer for a peer `Close` record
-/// from the owner (task row M6-C213).  Only the exact closes an owner sends
-/// for a refused OPEN ([`open_refusal_close`]) are carried; any other body
-/// keeps the codeless close the ingress sent before M6-C213.
+/// from the owner (task row M6-C213).  Only the exact bounded public close
+/// bodies used for a refused OPEN or an admitted `QueueExhausted` terminal
+/// ([`open_refusal_close`]) are carried; any other body keeps the codeless
+/// close the ingress sent before M6-C213.
 fn forwarded_refusal_close(body: &[u8]) -> Option<CloseFrame> {
     let (code, reason) = body.split_first_chunk::<2>()?;
     let code = u16::from_be_bytes(*code);
@@ -2102,13 +2122,21 @@ fn forwarded_refusal_close(body: &[u8]) -> Option<CloseFrame> {
     })
 }
 
-/// The close a local consumer echo stream ends with (task rows M6-C210 and
-/// M6-C215).  An OPEN the connector refused never ran anything, and the
-/// stream closes with the refusal's code ([`open_refusal_close`]); a freeze
-/// refusal is counted under route `stream`.  Every other end keeps the
-/// codeless close.
-fn consumer_stream_close(open_refusal: Option<&'static str>) -> Message {
-    let Some((code, reason)) = open_refusal_close(open_refusal) else {
+/// The close a local consumer echo stream ends with (task rows M6-C210,
+/// M6-C215 and M4-47).  An OPEN the connector refused never ran anything, and
+/// the stream closes with the refusal's code ([`open_refusal_close`]); a freeze
+/// refusal is counted under route `stream`.  An admitted QueueExhausted stream
+/// uses 1013 `RESOURCE_EXHAUSTED` from its separate terminal latch.  Every
+/// other end keeps the codeless close.
+fn consumer_stream_close(
+    open_refusal: Option<&'static str>,
+    terminal_reason: Option<StreamTerminalCause>,
+) -> Message {
+    let close = open_refusal_close(open_refusal).or_else(|| {
+        matches!(terminal_reason, Some(StreamTerminalCause::QueueExhausted))
+            .then_some((ROTATION_FREEZE_STREAM_CLOSE_CODE, "RESOURCE_EXHAUSTED"))
+    });
+    let Some((code, reason)) = close else {
         return Message::Close(None);
     };
     if open_refusal == Some(crate::actor::ROTATION_FREEZE_ECHO_CODE) {
@@ -4897,14 +4925,20 @@ async fn handle_peer_consumer_stream(
                                 other => break other,
                             }
                         };
-                        // A write the actor answered because the connector
-                        // refused this stream's OPEN never reached the
-                        // device: end the loop so the refusal's coded close
-                        // is sent to the ingress below (task row M6-C213).
+                        // A write the actor ended before producing a response
+                        // can be an OPEN refusal or an admitted QueueExhausted
+                        // terminal.  End the loop so the corresponding coded
+                        // close is sent to the ingress below (task row
+                        // M6-C213).
                         if matches!(
                             waited,
                             BoundedStreamWrite::Completed(Err(_)) | BoundedStreamWrite::StreamClosed
-                        ) && registration.open_refusal().is_some()
+                        )
+                            && (registration.open_refusal().is_some()
+                                || matches!(
+                                    registration.terminal_reason(),
+                                    Some(StreamTerminalCause::QueueExhausted)
+                                ))
                         {
                             termination.signal(PeerEchoSignal::OwnerClosed);
                             break 'peer;
@@ -5006,15 +5040,15 @@ async fn handle_peer_consumer_stream(
                 }
             }
         }
-        // The connector refused this stream's OPEN, so nothing ran: tell the
-        // ingress the owner's coded close in a peer `Close` record before the
-        // request ends, so its consumer gets the answer the owner's local
-        // consumer gets (task row M6-C213, [`open_refusal_close`]).  An
-        // ingress built before M6-C213 ends its consumer's socket on any
-        // `Close` record with no code, exactly as it does on the request end
-        // this replaces, so the record is backward compatible.
+        // Tell the ingress about a coded owner terminal before the request
+        // ends.  A refused OPEN is still the pre-admission path; an admitted
+        // QueueExhausted stream uses the same existing 1013 body as the local
+        // adapter, so the peer record shape remains unchanged.
         if termination.owner_closed()
-            && let Some(body) = open_refusal_close_record(registration.open_refusal())
+            && let Some(body) = owner_consumer_close_record(
+                registration.open_refusal(),
+                registration.terminal_reason(),
+            )
             && let Err(error) = send.send_message(PeerRecordKind::Close, &body).await
         {
             termination.observe_error(&error);
@@ -6120,7 +6154,7 @@ mod tests {
     /// `ROTATION_FREEZE`; every other end keeps the codeless close.
     #[test]
     fn m6c210_an_echo_stream_refused_by_a_rotation_freeze_closes_try_again_later() {
-        match super::consumer_stream_close(Some(crate::actor::ROTATION_FREEZE_ECHO_CODE)) {
+        match super::consumer_stream_close(Some(crate::actor::ROTATION_FREEZE_ECHO_CODE), None) {
             Message::Close(Some(frame)) => {
                 assert_eq!(frame.code, 1013);
                 assert_eq!(frame.code, super::ROTATION_FREEZE_STREAM_CLOSE_CODE);
@@ -6129,7 +6163,7 @@ mod tests {
             other => panic!("unexpected close {other:?}"),
         }
         assert!(matches!(
-            super::consumer_stream_close(None),
+            super::consumer_stream_close(None, None),
             Message::Close(None)
         ));
     }
@@ -6188,7 +6222,7 @@ mod tests {
     #[test]
     fn m6c215_an_echo_stream_refused_outside_a_freeze_closes_with_its_code() {
         for (refusal, code) in [("RESOURCE_EXHAUSTED", 1013), ("DEVICE_REJECTED", 1011)] {
-            match super::consumer_stream_close(Some(refusal)) {
+            match super::consumer_stream_close(Some(refusal), None) {
                 Message::Close(Some(frame)) => {
                     assert_eq!(frame.code, code, "{refusal}");
                     assert_eq!(frame.reason.as_str(), refusal);
@@ -6198,10 +6232,58 @@ mod tests {
         }
         for other in [None, Some("AUTHORIZATION_REVOKED")] {
             assert!(
-                matches!(super::consumer_stream_close(other), Message::Close(None)),
+                matches!(
+                    super::consumer_stream_close(other, None),
+                    Message::Close(None)
+                ),
                 "{other:?}"
             );
         }
+    }
+
+    /// M4-47: an admitted response DATA overload is a typed terminal cause,
+    /// not an OPEN refusal.  The local echo adapter maps it to the same
+    /// retryable 1013 close while the ordinary terminal remains codeless.
+    #[test]
+    fn m4c47_admitted_echo_queue_exhaustion_closes_resource_exhausted() {
+        match super::consumer_stream_close(
+            None,
+            Some(crate::runtime::StreamTerminalCause::QueueExhausted),
+        ) {
+            Message::Close(Some(frame)) => {
+                assert_eq!(frame.code, 1013);
+                assert_eq!(frame.reason.as_str(), "RESOURCE_EXHAUSTED");
+            }
+            other => panic!("unexpected close {other:?}"),
+        }
+        assert!(matches!(
+            super::consumer_stream_close(None, None),
+            Message::Close(None)
+        ));
+    }
+
+    /// M4-47: the one-hop echo owner reuses the existing typed peer Close
+    /// record.  Pre-admission refusal remains a separate input to the helper,
+    /// so an ambiguous admitted terminal is never turned into a
+    /// `not_dispatched` HTTP outcome.
+    #[test]
+    fn m4c47_forwarded_echo_queue_exhaustion_uses_the_existing_close_record() {
+        let body = super::owner_consumer_close_record(
+            None,
+            Some(crate::runtime::StreamTerminalCause::QueueExhausted),
+        )
+        .expect("queue exhaustion is coded");
+        let frame = super::forwarded_refusal_close(&body).expect("one-hop close is typed");
+        assert_eq!(frame.code, 1013);
+        assert_eq!(frame.reason.as_str(), "RESOURCE_EXHAUSTED");
+        assert!(super::owner_consumer_close_record(None, None).is_none());
+        assert_eq!(
+            super::owner_consumer_close_record(
+                Some("RESOURCE_EXHAUSTED"),
+                Some(crate::runtime::StreamTerminalCause::QueueExhausted),
+            ),
+            super::open_refusal_close_record(Some("RESOURCE_EXHAUSTED")),
+        );
     }
 
     /// M6-C211: a unary echo whose challenge read failed is answered as

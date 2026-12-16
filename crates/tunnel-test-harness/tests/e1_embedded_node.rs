@@ -112,7 +112,7 @@ const BALANCER_STATS: [&str; 6] = [
     "upstream_cx_connect_fail",
     "upstream_rq_total",
 ];
-const ENVOY_IMAGE: &str = "envoyproxy/envoy:v1.33.0";
+const ENVOY_IMAGE: &str = include_str!("../../../examples/envoy/envoy-image.txt");
 const PREFIX: &str = "/tunnel";
 const CANARY: &str = "e1-10-device-canary:";
 const STEP: Duration = Duration::from_secs(60);
@@ -1845,7 +1845,7 @@ async fn deploy(
         "ENVOY_UID=0",
         "-v",
         &format!("{}:/e1:ro", envoy_dir.display()),
-        ENVOY_IMAGE,
+        ENVOY_IMAGE.trim(),
         "-c",
         "/e1/envoy.yaml",
         "--concurrency",

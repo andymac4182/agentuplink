@@ -345,14 +345,18 @@ async fn the_stranded_release_ends_at_its_deadline_and_counts_what_it_left() {
         super::release_parked_until(
             &mut handoffs,
             started + Duration::from_millis(100),
-            |_item| std::future::pending::<()>(),
+            |_item| std::future::pending::<bool>(),
         ),
     )
     .await
     .expect("the stranded release must end at its own deadline, not wait on the authority");
     assert_eq!(
         outcome,
-        (0, 3),
+        super::ReleaseCounts {
+            settled: 0,
+            failed: 0,
+            abandoned: 3,
+        },
         "nothing was released and all three claims are counted as left to lease expiry"
     );
     assert!(started.elapsed() >= Duration::from_millis(100));

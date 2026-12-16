@@ -8,6 +8,14 @@ on:
       - '.github/actions/setup-openssl-35/**'
       - '.github/workflows/demo.yml'
       - 'deploy/aws/**'
+      - 'deploy/monitoring/**'
+      - 'deploy/docker/verify-http-proxy.py'
+      - 'deploy/docker/test_verify_http_proxy.py'
+      - 'scripts/http-production-check.py'
+      - 'scripts/test_http_production_check.py'
+      - 'scripts/m6-soak.py'
+      - 'scripts/m6-soak-all.sh'
+      - 'scripts/test_m6_soak.py'
       - 'examples/envoy/**'
       - 'packages/sdk/**'
       - 'crates/tunnel-exit-node/**'
@@ -29,6 +37,14 @@ on:
       - '.github/actions/setup-openssl-35/**'
       - '.github/workflows/demo.yml'
       - 'deploy/aws/**'
+      - 'deploy/monitoring/**'
+      - 'deploy/docker/verify-http-proxy.py'
+      - 'deploy/docker/test_verify_http_proxy.py'
+      - 'scripts/http-production-check.py'
+      - 'scripts/test_http_production_check.py'
+      - 'scripts/m6-soak.py'
+      - 'scripts/m6-soak-all.sh'
+      - 'scripts/test_m6_soak.py'
       - 'examples/envoy/**'
       - 'packages/sdk/**'
       - 'crates/tunnel-exit-node/**'
@@ -83,6 +99,31 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+      - name: Check HTTP release tools, soak verdicts and alert contracts
+        run: |
+          set -euo pipefail
+          python3 -I -B deploy/docker/test_verify_http_proxy.py
+          python3 -I -B scripts/test_http_production_check.py
+          python3 -I -B scripts/test_m6_soak.py
+          python3 -I -B deploy/monitoring/validate.py
+      - name: Check Prometheus alert behavior with synthetic samples
+        working-directory: deploy/monitoring
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d)"
+          trap 'rm -rf -- "$temp"' EXIT
+          release=prometheus-3.17.0.linux-amd64
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            --proto '=https' --proto-redir '=https' \
+            "https://github.com/prometheus/prometheus/releases/download/v3.17.0/$release.tar.gz" \
+            --output "$temp/release.tar.gz"
+          echo "9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427  $temp/release.tar.gz" | sha256sum --check
+          tar -xzf "$temp/release.tar.gz" -C "$temp" "$release/promtool"
+          sed -e "s|/etc/prometheus/agent-uplink-alerts.yml|$PWD/alerts.yml|g" \
+              -e "s|/etc/prometheus/agent-uplink-relays.yml|$PWD/agent-uplink-relays.example.yml|g" \
+              prometheus.yml >"$temp/prometheus.yml"
+          "$temp/$release/promtool" check config "$temp/prometheus.yml"
+          "$temp/$release/promtool" test rules test-alerts.yml
       - name: Build production binaries and install a loopback Redis
         run: |
           sudo apt-get update -qq
@@ -115,6 +156,7 @@ jobs:
           python3 -I -B deploy/aws/test-local-demo.py
           python3 -I -B deploy/aws/test-gateway-runtime.py
           python3 -I -B deploy/aws/test-operator.py
+          python3 -I -B deploy/aws/test-check-guest.py
           python3 -I -B deploy/aws/test-replica.py
           python3 -I -B deploy/aws/test-live-status.py
           python3 -I -B deploy/aws/test-migrate-exit-node-groups.py

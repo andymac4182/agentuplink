@@ -113,7 +113,7 @@ pub fn validate_fs_adapters_rotation_evidence(e: &FsAdaptersRotationEvidence) ->
         "all host writes were observed before the earliest possible freeze",
     )?;
     require(
-        e.node == "v24.21.0" && e.versions == expected_versions(),
+        e.node == "v24.22.3" && e.versions == expected_versions(),
         "pinned Node and real framework packages",
     )?;
     require(
@@ -428,7 +428,7 @@ mod tests {
             next_control_stream_id: 14,
             independent_grant_survived: true,
             versions: expected_versions(),
-            node: "v24.21.0".into(),
+            node: "v24.22.3".into(),
             cleanup_joined: true,
             ..FsAdaptersRotationEvidence::default()
         };

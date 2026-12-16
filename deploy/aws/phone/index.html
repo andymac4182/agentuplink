@@ -27,7 +27,7 @@
       <section class="intro" aria-labelledby="page-title">
         <p class="eyebrow">HTTP PROXY / LIVE DEMO</p>
         <h1 id="page-title">Test the HTTP tunnel</h1>
-        <p class="lede">Call a sample HTTP service through an enrolled exit node’s private mTLS tunnel. The service returns its name and status.</p>
+        <p class="lede">Send the same request twice. Watch the relay choose between two exit nodes and see which service answers each time.</p>
         <ol class="route-note" aria-label="Request path">
           <li>Paired browser</li><li>Relay</li><li>mTLS tunnel</li><li>Exit node</li><li>Optional Envoy</li><li>Service</li>
         </ol>
@@ -45,8 +45,9 @@
           <span id="session-badge" class="session-badge" role="status">Checking</span>
         </div>
         <div id="signed-out-view">
-          <p>Two exit nodes are already set up. You’ll need the demo operator to approve your browser for 10 minutes.</p>
+          <p>Joining a demo? Your host approves this browser for up to ten minutes. No install or password is needed.</p>
           <button id="pair-button" class="button button-primary button-wide" type="button" disabled>Try the hosted exit nodes</button>
+          <p class="helper-text">Exploring on your own? <a href="https://agentuplink.dev/docs/http-proxy" target="_blank" rel="noopener noreferrer">Play a simulated request</a> without signing in.</p>
           <div class="other-path">
             <p>Have an admin password or an invitation? Use a Mac or Linux computer to connect a new exit node.</p>
             <a class="button button-secondary button-wide" href="/enroll">Connect my own exit node <span aria-hidden="true">→</span></a>
@@ -54,9 +55,13 @@
           <noscript><p class="error-text">Enable JavaScript to pair your phone.</p></noscript>
         </div>
         <div id="pending-view" hidden>
-          <p>On the prepared Mac, run <code>agentuplink-approve</code> in Terminal or double-click <strong>Approve phone.command</strong> in Finder. Enter these eight digits on the Mac.</p>
+          <p>Share these eight digits privately with the person hosting your demo. The code expires in three minutes.</p>
           <output id="pair-code" class="pair-code" aria-label="Pairing code"></output>
-          <p class="helper-text">Keep this page open. The request form appears automatically after approval. If the code expires, start again.</p>
+          <p class="helper-text">Keep this page open. When your host approves, keep the group selected and tap <strong>Run request</strong> twice. Compare the two replies.</p>
+          <details id="host-approval">
+            <summary>Hosting this demo?</summary>
+            <p>On the prepared Mac, run <code>agentuplink-approve</code> in Terminal or double-click <strong>Approve phone.command</strong> in Finder. Confirm who sent the code before entering it.</p>
+          </details>
         </div>
         <div id="ready-view" hidden>
           <form id="run-form">

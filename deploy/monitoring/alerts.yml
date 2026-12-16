@@ -1,0 +1,240 @@
+groups:
+  - name: agent_uplink_relay_availability
+    rules:
+      - alert: AgentUplinkRelayTargetMissing
+        expr: absent(up{job="agent-uplink-relay"})
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: No Agent Uplink relay scrape targets are present
+          description: Prometheus has no up series for the agent-uplink-relay job; the target inventory may be empty or service discovery may have failed.
+          runbook: docs/production-monitoring.md#missing-target-or-scrape-down
+
+      - alert: AgentUplinkRelayScrapeDown
+        expr: up{job="agent-uplink-relay"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Agent Uplink relay metrics scrape is down
+          description: The configured relay target is not returning its private metrics endpoint.
+          runbook: docs/production-monitoring.md#missing-target-or-scrape-down
+
+      - alert: AgentUplinkRelayNotReady
+        expr: up{job="agent-uplink-relay"} == 1 and on (job, instance) tunnel_relay_ready{job="agent-uplink-relay"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Agent Uplink relay is not ready
+          description: The relay is scrapeable but its /readyz-equivalent metric is unready.
+          runbook: docs/production-monitoring.md#relay-not-ready
+
+      - alert: AgentUplinkMembershipNotReady
+        expr: max by (job, instance) (tunnel_relay_membership_readiness{job="agent-uplink-relay", state!="ready"}) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Agent Uplink cluster membership is not ready
+          description: A cluster relay reports a signed-membership readiness state other than ready.
+          runbook: docs/production-monitoring.md#relay-not-ready
+
+      - alert: AgentUplinkAuthorityNotReady
+        expr: tunnel_relay_authority_ready{job="agent-uplink-relay"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Agent Uplink relay authority check is not ready
+          description: A single-relay authority check has not succeeded within its readiness window.
+          runbook: docs/production-monitoring.md#external-dependencies
+
+      - alert: AgentUplinkNodeFenced
+        expr: tunnel_relay_node_fenced{job="agent-uplink-relay"} == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Agent Uplink relay node is fenced
+          description: Another process holds this node's boot fence; this process has ended its sessions and is not ready.
+          runbook: docs/production-monitoring.md#connection-and-ownership
+
+      - alert: AgentUplinkClockOffsetUnready
+        expr: tunnel_relay_clock_offset_ready{job="agent-uplink-relay"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink relay clock-offset check is unready
+          description: The relay cannot currently establish an in-bound clock offset from Redis.
+          runbook: docs/production-monitoring.md#external-dependencies
+
+      - alert: AgentUplinkPeerRouteUnavailable
+        expr: tunnel_relay_peer_routes_required{job="agent-uplink-relay"} > on (job, instance) (tunnel_relay_peer_routes_reachable{job="agent-uplink-relay"} + tunnel_relay_peer_routes_excused{job="agent-uplink-relay"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: An Agent Uplink peer route is unavailable
+          description: The relay has a required peer route that is neither reachable nor explicitly excused as absent.
+          runbook: docs/production-monitoring.md#connection-and-ownership
+
+      - alert: AgentUplinkPeerFaults
+        expr: sum by (job, instance) (increase(tunnel_relay_peer_faults_total{job="agent-uplink-relay"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink peer faults are increasing
+          description: A relay has observed one or more peer dispatch faults in the last five minutes.
+          runbook: docs/production-monitoring.md#connection-and-ownership
+
+  - name: agent_uplink_relay_connections_and_ownership
+    rules:
+      - alert: AgentUplinkExitPoolBelowTwo
+        expr: up{job="agent-uplink-relay", exit_pool="pair"} == 1 unless on (job, instance) tunnel_relay_device_sessions{job="agent-uplink-relay"} >= 2
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Fewer than two exit nodes on a dedicated relay
+          description: The relay is reachable but has reported fewer than two sessions or no session count for two minutes. Check both direct routes and the group.
+          runbook: docs/production-monitoring.md#connection-and-ownership
+
+      - alert: AgentUplinkDeviceSocketPairDegraded
+        expr: tunnel_relay_device_sessions{job="agent-uplink-relay"} > 0 and on (job, instance) tunnel_relay_device_sockets{job="agent-uplink-relay"} < on (job, instance) (2 * tunnel_relay_device_sessions{job="agent-uplink-relay"})
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink device socket pairs are degraded
+          description: A relay owns live device sessions but fewer than two device sockets per session have remained attached.
+          runbook: docs/production-monitoring.md#connection-and-ownership
+
+      - alert: AgentUplinkOwnerWriteUnknown
+        expr: tunnel_relay_sessions_owner_write_unknown{job="agent-uplink-relay"} > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Agent Uplink owner write has an unknown outcome
+          description: At least one live session has an owner-lease write whose side effect is unknown; do not blind-retry affected operations.
+          runbook: docs/production-monitoring.md#connection-and-ownership
+
+      - alert: AgentUplinkControlRegistrationConflicts
+        expr: sum by (job, instance) (increase(tunnel_relay_control_registration_conflicts_total{job="agent-uplink-relay"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink device registrations are conflicting
+          description: The relay has refused a device control registration because an owner already exists.
+          runbook: docs/production-monitoring.md#connection-and-ownership
+
+  - name: agent_uplink_relay_pressure
+    rules:
+      - alert: AgentUplinkListenerPressure
+        expr: tunnel_relay_listener_under_pressure{job="agent-uplink-relay"} == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink public listener is under pressure
+          description: A public listener has had every connection permit held for at least one pressure interval.
+          runbook: docs/production-monitoring.md#pressure-and-capacity
+
+      - alert: AgentUplinkListenerCapacityRefusals
+        expr: sum by (job, instance, listener) (increase(tunnel_relay_listener_capacity_refusals_total{job="agent-uplink-relay"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink listener is refusing connections for capacity
+          description: A public listener has returned CONNECTION_LIMIT responses in the last five minutes.
+          runbook: docs/production-monitoring.md#pressure-and-capacity
+
+      - alert: AgentUplinkActorQueueNearCapacity
+        expr: (tunnel_relay_actor_queue_depth{job="agent-uplink-relay"} / tunnel_relay_actor_queue_capacity{job="agent-uplink-relay"}) >= 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink relay actor queue is near capacity
+          description: The single relay actor has held at least 80 percent of its bounded command queue for five minutes.
+          runbook: docs/production-monitoring.md#pressure-and-capacity
+
+      - alert: AgentUplinkConsumerWriteTimeouts
+        expr: sum by (job, instance) (increase(tunnel_relay_consumer_write_timeouts_total{job="agent-uplink-relay"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink consumer writes are timing out
+          description: At least one public response write has timed out in the last five minutes.
+          runbook: docs/production-monitoring.md#pressure-and-capacity
+
+      - alert: AgentUplinkReplayBufferRetained
+        expr: tunnel_relay_replay_bytes{job="agent-uplink-relay"} > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink replay bytes remain retained
+          description: A relay has retained replay bytes continuously for ten minutes; inspect rotation or recovery progress before restarting.
+          runbook: docs/production-monitoring.md#rotation-and-replay
+
+  - name: agent_uplink_relay_rotation
+    rules:
+      - alert: AgentUplinkRotationStalled
+        expr: tunnel_relay_sessions_by_rotation_phase{job="agent-uplink-relay", phase=~"preparing|quiescing|draining|committing|retiring|aborting|recovering"} > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink data-socket rotation is stalled
+          description: A rotation phase has been occupied continuously for ten minutes. Check individual exit-node status for progress.
+          runbook: docs/production-monitoring.md#rotation-and-replay
+
+      - alert: AgentUplinkRotationFreezeHold
+        expr: tunnel_relay_rotation_freeze_hold_current{job="agent-uplink-relay"} > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink rotation-freeze admission hold is not draining
+          description: At least one consumer OPEN has remained held across a rotation freeze for five minutes.
+          runbook: docs/production-monitoring.md#rotation-and-replay
+
+      - alert: AgentUplinkRotationFreezeRefusals
+        expr: sum by (job, instance) (increase(tunnel_relay_rotation_freeze_hold_refused_total{job="agent-uplink-relay", reason=~"after_bound|hold_full"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink rotation-freeze admissions are being refused
+          description: The owner has refused rotation-freeze OPENs after the hold bound or because the hold was full.
+          runbook: docs/production-monitoring.md#rotation-and-replay
+
+  - name: agent_uplink_http_forward
+    rules:
+      - alert: AgentUplinkHttpForwardAuthorizationUnavailable
+        expr: sum by (job, instance, stage) (increase(tunnel_relay_consumer_refusals_total{job="agent-uplink-relay", route="http-forward", stage=~"identity_lookup_unavailable|verifier_configuration"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink HTTP proxy authorization is unavailable
+          description: The relay has refused an HTTP-forward request because its authorization lookup or verifier configuration was unavailable.
+          runbook: docs/production-monitoring.md#http-proxy-and-cloudfront
+
+      - alert: AgentUplinkHttpForwardRotationFreeze
+        expr: sum by (job, instance) (increase(tunnel_relay_consumer_refusals_total{job="agent-uplink-relay", route="http-forward", stage="rotation_freeze"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink HTTP proxy requests are hitting rotation freeze
+          description: HTTP-forward requests have been refused during a data-socket rotation freeze; inspect the hold and rotation alerts together.
+          runbook: docs/production-monitoring.md#http-proxy-and-cloudfront

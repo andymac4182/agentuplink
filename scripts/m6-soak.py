@@ -6,14 +6,13 @@ relay and synthetic devices, driven through the shipped binaries.
     scripts/m6-soak.py load     --bin-dir DIR --logs DIR
     scripts/m6-soak.py chaos    --bin-dir DIR --logs DIR
     scripts/m6-soak.py fairness --bin-dir DIR --logs DIR
-    scripts/m6-soak.py summarize --logs DIR --run RUN_DIR
 
 Every experiment brings up its own stack from an empty Redis namespace with
 the same shipped commands the operator guide uses (`credentials create`,
 `credentials import`, `activate-first-incarnation`, `provision-catalog`,
 `add-user`, `add-device`, `add-service`, `set-grant`, `serve`, `connect`).
-Every consumer request goes device -> relay -> consumer over real TLS
-sockets; nothing bypasses the relay.
+Every consumer request goes through the relay to an exit node over real
+TLS sockets. The driver requires Python and the CLI linked to OpenSSL 3.5+.
 
 Redis: `soak`, `load` and `fairness` use the shared plaintext Redis
 (`--redis`, default 127.0.0.1:63790) under a unique namespace, fronted by a
@@ -61,8 +60,49 @@ ISSUER = "https://issuer.m6-03-soak.invalid/"
 AUDIENCE = "agent-tunnel"
 CANARY = b"m1-device-a-synthetic"
 MCP_PROFILE = "mcp-2025-11-25"
-REDIS_IMAGE = ("redis:8.4.0-alpine@sha256:"
+REDIS_IMAGE = ("public.ecr.aws/docker/library/redis:8.4.0-alpine@sha256:"
                "6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798")
+
+# These experiments are deliberately useful fixture evidence, not a production
+# readiness gate.  Keep the scope in every summary so a successful narrow run
+# cannot be mistaken for the HTTP-only CloudFront/active-active deployment
+# proof requested by M6.
+PRODUCTION_SCOPE = {
+    "profile": "local-single-relay-direct-device-websocket",
+    "synthetic": True,
+    "service_path": "direct local echo/MCP; HTTP proxy not exercised",
+    "cloudfront_http_only": "not_exercised",
+    "active_active": "not_exercised",
+    "exit_groups": "not_exercised",
+    "optional_envoy": "not_exercised",
+    "production_eligible": False,
+    "production_blockers": [
+        "HTTP proxy service path through CloudFront mTLS",
+        "HTTP-only CloudFront viewer/origin path and forwarded identity",
+        "active-active exit groups and multi-relay routing/failover",
+        "optional Envoy authorization path, if enabled",
+        "100 devices for 24 hours with the 300-second rotation",
+    ],
+}
+
+# Refusals caused by the declared bounded-capacity experiment are evidence to
+# report, not harness failures.  Anything outside these typed outcomes is an
+# unsuccessful experiment and must turn the process red.
+EXPECTED_CAPACITY_CODES = frozenset({
+    "CONNECTION_LIMIT", "ADMISSION_LIMIT", "STREAM_LIMIT", "RESOURCE_EXHAUSTED",
+    "ROTATION_FREEZE", "HTTP_DEADLINE_EXCEEDED", "HTTP_STREAM_INTERRUPTED",
+})
+EXPECTED_FAULT_CODES = frozenset({
+    *EXPECTED_CAPACITY_CODES,
+    "DEVICE_RESET", "CONN_ConnectionResetError", "CONN_ConnectionRefusedError",
+    "CONN_ConnectionAbortedError", "CONN_IncompleteReadError", "CONN_BrokenPipeError",
+    "CONN_ClosedBeforeStatus",
+    "DEVICE_OFFLINE", "DEVICE_REJECTED", "PEER_UNAVAILABLE",
+    "REVERSE_CHANNEL_INTERRUPTED", "REVERSE_CHANNEL_UNAVAILABLE",
+    "CLUSTER_UNREADY", "CLUSTER_PEER_UNAVAILABLE", "AUTHORIZATION_REVOKED",
+    "AUTHORIZATION_INVALIDATED", "AUTHORIZATION_UNAVAILABLE", "HTTP_404",
+    "-32600", "MCP_INIT_NO_SESSION",
+})
 
 
 # ---------------------------------------------------------------- utilities
@@ -229,6 +269,7 @@ async def _pump(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
 def forwarder_main(args: argparse.Namespace) -> None:
     """A TLS listener in front of a plaintext Redis, so `rediss://` works."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.load_cert_chain(args.cert, args.key)
     upstream_host, upstream_port = args.upstream.rsplit(":", 1)
 
@@ -297,52 +338,34 @@ class Stack:
     # -- PKI and issuer
     def pki(self) -> None:
         w = self.work
-        # Public consumer HTTPS and the local Redis TLS forwarder use an
-        # ordinary WebPKI-shaped stand-in.  It is deliberately separate from
-        # the ML-DSA direct-device trust domain below.
-        openssl(["req", "-x509", "-newkey", "ec", "-pkeyopt",
-                 "ec_paramgen_curve:P-256", "-nodes", "-days", "3",
-                 "-subj", "/CN=m6-03-soak synthetic public CA", "-addext",
-                 "basicConstraints=critical,CA:TRUE", "-addext",
-                 "keyUsage=critical,keyCertSign,cRLSign", "-keyout",
-                 w / "public-ca-key.pem", "-out", w / "public-ca.pem"])
-        (w / "public-ext.cnf").write_text(
-            "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\n"
-            "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n"
-            "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n")
-        openssl(["req", "-new", "-newkey", "ec", "-pkeyopt",
-                 "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=localhost",
-                 "-keyout", w / "public-key.pem", "-out", w / "public.csr"])
-        openssl(["x509", "-req", "-in", w / "public.csr", "-CA", w / "public-ca.pem",
-                 "-CAkey", w / "public-ca-key.pem", "-CAcreateserial", "-days", "2",
-                 "-extfile", w / "public-ext.cnf", "-out", w / "public-cert.pem"])
-
-        device_ca_config = w / "device-ca.cnf"
-        device_ca_config.write_text(
-            "[req]\n"
-            "distinguished_name = distinguished_name\n"
-            "x509_extensions = v3_ca\n"
-            "prompt = no\n\n"
-            "[distinguished_name]\n"
-            "CN = m6-03-soak synthetic direct-device CA\n\n"
-            "[v3_ca]\n"
-            "basicConstraints = critical,CA:TRUE\n"
-            "keyUsage = critical,keyCertSign,cRLSign\n"
-            "subjectKeyIdentifier = hash\n")
-        openssl(["req", "-x509", "-newkey", "ML-DSA-65", "-nodes", "-days", "3",
-                 "-config", device_ca_config, "-extensions", "v3_ca", "-keyout",
-                 w / "device-ca-key.pem", "-out", w / "device-ca.pem"], direct=True)
-        (w / "device-relay-ext.cnf").write_text(
-            "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n"
-            "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n"
-            "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n")
-        openssl(["req", "-new", "-newkey", "ML-DSA-65", "-nodes", "-subj",
-                 "/CN=m6-03-soak direct relay", "-keyout", w / "device-relay-key.pem",
-                 "-out", w / "device-relay.csr"], direct=True)
-        openssl(["x509", "-req", "-in", w / "device-relay.csr", "-CA",
-                 w / "device-ca.pem", "-CAkey", w / "device-ca-key.pem", "-CAcreateserial",
-                 "-days", "2", "-extfile", w / "device-relay-ext.cnf", "-out",
-                 w / "device-relay-cert.pem"], direct=True)
+        if ssl.OPENSSL_VERSION_INFO[:2] < (3, 5):
+            raise SystemExit("the soak driver requires Python linked against OpenSSL 3.5+ for ML-DSA-65")
+        # Consumer, catalog forwarder and exit TLS have independent roots.
+        # The issuer key below signs RS256 JWTs only.
+        for domain, server in (("public", "public"), ("redis", "redis"), ("device", "device-relay")):
+            config = w / f"{domain}-ca.cnf"
+            config.write_text(
+                "[req]\ndistinguished_name = dn\nx509_extensions = v3_ca\nprompt = no\n"
+                f"[dn]\nCN = m6-03-soak synthetic {domain} CA\n"
+                "[v3_ca]\nbasicConstraints = critical,CA:TRUE\n"
+                "keyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n")
+            ca = w / f"{domain}-ca.pem"
+            ca_key = w / f"{domain}-ca-key.pem"
+            openssl(["req", "-x509", "-newkey", "ML-DSA-65", "-nodes", "-days", "3",
+                     "-config", config, "-extensions", "v3_ca", "-keyout", ca_key,
+                     "-out", ca], direct=True)
+            ext = w / f"{server}-ext.cnf"
+            ext.write_text(
+                "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+                "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n"
+                "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n")
+            csr = w / f"{server}.csr"
+            openssl(["req", "-new", "-newkey", "ML-DSA-65", "-nodes", "-subj",
+                     f"/CN=m6-03-soak {server}", "-keyout", w / f"{server}-key.pem",
+                     "-out", csr], direct=True)
+            openssl(["x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key,
+                     "-CAcreateserial", "-days", "2", "-extfile", ext,
+                     "-out", w / f"{server}-cert.pem"], direct=True)
         run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
              "-out", w / "issuer-key.pem"])
         modulus = run(["openssl", "rsa", "-in", w / "issuer-key.pem", "-noout", "-modulus"]
@@ -378,8 +401,8 @@ class Stack:
         log.write(f"nonce={self.nonce} head={head_sha()} forwarder\n")
         log.flush()
         self.forwarder = spawn(
-            [sys.executable, __file__, "forwarder", "--cert", str(self.work / "public-cert.pem"),
-             "--key", str(self.work / "public-key.pem"), "--port", str(self.forwarder_port),
+            [sys.executable, __file__, "forwarder", "--cert", str(self.work / "redis-cert.pem"),
+             "--key", str(self.work / "redis-key.pem"), "--port", str(self.forwarder_port),
              "--upstream", f"{self.redis[0]}:{self.redis[1]}"],
             stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         deadline = time.time() + 15
@@ -417,7 +440,7 @@ class Stack:
             ("overlap_seconds", str(self.rotation[2])),
         ):
             doc = set_key(doc, key, value)
-        top = (f"redis_tls_root_ca_path = {tq(w / 'public-ca.pem')}\n"
+        top = (f"redis_tls_root_ca_path = {tq(w / 'redis-ca.pem')}\n"
                f"metrics_bind = \"127.0.0.1:{self.metrics_port}\"\n{self.relay_extra}")
         doc = f"{top}{doc}\n[http_forward]\nprofiles = [\"{MCP_PROFILE}\"]\n"
         self.relay_config = w / "relay.toml"
@@ -853,6 +876,10 @@ class Recorder:
         self.handle.close()
 
 
+class ClosedBeforeStatus(ConnectionError):
+    """Peer closed the stream without sending a single HTTP status byte."""
+
+
 class HttpConn:
     """A minimal keep-alive HTTP/1.1 client over TLS (stdlib only)."""
 
@@ -882,13 +909,19 @@ class HttpConn:
         await self.writer.drain()
         status_line = await self.reader.readline()
         if not status_line:
-            raise ConnectionError("closed before status")
+            raise ClosedBeforeStatus("closed before status")
+        if not status_line.endswith(b"\r\n") or not status_line.startswith(b"HTTP/1.1 "):
+            raise ValueError("invalid HTTP response status line")
         status = int(status_line.split()[1])
         response_headers: dict[str, str] = {}
         while True:
             line = await self.reader.readline()
-            if line in (b"\r\n", b"\n", b""):
+            if not line:
+                raise asyncio.IncompleteReadError(b"", None)
+            if line == b"\r\n":
                 break
+            if not line.endswith(b"\r\n") or b":" not in line:
+                raise ValueError("invalid HTTP response header")
             name, _, value = line.decode("latin-1").partition(":")
             response_headers[name.strip().lower()] = value.strip()
         data = b""
@@ -930,7 +963,7 @@ def classify(status: int, body: bytes) -> tuple[str, str]:
 
 def client_ctx(stack: Stack) -> ssl.SSLContext:
     ctx = ssl.create_default_context(cafile=str(stack.work / "public-ca.pem"))
-    ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     return ctx
 
 
@@ -1026,6 +1059,130 @@ def report_mcp_pool(stack: "Stack", pool: McpSessionPool, where: str) -> None:
         stack.event("mcp-session-leak", where=where, mcp_sessions=pool.stats())
 
 
+def echoed_mcp_marker(body: bytes, marker: str) -> bool:
+    """Require the exact JSON-RPC response id and echoed argument, even over SSE."""
+    try:
+        text = body.decode("utf-8").strip()
+        if not text.startswith("{"):
+            events = [line[5:].strip() for line in text.splitlines()
+                      if line.startswith("data:") and line[5:].strip()]
+            if len(events) != 1:
+                return False
+            text = events[0]
+        reply = json.loads(text)
+        result = reply["result"]
+        first = result["content"][0]
+        return (reply["jsonrpc"] == "2.0" and reply["id"] == marker and "error" not in reply
+                and result.get("isError", False) is False and first["type"] == "text"
+                and json.loads(first["text"])["arguments"]["marker"] == marker)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return False
+
+
+def reconcile_chaos_tools(rows: list[tuple], workspace: Path) -> dict:
+    """Correlate the two probes and warmup after stopping the entire fixture.
+
+    These receipts are the independent observations of a synthetic tool, never
+    retry instructions for the caller. A failed response stays failed even
+    when the fixture confirms that the tool ran once.
+    """
+    workers = {"warm-a-mcp": 0, "probe-m0": 1, "probe-m1": 2}
+    receipts = workspace / "soak-receipts.log"
+    invocations = workspace / "invocations.log"
+    begun, done, attempted = set(), set(), set()
+    errors = 0
+    try:
+        lines = receipts.read_text(encoding="ascii").splitlines(keepends=True)
+        calls = invocations.read_text(encoding="ascii").splitlines(keepends=True)
+    except (OSError, UnicodeError):
+        lines, calls = [], []
+        errors += 1
+    for line in lines:
+        match = re.fullmatch(r"(begin|complete) ([012]) ([1-9][0-9]{0,5}|1000000)\n", line)
+        if not match:
+            errors += 1
+            continue
+        key = (int(match[2]), int(match[3]))
+        if match[1] == "begin" and key not in begun:
+            begun.add(key)
+        elif match[1] == "complete" and key in begun and key not in done:
+            done.add(key)
+        else:
+            errors += 1
+    errors += len(begun - done)
+    if not calls or any(line != "echo\n" for line in calls) or len(calls) != len(begun):
+        errors += 1
+    succeeded = warm = ambiguous = lost = absent = 0
+    for row in rows:
+        if row[1] != "mcp":
+            continue
+        worker, code, execution, ok, detail = row[2], row[6], row[7], row[8], row[9]
+        if worker not in workers:
+            errors += 1
+            continue
+        if detail == "init":
+            if ok:
+                errors += 1
+            continue
+        sequence = re.fullmatch(r"tool:([1-9][0-9]{0,5}|1000000)", detail)
+        if not sequence:
+            errors += 1
+            continue
+        key = (workers[worker], int(sequence[1]))
+        if key in attempted:
+            errors += 1
+        attempted.add(key)
+        if ok:
+            if key not in done:
+                errors += 1
+            if key[0] == 0:
+                warm += 1
+            else:
+                succeeded += 1
+        elif execution == "not_dispatched" or code in {"MCP_INIT_NO_SESSION", "-32600", "HTTP_404"}:
+            if key in begun:
+                errors += 1
+        else:
+            ambiguous += 1
+            if key in done:
+                lost += 1
+            elif key not in begun:
+                absent += 1
+    errors += len(begun - attempted)
+    return {
+        "mcp_backend_tool_invocations": len(calls),
+        "mcp_non_ok_not_proven_undispatched": ambiguous,
+        "mcp_dispatch_receipts": {
+            "begun": len(begun), "completed": len(done), "attempted": len(attempted),
+            "warmup_ok": warm, "probe_ok": succeeded, "errors": errors,
+            "completed_without_reply": lost, "no_invocation_seen": absent,
+        },
+    }
+
+
+def validate_chaos_dispatch(summary: dict) -> list[str]:
+    proof = summary.get("mcp_dispatch_receipts")
+    fields = ("begun", "completed", "attempted", "warmup_ok", "probe_ok",
+              "errors", "completed_without_reply", "no_invocation_seen")
+    if not isinstance(proof, dict) or any(type(proof.get(k)) is not int or proof[k] < 0
+                                          for k in fields):
+        return ["chaos recorded an MCP outcome without dispatch proof"]
+    backend = summary.get("mcp_backend_tool_invocations")
+    consumer = summary.get("mcp_tool_calls_ok_seen_by_consumer")
+    ambiguous = summary.get("mcp_non_ok_not_proven_undispatched")
+    issues = []
+    if (proof["errors"] or type(ambiguous) is not int
+            or ambiguous != proof["completed_without_reply"] + proof["no_invocation_seen"]
+            or proof["begun"] + proof["no_invocation_seen"] > proof["attempted"]):
+        issues.append("chaos recorded an MCP outcome without dispatch proof")
+    if (type(backend) is not int or type(consumer) is not int or consumer <= 0
+            or proof["probe_ok"] != consumer or proof["warmup_ok"] != 1
+            or backend != proof["begun"] or backend != proof["completed"]
+            or backend != consumer + 1 + proof["completed_without_reply"]):
+        issues.append("chaos MCP side-effect accounting is incomplete")
+    return issues
+
+
 class Worker:
     """One consumer: one keep-alive connection, echo or MCP tools/call."""
 
@@ -1060,6 +1217,7 @@ class Worker:
 
     async def once(self) -> None:
         self.seq += 1
+        self.sent_tool = False
         t0 = time.time()
         body = b""
         start = time.perf_counter()
@@ -1092,11 +1250,11 @@ class Worker:
                 self.retry_after_s = float(json.loads(body).get("retry_after_ms", 1000)) / 1000
             except (ValueError, AttributeError):
                 self.retry_after_s = 1.0
-        # An unclassified refusal keeps a short printable prefix of its body
-        # (a relay or fixture error text, never a request payload).
+        # Keep only a locally assigned numeric sequence. Never persist
+        # request or response contents in public measurement artifacts.
         detail = ""
-        if code.startswith("HTTP_") and status and status != 200:
-            detail = re.sub(r"[^ -~]", "?", body[:80].decode("latin-1"))
+        if self.kind == "mcp":
+            detail = f"tool:{self.seq}" if self.sent_tool else "init"
         self.rec.add(t0, self.kind, self.worker_id, latency, status, code, execution, ok, detail)
 
     def mcp_headers(self, token: str) -> dict:
@@ -1170,14 +1328,12 @@ class Worker:
         marker = f"{self.worker_id}-{self.seq}"
         call = json.dumps({"jsonrpc": "2.0", "id": marker, "method": "tools/call",
                            "params": {"name": "echo", "arguments": {"marker": marker}}}).encode()
+        self.sent_tool = True
         status, _, body = await self.call("POST", hdrs, call)
         code, execution = classify(status, body)
         ok = False
         if status == 200:
-            text = body.decode(errors="replace")
-            if "data:" in text and "{" in text:
-                text = text[text.index("{"):]
-            ok = marker in text
+            ok = echoed_mcp_marker(body, marker)
             if not ok:
                 code = "INTEGRITY_MISMATCH"
             else:
@@ -1473,8 +1629,6 @@ def summarize_rows(rows: list[tuple], kind: str | None = None, phase: str | None
             key = r[6] or f"HTTP_{r[5]}"
             if r[7]:
                 key += f"/{r[7]}"
-            if key.startswith("HTTP_") and len(r) > 9 and r[9]:
-                key += f" [{r[9][:48]}]"
             codes[key] = codes.get(key, 0) + 1
     span = (max(r[0] for r in sel) - min(r[0] for r in sel)) if len(sel) > 1 else 0
     return {
@@ -1535,9 +1689,261 @@ def summarize_samples(path: Path) -> dict:
     return out
 
 
+def event_count(run_dir: Path, name: str) -> int:
+    """Count a payload-free event from this run's own event log."""
+    path = run_dir / "events.jsonl"
+    if not path.exists():
+        return 0
+    count = 0
+    for line in path.read_text(errors="replace").splitlines():
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and value.get("event") == name:
+            count += 1
+    return count
+
+
+def _error_code(key: str) -> str:
+    """Remove execution and redacted detail suffixes from an error summary key."""
+    return key.split(" [", 1)[0].split("/", 1)[0]
+
+
+def _check_errors(value: object, label: str, allowed: frozenset[str]) -> list[str]:
+    if not isinstance(value, dict):
+        return [f"{label} has no errors_by_code map"]
+    issues = []
+    for key in value:
+        code = _error_code(str(key))
+        if code not in allowed:
+            issues.append(f"{label} has unexpected error {code}")
+    return issues
+
+
+def _check_child_reports(value: object, label: str) -> list[str]:
+    if not isinstance(value, list) or not value:
+        return [f"{label} has no child result"]
+    issues = []
+    for index, child in enumerate(value):
+        if not isinstance(child, dict):
+            issues.append(f"{label}[{index}] is not a result object")
+            continue
+        if child.get("exit") != 0:
+            issues.append(f"{label}[{index}] exited {child.get('exit')!r}")
+        if child.get("error"):
+            issues.append(f"{label}[{index}] has no summary")
+    return issues
+
+
+def _check_mcp_sessions(value: object, label: str) -> list[str]:
+    if not isinstance(value, dict):
+        return [f"{label} has no session accounting"]
+    issues = []
+    if value.get("unaccounted") != 0:
+        issues.append(f"{label} has {value.get('unaccounted')!r} unaccounted sessions")
+    if value.get("init_timeouts", 0) != 0:
+        issues.append(f"{label} has initialize timeouts")
+    if value.get("delete_failures"):
+        issues.append(f"{label} has DELETE failures")
+    return issues
+
+
+def validate_summary(summary: dict) -> list[str]:
+    """Return red, actionable reasons why an experiment is not a pass.
+
+    This is intentionally stricter than checking a process exit code.  A
+    driver can finish its schedule while a fault was skipped, a subprocess
+    died before its summary, or a bounded MCP session was left behind.
+    """
+    issues: list[str] = []
+    experiment = summary.get("experiment")
+    scope = summary.get("evidence_scope")
+    if not isinstance(scope, dict):
+        issues.append("missing evidence scope")
+    else:
+        if scope.get("service_path") != "direct local echo/MCP; HTTP proxy not exercised":
+            issues.append("HTTP proxy service scope was not explicitly bounded")
+        if scope.get("production_eligible") is not False:
+            issues.append("narrow fixture evidence was marked production eligible")
+        if scope.get("cloudfront_http_only") != "not_exercised":
+            issues.append("CloudFront HTTP-only scope was not explicitly bounded")
+        if scope.get("active_active") != "not_exercised":
+            issues.append("active-active scope was not explicitly bounded")
+        if scope.get("exit_groups") != "not_exercised":
+            issues.append("exit-group scope was not explicitly bounded")
+        if scope.get("optional_envoy") != "not_exercised":
+            issues.append("optional Envoy scope was not explicitly bounded")
+    if summary.get("mcp_session_leaks", 0) != 0:
+        issues.append("MCP session leak event recorded")
+    if summary.get("cleanup_failures", 0) != 0:
+        issues.append("run cleanup or evidence extraction failed")
+
+    if experiment == "soak":
+        for kind in ("echo", "mcp"):
+            section = summary.get(kind)
+            if not isinstance(section, dict):
+                issues.append(f"soak has no {kind} result")
+                continue
+            if section.get("errors") != 0:
+                issues.append(f"soak {kind} has {section.get('errors')!r} errors")
+            issues.extend(_check_errors(section.get("errors_by_code"), f"soak {kind}",
+                                        frozenset()))
+        sessions = summary.get("device_sessions")
+        if not isinstance(sessions, list) or len(sessions) != 1:
+            issues.append("soak did not keep exactly one device session")
+        backend = summary.get("mcp_backend_invocations_including_warmup")
+        consumer = summary.get("mcp_tool_calls_ok_seen_by_consumer")
+        if not isinstance(backend, int) or not isinstance(consumer, int) or backend != consumer + 1:
+            issues.append("soak MCP side-effect accounting is incomplete")
+        if sum(summary.get(kind, {}).get("requests", 0) for kind in ("echo", "mcp")
+               if isinstance(summary.get(kind), dict)) == 0:
+            issues.append("soak recorded no workload requests")
+
+    elif experiment == "load":
+        requested_steps = summary.get("requested_steps")
+        requested_kinds = summary.get("requested_kinds")
+        results = summary.get("steps")
+        if (not isinstance(requested_steps, list) or not requested_steps
+                or not isinstance(requested_kinds, list) or not requested_kinds):
+            issues.append("load did not record its requested experiment matrix")
+        if not isinstance(results, list) or not results:
+            issues.append("load recorded no steps")
+            results = []
+        try:
+            expected = ({(kind, int(step)) for kind in requested_kinds for step in requested_steps}
+                        if isinstance(requested_steps, list) and isinstance(requested_kinds, list)
+                        else set())
+        except (TypeError, ValueError):
+            expected = set()
+            issues.append("load requested matrix contains a non-integer concurrency")
+        actual = {(result.get("kind"), result.get("concurrency")) for result in results
+                  if isinstance(result, dict)}
+        if actual != expected:
+            issues.append(f"load matrix incomplete: expected {sorted(expected)!r}, got {sorted(actual)!r}")
+        for index, result in enumerate(results):
+            if not isinstance(result, dict):
+                issues.append(f"load step {index} is not a result object")
+                continue
+            label = f"load {result.get('kind')} c{result.get('concurrency')}"
+            issues.extend(_check_errors(result.get("errors_by_code"), label,
+                                        EXPECTED_CAPACITY_CODES))
+            if result.get("generator_processes", 0) > 0:
+                issues.extend(_check_child_reports(result.get("off_loop_clients"),
+                                                   f"{label} generators"))
+            if result.get("kind") == "mcp":
+                issues.extend(_check_mcp_sessions(result.get("mcp_sessions"), label))
+
+    elif experiment == "fairness":
+        phases = summary.get("phases")
+        expected_names = {f"{phase}-quiet-on-{target}"
+                          for target in ("b", "a")
+                          for phase in ("baseline", "flood", "recovery")}
+        if not isinstance(phases, dict) or set(phases) != expected_names:
+            issues.append("fairness did not complete all baseline/flood/recovery phases")
+            phases = phases if isinstance(phases, dict) else {}
+        for name, phase in phases.items():
+            if not isinstance(phase, dict):
+                issues.append(f"fairness {name} is not a result object")
+                continue
+            for key in ("quiet_user_b", "quiet_user_b_off_loop", "flooding_user_a"):
+                section = phase.get(key)
+                if not isinstance(section, dict):
+                    issues.append(f"fairness {name} has no {key} result")
+                    continue
+                issues.extend(_check_errors(section.get("errors_by_code"), f"fairness {name} {key}",
+                                            EXPECTED_CAPACITY_CODES))
+            for key in ("quiet_user_b", "quiet_user_b_off_loop"):
+                section = phase.get(key, {})
+                if isinstance(section, dict) and section.get("requests", 0) == 0:
+                    issues.append(f"fairness {name} {key} recorded no requests")
+            first_ok = phase.get("quiet_user_b_first_ok_s")
+            if not isinstance(first_ok, dict) or not first_ok.get("all_served"):
+                issues.append(f"fairness {name} did not serve every quiet-user worker")
+            issues.extend(_check_child_reports(phase.get("off_loop_clients"),
+                                               f"fairness {name} off-loop client"))
+            if summary.get("flood_processes", 0) > 0:
+                issues.extend(_check_child_reports(phase.get("flood_processes"),
+                                                   f"fairness {name} flood client"))
+
+    elif experiment == "flood":
+        if summary.get("device_exit_code") is not None:
+            issues.append(f"flood device exited {summary.get('device_exit_code')!r}")
+        if summary.get("device_session_ends"):
+            issues.append("flood device session ended")
+        if summary.get("device_terminal_errors"):
+            issues.append("flood device reported a terminal error")
+        flood_result = summary.get("flood")
+        if not isinstance(flood_result, dict):
+            issues.append("flood has no workload result")
+        else:
+            issues.extend(_check_errors(flood_result.get("errors_by_code"), "flood workload",
+                                        EXPECTED_CAPACITY_CODES))
+        after = summary.get("after")
+        if not isinstance(after, dict) or after.get("requests") != 10 or after.get("ok") != 10 \
+                or after.get("errors") != 0:
+            issues.append("flood post-load probes were not 10/10 successful")
+
+    elif experiment == "chaos":
+        expected_faults = {
+            "device-sigkill", "device-sigterm", "device-sigstop-10s", "device-sigstop-40s",
+            "device-sigstop-70s", "redis-pause-5s", "relay-sigkill",
+        }
+        faults = summary.get("faults")
+        labels = {fault.get("fault") for fault in faults if isinstance(fault, dict)} \
+            if isinstance(faults, list) else set()
+        if labels != expected_faults:
+            issues.append(f"chaos fault schedule incomplete: expected {sorted(expected_faults)!r}, "
+                          f"got {sorted(labels)!r}")
+        for fault in (faults if isinstance(faults, list) else []):
+            if not isinstance(fault, dict):
+                issues.append("chaos fault entry is not an object")
+                continue
+            if fault.get("not_run"):
+                issues.append(f"chaos fault {fault.get('fault')} was skipped")
+            recovery = next((fault.get(key) for key in (
+                "recovery_after_restart_s", "recovery_after_sigcont_s",
+                "recovery_after_unpause_s", "recovery_after_listening_s")
+                             if fault.get(key) is not None), None)
+            if recovery is None:
+                issues.append(f"chaos fault {fault.get('fault')} has no recovery witness")
+        if summary.get("integrity_mismatches") != 0:
+            issues.append("chaos recorded an integrity mismatch")
+        issues.extend(validate_chaos_dispatch(summary))
+        phases = summary.get("per_phase")
+        if not isinstance(phases, dict) or not phases:
+            issues.append("chaos recorded no phases")
+        else:
+            for name, phase in phases.items():
+                if not isinstance(phase, dict):
+                    issues.append(f"chaos {name} is not a result object")
+                    continue
+                for kind in ("echo", "mcp"):
+                    section = phase.get(kind)
+                    if isinstance(section, dict):
+                        issues.extend(_check_errors(section.get("errors_by_code"),
+                                                    f"chaos {name} {kind}", EXPECTED_FAULT_CODES))
+                    else:
+                        issues.append(f"chaos {name} has no {kind} result")
+
+    else:
+        issues.append(f"unknown experiment {experiment!r}")
+    return issues
+
+
 def write_summary(run_dir: Path, summary: dict) -> None:
+    summary.setdefault("evidence_scope", json.loads(json.dumps(PRODUCTION_SCOPE)))
+    summary.setdefault("cleanup_failures", event_count(run_dir, "namespace-delete-failed")
+                       + event_count(run_dir, "http-failures-extract-failed"))
+    issues = validate_summary(summary)
+    summary["status"] = "passed" if not issues else "failed"
+    summary["production_pass"] = False
+    summary["validation"] = {"ok": not issues, "issues": issues}
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str) + "\n")
     print(json.dumps(summary, indent=2, default=str))
+    if issues:
+        raise SystemExit(f"{summary.get('experiment', 'experiment')} validation failed: "
+                         + "; ".join(issues))
 
 
 # ------------------------------------------------------------ experiments
@@ -1640,15 +2046,24 @@ async def soak(args: argparse.Namespace) -> None:
         "echo": summarize_rows(run_rows, "echo"), "mcp": summarize_rows(run_rows, "mcp"),
         "mcp_tool_calls_ok_seen_by_consumer": mcp_ok,
         "mcp_backend_invocations_including_warmup": backend_calls,
+        "mcp_session_leaks": event_count(run_dir, "mcp-session-leak"),
         "processes": summarize_samples(run_dir / "samples.csv"),
     })
 
 
 async def load(args: argparse.Namespace) -> None:
+    steps = [int(s) for s in args.steps.split(",")]
+    kinds = [kind.strip() for kind in args.kinds.split(",") if kind.strip()]
+    if not kinds or any(kind not in ("echo", "mcp") for kind in kinds):
+        raise SystemExit(f"--kinds wants a comma-separated subset of echo,mcp, got {args.kinds!r}")
+    if (not steps or any(step < 1 for step in steps) or args.mcp_sessions < 1
+            or args.generator_processes < 0 or args.step_seconds <= 0):
+        raise SystemExit("--steps must be positive, --mcp-sessions must be positive, "
+                         "--generator-processes must be nonnegative, and --step-seconds must "
+                         "be positive")
     run_dir, nonce = make_run(args, "load")
     stack = base_stack(args, run_dir, nonce, "m6-03-load")
     rec = Recorder(run_dir / "requests.csv", nonce)
-    steps = [int(s) for s in args.steps.split(",")]
     results = []
     sampler = None
     try:
@@ -1658,7 +2073,7 @@ async def load(args: argparse.Namespace) -> None:
         sampler.start()
         await wait_serving(stack, rec)
         await wait_serving(stack, rec, kind="mcp")
-        for kind in args.kinds.split(","):
+        for kind in kinds:
             for concurrency in steps:
                 rec.phase = f"{kind}-c{concurrency}"
                 stack.event("load-step", kind=kind, concurrency=concurrency, seconds=args.step_seconds)
@@ -1717,7 +2132,10 @@ async def load(args: argparse.Namespace) -> None:
     first_refusal = next(({"kind": r["kind"], "concurrency": r["concurrency"],
                            "codes": r["errors_by_code"]} for r in results if r["errors"]), None)
     write_summary(run_dir, {"experiment": "load", "nonce": nonce, "head": head_sha(),
+                            "requested_steps": steps,
+                            "requested_kinds": kinds,
                             "steps": results, "first_refusal": first_refusal,
+                            "mcp_session_leaks": event_count(run_dir, "mcp-session-leak"),
                             "processes": summarize_samples(run_dir / "samples.csv")})
 
 
@@ -1835,6 +2253,7 @@ async def fairness(args: argparse.Namespace) -> None:
                             "flood_processes": args.flood_processes,
                             "honor_retry_after": args.honor_retry_after,
                             "quiet_late_seconds": args.quiet_late_seconds, "phases": report,
+                            "mcp_session_leaks": event_count(run_dir, "mcp-session-leak"),
                             "processes": summarize_samples(run_dir / "samples.csv")})
 
 
@@ -1882,6 +2301,7 @@ async def flood(args: argparse.Namespace) -> None:
         "device_terminal_errors": terminal,
         "flood": summarize_rows(rec.rows, "echo", f"flood-c{args.workers}"),
         "after": summarize_rows(rec.rows, "echo", "after"),
+        "mcp_session_leaks": event_count(run_dir, "mcp-session-leak"),
     })
 
 
@@ -1917,7 +2337,7 @@ class DedicatedRedis:
         run(["docker", "unpause", self.name], timeout=300)
 
     def remove(self) -> None:
-        run(["docker", "rm", "-f", self.name], check=False, timeout=600)
+        run(["docker", "rm", "-f", self.name], timeout=600)
 
 
 async def chaos(args: argparse.Namespace) -> None:
@@ -1942,6 +2362,8 @@ async def chaos(args: argparse.Namespace) -> None:
         else:
             stack = base_stack(args, run_dir, nonce, "m6-03-chaos")
             stack.event("shared-redis", redis=args.redis)
+        workspace = stack.devices["a"]["dir"] / "mcp-workspace"
+        (workspace / "soak-receipts.enabled").touch(exist_ok=False)
         stack.start_relay()
         stack.start_device("a")
         sampler = Sampler(stack, interval=5, fd_every=2)
@@ -2068,8 +2490,6 @@ async def chaos(args: argparse.Namespace) -> None:
         for w in probes:
             await w.shutdown()
         mcp_ok = sum(w.mcp_calls_ok for w in probes)
-        invocations = dev["dir"] / "mcp-workspace" / "invocations.log"
-        backend = invocations.read_text().count("echo\n") if invocations.exists() else None
         sessions, rotations, _ = stack.device_sessions("a")
     finally:
         if sampler:
@@ -2082,15 +2502,13 @@ async def chaos(args: argparse.Namespace) -> None:
     phases = sorted({r[3] for r in rec.rows})
     per_phase = {p: {"echo": summarize_rows(rec.rows, "echo", p),
                      "mcp": summarize_rows(rec.rows, "mcp", p)} for p in phases}
-    mcp_unknown = sum(1 for r in rec.rows if r[1] == "mcp" and r[8] != 1
-                      and r[7] not in ("not_dispatched",) and r[6] not in ("MCP_INIT_NO_SESSION",))
     write_summary(run_dir, {
         "experiment": "chaos", "nonce": nonce, "head": head_sha(), "faults": faults,
         "device_sessions": len(sessions), "rotations": rotations, "per_phase": per_phase,
         "integrity_mismatches": sum(1 for r in rec.rows if r[6] == "INTEGRITY_MISMATCH"),
         "mcp_tool_calls_ok_seen_by_consumer": mcp_ok,
-        "mcp_backend_tool_invocations": backend,
-        "mcp_non_ok_not_proven_undispatched": mcp_unknown,
+        **reconcile_chaos_tools(rec.rows, workspace),
+        "mcp_session_leaks": event_count(run_dir, "mcp-session-leak"),
         "processes": summarize_samples(run_dir / "samples.csv"),
     })
 

@@ -10,7 +10,7 @@ The current filesystem adapter pins are the exact values in
 `packages/client/package.json` and its committed lockfile: `files-sdk` 3.2.2,
 `@mastra/core` 1.89.0, `just-bash` 3.6.4, `ai` 7.1.7 and
 `@ai-sdk/provider` 4.0.41. The workspace Rust toolchain is 1.100.1.
-The M4 harness and adapter demos use Node 24.21.0 from
+The M4 harness and adapter demos use Node 24.22.3 from
 `packages/client/.node-version`; the newer `@agentuplink/sdk` profile uses
 Node 26.15.0 for current SDK and hybrid TLS checks. The dated source and
 installed-artifact records below remain historical evidence and are not

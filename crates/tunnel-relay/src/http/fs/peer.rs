@@ -521,4 +521,16 @@ mod tests {
         assert!(received_close(&[]).is_none());
         assert!(received_close(&1008_u16.to_be_bytes()).is_none());
     }
+
+    /// M4-47: an admitted owner-side QueueExhausted terminal uses the
+    /// existing typed Close record on one private hop and arrives as the
+    /// filesystem's retryable public close.
+    #[test]
+    fn an_admitted_queue_exhaustion_close_round_trips_one_hop() {
+        let body = http::open_refusal_close_record(Some("RESOURCE_EXHAUSTED"))
+            .expect("the existing close body is bounded");
+        let frame = received_close(&body).expect("the hop accepts the typed close");
+        assert_eq!(frame.code, 1013);
+        assert_eq!(frame.reason.as_str(), "RESOURCE_EXHAUSTED");
+    }
 }

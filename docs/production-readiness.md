@@ -1,6 +1,44 @@
-# Production deployment goal
+# Production deployment and release evidence
 
-Status: active; production readiness is not yet established.
+## Small AWS HTTP deployment
+
+For one relay, a few exit nodes and workloads that can tolerate downtime,
+use the [AWS runbook](aws-http-production.md) and
+[launch checklist](https://agentuplink.dev/docs/production). They cover
+CloudFront viewer and origin authentication, exit groups, optional Envoy,
+monitoring and recovery. Verify the chosen build in your own environment.
+The [hosted walkthrough](https://demo.agentuplink.dev/) uses synthetic data
+on one machine. Its availability cannot establish an outage or data-loss
+target for another installation.
+
+### Hosted HTTP rehearsal on 16 December 2026 UTC
+
+The demo used the [verified Arm64 build at `b246d52d`](https://github.com/andymac4182/agentuplink/releases/tag/v0.1.0-main.49884541879.b246d52dee43)
+with the guest instructions, selector and live monitor updates tracked in
+[M6-C312](tasks.md). These observations describe that deployment only.
+
+| Exercise | Result |
+| --- | --- |
+| Guest walkthrough | Mobile Chromium and WebKit paired, compared both hosted responses, selected each exit and exercised both Envoy routes. Signed-out calls returned 401. The operator rehearsal also passed with the optional Mac exit stopped. |
+| Enrollment | Two new Secure Enclave identities joined a separate test group. On Ubuntu Arm the Bash installer ran without Python. That exit used a software key and stayed outside the group. The issued leaves lasted at most one hour. The test covered offline selection, resuming a member and revoking all three registrations. |
+| Restart and rotation | All 92 durable catalog records matched across a controlled restart using the current Redis AOF. Both exits rotated their data sockets with no receive timeouts observed. A separate local run exchanged 106,632 records across three default 300-second rotations. |
+| Failure and return | Each Envoy and then each exit was offline for 38 seconds in turn. The first rehearsal found a stale status indicator after an exit returned. With the independent monitors installed, 40 of 40 group reads and 25 of 26 direct reads succeeded. The single 503 was a direct call to the stopped exit. All four processes recovered and both cards reported ready. |
+
+The [TLS measurements](aws-pqc-compatibility.md) distinguish the hybrid
+viewer connection from the classical key exchange observed at the origin.
+This exercise used a synthetic issuer, loopback backends and one EC2 host.
+It cannot establish resilience to host loss, the safety of restoring an older
+snapshot or the behavior of another operator's identity provider and alarms.
+Run the [traffic checks](aws-http-production.md#decide-whether-to-take-traffic)
+against the chosen release and actual deployment.
+
+The wider release remains open. Track the individual checks in
+[the task ledger](tasks.md), particularly M6-C221, M6-C311 and M6-C312.
+Main publishes development prereleases. The records below retain the
+original acceptance criteria and failures for reproducibility. Their
+branch, PR, provider and next-action descriptions are historical.
+
+## Original fleet release goal
 
 Goal: make Agent Uplink deployable with a repeatable release, verified recovery,
 and evidence for every production blocker. Requested by the owner on 2026-10-31.
@@ -27,7 +65,7 @@ then [terminal retirement observer #276](https://github.com/andymac4182/agentupl
 and [client matcher correction #277](https://github.com/andymac4182/agentuplink/pull/277),
 then [real actor queue acceptance #278](https://github.com/andymac4182/agentuplink/pull/278).
 
-## Current merge and Fly continuation
+## Historical merge and Fly continuation
 
 The owner has authorized merging and selected Fly for the initial deployment.
 The separate `codex/production-merge-candidate` branch consolidates the complete
@@ -556,7 +594,7 @@ package is private and exports source; settle its supported distribution method
 before offering an npm-installed SDK. CUA remains disabled pending grants,
 lease cleanup and dedicated-guest acceptance.
 
-## Next action
+## Next action at the historical review
 
 Settle C253's client license policy and artifact-aware enforcement without
 silently granting exceptions. PR #277 full CI, C252's declared advisory scope,

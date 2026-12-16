@@ -70,6 +70,7 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::actor::StreamTeardownCause;
 use crate::http::forward::actor_carriers_without_refusal_reset;
 use crate::routing::{OwnerRoute, OwnerScope};
+use crate::runtime::StreamTerminalCause;
 use tunnel_http_bridge::{CarrierEvent, CarrierReader as _, CarrierWriter as _};
 
 use super::{
@@ -743,13 +744,28 @@ fn close_frame(code: SessionErrorCode) -> Option<axum::extract::ws::CloseFrame> 
 /// **1013** `ROTATION_FREEZE` for a freeze and 1013 `RESOURCE_EXHAUSTED` for
 /// capacity (Try Again Later, which the contract maps to the retryable
 /// `RESOURCE_EXHAUSTED`), and **1011** `DEVICE_REJECTED` for any other device
-/// refusal (the contract's `SESSION_LOST`).  Nothing reached the device.
-/// Before M6-C210 and M6-C215 every refused session closed with no code,
-/// through the actor-cancelled arm.
+/// refusal (the contract's `SESSION_LOST`).  An admitted QueueExhausted stream
+/// uses the same 1013 code from its separate terminal latch; it is not an OPEN
+/// refusal and does not acquire `not_dispatched` semantics.
 fn consumer_close_frame(
     close_with: Option<SessionErrorCode>,
     open_refusal: Option<&'static str>,
 ) -> Option<axum::extract::ws::CloseFrame> {
+    consumer_close_frame_with_reason(close_with, open_refusal, None)
+}
+
+fn consumer_close_frame_with_reason(
+    mut close_with: Option<SessionErrorCode>,
+    open_refusal: Option<&'static str>,
+    terminal_reason: Option<StreamTerminalCause>,
+) -> Option<axum::extract::ws::CloseFrame> {
+    // QueueExhausted is published before `closed` is cancelled.  It is an
+    // admitted-stream result, so it must not flow through `open_refusal` or
+    // acquire the pre-admission `not_dispatched` meaning.
+    if close_with.is_none() && matches!(terminal_reason, Some(StreamTerminalCause::QueueExhausted))
+    {
+        close_with = Some(SessionErrorCode::ResourceExhausted);
+    }
     if close_with.is_none()
         && let Some((code, reason)) = crate::http::open_refusal_close(open_refusal)
     {
@@ -1102,6 +1118,11 @@ async fn pump<S, R, E>(
     if let Some(violation) = collect(&verdict) {
         close_with = Some(violation);
     }
+    let terminal_reason = open_refusal.terminal();
+    if close_with.is_none() && matches!(terminal_reason, Some(StreamTerminalCause::QueueExhausted))
+    {
+        close_with = Some(SessionErrorCode::ResourceExhausted);
+    }
     signal_task.abort();
     // The attribution record for this session's close: which arm stopped the
     // pump, whether a cause was readable when it did, and what code the
@@ -1232,6 +1253,22 @@ mod tests {
             assert_eq!(frame.code, expected_code);
             assert_eq!(frame.reason.as_str(), expected_reason);
         }
+    }
+
+    /// M4-47: a valid in-credit response refused by the relay's aggregate
+    /// budget is an admitted filesystem terminal, so the public adapter sends
+    /// the contract's 1013 `RESOURCE_EXHAUSTED` close rather than `SESSION_LOST`.
+    #[test]
+    fn m4c47_filesystem_queue_exhaustion_closes_resource_exhausted() {
+        let frame = super::consumer_close_frame_with_reason(
+            None,
+            None,
+            Some(crate::runtime::StreamTerminalCause::QueueExhausted),
+        )
+        .expect("queue exhaustion close");
+        assert_eq!(frame.code, 1013);
+        assert_eq!(frame.reason.as_str(), "RESOURCE_EXHAUSTED");
+        assert!(super::consumer_close_frame(None, None).is_none());
     }
 
     /// Task row M4-21's review: what the consumer receives when the device

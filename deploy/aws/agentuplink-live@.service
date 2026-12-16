@@ -1,7 +1,7 @@
 [Unit]
 Description=Agent Uplink live client status (%i)
+# Keep polling while the exit is offline and after a separate start.
 After=agentuplink-%i.service
-PartOf=agentuplink-%i.service
 
 [Service]
 Type=exec

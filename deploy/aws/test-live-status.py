@@ -189,6 +189,15 @@ class LiveStatusTests(unittest.TestCase):
             LIVE.offline_snapshot(10),
         )
 
+    def test_observer_survives_exit_stop_and_start(self) -> None:
+        # An explicit stop followed by start is different from a restart.
+        # The observer must continue publishing offline snapshots between them.
+        unit = (ROOT / "agentuplink-live@.service").read_text(encoding="utf-8")
+        self.assertIn("After=agentuplink-%i.service", unit.splitlines())
+        self.assertIn("WantedBy=multi-user.target", unit.splitlines())
+        for line in unit.splitlines():
+            self.assertFalse(line.startswith(("PartOf=", "BindsTo=", "Requires=")), line)
+
     def test_service_contract_is_local_and_unprivileged(self) -> None:
         unit = (ROOT / "agentuplink-live@.service").read_text(encoding="utf-8")
         for line in (

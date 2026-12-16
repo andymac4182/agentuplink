@@ -26,10 +26,10 @@ offers the tools, validates the input against each tool's schema, calls
 
 ## Prerequisites
 
-- `cargo` (Rust 1.100.1 from `rust-toolchain.toml`), Node 24.21.0 pinned in
+- `cargo` (Rust 1.100.1 from `rust-toolchain.toml`), Node 24.22.3 pinned in
   `packages/client/.node-version`, `npm`, `openssl`, `python3`,
   `curl`.
-- This M4 demo intentionally keeps the Node 24.21.0 baseline. The newer
+- This M4 demo intentionally keeps the Node 24.22.3 baseline. The newer
   `@agentuplink/sdk` profile uses Node 26.15.0 for its current SDK and hybrid
   TLS checks; that newer runtime is not required by this adapter demo.
 - One Redis, in this order of preference:

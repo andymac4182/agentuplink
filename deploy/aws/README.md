@@ -28,7 +28,17 @@ are the standard release binaries. The profile chooses the HTTP-only
 consumer listener and WebSocket mTLS through CloudFront. Every exit node
 initiates its own outbound connections, including those on the demo host.
 
+Before sharing the URL, run `agentuplink-check` on the prepared operator Mac
+or double-click **Check hosted demo.command**. It pairs one temporary session,
+checks the group and both AWS exit nodes, then signs out. When the two Envoys
+are configured, it also checks live status and both token exchange routes.
+It never calls the laptop service, approves a guest, or enrolls an exit node.
+It verifies the portal API. Use a real browser to check the visual walkthrough.
+
 - **Try the hosted exit nodes.** The browser displays a code for three minutes.
+  For a guest, send the [one-page guide](../../site/agent-uplink-demo.pdf)
+  or the HTTPS address. Confirm their identity and ask them for the code
+  in a private call or message. Keep the browser open for approval.
   On the prepared Mac, run `agentuplink-approve` in Terminal or double-click
   **Approve phone.command** in Finder. Enter the eight digits at the prompt.
   Approval tests the hosted service before activating the
@@ -269,8 +279,9 @@ python3 -B -P deploy/aws/prepare.py token --bundle "$B" |
 ```
 
 Expect the matching exit-node label, `/status` and `detail=1`. The same
-request without the token must be refused. Pairing one exit-node ID with
-the other exit node’s service ID must also fail. No destination header is
+request without the token must be refused. Selecting the laptop-only
+service on a hosted exit must also fail. The two hosted group members
+intentionally share their group service ID. No destination header is
 valid. To reach a different service, configure an export on that exit node
 and add its service and grant to the catalog. See [HTTP proxy](../../docs/http-proxy.md).
 If the tunnel breaks after dispatch, treat side effects as unknown.
@@ -361,17 +372,21 @@ python3 -B deploy/aws/operator.py --bundle "$B" --domain "$DEMO_DOMAIN" --termin
 ```
 
 Use `--bin` to select a verified release's `bin` folder. To install
-`agentuplink-call`, also supply `--group` and `--service` with the
+`agentuplink-call` and `agentuplink-check`, also supply `--group` and `--service` with the
 two UUIDs from the group target in `host/replica/phone/tester.json`.
 Omit `--terminal-shortcuts` for Finder only. If `~/.local/bin` is outside
 your shell's search path, run `~/.local/bin/agentuplink-approve` or use a
-quoted Finder path such as `"$B/Approve phone.command"`. Only enter a code
-you see on your own exit node.
+quoted Finder path such as `"$B/Approve phone.command"`. Only approve an
+expected code from your own browser or a guest you have identified privately.
+The approval enables the demo's configured read-only requests, including
+the laptop test service while it is connected. Keep the enrollment password,
+private bundle and bearer tokens on the operator side.
 
 | Terminal command | Finder launcher |
 | --- | --- |
 | `agentuplink-approve` | Approve phone.command |
 | `agentuplink-call` | Call hosted group.command |
+| `agentuplink-check` | Check hosted demo.command |
 | `agentuplink-password` | Copy enrollment password.command |
 | `agentuplink-enroll` | Enroll a new client.command |
 | `agentuplink-start` | Start local client.command |
@@ -405,6 +420,24 @@ This creates two loopback-only Envoy paths and switches both hosted exit-node
 profiles to the same active-active service set. It requires the private Node
 26 runtime and the already verified replica and enrollment stages. It does not
 change the caller’s relay bearer boundary or allow an arbitrary destination.
+
+The two live status monitors run independently of their exits. Each polls
+the local supervisor every four seconds, records an offline snapshot while
+its exit is stopped, and resumes reporting live data when the exit returns.
+To update an existing gateway installation with the previous monitor unit,
+run these commands from the checked source directory on the host.
+
+```sh
+install -o root -g root -m 644 deploy/aws/agentuplink-live@.service /etc/systemd/system/
+systemd-analyze verify agentuplink-live@device.service agentuplink-live@replica.service
+systemctl daemon-reload
+systemctl enable --now agentuplink-live@device.service agentuplink-live@replica.service
+```
+
+Keep the paired page visible. Stop one exit, send a status request to the
+group, and confirm that the other exit answers. Start the stopped exit and
+wait for both cards to show an active connection before testing the second
+exit. A successful service response alone cannot confirm the monitor recovered.
 
 The optional installer adds a dedicated test user and two new public trust
 entries. Only the separate local issuer account and the root setup directory

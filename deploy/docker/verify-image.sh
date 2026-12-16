@@ -2,23 +2,23 @@
 # Verify the safety invariants of one locally loaded runtime image.
 #
 # This is deliberately a Docker-only check: it does not build, publish, or
-# contact an application endpoint. It checks the image metadata, proves the
-# selected binary starts as UID/GID 65532 with a read-only root and no Linux
-# capabilities, then inspects the exported filesystem for the expected runtime
-# support and for an accidental shell/package manager or second app binary.
+# contact an application endpoint. Inspect metadata and exported files before
+# starting the selected binary as UID/GID 65532 with a read-only root.
 set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-usage: verify-image.sh --component relay|exit-node --image IMAGE
+usage: verify-image.sh --component relay|exit-node --image IMAGE [--release-binary FILE]
 
 IMAGE must be a locally loaded image produced by build-release-image.sh or
-build-source-image.sh.
+build-source-image.sh. FILE is the expected binary from a verified archive
+for the same platform. The release workflow requires this comparison.
 EOF
 }
 
 component=""
 image=""
+expected=""
 while (($#)); do
   case "$1" in
     --component)
@@ -29,6 +29,11 @@ while (($#)); do
     --image)
       (($# >= 2)) || { usage; exit 2; }
       image=$2
+      shift 2
+      ;;
+    --release-binary)
+      (($# >= 2)) && [[ -f "$2" && -s "$2" && ! -L "$2" ]] || { usage; exit 2; }
+      expected=$2
       shift 2
       ;;
     -h|--help)
@@ -72,23 +77,6 @@ title=$(docker image inspect --format '{{index .Config.Labels "org.opencontainer
   exit 1
 }
 
-echo "starting $image --help with read-only root, no capabilities and UID 65532"
-docker run --rm \
-  --read-only \
-  --cap-drop=ALL \
-  --security-opt=no-new-privileges=true \
-  --user 65532:65532 \
-  --network none \
-  --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
-  "$image" --help >/dev/null
-
-# Distroless images have no shell. A forced shell entrypoint must therefore
-# fail; this catches a future base-image or copied-toolchain regression.
-if docker run --rm --entrypoint /bin/sh "$image" -c true >/dev/null 2>&1; then
-  echo "image unexpectedly contains an executable /bin/sh" >&2
-  exit 1
-fi
-
 context=$(mktemp -d "${TMPDIR:-/tmp}/agentuplink-image-check.XXXXXX")
 container=""
 cleanup() {
@@ -100,7 +88,7 @@ cleanup() {
 trap cleanup EXIT
 
 archive="$context/image.tar"
-container=$(docker create "$image")
+container=$(docker create --network none --pull=never "$image")
 docker export --output "$archive" "$container"
 
 listing="$context/listing"
@@ -132,5 +120,23 @@ app_count=$(awk 'index($0, "usr/local/bin/") == 1 && length($0) > 14 && index(su
   echo "expected exactly one application file under /usr/local/bin, found $app_count" >&2
   exit 1
 }
+
+if [[ -n "$expected" ]]; then
+  if ! tar -xOf "$archive" "usr/local/bin/$binary" | cmp -s - "$expected"; then
+    echo "image binary does not match the verified release" >&2
+    exit 1
+  fi
+  echo "verified $component binary against the native archive"
+fi
+
+runtime=(--rm --pull=never --network none --read-only --cap-drop=ALL
+         --security-opt=no-new-privileges=true --user 65532:65532
+         --tmpfs "/tmp:rw,noexec,nosuid,nodev,mode=1777")
+echo "starting $image --help with read-only root, no capabilities and UID 65532"
+docker run "${runtime[@]}" "$image" --help >/dev/null
+if docker run "${runtime[@]}" --entrypoint /bin/sh "$image" -c true >/dev/null 2>&1; then
+  echo "image unexpectedly contains an executable /bin/sh" >&2
+  exit 1
+fi
 
 echo "verified $image: $component, OCI metadata, nonroot hardened start, no shell, one app binary, libgcc and CA bundle"

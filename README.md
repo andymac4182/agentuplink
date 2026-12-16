@@ -14,7 +14,14 @@ Caller ──HTTPS──▶ Relay ──private HTTP/3 when needed──▶ Owni
 
 [Explore the architecture](https://agentuplink.dev/docs/architecture) ·
 [Generate a profile](https://agentuplink.dev/docs/configure) ·
-[Try the phone demo](https://demo.agentuplink.dev/)
+[Try the phone demo](https://demo.agentuplink.dev/) ·
+[Share the guest guide (PDF)](site/agent-uplink-demo.pdf)
+
+**Running the HTTP proxy on AWS?** Start with the
+[small deployment runbook](docs/aws-http-production.md) and its
+[launch checklist](https://agentuplink.dev/docs/production). These cover
+one relay, CloudFront mTLS, a group of exit nodes and optional Envoy.
+The public demo has synthetic services and a shared host.
 
 **Upgrade notice.** The former `tunnel-client` binary and crate are now
 `tunnel-exit-node` and `tunnel_exit_node` in Rust code. On the dedicated
@@ -148,14 +155,19 @@ The relay and the device client are also packaged as native Node addons: `@agent
 
 ## Download a release
 
-A tester does not need to build anything. Each successful `main` CI run
-publishes a [GitHub pre-release](https://github.com/andymac4182/agentuplink/releases)
-with an archive and a `.sha256` file for each of `aarch64-apple-darwin`,
-`x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` and
-`x86_64-pc-windows-msvc` (device binaries only on Windows). They are
-development builds, unsigned, and not production releases.
-[Join an existing relay](docs/join-relay.md) section 1 shows how to download,
-check and unpack one.
+Use a [published build](https://github.com/andymac4182/agentuplink/releases)
+from the same revision on the relay and exit nodes. A successful `main` CI
+run starts a separate workflow that builds, checks and attests the archives
+before publication. Current targets are `aarch64-apple-darwin`,
+`x86_64-apple-darwin`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`
+and `x86_64-pc-windows-msvc` (exit-node tools only on Windows).
+
+These are development prereleases. Check the archive and checksum file
+against their [GitHub attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations).
+The macOS and Windows executables lack platform code signatures. See
+[Join an existing relay](docs/join-relay.md) for the tester steps and
+[Pin one verified build](docs/aws-http-production.md#pin-one-verified-build)
+for Linux on AWS.
 
 ## Run the starter
 

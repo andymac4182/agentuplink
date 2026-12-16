@@ -629,7 +629,7 @@ async fn run(
                 tokio::time::Instant::now() + LEDGER_WAIT).await?;
             Ok(FsFidOrderingEvidence {
                 relay_count: cluster.relays.len(), owner_matches: actual_owner == expected_owner,
-                client_module_matches: module_matches, node_matches: node == "v24.21.0", held_owner_checks: cases.len(), cases, refusal,
+                client_module_matches: module_matches, node_matches: node == "v24.22.3", held_owner_checks: cases.len(), cases, refusal,
                 completed_exchanges: terminal.exchanges, mutations_dispatched: terminal.mutations_dispatched, bytes_written: terminal.bytes_written,
                 session_unchanged: terminal.quiescent(),
                 host_unchanged: std::fs::read(host.join("held.bin")).map_err(HarnessError::Io)? == synthetic_bytes(HELD_SIZE as usize)

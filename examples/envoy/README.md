@@ -182,18 +182,15 @@ python3 -B examples/envoy/verify.py
 ```
 
 The verifier requires Python 3.11 or newer, Node 26, OpenSSL 3.5 or newer, `redis-server`, `curl`,
-Docker Engine and a running Docker daemon. The exact pinned Envoy and Node
-image references are in `gateways.py`; the verifier uses `--pull=never`, so
-the images must already be present locally. It checks them before launching
-the containers. Pull or import those digests out of band and verify them
-against the file before a run.
-
-For example, inspect the exact references printed in `gateways.py` before
-starting the verifier:
+Docker Engine and a running Docker daemon. The embedded relay test and
+this example share the [Envoy 1.40.2 image pin](envoy-image.txt). The
+Node digest is in [gateways.py](gateways.py). The verifier uses
+`--pull=never` and checks both images before launching the containers.
+From the repository root, pull or import the pinned images before a run.
 
 ```sh
-docker image inspect envoyproxy/envoy@sha256:56da5afd7df364350ff92de4fb49a9b09957c17295f2899f0a31cd12c28770c2
-docker image inspect node@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+docker pull "$(cat examples/envoy/envoy-image.txt)"
+docker pull node@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
 ```
 
 The script creates a mode-`0700` temporary tree under `/tmp/uplink-envoy-*`,

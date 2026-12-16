@@ -1,0 +1,384 @@
+# Production monitoring for a self-hosted relay
+
+This is the operator-facing monitoring bundle for the relay in this checkout.
+It covers the private relay `/metrics` surface and the failure modes that can
+be derived from the metrics the relay actually renders. It does not claim a
+live deployment, a hosted Prometheus, or a CloudFront/Redis/Envoy check.
+
+The bundle is deliberately small:
+
+| File | Purpose |
+| --- | --- |
+| [`deploy/monitoring/prometheus.yml`](../deploy/monitoring/prometheus.yml) | Prometheus scrape job and rule-file wiring |
+| [`deploy/monitoring/agent-uplink-relays.example.yml`](../deploy/monitoring/agent-uplink-relays.example.yml) | Safe loopback-only target inventory example |
+| [`deploy/monitoring/alerts.yml`](../deploy/monitoring/alerts.yml) | Relay availability, ownership, connection, pressure and rotation alerts |
+| [`deploy/monitoring/validate.py`](../deploy/monitoring/validate.py) | Offline contract checks against the checked-out metric implementation |
+| [`deploy/monitoring/test-alerts.yml`](../deploy/monitoring/test-alerts.yml) | Synthetic Prometheus samples for failure and recovery tests |
+
+## Scope and safety
+
+The relay's metrics listener is opt-in, plain HTTP and unauthenticated. Bind
+`metrics_bind` only to loopback or a private address reachable by the scraper,
+and enforce that boundary with the host firewall or private network policy.
+The public consumer and device listeners do not serve `/metrics`. Do not put
+the metrics listener behind a public DNS name, CloudFront distribution, or
+public load balancer.
+
+Every `tunnel_relay_` series is an aggregate count, gauge or byte total. The
+relay's closed label vocabulary contains only fixed words such as `listener`,
+`phase`, `route`, `stage`, `reason`, `outcome`, `cause` and `class`, plus the
+build `version`. It does not render tenant, device, session, connection,
+stream, request, subject, issuer, token, URL, endpoint, path or payload data.
+Keep that property when adding dashboards or relabeling rules.
+
+This bundle targets a standalone `tunnel-relay` process. An embedded relay
+does not open `metrics_bind`; its host must call `relay.metrics()` and serve
+the same text on a private, operator-authenticated route before using the
+same alert expressions.
+
+## Quick start
+
+### Enable the private relay listener
+
+Add the top-level setting to the relay configuration, using a loopback address
+when Prometheus runs on the same host:
+
+```toml
+metrics_bind = "127.0.0.1:9464"
+```
+
+For a remote scraper, use a private address and restrict its inbound access to
+the Prometheus host or network. The listener has no credential of its own.
+Run the relay's configuration check before restarting it:
+
+```sh
+tunnel-relay check-serve-config --config /path/to/relay.toml
+```
+
+The relay prints the bound metrics address at startup. A scrape is a single
+`GET /metrics`; other paths are not part of the contract. Keep the listener
+reachable only by the scraper.
+
+### Install the Prometheus files
+
+Install the checked-in `prometheus.yml` and `alerts.yml` at the paths used by
+the Prometheus service. Copy the target example to the target path, then
+replace the loopback example with one private `host:port` target per relay.
+The example assumes one dedicated relay with two exit nodes. Remove its
+`exit_pool: pair` label if that expectation does not apply. Merge these
+settings with any existing scrape jobs and rules before installation.
+
+```sh
+cp deploy/monitoring/prometheus.yml /etc/prometheus/prometheus.yml
+cp deploy/monitoring/alerts.yml /etc/prometheus/agent-uplink-alerts.yml
+cp deploy/monitoring/agent-uplink-relays.example.yml /etc/prometheus/agent-uplink-relays.yml
+```
+
+The target file is Prometheus file-based service discovery. It can be updated
+by the deployment system without changing the rule file. Keep the desired
+relay inventory under change control: Prometheus can alert when all targets
+for this job disappear and when a configured target is down, but it cannot
+infer a target that an operator silently removed from the inventory.
+
+Check the bundle offline before installing it:
+
+```sh
+python3 -I -B deploy/monitoring/validate.py
+promtool test rules deploy/monitoring/test-alerts.yml
+```
+
+If `promtool` is installed, also run its parser against the installed files:
+
+```sh
+promtool check config /etc/prometheus/prometheus.yml
+promtool check rules /etc/prometheus/agent-uplink-alerts.yml
+```
+
+The repository validation is deterministic and does not contact a relay,
+Redis, CloudFront, Envoy, or Prometheus. It checks every alert metric against
+`crates/tunnel-relay/src/metrics.rs`, rejects unknown selector labels, and
+requires the availability/ownership/pressure coverage described below.
+
+### Scrape and alert delivery
+
+Configure Prometheus to reload the configuration using the service's normal
+local procedure, then configure Alertmanager or the platform alert receiver
+separately. The rule file does not contain a receiver URL or private endpoint.
+Alert delivery itself needs an owner, a paging policy and a test notification;
+none of those can be proven by an offline rule check.
+
+The `job="agent-uplink-relay"` label is assigned by Prometheus. `instance` is
+the configured target address. The optional `exit_pool` label is set in the
+scraper's target inventory. The relay emits only its fixed metric labels.
+
+## What the included alerts mean
+
+The `for` durations are conservative starting points, not product SLOs. Tune
+them against the deployment's measured reconnect, Redis and rotation budgets,
+while retaining a separate alert for the underlying symptom.
+
+### Availability and readiness
+
+- `AgentUplinkRelayTargetMissing` fires when the job has no `up` series. Check
+  the target inventory and Prometheus service discovery first.
+- `AgentUplinkRelayScrapeDown` fires for a configured target that Prometheus
+  cannot scrape. Check private routing, the metrics bind address, process
+  state and the local firewall before touching tunnel state.
+- `AgentUplinkRelayNotReady` fires when Prometheus can scrape but the relay's
+  `tunnel_relay_ready` is zero. The relay's `/readyz` response and its JSON
+  startup/readiness log explain the current boundary.
+- `AgentUplinkMembershipNotReady` is cluster-only and identifies the fixed
+  `state` series selected by `tunnel_relay_membership_readiness`.
+- `AgentUplinkAuthorityNotReady` is for the single-relay authority profile;
+  cluster relays do not expose that metric. `tunnel_relay_authority_ready`
+  and its fixed-class failure counter are signals, not a replacement for
+  Redis monitoring.
+- `AgentUplinkNodeFenced` means another process holds this node's boot fence.
+  Treat it as an ownership incident: find the duplicate or newer process and
+  preserve the fence. Never delete owner keys or reset Redis state to silence
+  this alert.
+- `AgentUplinkClockOffsetUnready` means the signed clock-offset check is not
+  within its readiness bound. Check host time synchronization and Redis
+  reachability; the only potentially negative metric is
+  `tunnel_relay_clock_offset_milliseconds`.
+- `AgentUplinkPeerRouteUnavailable` fires when a required cluster peer is
+  neither reachable nor explicitly excused. An excused route is not routable;
+  inspect membership, private HTTP/3 reachability, peer mTLS identities and
+  Redis liveness before changing the inventory.
+- `AgentUplinkPeerFaults` is a warning for peer dispatch faults. Inspect the
+  raw `stage` and `cause` series and relay logs for the bounded phase, without
+  copying identifiers or request bodies into labels.
+
+### Connection and ownership
+
+- `AgentUplinkExitPoolBelowTwo` checks the session count only on a dedicated
+  target labelled `exit_pool: pair`. It detects loss of a whole exit node
+  even if the survivor still has both sockets. The count is relay-wide. It
+  cannot establish which tenant or service is reachable. Check an authorized
+  read against the group and against each member separately.
+
+- `AgentUplinkDeviceSocketPairDegraded` uses the documented steady state of
+  two device sockets per live session. A rotation may briefly use a bounded
+  third socket, so the five-minute hold avoids paging on normal handover. A
+  sustained value below two sockets per session indicates reconnect, listener,
+  certificate or owner trouble.
+- `AgentUplinkOwnerWriteUnknown` is critical. A lease write may have reached
+  Redis with an unknown client outcome. Treat affected operations as
+  ambiguous; do not blindly retry a write or reset the owner record. Follow
+  the recovery procedure and reconcile the authoritative catalog.
+- `AgentUplinkControlRegistrationConflicts` counts `owner_busy` registration
+  refusals. Correlate it with node fencing, device reconnects and relay
+  restarts. It is not evidence that a user should receive a second device
+  identity.
+
+### Pressure and capacity
+
+- `AgentUplinkListenerPressure` is per fixed `listener` label (`consumer` or
+  `device`). `AgentUplinkListenerCapacityRefusals` counts `503
+  CONNECTION_LIMIT` responses. Correlate both with the listener handoff and
+  recycle counters before raising a limit.
+- `AgentUplinkActorQueueNearCapacity` watches the single bounded relay actor
+  at 80 percent of its exposed `actor_queue_capacity`. This is an overload
+  signal, not a reason to make the queue unbounded.
+- `AgentUplinkConsumerWriteTimeouts` indicates public response writes that
+  timed out. Check caller/network behavior and host pressure; it does not
+  identify a request body.
+- `AgentUplinkReplayBufferRetained` warns when replay bytes remain nonzero for
+  ten minutes. Inspect rotation/recovery state before restarting a relay, since
+  a restart discards process-local session state.
+
+The raw `tunnel_relay_consumer_refusals_total{route,stage}` counter is useful
+for a dashboard but is intentionally not a generic page: invalid credentials,
+missing grants and expired authorization can be expected traffic. Alert only
+on targeted server-side or capacity symptoms, and keep the route/stage labels
+as the relay exposes them.
+
+### Rotation and replay
+
+- `AgentUplinkRotationStalled` watches the fixed non-active phases
+  `preparing`, `quiescing`, `draining`, `committing`, `retiring`, `aborting`
+  and `recovering`. A normal rotation should leave the phase; do not force a
+  socket replacement while its drain or application fence is unresolved.
+- `AgentUplinkRotationFreezeHold` means an OPEN remains held across a freeze.
+  `AgentUplinkRotationFreezeRefusals` distinguishes `after_bound` and
+  `hold_full`; `revocation` is a separate authorization outcome and is not a
+  pressure diagnosis.
+- The hold integrity check is:
+
+  ```text
+  held_total = current
+             + released_total{outcome=commit,abort,recovery,session_loss}
+             + refused_total{reason=after_bound,revocation}
+             + cancelled_total
+  ```
+
+  A mismatch is a relay defect worth recording, not a dashboard formatting
+  issue. The hold's `released_with_deferred_writes_total` is a useful
+  correlation signal for delayed application writes.
+
+## HTTP proxy, CloudFront and exit groups
+
+The self-hosted HTTP proxy uses the relay's `http-forward` route. The included
+HTTP-forward alerts cover authorization-unavailable failures and
+rotation-freeze refusals using the real selectors:
+
+```promql
+tunnel_relay_consumer_refusals_total{route="http-forward",stage="grant"}
+tunnel_relay_consumer_refusals_total{route="http-forward",stage="identity_lookup_unavailable"}
+tunnel_relay_consumer_refusals_total{route="http-forward",stage="verifier_configuration"}
+tunnel_relay_consumer_refusals_total{route="http-forward",stage="rotation_freeze"}
+```
+
+`grant` refusals are normally authorization policy and should be investigated
+with the catalog and caller identity, not turned into a generic outage page.
+The relay does not expose per-service, per-exit-node or per-group labels;
+never add those identifiers to a relabeling rule. Use the aggregate
+`device_sessions`, `device_sockets`, `application_dispatches_total`, peer
+faults, refusal and write-timeout series, plus payload-free logs.
+
+For CloudFront device WebSockets, the relay metrics show the authenticated
+device listener, sessions and sockets. They do not prove that a viewer
+certificate was accepted at the edge, that the origin mTLS certificate and
+SPKI pin are current, or that the distribution forwarded the required headers.
+Keep CloudFront distribution health, edge/origin status, viewer certificate
+validation failures, origin mTLS and ACM certificate lifetime in the external
+checks below. A CloudFront handshake is a separate compatibility profile; do
+not infer direct device TLS or private peer HTTP/3 health from it.
+
+For an optional Envoy hop, the relay metrics stop at the exit's bounded
+HTTP-forward handoff. Monitor Envoy's own listener, ext_authz, route, upstream
+TLS/connection and response metrics, and run a synthetic granted request that
+uses a fixed service profile. The relay's `consumer_write_timeouts_total` and
+`tunnel_relay_http_writer_parks_total` and
+`tunnel_relay_http_writer_reparks_total` counters can show downstream
+backpressure, but cannot prove that an upstream request was not already handed
+to Envoy. Preserve the explicit ambiguous-operation outcome when a handoff
+boundary is uncertain.
+
+## Symptom-based triage
+
+### Missing target or scrape down
+
+1. Check `AgentUplinkRelayTargetMissing` versus
+   `AgentUplinkRelayScrapeDown`. The first means the job has no target series;
+   the second means a configured target is unreachable.
+2. Inspect the target inventory, Prometheus discovery/reload log and private
+   route. Confirm the relay process is running and that its metrics listener
+   is bound to the address the scraper is allowed to reach.
+3. From the scraper host, perform a bounded `GET /metrics` check through the
+   private path only. Do not expose the listener to make this check pass.
+4. If the relay is down, use the deployment's normal process recovery. Do not
+   delete Redis leases or replay state; sessions are process-local and devices
+   must reconnect through the documented path.
+
+### Relay not ready
+
+1. Compare `tunnel_relay_ready` with membership readiness, authority readiness,
+   node fencing, clock offset and peer-route alerts.
+2. Read the relay's bounded startup/readiness log for the fixed phase or
+   failure class. Check Redis TLS/authentication and catalog continuity in the
+   external dependency monitor.
+3. For a fenced node, stop the duplicate/newer process only through the
+   deployment procedure and keep the surviving process's identity and fence
+   intact.
+
+### Connection or ownership symptoms
+
+1. Correlate socket-pair degradation, registration conflicts, node fencing and
+   peer faults by `instance` and time. A third socket during a rotation is
+   bounded and expected; a sustained missing socket is not.
+2. For `OwnerWriteUnknown`, stop automated retries that could repeat an
+   application side effect. Record the operation as ambiguous and use the
+   recovery/authority runbook to reconcile the owner and catalog.
+3. Check certificate validity and device reconnect logs externally. Metrics do
+   not include device identity, certificate subject or TLS error payloads.
+
+### Pressure or capacity symptoms
+
+1. Compare listener pressure and capacity refusals with actor queue ratio,
+   response write timeouts, queue bytes and stream count.
+2. Check host CPU, memory, file descriptors, network and cgroup limits before
+   changing relay limits. A bounded queue is a safety property; increasing it
+   without a measured budget can convert backpressure into memory pressure.
+3. Separate a public flood or unauthorized request spike from an authenticated
+   workload. `consumer_refusals_total` is fixed-label aggregate telemetry and
+   must not be used to identify a user.
+
+### Rotation or replay symptoms
+
+1. Inspect the rotation phase, freeze hold counters and replay bytes together.
+   Check whether the hold decomposition invariant still balances.
+2. Allow the documented drain/recovery deadline to complete. Do not kill a
+   relay solely to clear a nonzero replay gauge; a process restart loses
+   process-local session state and may produce reconnect downtime.
+3. If an owner write is unknown or an application handoff may already have
+   happened, preserve the explicit unknown outcome and reconcile before retry.
+
+### HTTP proxy or CloudFront symptom
+
+1. Separate caller authorization (`grant`, identity or scope) from relay
+   availability (`identity_lookup_unavailable`, `verifier_configuration`,
+   readiness and authority alerts).
+2. For an edge/device failure, check CloudFront viewer passthrough, origin mTLS,
+   the origin certificate/SNI, the pinned origin key and forwarded headers in
+   the edge/provider telemetry. The relay scrape cannot answer those questions.
+3. For a service/group failure, check the exit's device sockets, the exact
+   service/group configuration and Envoy/upstream health. A successful relay
+   handoff does not prove the upstream side effect completed.
+
+## Checks outside the relay metric contract
+
+These checks are required for production but intentionally do not appear in
+`deploy/monitoring/alerts.yml`: their metric names and labels depend on the
+operator's Redis, host, certificate, CloudFront, Envoy and identity-provider
+instrumentation rather than on this checkout.
+
+### Redis and authority
+
+Monitor Redis reachability over authenticated TLS, command latency/timeouts,
+authentication/ACL failures, primary identity or run changes, memory, AOF
+rewrite and persistence errors, disk headroom, restart events and backup
+freshness. The catalog is authoritative; Redis discovery does not establish
+relay identity or make failover strongly consistent. Automatic promotion is
+outside the supported profile, so assign an owner and rehearse the recovery
+procedure with revocation preservation.
+
+### Host and process
+
+Monitor relay process restarts, CPU, RSS/cgroup memory, file descriptors,
+disk/inode headroom, network reachability, private UDP/HTTP3 reachability for
+cluster peers, clock synchronization and container exit reasons. Include the
+Prometheus/Alertmanager host's scrape-evaluation latency, TSDB disk and rule
+evaluation errors. These are host/platform checks, not relay metric labels.
+
+### Certificates, keys and expiry
+
+Track the earliest expiry of relay server certificates, device credentials,
+CloudFront origin server and dedicated origin-client certificates, Redis and
+authority mTLS identities, OIDC/JWKS signing keys and any Envoy/upstream TLS
+certificates. Alert before the overlap/renewal window closes and rehearse the
+replacement path. The relay `/metrics` surface has no certificate-expiry
+series; `tunnel-exit-node doctor` and `status` are local device checks and do
+not replace an operator inventory. Never put private keys, certificate bodies,
+tokens or unredacted headers in Prometheus labels or alert annotations.
+
+### External synthetic checks
+
+Use a separate private synthetic check for `/readyz` and a granted HTTP proxy
+canary. It should verify the expected response status and a synthetic canary
+value, then separately test a denied grant. For CloudFront, the check must run
+through the distribution and exercise the viewer-certificate path. For an
+Envoy deployment, include a bounded upstream health/canary check. Keep test
+credentials and response bodies out of this repository and out of alert text.
+
+## Verification boundary
+
+`python3 -I -B deploy/monitoring/validate.py` is the complete offline
+validation for this bundle. It passed for the checked-in files while this
+document was written; that result proves only static rule/metric contract
+consistency. It does not prove a Prometheus parser accepted an installed file,
+that a target is reachable, that Alertmanager delivered a page, or that a
+CloudFront/Redis/Envoy deployment is healthy. Run `promtool check config` and
+`promtool check rules` where Prometheus is installed, then perform the
+deployment-specific private scrape and synthetic checks before relying on the
+alerts.

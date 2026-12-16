@@ -118,7 +118,7 @@ npm test
 
 That is the whole command. It needs **no install and no network**: there are
 zero runtime dependencies, and Node runs the TypeScript directly by type
-stripping. Node 24.21.0 is pinned in `.node-version`, with `engines` requiring
+stripping. Node 24.22.3 is pinned in `.node-version`, with `engines` requiring
 `>=24.0.0`; this is the fixed runtime baseline for the M4 harness and adapter
 demos. The newer `@agentuplink/sdk` profile uses Node 26.15.0 for current SDK
 and hybrid TLS checks, but that runtime is not required by this package.

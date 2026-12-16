@@ -474,7 +474,7 @@ async fn exercise(
         let ready = ready?;
         if ready.adapter != adapter
             || ready.versions != expected_versions()
-            || ready.node != "v24.21.0"
+            || ready.node != "v24.22.3"
         {
             return Err(fail(
                 "driver did not load the pinned Node/framework versions",

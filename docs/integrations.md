@@ -9,7 +9,7 @@ This document retains the detailed just-bash/9P and CUA compatibility research. 
 The exact `packages/client` peer/dev pins are `files-sdk` 3.2.2,
 `@mastra/core` 1.89.0, `just-bash` 3.6.4, `ai` 7.1.7 and
 `@ai-sdk/provider` 4.0.41. The workspace Rust toolchain is 1.100.1. M4's
-repeatable harness and adapter demos use Node 24.21.0 from
+repeatable harness and adapter demos use Node 24.22.3 from
 `packages/client/.node-version`; the newer `@agentuplink/sdk` profile uses
 Node 26.15.0 for current SDK and hybrid TLS checks. The source revisions and
 package versions in the next section are historical research snapshots, not

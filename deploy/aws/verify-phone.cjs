@@ -89,8 +89,13 @@ async function verify(browser, base, width, height, colorScheme) {
   await el('pair-button').click();
   await el('pair-code').waitFor();
   await fits('pending', 'pair-code');
-  assert.equal(await el('pending-view').locator('code').innerText(), 'agentuplink-approve');
-  assert.equal(await el('pending-view').locator('strong').innerText(), 'Approve phone.command');
+  assert.match(await el('pending-view').innerText(), /privately.*three minutes/s);
+  const host = el('host-approval');
+  assert.equal(await host.locator('code').isVisible(), false);
+  await host.locator('summary').click();
+  assert.equal(await host.locator('code').innerText(), 'agentuplink-approve');
+  assert.equal(await host.locator('strong').innerText(), 'Approve phone.command');
+  await host.locator('summary').click();
   assert.equal(await page.evaluate(() => document.cookie), '');
   const code = await el('pair-code').textContent();
   assert(/^\d{4}-\d{4}$/.test(code));
@@ -133,7 +138,7 @@ async function verify(browser, base, width, height, colorScheme) {
     }
     assert.equal(await el('response-body').locator('strong').count(), 0);
   }
-  await page.locator('summary').click();
+  await el('routing').locator('summary').click();
   await fits('result');
   if (width === 320) {
     now += 601000;
@@ -278,6 +283,19 @@ async function verifyEnhanced(browser, base, shotDir) {
     assert.equal(await el('returned-route').evaluate(element => element.classList.contains('is-animated')), true);
 
     await page.screenshot({path: path.join(shotDir, 'phone-live-direct.png'), fullPage: true});
+
+    // Completing a laptop call disables its hidden gateway selector. Returning
+    // to a hosted target must make it usable before another request is sent.
+    for (const hosted of ['1', '0']) {
+      await el('client-select').selectOption(hosted);
+      assert.equal(await el('service-field').isVisible(), true);
+      assert.equal(await el('service-select').isEnabled(), true);
+      await el('service-select').selectOption('orders');
+      assert.equal(await el('service-id-value').textContent(), gatewayServices.orders);
+      await el('client-select').selectOption('3');
+      assert.equal(await el('service-select').isDisabled(), true);
+      assert.equal(await el('service-select').inputValue(), 'status');
+    }
 
     let staleOnce = true;
     await page.route(base + '/api/live', async route => {

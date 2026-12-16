@@ -1,0 +1,9 @@
+# Copy this file to the path referenced by prometheus.yml and replace the
+# target list with the private metrics address of every relay to be monitored.
+# The loopback target is only a single-host example.
+- targets:
+    - 127.0.0.1:9464
+  # Only for a dedicated relay expected to own at least two exit nodes.
+  # Remove this label on shared or clustered deployments.
+  labels:
+    exit_pool: pair

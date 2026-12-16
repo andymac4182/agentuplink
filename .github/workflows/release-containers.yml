@@ -199,6 +199,7 @@ jobs:
           done
 
       - name: Build and publish tunnel-relay image
+        id: relay
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: container-context/relay
@@ -223,6 +224,7 @@ jobs:
           sbom: true
 
       - name: Build and publish tunnel-exit-node image
+        id: exit_node
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: container-context/exit-node
@@ -244,28 +246,98 @@ jobs:
           provenance: mode=max
           sbom: true
 
-      - name: Verify native images before publishing multi-platform tags
+      - name: Record the exact image digests returned by BuildKit
         env:
-          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
           ARCH_TAG: ${{ matrix.arch_tag }}
-          PLATFORM: ${{ matrix.platform }}
+          RELAY: ${{ steps.relay.outputs.digest }}
+          EXIT_NODE: ${{ steps.exit_node.outputs.digest }}
         run: |
           set -euo pipefail
+          [[ "$RELAY" =~ ^sha256:[a-f0-9]{64}$ && "$EXIT_NODE" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf '%s\n' "$RELAY" > "tunnel-relay-$ARCH_TAG.digest"
+          printf '%s\n' "$EXIT_NODE" > "tunnel-exit-node-$ARCH_TAG.digest"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: container-digests-${{ matrix.arch_tag }}
+          path: 'tunnel-*.digest'
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+
+  verify-http:
+    needs: [prepare, build]
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: container-digests-${{ matrix.arch }}
+          path: verified-inputs
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-container-inputs
+          path: expected
+      - uses: ./.github/actions/setup-openssl-35
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify native images, authenticated HTTP, exit failover and revocation
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+          REDIS: public.ecr.aws/docker/library/redis@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
+          FIXTURE: public.ecr.aws/docker/library/python@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
+        run: |
+          set -euo pipefail
+          args=()
           for component in relay exit-node; do
-            image="$IMAGE_ROOT/tunnel-$component:$RELEASE_TAG-$ARCH_TAG"
-            docker pull --platform "$PLATFORM" "$image"
-            bash deploy/docker/verify-image.sh --component "$component" --image "$image"
+            digest=$(cat "verified-inputs/tunnel-$component-$ARCH.digest")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            image="$IMAGE_ROOT/tunnel-$component@$digest"
+            docker pull --platform "linux/$ARCH" "$image"
+            bash deploy/docker/verify-image.sh --component "$component" --image "$image" \
+              --release-binary "expected/$TARGET/bin/tunnel-$component"
+            args+=("--${component%-node}-image" "$image")
           done
+          docker pull --platform "linux/$ARCH" "$REDIS"
+          docker pull --platform "linux/$ARCH" "$FIXTURE"
+          python3 -IB deploy/docker/verify-http-proxy.py "${args[@]}" \
+            --redis-image "$REDIS" --fixture-image "$FIXTURE"
 
   publish-manifests:
-    needs: [prepare, build]
-    if: ${{ needs.build.result == 'success' }}
+    needs: [prepare, verify-http]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: read
       packages: write
     steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: container-digests-*
+          merge-multiple: true
+          path: verified-inputs
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
@@ -280,12 +352,8 @@ jobs:
           set -euo pipefail
           image_root='${{ env.IMAGE_ROOT }}'
           for image in tunnel-relay tunnel-exit-node; do
-            amd_ref="$image_root/$image:$RELEASE_TAG-amd64"
-            arm_ref="$image_root/$image:$RELEASE_TAG-arm64"
-            amd_inspect=$(docker buildx imagetools inspect "$amd_ref")
-            arm_inspect=$(docker buildx imagetools inspect "$arm_ref")
-            amd_digest=$(printf '%s\n' "$amd_inspect" | sed -n 's/^Digest:[[:space:]]*//p' | sed -n '1p')
-            arm_digest=$(printf '%s\n' "$arm_inspect" | sed -n 's/^Digest:[[:space:]]*//p' | sed -n '1p')
+            amd_digest=$(cat "verified-inputs/$image-amd64.digest")
+            arm_digest=$(cat "verified-inputs/$image-arm64.digest")
             [[ "$amd_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             [[ "$arm_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             docker buildx imagetools create \

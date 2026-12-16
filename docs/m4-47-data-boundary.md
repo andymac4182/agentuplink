@@ -1,5 +1,57 @@
 # Legitimate response DATA at the relay budget boundary
 
+## Current regression
+
+The [current fixture](../crates/tunnel-relay/src/actor_data_budget_boundary_tests.rs)
+admits 33 HTTP streams through the configured relay actor. At the ordinary
+data ceiling, a response that fits its stream's credit can still exceed
+the session budget. The relay validates the frame, retains its sequence
+and fingerprint, acknowledges the bytes and terminates that one stream
+with an adapter failure. It does not increase the abandoned stream's
+receive credit. The cancellation uses reserved capacity. Acknowledgement
+does not establish an application outcome.
+
+The local run on 2026-12-17 passed all four cases with the current toolchain.
+The 32nd stream received the scoped RESET after its request FIN. The 33rd
+stream delivered its second chunk after an actual consumer read made room.
+The test checked STREAM_FORGET and zero remaining charges. Malformed and
+over-credit input still terminated the session. A separate rotation test
+failed before this correction and passed afterwards. It checks a dispatched
+operation with unknown execution, a parked operation that was never sent,
+the unchanged freeze fence and one RESET on the replacement socket.
+
+During retained recovery, a replacement may receive a frame before the
+relay activates it. The relay defers the stream decision until activation.
+It keeps enough information to check sequence and credit, counts each
+pending frame against a bounded slot limit and charges only payload it
+still retains. The earlier implementation incorrectly returned
+`ReorderBufferFull` for a discarded payload. Losing the candidate releases
+both classified and unclassified holds. The previous carrier and immutable
+drain fences remain authoritative until activation.
+
+The consumer tests exercise two observable outcomes. An interrupted HTTP
+call after dispatch reports unknown execution in both HTTP profiles.
+An admitted echo or filesystem WebSocket reports resource exhaustion
+with close code 1013. The relay records the cause before cancellation,
+including for an echo forwarded through a peer. These results do not
+authorize retrying an operation with an unknown outcome.
+
+Run from the checkout with the pinned toolchain.
+
+```sh
+cargo test --locked -p tunnel-relay --lib m4_47_ -- --test-threads=1
+cargo test --locked -p tunnel-relay --lib recovery_candidate_retry_releases
+cargo test --locked -p tunnel-relay --lib m4c47_
+cargo test --locked -p tunnel-http-bridge --test streaming m4_47_
+cargo test --locked -p tunnel-protocol --lib
+```
+
+These focused tests cover actor state, codecs, adapter mappings and the
+in-memory catalog. See [M4-47](tasks.md) for the separate real-socket
+and hosted checks. The original investigation below is kept for comparison.
+
+## Historical reproduction at the original revision
+
 This tests-only M4-47 slice starts from exact
 `107d94a2e331f850bcc70a2b9406bc79ccfa1cbf`. The existing contract chooses a
 per-stream overload for DATA within advertised credit; malformed or over-credit

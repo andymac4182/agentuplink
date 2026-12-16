@@ -42,9 +42,9 @@ packages/client (node)                 tunnel-relay serve              tunnel-ex
 
 - Rust 1.100.1 from `rust-toolchain.toml` (for `cargo build`), or prebuilt
   `tunnel-relay` and `tunnel-exit-node` in one directory.
-- Node 24.21.0 (`packages/client/.node-version`) and npm. The script runs `npm ci`
+- Node 24.22.3 (`packages/client/.node-version`) and npm. The script runs `npm ci`
   in `packages/client` once if `just-bash` or `@mastra/core` is missing.
-- The M4 filesystem demo stays on Node 24.21.0 for repeatability. Node 26.15.0
+- The M4 filesystem demo stays on Node 24.22.3 for repeatability. Node 26.15.0
   is the newer `@agentuplink/sdk` profile and is not needed here.
 - `openssl`, `python3`, `curl`.
 - A Redis. The relay refuses a plaintext Redis, so the script offers three
@@ -244,7 +244,7 @@ exit=1
 
 | Symptom | Cause and fix |
 | --- | --- |
-| `FAILED prerequisite: 'node' is not on PATH` | Install Node 24.21.0 (`packages/client/.node-version`). |
+| `FAILED prerequisite: 'node' is not on PATH` | Install Node 24.22.3 (`packages/client/.node-version`). |
 | `npm ci` fails | The client's dev dependencies are exact-pinned in `packages/client/package-lock.json` and need the npm registry once. Run `cd packages/client && npm ci` by hand to see the error. |
 | `FAILED Redis did not start`, or the run stalls at `== Redis (TLS only)` | Docker is not running, is overloaded, or the image is missing (`docker pull redis:8.4.0-alpine`). Run without Docker: `DEMO_PLAINTEXT_REDIS=127.0.0.1:6379 scripts/fs-demo.sh` against any local Redis. |
 | `FAILED revoke-grant exited ...` | The script prints its output; the relay config or the namespace is wrong, which the earlier provisioning steps would normally have caught. |

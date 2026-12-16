@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Approve only a code you can see on your own phone, from the issuer Mac."""
+"""Approve a browser you recognize for the hosted HTTP demo."""
 import argparse
 import http.client
 import json
@@ -14,7 +14,7 @@ def approve(domain, code, bundle):
     if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", domain):
         raise ValueError("expected the demo hostname")
     if not re.fullmatch(r"[0-9]{4}-?[0-9]{4}", code):
-        raise ValueError("enter the eight digits on your phone")
+        raise ValueError("enter the eight digits from the demo page")
     code = code.replace("-", "")
     result = subprocess.run(
         [sys.executable, "-B", "-P", str(Path(__file__).with_name("prepare.py")),
@@ -46,11 +46,12 @@ if __name__ == "__main__":
     parser.add_argument("--domain", required=True, help="your trusted HTTPS tester hostname")
     parser.add_argument("--bundle", type=Path, required=True, help="the issuer's client bundle")
     args = parser.parse_args()
-    print("Approving a phone on https://" + args.domain + " for up to ten minutes.")
-    print("Only approve a code you are looking at on your own device.")
+    print("Approving one browser on https://" + args.domain + " for up to ten minutes.")
+    print("Use your own browser or confirm the guest's identity in a private conversation.")
+    print("Approve only an expected request. Never share the enrollment password.")
     try:
-        approve(args.domain, input("Eight digits on your phone > ").strip(), args.bundle)
+        approve(args.domain, input("Eight digits from the demo page > ").strip(), args.bundle)
     except (ValueError, EOFError, OSError, subprocess.SubprocessError, http.client.HTTPException) as error:
         message = str(error) if type(error) is ValueError else "check the HTTPS connection and issuer bundle"
-        sys.exit("Cannot approve this phone. " + message)
-    print("Approved. Return to your phone to run the test.")
+        sys.exit("Cannot approve this browser. " + message)
+    print("Approved. In that browser, run the group request twice and compare the replies.")

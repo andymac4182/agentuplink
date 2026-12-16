@@ -338,7 +338,7 @@ jobs:
     timeout-minutes: 40
     services:
       redis:
-        image: redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
+        image: public.ecr.aws/docker/library/redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
         ports:
           - 6379:6379
         options: >-
@@ -447,7 +447,7 @@ jobs:
     timeout-minutes: 45
     services:
       redis:
-        image: redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
+        image: public.ecr.aws/docker/library/redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
         ports:
           - 6379:6379
         options: >-
@@ -477,7 +477,7 @@ jobs:
     timeout-minutes: 45
     services:
       redis:
-        image: redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
+        image: public.ecr.aws/docker/library/redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
         ports:
           - 6379:6379
         options: >-
@@ -519,7 +519,7 @@ jobs:
     timeout-minutes: 60
     services:
       redis:
-        image: redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
+        image: public.ecr.aws/docker/library/redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
         ports:
           - 6379:6379
         options: >-
@@ -558,7 +558,7 @@ jobs:
     timeout-minutes: 60
     services:
       redis:
-        image: redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
+        image: public.ecr.aws/docker/library/redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
         ports:
           - 6379:6379
         options: >-
@@ -626,7 +626,7 @@ jobs:
     timeout-minutes: 60
     services:
       redis:
-        image: redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
+        image: public.ecr.aws/docker/library/redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
         ports:
           - 6379:6379
         options: >-
@@ -730,7 +730,7 @@ jobs:
     timeout-minutes: 60
     services:
       redis:
-        image: redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
+        image: public.ecr.aws/docker/library/redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
         ports:
           - 6379:6379
         options: >-
@@ -850,7 +850,7 @@ jobs:
   # `client-napi`.  Linux only: macOS runners have no Docker.
   #
   # The harness starts Envoy with a 60 s bound on `docker run`, so the image
-  # is pulled first, by the same tag the harness names (`ENVOY_IMAGE`).
+  # is pulled first, by the same digest as both Envoy acceptance gates.
   #
   # **No artifacts, on purpose (M7-C112).**  The fixture's keys and tokens are
   # generated per run, and a public repository must still not publish them.
@@ -862,7 +862,7 @@ jobs:
     timeout-minutes: 45
     services:
       redis:
-        image: redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
+        image: public.ecr.aws/docker/library/redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
         ports:
           - 6379:6379
         options: >-
@@ -887,8 +887,10 @@ jobs:
           node-version: "24"
       - name: Pull the Envoy image the harness runs
         run: |
-          docker pull envoyproxy/envoy:v1.33.0
-          docker image inspect envoyproxy/envoy:v1.33.0 --format '{{json .RepoDigests}}'
+          image=$(cat examples/envoy/envoy-image.txt)
+          [[ $image =~ ^envoyproxy/envoy@sha256:[a-f0-9]{64}$ ]]
+          docker pull "$image"
+          docker image inspect "$image" --format '{{json .RepoDigests}}'
       - name: Build the relay, the authority and both addons
         run: cargo +1.100.1 build --locked -p tunnel-relay -p tunnel-authority -p relay-napi -p client-napi -p tunnel-mcp-fixture -p tunnel-deadman
       - name: Run the embedded deployment gate

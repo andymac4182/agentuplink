@@ -1,0 +1,92 @@
+# Run with promtool test rules deploy/monitoring/test-alerts.yml.
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - name: Normal data-socket replacement permits a temporary third socket
+    interval: 1m
+    input_series:
+      - series: 'up{job="agent-uplink-relay",instance="relay",exit_pool="pair"}'
+        values: '1x12'
+      - series: 'tunnel_relay_ready{job="agent-uplink-relay",instance="relay"}'
+        values: '1x12'
+      - series: 'tunnel_relay_device_sessions{job="agent-uplink-relay",instance="relay"}'
+        values: '2x12'
+      - series: 'tunnel_relay_device_sockets{job="agent-uplink-relay",instance="relay"}'
+        values: '4 4 5 4 4 4 4 5 4 4 4 4 5'
+      - series: 'tunnel_relay_sessions_by_rotation_phase{job="agent-uplink-relay",instance="relay",phase="draining"}'
+        values: '0 0 1 0 0 0 0 1 0 0 0 0 1'
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 12m
+        exp_samples: []
+
+  - name: One complete exit disappears and returns while the relay remains ready
+    interval: 1m
+    input_series:
+      - series: 'up{job="agent-uplink-relay",instance="relay",exit_pool="pair"}'
+        values: '1x8'
+      - series: 'up{job="agent-uplink-relay",instance="other"}'
+        values: '1x8'
+      - series: 'tunnel_relay_device_sessions{job="agent-uplink-relay",instance="relay"}'
+        values: '2 1 1 1 0 2 2 2 2'
+      - series: 'tunnel_relay_device_sockets{job="agent-uplink-relay",instance="relay"}'
+        values: '4 2 2 2 0 4 4 4 4'
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 2m
+        exp_samples: []
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 3m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentUplinkExitPoolBelowTwo",alertstate="firing",exit_pool="pair",instance="relay",job="agent-uplink-relay",severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 6m
+        exp_samples: []
+
+  - name: A missing socket, failed authority, stuck rotation and high queue are distinct
+    interval: 1m
+    input_series:
+      - series: 'up{job="agent-uplink-relay",instance="relay"}'
+        values: '1x12'
+      - series: 'tunnel_relay_ready{job="agent-uplink-relay",instance="relay"}'
+        values: '0x12'
+      - series: 'tunnel_relay_authority_ready{job="agent-uplink-relay",instance="relay"}'
+        values: '0x12'
+      - series: 'tunnel_relay_actor_queue_depth{job="agent-uplink-relay",instance="relay"}'
+        values: '80x12'
+      - series: 'tunnel_relay_actor_queue_capacity{job="agent-uplink-relay",instance="relay"}'
+        values: '100x12'
+      - series: 'tunnel_relay_device_sessions{job="agent-uplink-relay",instance="relay"}'
+        values: '2x12'
+      - series: 'tunnel_relay_device_sockets{job="agent-uplink-relay",instance="relay"}'
+        values: '3x12'
+      - series: 'tunnel_relay_sessions_by_rotation_phase{job="agent-uplink-relay",instance="relay",phase="recovering"}'
+        values: '1x12'
+    promql_expr_test:
+      - expr: sum by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 10m
+        exp_samples:
+          - labels: '{alertname="AgentUplinkActorQueueNearCapacity"}'
+            value: 1
+          - labels: '{alertname="AgentUplinkRelayNotReady"}'
+            value: 1
+          - labels: '{alertname="AgentUplinkAuthorityNotReady"}'
+            value: 1
+          - labels: '{alertname="AgentUplinkDeviceSocketPairDegraded"}'
+            value: 1
+          - labels: '{alertname="AgentUplinkRotationStalled"}'
+            value: 1
+
+  - name: Scrape failure suppresses a misleading exit-pool alarm
+    interval: 1m
+    input_series:
+      - series: 'up{job="agent-uplink-relay",instance="relay",exit_pool="pair"}'
+        values: '0x5'
+    promql_expr_test:
+      - expr: sum by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 5m
+        exp_samples:
+          - labels: '{alertname="AgentUplinkRelayScrapeDown"}'
+            value: 1

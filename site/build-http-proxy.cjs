@@ -194,18 +194,20 @@ function render() {
     <nav class="hp-progress" aria-label="Walkthrough steps" hidden>${steps.map((s, i) => `<button type="button" aria-controls="step-${i+1}" aria-label="Step ${i+1}. ${s.title}"><b>${i+1}</b><span>${s.label}</span></button>`).join('')}</nav>
     <ol class="hp-steps">${steps.map(step).join('')}</ol>
   </section>
-  <h2 id="phone">Try it from a phone</h2>
+  <h2 id="phone">Try the live AWS demo</h2>
   <div class="hp-phone">
     <img src="/phone-qr.png" width="156" height="156" alt="QR code for https://demo.agentuplink.dev/">
     <div>
-      <p><a href="https://demo.agentuplink.dev/">Open the live tester ↗</a> or scan the code. The QR opens the page. The operator approves each calling client separately.</p>
+      <p><a href="https://demo.agentuplink.dev/">Open the live tester ↗</a> on your phone or laptop. You can also scan this QR code. It contains only the public web address. You need a few minutes with the person who invited you. No installation or admin password is required.</p>
       <ol>
-        <li>Tap <strong>Try the hosted exit nodes</strong>. Keep the eight digits on screen.</li>
-        <li>On the prepared Mac, run <code>agentuplink-approve</code> in Terminal or double-click <strong>Approve phone.command</strong> in Finder. Enter the digits on the Mac within three minutes.</li>
+        <li>Tap <strong>Try the hosted exit nodes</strong>. Share the eight digits privately with your host. Keep the page open while they approve your browser.</li>
+        <li>Your host has three minutes to enter the code. If it expires, start again. While you wait, <a href="/docs/architecture" target="_blank" rel="noopener noreferrer">trace a sample request</a> in a separate tab.</li>
         <li>Leave <strong>Hosted group</strong> selected. Tap <strong>Run request</strong> twice and compare <strong>Previous reply</strong> with <strong>Latest reply</strong>.</li>
       </ol>
       <p>Two exit nodes share one AWS machine. The local HTTP services behind <strong>Hosted A</strong> and <strong>Hosted B</strong> reply as <code>aws-demo</code> and <code>aws-demo-replica</code>. Choose <strong>Laptop direct</strong> to reach <code>local-demo</code> on the prepared Mac. The enrolled process is <code>tunnel-exit-node</code>; if it’s offline, run <code>agentuplink-start</code> there.</p>
+      <p>When other visitors use the group between calls, you may see the same node twice. Pick each hosted node directly to check both. If the optional gateway is available, choose <strong>Orders via Envoy</strong> and then <strong>Reports via Envoy</strong> to see how a workload token reaches a different service.</p>
       <p>Tap <strong>Sign out</strong> when you finish. The session lasts up to ten minutes.</p>
+      <details><summary>Hosting the demo</summary><p>On the prepared Mac, run <code>agentuplink-check</code> to test the hosted group and both exit nodes. Then <a href="/agent-uplink-demo.pdf">share the one-page guest guide (PDF)</a>.</p><p>When your guest sends their code privately, confirm who sent it. Run <code>agentuplink-approve</code> in Terminal or double-click <strong>Approve phone.command</strong> in Finder and enter the code. Keep the enrollment password on the admin device.</p></details>
       <p>Have an invitation? <a href="https://demo.agentuplink.dev/enroll">Connect your computer ↗</a> to test a new exit node on its own or in a group. For your own deployment, <a href="/docs/configure">configure an exit node</a>.</p>
     </div>
   </div>

@@ -35,6 +35,7 @@ use tunnel_protocol::rotation_control::{
     DataAttachmentPurpose, DrainProof, DrainProofRef, DrainSet, FenceSnapshot, RecoverySide,
     ResumeDirectionState, ResumeStage, RotationAttemptIdentity, StreamFence, StreamRoster,
 };
+use tunnel_protocol::sequence::HeldFrame;
 use tunnel_protocol::{
     AuthorizationChallenge, ControlMessage, Direction, Frame, FrameKind, Hello, OwnerFence,
     OwnerFenced, ReceiveDisposition, RecoveryClosed, RecoveryPlan, StreamSnapshot, StreamState,
@@ -1205,8 +1206,8 @@ impl Drop for OwnerClaimCleanup {
 /// cleanup worker does: a token is released only while it is still the
 /// current owner, and a claim request only after a lookup finds that exact
 /// identity.  Never releases a claim another owner now holds.
-async fn release_cleanup_item(catalog: &SharedCatalog, item: &OwnerCleanupItem) {
-    let _settled = try_release_cleanup_item(catalog, item).await;
+async fn release_cleanup_item(catalog: &SharedCatalog, item: &OwnerCleanupItem) -> bool {
+    try_release_cleanup_item(catalog, item).await
 }
 
 /// [`release_cleanup_item`], reporting whether the catalog **settled** the
@@ -1259,6 +1260,10 @@ struct OwnerReleaseRetry {
     items: VecDeque<(tokio::time::Instant, OwnerCleanupItem)>,
     cap: usize,
     next_attempt: tokio::time::Instant,
+    /// A release that could not be retained for another attempt, or that
+    /// reached its lease deadline without settling, leaves no clean-release
+    /// evidence for relay shutdown.
+    failed: bool,
 }
 
 impl OwnerReleaseRetry {
@@ -1267,6 +1272,7 @@ impl OwnerReleaseRetry {
             items: VecDeque::new(),
             cap: cap.max(CLEANUP_QUEUE_CAPACITY),
             next_attempt: tokio::time::Instant::now(),
+            failed: false,
         }
     }
 
@@ -1276,6 +1282,10 @@ impl OwnerReleaseRetry {
 
     fn has_room(&self) -> bool {
         self.items.len() < self.cap
+    }
+
+    fn failed(&self) -> bool {
+        self.failed
     }
 
     /// Keep an item whose release was not settled at `now`.  `false` when
@@ -1303,6 +1313,7 @@ impl OwnerReleaseRetry {
         if !try_release_cleanup_item(catalog, &item).await
             && !self.keep(item, tokio::time::Instant::now())
         {
+            self.failed = true;
             tracing::warn!(
                 kept = self.items.len(),
                 "owner cleanup retry list is full; lease expiry remains the fencing fallback"
@@ -1318,6 +1329,7 @@ impl OwnerReleaseRetry {
         while let Some((deadline, item)) = self.items.pop_front() {
             if tokio::time::Instant::now() >= deadline {
                 lapsed = lapsed.saturating_add(1);
+                self.failed = true;
                 continue;
             }
             if try_release_cleanup_item(catalog, &item).await {
@@ -1551,39 +1563,63 @@ impl ClaimHandoff {
     }
 }
 
+/// The outcome of one bounded owner-cleanup drain.  A release that receives a
+/// catalog error or times out at its own operation deadline is `failed`, not a
+/// clean release; an item that cannot start or finish before the shared drain
+/// deadline is `abandoned`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ReleaseCounts {
+    settled: usize,
+    failed: usize,
+    abandoned: usize,
+}
+
+impl ReleaseCounts {
+    fn unsettled(self) -> bool {
+        self.failed > 0 || self.abandoned > 0
+    }
+
+    fn unsettled_count(self) -> usize {
+        self.failed.saturating_add(self.abandoned)
+    }
+}
+
 /// Release every armed guard still parked, one at a time, against `release`,
-/// within one overall `deadline`.  Returns `(released, abandoned)`: whatever
-/// was in flight or still parked when the deadline passed is abandoned to
-/// lease expiry, taken out of the registry, and counted.
+/// within one overall `deadline`.  Whatever was in flight or still parked
+/// when the deadline passed is abandoned to lease expiry, taken out of the
+/// registry, and counted.
 async fn release_parked_until<F, Fut>(
     handoffs: &mut ClaimHandoffs,
     deadline: tokio::time::Instant,
     mut release: F,
-) -> (usize, usize)
+) -> ReleaseCounts
 where
     F: FnMut(OwnerCleanupItem) -> Fut,
-    Fut: Future<Output = ()>,
+    Fut: Future<Output = bool>,
 {
-    let mut released = 0_usize;
+    let mut counts = ReleaseCounts::default();
     let mut in_flight = false;
     let finished = tokio::time::timeout_at(deadline, async {
         while let Some(item) = handoffs.take_next_after_end() {
             in_flight = true;
-            release(item).await;
+            if release(item).await {
+                counts.settled = counts.settled.saturating_add(1);
+            } else {
+                counts.failed = counts.failed.saturating_add(1);
+            }
             in_flight = false;
-            released = released.saturating_add(1);
         }
     })
     .await
     .is_ok();
     if finished {
-        return (released, 0);
+        return counts;
     }
-    let mut abandoned = usize::from(in_flight);
+    counts.abandoned = usize::from(in_flight);
     while handoffs.take_next_after_end().is_some() {
-        abandoned = abandoned.saturating_add(1);
+        counts.abandoned = counts.abandoned.saturating_add(1);
     }
-    (released, abandoned)
+    counts
 }
 
 /// Owner cleanup items (session owner tokens and dropped claim guards) the
@@ -1654,7 +1690,8 @@ enum BacklogKeep {
 struct OwnerCleanupCounters {
     /// `close_all`: kept owners whose release ran to completion.
     shutdown_attempted: AtomicUsize,
-    /// `close_all`: kept owners abandoned to lease expiry at the deadline.
+    /// `close_all`: kept owners whose release failed or was abandoned to
+    /// lease expiry at the deadline.
     shutdown_abandoned: AtomicUsize,
     /// The supervisor's release: kept owners and parked claims together.
     stranded_released: AtomicUsize,
@@ -1878,12 +1915,11 @@ impl Drop for ActorCleanupBequest {
 /// `OWNER_RELEASE_CONCURRENCY` at a time, fenced exactly as the cleanup
 /// worker releases them (a token only while it is still the current owner, a
 /// claim only after a lookup finds that exact identity), within one overall
-/// `deadline`.  Returns `(attempted, abandoned)`: `attempted` counts the
-/// releases that ran to completion, which includes a release that failed or
-/// timed out and left its token to lease expiry; the items in flight and any
-/// still kept when the deadline passed are taken out of the backlog, left to
-/// lease expiry and counted as abandoned (task rows M6-C185 and M6-C187).  A
-/// deadline already passed abandons the whole backlog without starting one.
+/// `deadline`.  A catalog error or per-operation timeout is counted as a
+/// failed release; items in flight and any still kept when the deadline passed
+/// are taken out of the backlog, left to lease expiry and counted as abandoned
+/// (task rows M6-C185 and M6-C187).  A deadline already passed abandons the
+/// whole backlog without starting one.
 /// With `seal`, the drain that finds the backlog empty also seals it (the
 /// supervisor's final drain, task row M6-C189).
 async fn release_backlog_until(
@@ -1891,7 +1927,7 @@ async fn release_backlog_until(
     backlog: &mut OwnerBacklogDrain,
     deadline: tokio::time::Instant,
     seal: bool,
-) -> (usize, usize) {
+) -> ReleaseCounts {
     use futures_util::StreamExt as _;
     let mut pop = || {
         if seal {
@@ -1908,10 +1944,13 @@ async fn release_backlog_until(
         if seal {
             abandoned = abandoned.saturating_add(abandon_after_seal(backlog).await);
         }
-        return (0, abandoned);
+        return ReleaseCounts {
+            abandoned,
+            ..ReleaseCounts::default()
+        };
     }
     let started = AtomicUsize::new(0);
-    let mut attempted = 0_usize;
+    let mut counts = ReleaseCounts::default();
     let finished = tokio::time::timeout_at(deadline, async {
         let items = std::iter::from_fn(|| {
             let item = pop()?;
@@ -1921,16 +1960,22 @@ async fn release_backlog_until(
         let mut releases = futures_util::stream::iter(items)
             .map(|item| async move { release_cleanup_item(catalog, &item).await })
             .buffer_unordered(OWNER_RELEASE_CONCURRENCY);
-        while releases.next().await.is_some() {
-            attempted = attempted.saturating_add(1);
+        while let Some(settled) = releases.next().await {
+            if settled {
+                counts.settled = counts.settled.saturating_add(1);
+            } else {
+                counts.failed = counts.failed.saturating_add(1);
+            }
         }
     })
     .await
     .is_ok();
-    let mut abandoned = started.load(Ordering::Relaxed).saturating_sub(attempted);
+    counts.abandoned = started
+        .load(Ordering::Relaxed)
+        .saturating_sub(counts.settled.saturating_add(counts.failed));
     if !finished {
         while pop().is_some() {
-            abandoned = abandoned.saturating_add(1);
+            counts.abandoned = counts.abandoned.saturating_add(1);
         }
     }
     if seal {
@@ -1938,18 +1983,21 @@ async fn release_backlog_until(
         // way then is delivered after it.  Take those too, so that nothing
         // kept is ever left behind the seal (task row M6-C189).
         while let Some(item) = backlog.next_after_seal().await {
-            let released = tokio::time::Instant::now() < deadline
-                && tokio::time::timeout_at(deadline, release_cleanup_item(catalog, &item))
+            let outcome = if tokio::time::Instant::now() < deadline {
+                tokio::time::timeout_at(deadline, release_cleanup_item(catalog, &item))
                     .await
-                    .is_ok();
-            if released {
-                attempted = attempted.saturating_add(1);
+                    .ok()
             } else {
-                abandoned = abandoned.saturating_add(1);
+                None
+            };
+            match outcome {
+                Some(true) => counts.settled = counts.settled.saturating_add(1),
+                Some(false) => counts.failed = counts.failed.saturating_add(1),
+                None => counts.abandoned = counts.abandoned.saturating_add(1),
             }
         }
     }
-    (attempted, abandoned)
+    counts
 }
 
 /// Count, without releasing, the items delivered after a seal.
@@ -2026,17 +2074,17 @@ impl StrandedClaimRelease {
             return (0, 0);
         };
         let deadline = tokio::time::Instant::now() + CLEANUP_SHUTDOWN_TIMEOUT;
-        let (owners_released, owners_abandoned) =
-            release_backlog_until(catalog, &mut state.backlog, deadline, true).await;
-        log_stranded_owner_release(owners_released, owners_abandoned);
-        let (released, abandoned) =
-            release_parked_until(&mut state.claims, deadline, |item| async move {
-                release_cleanup_item(catalog, &item).await
-            })
-            .await;
-        log_stranded_release(released, abandoned);
-        let released = released.saturating_add(owners_released);
-        let abandoned = abandoned.saturating_add(owners_abandoned);
+        let owners = release_backlog_until(catalog, &mut state.backlog, deadline, true).await;
+        log_stranded_owner_release(owners.settled, owners.unsettled_count());
+        let claims = release_parked_until(&mut state.claims, deadline, |item| async move {
+            release_cleanup_item(catalog, &item).await
+        })
+        .await;
+        log_stranded_release(claims.settled, claims.unsettled_count());
+        let released = claims.settled.saturating_add(owners.settled);
+        let abandoned = claims
+            .unsettled_count()
+            .saturating_add(owners.unsettled_count());
         self.counters
             .stranded_released
             .fetch_add(released, Ordering::AcqRel);
@@ -2158,7 +2206,7 @@ impl Drop for StrandedClaimRelease {
 /// until lease expiry.
 struct CleanupWorker {
     dispatcher: Option<CleanupDispatcher>,
-    task: Option<AbortOnDropJoinHandle<()>>,
+    task: Option<AbortOnDropJoinHandle<bool>>,
 }
 
 impl CleanupWorker {
@@ -2219,12 +2267,16 @@ impl CleanupWorker {
             // stops at its first failure; the rest is left to lease expiry.
             if !retry.is_empty() {
                 retry.attempt(&worker_catalog).await;
-                if !retry.is_empty() {
-                    tracing::warn!(
-                        kept = retry.items.len(),
-                        "owner cleanup still waiting on the catalog at relay shutdown; lease expiry remains the fencing fallback"
-                    );
-                }
+            }
+            if !retry.is_empty() || retry.failed() {
+                tracing::warn!(
+                    kept = retry.items.len(),
+                    failed = retry.failed(),
+                    "owner cleanup did not settle every release before relay shutdown; lease expiry remains the fencing fallback"
+                );
+                false
+            } else {
+                true
             }
         });
         Self {
@@ -2273,7 +2325,14 @@ impl CleanupWorker {
         self.dispatcher.take();
         if let Some(task) = self.task.take() {
             match tokio::time::timeout_at(deadline, task.join()).await {
-                Ok(Ok(())) => {}
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    tracing::warn!(
+                        pending,
+                        "owner cleanup worker left an owner release unsettled during relay shutdown; lease expiry remains the fencing fallback"
+                    );
+                    return false;
+                }
                 Ok(Err(error)) => {
                     tracing::warn!(
                         pending,
@@ -3804,10 +3863,48 @@ struct M2Stream {
     open_refusal: StreamOpenRefusal,
 }
 
-/// The consumer-facing code of a connector refusal of a stream's OPEN
-/// (task row M6-C210): set once by the actor, read by the consumer adapter
-/// after the stream's `closed` token fires.  Payload-free.
-pub(crate) type StreamOpenRefusal = Arc<std::sync::OnceLock<&'static str>>;
+/// The two bounded, immutable results an adapter may need after its stream's
+/// cancellation token fires.  They are kept together so every existing owner
+/// and peer registration carries the terminal-cause latch without adding a
+/// second stream-table field.  The latches are intentionally independent:
+/// `open` is a pre-admission refusal, while `terminal` is an admitted stream's
+/// actor-side terminal cause.  A caller must not infer one from the other.
+#[derive(Default)]
+pub(crate) struct StreamOpenRefusalState {
+    open: std::sync::OnceLock<&'static str>,
+    terminal: std::sync::OnceLock<StreamTerminalCause>,
+}
+
+impl StreamOpenRefusalState {
+    /// The consumer-facing code of a connector refusal of this stream's OPEN
+    /// (task row M6-C210).  This retains the `OnceLock::get` shape used by
+    /// existing adapter code.
+    pub(crate) fn get(&self) -> Option<&&'static str> {
+        self.open.get()
+    }
+
+    pub(crate) fn set(&self, code: &'static str) -> Result<(), &'static str> {
+        self.open.set(code)
+    }
+
+    /// Publish an admitted stream's first typed terminal cause.  It is set
+    /// before `closed` is cancelled, so an adapter woken by that token can
+    /// map the actor's close without guessing from a reset or a peer EOF.
+    pub(crate) fn set_terminal(
+        &self,
+        cause: StreamTerminalCause,
+    ) -> Result<(), StreamTerminalCause> {
+        self.terminal.set(cause)
+    }
+
+    pub(crate) fn terminal(&self) -> Option<StreamTerminalCause> {
+        self.terminal.get().copied()
+    }
+}
+
+/// The consumer-facing code of a connector refusal of a stream's OPEN and the
+/// shared adapter terminal-cause latch (task rows M6-C210 and M4-47).
+pub(crate) type StreamOpenRefusal = Arc<StreamOpenRefusalState>;
 
 /// The consumer code for a unary challenge whose read found no owner claim:
 /// this relay lost the device's ownership (task row M6-C214).  It is the
@@ -4149,14 +4246,17 @@ struct RecoveryRuntime {
     remote_snapshots: [HashMap<u64, ResumeDirectionState>; 2],
     ready_remote_snapshots: [HashMap<u64, ResumeDirectionState>; 2],
     local_plans: HashMap<u64, RecoveryPlan>,
-    deferred_frames: VecDeque<(CarrierKey, Frame, usize)>,
+    /// Post-snapshot traffic held until activation. Both queues share
+    /// one frame limit. When the DATA budget is full only bounded identity
+    /// and credit metadata survive to be classified against the fence.
+    deferred_frames: VecDeque<(CarrierKey, HeldFrame, usize)>,
     deferred_bytes: usize,
     /// Candidate DATA/FIN/RESET that arrived before the connector's
     /// connector-to-relay `RESUMED` snapshot, and so could not yet be told
     /// apart as in-range replay or a premature new write (task row M4-48).
     /// Held, charged and bounded with `deferred_frames`, and classified the
     /// moment that snapshot arrives.
-    unclassified_frames: VecDeque<(CarrierKey, Frame, usize)>,
+    unclassified_frames: VecDeque<(CarrierKey, HeldFrame, usize)>,
 }
 
 struct DeviceSession {
@@ -4589,6 +4689,14 @@ impl ConsumerStreamRegistration {
     /// the registration itself to its carriers.
     pub(crate) fn open_refusal_handle(&self) -> StreamOpenRefusal {
         Arc::clone(&self.open_refusal)
+    }
+
+    /// The admitted stream's actor-side terminal cause, if one was proved.
+    /// This is separate from [`Self::open_refusal`]: a queue exhaustion after
+    /// valid DATA is not a pre-admission refusal and never becomes
+    /// `not_dispatched`.
+    pub(crate) fn terminal_reason(&self) -> Option<StreamTerminalCause> {
+        self.open_refusal.terminal()
     }
 }
 
@@ -6003,9 +6111,9 @@ struct RelayActor {
     background_failure: Arc<AtomicBool>,
     /// Published to every [`RelayHandle`] at the end of `close_all`: no
     /// owner or claim release was abandoned, refused or left unjoined, so
-    /// this relay may announce its departure (task row E1-33).  A release
-    /// that ran and was refused by the authority is not visible here; see
-    /// `RunningRelay::shutdown`.
+    /// this relay may announce its departure (task row E1-33).  An owner
+    /// cleanup worker that leaves an error or timeout unsettled marks the
+    /// shutdown as failed before this flag can be set.
     owner_release_complete: Arc<AtomicBool>,
     /// Changed only by [`RelayActor::lifecycle_event`].
     lifecycle: ActorLifecycle,
@@ -9420,7 +9528,24 @@ impl RelayActor {
         let Ok(encoded) = frame.encode() else {
             return false;
         };
-        if queue_data(&data_tx, &queue_budget, encoded).is_err() {
+        // A budget refusal must still be able to cancel its own stream.
+        // Charge the RESET's replay bytes until acknowledged and the
+        // encoded writer item only until it leaves the carrier queue.
+        if stream
+            .sequence
+            .direction(Direction::ConnectorToRelay)
+            .discarding_data()
+            && matches!(terminal, Terminal::Reset(_))
+        {
+            let retained = frame.payload.len();
+            if !reserve_m2_inbound_bytes(&queue_budget, stream, FrameKind::Reset, retained) {
+                return false;
+            }
+            if queue_flow_control(&data_tx, &queue_budget, encoded).is_err() {
+                release_m2_bytes(&queue_budget, stream, retained);
+                return false;
+            }
+        } else if queue_data(&data_tx, &queue_budget, encoded).is_err() {
             return false;
         }
         stream.sequence = candidate_sequence;
@@ -10281,7 +10406,17 @@ impl RelayActor {
                 // An HTTP stream closes with FIN only when both directions
                 // already finished; anything else is a cancellation, so
                 // truncation can never look like a completed exchange.
-                if let Some(http) = stream.http.as_mut()
+                if stream
+                    .sequence
+                    .direction(Direction::ConnectorToRelay)
+                    .discarding_data()
+                {
+                    let reason = tunnel_protocol::reset_reason::ADAPTER_FAILURE;
+                    close_terminal = Terminal::Reset(reason);
+                    if let Some(http) = stream.http.as_mut() {
+                        http.mark_local_reset(reason);
+                    }
+                } else if let Some(http) = stream.http.as_mut()
                     && !http.completed()
                 {
                     close_terminal = Terminal::Reset(tunnel_protocol::reset_reason::CANCELLED);
@@ -10356,7 +10491,12 @@ impl RelayActor {
             if let Some(stream) = self
                 .session_mut(key)
                 .and_then(|session| session.streams.get_mut(&stream_id))
-                && (stream.http.is_some() || !queue_exhausted && carrier_lost)
+                && (stream.http.is_some()
+                    || stream
+                        .sequence
+                        .direction(Direction::ConnectorToRelay)
+                        .discarding_data()
+                    || !queue_exhausted && carrier_lost)
             {
                 stream.pending_terminal = Some(close_terminal);
             }
@@ -10425,13 +10565,21 @@ impl RelayActor {
                 } else {
                     None
                 };
+                let terminal_cause = cause.or(close_site_cause);
+                if transitioned && let Some(terminal_cause) = terminal_cause {
+                    // Publish before `release_echo_stream_state` cancels the
+                    // adapter.  The open-refusal and admitted-terminal
+                    // latches are independent, so a valid DATA overload can
+                    // never be relabelled as a pre-admission refusal.
+                    let _ = stream.open_refusal.set_terminal(terminal_cause);
+                }
                 stream.clean_close.apply(
                     CleanCloseFacts {
                         relay_fin_published: fin_queued && matches!(close_terminal, Terminal::Fin),
                         record_stream: stream.http.is_none(),
                         confirmed_once: stream.authorized_until.is_some(),
                         authorization_failed: stream.authorization_failure_code.is_some(),
-                        cause: cause.or(close_site_cause),
+                        cause: terminal_cause,
                         peer_admission,
                     }
                     .event(),
@@ -10461,13 +10609,14 @@ impl RelayActor {
         } else {
             None
         };
+        let terminal_cause = cause.or(close_site_cause);
         if transitioned
             && let Some(event) = self.stream_terminal_event(
                 key,
                 stream_id,
                 operation_id,
                 "STREAM_CLOSED",
-                cause.or(close_site_cause),
+                terminal_cause,
             )
         {
             self.retain_stream_terminal_event(event);
@@ -11830,6 +11979,27 @@ impl RelayActor {
             let Ok(closed) = wire::encode_control_message(&closed) else {
                 return false;
             };
+            // A failed candidate may have left recovery DATA held while its
+            // snapshot was outstanding. The next attempt owns a fresh
+            // runtime, so return every old hold before replacing it; otherwise
+            // the per-stream and session queue budgets remain charged until a
+            // later close (or forever if the retry succeeds). This is only a
+            // budget cleanup: receive cursors and rotation fences belong to
+            // the episode and are intentionally untouched.
+            let stale_holds = {
+                let Some(recovery) = rotation.recovery.as_mut() else {
+                    return false;
+                };
+                recovery.deferred_bytes = 0;
+                let mut stale_holds = std::mem::take(&mut recovery.deferred_frames);
+                stale_holds.extend(std::mem::take(&mut recovery.unclassified_frames));
+                stale_holds
+            };
+            for (_, held, charged) in stale_holds {
+                if let Some(stream) = session.streams.get_mut(&held.frame().stream_id) {
+                    release_m2_bytes(&session.queue_budget, stream, charged);
+                }
+            }
             rotation.attempt = Some(attempt);
             rotation.completed_rotation_diagnostics = None;
             rotation.candidate = None;
@@ -14163,7 +14333,7 @@ impl RelayActor {
             // Frames held for an earlier attempt's snapshot arrived on a
             // candidate that attempt has released; return their charge.
             for (_, frame, charged) in std::mem::take(&mut recovery.unclassified_frames) {
-                if let Some(stream) = session.streams.get_mut(&frame.stream_id) {
+                if let Some(stream) = session.streams.get_mut(&frame.frame().stream_id) {
                     release_m2_bytes(&session.queue_budget, stream, charged);
                 }
             }
@@ -14774,11 +14944,11 @@ impl RelayActor {
         }
         for (carrier, frame, charged) in deferred {
             if let Some(session) = self.session_mut(key)
-                && let Some(stream) = session.streams.get_mut(&frame.stream_id)
+                && let Some(stream) = session.streams.get_mut(&frame.frame().stream_id)
             {
                 release_m2_bytes(&session.queue_budget, stream, charged);
             }
-            self.inbound_m2_stream_data(carrier, frame, false).await;
+            self.inbound_m2_held_frame(carrier, frame, false).await;
         }
         self.flush_recovered_records(key);
         // A consumer read taken while no carrier was active could not
@@ -14808,7 +14978,7 @@ impl RelayActor {
             };
             let held = std::mem::take(&mut recovery.unclassified_frames);
             for (_, frame, charged) in &held {
-                if let Some(stream) = session.streams.get_mut(&frame.stream_id) {
+                if let Some(stream) = session.streams.get_mut(&frame.frame().stream_id) {
                     release_m2_bytes(&session.queue_budget, stream, *charged);
                 }
             }
@@ -14827,7 +14997,7 @@ impl RelayActor {
                     .is_some_and(|candidate| candidate.context == carrier.context())
             });
             if still_candidate {
-                self.inbound_m2_stream_data(carrier, frame, true).await;
+                self.inbound_m2_held_frame(carrier, frame, true).await;
             }
         }
     }
@@ -17210,6 +17380,41 @@ impl RelayActor {
         }
     }
 
+    /// Release previously reserved bytes when the sequence state has
+    /// abandoned DATA. The refused payload was never charged or stored.
+    fn abandon_overloaded_response(stream: &mut M2Stream, budget: &QueueBudget, discarded: usize) {
+        let partial = std::mem::take(&mut stream.response_bytes).len();
+        let parked = std::mem::take(&mut stream.pending_record_bytes);
+        release_m2_bytes(budget, stream, discarded + partial + parked);
+        stream.orphaned_response_records = 0;
+        for waiter in stream.response_records.drain(..) {
+            let _ = waiter.send(Err(EchoOutcome::Failure {
+                code: "RESOURCE_EXHAUSTED",
+                execution: "unknown",
+            }));
+        }
+        // A parked HTTP chunk can belong to a partially transmitted
+        // request. Only an entirely unsequenced operation is safe to call
+        // not dispatched. Record streams have one waiter per operation.
+        let execution = if stream.http.is_some()
+            && stream
+                .sequence
+                .direction(Direction::RelayToConnector)
+                .sent_bytes()
+                > 0
+        {
+            "unknown"
+        } else {
+            "not_dispatched"
+        };
+        for (_, waiter) in stream.pending_records.drain(..) {
+            let _ = waiter.send(Err(EchoOutcome::Failure {
+                code: "RESOURCE_EXHAUSTED",
+                execution,
+            }));
+        }
+    }
+
     const fn should_ack_m2_frame(kind: FrameKind) -> bool {
         matches!(kind, FrameKind::Data | FrameKind::Fin | FrameKind::Reset)
     }
@@ -17224,6 +17429,17 @@ impl RelayActor {
         frame: Frame,
         carrier_is_candidate: bool,
     ) {
+        self.inbound_m2_held_frame(carrier, frame.into(), carrier_is_candidate)
+            .await;
+    }
+
+    async fn inbound_m2_held_frame(
+        &mut self,
+        carrier: CarrierKey,
+        mut held: HeldFrame,
+        carrier_is_candidate: bool,
+    ) {
+        let frame = held.frame();
         let key = carrier.session.clone();
         let received_stream_id = frame.stream_id;
         let retry_stream = (!carrier_is_candidate && frame.kind == FrameKind::WindowUpdate)
@@ -17247,6 +17463,7 @@ impl RelayActor {
         let mut peer_terminal: Option<Terminal> = None;
         let mut stream_terminal_transitioned = false;
         let mut stream_terminal_receipt_observed = false;
+        let mut overloaded_operation = None;
         'data: {
             let Some(session) = self.session_mut(&key) else {
                 return;
@@ -17301,142 +17518,68 @@ impl RelayActor {
                 fence_violation = true;
                 break 'data;
             }
-            let defer_candidate_data = carrier_is_candidate
-                && matches!(
-                    frame.kind,
-                    FrameKind::Data | FrameKind::Fin | FrameKind::Reset
-                )
-                && session
-                    .rotation
-                    .as_ref()
-                    .and_then(|rotation| rotation.recovery.as_ref())
-                    .is_some_and(|recovery| {
-                        if recovery.progress.activated() {
-                            return false;
-                        }
-                        let immutable_fence = recovery.remote_snapshots
-                            [direction_index(Direction::ConnectorToRelay)]
-                        .get(&frame.stream_id)
-                        .map(|entry| entry.last_emitted);
-                        let beyond_fence = immutable_fence
-                            .is_none_or(|last_emitted| frame.sequence > last_emitted);
-                        if !beyond_fence {
-                            return false;
-                        }
-                        // New DATA beyond the connector's immutable
-                        // snapshot is legal only after the coordinator has
-                        // issued both READY decisions.  Before that point a
-                        // frame would be an unaccounted application write.
-                        recovery.progress.ready_sent()
-                    });
+            let c2r = direction_index(Direction::ConnectorToRelay);
             if carrier_is_candidate
                 && matches!(
                     frame.kind,
                     FrameKind::Data | FrameKind::Fin | FrameKind::Reset
                 )
-                && !defer_candidate_data
-                && session
+                && let Some(recovery) = session
                     .rotation
-                    .as_ref()
-                    .and_then(|rotation| rotation.recovery.as_ref())
-                    .is_some_and(|recovery| {
-                        !recovery.progress.activated()
-                            && recovery.remote_snapshots
-                                [direction_index(Direction::ConnectorToRelay)]
-                            .get(&frame.stream_id)
-                            .is_none_or(|entry| frame.sequence > entry.last_emitted)
-                            && !recovery.progress.ready_sent()
-                    })
+                    .as_mut()
+                    .and_then(|rotation| rotation.recovery.as_mut())
+                && !recovery.progress.activated()
+                && recovery.remote_snapshots[c2r]
+                    .get(&frame.stream_id)
+                    .is_none_or(|entry| frame.sequence > entry.last_emitted)
             {
-                // Replay rides the candidate data socket and the connector's
-                // snapshot rides the control socket, so nothing orders them:
-                // the connector queues its retained replay when the relay's
-                // SNAPSHOT arrives, and that replay can reach this relay
-                // before the connector's own RESUMED does.  Until it has, an
-                // in-range replay frame cannot be told from a premature new
-                // write, and refusing it fenced the whole session as
-                // RECOVERY_QUEUE_LIMIT (task row M4-48, measured: sequence 11
-                // of a two-frame replay, `remote_snapshots` still empty,
-                // `ready_sent == [false, false]`).  docs/protocol.md requires
-                // in-range replay to "remain processable before activation",
-                // so such a frame is held, bounded and charged, and
-                // classified when the snapshot arrives.  A frame the snapshot
-                // then shows to be beyond the fence is refused exactly as
-                // before.
-                let snapshot_pending = session
-                    .rotation
-                    .as_ref()
-                    .and_then(|rotation| rotation.recovery.as_ref())
-                    .is_some_and(|recovery| {
-                        recovery.snapshot_reply_ids[direction_index(Direction::ConnectorToRelay)]
-                            .is_none()
-                    });
-                if snapshot_pending {
-                    let queue_budget = session.queue_budget.clone();
-                    let input_bytes = frame.payload.len();
-                    let held_available = session
-                        .rotation
-                        .as_ref()
-                        .and_then(|rotation| rotation.recovery.as_ref())
-                        .is_some_and(|recovery| {
-                            recovery
-                                .deferred_frames
-                                .len()
-                                .saturating_add(recovery.unclassified_frames.len())
-                                < deferred_limit
-                        });
-                    let Some(stream) = session.streams.get_mut(&frame.stream_id) else {
-                        return;
-                    };
-                    if held_available
-                        && reserve_m2_inbound_bytes(&queue_budget, stream, frame.kind, input_bytes)
-                    {
-                        if let Some(rotation) = session.rotation.as_mut()
-                            && let Some(recovery) = rotation.recovery.as_mut()
-                        {
-                            recovery.unclassified_frames.push_back((
-                                carrier.clone(),
-                                frame,
-                                input_bytes,
-                            ));
-                        }
-                        return;
-                    }
+                // Replay can overtake its control-socket snapshot (M4-48).
+                // Before READY, only an as-yet unclassified frame may wait.
+                // After READY a new write waits for activation. Neither can
+                // change the receive cursor or the immutable fence here.
+                let unclassified = !recovery.progress.ready_sent();
+                if (unclassified && recovery.snapshot_reply_ids[c2r].is_some())
+                    || recovery
+                        .deferred_frames
+                        .len()
+                        .saturating_add(recovery.unclassified_frames.len())
+                        >= deferred_limit
+                {
+                    deferred_rejected = true;
+                    break 'data;
                 }
-                deferred_rejected = true;
-                break 'data;
-            }
-            if defer_candidate_data {
-                let queue_budget = session.queue_budget.clone();
-                let input_bytes = frame.payload.len();
-                let deferred_available = session
-                    .rotation
-                    .as_ref()
-                    .and_then(|rotation| rotation.recovery.as_ref())
-                    .is_some_and(|recovery| recovery.deferred_frames.len() < deferred_limit);
+
                 let Some(stream) = session.streams.get_mut(&frame.stream_id) else {
                     return;
                 };
-                let can_charge = deferred_available
-                    && reserve_m2_inbound_bytes(&queue_budget, stream, frame.kind, input_bytes);
-                if !can_charge {
+                let charged = if held.data_omitted() {
+                    0
+                } else if reserve_m2_inbound_bytes(
+                    &session.queue_budget,
+                    stream,
+                    frame.kind,
+                    frame.payload.len(),
+                ) {
+                    frame.payload.len()
+                } else if frame.kind == FrameKind::Data {
+                    if held.omit_data().is_err() {
+                        invalid = true;
+                        break 'data;
+                    }
+                    0
+                } else {
                     deferred_rejected = true;
-                } else if let Some(rotation) = session.rotation.as_mut()
-                    && let Some(recovery) = rotation.recovery.as_mut()
-                {
-                    recovery.deferred_bytes = recovery.deferred_bytes.saturating_add(input_bytes);
-                    // Clone the carrier identity so the owned value stays
-                    // available for the post-'data terminal receipt capture;
-                    // this deferral path returns immediately below, so the
-                    // clone is only paid on recovery-deferred frames.
+                    break 'data;
+                };
+                if unclassified {
                     recovery
-                        .deferred_frames
-                        .push_back((carrier.clone(), frame, input_bytes));
+                        .unclassified_frames
+                        .push_back((carrier, held, charged));
+                } else {
+                    recovery.deferred_bytes = recovery.deferred_bytes.saturating_add(charged);
+                    recovery.deferred_frames.push_back((carrier, held, charged));
                 }
-                if !deferred_rejected {
-                    return;
-                }
-                break 'data;
+                return;
             }
             let data_tx = if carrier_is_candidate {
                 session
@@ -17469,48 +17612,57 @@ impl RelayActor {
             let Some(stream) = session.streams.get_mut(&frame.stream_id) else {
                 return;
             };
-            let charged_input =
-                reserve_m2_inbound_bytes(&queue_budget, stream, frame.kind, input_bytes);
+            let dropping_data = frame.kind == FrameKind::Data
+                && stream
+                    .sequence
+                    .direction(Direction::ConnectorToRelay)
+                    .discarding_data();
+            let charged_input = !held.data_omitted()
+                && !dropping_data
+                && reserve_m2_inbound_bytes(&queue_budget, stream, frame.kind, input_bytes);
+            if !charged_input && (frame.kind != FrameKind::Data || held.omit_data().is_err()) {
+                invalid = true;
+                break 'data;
+            }
+            let frame = held.frame();
             let replay_before = stream
                 .sequence
                 .direction(Direction::RelayToConnector)
                 .replay_bytes();
-            let disposition = if !charged_input {
-                invalid = true;
-                ReceiveDisposition::Duplicate
-            } else {
-                match stream
-                    .sequence
-                    .receive_frame(Direction::ConnectorToRelay, &frame)
-                {
-                    Ok(disposition) => disposition,
-                    Err(error) => {
-                        let receive = stream
-                            .sequence
-                            .direction(Direction::ConnectorToRelay)
-                            .snapshot();
-                        let send = stream
-                            .sequence
-                            .direction(Direction::RelayToConnector)
-                            .snapshot();
-                        tracing::warn!(
-                            device_id = %key.device_id,
-                            session_id = %key.session_id,
-                            epoch = key.epoch,
-                            stream_id = frame.stream_id,
-                            carrier_generation = carrier.generation,
-                            carrier_connection_id = %carrier.connection_id,
-                            frame_kind = ?frame.kind,
-                            frame_sequence = frame.sequence,
-                            frame_ack = frame.ack,
-                            receive_contiguous = receive.recv_contiguous,
-                            send_last_emitted = send.last_emitted,
-                            error = %error,
-                            stage = "m2_receive_sequence",
-                        );
-                        invalid = true;
-                        ReceiveDisposition::Duplicate
-                    }
+            // Under DATA pressure, still validate every frame, including
+            // its ACK, advertised credit and duplicate fingerprint. No
+            // uncharged payload can survive this synchronous actor turn.
+            let (disposition, discarded) = match stream
+                .sequence
+                .receive_held_frame(Direction::ConnectorToRelay, &held)
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let receive = stream
+                        .sequence
+                        .direction(Direction::ConnectorToRelay)
+                        .snapshot();
+                    let send = stream
+                        .sequence
+                        .direction(Direction::RelayToConnector)
+                        .snapshot();
+                    tracing::warn!(
+                        device_id = %key.device_id,
+                        session_id = %key.session_id,
+                        epoch = key.epoch,
+                        stream_id = frame.stream_id,
+                        carrier_generation = carrier.generation,
+                        carrier_connection_id = %carrier.connection_id,
+                        frame_kind = ?frame.kind,
+                        frame_sequence = frame.sequence,
+                        frame_ack = frame.ack,
+                        receive_contiguous = receive.recv_contiguous,
+                        send_last_emitted = send.last_emitted,
+                        error = %error,
+                        stage = "m2_receive_sequence",
+                    );
+                    invalid = true;
+                    (ReceiveDisposition::Duplicate, 0)
                 }
             };
             let replay_after = stream
@@ -17524,11 +17676,27 @@ impl RelayActor {
                 release_m2_bytes(&queue_budget, stream, input_bytes);
             }
             if !invalid && disposition != ReceiveDisposition::Duplicate {
+                if !charged_input && !dropping_data {
+                    queue_budget.pressure().record_data_refusal();
+                    Self::abandon_overloaded_response(stream, &queue_budget, discarded);
+                    overloaded_operation = Some(stream.operation_id.clone());
+                }
                 replayed_inbound = is_retained_replay;
                 let ready = stream.sequence.ready_frames(Direction::ConnectorToRelay);
                 let mut delivered_through = None;
                 for ready_frame in ready {
                     delivered_through = Some(ready_frame.sequence);
+                    if stream
+                        .sequence
+                        .direction(Direction::ConnectorToRelay)
+                        .discarding_data()
+                    {
+                        // Only ordered terminals are left. Never surface a
+                        // successful FIN after discarding part of a response.
+                        stream_terminal_receipt_observed = true;
+                        stream.clean_close.apply(CleanCloseEvent::ConnectorTerminal);
+                        continue;
+                    }
                     if let Some(http) = stream.http.as_mut() {
                         // Raw record bytes wait for the reader, charged to
                         // the session budget and bounded by the advertised
@@ -17598,6 +17766,10 @@ impl RelayActor {
                             stream.terminal = true;
                         }
                     }
+                }
+                let receive = stream.sequence.direction(Direction::ConnectorToRelay);
+                if receive.discarding_data() {
+                    delivered_through = Some(receive.recv_contiguous());
                 }
                 if let Some(through) = delivered_through
                     && stream
@@ -17949,7 +18121,14 @@ impl RelayActor {
                 stream.sequence = sequence;
             }
         }
-        if let Some(terminal) = peer_terminal {
+        if let Some(operation) = overloaded_operation {
+            self.close_echo_stream_with_cause(
+                &key,
+                received_stream_id,
+                &operation,
+                Some(StreamTerminalCause::QueueExhausted),
+            );
+        } else if let Some(terminal) = peer_terminal {
             let _ = self.queue_peer_terminal_reply(&key, received_stream_id, terminal);
         }
         // An HTTP chunk may be parked for replay capacity rather than credit;
@@ -19355,26 +19534,27 @@ impl RelayActor {
         // releases its token directly, as before.
         let catalog = &self.catalog;
         let cleanup_state = &mut *self.cleanup_state;
-        let (owners_attempted, owners_abandoned) =
+        let owners =
             release_backlog_until(catalog, &mut cleanup_state.backlog, deadline, false).await;
+        let owners_unsettled = owners.unsettled_count();
         let counters = self.owner_backlog.counters();
         counters
             .shutdown_attempted
-            .fetch_add(owners_attempted, Ordering::AcqRel);
+            .fetch_add(owners.settled, Ordering::AcqRel);
         counters
             .shutdown_abandoned
-            .fetch_add(owners_abandoned, Ordering::AcqRel);
-        if owners_abandoned > 0 {
+            .fetch_add(owners_unsettled, Ordering::AcqRel);
+        if owners_unsettled > 0 {
             tracing::error!(
-                attempted = owners_attempted,
-                abandoned = owners_abandoned,
+                attempted = owners.settled,
+                abandoned = owners_unsettled,
                 capacity = CLEANUP_QUEUE_CAPACITY,
                 timeout_ms = CLEANUP_SHUTDOWN_TIMEOUT.as_millis(),
-                "owner cleanup beyond the cleanup queue exceeded the relay shutdown deadline; lease expiry is the fencing fallback"
+                "owner cleanup beyond the cleanup queue failed or exceeded the relay shutdown deadline; lease expiry is the fencing fallback"
             );
-        } else if owners_attempted > 0 {
+        } else if owners.settled > 0 {
             tracing::info!(
-                attempted = owners_attempted,
+                attempted = owners.settled,
                 capacity = CLEANUP_QUEUE_CAPACITY,
                 "owner cleanup beyond the cleanup queue was attempted at relay shutdown"
             );
@@ -19386,22 +19566,22 @@ impl RelayActor {
                 "owner cleanup was refused past the cleanup queue and its backlog while the relay ran; those owners were left to lease expiry"
             );
         }
-        let (released, abandoned) =
-            release_parked_until(&mut cleanup_state.claims, deadline, |item| async move {
-                release_cleanup_item(catalog, &item).await
-            })
-            .await;
-        if abandoned > 0 {
+        let claims = release_parked_until(&mut cleanup_state.claims, deadline, |item| async move {
+            release_cleanup_item(catalog, &item).await
+        })
+        .await;
+        let claims_unsettled = claims.unsettled_count();
+        if claims_unsettled > 0 {
             tracing::error!(
-                released,
-                abandoned,
+                released = claims.settled,
+                abandoned = claims_unsettled,
                 capacity = CLEANUP_QUEUE_CAPACITY,
                 timeout_ms = CLEANUP_SHUTDOWN_TIMEOUT.as_millis(),
-                "owner claims beyond the cleanup queue exceeded the relay shutdown deadline; lease expiry is the fencing fallback"
+                "owner claims beyond the cleanup queue failed or exceeded the relay shutdown deadline; lease expiry is the fencing fallback"
             );
-        } else if released > 0 {
+        } else if claims.settled > 0 {
             tracing::info!(
-                released,
+                released = claims.settled,
                 capacity = CLEANUP_QUEUE_CAPACITY,
                 "owner claims beyond the cleanup queue were released at relay shutdown"
             );
@@ -19409,8 +19589,8 @@ impl RelayActor {
         // E1-33: every session is closed and every release this relay had
         // to run has run.  Only then may it announce its departure.
         if joined
-            && owners_abandoned == 0
-            && abandoned == 0
+            && !owners.unsettled()
+            && !claims.unsettled()
             && refused == 0
             && !self.background_failure.load(Ordering::Acquire)
         {
@@ -28203,6 +28383,207 @@ mod stream_identity_tests {
         )
     }
 
+    /// Use the same real SNAPSHOT exchange as the lost-ACK case. Only
+    /// the DATA reservation is occupied artificially to isolate this race.
+    #[tokio::test]
+    async fn m4_47_post_ready_overload_applies_only_on_recovery_activation() {
+        let (mut actor, mut control, key, stream_id, emitted, _, registration) =
+            m6_c163_snapshot_pair_after_lost_ack(4_571, "m4-47-after-ready", 0).await;
+        let (tx, mut rx) = mpsc::channel(16);
+        let (carrier, budget, before) = {
+            let session = actor.sessions.get_mut(&key.scope()).unwrap();
+            let rotation = session.rotation.as_mut().unwrap();
+            let candidate = rotation.candidate.as_mut().unwrap();
+            candidate.tx = tx;
+            assert!(rotation.recovery.as_ref().unwrap().progress.ready_sent());
+            let snapshot = session.streams[&stream_id]
+                .sequence
+                .direction(Direction::ConnectorToRelay)
+                .snapshot();
+            (
+                CarrierKey {
+                    session: key.clone(),
+                    generation: candidate.context.generation,
+                    connection_id: candidate.context.connection_id.clone(),
+                },
+                session.queue_budget.clone(),
+                snapshot,
+            )
+        };
+        let reservation = budget.data_limit() - budget.used();
+        assert!(budget.reserve_data(reservation));
+        let incoming = Frame::data(
+            key.epoch,
+            carrier.generation,
+            stream_id,
+            before.recv_contiguous + 1,
+            emitted,
+            vec![2, 3, 4],
+        );
+        actor
+            .inbound_m2_stream_data(carrier.clone(), incoming.clone(), true)
+            .await;
+        let session = &actor.sessions[&key.scope()];
+        let recovery = session
+            .rotation
+            .as_ref()
+            .unwrap()
+            .recovery
+            .as_ref()
+            .unwrap();
+        assert_eq!(recovery.deferred_bytes, 0);
+        assert_eq!(recovery.deferred_frames.len(), 1);
+        let (_, held, charged) = &recovery.deferred_frames[0];
+        assert!(held.data_omitted());
+        assert!(held.frame().payload.is_empty());
+        assert_eq!(*charged, 0);
+        assert_eq!(
+            session.streams[&stream_id]
+                .sequence
+                .direction(Direction::ConnectorToRelay)
+                .snapshot(),
+            before
+        );
+        assert_eq!(registration.terminal_reason(), None);
+        assert!(rx.try_recv().is_err(), "no early ACK or RESET");
+        // Memory became available, but the bytes cannot reappear.
+        budget.release(reservation);
+        for (index, direction) in [Direction::RelayToConnector, Direction::ConnectorToRelay]
+            .into_iter()
+            .enumerate()
+        {
+            let rotation = actor.sessions[&key.scope()].rotation.as_ref().unwrap();
+            let recovery = rotation.recovery.as_ref().unwrap();
+            actor
+                .handle_recovery_resumed(
+                    &key,
+                    tunnel_protocol::rotation_control::Resumed {
+                        message_id: format!("m4-47-ready-{index}"),
+                        reply_to: recovery.ready_message_ids[index].clone().unwrap(),
+                        attempt: rotation.attempt.clone().unwrap(),
+                        snapshot_id: recovery.roster.snapshot_id.clone(),
+                        stage: tunnel_protocol::rotation_control::ResumeStage::Ready,
+                        direction,
+                        entries: vec![recovery.remote_snapshots[index][&stream_id].clone()],
+                        replay: Vec::new(),
+                    },
+                )
+                .await;
+        }
+        let session = &actor.sessions[&key.scope()];
+        assert_eq!(session.generation, carrier.generation);
+        assert_eq!(m4_37_session_close_code(&mut control), None);
+        let received = session.streams[&stream_id]
+            .sequence
+            .direction(Direction::ConnectorToRelay);
+        assert!(received.discarding_data());
+        assert_eq!(received.recv_contiguous(), incoming.sequence);
+        assert_eq!(received.received_bytes(), before.received_bytes + 3);
+        assert_eq!(received.receive_credit(), before.receive_credit);
+        assert_eq!(
+            registration.terminal_reason(),
+            Some(super::StreamTerminalCause::QueueExhausted)
+        );
+        let mut resets = 0;
+        let mut acknowledged = false;
+        while let Ok(DataOutbound::Binary(mut bytes)) = rx.try_recv() {
+            let frame = Frame::decode(bytes.as_slice()).unwrap();
+            bytes.release();
+            assert_eq!(frame.generation, carrier.generation);
+            if frame.kind == FrameKind::Reset {
+                assert_eq!(
+                    frame.reset_reason().unwrap(),
+                    Some(tunnel_protocol::reset_reason::ADAPTER_FAILURE)
+                );
+                resets += 1;
+            }
+            acknowledged |= frame.ack == incoming.sequence;
+        }
+        assert!(acknowledged);
+        assert_eq!(resets, 1);
+    }
+
+    #[tokio::test]
+    async fn m4_47_snapshot_pending_holds_are_bounded_even_without_payload() {
+        for premature in [false, true] {
+            let (mut actor, mut control, _data_rx, _carrier, key, registration) =
+                m4_37_opened_echo_stream(4_572, "m4-47-before-resumed").await;
+            let stream_id = registration.stream_id;
+            let candidate = CarrierKey {
+                session: key.clone(),
+                generation: 2,
+                connection_id: "m4-47-candidate".to_owned(),
+            };
+            let now = super::monotonic_millis();
+            let (tx, mut rx) = mpsc::channel(16);
+            let session = actor.sessions.get_mut(&key.scope()).unwrap();
+            session.active_carrier = None;
+            let mut rotation = test_rotation_runtime(
+                now,
+                session_attempt(&key, "owner", "m4-47", 1),
+                now.saturating_add(20_000),
+            );
+            rotation.recovery = Some(test_recovery_runtime(now, stream_id));
+            rotation.candidate = Some(DataCarrier {
+                context: candidate.context(),
+                tx,
+            });
+            session.rotation = Some(rotation);
+            let budget = session.queue_budget.clone();
+            let reservation = budget.data_limit() - budget.used();
+            assert!(budget.reserve_data(reservation));
+            let incoming = Frame::data(key.epoch, 2, stream_id, 1, 0, vec![1, 2, 3]);
+            actor
+                .inbound_m2_stream_data(candidate.clone(), incoming.clone(), true)
+                .await;
+            let session = actor.sessions.get_mut(&key.scope()).unwrap();
+            let recovery = session
+                .rotation
+                .as_mut()
+                .unwrap()
+                .recovery
+                .as_mut()
+                .unwrap();
+            assert_eq!(recovery.unclassified_frames.len(), 1);
+            assert!(recovery.unclassified_frames[0].1.data_omitted());
+            assert_eq!(recovery.unclassified_frames[0].2, 0);
+            assert_eq!(
+                session.streams[&stream_id]
+                    .sequence
+                    .direction(Direction::ConnectorToRelay)
+                    .recv_contiguous(),
+                0
+            );
+            assert_eq!(registration.terminal_reason(), None);
+            assert!(rx.try_recv().is_err());
+            if premature {
+                let c2r = super::direction_index(Direction::ConnectorToRelay);
+                recovery.snapshot_reply_ids[c2r] = Some("before-ready".to_owned());
+                recovery.remote_snapshots[c2r].insert(
+                    stream_id,
+                    tunnel_protocol::rotation_control::ResumeDirectionState {
+                        stream_id,
+                        last_emitted: 0,
+                        ..Default::default()
+                    },
+                );
+                actor.classify_unclassified_recovery_frames(&key).await;
+            } else {
+                // Another omitted frame must not bypass the message cap.
+                actor.options.limits.max_queue_messages = 1;
+                actor
+                    .inbound_m2_stream_data(candidate, incoming, true)
+                    .await;
+            }
+            budget.release(reservation);
+            assert!(!actor.sessions.contains_key(&key.scope()));
+            assert_eq!(
+                m4_37_session_close_code(&mut control).as_deref(),
+                Some("RECOVERY_QUEUE_LIMIT")
+            );
+        }
+    }
+
     /// Task row M6-C163, measured on hosted Linux once accepted sockets set
     /// `TCP_NODELAY` (#193): the relay's last frame reached the connector on
     /// the data socket that then failed, and the connector's ACK for it died
@@ -32518,6 +32899,10 @@ mod stream_authorization_stale_tests;
 mod rotation_freeze_tests;
 
 #[cfg(test)]
+#[path = "actor_data_budget_boundary_tests.rs"]
+mod data_budget_boundary_tests;
+
+#[cfg(test)]
 #[path = "actor_candidate_failure_tests.rs"]
 mod candidate_failure_tests;
 
@@ -32771,6 +33156,7 @@ mod cleanup_tests {
     async fn cleanup_worker_reports_failed_join_as_shutdown_failure() {
         let task = tokio::spawn(async {
             std::future::pending::<()>().await;
+            true
         });
         task.abort();
         let worker = CleanupWorker {
@@ -33396,14 +33782,14 @@ mod cleanup_tests {
         backlog.push(OwnerCleanupItem::Token(first.clone()));
         backlog.push(OwnerCleanupItem::Token(first));
         let shared: SharedCatalog = Arc::new(catalog.clone());
-        let (released, abandoned) = super::release_backlog_until(
+        let counts = super::release_backlog_until(
             &shared,
             &mut drain,
             tokio::time::Instant::now() + super::CLEANUP_SHUTDOWN_TIMEOUT,
             false,
         )
         .await;
-        assert_eq!((released, abandoned), (2, 0));
+        assert_eq!((counts.settled, counts.failed, counts.abandoned), (2, 0, 0));
         assert!(backlog.is_empty());
         assert_eq!(
             current_owner(&catalog).await,

@@ -160,6 +160,8 @@ function showTarget() {
   byId('target-kind').textContent = group ? 'Group' : 'Exit node';
   byId('client-id-value').textContent = group ? target.group : target?.device || '';
   configureService(target);
+  // Switching targets can reveal a selector disabled by the previous call.
+  buttons(busy);
   // Both demo configurations place the operator laptop last. Its display
   // name differs between the direct-only and the grouped demonstration.
   byId('client-help').textContent = !target ? '' : group

@@ -10,6 +10,12 @@ passed their archive and checksum gates. It does not compile Rust in the
 container job, and it never copies the repository, a private key, or an
 unselected release binary into a runtime context.
 
+Before publishing the shared Linux tags, the release workflow also runs
+a [two-exit HTTP check](verify-http-proxy.md) on native AMD64 and ARM64.
+It verifies mTLS, authorization, failover and revocation across relay and
+Redis restarts. The [AWS checks](../../docs/aws-http-production.md) cover the
+separate CloudFront deployment.
+
 ## Platforms and image names
 
 The container workflow builds these two Linux targets:
@@ -71,9 +77,12 @@ docker run --read-only --cap-drop=ALL \
 ```
 
 `verify-image.sh` checks this startup, the pinned entrypoint and user, the
-absence of a shell, the CA bundle and libgcc, and the one-binary boundary. It
-does not prove Redis authority, catalog enrollment, certificate validity or an
-end-to-end echo; those still require the deployment's bounded acceptance gate.
+absence of a shell, the CA bundle and libgcc, and the one-binary boundary.
+Pass `--release-binary /path/to/verified/bin/tunnel-relay` or the matching
+exit-node path to compare the image contents byte for byte with a verified
+native release **before** running it. The publication workflow requires this
+comparison for both platforms. Check Redis authority, catalog enrollment,
+certificate validity and real traffic separately in the target deployment.
 
 ## Relay server
 

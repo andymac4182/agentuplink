@@ -17,7 +17,7 @@ its committed lockfile:
 | `ai` | 7.1.7 |
 | `@ai-sdk/provider` | 4.0.41 |
 
-`packages/client` requires Node `>=24.0.0` and pins Node 24.21.0 in
+`packages/client` requires Node `>=24.0.0` and pins Node 24.22.3 in
 `.node-version`; the M4 harness and adapter demos use that fixed baseline.
 The newer `@agentuplink/sdk` profile uses Node 26.15.0 for current SDK and
 hybrid TLS checks, but that runtime is not required by the M4 adapter profile.
@@ -38,7 +38,7 @@ Verified 2026-09-17 against the npm registry and against the installed trees in 
 
 The historical intersection of the pinned `engines` was **Node 22.13 or
 newer**, which is what the original matrix says. `packages/client` now pins
-Node 24.21.0 for its own type-stripping test runner; that is this repository's
+Node 24.22.3 for its own type-stripping test runner; that is this repository's
 tooling choice and not a consumer requirement.
 
 ### Three differences from what this plan assumed
@@ -59,7 +59,7 @@ Two smaller observations, recorded because they are easy to get wrong: `ai.uploa
 | AI SDK `ai` 7.1.7 | `FilesV4` from `@ai-sdk/provider` 4.0.41 | `createFilesApi` for managed upload objects | No directory API and no model-provider access to tunnel object IDs |
 | AI SDK file/browsing tools | `tool` / `files-sdk/ai-sdk` / bounded Bash tools | Tools close over an authorized shared client or adapter | File attachments alone do not create a live filesystem |
 
-Source references: [Files SDK](research/files-sdk.md), [Mastra](research/mastra.md), [AI SDK](research/ai-sdk.md), [just-bash and 9P mapping](integrations.md). The historical initial matrix targeted **Node 22.13 or newer**; the current `packages/client` tooling baseline is Node 24.21.0. Do not force one experimental package's transitive just-bash version onto the primary adapter; test package combinations separately.
+Source references: [Files SDK](research/files-sdk.md), [Mastra](research/mastra.md), [AI SDK](research/ai-sdk.md), [just-bash and 9P mapping](integrations.md). The historical initial matrix targeted **Node 22.13 or newer**; the current `packages/client` tooling baseline is Node 24.22.3. Do not force one experimental package's transitive just-bash version onto the primary adapter; test package combinations separately.
 
 ## Packages, ownership, and API surface
 

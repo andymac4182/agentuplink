@@ -44,7 +44,7 @@ jobs:
     timeout-minutes: 200
     services:
       redis:
-        image: redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
+        image: public.ecr.aws/docker/library/redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
         ports:
           - 6379:6379
         options: >-
@@ -64,7 +64,7 @@ jobs:
         run: rustup toolchain install 1.100.1 --profile minimal
       - name: Host
         run: |
-          uptime; nproc; free -m; lscpu | head -20; python3 --version; openssl version
+          uptime; nproc; free -m; lscpu | sed -n '1,20p'; python3 --version; openssl version
           docker version --format '{{.Server.Version}}'
       - name: Build release binaries
         run: |
@@ -75,8 +75,9 @@ jobs:
             target/release/tunnel-deadman target/release/tunnel-mcp-fixture "$RUNNER_TEMP/bin/"
           sha256sum "$RUNNER_TEMP"/bin/*
       - name: Pull the dedicated chaos Redis image
-        run: docker pull redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
+        run: docker pull public.ecr.aws/docker/library/redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
       - name: Run the experiments
+        shell: bash
         env:
           M6_SOAK_MAX_LOAD: "1000"
           M6_SOAK_CHAOS_ARGS: "--dedicated-redis"
@@ -87,6 +88,13 @@ jobs:
           INPUT_LOAD_ARGS: ${{ inputs.load_args }}
           INPUT_FAIRNESS_ARGS: ${{ inputs.fairness_args }}
         run: |
+          set -euo pipefail
+          # The Python consumer and Redis TLS forwarder must handle the same
+          # ML-DSA-65 chains as the CLI. Scope the pinned library to this step.
+          prefix="$RUNNER_TEMP/agent-uplink-openssl/3.5.10"
+          export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export OPENSSL_CONF="$prefix/ssl/redis.cnf"
+          python3 -I -B -c 'import ssl; print(ssl.OPENSSL_VERSION); assert ssl.OPENSSL_VERSION.startswith("OpenSSL 3.5.10 ")'
           if [ "$MATRIX_EXPERIMENTS" = dispatch ]; then
             M6_SOAK_EXPERIMENTS=$INPUT_EXPERIMENTS
           else
@@ -116,7 +124,10 @@ jobs:
             echo "runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH"; } > "$RUNNER_TEMP/logs/host.txt"
           sh scripts/m6-soak-all.sh "$RUNNER_TEMP/bin" "$GITHUB_SHA" "$RUNNER_TEMP/logs" | tee "$RUNNER_TEMP/logs/all.log"
           for d in $M6_SOAK_EXPERIMENTS; do
-            grep -q "m6-soak-all: $d exit=0" "$RUNNER_TEMP/logs/all.log" || echo "::warning::$d did not exit 0"
+            if ! grep -q "^m6-soak-all: $d exit=0 " "$RUNNER_TEMP/logs/all.log"; then
+              echo "::error::Missing successful completion for $d"
+              exit 1
+            fi
           done
       - name: Collect synthetic metrics only
         if: always()

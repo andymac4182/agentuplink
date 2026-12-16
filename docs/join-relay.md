@@ -1,5 +1,14 @@
 # Join an existing relay (testers)
 
+**Invited to see the AWS demo?** Open the [live tester](https://demo.agentuplink.dev/)
+and choose **Try the hosted exit nodes**. You can try the HTTP proxy without
+installing anything. To enroll your own exit node behind CloudFront, follow
+the [invitation steps](https://demo.agentuplink.dev/enroll).
+
+The direct echo setup below requires a matching operator-managed relay.
+Current direct builds use [ML-DSA-65 certificates](direct-pki.md).
+Check the deployment profile and release with your operator first.
+
 Status: written for task row M6-C103 on 2026-09-25 against `origin/main` at
 `f9f7abf`. Every command was checked against the published pre-release
 `v0.1.0-main.36116938623.f9f7abfc5946` (`aarch64-apple-darwin`): its archive
@@ -8,12 +17,11 @@ throwaway CA standing in for the operator. Sections 5 and 6 (connect and echo)
 match the live relay smoke check of 2026-09-25 (M6-C103). This page is **not**
 executed by the docs check that runs [operator.md](operator.md).
 
-This page is for a tester whose operator **already runs a relay**, such as the
-project's alpha relay at `agentuplink-relay.fly.dev`. You install the device
-half on your own Linux or macOS computer, get it a certificate, connect it,
-and call the synthetic echo service through the relay. You do not run a
-relay, Redis or an identity issuer. To run your own relay, follow the
-[operator guide](operator.md) instead.
+This page assumes your operator **already runs a direct echo relay**.
+Install the exit node on a Linux or macOS desktop or server, request
+a certificate and connect it. Then call the synthetic echo service
+through the relay. For the separate CloudFront HTTP service, use the
+[AWS operator guide](aws-http-production.md).
 
 Windows can run `tunnel-exit-node` but cannot create or import device credentials
 in this alpha, so this page needs Linux or macOS.
@@ -22,12 +30,12 @@ in this alpha, so this page needs Linux or macOS.
 
 | When | From | What |
 | --- | --- | --- |
-| Before you start | Operator | The **device URL**, for example `wss://agentuplink-relay.fly.dev:9443/v1/tunnel/control`, and the **consumer URL**, for example `https://agentuplink-relay.fly.dev` |
+| Before you start | Operator | The **exit-node URL**, for example `wss://relay.example.test:9443/v1/tunnel/control`, and the **caller URL**, for example `https://relay.example.test:8443` |
 | Before you start | Operator | The **relay CA certificate** (`relay-ca.pem`). The relay uses a private CA, so nothing connects without it |
 | Before you start | Operator | Your **device UUID** and your echo **service UUID** |
 | Before you start | Operator | The **release tag** to install. Device and relay should run the same version |
 | Section 3 | You | Your certificate signing request, `device.csr`. **Never send the private key** |
-| Section 4 | Operator | Your signed **device certificate** (`device-cert.pem`), once they have added your user, device, service and grant to the relay's catalog ([deploy-fly.md section 6.6](deploy-fly.md#66-day-2-catalog-changes-onboarding-a-tester-and-revocation)) |
+| Section 4 | Operator | Your signed **device certificate** (`device-cert.pem`) after the operator registers your user, exit node, service and grant in the [catalog](operator.md) |
 | Section 6 | Operator | A way to get a **consumer token**: a short-lived token, or access to their identity issuer. It must carry your user's `sub` and `echo:invoke` in `scope` |
 
 All of these are placeholders below: `<device UUID>`, `<service UUID>`,
@@ -36,10 +44,11 @@ leaves your computer.
 
 ## 1. Download and verify a release
 
-Releases are GitHub pre-releases built by CI for `aarch64-apple-darwin`,
-`x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`.
-They are development builds, not production releases. Download the tag your
-operator names; `gh release list -R andymac4182/agentuplink` shows them all.
+Current GitHub prereleases cover `aarch64-apple-darwin`,
+`x86_64-apple-darwin`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`
+and `x86_64-pc-windows-msvc`. Earlier builds may lack ARM Linux.
+Download the tag your operator names. List available builds with
+`gh release list -R andymac4182/agentuplink`.
 On an Apple silicon Mac:
 
 ```text
@@ -48,7 +57,8 @@ gh release download <tag> -R andymac4182/agentuplink -p '*aarch64-apple-darwin*'
 shasum -a 256 -c agentuplink-*.tar.gz.sha256
 ```
 
-On Linux use `-p '*x86_64-unknown-linux-gnu*'` and `sha256sum -c`. Expect
+On Linux choose `-p '*x86_64-unknown-linux-gnu*'` for x86-64 or
+`-p '*aarch64-unknown-linux-gnu*'` for ARM64. Use `sha256sum -c`. Expect
 `agentuplink-<tag>-<target>.tar.gz: OK`. You can also download both files from
 the releases page, `https://github.com/andymac4182/agentuplink/releases`, or
 through the [downloads page](https://agentuplink.dev/docs/downloads).
@@ -101,17 +111,12 @@ Newer archives' `README.txt` says to start with `docs/operator.md`. That guide
 is for running a relay; as a tester joining one, ignore that pointer and follow
 this page, which those archives also carry as `docs/join-relay.md`.
 
-**macOS only:** the binaries are not code-signed or notarized. `gh release
-download` does not mark files as quarantined, so they run as they are. An
-archive downloaded **with a browser** is quarantined, and Gatekeeper refuses
-to open its binaries. After the checksum passes, and only then, remove the
-mark from the three binaries:
+**On macOS**, check your organization's application policy before
+installation. These builds lack Developer ID signing and notarization.
+If macOS blocks a binary, use an approved distribution from your operator.
+See [Apple's guide to opening apps safely](https://support.apple.com/en-us/102445).
 
-```text
-xattr -dr com.apple.quarantine bin
-```
-
-Keep the three binaries in `bin/` together: `tunnel-exit-node` looks for
+Keep the binaries in `bin/` together. `tunnel-exit-node` looks for
 `tunnel-deadman` beside itself. Put `bin/` on your `PATH`, in each terminal you
 use below:
 
@@ -185,12 +190,11 @@ tunnel-exit-node credentials import --config ~/agentuplink-device/client.toml --
 tunnel-exit-node doctor --config ~/agentuplink-device/client.toml
 ```
 
-Expect `Imported 1 client certificate(s) and 1 server CA certificate(s).`, then
-`Local configuration, credential key match, permissions, and expiry are
-healthy.` followed by `Supervisor IPC: not implemented in this operations
-slice.`, and exit `0`. The second line is expected, not an error: the alpha has
-no supervisor IPC. Add `--json` to `doctor` for the detail. `doctor` is
-local only; it does not contact the relay.
+Check the imported certificate counts. On a healthy profile, `doctor`
+confirms the key match, file permissions and expiry. It also reports the
+state of the local supervisor socket, which may be absent before the
+first connection. Add `--json` for details. This local check never contacts
+the relay.
 
 `credentials import` refuses a certificate that is X.509 v1, has no device-role
 URI SAN, names another device, or does not match your key, and says which.
@@ -220,25 +224,33 @@ outbound. When `connect` exits, its status says why
 | `7` | `OWNER_BUSY` | Another `connect` for this device is still running, here or on another computer. Stop it (`pgrep -fl "tunnel-exit-node connect"`) and run again. After a relay crash the old session holds the device for up to 30 seconds |
 | `3` | `CREDENTIAL_ERROR` | The relay refused this device's identity. Check `device_id` and the export UUID with the operator; they must match the catalog |
 | `4` | `TRANSPORT_ERROR` | With `--no-reconnect`: the relay was unreachable or the session was lost. Check the URL, port 9443 and `relay-ca.pem` |
-| `1` | `PROTOCOL_ERROR` | A version mismatch with the relay, or, in releases up to `f9f7abf`, a known defect after a network stall with a request in flight ("STREAM_FORGET terminal proof did not converge before its deadline"; fixed on `main` by M6-C105, awaiting verification). Run `connect` again; a service manager should restart it on exit `1` |
+| `1` | `PROTOCOL_ERROR` | Check the relay and exit-node versions and send the operator the error code. Reconcile any interrupted operation before retrying it |
 
 ## 6. Call the echo
 
-The consumer side can be any machine that has `relay-ca.pem` and a token. Read
-the token without echoing it, so it stays out of your shell history and off a
-shared screen, then call the device's echo service:
+Use Bash and a curl build linked to OpenSSL 3.5 or newer with hybrid TLS
+support. Set `CALLER_URL`, `DEVICE_ID` and `SERVICE_ID` to the public values
+your operator gave you. Verify the hostname before pasting the token at
+the hidden prompt. The header travels through standard input.
 
-```text
-read -rs TOKEN
-curl --cacert ~/agentuplink-device/relay-ca.pem \
-  -H "Authorization: Bearer $TOKEN" --data-binary hello \
-  https://<relay host>/v1/devices/<device UUID>/services/<service UUID>/echo
+```bash
+(
+  set +x
+  set -euo pipefail
+  : "${CALLER_URL:?set the HTTPS origin}" "${DEVICE_ID:?set the exit UUID}" "${SERVICE_ID:?set the service UUID}"
+  read -rs -p 'Short-lived caller token > ' TOKEN
+  printf '\n'
+  printf 'Authorization: Bearer %s\n' "$TOKEN" |
+    curl -q --proto '=https' --tlsv1.3 --curves X25519MLKEM768 \
+      --cacert ~/agentuplink-device/relay-ca.pem --max-time 30 \
+      -H @- --data-binary hello \
+      "${CALLER_URL%/}/v1/devices/$DEVICE_ID/services/$SERVICE_ID/echo"
+)
 ```
 
 A working tunnel answers `200` with the device canary followed by the payload:
-`my-devicehello`. Add `-w ' http=%{http_code}\n'` to see the status. On the
-live relay the smoke check measured about 0.15 seconds per call from
-Australia, including a fresh TLS handshake. Other answers:
+`my-devicehello`. Add `-w ' http=%{http_code}\n'` to see the status.
+Use the table to interpret other answers.
 
 | Status and code | Meaning |
 | --- | --- |

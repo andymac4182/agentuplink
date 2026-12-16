@@ -20,7 +20,7 @@ The current adapter and harness pins are the exact values in
 `packages/client/package.json` and its committed lockfile: `files-sdk` 3.2.2,
 `@mastra/core` 1.89.0, `just-bash` 3.6.4, `ai` 7.1.7 and
 `@ai-sdk/provider` 4.0.41. The workspace Rust toolchain is 1.100.1.
-`packages/client/.node-version` pins Node 24.21.0 for the repeatable M4
+`packages/client/.node-version` pins Node 24.22.3 for the repeatable M4
 harness and adapter demos. The newer `@agentuplink/sdk` profile uses Node
 26.15.0 for current SDK and hybrid TLS checks; it is not required for this
 filesystem endpoint or its M4 gates. Dated implementation-gate notes below
@@ -91,7 +91,7 @@ JSON errors use `{ "error": { "code": "...", "message": "...", "requestId": "...
 
 ## Authentication and ownership
 
-Node is the first certified runtime; the current M4 harness baseline is Node 24.21.0. Use an access-token supplier and a WebSocket implementation that can send Authorization on upgrade; native browser WebSocket cannot set that header. The supplier provides fresh tokens for explicit connects, without placing tokens in config files or logs. Validate consumer issuer, audience, expiry and grant scope independently of the device's own credentials. Token expiry ends the session; refreshing it requires fresh discovery/attachment and never silently resubmits a mutation.
+Node is the first certified runtime; the current M4 harness baseline is Node 24.22.3. Use an access-token supplier and a WebSocket implementation that can send Authorization on upgrade; native browser WebSocket cannot set that header. The supplier provides fresh tokens for explicit connects, without placing tokens in config files or logs. Validate consumer issuer, audience, expiry and grant scope independently of the device's own credentials. Token expiry ends the session; refreshing it requires fresh discovery/attachment and never silently resubmits a mutation.
 
 A later browser profile uses same-site secure HttpOnly cookies and strict Origin checks at discovery and upgrade. It must supply equivalent grant-revision protection through a reviewed same-origin handshake. CORS alone is insufficient. Browser-cookie support, cross-origin embedding, and raw native browser WebSocket are **not** advertised in M4's first Node release.
 

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! A deterministic synthetic MCP server built with the pinned official Rust
-//! SDK (rmcp 3.11.0).  It touches nothing but an optional marker directory
+//! SDK (rmcp).  It touches nothing but an optional marker directory
 //! the test owns.
 //!
 //! Tools:
@@ -255,10 +255,51 @@ pub fn prompt_text(name: &str) -> String {
     format!("Say hello to {name} from the synthetic fixture.")
 }
 
+const SOAK_RECEIPTS_ENABLED: &str = "soak-receipts.enabled";
+const SOAK_RECEIPTS_LOG: &str = "soak-receipts.log";
+const MAX_SOAK_RECEIPT_SEQUENCE: u32 = 1_000_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SoakReceipt {
+    worker_index: u8,
+    sequence: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SoakReceiptsMode {
+    Disabled,
+    Enabled,
+    CheckFailed,
+}
+
+fn parse_soak_receipt_marker(marker: &str) -> Option<SoakReceipt> {
+    let (worker_index, sequence) = if let Some(sequence) = marker.strip_prefix("warm-a-mcp-") {
+        (0, sequence)
+    } else if let Some(sequence) = marker.strip_prefix("probe-m0-") {
+        (1, sequence)
+    } else {
+        (2, marker.strip_prefix("probe-m1-")?)
+    };
+    if sequence.is_empty()
+        || (sequence.len() > 1 && sequence.starts_with('0'))
+        || !sequence.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let sequence = sequence.parse::<u32>().ok()?;
+    (1..=MAX_SOAK_RECEIPT_SEQUENCE)
+        .contains(&sequence)
+        .then_some(SoakReceipt {
+            worker_index,
+            sequence,
+        })
+}
+
 /// The fixture server.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct FixtureServer {
     marker_dir: Option<Arc<PathBuf>>,
+    soak_receipts_mode: SoakReceiptsMode,
     /// Resource URIs a legacy (2025-11-25) client subscribed to on this
     /// server instance.  One stdio child serves one session, so this is
     /// per session there.
@@ -305,8 +346,20 @@ async fn own_subscriptions(mut commands: mpsc::Receiver<SubscriptionCommand>) {
 impl FixtureServer {
     #[must_use]
     pub fn new(marker_dir: Option<PathBuf>) -> Self {
+        let soak_receipts_mode = match marker_dir.as_deref() {
+            None => SoakReceiptsMode::Disabled,
+            Some(dir) => match std::fs::metadata(dir.join(SOAK_RECEIPTS_ENABLED)) {
+                Ok(metadata) if metadata.is_file() => SoakReceiptsMode::Enabled,
+                Ok(_) => SoakReceiptsMode::Disabled,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    SoakReceiptsMode::Disabled
+                }
+                Err(_) => SoakReceiptsMode::CheckFailed,
+            },
+        };
         Self {
             marker_dir: marker_dir.map(Arc::new),
+            soak_receipts_mode,
             subscriptions: Arc::default(),
         }
     }
@@ -348,6 +401,63 @@ impl FixtureServer {
             let _ = file.write_all(format!("{line}\n").as_bytes()).await;
             let _ = file.flush().await;
         }
+    }
+
+    fn soak_receipts_enabled(&self) -> Result<bool, ErrorData> {
+        match self.soak_receipts_mode {
+            SoakReceiptsMode::Disabled => Ok(false),
+            SoakReceiptsMode::Enabled => Ok(true),
+            SoakReceiptsMode::CheckFailed => Err(ErrorData::internal_error(
+                "soak receipt opt-in check failed",
+                None,
+            )),
+        }
+    }
+
+    async fn append_soak_receipt(
+        &self,
+        receipt: SoakReceipt,
+        complete: bool,
+    ) -> Result<(), ErrorData> {
+        let Some(dir) = &self.marker_dir else {
+            return Err(ErrorData::internal_error("soak receipt write failed", None));
+        };
+        let phase = if complete { "complete" } else { "begin" };
+        let line = format!("{phase} {} {}\n", receipt.worker_index, receipt.sequence);
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(SOAK_RECEIPTS_LOG))
+            .await
+            .map_err(|_| ErrorData::internal_error("soak receipt write failed", None))?;
+        file.write_all(line.as_bytes())
+            .await
+            .map_err(|_| ErrorData::internal_error("soak receipt write failed", None))?;
+        file.flush()
+            .await
+            .map_err(|_| ErrorData::internal_error("soak receipt write failed", None))?;
+        Ok(())
+    }
+
+    async fn begin_echo_receipt(
+        &self,
+        marker: Option<&str>,
+    ) -> Result<Option<SoakReceipt>, ErrorData> {
+        if !self.soak_receipts_enabled()? {
+            return Ok(None);
+        }
+        let receipt = marker
+            .and_then(parse_soak_receipt_marker)
+            .ok_or_else(|| ErrorData::invalid_params("invalid synthetic echo marker", None))?;
+        self.append_soak_receipt(receipt, false).await?;
+        Ok(Some(receipt))
+    }
+
+    async fn complete_echo_receipt(&self, receipt: Option<SoakReceipt>) -> Result<(), ErrorData> {
+        if let Some(receipt) = receipt {
+            self.append_soak_receipt(receipt, true).await?;
+        }
+        Ok(())
     }
 
     /// Write `waiting-<name>` and wait for `release-<name>`.  Returns whether
@@ -455,6 +565,12 @@ impl FixtureServer {
             tokio::time::sleep(RELEASE_POLL).await;
         }
         false
+    }
+}
+
+impl Default for FixtureServer {
+    fn default() -> Self {
+        Self::new(None)
     }
 }
 
@@ -945,6 +1061,18 @@ impl ServerHandler for FixtureServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let echo_receipt = if request.name.as_ref() == "echo"
+            && self.soak_receipts_mode != SoakReceiptsMode::Disabled
+        {
+            let marker = request
+                .arguments
+                .as_ref()
+                .and_then(|arguments| arguments.get("marker"))
+                .and_then(serde_json::Value::as_str);
+            self.begin_echo_receipt(marker).await?
+        } else {
+            None
+        };
         self.record("invocations.log", &request.name).await;
         match request.name.as_ref() {
             "echo" => {
@@ -953,11 +1081,13 @@ impl ServerHandler for FixtureServer {
                     "meta": context.meta,
                 })
                 .to_string();
-                Ok(CallToolResult::success(vec![
+                let response = CallToolResult::success(vec![
                     ContentBlock::text(text),
                     ContentBlock::image(IMAGE_PNG_BASE64, "image/png"),
                 ])
-                .into())
+                .into();
+                self.complete_echo_receipt(echo_receipt).await?;
+                Ok(response)
             }
             "progress" => {
                 let steps = argument_u64(&request, "steps", 3).min(100);
@@ -1341,7 +1471,98 @@ pub async fn serve_http(
 
 #[cfg(test)]
 mod tests {
-    use super::{FixtureServer, SubscriptionCommand};
+    use super::{
+        FixtureServer, SOAK_RECEIPTS_ENABLED, SOAK_RECEIPTS_LOG, SoakReceipt, SubscriptionCommand,
+        parse_soak_receipt_marker,
+    };
+
+    #[test]
+    fn soak_receipt_markers_are_strict_and_reformatted() {
+        assert_eq!(
+            parse_soak_receipt_marker("warm-a-mcp-1"),
+            Some(SoakReceipt {
+                worker_index: 0,
+                sequence: 1,
+            })
+        );
+        assert_eq!(
+            parse_soak_receipt_marker("probe-m0-42"),
+            Some(SoakReceipt {
+                worker_index: 1,
+                sequence: 42,
+            })
+        );
+        assert_eq!(
+            parse_soak_receipt_marker("probe-m1-1000000"),
+            Some(SoakReceipt {
+                worker_index: 2,
+                sequence: 1_000_000,
+            })
+        );
+        for marker in [
+            "warm-a-mcp-0",
+            "probe-m0-01",
+            "probe-m1-1000001",
+            "probe-m2-1",
+            "probe-m0-1x",
+            "probe-m0-",
+        ] {
+            assert_eq!(parse_soak_receipt_marker(marker), None, "{marker}");
+        }
+    }
+
+    #[tokio::test]
+    async fn soak_receipts_are_opt_in_and_payload_free() {
+        let directory = tempfile::tempdir().expect("temporary marker directory");
+        let disabled = FixtureServer::new(Some(directory.path().to_path_buf()));
+        assert_eq!(
+            disabled
+                .begin_echo_receipt(Some("probe-m0-42"))
+                .await
+                .expect("absent opt-in is not an error"),
+            None
+        );
+
+        tokio::fs::write(directory.path().join(SOAK_RECEIPTS_ENABLED), b"enabled")
+            .await
+            .expect("enable receipts");
+        let server = FixtureServer::new(Some(directory.path().to_path_buf()));
+        let receipt = server
+            .begin_echo_receipt(Some("probe-m0-42"))
+            .await
+            .expect("valid marker")
+            .expect("enabled receipt");
+        server
+            .complete_echo_receipt(Some(receipt))
+            .await
+            .expect("complete receipt");
+
+        let log = tokio::fs::read_to_string(directory.path().join(SOAK_RECEIPTS_LOG))
+            .await
+            .expect("receipt log");
+        assert_eq!(log, "begin 1 42\ncomplete 1 42\n");
+        assert!(!log.contains("probe-m0"));
+    }
+
+    #[tokio::test]
+    async fn opted_in_invalid_marker_and_write_failure_are_errors() {
+        let directory = tempfile::tempdir().expect("temporary marker directory");
+        tokio::fs::write(directory.path().join(SOAK_RECEIPTS_ENABLED), b"enabled")
+            .await
+            .expect("enable receipts");
+        let server = FixtureServer::new(Some(directory.path().to_path_buf()));
+        assert!(
+            server
+                .begin_echo_receipt(Some("probe-m0-01"))
+                .await
+                .is_err()
+        );
+
+        tokio::fs::create_dir(directory.path().join(SOAK_RECEIPTS_LOG))
+            .await
+            .expect("make receipt path unwritable");
+        assert!(server.begin_echo_receipt(Some("probe-m0-2")).await.is_err());
+    }
 
     /// The owning task applies commands in the order they were queued, and
     /// every clone of a server reaches the same set.

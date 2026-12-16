@@ -5,6 +5,14 @@ Production follows `main`, with `site` as the root directory and files outside
 that root excluded. Pushes to the production branch trigger Vercel builds.
 Both pages offer System, Light and Dark themes with browser-local persistence.
 
+The guest handout at `/agent-uplink-demo.pdf` contains the public URL and
+the same QR image as the website. Regenerate it with
+`python3 scripts/build-demo-handout.py` from the repository root with
+ReportLab installed. Never include a pairing code or enrollment invitation.
+The AWS preflight at `/docs/production` is a browser-only checklist. Its
+optional Envoy section and progress reset on reload. To check the interactive
+controls separately, run `SITE_ONLY=production node site/verify.cjs`.
+
 ## Design system and themes
 
 `theme.css` is the single token file for the home page, the docs, the
