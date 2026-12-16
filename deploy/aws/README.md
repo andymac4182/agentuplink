@@ -341,6 +341,13 @@ the pinned Node `v26.15.0` runtime privately under `/opt/agentuplink/runtime`
 and does not replace the system Node. The replica is staged and activated
 only after the first relay catalog is ready.
 
+The phone portal accepts TLS 1.3 with hybrid or classical exchange to support
+browsers. Its own connection to `127.0.0.1:8443` verifies the relay against
+the public demo hostname and requires `X25519MLKEM768`. This applies to
+pairing, enrollment checks and service calls. The public relay certificate
+still uses ECDSA. Upgrade the relay before the phone portal when updating an
+older host. A relay that lacks hybrid exchange cannot accept phone requests.
+
 Use `X-Exit-Node-Group-ID` in place of `X-Exit-Node-ID` with the shared service
 ID from the first entry in `host/replica/phone/tester.json`. Keep both the
 tenant and principal the same. The two exit nodes run as separate OS accounts

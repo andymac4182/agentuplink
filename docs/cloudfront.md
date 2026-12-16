@@ -123,7 +123,8 @@ place to pass the caller's relay bearer or an origin credential.
 The relay accepts a single [RFC 9440](https://www.rfc-editor.org/rfc/rfc9440.html)
 `Client-Cert` byte sequence and an optional ordered list of intermediates
 in one or more `Client-Cert-Chain` fields. The combined limit is four
-certificates and 32 KiB of encoded certificate headers. A previous
+certificates, 32 KiB of encoded certificate values and 16 KiB of decoded DER.
+See the [measured ML-DSA certificate sizes](aws-pqc-compatibility.md#certificate-size-and-transport-constraints). A previous
 viewer on the same origin connection cannot authorize the next request.
 
 The live CloudFront distribution percent-encodes `+`, `/` and `=` inside

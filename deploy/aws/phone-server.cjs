@@ -220,7 +220,10 @@ function callRelay(domain, token, target, route, workload) {
   return new Promise((resolve, reject) => {
     const outgoing = https.request({
       host: '127.0.0.1', port: 8443, servername: domain, path: route,
-      method: 'GET', agent: false, minVersion: 'TLSv1.3', signal: AbortSignal.timeout(15000),
+      // Both processes on this hop support hybrid exchange. The browser's
+      // ability to reach the phone site must not set policy for the relay.
+      method: 'GET', agent: false, signal: AbortSignal.timeout(15000),
+      minVersion: 'TLSv1.3', ecdhCurve: 'X25519MLKEM768',
       headers: {
         Host: domain + ':8443', Authorization: 'Bearer ' + token,
         ...(target.group ? {'X-Exit-Node-Group-ID': target.group} : {'X-Exit-Node-ID': target.device}),

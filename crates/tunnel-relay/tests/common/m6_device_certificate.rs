@@ -91,7 +91,7 @@ pub(super) fn issue_mldsa_device_certificate(
         .unwrap_or(now - time::Duration::minutes(1));
     params.not_after = not_after
         .map(|value| time::OffsetDateTime::from_unix_timestamp(value).expect("notAfter"))
-        .unwrap_or(now + time::Duration::days(2));
+        .unwrap_or(now + time::Duration::days(1));
     let certificate = params
         .signed_by(&public_key, &issuer)
         .expect("issue device certificate");

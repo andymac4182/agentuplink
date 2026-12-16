@@ -1,4 +1,4 @@
-// No network or credentials. Verify the portal contract with synthetic sessions.
+// Synthetic sessions only. The TLS contract uses ephemeral loopback listeners.
 'use strict';
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
@@ -29,7 +29,7 @@ function fixture(configuredTargets = targets, responder, enrollment, extras = {}
   const auth = {authorization: 'Bearer ' + token};
   let wait;
   const app = createTester({
-    domain, targets: configuredTargets, assets: new Map(), now: () => now, enrollment, ...extras,
+    domain, targets: configuredTargets, assets: new Map(), now: () => now, enrollment,
     dispatch: async (server, bearer, target, route, workload) => {
       assert.equal(server, domain);
       calls.push({target, route});
@@ -37,6 +37,7 @@ function fixture(configuredTargets = targets, responder, enrollment, extras = {}
       if (responder) return responder(server, bearer, target, route, workload);
       return {status: bearer === token ? 200 : 401, elapsed_ms: 23, body: 'ok'};
     },
+    ...extras,
   });
   const send = (route, data, cookie = '', headers = {}) => new Promise(resolve => {
     const body = JSON.stringify(data ?? {});
@@ -60,6 +61,49 @@ function fixture(configuredTargets = targets, responder, enrollment, extras = {}
   });
   return {send, auth, calls, advance: ms => { now += ms; }, wait: promise => { wait = promise; }};
 }
+
+test('phone approvals reach the relay only over hybrid TLS 1.3', async t => {
+  const https = require('node:https');
+  const {once} = require('node:events');
+  const {execFileSync} = require('node:child_process');
+  const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'phone-relay-'));
+  t.after(() => fs.rmSync(tmp, {recursive: true, force: true}));
+  const keyFile = path.join(tmp, 'key.pem');
+  const cert = execFileSync('openssl', [
+    'req', '-new', '-x509', '-newkey', 'ML-DSA-65', '-noenc', '-keyout', keyFile,
+    '-days', '1', '-subj', '/CN=' + domain, '-addext', 'subjectAltName=DNS:' + domain,
+  ], {stdio: ['ignore', 'pipe', 'pipe']});
+  const key = fs.readFileSync(keyFile);
+  // Use the real dispatch with only the port and trust anchor redirected.
+  const request = https.request;
+  let port;
+  t.mock.method(https, 'request', (options, callback) => {
+    assert.equal(options.host, '127.0.0.1');
+    assert.equal(options.port, 8443);
+    assert.equal(options.servername, domain);
+    return request({...options, port, ca: cert}, callback);
+  });
+  for (const group of ['X25519MLKEM768', 'X25519']) {
+    const requests = [];
+    const server = https.createServer({key, cert, minVersion: 'TLSv1.3', ecdhCurve: group}, (req, res) => {
+      requests.push([req.socket.getProtocol(), req.url]);
+      res.end('ok');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      port = server.address().port;
+      const {send, auth} = fixture(targets, null, null, {dispatch: undefined});
+      const pair = await send('pair', {});
+      const result = await send('approve', {code: pair.data.code}, '', auth);
+      const hybrid = group === 'X25519MLKEM768';
+      assert.equal(result.status, hybrid ? 200 : 502);
+      assert.deepEqual(requests, hybrid ? [['TLSv1.3', '/status']] : []);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  }
+});
 
 test('the hosted phone works before enrollment.json exists, including the periodic expiry tick', async () => {
   for (const configured of [targets, groupTargets]) {

@@ -688,6 +688,13 @@ mod tests {
 
     #[tokio::test]
     async fn pool_reports_all_candidates_down_and_honors_cancellation() {
+        // Refuse TLS before HTTP handoff on both origins. Closed TCP ports
+        // can take seconds to report refusal on Windows and may be reused.
+        async fn refuse_tls(listener: &TcpListener) {
+            let (mut stream, _) = listener.accept().await.expect("accept TLS connection");
+            assert_eq!(stream.read_u8().await.expect("TLS record"), 0x16);
+        }
+
         let first = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("first listener");
@@ -698,19 +705,22 @@ mod tests {
         let second_address = second.local_addr().expect("second address");
         let config = HttpProxyConfig {
             upstreams: vec![
-                format!("http://{first_address}"),
-                format!("http://{second_address}"),
+                format!("https://{first_address}"),
+                format!("https://{second_address}"),
             ],
             ..HttpProxyConfig::default()
         };
-        drop((first, second));
         let export = config.export().expect("pool export");
-        let failed = tokio::time::timeout(
-            Duration::from_secs(2),
-            export.handler.call(synthetic_request("/all-down")),
-        )
-        .await
-        .expect("all-down timeout");
+        let ((), (), failed) =
+            tokio::time::timeout(CONNECT_TIMEOUT + Duration::from_secs(1), async {
+                tokio::join!(
+                    refuse_tls(&first),
+                    refuse_tls(&second),
+                    export.handler.call(synthetic_request("/all-down")),
+                )
+            })
+            .await
+            .expect("all-down timeout");
         assert!(failed.is_err());
 
         let cancellation = CancellationToken::new();
@@ -719,7 +729,10 @@ mod tests {
         request
             .extensions_mut()
             .insert(HandlerCancellation(cancellation));
-        assert!(export.handler.call(request).await.is_err());
+        let cancelled = tokio::time::timeout(Duration::from_secs(1), export.handler.call(request))
+            .await
+            .expect("cancelled request must not wait for a connection");
+        assert!(cancelled.is_err());
     }
 
     #[test]

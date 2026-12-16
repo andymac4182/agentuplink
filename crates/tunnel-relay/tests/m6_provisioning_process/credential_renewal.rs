@@ -3,8 +3,8 @@
 //! at the explicit overlap deadline.
 //!
 //! This is deliberately a process gate. The relay and client are the shipped
-//! binaries, the issuer is OpenSSL, and Redis is the disposable authority used
-//! by the parent provisioning fixture. The test does not write catalog keys
+//! binaries. The parent fixture uses a synthetic ML-DSA-65 issuer and a
+//! disposable Redis authority. The test does not write catalog keys
 //! directly: the only catalog mutation after the initial bootstrap is the
 //! operator's add-credential command.
 
@@ -131,10 +131,9 @@ fn write_credential_record(
     .expect("write credential records");
 }
 
-fn issue_ca(fixture: &Provisioned, dir: &Path, label: &str) -> (PathBuf, PathBuf) {
+fn issue_ca(dir: &Path, label: &str) -> (PathBuf, PathBuf) {
     let ca = dir.join(format!("{label}-ca.pem"));
     let key = dir.join(format!("{label}-ca-key.pem"));
-    let _ = fixture;
     super::write_mldsa_device_ca(&ca, &key, &format!("M6-C56 {label} CA"));
     (ca, key)
 }
@@ -145,10 +144,17 @@ fn issue_certificate(
     ca: &Path,
     ca_key: &Path,
     output: &Path,
-    label: &str,
+    expires: DateTime<Utc>,
 ) {
-    let _ = label;
-    super::issue_mldsa_device_certificate(csr, ca, ca_key, output, fixture.device, None, None);
+    super::issue_mldsa_device_certificate(
+        csr,
+        ca,
+        ca_key,
+        output,
+        fixture.device,
+        None,
+        Some(expires.timestamp()),
+    );
 }
 
 fn prepare_successor(fixture: &Provisioned) -> (PathBuf, PathBuf) {
@@ -437,7 +443,13 @@ async fn drill() {
     );
 
     let (successor_dir, csr) = prepare_successor(&fixture);
-    let (rogue_ca, rogue_ca_key) = issue_ca(&fixture, &successor_dir, "rogue");
+    // X.509 timestamps have second precision. Even if issuance happens in
+    // one second, each successor must outlive its predecessor (24h initially)
+    // and expire before the two-day CA. Keep the untrusted control identical.
+    let issued = Utc::now();
+    let first_expiry = issued + ChronoDuration::hours(30);
+    let second_expiry = issued + ChronoDuration::hours(36);
+    let (rogue_ca, rogue_ca_key) = issue_ca(&successor_dir, "rogue");
     let rogue_certificate = successor_dir.join("rogue-cert.pem");
     issue_certificate(
         &fixture,
@@ -445,7 +457,7 @@ async fn drill() {
         &rogue_ca,
         &rogue_ca_key,
         &rogue_certificate,
-        "rogue",
+        first_expiry,
     );
     let successor_credential = Uuid::new_v4();
     let rogue_record = successor_dir.join("rogue-credential.toml");
@@ -504,7 +516,7 @@ async fn drill() {
         &fixture.device_ca,
         &fixture.device_ca_key,
         &trusted_certificate,
-        "trusted successor",
+        first_expiry,
     );
     // Redis must refuse a valid certificate paired with the wrong owner.
     let bad_owner = Uuid::new_v4();
@@ -590,6 +602,22 @@ async fn drill() {
         2,
         "same device must now have old and new credentials"
     );
+    let assert_catalog_expiry = |credential, expected: DateTime<Utc>| {
+        let stored = credential_field(
+            &fixture,
+            tenant,
+            fixture.device,
+            credential,
+            "expires_at_us",
+        )
+        .expect("successor credential expiry");
+        assert_eq!(
+            stored,
+            (expected.timestamp() * 1_000_000).to_string(),
+            "catalog must preserve the certificate’s whole-second notAfter"
+        );
+    };
+    assert_catalog_expiry(successor_credential, first_expiry);
     let old_expiry = credential_field(
         &fixture,
         tenant,
@@ -751,7 +779,7 @@ async fn drill() {
         &fixture.device_ca,
         &fixture.device_ca_key,
         &trusted_successor_two_certificate,
-        "trusted second successor",
+        second_expiry,
     );
     let successor_two_credential = Uuid::new_v4();
     let overlap_until_two = Utc::now() + HANDOFF_OVERLAP;
@@ -775,6 +803,7 @@ async fn drill() {
         "add second credential",
         &mut add_credential_command(&fixture, &record_two, false),
     );
+    assert_catalog_expiry(successor_two_credential, second_expiry);
     command_output(
         &fixture,
         "install the second registered successor",
