@@ -38,6 +38,7 @@
             <li>Keep that terminal open. Ask the admin to test the client, then press Control-C to stop. A new invitation is needed after an hour.</li>
           </ol>
           <div id="guest-command"></div>
+          <p>The command uses Secure Enclave or a TPM when available. Check the key storage shown in your terminal. For hardware only, change <code>prefer-hardware</code> to <code>require-hardware</code> before you start.</p>
           <p>Expired or already used? Ask the admin for a fresh invitation. Never send the private key or the profile folder.</p>
         </details>
         <section class="journey" aria-labelledby="journey-title">
@@ -145,7 +146,7 @@
           <a href="https://agentuplink.dev/docs/configure">Build a configuration for your own relay</a>
         </details>
         <div class="admin-footer">
-          <span id="session-expiry" class="helper-text">Session expires in 10 minutes</span>
+          <span id="session-expiry" class="helper-text">Session expires in 15 minutes</span>
           <button id="logout-button" class="button button-secondary" type="button">Sign out</button>
         </div>
         <p id="admin-error" class="error-text" role="alert" hidden></p>

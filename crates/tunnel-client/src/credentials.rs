@@ -5,10 +5,10 @@
 //! accepts only a certificate whose public key matches that pending key and a
 //! separately supplied server CA bundle.
 
-use crate::config::{CredentialConfig, RuntimeConfig};
+use crate::config::{CredentialConfig, DeviceKeyPolicy, RuntimeConfig};
 use rcgen::{CertificateParams, DnType, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::sign::CertifiedKey;
+use rustls::sign::{CertifiedKey, SigningKey};
 use std::{
     error::Error,
     fmt,
@@ -21,6 +21,7 @@ use std::{
     fs::OpenOptions,
     io::{Read, Write},
 };
+use tunnel_device_key::{Error as HardwareKeyError, HardwareKey};
 use tunnel_identity::{
     CertificateRole, TlsIdentityError, leaf_identity_from_der,
     pem::{certs, private_key},
@@ -31,6 +32,8 @@ use tunnel_identity::{
 pub struct CsrOutput {
     pub key_path: PathBuf,
     pub csr_path: PathBuf,
+    /// The file at `key_path` contains a provider reference.
+    pub hardware_backed: bool,
 }
 
 /// Result of importing a matching certificate chain and CA bundle.
@@ -65,36 +68,72 @@ pub fn create_csr(
     ensure_parent(&key_path, true)?;
     ensure_parent(&csr_path, false)?;
 
-    let (key_pem, csr_pem) = generate_request(&config.device_id)?;
+    let (key_bytes, csr_pem) =
+        generate_request_with_policy(&config.device_id, config.credentials.key_policy)?;
 
+    let key_bytes = zeroize::Zeroizing::new(key_bytes);
+    let hardware_backed = HardwareKey::is_reference(&key_bytes);
     // Write the key first with create_new.  If the second write fails, the
     // key is deliberately left as a pending credential and can be retried
     // without silently replacing it.
-    write_new(&key_path, key_pem.as_bytes(), true)?;
+    write_new(&key_path, &key_bytes, true)?;
     write_new(&csr_path, csr_pem.as_bytes(), false)?;
-    Ok(CsrOutput { key_path, csr_path })
+    Ok(CsrOutput {
+        key_path,
+        csr_path,
+        hardware_backed,
+    })
 }
 
-/// A fresh local ECDSA key and a PEM CSR for it naming `device/<device_id>`,
-/// as `(key PEM, CSR PEM)`.  Shared by `credentials create`,
-/// `credentials renew` (M0-07), and the in-memory embedding API, so a renewal
-/// request is the same request an enrolment makes.  The cryptographic
-/// generation itself is portable; only the file-writing wrapper above is
-/// Unix-only because it needs owner-only filesystem permissions.
-pub(crate) fn generate_request(device_id: &str) -> Result<(String, String), CredentialError> {
-    let key_pair =
-        KeyPair::generate().map_err(|error| CredentialError::Provision(error.to_string()))?;
+/// Generate a fresh CSR using the selected key policy.  Hardware references
+/// are the only bytes retained for a hardware-backed key; the private key is
+/// never serialized into the CSR output or the profile.
+pub(crate) fn generate_request_with_policy(
+    device_id: &str,
+    policy: DeviceKeyPolicy,
+) -> Result<(Vec<u8>, String), CredentialError> {
     let mut params = CertificateParams::default();
     params
         .distinguished_name
         .push(DnType::CommonName, format!("device/{device_id}"));
+
+    if matches!(&policy, DeviceKeyPolicy::Software) {
+        return generate_software_request(params);
+    }
+
+    match HardwareKey::create() {
+        Ok((key, reference)) => {
+            let key_pair = KeyPair::from_remote(Box::new(key))
+                .map_err(|error| CredentialError::Provision(error.to_string()))?;
+            let csr = params
+                .serialize_request(&key_pair)
+                .map_err(|error| CredentialError::Provision(error.to_string()))?;
+            let csr_pem = csr
+                .pem()
+                .map_err(|error| CredentialError::Provision(error.to_string()))?;
+            Ok((reference, csr_pem))
+        }
+        Err(HardwareKeyError::Unavailable)
+            if matches!(&policy, DeviceKeyPolicy::PreferHardware) =>
+        {
+            generate_software_request(params)
+        }
+        Err(error) => Err(hardware_error(error)),
+    }
+}
+
+fn generate_software_request(
+    params: CertificateParams,
+) -> Result<(Vec<u8>, String), CredentialError> {
+    let key_pair =
+        KeyPair::generate().map_err(|error| CredentialError::Provision(error.to_string()))?;
     let csr = params
         .serialize_request(&key_pair)
         .map_err(|error| CredentialError::Provision(error.to_string()))?;
     let csr_pem = csr
         .pem()
         .map_err(|error| CredentialError::Provision(error.to_string()))?;
-    Ok((key_pair.serialize_pem(), csr_pem))
+    Ok((key_pair.serialize_pem().into_bytes(), csr_pem))
 }
 
 /// Generate a device CSR entirely in memory.
@@ -104,10 +143,28 @@ pub(crate) fn generate_request(device_id: &str) -> Result<(String, String), Cred
 /// generating any private material.  The returned pair is `(private-key PEM,
 /// CSR PEM)` and is never written, logged, or included in an error.
 pub fn generate_device_csr(device_id: &str) -> Result<(String, String), CredentialError> {
+    let (key, csr) = generate_device_csr_with_policy(device_id, DeviceKeyPolicy::Software)?;
+    let pem = String::from_utf8(key)
+        .map_err(|_| CredentialError::Provision("generated software key was not UTF-8".into()))?;
+    Ok((pem, csr))
+}
+
+/// Create a device request in memory with an explicit storage policy.
+///
+/// Keep the first return value in a private store on this device. It contains
+/// a provider reference for hardware, or private PEM for software. Send only
+/// the second value (a CSR) to the issuer. Reopen the first value with
+/// [`PinnedCredentials::from_device_key`] and the same policy after issuance.
+/// A Windows host that abandons an enrollment can remove its persisted key
+/// with [`HardwareKey::open`] and [`HardwareKey::delete`].
+pub fn generate_device_csr_with_policy(
+    device_id: &str,
+    policy: DeviceKeyPolicy,
+) -> Result<(Vec<u8>, String), CredentialError> {
     if device_id.parse::<uuid::Uuid>().is_err() {
         return Err(CredentialError::InvalidDeviceId);
     }
-    generate_request(device_id)
+    generate_request_with_policy(device_id, policy)
 }
 
 /// Validate and import an externally issued certificate and server trust
@@ -145,7 +202,10 @@ fn import_certificate_at(
     server_ca_source: &Path,
     now_unix: i64,
 ) -> Result<ImportedCredential, CredentialError> {
-    let key = load_private_key(&config.credentials.client_key)?;
+    let key = load_signing_key(
+        &config.credentials.client_key,
+        config.credentials.key_policy,
+    )?;
     let certificate_chain = load_certificates(certificate_source)?;
     if certificate_chain.is_empty() {
         return Err(CredentialError::NoCertificates(
@@ -155,7 +215,7 @@ fn import_certificate_at(
     // Every refusal below is classified before any file is installed, so an
     // operator is told which of the certificate's properties is wrong rather
     // than one catch-all "key mismatch" (task row M6-C25).
-    verify_certificate_key(&certificate_chain, key)?;
+    verify_certificate_signing_key(&certificate_chain, key)?;
     verify_device_role(&certificate_chain[0], &config.device_id)?;
     let not_yet_valid_until = check_import_validity(&certificate_chain[0], now_unix)?;
 
@@ -252,11 +312,37 @@ pub fn verify_certificate_key(
     // The ring provider's `load_private_key`, on a borrow.
     let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
         .map_err(|error| CredentialError::UnsupportedPrivateKey(error.to_string()))?;
+    verify_certificate_signing_key(chain, signing_key)
+}
+
+/// Check a certificate chain against a software or hardware-backed signer.
+/// The signer must expose its public SPKI; opaque keys without that relation
+/// are refused by the TLS identity builder before they can reach a socket.
+pub fn verify_certificate_signing_key(
+    chain: &[CertificateDer<'static>],
+    signing_key: std::sync::Arc<dyn SigningKey>,
+) -> Result<(), CredentialError> {
+    let leaf = chain.first().ok_or_else(|| {
+        CredentialError::CertificateUnparseable("the chain has no end-entity certificate".into())
+    })?;
+    let (_, parsed) = x509_parser::parse_x509_certificate(leaf.as_ref())
+        .map_err(|error| CredentialError::CertificateUnparseable(error.to_string()))?;
+    let version = parsed.version();
+    if version != x509_parser::x509::X509Version::V3 {
+        return Err(CredentialError::UnsupportedCertificateVersion(
+            version.0.saturating_add(1),
+        ));
+    }
     // The same comparison `CertifiedKey::from_der` makes, taken apart so a
     // certificate the TLS stack refuses is not reported as a key mismatch.
-    // As there, a key that cannot report its public half is not a refusal.
+    // Hardware identities must also establish an exact SPKI match.
     match CertifiedKey::new(chain.to_vec(), signing_key).keys_match() {
-        Ok(()) | Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => Ok(()),
+        Ok(()) => Ok(()),
+        Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => {
+            Err(CredentialError::UnsupportedPrivateKey(
+                "the signing key did not expose its public key".into(),
+            ))
+        }
         Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch)) => Err(
             CredentialError::KeyMismatch("the certificate's public key is not this key's".into()),
         ),
@@ -342,9 +428,10 @@ pub fn load_client_config(
     credentials: &CredentialConfig,
 ) -> Result<std::sync::Arc<rustls::ClientConfig>, CredentialError> {
     let pinned = pinned_or_read(credentials)?;
-    tunnel_identity::load_client_config_from_pem_with_alpn(
+    let signing_key = pinned.signer_for_policy(credentials.key_policy)?;
+    tunnel_identity::load_client_config_from_signing_key_with_alpn(
         &pinned.certificate_pem,
-        &pinned.key_pem,
+        signing_key,
         &pinned.server_ca_pem,
         &[b"http/1.1"],
     )
@@ -356,7 +443,10 @@ pub(crate) fn pinned_or_read(
     credentials: &CredentialConfig,
 ) -> Result<PinnedCredentials, CredentialError> {
     match &credentials.pinned {
-        Some(pinned) => Ok(pinned.clone()),
+        Some(pinned) => {
+            pinned.signer_for_policy(credentials.key_policy)?;
+            Ok(pinned.clone())
+        }
         None => PinnedCredentials::read(credentials),
     }
 }
@@ -369,6 +459,12 @@ pub fn load_key_proof_client_config(
     credentials: &CredentialConfig,
 ) -> Result<std::sync::Arc<rustls::ClientConfig>, CredentialError> {
     let pinned = pinned_or_read(credentials)?;
+    // Verification of the server-only TLS leg does not compare the client
+    // certificate to its key. Reject a mismatched proof pair before dialing.
+    verify_certificate_signing_key(
+        &pinned.certificate_chain()?,
+        std::sync::Arc::clone(&pinned.signing_key),
+    )?;
     tunnel_identity::load_server_auth_client_config_from_pem_with_alpn(
         pinned.server_ca_pem(),
         &[b"http/1.1"],
@@ -376,8 +472,10 @@ pub fn load_key_proof_client_config(
     .map_err(|error| CredentialError::Tls(error.to_string()))
 }
 
-/// The bytes of a profile's certificate chain, private key and server trust,
-/// read once (task row M0-07).
+/// The bytes of a profile's certificate chain, key material and server trust,
+/// read once (task row M0-07). The key bytes are either software PEM or a
+/// provider-owned hardware reference; the private key never enters this
+/// struct for a hardware profile.
 ///
 /// `connect` pins these when it starts.  Before M0-07 every session and
 /// every data-socket rotation re-read the three files, so a credential
@@ -388,29 +486,61 @@ pub fn load_key_proof_client_config(
 /// through a stop and a start; pinning is what makes that true.
 ///
 /// `Debug` shows only lengths: the key bytes must never reach a log.
-#[derive(Clone, PartialEq, Eq)]
 pub struct PinnedCredentials {
     certificate_pem: std::sync::Arc<[u8]>,
     /// Wiped when the last clone is dropped. This covers only this copy:
-    /// the TLS configuration built from it holds its own parsed key.
+    /// the TLS configuration and key-proof signer share the parsed signer.
     key_pem: std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>,
     server_ca_pem: std::sync::Arc<[u8]>,
+    signing_key: std::sync::Arc<dyn SigningKey>,
+    key_storage: KeyStorage,
 }
+
+impl Clone for PinnedCredentials {
+    fn clone(&self) -> Self {
+        Self {
+            certificate_pem: std::sync::Arc::clone(&self.certificate_pem),
+            key_pem: std::sync::Arc::clone(&self.key_pem),
+            server_ca_pem: std::sync::Arc::clone(&self.server_ca_pem),
+            signing_key: std::sync::Arc::clone(&self.signing_key),
+            key_storage: self.key_storage,
+        }
+    }
+}
+
+impl PartialEq for PinnedCredentials {
+    fn eq(&self, other: &Self) -> bool {
+        self.certificate_pem == other.certificate_pem
+            && self.key_pem.as_ref().as_slice() == other.key_pem.as_ref().as_slice()
+            && self.server_ca_pem == other.server_ca_pem
+            && self.key_storage == other.key_storage
+    }
+}
+
+impl Eq for PinnedCredentials {}
 
 impl PinnedCredentials {
     /// Read the three files the profile names, with the same errors a
     /// session's own read reports.
     pub fn read(credentials: &CredentialConfig) -> Result<Self, CredentialError> {
         let read = |path: &Path| fs::read(path).map_err(CredentialError::Io);
+        let key_pem = zeroize::Zeroizing::new(read(&credentials.client_key)?);
+        // Validate the policy and provider envelope at the same snapshot used
+        // for the pinned bytes.  This prevents a required-hardware profile
+        // from starting with a PEM key and prevents a hardware reference from
+        // being silently treated as software after a policy edit.
+        let (signing_key, key_storage) = signing_key_from_bytes(&key_pem, credentials.key_policy)?;
         Ok(Self {
             certificate_pem: read(&credentials.client_certificate)?.into(),
-            key_pem: std::sync::Arc::new(zeroize::Zeroizing::new(read(&credentials.client_key)?)),
+            key_pem: std::sync::Arc::new(key_pem),
             server_ca_pem: read(&credentials.server_ca)?.into(),
+            signing_key,
+            key_storage,
         })
     }
 
-    /// Pin credentials held in memory: the certificate chain, private key and
-    /// server trust bundle as PEM (task row E1-06).
+    /// Pin credentials held in memory: the certificate chain, software private
+    /// key and server trust bundle as PEM (task row E1-06).
     ///
     /// For an embedding application that keeps the device key in its own
     /// store (an OS keychain, an encrypted profile) and never writes it to a
@@ -441,10 +571,32 @@ impl PinnedCredentials {
         key_pem: Vec<u8>,
         server_ca_pem: &[u8],
     ) -> Result<Self, CredentialError> {
+        Self::from_device_key(
+            certificate_pem,
+            key_pem,
+            server_ca_pem,
+            DeviceKeyPolicy::Software,
+        )
+    }
+
+    /// Pin an externally issued chain, an opaque hardware reference or
+    /// software PEM and a server trust bundle without accessing profile files.
+    /// Reopening a hardware reference never falls back to a software key.
+    /// Set [`CredentialConfig::key_policy`] to the same policy on the profile.
+    pub fn from_device_key(
+        certificate_pem: &[u8],
+        key: Vec<u8>,
+        server_ca_pem: &[u8],
+        policy: DeviceKeyPolicy,
+    ) -> Result<Self, CredentialError> {
+        let key = zeroize::Zeroizing::new(key);
+        let (signing_key, key_storage) = signing_key_from_bytes(&key, policy)?;
         let pinned = Self {
             certificate_pem: certificate_pem.into(),
-            key_pem: std::sync::Arc::new(zeroize::Zeroizing::new(key_pem)),
+            key_pem: std::sync::Arc::new(key),
             server_ca_pem: server_ca_pem.into(),
+            signing_key,
+            key_storage,
         };
         let chain = pinned.certificate_chain()?;
         if chain.is_empty() {
@@ -452,8 +604,7 @@ impl PinnedCredentials {
                 "no certificate in the PEM input".into(),
             ));
         }
-        let key = private_key_from_pem(&pinned.key_pem)?;
-        verify_certificate_key(&chain, key)?;
+        verify_certificate_signing_key(&chain, std::sync::Arc::clone(&pinned.signing_key))?;
         if certificates_from_pem(&pinned.server_ca_pem)?.is_empty() {
             return Err(CredentialError::InvalidPem(
                 "no certificate in the server CA input".into(),
@@ -462,15 +613,28 @@ impl PinnedCredentials {
         Ok(pinned)
     }
 
-    /// The pinned private key, loaded for signing key proofs.  The DER
-    /// parsed on the way is wiped before this returns; the caller holds the
-    /// signer, not a copy of the key's encoding.
+    /// The pinned key, loaded for signing key proofs. Software DER is wiped
+    /// before this returns; hardware callers share the provider-backed signer.
     pub(crate) fn key_proof_signer(
         &self,
     ) -> Result<tunnel_identity::KeyProofSigner, CredentialError> {
-        let key = zeroize::Zeroizing::new(private_key_from_pem(&self.key_pem)?);
-        tunnel_identity::KeyProofSigner::new(&key)
+        tunnel_identity::KeyProofSigner::from_signing_key(std::sync::Arc::clone(&self.signing_key))
             .map_err(|error| CredentialError::Tls(error.to_string()))
+    }
+
+    fn signer_for_policy(
+        &self,
+        policy: DeviceKeyPolicy,
+    ) -> Result<std::sync::Arc<dyn SigningKey>, CredentialError> {
+        match (policy, self.key_storage) {
+            (DeviceKeyPolicy::Software, KeyStorage::Hardware) => {
+                Err(CredentialError::HardwareDisallowed)
+            }
+            (DeviceKeyPolicy::RequireHardware, KeyStorage::Software) => {
+                Err(CredentialError::HardwareRequired)
+            }
+            _ => Ok(std::sync::Arc::clone(&self.signing_key)),
+        }
     }
 
     /// The pinned server trust bundle, as PEM.
@@ -490,8 +654,7 @@ impl PinnedCredentials {
         let Ok(chain) = self.certificate_chain() else {
             return false;
         };
-        private_key_from_pem(&self.key_pem)
-            .is_ok_and(|key| verify_certificate_key(&chain, key).is_ok())
+        verify_certificate_signing_key(&chain, std::sync::Arc::clone(&self.signing_key)).is_ok()
     }
 }
 
@@ -526,6 +689,66 @@ pub(crate) fn private_key_from_pem(pem: &[u8]) -> Result<PrivateKeyDer<'static>,
     private_key(&mut unread)
         .map_err(|error| CredentialError::InvalidPem(error.to_string()))?
         .ok_or_else(|| CredentialError::InvalidPem("no private key in the PEM input".into()))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeyStorage {
+    Software,
+    Hardware,
+}
+
+fn hardware_error(error: HardwareKeyError) -> CredentialError {
+    match error {
+        HardwareKeyError::Unavailable => CredentialError::HardwareUnavailable,
+        HardwareKeyError::InvalidReference => CredentialError::HardwareInvalidReference,
+        HardwareKeyError::OperationFailed => CredentialError::HardwareOperationFailed,
+    }
+}
+
+fn signing_key_from_bytes(
+    bytes: &[u8],
+    policy: DeviceKeyPolicy,
+) -> Result<(std::sync::Arc<dyn SigningKey>, KeyStorage), CredentialError> {
+    // A valid provider envelope is never passed to a PEM parser.  Once such
+    // an envelope is on disk, reopening it is mandatory even if an operator
+    // later changes the profile policy to `software`.
+    if HardwareKey::contains_marker(bytes) {
+        if !HardwareKey::is_reference(bytes) {
+            return Err(CredentialError::HardwareInvalidReference);
+        }
+        if matches!(&policy, DeviceKeyPolicy::Software) {
+            return Err(CredentialError::HardwareDisallowed);
+        }
+        let key = HardwareKey::open(bytes).map_err(hardware_error)?;
+        return Ok((std::sync::Arc::new(key), KeyStorage::Hardware));
+    }
+    if matches!(&policy, DeviceKeyPolicy::RequireHardware) {
+        return Err(CredentialError::HardwareRequired);
+    }
+    let key = zeroize::Zeroizing::new(private_key_from_pem(bytes)?);
+    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+        .map_err(|error| CredentialError::UnsupportedPrivateKey(error.to_string()))?;
+    Ok((signing_key, KeyStorage::Software))
+}
+
+/// Load a software PEM key or a hardware reference into the common rustls
+/// signing-key interface.  A hardware reference is always reopened as
+/// hardware; the policy only controls whether a new/loadable software key is
+/// accepted.
+pub fn load_signing_key(
+    path: impl AsRef<Path>,
+    policy: DeviceKeyPolicy,
+) -> Result<std::sync::Arc<dyn SigningKey>, CredentialError> {
+    let bytes = zeroize::Zeroizing::new(fs::read(path.as_ref()).map_err(CredentialError::Io)?);
+    signing_key_from_bytes(&bytes, policy).map(|(key, _)| key)
+}
+
+pub(crate) fn key_file_is_hardware(path: impl AsRef<Path>) -> Result<bool, CredentialError> {
+    let bytes = zeroize::Zeroizing::new(fs::read(path.as_ref()).map_err(CredentialError::Io)?);
+    if HardwareKey::contains_marker(&bytes) && !HardwareKey::is_reference(&bytes) {
+        return Err(CredentialError::HardwareInvalidReference);
+    }
+    Ok(HardwareKey::is_reference(&bytes))
 }
 
 /// Read certificates from a PEM file, retaining owned DER bytes.
@@ -840,6 +1063,16 @@ pub enum CredentialError {
     RelayRefusedKeyProof,
     Tls(String),
     Provision(String),
+    /// No supported hardware provider is available for the requested policy.
+    HardwareUnavailable,
+    /// The hardware provider reference cannot be parsed or reopened.
+    HardwareInvalidReference,
+    /// The hardware provider refused a create, reopen or signing operation.
+    HardwareOperationFailed,
+    /// The profile requires a hardware reference but contains a software key.
+    HardwareRequired,
+    /// A software-only profile contains an opaque hardware reference.
+    HardwareDisallowed,
     UnsupportedPlatform(&'static str),
     InsecurePermissions(PathBuf),
 }
@@ -923,6 +1156,21 @@ impl fmt::Display for CredentialError {
             ),
             Self::Provision(error) => {
                 write!(formatter, "could not create credential request: {error}")
+            }
+            Self::HardwareUnavailable => {
+                formatter.write_str("no supported hardware key provider is available")
+            }
+            Self::HardwareInvalidReference => {
+                formatter.write_str("the hardware key reference is invalid")
+            }
+            Self::HardwareOperationFailed => {
+                formatter.write_str("the hardware key operation failed")
+            }
+            Self::HardwareRequired => {
+                formatter.write_str("the credential profile requires a hardware-backed key")
+            }
+            Self::HardwareDisallowed => {
+                formatter.write_str("the credential profile accepts software keys only")
             }
             Self::UnsupportedPlatform(message) => formatter.write_str(message),
             Self::InsecurePermissions(path) => write!(
@@ -1786,6 +2034,7 @@ mod tests {
             client_certificate: dir.path().join("cert.pem"),
             client_key: dir.path().join("key.pem"),
             server_ca: dir.path().join("ca.pem"),
+            key_policy: DeviceKeyPolicy::Software,
             pinned: None,
         };
         fs::write(&credentials.client_certificate, &certificate).expect("certificate");
@@ -1820,9 +2069,92 @@ mod tests {
             client_certificate: dir.path().join("missing-cert.pem"),
             client_key: dir.path().join("missing-key.pem"),
             server_ca: dir.path().join("missing-ca.pem"),
+            key_policy: DeviceKeyPolicy::Software,
             pinned: None,
         };
         assert!(load_client_config(&credentials).is_err());
+    }
+
+    #[test]
+    fn embedding_checks_identity_and_policy_before_issuing_or_pinning() {
+        assert!(matches!(
+            generate_device_csr_with_policy("invalid", DeviceKeyPolicy::RequireHardware),
+            Err(CredentialError::InvalidDeviceId)
+        ));
+        let device = uuid::Uuid::new_v4().to_string();
+        let (key, _) =
+            generate_device_csr_with_policy(&device, DeviceKeyPolicy::Software).expect("CSR");
+        assert!(matches!(
+            PinnedCredentials::from_device_key(&[], key, &[], DeviceKeyPolicy::RequireHardware),
+            Err(CredentialError::HardwareRequired)
+        ));
+    }
+
+    #[test]
+    fn a_key_proof_mismatch_fails_before_dialing() {
+        let profile = tempdir().expect("profile");
+        let credentials = CredentialConfig {
+            client_certificate: profile.path().join("certificate.pem"),
+            client_key: profile.path().join("key.pem"),
+            server_ca: profile.path().join("server-ca.pem"),
+            key_policy: DeviceKeyPolicy::PreferHardware,
+            pinned: None,
+        };
+        let key = KeyPair::generate().expect("key");
+        let cert = CertificateParams::default()
+            .self_signed(&key)
+            .expect("certificate")
+            .pem();
+        fs::write(&credentials.client_certificate, &cert).expect("certificate");
+        fs::write(&credentials.server_ca, cert).expect("server roots");
+        fs::write(
+            &credentials.client_key,
+            KeyPair::generate().expect("other").serialize_pem(),
+        )
+        .expect("write");
+        assert!(matches!(
+            load_key_proof_client_config(&credentials),
+            Err(CredentialError::KeyMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn malformed_hardware_reference_cannot_be_downgraded_by_appending_pem() {
+        let mut mixed = b"AGENTUPLINK-HARDWARE-P256\0\n".to_vec();
+        mixed.extend_from_slice(
+            rcgen::KeyPair::generate()
+                .expect("key")
+                .serialize_pem()
+                .as_bytes(),
+        );
+        for policy in [
+            DeviceKeyPolicy::PreferHardware,
+            DeviceKeyPolicy::RequireHardware,
+            DeviceKeyPolicy::Software,
+        ] {
+            assert!(matches!(
+                signing_key_from_bytes(&mixed, policy),
+                Err(CredentialError::HardwareInvalidReference)
+            ));
+        }
+    }
+
+    #[test]
+    fn require_hardware_rejects_a_software_key_before_tls() {
+        let dir = tempdir().expect("temporary directory");
+        let key = rcgen::KeyPair::generate().expect("key");
+        let credentials = CredentialConfig {
+            client_certificate: dir.path().join("cert.pem"),
+            client_key: dir.path().join("key.pem"),
+            server_ca: dir.path().join("ca.pem"),
+            key_policy: DeviceKeyPolicy::RequireHardware,
+            pinned: None,
+        };
+        fs::write(&credentials.client_key, key.serialize_pem()).expect("key");
+        assert!(matches!(
+            PinnedCredentials::read(&credentials),
+            Err(CredentialError::HardwareRequired)
+        ));
     }
 
     #[test]

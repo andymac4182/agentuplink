@@ -1088,6 +1088,7 @@ async fn connect_device(
             client_certificate: certificate,
             client_key: key,
             server_ca,
+            key_policy: Default::default(),
             pinned: None,
         },
         exports,

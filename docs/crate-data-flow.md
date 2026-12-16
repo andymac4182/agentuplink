@@ -13,6 +13,11 @@ or **HTTP/2 over TCP** on the same relay. The optional `tunnel-masque`
 client feature handles CONNECT-UDP. The private link between relays always
 uses separate peer identities and a separate listener.
 
+The client can use `tunnel-device-key` for the CSR and each device key proof.
+The [key policy](device-certificate-lifecycle.md#where-the-device-key-lives)
+selects a hardware provider or a local software key. The relay only needs
+the certificate and proof, so it does not link device hardware adapters.
+
 [Follow a request through CloudFront](https://agentuplink.dev/docs/http-proxy)
 to see the [HTTP-only profile](http-proxy.md). The device initiates both
 sockets. An authorized request travels back over the open data socket.
@@ -191,7 +196,7 @@ cover their own protocols. The computer-use path was traced in code.
 <details>
 <summary>Local verification commands and fixture differences</summary>
 
-The diagram shows the 26 runtime and support crates in the 30-member
+The diagram shows the 28 runtime and support crates in the 32-member
 workspace. It omits the test harness and the MCP, ACP and computer-use
 fixtures. The optional computer-use path links `tunnel-cua-device`.
 

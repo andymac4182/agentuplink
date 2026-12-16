@@ -5,7 +5,7 @@ or Cargo patches.** Enabling the [MASQUE client](device-transports.md)
 or embedding a relay requires [three root overrides](#distribution). To build a smaller endpoint, start with
 `tunnel-protocol` and choose the supporting libraries below.
 
-The workspace has 31 members. Four libraries separate identity,
+The workspace has 32 members. Five libraries separate device signing, identity,
 authority values, device-side computer-use dispatch and CONNECT-UDP
 from the runtimes and fixtures. HTTP profiles and filesystem records now
 live beside their codecs. Existing imports use re-exports of the same Rust
@@ -18,6 +18,7 @@ fit together and where each service crosses the private HTTP/3 link.
 | --- | --- | --- |
 | A simulator or another tunnel endpoint | [`tunnel-protocol`](../crates/tunnel-protocol/src/lib.rs) for `Frame`, `StreamState`, `control_journal::ControlJournal`, `rotation::RotationState` and device proof transcripts | Authenticate each socket, drive timers and I/O, bind physical generations and commit after drain. |
 | A device or operator that needs TLS and key proof | [`tunnel-identity`](../crates/tunnel-identity/src/lib.rs) for PEM, certificate roles, TLS configuration and signing | Bind keys to the correct socket and enforce enrollment and trust policy. |
+| A host that needs a device-bound signing key | [`tunnel-device-key`](../crates/tunnel-device-key/src/lib.rs) implements `rcgen::RemoteKeyPair` and `rustls::sign::SigningKey` | Store the opaque reference privately. Choose [a storage policy](device-certificate-lifecycle.md#where-the-device-key-lives) and handle device replacement. |
 | A catalog, publisher or relay component | [`tunnel-authority-core`](../crates/tunnel-authority-core/src/lib.rs) for identity values, clock bounds and recovery proofs. [`tunnel-cluster`](../crates/tunnel-cluster/src/lib.rs) adds verified membership and peer framing. | Perform online token, grant and ownership checks through the catalog. |
 | A gateway or HTTP adapter | [`tunnel-http-forward`](../crates/tunnel-http-forward/src/lib.rs) for `Profile`, records, validation and progress. Add [`tunnel-http-bridge`](../crates/tunnel-http-bridge/src/lib.rs) for asynchronous bodies and carrier pumps. | Choose a trusted profile locally. Supply bounded [`CarrierReader` and `CarrierWriter`](../crates/tunnel-http-bridge/src/carrier.rs) implementations and handle cancellation. |
 | A filesystem tool | [`tunnel-fs-core`](../crates/tunnel-fs-core/src/lib.rs) for paths, capabilities, descriptors, limits and outcomes. [`tunnel-fs-ninep`](../crates/tunnel-fs-ninep/src/lib.rs) adds the message and record codecs and session state. | Check negotiated capabilities and supply transport. Only devices serving files need the host adapter. |
@@ -92,20 +93,20 @@ outside this measurement.
 | `tunnel-mcp` | 34 | 9 | No bridge, Tokio or tunnel session engine |
 | `tunnel-cua` | 34 | 12 | Same separation, host restrictions preserved |
 | `tunnel-acp` | 107 | 92 | Same separation, pinned protocol dependencies retained |
-| `tunnel-client` | 234 | 205 | No Axum, Quinn or H3 in normal dependencies |
-| `client-napi` | 244 | 215 | Inherits the device savings |
+| `tunnel-client` | 234 | 207 | No Axum, Quinn or H3 in normal dependencies |
+| `client-napi` | 244 | 217 | Inherits the device savings |
 | `tunnel-authority` | 188 | 145 | Keeps catalog access, drops the relay listener and H3 |
 | `tunnel-cluster` | 114 | 31 | No Redis client, JWT verifier, rustls or Tokio |
-| `tunnel-relay` / `relay-napi` | 255 / 265 | 256 / 266 | Replaced the filesystem provider and host and added `tunnel-masque` |
+| `tunnel-relay` / `relay-napi` | 255 / 265 | 258 / 268 | Replaced the filesystem provider and host and added `tunnel-masque` |
 
-On this target `tunnel-identity` has 48 dependencies, `tunnel-authority-core`
+On this target `tunnel-device-key` has 28 dependencies, `tunnel-identity` has 48, `tunnel-authority-core`
 has 29 and `tunnel-cua-device` has 26. The client with `--features cua`
-has 208 and excludes the synthetic fixture. With `--features masque`
-alone it has 217. Standalone `tunnel-masque` has 99. `tunnel-protocol` stays at 21,
+has 210 and excludes the synthetic fixture. With `--features masque`
+alone it has 219. Standalone `tunnel-masque` has 99. `tunnel-protocol` stays at 21,
 `tunnel-fs-ninep` at one, and `tunnel-fs-core` and `tunnel-http-forward` at zero.
 
 The cost is one more normal dependency for each of `tunnel-catalog` and
-`tunnel-transport`, and three more for `tunnel-test-harness` (289 total). Dependency
+`tunnel-transport`, and four more for `tunnel-test-harness` (290 total). Dependency
 exclusions also held on Intel macOS, x86-64 Windows and both x86-64 and
 ARM64 Linux. These are Cargo graph checks. Only Apple silicon macOS ran
 the binaries. Reproduce a row by changing the package in this command.
@@ -130,6 +131,8 @@ flowchart LR
     provider["tunnel-fs-provider"] --> ninep
     ninep --> fs["tunnel-fs-core"]
     client["tunnel-client"] --> tls["tunnel-identity"]
+    client --> signer["tunnel-device-key"]
+    signer --> providerKey["Secure Enclave / TPM"]
     transport["tunnel-transport"] --> tls
     client -->|masque feature| masque["tunnel-masque"]
     relay --> masque
@@ -416,11 +419,11 @@ cargo test --workspace --locked
 cargo test --locked -p tunnel-client --features cua --lib cua
 export RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links'
 cargo doc --locked --no-deps --lib --keep-going \
-  -p tunnel-protocol -p tunnel-authority-core -p tunnel-identity \
+  -p tunnel-protocol -p tunnel-authority-core -p tunnel-device-key -p tunnel-identity \
   -p tunnel-http-forward -p tunnel-fs-core -p tunnel-fs-ninep \
   -p tunnel-cluster -p tunnel-mcp -p tunnel-acp -p tunnel-cua
 cargo doc --locked --no-deps --lib --keep-going \
-  -p tunnel-protocol -p tunnel-authority-core -p tunnel-identity \
+  -p tunnel-protocol -p tunnel-authority-core -p tunnel-device-key -p tunnel-identity \
   -p tunnel-http-forward -p tunnel-http-bridge -p tunnel-fs-core \
   -p tunnel-fs-ninep -p tunnel-fs-provider -p tunnel-cluster -p tunnel-catalog \
   -p tunnel-transport -p tunnel-mcp -p tunnel-acp -p tunnel-cua \

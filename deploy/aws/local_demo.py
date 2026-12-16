@@ -709,8 +709,12 @@ class LocalDemo:
         print("local active-active HTTP proxy check passed")
 
     def interactive(self) -> None:
-        print("local active-active HTTP proxy is ready")
-        print("Enter group, a/b direct, 1/2 toggle clients, q exits")
+        print("\nAgent Uplink · Local demo\n")
+        print("Both clients are online. Each has its own ID and certificate.")
+        print("1. Press Return twice. The same group request can reach A or B.")
+        print("2. Type 1 and press Return to stop A. Press Return again to see B answer.")
+        print("3. Type 1 again to bring A back, or 2 to toggle B.")
+        print("Type a or b to call one client directly. Type q to stop the demo.\n")
         while True:
             try:
                 command = input("> ").strip().lower()
@@ -718,8 +722,8 @@ class LocalDemo:
                 return
             if command in {"q", "quit", "exit"}:
                 return
-            if command == "":
-                print(self.probe("group") or "unavailable")
+            if command in {"", "group"}:
+                print(self.probe("group") or "No group member answered. Start a client with 1 or 2.")
             elif command in {"a", "b"}:
                 print(self.probe(command) or "unavailable")
             elif command in {"1", "2"}:

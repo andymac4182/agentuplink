@@ -317,6 +317,15 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       await page.locator('[data-generate="group"]').click();
       const group = await get('http-group').inputValue();
       assert.match(group, /^[a-f0-9-]{36}$/);
+      assert.equal(await get('key-policy').inputValue(), 'software');
+      assert.doesNotMatch(await get('client-output').textContent(), /key_policy/);
+      for (const policy of ['prefer-hardware', 'require-hardware']) {
+        await get('key-policy').selectOption(policy);
+        assert((await get('client-output').textContent()).includes(`key_policy = "${policy}"`));
+        assert.doesNotMatch(await get('service-http-output').textContent(), /key_policy/);
+        assert.doesNotMatch(await get('grant-http-output').textContent(), /key_policy/);
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
+      }
       const client = await get('client-output').textContent();
       assert.match(client, /wss:\/\/dexample\.cloudfront\.net/);
       assert.match(client, /transport = "websocket"/);

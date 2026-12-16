@@ -30,6 +30,7 @@
 .cfg-grid-two { grid-template-columns: minmax(0, 1fr) minmax(120px, .35fr); }
 .cfg-grid-three { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: var(--sp-3); }
 .cfg-field { display: grid; gap: 6px; min-width: 0; }
+.cfg-policy-field { margin-top: var(--sp-4); }
 .cfg-panel label { display: grid; gap: 6px; min-width: 0; font-size: var(--fs-sm); font-weight: 650; }
 .cfg-panel input, .cfg-panel select {
   width: 100%;

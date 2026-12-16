@@ -393,7 +393,7 @@ function createCommandBlock(command) {
   return block;
 }
 
-const guestCommand = `python3 -I -B ~/Downloads/agentuplink-enroll.pyz --server https://${window.location.host} --client ./bin/tunnel-client`;
+const guestCommand = `python3 -I -B ~/Downloads/agentuplink-enroll.pyz --server https://${window.location.host} --client ./bin/tunnel-client --key-policy prefer-hardware`;
 byId('guest-command').append(createCommandBlock(guestCommand));
 
 function renderInvitations() {

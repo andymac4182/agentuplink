@@ -28,7 +28,15 @@
           <div><span>Transport</span><strong>WebSocket</strong><small>CloudFront-compatible default</small></div>
           <div><span>Device authentication</span><strong>mTLS</strong><small>Required on this page</small></div>
         </div>
-        <p class="cfg-help">MASQUE is intentionally not offered by this CloudFront helper. Direct-relay MASQUE needs a separate feature-enabled profile and is not an automatic fallback here.</p>
+        <div class="cfg-field cfg-policy-field">
+          <label for="cfg-key-policy">Store the device key<select id="cfg-key-policy" name="keyPolicy" aria-describedby="cfg-key-policy-help">
+            <option value="software" selected>Software (default)</option>
+            <option value="prefer-hardware">Prefer hardware</option>
+            <option value="require-hardware">Require hardware</option>
+          </select></label>
+        </div>
+        <p class="cfg-help" id="cfg-key-policy-help">Choose <strong>Prefer hardware</strong> to use Secure Enclave or a TPM. If neither is available at first setup, the client creates a software key. <strong>Require hardware</strong> stops setup instead. Keep the local key file private in every mode. This setting gives the issuer no proof of hardware use.</p>
+        <p class="cfg-help">The AWS demo uses WebSockets with mutual TLS through CloudFront.</p>
       </fieldset>
 
       <fieldset class="cfg-panel">

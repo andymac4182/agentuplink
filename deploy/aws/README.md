@@ -33,6 +33,9 @@ initiates its own outbound connections, including those on the demo host.
   responding clients. The group can use one member if the other is offline.
   Select a specific client to check it independently. Sign out when done.
   The browser has at most ten minutes, bounded by the test token lifetime.
+  On the prepared Mac, `Call hosted group.command` performs the same pair
+  of requests with curl. It pipes the authorization header to curl and
+  keeps the bearer token out of the command line.
 - **Connect my own device.** Open `/enroll` on the admin phone. On the
   prepared Mac, open `Copy enrollment password.command` and paste the
   password only on the trusted admin page. Sign in and create an invitation.
@@ -40,6 +43,10 @@ initiates its own outbound connections, including those on the demo host.
   open `Enroll a new client.command`. On another Mac or Linux computer use
   **Already have an invitation?** for the verified client download and the
   Python 3.11 helper. Enter the one-time code at the terminal prompt.
+  The prepared command uses `--key-policy prefer-hardware`. Choose
+  `--key-policy require-hardware` to refuse software keys. The helper
+  reports the selected storage and prints a command to reconnect before
+  expiry. See [key storage](../../docs/device-certificate-lifecycle.md#where-the-device-key-lives).
   The key stays on the computer. Compare its ID and public-key fingerprint
   with the admin display before approving the matching code. Leave the
   terminal running, test the client, then stop it with Control-C and revoke
@@ -50,6 +57,15 @@ and different principals. An invitation never adds an unknown computer to
 the hosted group. The browser can request only the predefined status test.
 To configure a separate deployment, use the [configuration generator](https://agentuplink.dev/docs/configure).
 It generates TOML locally and never submits it to the demo.
+
+### Demonstrate failover on the Mac
+
+Open `Test two clients locally.command` and press Return twice. Look for
+`local-demo-a` and `local-demo-b`. Type `1` and press Return to take A
+offline. A group request now reaches B. Type `1` again to restore A or `2`
+to toggle B. Type `q` to stop the temporary clients, relay and Redis.
+This exercise runs entirely on loopback. Use the phone test to demonstrate
+the real CloudFront connection.
 
 ## Budget and lifetime
 
@@ -236,7 +252,10 @@ with independent identities and status services. They share the EC2 failure
 domain. For a high-availability deployment, place them on separate hosts.
 
 On the operator Mac, run `python3 -B deploy/aws/operator.py --bundle "$B" --domain "$DEMO_DOMAIN"`.
-Use `--bin` to select a verified release's `bin` folder. It writes the
+Use `--bin` to select a verified release's `bin` folder. To install
+`Call hosted group.command`, also supply `--group` and `--service` with the
+two UUIDs from the group target in `host/replica/phone/tester.json`.
+The operator setup writes the
 launchers and a random enrollment password into the private bundle.
 Transfer **only** `enrollment-verifier.json` from that bundle to the
 setup directory on the host as root, mode 0600. Keep the password,

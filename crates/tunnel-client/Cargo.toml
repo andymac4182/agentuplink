@@ -40,6 +40,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 webpki-roots = "1"
 tunnel-identity = { path = "../tunnel-identity" }
+tunnel-device-key = { path = "../tunnel-device-key" }
 # M6-C25: `credentials import` reads the certificate version itself, so a v1
 # certificate is reported as one instead of as a key mismatch.
 x509-parser = "0.17.0"

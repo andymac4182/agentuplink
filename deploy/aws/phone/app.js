@@ -16,7 +16,7 @@ let until = 0;
 let poll;
 let generation = 0;
 let busy = false;
-let lastGroupAnswer = '';
+let lastGroupAnswer = null;
 
 function step(index) {
   byId('workspace-title').textContent = [
@@ -79,10 +79,11 @@ function buttons(pending) {
 function clearResponse() {
   byId('response-panel').hidden = true;
   if (phase === 'ready') step(2);
-  for (const id of ['response-body', 'response-status', 'response-elapsed', 'response-client', 'next-test']) {
+  for (const id of ['response-body', 'response-status', 'response-elapsed', 'response-client', 'previous-client', 'latest-client', 'next-test']) {
     byId(id).textContent = '';
   }
   byId('response-client').hidden = true;
+  byId('reply-comparison').hidden = true;
   error();
 }
 
@@ -125,7 +126,7 @@ function show(data) {
     Number.isFinite(data.expires_in) && data.expires_in > 0;
   const previous = phase;
   phase = ready ? 'ready' : pending ? 'pending' : 'signed_out';
-  if (!ready) lastGroupAnswer = '';
+  if (!ready) lastGroupAnswer = null;
   step(ready ? 2 : pending ? 1 : 0);
   ++generation;
   byId('signed-out-view').hidden = ready || pending;
@@ -194,6 +195,8 @@ byId('run-form').addEventListener('submit', async event => {
   event.preventDefault();
   if (busy || phase !== 'ready' || Date.now() >= until) return tick();
   const id = ++generation;
+  const previous = lastGroupAnswer;
+  lastGroupAnswer = null;
   const target = selectedTarget();
   const selectedPath = ALLOWED_PATHS.has(path.value) ? path.value : null;
   if (!target || !selectedPath) {
@@ -232,12 +235,21 @@ byId('run-form').addEventListener('submit', async event => {
     if (data.status === 200) {
       step(3);
       let message = 'That client answered. Choose the hosted group to try load balancing.';
-      if (target.group) {
-        message = !lastGroupAnswer ? 'Success. Run again without changing the path. Compare the client names.'
-          : lastGroupAnswer === responder
-            ? 'The same client answered again. Try each hosted client directly to see which are online.'
-            : 'Both clients answered the same request in turn. You can change the path or select just one client.';
-        lastGroupAnswer = responder;
+      if (target.group && responder) {
+        if (previous?.path === selectedPath && previous.group === target.group && previous.service === target.service) {
+          byId('response-client').hidden = true;
+          byId('previous-client').textContent = previous.responder;
+          byId('latest-client').textContent = responder;
+          byId('reply-comparison').hidden = false;
+          message = previous.responder === responder
+            ? 'The same client answered twice. Choose each hosted client to check which are online.'
+            : 'Two clients answered the same request in turn. Try another path or choose a single client.';
+        } else {
+          message = 'Run the same request again to compare which client answers.';
+        }
+        lastGroupAnswer = {responder, path: selectedPath, group: target.group, service: target.service};
+      } else if (target.group) {
+        message = 'The response has no client name. Choose a hosted client to check it directly.';
       }
       byId('next-test').textContent = message;
     } else error(target.group

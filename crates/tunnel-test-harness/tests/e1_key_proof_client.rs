@@ -222,6 +222,7 @@ impl Deployment {
                 client_certificate: "/nonexistent/e1-06/device-cert.pem".into(),
                 client_key: "/nonexistent/e1-06/device-key.pem".into(),
                 server_ca: "/nonexistent/e1-06/server-ca.pem".into(),
+                key_policy: Default::default(),
             },
             exports: [(
                 self.service().to_string(),

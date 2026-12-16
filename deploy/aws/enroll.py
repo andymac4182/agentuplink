@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import signal
 import socket
 import ssl
@@ -381,7 +382,12 @@ def _client_config(
     claim: EnrollmentClaim,
     status_port: int,
     ipc: Path,
+    key_policy: str = "software",
 ) -> str:
+    if key_policy not in ("software", "prefer-hardware", "require-hardware"):
+        _fail("unknown device key policy")
+    # The oldest software-only release rejects unknown credential fields.
+    policy = "" if key_policy == "software" else f'key_policy = "{key_policy}"\n'
     return (
         f'device_id = "{claim.device}"\n'
         f'relay_url = "wss://{claim.edge}/v1/tunnel/control"\n\n'
@@ -389,6 +395,7 @@ def _client_config(
         'transport = "websocket"\n'
         'device_auth = "mtls"\n\n'
         "[credentials]\n"
+        f"{policy}"
         'client_certificate = "credentials/device-cert-chain.pem"\n'
         'client_key = "credentials/device-key.pem"\n'
         'server_ca = "credentials/viewer-server-roots.pem"\n\n'
@@ -539,11 +546,60 @@ def _start_connect(binary: Path, config: Path) -> None:
                 process.wait(timeout=5)
 
 
+def _preflight_policy(binary: Path, policy: str) -> None:
+    """Check client compatibility before a single-use invitation is consumed."""
+    if policy == "software":
+        return
+    example = EnrollmentClaim(
+        device="00000000-0000-4000-8000-000000000001",
+        service="00000000-0000-4000-8000-000000000002",
+        group=None,
+        edge="example.cloudfront.net",
+        claim="",
+        expires_at=0,
+    )
+    with tempfile.TemporaryDirectory(prefix="au-check-") as tmp:
+        root = Path(tmp)
+        config = root / "client.toml"
+        _write_private(config, _client_config(example, 19485, Path("s.sock"), policy))
+        try:
+            _run_client(binary, ["config", "check", "--config", str(config)], root)
+        except EnrollError as error:
+            raise EnrollError(
+                "this client could not validate the selected key policy. "
+                "Use a current tunnel-client release. The invitation is still unused."
+            ) from error
+
+
+def _key_storage(path: Path, policy: str) -> str:
+    # Inspect only the prefix. The native client validates the actual key
+    # before CSR creation and again on import and connection.
+    try:
+        with path.open("rb") as key:
+            header = key.read(32)
+    except OSError as error:
+        raise EnrollError("could not check the new device key") from error
+    if header.startswith(b"AGENTUPLINK-HARDWARE-P256\0") and policy != "software":
+        return "hardware"
+    # Match the PKCS#8 label without embedding a sensitive PEM marker.
+    if header.startswith(b"-----BEGIN " + b"PRIVATE KEY-----") and policy != "require-hardware":
+        return "software"
+    _fail("the generated key does not match the requested storage policy")
+
+
 def _enroll(args: argparse.Namespace) -> int:
-    if args.key_policy not in (None, "software"):
-        _fail("this tunnel-client build supports only the software key policy")
     binary = _client_binary(args.client)
     client = EnrollmentClient(args.server)
+    policy = args.key_policy or "software"
+    _preflight_policy(binary, policy)
+    if args.out and Path(args.out).expanduser().exists():
+        _fail("choose a new output directory before using the invitation")
+    try:
+        roots = viewer_roots()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, SystemExit) as error:
+        raise EnrollError("could not prepare the CloudFront server trust bundle") from error
+    if not isinstance(roots, str) or "-----BEGIN CERTIFICATE-----" not in roots:
+        _fail("could not prepare the CloudFront server trust bundle")
     try:
         invitation_input = getpass.getpass("One-time invitation: ")
     except EOFError as error:
@@ -553,36 +609,35 @@ def _enroll(args: argparse.Namespace) -> int:
     output = _new_output(args.out, claim.device)
     status = StatusFixture("guest-" + claim.device[:8])
     try:
-        try:
-            roots = viewer_roots()
-        except (
-            OSError,
-            RuntimeError,
-            ValueError,
-            subprocess.SubprocessError,
-            SystemExit,
-        ) as error:
-            raise EnrollError("could not prepare the CloudFront server trust bundle") from error
-        if not isinstance(roots, str) or "-----BEGIN CERTIFICATE-----" not in roots:
-            _fail("could not prepare the CloudFront server trust bundle")
         _write_private(output / "credentials/viewer-server-roots.pem", roots, mode=0o600)
         ipc = _ipc_path(output, claim.device)
         config_path = output / "client.toml"
-        _write_private(config_path, _client_config(claim, status.port, ipc), mode=0o600)
+        _write_private(config_path, _client_config(claim, status.port, ipc, policy), mode=0o600)
         csr_path = output / "credentials/device.csr"
-        _run_client(
-            binary,
-            ["credentials", "create", "--config", str(config_path), "--csr-out", str(csr_path)],
-            output,
-        )
+        try:
+            _run_client(
+                binary,
+                ["credentials", "create", "--config", str(config_path), "--csr-out", str(csr_path)],
+                output,
+            )
+        except EnrollError as error:
+            if policy == "software":
+                raise
+            raise EnrollError(
+                "could not create the device key. Check Secure Enclave or TPM availability "
+                "and permissions, then ask the admin for a new invitation."
+            ) from error
+        storage = _key_storage(output / "credentials/device-key.pem", policy)
+        print(f"Key storage: {storage} ({policy})")
         csr = _read_bounded(csr_path, MAX_CSR_BYTES).decode("utf-8")
         fingerprint = _spki_fingerprint(csr_path)
         print(f"Device: {claim.device}")
         print(f"Service: {claim.service}")
         print(f"Group: {claim.group or 'none'}")
         print(f"Enrollment code: {matching_code(fingerprint)}")
-        print(f"SPKI fingerprint: {fingerprint}")
+        print(f"SPKI fingerprint: {fingerprint}", flush=True)
         client.submit_csr(claim, csr)
+        print("Compare this client ID and code with the admin, then wait for approval.", flush=True)
         certificate = client.collect_certificate(claim)
         issued = output / "credentials/.issued-chain.pem"
         _write_private(issued, certificate, mode=0o600)
@@ -614,7 +669,12 @@ def _enroll(args: argparse.Namespace) -> int:
         if args.enroll_only:
             print(f"Enrolled profile written to {output}")
             return 0
-        print("Starting the local status service and tunnel; press Ctrl-C to stop.")
+        print(f"Enrolled profile written to {output}")
+        resume = [sys.executable, "-I", "-B", str(Path(sys.argv[0]).resolve()),
+                  "--client", str(binary), "--resume", str(output)]
+        print("To reconnect before the one-hour certificate expires, run")
+        print(shlex.join(resume))
+        print("Starting the local status service and tunnel. Press Ctrl-C to stop.", flush=True)
         _start_connect(binary, config_path)
         return 0
     finally:
@@ -645,7 +705,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--key-policy",
         choices=("software", "prefer-hardware", "require-hardware"),
-        help="device key policy; hardware policies require a hardware-capable client build",
+        help="default software, prefer-hardware allows software on machines without a provider, require-hardware refuses software",
     )
     parser.add_argument("--out", help="new private profile directory")
     parser.add_argument(

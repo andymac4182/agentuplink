@@ -421,6 +421,7 @@ impl Fixture {
                 client_certificate,
                 client_key,
                 server_ca: ca,
+                key_policy: Default::default(),
                 pinned: None,
             },
             exports: BTreeMap::from([(

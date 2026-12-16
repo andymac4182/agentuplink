@@ -1,6 +1,12 @@
 // Pure model checks for the browser-only configuration helper.
 const assert = require('node:assert/strict');
 const model = require('./configure-model.js');
+const page = require('./build-configure.cjs').render();
+
+assert.match(page, /id="cfg-key-policy"/);
+assert.match(page, /value="prefer-hardware"/);
+assert.match(page, /value="require-hardware"/);
+assert.match(page, /Secure Enclave|TPM-backed/);
 
 const defaults = model.normalize();
 const valid = model.validate(defaults);
@@ -27,6 +33,7 @@ assert.match(demoSnippets[0].grant, /operations = \["http:invoke"\]/);
 
 const general = model.normalize({
   demo: false,
+  keyPolicy: 'prefer-hardware',
   services: {
     http: {
       enabled: true,
@@ -43,13 +50,19 @@ const general = model.normalize({
 });
 assert.equal(model.validate(general).ok, true);
 const generalToml = model.serializeClientToml(general);
-assert.doesNotMatch(generalToml, /key_policy/);
+assert.match(generalToml, /^key_policy = "prefer-hardware"$/m);
+assert.doesNotMatch(generalToml, /#.*key_policy/);
 assert.match(generalToml, /type = "echo"/);
 assert.match(generalToml, /upstream = "https:\/\/api\.example\.test"/);
 const generalSnippets = model.provisioningSnippets(general);
 assert.deepEqual(generalSnippets.map(snippet => snippet.key), ['http', 'echo']);
 assert.match(generalSnippets[0].service, /client_group_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"/);
 assert.match(generalSnippets[1].grant, /echo:invoke/);
+
+const required = model.normalize({ demo: false, keyPolicy: 'require-hardware' });
+assert.equal(model.validate(required).ok, true);
+assert.match(model.serializeClientToml(required), /^key_policy = "require-hardware"$/m);
+assert.equal(model.validate(model.normalize({ keyPolicy: 'hardware' })).ok, false);
 
 const invalidDemo = model.normalize({ demo: true, services: { http: { upstream: 'https://arbitrary.example.test' } } });
 assert.equal(model.validate(invalidDemo).ok, false);

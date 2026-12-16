@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -28,6 +30,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import local_demo  # noqa: E402
+import enroll  # noqa: E402
 import prepare  # noqa: E402
 
 
@@ -297,6 +300,7 @@ def _enrollment_client(
     name: str,
     device: str,
     upstream_port: int,
+    require_hardware: bool,
 ) -> tuple[Path, Path]:
     directory = layout.root / f"enrollment/{name}"
     credentials = directory / "credentials"
@@ -313,7 +317,16 @@ def _enrollment_client(
         upstream_port=upstream_port,
     )
     prepare._copy(layout.relay_ca, credentials / "relay-server-ca.pem")
+    if require_hardware:
+        text = config.read_text(encoding="utf-8")
+        if text.count("[credentials]") != 1:
+            _fail("cannot set hardware key policy on fixture")
+        config.write_text(text.replace("[credentials]", '[credentials]\nkey_policy = "require-hardware"'), encoding="utf-8")
     csr = prepare._make_device_key(directory, config)
+    if require_hardware:
+        reference = (credentials / "device-key.pem").read_bytes()
+        if not reference.startswith(b"AGENTUPLINK-HARDWARE-P256\x00") or b"PRIVATE KEY" in reference:
+            _fail("hardware fixture did not persist an opaque key reference")
     return config, csr
 
 
@@ -325,9 +338,10 @@ def _enroll_one(
     name: str,
     grouped: bool,
     upstream_port: int,
+    require_hardware: bool,
 ) -> tuple[str, Path, Path]:
     device = str(uuid.uuid4())
-    config, csr = _enrollment_client(layout, name, device, upstream_port)
+    config, csr = _enrollment_client(layout, name, device, upstream_port, require_hardware)
     csr_text = csr.read_text(encoding="utf-8")
     inspected = _issuer_request(
         binary,
@@ -338,19 +352,23 @@ def _enroll_one(
     if inspected is None or not isinstance(inspected.get("fingerprint"), str):
         _fail("issuer did not inspect the enrollment CSR")
     fingerprint = inspected["fingerprint"]
-    # Two correctly signed CSRs, each naming its assigned v4 ID, can be
-    # waiting at the same time. Recheck the key binding at approval too.
-    other = str(uuid.uuid4())
-    _checked(
-        ["openssl", "req", "-new", "-sha256", "-batch", "-subj", "/CN=device\\/" + other,
-         "-key", "credentials/device-key.pem", "-out", "credentials/second.csr"],
-        cwd=config.parent,
-        label="second synthetic signing request",
-    )
-    second_csr = (config.parent / "credentials/second.csr").read_text(encoding="ascii")
-    second = {"device": other, "csr": second_csr}
-    if _issuer_request(binary, fixture.settings, layout, {"kind": "inspect", **second}) != inspected:
-        _fail("the second synthetic request did not identify the same public key")
+    if require_hardware:
+        # OpenSSL cannot export or re-sign with this platform handle.
+        second = {"device": device, "csr": csr_text}
+    else:
+        # Two correctly signed CSRs, each naming its assigned v4 ID, can be
+        # waiting at the same time. Recheck the key binding at approval too.
+        other = str(uuid.uuid4())
+        _checked(
+            ["openssl", "req", "-new", "-sha256", "-batch", "-subj", "/CN=device\\/" + other,
+             "-key", "credentials/device-key.pem", "-out", "credentials/second.csr"],
+            cwd=config.parent,
+            label="second synthetic signing request",
+        )
+        second_csr = (config.parent / "credentials/second.csr").read_text(encoding="ascii")
+        second = {"device": other, "csr": second_csr}
+        if _issuer_request(binary, fixture.settings, layout, {"kind": "inspect", **second}) != inspected:
+            _fail("the second synthetic request did not identify the same public key")
     wrong = "0" * len(fingerprint)
     if wrong == fingerprint:
         wrong = "1" * len(fingerprint)
@@ -392,14 +410,15 @@ def _enroll_one(
         {"kind": "inspect", **second},
         expect_success=False,
     )
-    _issuer_request(
-        binary, fixture.settings, layout,
-        {"kind": "approve", **second, "name": name, "grouped": grouped,
-         "fingerprint": fingerprint, "deadline": int(time.time()) + 300},
-        expect_success=False,
-    )
-    if any(fixture.receipts.glob(f"{other}.*")):
-        _fail("duplicate enrollment created a second device receipt")
+    if not require_hardware:
+        _issuer_request(
+            binary, fixture.settings, layout,
+            {"kind": "approve", **second, "name": name, "grouped": grouped,
+             "fingerprint": fingerprint, "deadline": int(time.time()) + 300},
+            expect_success=False,
+        )
+        if any(fixture.receipts.glob(f"{other}.*")):
+            _fail("duplicate enrollment created a second device receipt")
     directory = config.parent
     certificate_path = directory / "credentials/enrolled-chain.pem"
     prepare._write(certificate_path, approved["certificate"], mode=0o600)
@@ -419,6 +438,181 @@ def _enroll_one(
         label="credential import",
     )
     return device, config, certificate_path
+
+
+@dataclass
+class _EnrollCliState:
+    device: str
+    claim: str
+    csr: str | None = None
+    fingerprint: str | None = None
+    approved: bool = False
+
+
+def _run_enroll_cli(
+    issuer_binary: Path,
+    layout: local_demo.Layout,
+    fixture: EnrollmentFixture,
+    require_hardware: bool,
+) -> None:
+    """Exercise enroll.py's real create/code/submit/collect/import path.
+
+    The helper's HTTPS transport is replaced only inside this process. Claim
+    is a synthetic invitation response; submit and collect use the same local
+    Rust issuer socket protocol as the direct and grouped checks above. The
+    profile is enroll-only, so the CloudFront-shaped claim hostname is never
+    resolved or connected to.
+    """
+    device = str(uuid.uuid4())
+    invitation = uuid.uuid4().hex[:24]
+    expected_invitation = enroll.normalize_invitation(invitation).replace("-", "")
+    state = _EnrollCliState(device=device, claim=uuid.uuid4().hex * 2)
+    output = layout.root / f"enrollment/cli-{device[:8]}"
+
+    original_post_json = enroll.EnrollmentClient.post_json
+    original_viewer_roots = enroll.viewer_roots
+    original_getpass = enroll.getpass.getpass
+
+    def local_post_json(
+        client: enroll.EnrollmentClient,
+        endpoint: str,
+        payload: dict[str, object],
+    ) -> dict[str, object]:
+        del client
+        if endpoint == "/api/enroll/claim":
+            if payload.get("invitation") != expected_invitation:
+                _fail("enroll.py sent the wrong synthetic invitation")
+            # There is no public claim route in the private demo issuer. The
+            # inventory probe keeps this stub tied to the live local issuer.
+            if _issuer_request(
+                issuer_binary, fixture.settings, layout, {"kind": "inventory"}
+            ) is None:
+                _fail("local issuer did not answer the synthetic claim")
+            return {
+                "device": state.device,
+                "service": layout.service_id,
+                "group": layout.group_id,
+                "edge": "dexample.cloudfront.net",
+                "claim": state.claim,
+                "expires_at": int(time.time()) + 300,
+            }
+        if endpoint == "/api/enroll/submit":
+            if payload.get("claim") != state.claim:
+                _fail("enroll.py submitted an unknown local claim")
+            csr = payload.get("csr")
+            if not isinstance(csr, str):
+                _fail("enroll.py submitted an invalid CSR")
+            inspected = _issuer_request(
+                issuer_binary,
+                fixture.settings,
+                layout,
+                {"kind": "inspect", "device": state.device, "csr": csr},
+            )
+            fingerprint = inspected.get("fingerprint") if inspected else None
+            if not isinstance(fingerprint, str):
+                _fail("local issuer did not inspect the enroll.py CSR")
+            state.csr = csr
+            state.fingerprint = fingerprint
+            return {"ok": True}
+        if endpoint == "/api/enroll/collect":
+            if (
+                payload.get("claim") != state.claim
+                or state.csr is None
+                or state.fingerprint is None
+            ):
+                _fail("enroll.py collected before submitting its CSR")
+            approved_response = _issuer_request(
+                issuer_binary,
+                fixture.settings,
+                layout,
+                {
+                    "kind": "approve",
+                    "device": state.device,
+                    "name": "enrolled-cli",
+                    "grouped": True,
+                    "csr": state.csr,
+                    "fingerprint": state.fingerprint,
+                    "deadline": int(time.time()) + 300,
+                },
+            )
+            certificate = approved_response.get("certificate") if approved_response else None
+            if not isinstance(certificate, str):
+                _fail("local issuer did not issue the enroll.py certificate")
+            state.approved = True
+            return {"phase": "active", "certificate": certificate}
+        _fail("enroll.py called an unexpected enrollment endpoint")
+
+    stdout = io.StringIO()
+    try:
+        enroll.EnrollmentClient.post_json = local_post_json  # type: ignore[method-assign]
+        enroll.viewer_roots = lambda: layout.relay_ca.read_text(encoding="utf-8")
+        enroll.getpass.getpass = lambda _prompt: invitation
+        with redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+            result = enroll.main(
+                [
+                    "--server",
+                    "https://demo.agentuplink.dev",
+                    "--client",
+                    str(CLIENT_BINARY),
+                    "--out",
+                    str(output),
+                    "--enroll-only",
+                    "--key-policy",
+                    "require-hardware" if require_hardware else "software",
+                ]
+            )
+    finally:
+        enroll.EnrollmentClient.post_json = original_post_json  # type: ignore[method-assign]
+        enroll.viewer_roots = original_viewer_roots
+        enroll.getpass.getpass = original_getpass
+        if state.approved:
+            _issuer_request(
+                issuer_binary,
+                fixture.settings,
+                layout,
+                {"kind": "revoke", "device": state.device},
+            )
+
+    if result != 0 or not state.approved:
+        _fail("enroll.py did not complete the local enrollment flow")
+    if state.fingerprint is None:
+        _fail("enroll.py did not compute an SPKI fingerprint")
+    expected_code = enroll.matching_code(state.fingerprint)
+    output_text = stdout.getvalue()
+    expected_storage = "hardware" if require_hardware else "software"
+    if f"Key storage: {expected_storage} " not in output_text:
+        _fail("the helper did not use the requested storage")
+    if (
+        f"Enrollment code: {expected_code}" not in output_text
+        or f"SPKI fingerprint: {state.fingerprint}" not in output_text
+    ):
+        _fail("enroll.py did not display the computed CSR code")
+
+    config_path = output / "client.toml"
+    credentials = output / "credentials"
+    try:
+        config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise VerifyError("enroll.py did not write a valid client configuration") from error
+    policy = config.get("credentials", {}).get("key_policy", "software")
+    if policy != ("require-hardware" if require_hardware else "software"):
+        _fail("the helper did not keep the requested key policy")
+    exports = config.get("exports")
+    if (
+        config.get("device_id") != state.device
+        or config.get("relay_url") != "wss://dexample.cloudfront.net/v1/tunnel/control"
+        or not isinstance(exports, dict)
+        or set(exports) != {layout.service_id}
+        or not isinstance(exports[layout.service_id], dict)
+        or exports[layout.service_id].get("type") != "http-forward"
+    ):
+        _fail("enroll.py wrote an invalid enrolled profile")
+    for name in ("device-key.pem", "device-cert-chain.pem", "viewer-server-roots.pem"):
+        path = credentials / name
+        if not path.is_file() or path.stat().st_mode & 0o077:
+            _fail("enroll.py did not import private enrolled credentials")
+    if (credentials / "viewer-server-roots.pem").read_bytes() != layout.relay_ca.read_bytes():
+        _fail("enroll.py did not use the local relay trust roots")
 
 
 def _start_enrollment_client(
@@ -513,7 +707,7 @@ def _wait_for_status(
     local_demo._wait_for(ready, timeout=25, message="enrollment client did not serve status")
 
 
-def _run_verification(issuer_binary: Path) -> list[str]:
+def _run_verification(issuer_binary: Path, require_hardware: bool) -> list[str]:
     checks: list[str] = []
     demo: local_demo.LocalDemo | None = None
     try:
@@ -560,6 +754,7 @@ def _run_verification(issuer_binary: Path) -> list[str]:
                 fixture,
                 name="enrolled-direct",
                 grouped=False,
+                require_hardware=require_hardware,
                 upstream_port=layout.status_a_port,
             )
             checks.append("direct enrollment mismatch refusal and import")
@@ -569,6 +764,7 @@ def _run_verification(issuer_binary: Path) -> list[str]:
                 fixture,
                 name="enrolled-group",
                 grouped=True,
+                require_hardware=require_hardware,
                 upstream_port=layout.status_b_port,
             )
             checks.append("grouped enrollment and import")
@@ -619,6 +815,15 @@ def _run_verification(issuer_binary: Path) -> list[str]:
             if not isinstance(clients, list) or len(clients) != 2:
                 _fail("enrollment inventory did not contain both active clients")
             checks.append("active inventory checked")
+
+            _run_enroll_cli(issuer_binary, layout, fixture, require_hardware)
+            inventory = _issuer_request(
+                issuer_binary, fixture.settings, layout, {"kind": "inventory"}
+            )
+            clients = inventory.get("clients") if inventory else None
+            if not isinstance(clients, list) or len(clients) != 2:
+                _fail("enroll.py left an extra active enrollment")
+            checks.append("real enroll.py enroll-only create/code/import checked")
 
             wrong_device = str(uuid.uuid4())
             _issuer_request(
@@ -682,6 +887,7 @@ def _parser() -> argparse.ArgumentParser:
         default=str(RELAY_BINARY),
         help="demo-enrollment-compatible issuer executable (default: target/debug/tunnel-relay)",
     )
+    parser.add_argument("--require-hardware", action="store_true", help="create disposable hardware-backed enrolled identities and require successful mTLS")
     return parser
 
 
@@ -695,7 +901,7 @@ def main(argv: list[str] | None = None) -> int:
         print("verify-enrollment.py: issuer executable is unavailable", file=sys.stderr)
         return 2
     try:
-        checks = _run_verification(issuer_binary)
+        checks = _run_verification(issuer_binary, args.require_hardware)
     except VerifyError as error:
         print(f"verify-enrollment.py: {error}", file=sys.stderr)
         return 2

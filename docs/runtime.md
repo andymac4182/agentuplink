@@ -371,6 +371,7 @@ see [Reusable Rust crates](reusable-crates.md).
 | --- | --- |
 | `tunnel-core` | Bootstrap configuration, rotation settings and socket counts |
 | `tunnel-protocol` | Codec, limits, pure state transitions and model fixtures |
+| `tunnel-device-key` | Device-side P-256 signing for CSRs, mTLS and protocol key proof using [Secure Enclave or TPM](device-certificate-lifecycle.md#where-the-device-key-lives) |
 | `tunnel-identity` | TLS configuration, certificate identity and key proofs |
 | `tunnel-authority-core` | Owner and consumer values, clock bounds and recovery proofs |
 | `tunnel-transport` | Axum listeners and private HTTP/3 |

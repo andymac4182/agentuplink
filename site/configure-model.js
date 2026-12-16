@@ -20,6 +20,7 @@
     serverCa: 'credentials/relay-ca.pem',
     transport: 'websocket',
     deviceAuth: 'mtls',
+    keyPolicy: 'software',
     demo: true,
     services: {
       http: {
@@ -88,6 +89,7 @@
     if (!canonicalUuid(state.userId)) errors.push('User UUID must be a non-zero canonical UUID.');
     if (state.transport !== 'websocket') errors.push('This public helper emits websocket transport only.');
     if (state.deviceAuth !== 'mtls') errors.push('This public helper requires mTLS device authentication.');
+    if (!['software', 'prefer-hardware', 'require-hardware'].includes(state.keyPolicy)) errors.push('Key policy must be software, prefer-hardware or require-hardware.');
 
     const enabled = [];
     const http = state.services.http;
@@ -152,6 +154,7 @@
       `client_key = ${tomlString(state.clientKey.trim())}`,
       `server_ca = ${tomlString(state.serverCa.trim())}`,
     ];
+    if (state.keyPolicy !== 'software') lines.push(`key_policy = ${tomlString(state.keyPolicy)}`);
     for (const service of enabledServices(state)) {
       lines.push('');
       if (service.key === 'http') {

@@ -22,7 +22,7 @@ use serde::Serialize;
 use tunnel_client::{
     ConnectConfig,
     credentials::{
-        CredentialError, load_certificates, load_private_key, verify_certificate_key,
+        CredentialError, load_certificates, load_signing_key, verify_certificate_signing_key,
         verify_device_role,
     },
 };
@@ -304,6 +304,9 @@ fn credential_error(code: &'static str) -> DoctorError {
             "the profile's device_id does not name the device in the client certificate's \
              role SAN; the relay refuses this device"
         }
+        "HARDWARE_KEY_UNAVAILABLE" => "no supported hardware key provider is available",
+        "HARDWARE_KEY_REQUIRED" => "the credential profile requires a hardware-backed key",
+        "HARDWARE_KEY_DISALLOWED" => "the credential profile accepts software keys only",
         _ => "a configured credential is invalid",
     };
     DoctorError {
@@ -332,14 +335,17 @@ fn check_key_match(config: &ConnectConfig) -> Check {
     if certificates.is_empty() {
         return failed("CREDENTIAL_INVALID");
     }
-    let key = match load_private_key(&config.credentials.client_key) {
+    let key = match load_signing_key(
+        &config.credentials.client_key,
+        config.credentials.key_policy,
+    ) {
         Ok(key) => key,
         Err(error) => return failed(credential_code(&error)),
     };
     // M6-C42: only a genuine public-key mismatch is CREDENTIAL_KEY_MISMATCH.
     // A certificate the TLS stack refuses (a v1 certificate, say) is
     // CREDENTIAL_INVALID, as `credentials import` now reports it.
-    match verify_certificate_key(&certificates, key) {
+    match verify_certificate_signing_key(&certificates, key) {
         Ok(()) => ok(),
         Err(error) => failed(credential_code(&error)),
     }
@@ -388,9 +394,14 @@ fn credential_code(error: &CredentialError) -> &'static str {
         | CredentialError::UnsupportedCertificateVersion(_)
         | CredentialError::UnsupportedPrivateKey(_)
         | CredentialError::CertificateRefused(_)
+        | CredentialError::HardwareInvalidReference
+        | CredentialError::HardwareOperationFailed
         | CredentialError::MissingDeviceRole(_)
         | CredentialError::RelayRefusedIdentity
         | CredentialError::RelayRefusedKeyProof => "CREDENTIAL_INVALID",
+        CredentialError::HardwareUnavailable => "HARDWARE_KEY_UNAVAILABLE",
+        CredentialError::HardwareRequired => "HARDWARE_KEY_REQUIRED",
+        CredentialError::HardwareDisallowed => "HARDWARE_KEY_DISALLOWED",
         CredentialError::AlreadyExists(_)
         | CredentialError::Provision(_)
         | CredentialError::UnsupportedPlatform(_)

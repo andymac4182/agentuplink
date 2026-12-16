@@ -179,6 +179,7 @@ class EnrollmentTests(unittest.TestCase):
             def fake_run(binary, arguments, cwd, *, timeout=45.0):
                 self.assertEqual(binary, fake_binary.resolve())
                 if arguments[:2] == ["credentials", "create"]:
+                    (cwd / "credentials/device-key.pem").write_bytes(b"-----BEGIN " + b"PRIVATE KEY-----\n")
                     csr = Path(arguments[arguments.index("--csr-out") + 1])
                     csr.write_text(
                         "-----BEGIN CERTIFICATE REQUEST-----\nsynthetic\n"
@@ -227,6 +228,37 @@ class EnrollmentTests(unittest.TestCase):
             self.assertFalse((output / "credentials/.issued-chain.pem").exists())
             metadata = (output / "enrollment.json").read_text(encoding="utf-8")
             self.assertNotIn(claim.claim, metadata)
+
+    def test_policy_check_happens_before_using_an_invitation(self):
+        args = enroll.build_parser().parse_args([
+            "--server", "https://demo.agentuplink.dev",
+            "--client", sys.executable, "--key-policy", "require-hardware",
+        ])
+        def fail(_binary, arguments, cwd):
+            self.assertEqual(arguments[:2], ["config", "check"])
+            self.assertIn('key_policy = "require-hardware"', (cwd / "client.toml").read_text())
+            raise enroll.EnrollError("unsupported client")
+        with (
+            patch.object(enroll, "_run_client", side_effect=fail),
+            patch.object(enroll, "EnrollmentClient") as client,
+            patch.object(enroll.getpass, "getpass") as prompt,
+        ):
+            with self.assertRaisesRegex(enroll.EnrollError, "still unused"):
+                enroll._enroll(args)
+            prompt.assert_not_called()
+            client.return_value.claim_invitation.assert_not_called()
+
+    def test_reject_unexpected_software_or_hardware_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "key"
+            for header, kind, disallow in [
+                (b"AGENTUPLINK-HARDWARE-P256\0", "hardware", "software"),
+                (b"-----BEGIN " + b"PRIVATE KEY-----", "software", "require-hardware"),
+            ]:
+                path.write_bytes(header)
+                self.assertEqual(enroll._key_storage(path, "prefer-hardware"), kind)
+                with self.assertRaises(enroll.EnrollError):
+                    enroll._key_storage(path, disallow)
 
     def test_resume_accepts_saved_config_and_private_credentials(self):
         claim = enroll.EnrollmentClaim(

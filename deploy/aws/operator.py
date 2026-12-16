@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import uuid
 
 from prepare import REPO_ROOT, _validate_host
 
@@ -32,7 +33,25 @@ def _put(path, data, mode):
     os.replace(tmp, path)
 
 
-def setup(root, domain, binary_dir):
+def _group_command(domain, group, service):
+    """Run a fixed status call without exposing the token in argv or history."""
+    domain = _validate_host(domain)
+    for value in (group, service):
+        if not value or str(uuid.UUID(value)) != value:
+            raise ValueError("Use the assigned group and HTTP service UUIDs")
+    return f"""echo 'Making two requests to the same hosted group. Compare the client names.'
+for attempt in 1 2; do
+  python3 -I -B "$scripts/prepare.py" token --bundle "$PWD" --ttl 60 |
+    sed 's/^/Authorization: Bearer /' |
+    curl -q --fail --show-error --silent --proto '=https' --max-time 20 \\
+      -H @- -H 'X-Client-Group-ID: {group}' -H 'X-Service-ID: {service}' \\
+      'https://{domain}:8443/status?detail=1'
+done
+"""
+
+
+def setup(root, domain, binary_dir, group=None, service=None):
+    group_command = _group_command(domain, group, service) if group or service else None
     base = root.expanduser().resolve(strict=True)
     if base.is_relative_to(REPO_ROOT) or base.stat().st_uid != os.getuid() or base.stat().st_mode & 0o077:
         raise ValueError("Use your private operator bundle outside the repository")
@@ -77,7 +96,7 @@ echo 'Paste it only on that page, then clear the clipboard.'
 /usr/bin/pbcopy < enrollment-password.txt
 echo 'Password copied.'
 """,
-        "Enroll a new client": f'exec python3 -I -B "$scripts/agentuplink-enroll.pyz" --server https://{domain} --client "$PWD/app/target/debug/tunnel-client"\n',
+        "Enroll a new client": f'exec python3 -I -B "$scripts/agentuplink-enroll.pyz" --server https://{domain} --key-policy prefer-hardware --client "$PWD/app/target/debug/tunnel-client"\n',
         "Test two clients locally": 'exec python3 -B "$scripts/local_demo.py" --interactive\n',
         "Start local client": """python3 -I -B "$scripts/status.py" &
 backend=$!
@@ -88,6 +107,8 @@ echo 'Keep this window open. Press Control-C to take the local client offline.'
 tunnel-client connect --config "$PWD/device/client.toml"
 """,
     }
+    if group_command:
+        shortcuts["Call hosted group"] = group_command
     for label, body in shortcuts.items():
         dest = base / (label + ".command")
         _put(dest, HEADER + body, 0o700)
@@ -100,9 +121,11 @@ if __name__ == "__main__":
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--domain", required=True)
     parser.add_argument("--bin", type=Path, default=REPO_ROOT / "target/debug")
+    parser.add_argument("--group", help="hosted group UUID for the optional curl shortcut")
+    parser.add_argument("--service", help="hosted group service UUID for the optional curl shortcut")
     args = parser.parse_args()
     try:
-        setup(args.bundle, args.domain, args.bin)
+        setup(args.bundle, args.domain, args.bin, args.group, args.service)
     except (ValueError, OSError, subprocess.SubprocessError):
         sys.exit("Check the private bundle, server hostname and required binaries.")
     print("Installed private demo shortcuts. Only enrollment-verifier.json goes to the demo host.")

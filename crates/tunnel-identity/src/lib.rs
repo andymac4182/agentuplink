@@ -13,8 +13,9 @@ pub use tls::{
     MAX_KEY_PROOF_CHAIN, ProviderAlreadyInstalled, SanName, SpkiSha256, TlsConfigError,
     TlsIdentity, TlsIdentityError, install_process_crypto_provider, leaf_identity_from_der,
     load_client_config_from_pem, load_client_config_from_pem_with_alpn,
-    load_consumer_server_config_from_pem, load_server_auth_client_config_from_pem_with_alpn,
-    load_server_config_from_pem, load_server_config_from_pem_with_alpn, parse_leaf_identity,
-    process_provider_is_ring, require_client_ca, require_root_certificates, sign_key_proof,
-    spki_sha256_from_der, verify_device_certificate_chain_pem,
+    load_client_config_from_signing_key_with_alpn, load_consumer_server_config_from_pem,
+    load_server_auth_client_config_from_pem_with_alpn, load_server_config_from_pem,
+    load_server_config_from_pem_with_alpn, parse_leaf_identity, process_provider_is_ring,
+    require_client_ca, require_root_certificates, sign_key_proof, spki_sha256_from_der,
+    verify_device_certificate_chain_pem,
 };

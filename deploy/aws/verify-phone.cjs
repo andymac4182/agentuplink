@@ -21,8 +21,9 @@ const targets = [
     service: '99999999-9999-4999-8999-999999999999'},
 ];
 let now = Date.now();
+let detailRequests = 0;
 const dispatch = async (_domain, _token, t, route) => ({
-  status: 200, elapsed_ms: 20, body: JSON.stringify({name: t.name, route, client: 'demo-a', text: '<strong>text only</strong>'}),
+  status: 200, elapsed_ms: 20, body: JSON.stringify({name: t.name, route, client: t.group && route === '/status?detail=1' && detailRequests++ % 2 ? 'demo-b' : 'demo-a', text: '<strong>text only</strong>'}),
 });
 const app = createTester({domain, targets, assets: pages(path.join(__dirname, 'phone')), dispatch, now: () => now});
 
@@ -64,7 +65,10 @@ async function verify(browser, base, width, height, colorScheme) {
   await el('run-button').waitFor();
   await fits('ready', 'run-button');
   assert.equal(await el('pair-code').textContent(), '');
-  for (const [index, route] of [[0, '/status?detail=1'], [1, '/status'], [2, '/'], [3, '/status'], [0, '/']]) {
+  for (const [index, route, compare] of [
+    [0, '/status?detail=1'], [0, '/status?detail=1', true], [0, '/status'], [0, '/status', true],
+    [1, '/status'], [2, '/'], [3, '/status'], [0, '/'],
+  ]) {
     await el('client-select').selectOption(String(index));
     await el('path-select').selectOption(route);
     assert(await el('response-panel').isHidden());
@@ -77,7 +81,14 @@ async function verify(browser, base, width, height, colorScheme) {
     const response = JSON.parse(await el('response-body').textContent());
     assert.equal(response.name, targets[index].name);
     assert.equal(response.route, route);
-    assert.equal(await el('response-client').textContent(), 'Answered by demo-a');
+    assert.equal(await el('response-client').textContent(), 'Answered by ' + response.client);
+    assert.equal(await el('reply-comparison').isVisible(), Boolean(compare));
+    if (compare) {
+      assert.equal(await el('previous-client').textContent(), 'demo-a');
+      assert.equal(await el('latest-client').textContent(), route.includes('?') ? 'demo-b' : 'demo-a');
+      assert.match(await el('next-test').textContent(), route.includes('?') ? /Two clients/ : /same client/);
+      await fits('two replies');
+    }
     assert.equal(await el('response-body').locator('strong').count(), 0);
   }
   await page.locator('summary').click();
@@ -89,7 +100,7 @@ async function verify(browser, base, width, height, colorScheme) {
     await el('signout').click();
   }
   await el('pair-button').waitFor();
-  for (const id of ['client-id-value', 'service-id-value', 'pair-code', 'response-body']) {
+  for (const id of ['client-id-value', 'service-id-value', 'pair-code', 'response-body', 'previous-client', 'latest-client']) {
     assert.equal(await el(id).textContent(), '');
   }
   assert.equal((await (await context.request.get(base + '/api/session')).json()).state, 'signed_out');

@@ -512,6 +512,19 @@ impl ConnectionConfig {
     }
 }
 
+/// Where the device private key is held and how it is loaded.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeviceKeyPolicy {
+    /// Load a PEM/software private key. This is the default.
+    #[default]
+    Software,
+    /// Accept an opaque hardware reference, or a PEM/software key.
+    PreferHardware,
+    /// Require an opaque hardware reference backed by the local provider.
+    RequireHardware,
+}
+
 /// Paths used to construct the client TLS identity.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -522,6 +535,10 @@ pub struct CredentialConfig {
     pub client_key: PathBuf,
     #[serde(alias = "ca", alias = "server_ca")]
     pub server_ca: PathBuf,
+    /// Policy used when loading `client_key` (PEM or an opaque hardware
+    /// reference).
+    #[serde(default)]
+    pub key_policy: DeviceKeyPolicy,
     /// The three files' bytes, once [`CredentialConfig::pin`] has read them
     /// (task row M0-07).  Never part of a profile document: `connect` sets it
     /// when it starts, so a supervisor keeps the pair it started with until
@@ -536,6 +553,7 @@ impl Default for CredentialConfig {
             client_certificate: PathBuf::from("device-cert.pem"),
             client_key: PathBuf::from("device-key.pem"),
             server_ca: PathBuf::from("server-ca.pem"),
+            key_policy: DeviceKeyPolicy::default(),
             pinned: None,
         }
     }
@@ -583,6 +601,7 @@ impl CredentialConfig {
             client_certificate: resolve(&self.client_certificate),
             client_key: resolve(&self.client_key),
             server_ca: resolve(&self.server_ca),
+            key_policy: self.key_policy,
             pinned: self.pinned.clone(),
         }
     }
@@ -981,6 +1000,8 @@ struct RawCredentialConfig {
     client_key: Option<PathBuf>,
     #[serde(alias = "ca", alias = "server_ca")]
     server_ca: Option<PathBuf>,
+    #[serde(default)]
+    key_policy: DeviceKeyPolicy,
 }
 
 impl TryFrom<RawRuntimeConfig> for RuntimeConfig {
@@ -991,6 +1012,7 @@ impl TryFrom<RawRuntimeConfig> for RuntimeConfig {
             client_certificate: None,
             client_key: None,
             server_ca: None,
+            key_policy: DeviceKeyPolicy::default(),
         });
         let choose_path =
             |flat: Option<PathBuf>, nested: Option<PathBuf>, label: &'static str| match (
@@ -1021,6 +1043,7 @@ impl TryFrom<RawRuntimeConfig> for RuntimeConfig {
                 credentials.server_ca,
                 "server CA path is required",
             )?,
+            key_policy: credentials.key_policy,
             pinned: None,
         };
         let exports = raw.exports.unwrap_or_else(|| {
@@ -1205,10 +1228,27 @@ device_canary = "fixture-one"
         let config = RuntimeConfig::parse(valid_toml()).expect("valid runtime configuration");
         assert_eq!(config.device_id, "fixture-one");
         assert_eq!(config.connection.transport, ConnectionTransport::WebSocket);
+        assert_eq!(config.credentials.key_policy, DeviceKeyPolicy::Software);
         assert_eq!(
             config.exports["echo"].device_canary.as_deref(),
             Some("fixture-one")
         );
+    }
+
+    #[test]
+    fn device_key_policy_round_trips_kebab_case_values() {
+        for (name, expected) in [
+            ("software", DeviceKeyPolicy::Software),
+            ("prefer-hardware", DeviceKeyPolicy::PreferHardware),
+            ("require-hardware", DeviceKeyPolicy::RequireHardware),
+        ] {
+            let input = format!("{}\n[credentials]\nkey_policy = \"{name}\"\n", valid_toml());
+            let config = RuntimeConfig::parse(&input).expect("valid device key policy");
+            assert_eq!(config.credentials.key_policy, expected);
+
+            let serialized = serde_json::to_value(&config).expect("serialize configuration");
+            assert_eq!(serialized["credentials"]["key_policy"].as_str(), Some(name));
+        }
     }
 
     #[test]

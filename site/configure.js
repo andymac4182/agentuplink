@@ -30,6 +30,7 @@
       serverCa: value('cfg-server-ca'),
       transport: 'websocket',
       deviceAuth: 'mtls',
+      keyPolicy: value('cfg-key-policy'),
       demo: demo.checked,
       services: {
         http: { enabled: httpEnabled.checked, id: value('cfg-http-id'), groupId: value('cfg-http-group'), upstream: value('cfg-http-upstream') },

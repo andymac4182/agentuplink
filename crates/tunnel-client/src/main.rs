@@ -257,8 +257,13 @@ async fn run(command: Command) -> Result<(), CliError> {
                 retryable: false,
             })?;
             println!(
-                "Created local credential request at {} and private key at {}.",
+                "Created local credential request at {} and {} at {}.",
                 output.csr_path.display(),
+                if output.hardware_backed {
+                    "hardware key reference"
+                } else {
+                    "private key"
+                },
                 output.key_path.display()
             );
             Ok(())
@@ -365,11 +370,16 @@ fn run_renew(config_path: &Path, step: RenewStep, json: bool) -> Result<(), CliE
                     println!("Discarded the earlier pending renewal.");
                 }
                 println!(
-                    "Wrote a renewal request to {} and a pending private key beside the \
+                    "Wrote a renewal request to {} and a pending {} beside the \
                      current one; the current credential is unchanged. Have the issuer sign \
                      the request, then run `tunnel-client credentials renew --config PATH \
                      --certificate PATH`.",
-                    csr_out.display()
+                    csr_out.display(),
+                    if request.hardware_backed {
+                        "hardware key reference"
+                    } else {
+                        "private key"
+                    }
                 );
             }
             Ok(())

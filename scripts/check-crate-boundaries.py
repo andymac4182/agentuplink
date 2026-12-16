@@ -51,6 +51,10 @@ fn main() {
     let _: Option<tunnel_client::ConnectOptions> = None;
     let _: Option<tunnel_client::ConnectCancellation> = None;
     let _: Option<tunnel_identity::TlsIdentity> = None;
+    let _: Option<tunnel_device_key::HardwareKey> = None;
+    let _ = tunnel_client::DeviceKeyPolicy::RequireHardware;
+    let _ = tunnel_client::credentials::generate_device_csr_with_policy;
+    let _ = tunnel_client::credentials::PinnedCredentials::from_device_key;
     let _: Option<tunnel_identity::SpkiSha256> = None;
     let _: Option<tunnel_fs_core::VirtualPath> = None;
     let _: Option<tunnel_fs_ninep::record::Record> = None;
@@ -129,13 +133,14 @@ RELAY_STACK = names("axum", "tunnel-relay", "tunnel-transport", *PATCHES, "quinn
 FIXTURES = (
     Fixture(
         "m0-20-device-consumer",
-        ("tunnel-client", "tunnel-identity", "tunnel-fs-core", "tunnel-fs-ninep", "tunnel-fs-provider"),
+        ("tunnel-client", "tunnel-device-key", "tunnel-identity", "tunnel-fs-core", "tunnel-fs-ninep", "tunnel-fs-provider"),
         DEVICE_SOURCE,
-        {"tunnel-client": names("tunnel-identity", "tunnel-fs-ninep")},
+        {"tunnel-client": names("tunnel-device-key", "tunnel-identity", "tunnel-fs-ninep")},
         {},
         {
             "tunnel-client": RELAY_STACK | names("tunnel-cua-device", "tunnel-cua-fixture", "tunnel-masque"),
-            "tunnel-identity": RELAY_STACK | names("tokio"),
+            "tunnel-identity": RELAY_STACK | names("tokio", "tunnel-device-key"),
+            "tunnel-device-key": RELAY_STACK | names("tokio", "tunnel-client", "tunnel-identity", "tunnel-catalog"),
         },
     ),
     Fixture(
@@ -203,7 +208,7 @@ FIXTURES = (
         RELAY_SOURCE,
         {"tunnel-relay": names("tunnel-transport", "tunnel-fs-ninep", "tunnel-masque")},
         {"tunnel-relay": names(*PATCHES)},
-        {"tunnel-relay": names("tunnel-fs-provider", "tunnel-fs-host")},
+        {"tunnel-relay": names("tunnel-fs-provider", "tunnel-fs-host", "tunnel-device-key")},
         patches=True,
     ),
 )

@@ -333,6 +333,12 @@ issuer signs a certificate signing request (CSR), and the client imports the
 certificate only if it matches the pending key. Start from the example profile.
 Relative paths in a profile resolve from the profile's own directory.
 
+For Secure Enclave or TPM deployment, set `key_policy` in `[credentials]`
+before the first CSR. See [device key storage](device-certificate-lifecycle.md#where-the-device-key-lives)
+for platform requirements and fallback behavior. The default uses software.
+A hardware client keeps a private provider reference in the configured key
+file. Backing up that file cannot move the key to another device.
+
 **Three values in the profile must match the catalog records of section 2.3,
 or the relay will not serve the device:** `device_id` is the catalog device
 UUID (the relay refuses anything else), the certificate must carry the URI SAN

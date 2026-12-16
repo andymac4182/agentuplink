@@ -4,7 +4,7 @@
   <desc id="description">Blue arrows follow requests down to one local export. Orange arrows carry replies back up.
     HTTP and filesystem sessions can cross a private HTTP/3 link to the owning relay.
     The owner admits the device stream. The device opens a control socket and a data socket using WebSocket or MASQUE.
-    MASQUE runs on HTTP/3 over UDP or HTTP/2 over TCP. A third socket is temporary during rotation.
+    The client can sign with a local TPM or Secure Enclave through tunnel-device-key.\n    MASQUE runs on HTTP/3 over UDP or HTTP/2 over TCP. A third socket is temporary during rotation.
     An ingress holding either device socket can forward it to the owner over HTTP/3. Redis stores
     grants, leases and signed relay membership. The bottom strip shows the shared Rust libraries.</desc>
   <style>
@@ -191,10 +191,11 @@
   <g id="device">
     <rect x="32" y="789" width="732" height="104" rx="10" fill="var(--soft)" stroke="var(--req)"/>
     <use xlink:href="#laptop" x="55" y="824"/>
-    <text x="119" y="826" class="label">Device connector</text>
-    <text x="316" y="826" class="crate hero">tunnel-client</text>
-    <text x="515" y="826" class="crate hero">tunnel-masque</text>
-    <text x="119" y="859">Opens both sockets, proves its key on each and enforces export policy.</text>
+    <text x="119" y="818" class="label">Device connector</text>
+    <text x="119" y="848" class="crate">tunnel-client</text>
+    <text x="300" y="848" class="crate">tunnel-device-key</text>
+    <text x="540" y="848" class="crate">tunnel-masque</text>
+    <text x="119" y="876">Proves its key on both sockets and enforces local service policy.</text>
   </g>
 
   <g id="bindings">

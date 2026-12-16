@@ -29,9 +29,11 @@ the current state, which supersedes the historical figures below.** **Windows is
 client-only, locked-checks target:** `tunnel-client` and `tunnel-deadman` build
 and pass the locked checks there, but the relay and `tunnel-client credentials
 create`/`import` refuse to run on Windows, so the M1 real-socket acceptance
-covers Linux and macOS only (task row M1-04). **Device certificates cannot be
-renewed in this alpha** (M6-C56): re-enrol a device before its certificate
-expires. On
+covers Linux and macOS only (task row M1-04). For an active device, [replace its credential before
+expiry](docs/device-certificate-lifecycle.md#renewal-and-revocation) using a
+fresh local key, an issuer and an operator-approved handoff. Devices can
+[use hardware-backed keys](docs/device-certificate-lifecycle.md#where-the-device-key-lives).
+After expiry or revocation, enroll a new identity. On
 2026-09-09, macOS arm64 with Rust 1.95.0 and Redis 8.4 passed formatting,
 strict Clippy, 62 workspace tests, five real Redis integration tests, the
 five-client/two-tenant HTTPS/WSS/CLI acceptance harness, the private H3 probe

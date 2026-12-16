@@ -83,8 +83,8 @@ use uuid::Uuid;
 pub use config::{
     CUA_OPT_IN_ENV, CUA_PROFILE_ID, ConnectionConfig, ConnectionTransport, CredentialConfig,
     CuaBackendSettings, CuaExportSettings, DEFAULT_SUPERVISOR_SOCKET_NAME, DeviceAuth,
-    ExportConfig as LocalExport, ExportKind as LocalExportKind, LimitsConfig, ReconnectConfig,
-    RuntimeConfig as ConnectConfig, RuntimeConfigError, SupervisorConfig,
+    DeviceKeyPolicy, ExportConfig as LocalExport, ExportKind as LocalExportKind, LimitsConfig,
+    ReconnectConfig, RuntimeConfig as ConnectConfig, RuntimeConfigError, SupervisorConfig,
 };
 pub use credentials::{CsrOutput, ImportedCredential};
 pub use device_liveness::DEVICE_SOCKET_RECEIVE_TIMEOUT;

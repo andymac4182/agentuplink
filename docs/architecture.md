@@ -45,6 +45,7 @@ for listener roles and actor ownership, and [tasks.md](tasks.md) for verificatio
 | Component | Current responsibility |
 | --- | --- |
 | `tunnel-core`, `tunnel-protocol` | Bootstrap configuration and rotation settings in core. Frames, control messages, sequencing, credit, replay and handover in protocol. |
+| `tunnel-device-key` | Device-side P-256 signing for CSRs, mTLS and protocol key proof using [Secure Enclave or TPM](device-certificate-lifecycle.md#where-the-device-key-lives) |
 | `tunnel-identity`, `tunnel-authority-core` | Certificate identity and key proofs in identity. Consumer and owner values, clock bounds and offline recovery proofs in authority-core. |
 | `tunnel-transport`, `tunnel-relay` | Axum listeners and private HTTP/3 transport. The relay owns admission, device sessions and routing. |
 | `tunnel-catalog`, `tunnel-cluster`, `tunnel-authority` | Redis authorization and coordination, signed membership verification and operator publication. |

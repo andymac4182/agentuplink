@@ -7,6 +7,7 @@ use rustls::{
     crypto::{self, CryptoProvider, WebPkiSupportedAlgorithms},
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime},
     server::{NoServerSessionStorage, WebPkiClientVerifier, danger::ClientCertVerifier},
+    sign::{CertifiedKey, SigningKey, SingleCertAndKey},
     version,
 };
 use sha2::{Digest, Sha256};
@@ -540,6 +541,21 @@ impl KeyProofSigner {
         // ownership of the DER.
         let key = crypto::ring::sign::any_supported_type(key)
             .map_err(|error| KeyProofError::Signing(error.to_string()))?;
+        Self::from_signing_key(key)
+    }
+
+    /// Wrap an already-loaded signing key for key proofs.
+    ///
+    /// The key must expose its RFC 5280 SubjectPublicKeyInfo. Refusing a key
+    /// whose public half is unavailable keeps callers from creating a proof
+    /// signer whose certificate relationship cannot be checked by the TLS
+    /// configuration adapter.
+    pub fn from_signing_key(key: Arc<dyn SigningKey>) -> Result<Self, KeyProofError> {
+        if key.public_key().is_none() {
+            return Err(KeyProofError::Signing(
+                "signing key does not expose a public key".into(),
+            ));
+        }
         Ok(Self { key })
     }
 
@@ -748,12 +764,58 @@ pub fn load_client_config_from_pem_with_alpn(
     let private_key = parse_private_key(private_key_pem)?;
     let roots = require_root_certificates(server_ca_pem)?;
     let provider = ring_provider();
+    let signing_key = provider
+        .key_provider
+        .load_private_key(private_key)
+        .map_err(TlsConfigError::Rustls)?;
+    build_client_config_with_signing_key(
+        certificate_chain,
+        signing_key,
+        roots,
+        provider,
+        alpn_protocols,
+    )
+}
+
+/// Build a TLS 1.3 client configuration with an already-loaded signing key.
+///
+/// The certificate chain and signing key are checked with rustls's exact
+/// `CertifiedKey::keys_match` comparison before a resolver is installed.
+/// Both a mismatch and an unknown public key are rejected; an opaque key is
+/// never allowed to reach a live TLS configuration. Resumption and early data
+/// remain disabled, matching [`load_client_config_from_pem_with_alpn`].
+pub fn load_client_config_from_signing_key_with_alpn(
+    certificate_pem: &[u8],
+    signing_key: Arc<dyn SigningKey>,
+    server_ca_pem: &[u8],
+    alpn_protocols: &[&[u8]],
+) -> Result<Arc<ClientConfig>, TlsConfigError> {
+    let certificate_chain = parse_certificates(certificate_pem, "client certificate")?;
+    let roots = require_root_certificates(server_ca_pem)?;
+    let provider = ring_provider();
+    build_client_config_with_signing_key(
+        certificate_chain,
+        signing_key,
+        roots,
+        provider,
+        alpn_protocols,
+    )
+}
+
+fn build_client_config_with_signing_key(
+    certificate_chain: Vec<CertificateDer<'static>>,
+    signing_key: Arc<dyn SigningKey>,
+    roots: RootCertStore,
+    provider: Arc<CryptoProvider>,
+    alpn_protocols: &[&[u8]],
+) -> Result<Arc<ClientConfig>, TlsConfigError> {
+    let certified_key = CertifiedKey::new(certificate_chain, signing_key);
+    certified_key.keys_match().map_err(TlsConfigError::Rustls)?;
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(TLS13)
         .map_err(TlsConfigError::Rustls)?
         .with_root_certificates(roots)
-        .with_client_auth_cert(certificate_chain, private_key)
-        .map_err(TlsConfigError::Rustls)?;
+        .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(certified_key)));
     config.alpn_protocols = alpn_protocols
         .iter()
         .map(|protocol| protocol.to_vec())
@@ -995,4 +1057,104 @@ mod tests {
         assert_eq!(identity.certificate_not_before(), 1_700_000_000);
         assert_eq!(identity.certificate_expires_at(), 1_700_100_000);
     }
+
+    #[test]
+    fn generic_signing_key_adapters_fail_closed_for_unknown_or_mismatched_keys() {
+        let unknown = Arc::new(SyntheticSigningKey { spki: None });
+        assert!(matches!(
+            KeyProofSigner::from_signing_key(unknown.clone()),
+            Err(KeyProofError::Signing(_))
+        ));
+
+        let mismatch = Arc::new(SyntheticSigningKey {
+            spki: Some(vec![0x30, 0x00]),
+        });
+        let mismatch_result = load_client_config_from_signing_key_with_alpn(
+            CERTIFICATE_PEM.as_bytes(),
+            mismatch,
+            CERTIFICATE_PEM.as_bytes(),
+            &[b"synthetic"],
+        );
+        assert!(matches!(
+            mismatch_result,
+            Err(TlsConfigError::Rustls(rustls::Error::InconsistentKeys(
+                rustls::InconsistentKeys::KeyMismatch
+            )))
+        ));
+
+        let unknown_result = load_client_config_from_signing_key_with_alpn(
+            CERTIFICATE_PEM.as_bytes(),
+            unknown,
+            CERTIFICATE_PEM.as_bytes(),
+            &[b"synthetic"],
+        );
+        assert!(matches!(
+            unknown_result,
+            Err(TlsConfigError::Rustls(rustls::Error::InconsistentKeys(
+                rustls::InconsistentKeys::Unknown
+            )))
+        ));
+    }
+
+    #[test]
+    fn generic_signing_key_client_config_matches_certificate_and_reuses_limits() {
+        let key = Arc::new(SyntheticSigningKey {
+            spki: Some(certificate_spki()),
+        });
+        let signer = KeyProofSigner::from_signing_key(key.clone()).unwrap();
+        assert_eq!(format!("{signer:?}"), "KeyProofSigner(<redacted>)");
+
+        let config = load_client_config_from_signing_key_with_alpn(
+            CERTIFICATE_PEM.as_bytes(),
+            key,
+            CERTIFICATE_PEM.as_bytes(),
+            &[b"synthetic"],
+        )
+        .unwrap();
+        assert_eq!(config.alpn_protocols, vec![b"synthetic".to_vec()]);
+        assert!(!config.enable_early_data);
+    }
+
+    fn certificate_spki() -> Vec<u8> {
+        let mut pem = CERTIFICATE_PEM.as_bytes();
+        let certificate = crate::pem::certs(&mut pem).next().unwrap().unwrap();
+        let (_, parsed) = parse_x509_certificate(certificate.as_ref()).unwrap();
+        parsed.public_key().raw.to_vec()
+    }
+
+    #[derive(Debug)]
+    struct SyntheticSigningKey {
+        spki: Option<Vec<u8>>,
+    }
+
+    impl SigningKey for SyntheticSigningKey {
+        fn choose_scheme(
+            &self,
+            _offered: &[SignatureScheme],
+        ) -> Option<Box<dyn rustls::sign::Signer>> {
+            None
+        }
+
+        fn public_key(&self) -> Option<rustls::pki_types::SubjectPublicKeyInfoDer<'_>> {
+            self.spki
+                .clone()
+                .map(rustls::pki_types::SubjectPublicKeyInfoDer::from)
+        }
+
+        fn algorithm(&self) -> rustls::SignatureAlgorithm {
+            rustls::SignatureAlgorithm::ECDSA
+        }
+    }
+
+    const CERTIFICATE_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBqDCCAU6gAwIBAgIBBzAKBggqhkjOPQQDAjA6MRswGQYDVQQKDBJMZXQncyBB\n\
+dXRoZW50aWNhdGUxGzAZBgNVBAMMEkxBIEludGVybWVkaWF0ZSBDQTAeFw0yMDAx\n\
+MTQyMjU1MzNaFw0yMTAxMjMyMjU1MzNaMA0xCzAJBgNVBAMMAkJDMFkwEwYHKoZI\n\
+zj0CAQYIKoZIzj0DAQcDQgAE8YnXXfaUgmnMtOXU/IncWalRhebrXmckC8vdgJ1p\n\
+5Be5F/3YC8OthxM4+k1M6aEAEFcGzkJiNy6J84y7uzo9M6NyMHAwCQYDVR0TBAIw\n\
+ADAfBgNVHSMEGDAWgBRm3WjLa38lbEYCuiCPct0ZaSED2DAOBgNVHQ8BAf8EBAMC\n\
+BsAwEwYDVR0lBAwwCgYIKwYBBQUHAwIwHQYDVR0RAQH/BBMwEYEPYmRjQGV4YW1w\n\
+bGUuY29tMAoGCCqGSM49BAMCA0gAMEUCIBHda/r1vaL6G3VliL4/Di6YK0Q6bMje\n\
+SkC3dFCOOB8TAiEAx/kHSB4urmiZ0NX5r5XarmPk0wmuydBVoU4hBVZ1yhk=\n\
+-----END CERTIFICATE-----\n";
 }

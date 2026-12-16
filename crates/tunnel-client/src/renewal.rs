@@ -44,12 +44,14 @@
 //! **Only Unix.** Like `credentials create` and `import`, renewal needs an
 //! owner-only file mode; elsewhere it is refused. [`inspect`] is portable.
 
-use crate::config::{CredentialConfig, RuntimeConfig};
-use crate::credentials::{CredentialError, load_certificates, load_private_key};
+use crate::config::{CredentialConfig, DeviceKeyPolicy, RuntimeConfig};
+use crate::credentials::{
+    CredentialError, load_certificates, load_signing_key, verify_certificate_signing_key,
+};
 #[cfg(unix)]
 use crate::credentials::{
-    certificates_from_pem, check_import_validity, ensure_parent, generate_request, sync_parent,
-    verify_certificate_key, verify_device_role, write_new,
+    certificates_from_pem, check_import_validity, ensure_parent, generate_request_with_policy,
+    sync_parent, verify_device_role, write_new,
 };
 #[cfg(unix)]
 use rustls::pki_types::CertificateDer;
@@ -215,6 +217,8 @@ impl Recovery {
 /// The result of [`begin`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RenewalRequest {
+    /// The pending file contains a hardware reference.
+    pub hardware_backed: bool,
     /// A pending renewal was discarded first (`--discard-pending`).
     pub discarded_pending: bool,
     /// An interrupted earlier swap was resolved first.
@@ -410,11 +414,19 @@ fn io_error(step: &'static str) -> impl FnOnce(io::Error) -> RenewalError {
 }
 
 /// Whether the key at `key` is the certificate chain's at `certificate`.
+#[cfg(all(test, unix))]
 fn pair_matches(key: &Path, certificate: &Path) -> bool {
-    let (Ok(key), Ok(chain)) = (load_private_key(key), load_certificates(certificate)) else {
+    pair_matches_policy(key, certificate, DeviceKeyPolicy::PreferHardware)
+}
+
+fn pair_matches_policy(key: &Path, certificate: &Path, policy: DeviceKeyPolicy) -> bool {
+    let (Ok(key), Ok(chain)) = (
+        load_signing_key(key, policy),
+        load_certificates(certificate),
+    ) else {
         return false;
     };
-    !chain.is_empty() && crate::credentials::verify_certificate_key(&chain, key).is_ok()
+    !chain.is_empty() && verify_certificate_signing_key(&chain, key).is_ok()
 }
 
 fn modified_unix(path: &Path) -> Option<i64> {
@@ -426,15 +438,35 @@ fn modified_unix(path: &Path) -> Option<i64> {
     i64::try_from(seconds).ok()
 }
 
+// A hardware credential cannot silently roll forward to a software key,
+// including when a process crashes between the two swap renames.
+fn renewal_policy(
+    files: &RenewalFiles,
+    configured: DeviceKeyPolicy,
+) -> Result<DeviceKeyPolicy, RenewalError> {
+    if configured == DeviceKeyPolicy::RequireHardware {
+        return Ok(configured);
+    }
+    match crate::credentials::key_file_is_hardware(&files.key) {
+        Ok(true) if configured == DeviceKeyPolicy::Software => Err(
+            RenewalError::NoCurrentCredential(CredentialError::HardwareDisallowed),
+        ),
+        Ok(true) => Ok(DeviceKeyPolicy::RequireHardware),
+        Ok(false) => Ok(configured),
+        Err(error) => Err(RenewalError::NoCurrentCredential(error)),
+    }
+}
+
 /// Report a pending or interrupted renewal without changing anything.
 #[must_use]
 pub fn inspect(credentials: &CredentialConfig) -> RenewalState {
     let files = RenewalFiles::new(credentials);
     let pending = present(&files.pending_key);
     let pending_since_unix = pending.then(|| modified_unix(&files.pending_key)).flatten();
-    let interrupted = !pair_matches(&files.key, &files.certificate)
-        && ((pending && pair_matches(&files.pending_key, &files.certificate))
-            || pair_matches(&files.key, &files.previous_certificate));
+    let policy = renewal_policy(&files, credentials.key_policy).unwrap_or(credentials.key_policy);
+    let interrupted = !pair_matches_policy(&files.key, &files.certificate, policy)
+        && ((pending && pair_matches_policy(&files.pending_key, &files.certificate, policy))
+            || pair_matches_policy(&files.key, &files.previous_certificate, policy));
     let status = if interrupted {
         RenewalStatus::Interrupted
     } else if pending {
@@ -503,16 +535,23 @@ fn lock(files: &RenewalFiles) -> Result<RenewalLock, RenewalError> {
 
 /// Resolve an interrupted swap to one valid pair. The caller holds the lock.
 #[cfg(unix)]
-fn recover_locked(files: &RenewalFiles) -> Result<Option<Recovery>, RenewalError> {
-    if pair_matches(&files.key, &files.certificate) {
+fn recover_locked(
+    files: &RenewalFiles,
+    configured: DeviceKeyPolicy,
+) -> Result<Option<Recovery>, RenewalError> {
+    let policy = renewal_policy(files, configured)?;
+    if pair_matches_policy(&files.key, &files.certificate, policy) {
         return Ok(None);
     }
-    if present(&files.pending_key) && pair_matches(&files.pending_key, &files.certificate) {
+    if present(&files.pending_key)
+        && pair_matches_policy(&files.pending_key, &files.certificate, policy)
+    {
         fs::rename(&files.pending_key, &files.key).map_err(io_error("recovery"))?;
         sync_parent(&files.key).map_err(|error| sync_error("recovery", error))?;
         return Ok(Some(Recovery::RolledForward));
     }
-    if present(&files.previous_certificate) && pair_matches(&files.key, &files.previous_certificate)
+    if present(&files.previous_certificate)
+        && pair_matches_policy(&files.key, &files.previous_certificate, policy)
     {
         fs::rename(&files.previous_certificate, &files.certificate)
             .map_err(io_error("recovery"))?;
@@ -556,7 +595,7 @@ pub fn recover_then<T>(
         return Ok((None, then()));
     }
     let _lock = lock(&files)?;
-    let recovery = recover_locked(&files)?;
+    let recovery = recover_locked(&files, credentials.key_policy)?;
     Ok((recovery, then()))
 }
 
@@ -615,15 +654,19 @@ fn pin_after(
 
 /// The current pair's chain, or why there is no valid current pair.
 #[cfg(unix)]
-fn current_chain(files: &RenewalFiles) -> Result<Vec<CertificateDer<'static>>, RenewalError> {
-    let key = load_private_key(&files.key).map_err(RenewalError::NoCurrentCredential)?;
+fn current_chain(
+    files: &RenewalFiles,
+    policy: DeviceKeyPolicy,
+) -> Result<Vec<CertificateDer<'static>>, RenewalError> {
+    let key = crate::credentials::load_signing_key(&files.key, policy)
+        .map_err(RenewalError::NoCurrentCredential)?;
     let chain = load_certificates(&files.certificate).map_err(RenewalError::NoCurrentCredential)?;
     if chain.is_empty() {
         return Err(RenewalError::NoCurrentCredential(
             CredentialError::NoCertificates(files.certificate.clone()),
         ));
     }
-    verify_certificate_key(&chain, key).map_err(RenewalError::NoCurrentCredential)?;
+    verify_certificate_signing_key(&chain, key).map_err(RenewalError::NoCurrentCredential)?;
     Ok(chain)
 }
 
@@ -643,8 +686,12 @@ pub fn begin(
         return Err(RenewalError::CsrOutputIsCredential);
     }
     let _lock = lock(&files)?;
-    let recovered = recover_locked(&files)?;
-    current_chain(&files)?;
+    let recovered = recover_locked(&files, config.credentials.key_policy)?;
+    // A hardware-backed current key fixes the renewal storage type.  Policy
+    // changes may tighten software profiles, but they can never make a
+    // pending renewal silently fall back from hardware to PEM.
+    let key_policy = renewal_policy(&files, config.credentials.key_policy)?;
+    current_chain(&files, key_policy)?;
     if present(csr_out) {
         return Err(RenewalError::CsrExists);
     }
@@ -655,35 +702,45 @@ pub fn begin(
         });
     }
     if pending {
-        fs::remove_file(&files.pending_key).map_err(io_error("discarding the pending key"))?;
+        discard_pending_key(&files)?;
     }
     // A staged certificate without a pending key belongs to no renewal.
     remove_if_present(&files.staged_certificate, "clearing a staged certificate")?;
 
     ensure_parent(&files.key, true).map_err(|error| sync_error("the key directory", error))?;
     ensure_parent(csr_out, false).map_err(|error| sync_error("the CSR directory", error))?;
-    let (key_pem, csr_pem) = generate_request(&config.device_id)
+    let (key_bytes, csr_pem) = generate_request_with_policy(&config.device_id, key_policy)
         .map_err(|error| sync_error("generating the key", error))?;
-    write_new(&files.pending_key, key_pem.as_bytes(), true)
+    let key_bytes = zeroize::Zeroizing::new(key_bytes);
+    write_new(&files.pending_key, &key_bytes, true)
         .map_err(|error| sync_error("writing the pending key", error))?;
     // The key's name is durable before the CSR exists, so a CSR an operator
     // carries away always has its key on disk after a crash.
     if let Err(error) = sync_parent(&files.pending_key) {
-        let _ = fs::remove_file(&files.pending_key);
+        discard_pending_key(&files)?;
         return Err(sync_error("writing the pending key", error));
     }
     if let Err(error) = write_new(csr_out, csr_pem.as_bytes(), false) {
         // Leave nothing behind: a retry must not be refused as pending.
-        let _ = fs::remove_file(&files.pending_key);
+        discard_pending_key(&files)?;
         return Err(match error {
             CredentialError::AlreadyExists(_) => RenewalError::CsrExists,
             other => sync_error("writing the CSR", other),
         });
     }
     Ok(RenewalRequest {
+        hardware_backed: tunnel_device_key::HardwareKey::is_reference(&key_bytes),
         discarded_pending: pending,
         recovered,
     })
+}
+
+#[cfg(unix)]
+fn discard_pending_key(files: &RenewalFiles) -> Result<(), RenewalError> {
+    // Both Unix providers store wrapped references, not persistent slots.
+    // Dropping a pending file never needs a working provider. In particular,
+    // a broken reference cannot prevent an explicit discard.
+    fs::remove_file(&files.pending_key).map_err(io_error("discarding the pending key"))
 }
 
 /// Renewal is refused where there is no owner-only file mode.
@@ -748,7 +805,7 @@ fn complete_with(
     let files = RenewalFiles::new(&config.credentials);
     files.check_layout()?;
     let _lock = lock(&files)?;
-    let recovered = recover_locked(&files)?;
+    let recovered = recover_locked(&files, config.credentials.key_policy)?;
     let pending_present = present(&files.pending_key);
     // Read once: every check and the installed file see the same bytes.
     let issued = match fs::read(issued_path) {
@@ -756,7 +813,8 @@ fn complete_with(
         Err(_) if !pending_present => return Err(RenewalError::NotPending),
         Err(error) => return Err(RenewalError::IssuedUnreadable(error)),
     };
-    let current = current_chain(&files)?;
+    let key_policy = renewal_policy(&files, config.credentials.key_policy)?;
+    let current = current_chain(&files, key_policy)?;
     // A re-run after the swap completed is answered, not refused.
     let already_installed =
         !pending_present && fs::read(&files.certificate).is_ok_and(|installed| installed == issued);
@@ -780,9 +838,10 @@ fn complete_with(
             recovered,
         });
     }
-    let pending = load_private_key(&files.pending_key).map_err(RenewalError::PendingKeyUnusable)?;
+    let pending = crate::credentials::load_signing_key(&files.pending_key, key_policy)
+        .map_err(RenewalError::PendingKeyUnusable)?;
     // The checks `credentials import` makes, in its order.
-    verify_certificate_key(&chain, pending).map_err(RenewalError::Refused)?;
+    verify_certificate_signing_key(&chain, pending).map_err(RenewalError::Refused)?;
     verify_device_role(leaf, &config.device_id).map_err(RenewalError::Refused)?;
     let not_yet_valid_until =
         check_import_validity(leaf, now_unix).map_err(RenewalError::Refused)?;
@@ -1016,6 +1075,10 @@ mod tests {
         /// A device certificate for the public key in `key_pem`.
         fn issue(&self, key_pem: &str, device: &str) -> String {
             let subject = KeyPair::from_pem(key_pem).expect("subject key");
+            self.issue_for_signer(&subject, device)
+        }
+
+        fn issue_for_signer(&self, subject: &KeyPair, device: &str) -> String {
             let mut params = CertificateParams::default();
             params
                 .distinguished_name
@@ -1029,7 +1092,7 @@ mod tests {
             params.not_before = rcgen::date_time_ymd(2024, 1, 1);
             params.not_after = rcgen::date_time_ymd(2099, 1, 1);
             params
-                .signed_by(&subject, &self.certificate, &self.key)
+                .signed_by(subject, &self.certificate, &self.key)
                 .expect("device certificate")
                 .pem()
         }
@@ -1109,6 +1172,73 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a hardware P-256 provider on the test machine"]
+    fn hardware_renewal_recovers_after_certificate_rename_and_keeps_old_signer_pinned() {
+        use crate::credentials::PinnedCredentials;
+        use tunnel_device_key::HardwareKey;
+        let issuer = Issuer::new("synthetic device issuer");
+        let mut profile = Profile::new(&issuer, true);
+        profile.config.credentials.key_policy = DeviceKeyPolicy::PreferHardware;
+        let issue = |reference: &[u8]| {
+            let key = HardwareKey::open(reference).expect("reopen provider key");
+            let subject = KeyPair::from_remote(Box::new(key)).expect("hardware signer");
+            issuer.issue_for_signer(&subject, DEVICE) + &issuer.certificate.pem()
+        };
+        let (_, reference) = HardwareKey::create().expect("initial key");
+        fs::write(&profile.files.key, &reference).expect("save reference");
+        fs::write(&profile.files.certificate, issue(&reference)).expect("save chain");
+        let original = PinnedCredentials::read(&profile.config.credentials).expect("pin");
+        let request = begin(&profile.config, &profile.csr, false).expect("begin");
+        assert!(request.hardware_backed);
+        let pending = fs::read(&profile.files.pending_key).expect("pending");
+        assert!(pending != reference && HardwareKey::is_reference(&pending));
+        fs::write(&profile.issued, issue(&pending)).expect("next certificate");
+        let interrupted = complete_with(
+            &profile.config,
+            &profile.issued,
+            1_800_000_000,
+            &mut |step| step == SwapStep::CertificateInstalled,
+        );
+        assert!(matches!(
+            interrupted,
+            Err(RenewalError::Interrupted(SwapStep::CertificateInstalled))
+        ));
+        assert_eq!(
+            recover(&profile.config.credentials).expect("recover"),
+            Some(Recovery::RolledForward)
+        );
+        let replacement = PinnedCredentials::read(&profile.config.credentials).expect("repin");
+        assert_ne!(original, replacement);
+        let verifier = tunnel_identity::KeyProofVerifier::from_client_ca_pem(
+            issuer.certificate.pem().as_bytes(),
+        )
+        .expect("trust");
+        for (active, other) in [(&original, &replacement), (&replacement, &original)] {
+            let proof = active.key_proof_signer().expect("signer");
+            let transcript = b"device-key renewal test";
+            let (scheme, signature) = proof.sign(transcript).expect("proof");
+            let verify = |p: &PinnedCredentials| {
+                verifier.verify_device(
+                    &p.certificate_chain().expect("chain"),
+                    scheme,
+                    &signature,
+                    transcript,
+                    std::time::SystemTime::now(),
+                )
+            };
+            verify(active).expect("proof must match its own leaf");
+            assert!(verify(other).is_err());
+        }
+        profile.config.credentials.key_policy = DeviceKeyPolicy::RequireHardware;
+        crate::credentials::load_client_config(&profile.config.credentials).expect("renewed mTLS");
+        profile.config.credentials.key_policy = DeviceKeyPolicy::Software;
+        assert!(matches!(
+            PinnedCredentials::read(&profile.config.credentials),
+            Err(CredentialError::HardwareDisallowed)
+        ));
+    }
+
+    #[test]
     fn begin_writes_an_owner_only_pending_key_and_leaves_the_pair_untouched() {
         let issuer = Issuer::new("synthetic renewal issuer");
         let profile = Profile::new(&issuer, false);
@@ -1125,6 +1255,22 @@ mod tests {
             inspect(&profile.config.credentials).status,
             RenewalStatus::Pending
         );
+    }
+
+    #[test]
+    fn explicit_discard_removes_even_an_unusable_hardware_reference() {
+        let issuer = Issuer::new("synthetic issuer");
+        let profile = Profile::new(&issuer, false);
+        let before = profile.pair();
+        fs::write(
+            &profile.files.pending_key,
+            b"AGENTUPLINK-HARDWARE-P256\0truncated",
+        )
+        .expect("unusable pending reference");
+        let result = begin(&profile.config, &profile.csr, true).expect("discard and start");
+        assert!(result.discarded_pending);
+        assert!(!result.hardware_backed);
+        assert!(before == profile.pair());
     }
 
     #[test]

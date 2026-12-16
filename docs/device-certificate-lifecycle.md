@@ -56,6 +56,54 @@ Keep the device issuer, peer trust, origin identity and public web certificates
 separate. The phone tester's code authorizes a brief test session only. It
 cannot issue certificates, enroll clients, or grant services.
 
+## Where the device key lives
+
+Choose a policy **before** creating the CSR. In the [configuration
+generator](https://agentuplink.dev/docs/configure), select the key storage
+mode, or add `key_policy` to the existing `[credentials]` table.
+
+```toml
+[credentials]
+key_policy = "prefer-hardware"
+client_certificate = "credentials/device-cert-chain.pem"
+client_key = "credentials/device-key.pem"
+server_ca = "credentials/relay-server-ca.pem"
+```
+
+| Policy | First enrollment | Opening or renewing an existing hardware key |
+| --- | --- | --- |
+| `software` (default) | Write a private key in PEM format. Older clients can omit the setting. | Refuse the hardware reference. |
+| `prefer-hardware` | Try the platform provider. Use software only when the provider is unavailable. | Open the hardware key. If that fails, stop. Renewal requires a fresh hardware key. |
+| `require-hardware` | Stop if the provider cannot create and sign with a key. | Refuse any software key. |
+
+A hardware profile stores an opaque reference at `client_key` even if its name
+ends in `.pem`. Keep the reference private to the client account. The device
+reopens it locally for mTLS and protocol key proofs. Each time it opens a key,
+the client checks its public point and verifies a test signature. The leaf
+certificate must match the key. Re-enroll on replacement hardware. Changing
+the policy text alone cannot move an existing private key into hardware.
+
+- **Mac.** The client uses a P-256 signing key in Secure Enclave through
+  CryptoKit. The wrapped reference stays on this device. After a reboot the
+  user must unlock the device once. Signing does not prompt for biometrics.
+  Building from source on macOS requires the Swift compiler from Xcode
+  or the command line tools.
+- **Linux.** The client needs access to `/dev/tpmrm0`, the TPM 2.0 owner
+  hierarchy and the `tpm2-tools` programs in `/usr/bin`. It stores a
+  TPM-wrapped signing key bound to the TPM and its parent. A provider
+  permission or signing error stops enrollment. Use `require-hardware` on
+  managed devices so missing tools cannot trigger a software enrollment.
+- **Windows.** A Rust embedding can use the current user's Microsoft Platform
+  Crypto Provider. Use `credentials::generate_device_csr_with_policy` and
+  `PinnedCredentials::from_device_key` with the same policy and a private
+  application store. Retiring a persisted Windows key needs explicit deletion
+  after the last signer stops. The file provisioning commands remain Unix-only.
+
+The storage choice is enforced locally. The issuer still sees only a CSR.
+[Proof of physical device identity](#what-one-device-means) requires a
+separate attestation path. Keep the key reference, software PEM, enrollment
+code and operator password out of logs and source control.
+
 ## Guided demo enrollment
 
 The [AWS walkthrough](../deploy/aws/README.md#try-the-guided-demo) adds a
