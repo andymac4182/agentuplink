@@ -3573,10 +3573,21 @@ impl PeerClient {
             .map_err(|error| PeerTransportError::Quic(error.to_string()))?;
         configure_quic_connection(&connection, &self.limits)?;
         let identity = verified_peer_identity(&connection).map_err(map_probe_error)?;
-        self.pin_provider
-            .snapshot()
-            .verify(&identity)
-            .map_err(map_probe_error)?;
+        if let Err(error) = self.pin_provider.snapshot().verify(&identity) {
+            if let PeerProbeError::UnapprovedPeer(pin) = &error {
+                // A QUIC client can reject the authenticated server before
+                // the server receives the last flight of client mTLS. Keep
+                // a bounded record after closing, without logging certificates.
+                // Use the same code and reason as Quinn's implicit close.
+                connection.close(quinn::VarInt::from_u32(0), b"");
+                tracing::warn!(
+                    "closed unapproved peer before HTTP/3: spki={pin} local_port={} peer_port={}",
+                    self.endpoint.local_addr().map_or(0, |addr| addr.port()),
+                    destination.address.port(),
+                );
+            }
+            return Err(map_probe_error(error));
+        }
 
         let quic = h3_quinn::Connection::new(connection.clone());
         let mut builder = h3::client::builder();

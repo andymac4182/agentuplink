@@ -437,17 +437,15 @@ fn verify_key_provider(handle: NCRYPT_KEY_HANDLE) -> Result<(), Error> {
 }
 
 fn utf16_property_equals(value: &[u8], expected: &str) -> bool {
-    if !value.len().is_multiple_of(size_of::<u16>()) {
-        return false;
-    }
-    let mut actual = value
-        .chunks_exact(size_of::<u16>())
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-        .collect::<Vec<_>>();
-    if actual.last() == Some(&0) {
-        actual.pop();
-    }
-    actual == expected.encode_utf16().collect::<Vec<_>>()
+    let (units, rest) = value.as_chunks::<2>();
+    rest.is_empty()
+        && units
+            .strip_suffix(&[[0, 0]])
+            .unwrap_or(units)
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .eq(expected.encode_utf16())
 }
 
 fn reference_for(uuid: Uuid) -> Vec<u8> {
@@ -502,6 +500,20 @@ fn delete_or_free_key(handle: NCRYPT_KEY_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_properties_allow_only_one_optional_utf16_terminator() {
+        let expected = "TPM";
+        let mut bytes: Vec<_> = expected.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(utf16_property_equals(&bytes, expected));
+        bytes.push(0);
+        assert!(!utf16_property_equals(&bytes, expected));
+        bytes.push(0);
+        assert!(utf16_property_equals(&bytes, expected));
+        assert!(!utf16_property_equals(&bytes, "T"));
+        bytes.extend_from_slice(&[0, 0]);
+        assert!(!utf16_property_equals(&bytes, expected));
+    }
 
     #[test]
     fn hardware_provider_errors_cannot_enable_software_fallback() {

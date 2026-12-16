@@ -22,7 +22,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -252,10 +252,53 @@ struct RetiredRouteOutcome {
 
 #[derive(Debug, Clone, Default)]
 struct ImpostorEvidence {
+    source_port: u16,
+    incomplete_handshakes: usize,
+    matching_pin_rejection: bool,
     connections: usize,
     connections_from_relay_a: usize,
     streams_opened: usize,
     closes_without_stream: usize,
+}
+
+impl ImpostorEvidence {
+    // The client can receive and verify the whole server chain before its
+    // own, larger ML-DSA certificate flight reaches the server. Require both
+    // the dialer's explicit close for this exact pin and UDP port pair and
+    // an observed attempt at the listener. Never infer peer authentication
+    // from a timeout. Completed handshakes still need the client SPKI.
+    fn rejected_without_dispatch(&self) -> bool {
+        self.source_port != 0
+            && self.matching_pin_rejection
+            && (self.connections_from_relay_a > 0 || self.incomplete_handshakes > 0)
+            && self.connections == self.connections_from_relay_a
+            && self.closes_without_stream == self.connections_from_relay_a
+            && self.streams_opened == 0
+    }
+}
+
+#[test]
+fn retired_peer_requires_matching_dial_and_close_without_any_stream() {
+    let mut observed = ImpostorEvidence {
+        source_port: 41000,
+        matching_pin_rejection: true,
+        ..Default::default()
+    };
+    assert!(!observed.rejected_without_dispatch());
+    observed.incomplete_handshakes = 1;
+    assert!(observed.rejected_without_dispatch());
+    observed.matching_pin_rejection = false;
+    assert!(!observed.rejected_without_dispatch());
+    observed.matching_pin_rejection = true;
+    observed.connections = 1;
+    assert!(!observed.rejected_without_dispatch());
+    observed.connections_from_relay_a = 1;
+    assert!(!observed.rejected_without_dispatch());
+    observed.closes_without_stream = 1;
+    observed.incomplete_handshakes = 0;
+    assert!(observed.rejected_without_dispatch());
+    observed.streams_opened = 1;
+    assert!(!observed.rejected_without_dispatch());
 }
 
 #[derive(Debug, Clone)]
@@ -394,13 +437,11 @@ impl SpkiReplacementEvidence {
                 self.retired_route.execution
             );
         }
-        if self.impostor.connections == 0 || self.impostor.connections_from_relay_a == 0 {
-            bail!("relay A never dialed the retired-certificate endpoint");
-        }
-        if self.impostor.streams_opened != 0
-            || self.impostor.closes_without_stream != self.impostor.connections_from_relay_a
-        {
-            bail!("relay A opened a stream toward the retired certificate");
+        if !self.impostor.rejected_without_dispatch() {
+            bail!(
+                "retired peer required a matched rejection with no stream: {:?}",
+                self.impostor
+            );
         }
         if !self.a_probe_failure_diagnostic {
             bail!("relay A did not emit the bounded probe failure diagnostic");
@@ -437,7 +478,7 @@ impl SpkiReplacementEvidence {
 
     fn evidence_line(&self) -> String {
         let summary = format!(
-            "m7-configured-spki-replacement a_pid={} b_old_pid={} b_new_pid={} old_spki={} replacement_spki={} rogue_spki={} initial_boot={} initial_session={} initial_epoch={} device_generation={} checkpoint_requests={}->{} new_cert_before_record={} old_cert_before_record={} new_cert_during_overlap={} old_cert_during_overlap={} overlap_readiness_samples={} overlap_unready_samples={} a_unready_after_b_old_stopped={} stale_record_publish_refused={} old_cert_after_overlap={} new_cert_after_overlap={} a_unready_after_pin_retired={} retired_owner_released={} retired_relay_closed_device_session={} retired_route_status={} retired_route_code={} retired_route_execution={} impostor_connections={} impostor_from_relay_a={} impostor_streams={} impostor_closes_without_stream={} a_probe_failure_diagnostic={} a_ready_after_replacement={} a_unready_under_unsigned_record={} rogue_cert_under_unsigned_record={} new_cert_under_unsigned_record={} a_ready_after_recovery={} rogue_cert_after_recovery={} old_cert_after_recovery={} new_cert_after_recovery={} diagnostics_payload_free={} cleanup_joined={}",
+            "m7-configured-spki-replacement a_pid={} b_old_pid={} b_new_pid={} old_spki={} replacement_spki={} rogue_spki={} initial_boot={} initial_session={} initial_epoch={} device_generation={} checkpoint_requests={}->{} new_cert_before_record={} old_cert_before_record={} new_cert_during_overlap={} old_cert_during_overlap={} overlap_readiness_samples={} overlap_unready_samples={} a_unready_after_b_old_stopped={} stale_record_publish_refused={} old_cert_after_overlap={} new_cert_after_overlap={} a_unready_after_pin_retired={} retired_owner_released={} retired_relay_closed_device_session={} retired_route_status={} retired_route_code={} retired_route_execution={} impostor_matching_pin_rejection={} impostor_incomplete_handshakes={} impostor_connections={} impostor_from_relay_a={} impostor_streams={} impostor_closes_without_stream={} a_probe_failure_diagnostic={} a_ready_after_replacement={} a_unready_under_unsigned_record={} rogue_cert_under_unsigned_record={} new_cert_under_unsigned_record={} a_ready_after_recovery={} rogue_cert_after_recovery={} old_cert_after_recovery={} new_cert_after_recovery={} diagnostics_payload_free={} cleanup_joined={}",
             self.a_pid,
             self.b_old_pid,
             self.b_new_pid,
@@ -466,6 +507,8 @@ impl SpkiReplacementEvidence {
             self.retired_route.status,
             self.retired_route.code,
             self.retired_route.execution,
+            self.impostor.matching_pin_rejection,
+            self.impostor.incomplete_handshakes,
             self.impostor.connections,
             self.impostor.connections_from_relay_a,
             self.impostor.streams_opened,
@@ -1541,7 +1584,7 @@ impl SpkiReplacementFixture {
         .await
     }
 
-    fn slot_probe_failures(&self, label: &str) -> Result<usize> {
+    fn slot_diagnostics(&self, label: &str) -> Result<String> {
         let process = &self
             .processes
             .iter()
@@ -1551,10 +1594,11 @@ impl SpkiReplacementFixture {
         // ManagedProcess already bounds each capture to 1 MiB. The 4096-char
         // human diagnostic is a prefix, so counting it would stop observing
         // new failures once unrelated startup output filled that prefix.
-        Ok(
-            count_probe_failures(&String::from_utf8_lossy(&process.stdout()))
-                + count_probe_failures(&String::from_utf8_lossy(&process.stderr())),
-        )
+        Ok(format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&process.stdout()),
+            String::from_utf8_lossy(&process.stderr())
+        ))
     }
 
     async fn exercise(&mut self, deadline: Instant) -> Result<SpkiReplacementEvidence> {
@@ -1664,7 +1708,8 @@ impl SpkiReplacementFixture {
         // Phase 4: an impostor presenting the retired certificate at B's
         // endpoint.  A dials it for its readiness probe, fails the pin check
         // and never opens a request stream.
-        let a_probe_failures_before = self.slot_probe_failures("relay-a")?;
+        let before = self.slot_diagnostics("relay-a")?;
+        let a_probe_failures_before = count_probe_failures(&before);
         let impostor = ImpostorServer::start(
             self.b_peer_bind,
             &self.old_credential,
@@ -1672,14 +1717,22 @@ impl SpkiReplacementFixture {
             self.a_spki,
         )?;
         let impostor_end = (Instant::now() + IMPOSTOR_DEADLINE).min(deadline);
-        loop {
-            let snapshot = impostor.snapshot();
-            let a_probe_failures_now = self.slot_probe_failures("relay-a")?;
-            if snapshot.connections_from_relay_a >= 1
-                && snapshot.closes_without_stream >= snapshot.connections_from_relay_a
+        let matched_port = loop {
+            let mut snapshot = impostor.snapshot();
+            let now = self.slot_diagnostics("relay-a")?;
+            let a_probe_failures_now = count_probe_failures(&now);
+            let rejection = format!(
+                "closed unapproved peer before HTTP/3: spki={} local_port={} peer_port={}",
+                self.old_key.spki_sha256,
+                snapshot.source_port,
+                self.b_peer_bind.port()
+            );
+            snapshot.matching_pin_rejection =
+                now.matches(&rejection).count() > before.matches(&rejection).count();
+            if snapshot.rejected_without_dispatch()
                 && a_probe_failures_now > a_probe_failures_before
             {
-                break;
+                break snapshot.source_port;
             }
             if Instant::now() >= impostor_end {
                 let _ = impostor.stop().await;
@@ -1688,21 +1741,22 @@ impl SpkiReplacementFixture {
                 );
             }
             sleep(POLL_INTERVAL).await;
-        }
+        };
         // With the impostor presenting the retired certificate at relay B's
         // endpoint, a public consumer request must fail closed before any body
         // is dispatched, and the impostor must not receive a request stream
         // for it.
         let streams_before_request = impostor.snapshot().streams_opened;
         let retired_route = self.retired_route_outcome().await?;
-        let impostor_evidence = impostor.stop().await?;
+        let mut impostor_evidence = impostor.stop().await?;
+        impostor_evidence.matching_pin_rejection = impostor_evidence.source_port == matched_port;
         if impostor_evidence.streams_opened != streams_before_request {
             bail!(
                 "the public request opened a stream toward the retired certificate: {impostor_evidence:?}"
             );
         }
         let a_probe_failure_diagnostic =
-            self.slot_probe_failures("relay-a")? > a_probe_failures_before;
+            count_probe_failures(&self.slot_diagnostics("relay-a")?) > a_probe_failures_before;
         wait_for_ports_released(self.b_consumer_bind, self.b_device_bind, self.b_peer_bind).await?;
 
         // Phase 5: the replacement process with the new certificate takes
@@ -2002,6 +2056,8 @@ fn classify(error: &tunnel_transport::PeerTransportError) -> String {
 
 #[derive(Default)]
 struct ImpostorCounters {
+    source_port: OnceLock<u16>,
+    incomplete_handshakes: AtomicUsize,
     connections: AtomicUsize,
     connections_from_relay_a: AtomicUsize,
     streams_opened: AtomicUsize,
@@ -2049,6 +2105,9 @@ impl ImpostorServer {
 
     fn snapshot(&self) -> ImpostorEvidence {
         ImpostorEvidence {
+            source_port: self.counters.source_port.get().copied().unwrap_or_default(),
+            incomplete_handshakes: self.counters.incomplete_handshakes.load(Ordering::Acquire),
+            matching_pin_rejection: false,
             connections: self.counters.connections.load(Ordering::Acquire),
             connections_from_relay_a: self
                 .counters
@@ -2109,6 +2168,8 @@ async fn run_impostor(
                 None => return connections,
             },
         };
+        let source_port = incoming.remote_address().port();
+        let known_port = *counters.source_port.get_or_init(|| source_port);
         let counters = counters.clone();
         let cancellation = cancellation.clone();
         let handle = tokio::spawn(async move {
@@ -2116,7 +2177,15 @@ async fn run_impostor(
                 _ = cancellation.cancelled() => return,
                 connected = timeout(Duration::from_secs(5), incoming) => match connected {
                     Ok(Ok(connection)) => connection,
-                    _ => return,
+                    Ok(Err(_)) | Err(_) => {
+                        // No server-side mTLS completion. This is only evidence
+                        // of an attempt on the recorded socket. The gate also
+                        // requires the matching pin-specific close from relay A.
+                        if source_port == known_port {
+                            counters.incomplete_handshakes.fetch_add(1, Ordering::AcqRel);
+                        }
+                        return;
+                    }
                 },
             };
             counters.connections.fetch_add(1, Ordering::AcqRel);
@@ -2126,7 +2195,7 @@ async fn run_impostor(
                 .and_then(|chain| chain.first().cloned())
                 .and_then(|leaf| spki_sha256_from_der(leaf.as_ref()).ok())
                 .is_some_and(|spki| spki == relay_a_spki);
-            if from_relay_a {
+            if from_relay_a && source_port == known_port {
                 counters
                     .connections_from_relay_a
                     .fetch_add(1, Ordering::AcqRel);

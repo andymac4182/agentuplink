@@ -1038,6 +1038,7 @@ pub(crate) fn key_file_is_hardware(path: impl AsRef<Path>) -> Result<bool, Crede
 /// Whether a software key file is an ML-DSA-65 key.  Hardware references are
 /// intentionally reported as false: platform providers currently expose a
 /// P-256 key and are handled by the separate hardware policy path.
+#[cfg(unix)]
 pub(crate) fn key_file_is_ml_dsa65(path: impl AsRef<Path>) -> Result<bool, CredentialError> {
     let bytes = zeroize::Zeroizing::new(read_bounded(
         path.as_ref(),

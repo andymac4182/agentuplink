@@ -144,7 +144,8 @@ async function mastra(remote: RemoteFilesystem): Promise<Record<string, unknown>
   const workspace = new Workspace({ filesystem });
   const writtenText = 'Written by a Mastra agent tool call.\n';
   const { model, offered } = scriptedModel([
-    { toolName: 'mastra_workspace_list_files', input: { path: '/docs' } },
+    // The synthetic export contains no Git repository or ignore files.
+    { toolName: 'mastra_workspace_list_files', input: { path: '/docs', respectGitignore: false } },
     { toolName: 'mastra_workspace_read_file', input: { path: '/docs/notes.txt' } },
     { toolName: 'mastra_workspace_write_file', input: { path: '/outbox/mastra.txt', content: writtenText } },
   ]);

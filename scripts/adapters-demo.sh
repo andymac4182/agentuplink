@@ -110,19 +110,21 @@ mkdir -m 700 "$pki"
 ml_dsa_ca() { # NAME CN
   openssl req -x509 -newkey ML-DSA-65 -nodes -days 2 -subj "/CN=$2" \
     -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+    -addext subjectKeyIdentifier=hash \
     -keyout "$pki/$1-key.pem" -out "$pki/$1.pem" 2>/dev/null \
     || fail "could not generate ML-DSA-65 CA $1"
 }
 rsa_ca() { # NAME CN
   openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$2" \
     -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+    -addext subjectKeyIdentifier=hash \
     -keyout "$pki/$1-key.pem" -out "$pki/$1.pem" 2>/dev/null
 }
 ml_dsa_server_cert() { # NAME CA
   openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=$1" \
     -keyout "$pki/$1-key.pem" -out "$pki/$1.csr" 2>/dev/null \
     || fail "could not generate ML-DSA-65 server key $1"
-  printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n' > "$pki/$1.ext"
+  printf 'basicConstraints=critical,CA:FALSE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n' > "$pki/$1.ext"
   openssl x509 -req -in "$pki/$1.csr" -CA "$pki/$2.pem" -CAkey "$pki/$2-key.pem" \
     -CAcreateserial -days 1 -extfile "$pki/$1.ext" -out "$pki/$1-leaf.pem" 2>/dev/null \
     || fail "could not sign ML-DSA-65 server certificate $1"
@@ -131,12 +133,13 @@ ml_dsa_server_cert() { # NAME CA
 rsa_server_cert() { # NAME CA
   openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$1" \
     -keyout "$pki/$1-key.pem" -out "$pki/$1.csr" 2>/dev/null
-  printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n' > "$pki/$1.ext"
+  printf 'basicConstraints=critical,CA:FALSE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n' > "$pki/$1.ext"
   openssl x509 -req -in "$pki/$1.csr" -CA "$pki/$2.pem" -CAkey "$pki/$2-key.pem" \
     -CAcreateserial -days 1 -extfile "$pki/$1.ext" -out "$pki/$1-leaf.pem" 2>/dev/null
   cat "$pki/$1-leaf.pem" "$pki/$2.pem" > "$pki/$1.pem"
 }
-ml_dsa_ca relay-ca "Synthetic direct device listener CA $nonce"
+# Keep each common name within 64 characters, including the run ID and PID.
+ml_dsa_ca relay-ca "Synthetic relay CA $nonce"
 ml_dsa_ca device-ca "Synthetic exit-node CA $nonce"
 rsa_ca consumer-ca "Synthetic consumer CA $nonce"
 rsa_ca redis-ca "Synthetic Redis CA $nonce"
@@ -185,7 +188,9 @@ else
   need docker
   redis_port=$(free_port)
   redis_container="adapters-demo-redis-$$"
-  mkdir "$pki/redis"
+  # Docker copies the directory mode too. Allow the container's redis user
+  # to traverse /tls even with umask 077. The parent PKI stays mode 0700.
+  mkdir -m 711 "$pki/redis"
   cp "$pki/redis.pem" "$pki/redis/chain.pem"
   cp "$pki/redis-key.pem" "$pki/redis/key.pem"
   # Synthetic, run-scoped key: readable by the image's redis user.
@@ -267,7 +272,7 @@ consumer_port=$(free_port)
 device_port=$(free_port)
 sed -i.bak "s/DEVICE_PORT/$device_port/" "$work/device/client.toml" && rm "$work/device/client.toml.bak"
 "$client" credentials create --config "$work/device/client.toml" --csr-out device.csr
-printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=URI:urn:agent-tunnel:device:%s\n' "$device" > "$pki/device.ext"
+printf 'basicConstraints=critical,CA:FALSE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=URI:urn:agent-tunnel:device:%s\n' "$device" > "$pki/device.ext"
 openssl x509 -req -in "$work/device/device.csr" -CA "$pki/device-ca.pem" -CAkey "$pki/device-ca-key.pem" \
   -CAcreateserial -days 1 -extfile "$pki/device.ext" -out "$work/device/device-cert.pem" 2>/dev/null
 "$client" credentials import --config "$work/device/client.toml" --certificate device-cert.pem --server-ca "$pki/relay-ca.pem"

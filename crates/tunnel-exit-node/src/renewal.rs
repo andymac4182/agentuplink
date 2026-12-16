@@ -46,14 +46,14 @@
 
 use crate::config::{CredentialConfig, DeviceKeyPolicy, RuntimeConfig};
 use crate::credentials::{
-    CredentialError, MAX_CERTIFICATE_PEM_BYTES, key_file_is_ml_dsa65, load_certificates,
-    load_signing_key, read_bounded, verify_certificate_signing_key,
+    CredentialError, MAX_CERTIFICATE_PEM_BYTES, load_certificates, load_signing_key, read_bounded,
+    verify_certificate_signing_key,
 };
 #[cfg(unix)]
 use crate::credentials::{
     certificates_from_pem, check_import_validity, ensure_parent,
-    generate_cloudfront_request_with_policy, generate_request_with_policy, sync_parent,
-    verify_device_role, write_new,
+    generate_cloudfront_request_with_policy, generate_request_with_policy, key_file_is_ml_dsa65,
+    sync_parent, verify_device_role, write_new,
 };
 #[cfg(unix)]
 use rustls::pki_types::CertificateDer;
@@ -653,7 +653,6 @@ pub fn recover_profile(config: &RuntimeConfig) -> Result<Option<Recovery>, Renew
 /// what `then` reads cannot straddle a swap another process is making. With
 /// no renewal files present `then` runs without the lock: a swap in progress
 /// always leaves the pending key or the kept previous certificate on disk.
-#[cfg(unix)]
 pub fn recover_then<T>(
     credentials: &CredentialConfig,
     then: impl FnOnce() -> T,
@@ -663,7 +662,6 @@ pub fn recover_then<T>(
 
 /// [`recover_then`] with the validated CloudFront compatibility tag from a
 /// full runtime profile.
-#[cfg(unix)]
 pub fn recover_then_profile<T>(
     config: &RuntimeConfig,
     then: impl FnOnce() -> T,
@@ -694,21 +692,28 @@ fn recover_then_with_compatibility<T>(
     Ok((recovery, then()))
 }
 
-/// Renewal is Unix-only; elsewhere there is nothing to recover.
+/// Renewal is Unix-only. Other platforms can still reread a pair that
+/// changed between reads, without opening a lock file or changing any key.
 #[cfg(not(unix))]
-pub fn recover_then<T>(
+fn recover_then_with_compatibility<T>(
     _credentials: &CredentialConfig,
+    _allow_classical_compatibility: bool,
     then: impl FnOnce() -> T,
 ) -> Result<(Option<Recovery>, T), RenewalError> {
     Ok((None, then()))
 }
 
-#[cfg(not(unix))]
-pub fn recover_then_profile<T>(
-    _config: &RuntimeConfig,
-    then: impl FnOnce() -> T,
-) -> Result<(Option<Recovery>, T), RenewalError> {
-    Ok((None, then()))
+#[cfg(all(test, not(unix)))]
+#[test]
+fn reread_runs_without_renewal_files_for_both_profiles() {
+    let credentials = CredentialConfig::default();
+    for allow_classical in [false, true] {
+        let (recovery, result) =
+            recover_then_with_compatibility(&credentials, allow_classical, || "reread")
+                .expect("reread credentials");
+        assert!(recovery.is_none());
+        assert_eq!(result, "reread");
+    }
 }
 
 /// Why [`pin_for_supervisor`] could not pin.
@@ -753,7 +758,7 @@ pub fn pin_for_supervisor_profile(
 
 /// [`pin_for_supervisor`] with its first read supplied, so the race can be
 /// reproduced deterministically.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn pin_after(
     credentials: &mut CredentialConfig,
     first: Result<crate::credentials::PinnedCredentials, CredentialError>,
