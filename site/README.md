@@ -39,6 +39,15 @@ JavaScript the section is the static diagram, the shared rule and all four
 pairings as text. Each pairing says what exercises it; keep those statements
 in step with `../docs/embedding.md` and the E1 rows of `../docs/tasks.md`.
 
+## Interactive HTTP proxy page
+
+`/docs/http-proxy` follows an outbound connection and a request in eight
+steps. Edit the steps, diagram labels and example settings in
+`build-http-proxy.cjs` and regenerate the docs. The page exposes every step
+as text before `http-proxy.js` adds navigation, playback, linkable steps
+and examples of refused requests. It makes no tunnel connections and needs
+no credentials. The copy button copies a literal `$TOKEN` placeholder.
+
 ## Documentation publishing
 
 The downloads/setup pages query public GitHub releases for the newest complete
@@ -53,7 +62,7 @@ Main release workflow activation requires landing `.github/workflows/release.yml
 on the default branch, and all existing main CI gates must pass before packaging.
 Published builds are prereleases, not production or complete platform acceptance.
 
-Ten static documentation pages live in `docs/`, including `join`, the tester guide for joining an existing relay. Their reviewed content is
+Eleven static documentation pages live in `docs/`, including `join`, the tester guide for joining an existing relay. Their reviewed content is
 maintained in `build-docs.cjs`; regenerate with `node site/build-docs.cjs` from
 the repository root. `provenance.json` records the reviewed origin/main revision,
 not a claim that the runtime's entire acceptance suite passed at that revision.

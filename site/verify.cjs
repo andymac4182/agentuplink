@@ -11,7 +11,7 @@ const path = require('node:path');
 const { chromium } = (() => { try { return require('playwright'); } catch { return require('playwright-core'); } })();
 
 const TOKENS = { light: 'rgb(245, 246, 245)', dark: 'rgb(20, 25, 22)' };
-const DOCS = ['', 'downloads', 'join', 'setup', 'architecture', 'mcp', 'acp', 'cua', 'filesystems', 'support'];
+const DOCS = ['', 'downloads', 'join', 'setup', 'architecture', 'http-proxy', 'mcp', 'acp', 'cua', 'filesystems', 'support'];
 const shots = process.env.SITE_SHOTS || os.tmpdir();
 
 (async () => {
@@ -26,7 +26,9 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     files['/architecture.css'] = 'architecture.css';
     files['/architecture.js'] = 'architecture.js';
     files['/deployments.js'] = 'deployments.js';
-    const doc = route.match(/^\/docs(?:\/(index|downloads|join|setup|architecture|mcp|acp|cua|filesystems|support))?\/?$/);
+    files['/http-proxy.css'] = 'http-proxy.css';
+    files['/http-proxy.js'] = 'http-proxy.js';
+    const doc = route.match(/^\/docs(?:\/(index|downloads|join|setup|architecture|http-proxy|mcp|acp|cua|filesystems|support))?\/?$/);
     if (doc) files[route] = `docs/${doc[1] || 'index'}.html`;
     if (!files[route]) { res.writeHead(404).end(); return; }
     for (const { key, value } of headers) res.setHeader(key, value);
@@ -61,9 +63,190 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     assert.match(response.headers()['content-type'], /^image\/svg\+xml/);
   };
   const fits = page => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+  const httpProxyLayout = page => page.evaluate(() => {
+    const visible = element => {
+      const style = getComputedStyle(element);
+      const rect = element.getBoundingClientRect();
+      return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+    };
+    const labels = [...document.querySelectorAll('.hp :where(h3, h4, p, strong, small, dt, dd, code)')];
+    const clipped = labels
+      .filter(visible)
+      .filter(element => {
+        const rect = element.getBoundingClientRect();
+        return rect.left < -1 || rect.right > innerWidth + 1;
+      })
+      .map(element => element.textContent.trim().slice(0, 80));
+    const containers = [...document.querySelectorAll('.hp, .hp-map, .hp-progress, .hp-step, .hp-story, .hp-config, .hp-files')];
+    const overflow = containers
+      .filter(visible)
+      .filter(element => element.scrollWidth > element.clientWidth + 1)
+      .map(element => element.className + ' ' + element.scrollWidth + ' > ' + element.clientWidth);
+    return { clipped, overflow, pageOverflow: document.documentElement.scrollWidth > innerWidth + 1 };
+  });
+
+  async function verifyHttpProxy() {
+    await fs.mkdir(shots, { recursive: true });
+    const viewports = [[1440, 1000], [390, 844], [320, 740]];
+    for (const [width, height] of viewports) {
+      for (const colorScheme of ['light', 'dark']) {
+        const { context, page, failures } = await open({ viewport: { width, height }, colorScheme });
+        const response = await page.goto(url('/docs/http-proxy'), { waitUntil: 'networkidle' });
+        await icon(page);
+        assert.equal(response.status(), 200);
+        assert.match(await page.locator('h1').innerText(), /HTTP request reaches a device/);
+        assert.equal(await page.locator('link[href="/http-proxy.css"]').count(), 1);
+        assert.equal(await page.locator('script[src="/http-proxy.js"]').count(), 1);
+        assert.equal(await page.locator('.hp-step').count(), 8);
+        assert.equal(await page.locator('.hp-files dt').count(), 4);
+        assert.equal(await background(page), TOKENS[colorScheme]);
+        assert(await fits(page), 'HTTP proxy page overflows at ' + width + 'px');
+        const layout = await httpProxyLayout(page);
+        assert.equal(layout.pageOverflow, false, 'HTTP proxy document has horizontal overflow at ' + width + 'px');
+        assert.deepEqual(layout.overflow, [], 'HTTP proxy container overflows at ' + width + 'px');
+        assert.deepEqual(layout.clipped, [], 'HTTP proxy labels are clipped at ' + width + 'px');
+        const files = await page.locator('.hp-files dt').allInnerTexts();
+        for (const name of ['http-proxy-client.toml', 'cloudfront-relay.toml', 'm6-catalog-proxy.toml', 'http-proxy.yaml']) {
+          assert(files.some(file => file.includes(name)), 'visible config list is missing ' + name);
+        }
+        await page.screenshot({
+          path: path.join(shots, 'agentuplink-http-proxy-' + colorScheme + '-' + width + '.png'),
+          fullPage: true,
+        });
+        assert.deepEqual(failures, []);
+        await context.close();
+      }
+      console.log('PASS HTTP proxy layout ' + width + 'px: light and dark, config links, labels and overflow');
+    }
+
+    // No-JavaScript fallback keeps every walkthrough step and the static
+    // configuration list, while progressive controls remain absent.
+    {
+      const { context, page, failures } = await open({
+        viewport: { width: 390, height: 844 },
+        colorScheme: 'dark',
+        javaScriptEnabled: false,
+      });
+      await page.goto(url('/docs/http-proxy'), { waitUntil: 'networkidle' });
+      await icon(page);
+      assert.equal(await page.locator('.hp-step:visible').count(), 8);
+      assert.equal(await page.locator('.hp-bar:visible').count(), 0);
+      assert.equal(await page.locator('.hp-progress:visible').count(), 0);
+      assert.equal(await page.locator('.hp-command button:visible').count(), 0);
+      assert.equal(await page.locator('.hp-files dt:visible').count(), 4);
+      assert(await fits(page), 'no-JavaScript HTTP proxy page overflows');
+      const layout = await httpProxyLayout(page);
+      assert.deepEqual(layout.clipped, [], 'no-JavaScript HTTP proxy labels are clipped');
+      assert.deepEqual(failures, []);
+      await context.close();
+      console.log('PASS HTTP proxy without JavaScript: all 8 steps and configuration text remain visible');
+    }
+
+    // Controls, keyboard stepping, scenario stops and URL hash restoration.
+    {
+      const { context, page, failures } = await open({ viewport: { width: 1440, height: 1000 }, colorScheme: 'light' });
+      await page.goto(url('/docs/http-proxy'), { waitUntil: 'networkidle' });
+      const status = () => page.locator('.hp-status').innerText();
+      const progress = page.locator('.hp-progress button');
+      const scenario = page.locator('#hp-scenario');
+      assert.equal(await page.locator('.hp-bar:visible').count(), 1);
+      assert.equal(await page.locator('.hp-progress:visible').count(), 1);
+      assert.match(await status(), /^Step 1\./);
+      assert.equal(await page.locator('.hp-step:visible').count(), 1);
+
+      await page.locator('.hp-next').click();
+      assert.match(await status(), /^Step 2\./);
+      assert(page.url().includes('step=2'));
+      await page.locator('.hp-prev').click();
+      assert.match(await status(), /^Step 1\./);
+      await progress.nth(5).click();
+      assert.match(await status(), /^Step 6\./);
+      assert((await page.locator('.hp-config h4:visible').allInnerTexts()).some(text => text.includes('http-proxy.yaml')));
+
+      await progress.nth(0).focus();
+      await page.keyboard.press('ArrowRight');
+      assert.match(await status(), /^Step 2\./);
+      await page.keyboard.press('End');
+      assert.match(await status(), /^Step 8\./);
+      await page.keyboard.press('Home');
+      assert.match(await status(), /^Step 1\./);
+      assert.equal(await page.locator('.hp-progress button[aria-current="step"]').count(), 1);
+      assert.equal(await progress.first().getAttribute('aria-current'), 'step');
+
+      await scenario.selectOption('origin');
+      assert.equal(await scenario.inputValue(), 'origin');
+      assert.equal(await page.locator('.hp-stop[data-stop="origin"]:visible').count(), 1);
+      assert.match(await status(), /refuses the origin connection/);
+      assert(page.url().includes('scenario=origin') && page.url().includes('step=2'));
+      assert.equal(await page.locator('.hp-progress button:disabled').count(), 6);
+      await scenario.selectOption('viewer');
+      assert.equal(await page.locator('.hp-stop[data-stop="viewer"]:visible').count(), 1);
+      assert.match(await status(), /refuses the viewer certificate/);
+      assert(page.url().includes('scenario=viewer') && page.url().includes('step=3'));
+      await scenario.selectOption('grant');
+      assert.equal(await page.locator('.hp-stop[data-stop="grant"]:visible').count(), 1);
+      assert.match(await status(), /request stops at the relay/);
+      assert(page.url().includes('scenario=grant') && page.url().includes('step=5'));
+      await scenario.selectOption('ok');
+      assert.equal(await page.locator('.hp-stop:visible').count(), 0);
+      assert.match(await status(), /^Step 1\./);
+
+      await page.goto(url('/docs/http-proxy#scenario=grant&step=5'), { waitUntil: 'networkidle' });
+      assert.equal(await scenario.inputValue(), 'grant');
+      assert.match(await status(), /^Step 5\./);
+      assert.equal(await page.locator('.hp-stop[data-stop="grant"]:visible').count(), 1);
+      await page.evaluate(() => { location.hash = 'step=6'; });
+      await page.waitForFunction(() => document.querySelector('#hp-scenario').value === 'ok' && document.querySelector('.hp-status').textContent.startsWith('Step 6.'));
+      assert.equal(await page.locator('.hp-stop:visible').count(), 0);
+      assert.deepEqual(failures, []);
+      await context.close();
+      console.log('PASS HTTP proxy controls: steps, keyboard, refusal scenarios, visible config and hash restore');
+    }
+
+    // Reduced motion removes packet animations while preserving highlighted state.
+    {
+      const { context, page, failures } = await open({
+        viewport: { width: 390, height: 844 },
+        colorScheme: 'dark',
+        reducedMotion: 'reduce',
+      });
+      await page.goto(url('/docs/http-proxy#step=6'), { waitUntil: 'networkidle' });
+      assert.equal(await page.locator('.hp-wire.hp-active i').evaluateAll(elements => elements.every(element => getComputedStyle(element).display === 'none')), true);
+      assert.equal(await page.evaluate(() => document.getAnimations().length), 0);
+      await page.locator('.hp-next').click();
+      assert.match(await page.locator('.hp-status').innerText(), /^Step 7\./);
+      assert.equal(await page.evaluate(() => document.getAnimations().length), 0);
+      assert.deepEqual(failures, []);
+      await context.close();
+      console.log('PASS HTTP proxy reduced motion: active path without packet animation');
+    }
+
+    // The copy control is tested with a rejected in-page clipboard mock. This
+    // exercises the selection fallback without touching the operating system.
+    {
+      const { context, page, failures } = await open({ viewport: { width: 1440, height: 1000 }, colorScheme: 'light' });
+      await context.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: () => Promise.reject(new Error('clipboard denied')) },
+        });
+      });
+      await page.goto(url('/docs/http-proxy'), { waitUntil: 'networkidle' });
+      const copy = page.getByRole('button', { name: 'Copy curl', exact: true });
+      assert.equal(await copy.isVisible(), true);
+      await copy.click();
+      await page.waitForFunction(() => document.querySelector('.hp-command button').textContent === 'Select and copy');
+      assert((await page.evaluate(() => window.getSelection().toString())).includes('curl'));
+      assert.deepEqual(failures, []);
+      await context.close();
+      console.log('PASS HTTP proxy copy fallback: rejected mocked clipboard selects the sample locally');
+    }
+  }
 
   try {
     browser = await chromium.launch({ headless: true, channel: 'chrome' });
+    await verifyHttpProxy();
+    if (process.env.SITE_ONLY === 'http-proxy') return;
 
     // 1. Existing site walk: home, brand lab, every docs page, manual theme control.
     for (const [width, height] of [[1440, 1000], [1920, 1080], [768, 1024], [390, 844], [320, 740]]) {
@@ -118,13 +301,13 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         if (slug === 'setup') await page.screenshot({ path: path.join(shots, `agentuplink-docs-${width}.png`), fullPage: true });
       }
       assert.deepEqual(failures, []);
-      console.log(`PASS ${width}x${height}: homepage, brand lab, 10 docs pages, links, themes, images, layout, console, CSP`);
+      console.log(`PASS ${width}x${height}: homepage, brand lab, ${DOCS.length} docs pages, links, themes, images, layout, console, CSP`);
       await context.close();
     }
 
     // 2. Automatic theme: no stored preference, with and without JavaScript.
     for (const javaScriptEnabled of [true, false]) {
-      for (const route of ['/', '/docs/', '/docs/architecture', '/brand-lab']) {
+      for (const route of ['/', '/docs/', '/docs/architecture', '/docs/http-proxy', '/brand-lab']) {
         const { context, page, failures } = await open({ viewport: { width: 1280, height: 900 }, colorScheme: 'light', javaScriptEnabled });
         await page.goto(url(route), { waitUntil: 'networkidle' });
         assert.equal(await background(page), TOKENS.light, `${route} light`);
@@ -137,7 +320,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert.deepEqual(failures, []);
         await context.close();
       }
-      console.log(`PASS automatic theme, JavaScript ${javaScriptEnabled ? 'on' : 'off'}: light and dark follow the emulated OS on 4 pages`);
+      console.log(`PASS automatic theme, JavaScript ${javaScriptEnabled ? 'on' : 'off'}: light and dark follow the emulated OS on 5 pages`);
     }
 
     // 3. Architecture explainer.
