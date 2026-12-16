@@ -382,8 +382,15 @@ async function verifyViewport(browser, fixture, width, height, runNumber) {
   const downloadDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'enrollment-downloads-'));
   try {
     await page.goto(fixture.base + '/', {waitUntil: 'domcontentloaded'});
+    // Model autofill on a slow link, before the first anonymous state reply.
+    await page.route('**/api/enroll/state', async route => {
+      await page.locator('#password-input').fill('fixture-autofill');
+      await route.continue();
+    }, {times: 1});
     await page.locator('a[href="/enroll"]').click();
     await page.locator('#login-button').waitFor({state: 'visible'});
+    await page.locator('#journey-next').filter({hasText: 'If you already have an invitation'}).waitFor();
+    assert.equal(await page.locator('#password-input').inputValue(), 'fixture-autofill');
     await assertResponsive(page, width, `${width}px enrollment entry`);
     assert.equal(new URL(page.url()).pathname, '/enroll');
     assertSafe(page.url(), 'enrollment URL', secrets);

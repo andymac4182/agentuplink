@@ -2391,6 +2391,12 @@ async fn run(
                 running = gate.children_running();
             }
             last_combo(&mut evidence)?.children_running_after_stop = running;
+            // M3-53: client.stop() joins the local tasks. The relay releases
+            // the catalog owner asynchronously. Observe that release before
+            // starting another session with the same device identity.
+            gate.cluster
+                .wait_for_no_owner(gate.tenant_id, gate.device_id)
+                .await?;
         }
         evidence.device_session_stable =
             !evidence.combos.is_empty() && evidence.combos.iter().all(|combo| combo.session_stable);

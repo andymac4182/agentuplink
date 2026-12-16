@@ -179,9 +179,10 @@ function createTester({domain, targets, assets, dispatch = callRelay, now = Date
   const configuredTargets = validateTargets(targets);
   const sessions = new Map();
   const buckets = new Map();
-  const registrar = enrollment && require('./enrollment.cjs').createEnrollment({
+  // The standalone host passes false until the optional issuer is installed.
+  const registrar = enrollment ? require('./enrollment.cjs').createEnrollment({
     domain, reply, readBody, dispatch, admitted, now, config: enrollment,
-  });
+  }) : null;
   let inFlight = 0;
   function expire() {
     registrar?.expire();

@@ -196,4 +196,6 @@ runuser -u au-relay -- redis-cli --tls -h 127.0.0.1 --cacert "$etc/relay/redis/r
     --cert "$etc/relay/redis/redis-client-cert.pem" --key "$etc/relay/redis/redis-client-key.pem" PING | grep -qx PONG
 curl -fsS --noproxy '*' --max-time 5 http://127.0.0.1:19485/status -o /dev/null
 curl -fsS --noproxy '*' --max-time 5 --resolve "$DEMO_DOMAIN:443:127.0.0.1" "https://$DEMO_DOMAIN/" -o /dev/null
+curl -q -fsS --noproxy '*' --max-time 5 --resolve "$DEMO_DOMAIN:443:127.0.0.1" \
+    "https://$DEMO_DOMAIN/api/session" | grep -Fq '"state":"signed_out"'
 echo 'demo redis mtls, loopback service and phone https ready'

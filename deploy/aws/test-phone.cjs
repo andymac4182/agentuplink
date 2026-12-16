@@ -21,14 +21,14 @@ const groupTargets = [
 ];
 const groupSample = {group: groupTargets[0].group, service: groupTargets[0].service, path: '/status?detail=1'};
 
-function fixture(configuredTargets = targets, responder) {
+function fixture(configuredTargets = targets, responder, enrollment) {
   let now = 10_000;
   const calls = [];
   const token = 'fixture.' + Buffer.from(JSON.stringify({exp: 610})).toString('base64url') + '.test';
   const auth = {authorization: 'Bearer ' + token};
   let wait;
   const app = createTester({
-    domain, targets: configuredTargets, assets: new Map(), now: () => now,
+    domain, targets: configuredTargets, assets: new Map(), now: () => now, enrollment,
     dispatch: async (server, bearer, target, route) => {
       assert.equal(server, domain);
       calls.push({target, route});
@@ -59,6 +59,17 @@ function fixture(configuredTargets = targets, responder) {
   });
   return {send, auth, calls, advance: ms => { now += ms; }, wait: promise => { wait = promise; }};
 }
+
+test('the hosted phone works before enrollment.json exists, including the periodic expiry tick', async () => {
+  for (const configured of [targets, groupTargets]) {
+    const app = createTester({domain, targets: configured, assets: new Map(), enrollment: false});
+    assert.doesNotThrow(() => app.expire());
+    const {send} = fixture(configured, undefined, false);
+    assert.deepEqual((await send('session')).data, {state: 'signed_out'});
+    assert.equal((await send('run', sample)).status, 401);
+    assert.equal((await send('pair', {})).data.state, 'pending');
+  }
+});
 
 test('only the paired phone can select a configured service and inspect its reply', async () => {
   const {send, auth, calls} = fixture();

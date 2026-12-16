@@ -716,7 +716,10 @@ async function checkState(fromPoll = false) {
     const result = await requestJson('/api/enroll/state');
     if (generation !== session.generation) return;
     if (result.response.status === 401 || result.data?.state === 'signed_out') {
-      showLogin(session.ready ? 'Your admin session expired. Sign in again.' : '');
+      // A password manager may fill the form while the first state request
+      // is in flight. Only clear it when an existing session has ended.
+      if (session.ready) showLogin('Your admin session expired. Sign in again.');
+      else updateJourney();
       return;
     }
     if (!result.response.ok) throw new Error(safeError(result.data, result.response.status));

@@ -253,6 +253,10 @@ systemctl restart agentuplink-phone.service
 curl -q -fsS --noproxy '*' --max-time 5 --retry 8 --retry-connrefused --retry-delay 1 \
     --resolve "$DEMO_DOMAIN:443:127.0.0.1" "https://$DEMO_DOMAIN/" \
     -o "$incoming/phone.html"
+# A static page can load even if the session handler fails on its first tick.
+curl -q -fsS --noproxy '*' --max-time 5 --resolve "$DEMO_DOMAIN:443:127.0.0.1" \
+    "https://$DEMO_DOMAIN/api/session" -o "$incoming/session.json"
+grep -Fq '"state":"signed_out"' "$incoming/session.json"
 
 for unit in \
     agentuplink-relay.service \
