@@ -134,7 +134,7 @@ FIXTURES = (
         {"tunnel-client": names("tunnel-identity", "tunnel-fs-ninep")},
         {},
         {
-            "tunnel-client": RELAY_STACK | names("tunnel-cua-device", "tunnel-cua-fixture"),
+            "tunnel-client": RELAY_STACK | names("tunnel-cua-device", "tunnel-cua-fixture", "tunnel-masque"),
             "tunnel-identity": RELAY_STACK | names("tokio"),
         },
     ),
@@ -146,6 +146,28 @@ FIXTURES = (
         {},
         {"tunnel-client": RELAY_STACK | names("tunnel-cua-fixture")},
         features={"tunnel-client": ("cua",)},
+    ),
+    Fixture(
+        "m0-23-masque-consumer",
+        ("tunnel-client", "tunnel-masque"),
+        """fn main() {
+    let _ = tunnel_client::ConnectionTransport::Masque;
+    let _ = tunnel_client::ConnectionTransport::MasqueH2;
+    let _ = tunnel_client::ConnectionTransport::Auto;
+    let _ = tunnel_masque::connect;
+    let _ = tunnel_masque::connect_h2;
+    let _ = tunnel_masque::Role::Data;
+    let _: Option<tunnel_masque::Socket> = None;
+}
+""",
+        {"tunnel-client": names("tunnel-masque"), "tunnel-masque": names("tunnel-identity")},
+        {"tunnel-masque": names(*PATCHES)},
+        {
+            package: names("axum", "tunnel-relay", "tunnel-transport", "tunnel-cua-fixture")
+            for package in ("tunnel-client", "tunnel-masque")
+        },
+        patches=True,
+        features={"tunnel-client": ("masque",)},
     ),
     Fixture(
         "m0-20-services-consumer",
@@ -179,7 +201,7 @@ FIXTURES = (
             "tunnel-catalog", "tunnel-authority-core", "tunnel-http-bridge", "tunnel-http-forward",
         ),
         RELAY_SOURCE,
-        {"tunnel-relay": names("tunnel-transport", "tunnel-fs-ninep")},
+        {"tunnel-relay": names("tunnel-transport", "tunnel-fs-ninep", "tunnel-masque")},
         {"tunnel-relay": names(*PATCHES)},
         {"tunnel-relay": names("tunnel-fs-provider", "tunnel-fs-host")},
         patches=True,
@@ -270,6 +292,10 @@ def check_fixture(
         (root / "src" / "main.rs").write_text(fixture.source, encoding="utf-8")
         shutil.copy2(LOCK, root / "Cargo.lock")
         env = os.environ.copy()
+        # Cargo runs outside ROOT for the consumer. Rustup would otherwise
+        # ignore the workspace pin and silently pick the host default.
+        toolchain = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))
+        env.setdefault("RUSTUP_TOOLCHAIN", toolchain["toolchain"]["channel"])
         env["CARGO_TARGET_DIR"] = str(target_dir)
 
         document = metadata(cargo, root, env)

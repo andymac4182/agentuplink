@@ -1,13 +1,13 @@
 # Reusable Agent Uplink crates
 
-**A standalone device can depend on `tunnel-client` without the relay's
-HTTP/3 stack or Cargo patches.** A relay still needs [three root
-overrides](#distribution). To build a smaller endpoint, start with
+**The default WebSocket client works without the relay’s HTTP/3 stack
+or Cargo patches.** Enabling the [MASQUE client](device-transports.md)
+or embedding a relay requires [three root overrides](#distribution). To build a smaller endpoint, start with
 `tunnel-protocol` and choose the supporting libraries below.
 
-The workspace has 30 members. Three new libraries separate identity,
-authority values and device-side computer-use dispatch from the runtimes
-and fixtures. HTTP profiles and filesystem records now
+The workspace has 31 members. Four libraries separate identity,
+authority values, device-side computer-use dispatch and CONNECT-UDP
+from the runtimes and fixtures. HTTP profiles and filesystem records now
 live beside their codecs. Existing imports use re-exports of the same Rust
 types. The [data-flow diagram](crate-data-flow.md) shows how these libraries
 fit together and where each service crosses the private HTTP/3 link.
@@ -22,6 +22,7 @@ fit together and where each service crosses the private HTTP/3 link.
 | A gateway or HTTP adapter | [`tunnel-http-forward`](../crates/tunnel-http-forward/src/lib.rs) for `Profile`, records, validation and progress. Add [`tunnel-http-bridge`](../crates/tunnel-http-bridge/src/lib.rs) for asynchronous bodies and carrier pumps. | Choose a trusted profile locally. Supply bounded [`CarrierReader` and `CarrierWriter`](../crates/tunnel-http-bridge/src/carrier.rs) implementations and handle cancellation. |
 | A filesystem tool | [`tunnel-fs-core`](../crates/tunnel-fs-core/src/lib.rs) for paths, capabilities, descriptors, limits and outcomes. [`tunnel-fs-ninep`](../crates/tunnel-fs-ninep/src/lib.rs) adds the message and record codecs and session state. | Check negotiated capabilities and supply transport. Only devices serving files need the host adapter. |
 | A computer-use device | [`tunnel-cua-device`](../crates/tunnel-cua-device/src/lib.rs) for dispatch, leases and session state. [`tunnel-cua-export`](../crates/tunnel-cua-export/src/lib.rs) manages the backend process. | Select a permitted local endpoint, enforce policy and opt in explicitly. |
+| A direct device transport | [`tunnel-masque`](../crates/tunnel-masque/src/lib.rs) for HTTP/3 and HTTP/2 CONNECT-UDP, bounded capsules and socket adaptation | Supply mTLS identity, role and admission. Use the [client feature](device-transports.md) for transport selection and session management. |
 | A custom device | [`tunnel-client`](../crates/tunnel-client/src/lib.rs) with `ConnectOptions`, [`HttpHandlers::with_export`](../crates/tunnel-client/src/http_forward.rs) and `connect_with_http_handlers` | Configure the matching local export, identity and cancellation. M2 is the default. Built-in exporters still compile. |
 | A server embedding a relay | [`tunnel-relay`](../crates/tunnel-relay/src/lib.rs) and its `EmbeddedIngress` API, or the [Node bindings](embedding.md) | Supply the cluster, Redis, trust and lifecycle configuration. An embedded relay is a full participant. |
 
@@ -29,7 +30,7 @@ fit together and where each service crosses the private HTTP/3 link.
 library. It holds the bootstrap `ClientConfig` and `RelayConfig`, rotation
 settings and socket counts. The production configurations live with their
 runtimes. Adding every shared type to core would force a codec user to carry
-TOML parsing and couple unrelated release decisions. For relay builds outside
+TOML parsing and couple unrelated release decisions. For relay or MASQUE builds outside
 this workspace, include the [transport patches](#distribution).
 
 ### Try the protocol from another Rust project
@@ -95,15 +96,16 @@ outside this measurement.
 | `client-napi` | 244 | 215 | Inherits the device savings |
 | `tunnel-authority` | 188 | 145 | Keeps catalog access, drops the relay listener and H3 |
 | `tunnel-cluster` | 114 | 31 | No Redis client, JWT verifier, rustls or Tokio |
-| `tunnel-relay` / `relay-napi` | 255 / 265 | 255 / 265 | Two new libraries replace the filesystem provider and host |
+| `tunnel-relay` / `relay-napi` | 255 / 265 | 256 / 266 | Replaced the filesystem provider and host and added `tunnel-masque` |
 
 On this target `tunnel-identity` has 48 dependencies, `tunnel-authority-core`
 has 29 and `tunnel-cua-device` has 26. The client with `--features cua`
-has 208 and excludes the synthetic fixture. `tunnel-protocol` stays at 21,
+has 208 and excludes the synthetic fixture. With `--features masque`
+alone it has 217. Standalone `tunnel-masque` has 99. `tunnel-protocol` stays at 21,
 `tunnel-fs-ninep` at one, and `tunnel-fs-core` and `tunnel-http-forward` at zero.
 
 The cost is one more normal dependency for each of `tunnel-catalog` and
-`tunnel-transport`, and two more for `tunnel-test-harness`. Dependency
+`tunnel-transport`, and three more for `tunnel-test-harness` (289 total). Dependency
 exclusions also held on Intel macOS, x86-64 Windows and both x86-64 and
 ARM64 Linux. These are Cargo graph checks. Only Apple silicon macOS ran
 the binaries. Reproduce a row by changing the package in this command.
@@ -115,7 +117,7 @@ cargo tree --locked -p tunnel-cluster --edges normal --target aarch64-apple-darw
   | awk '{print $1, $2}' | LC_ALL=C sort -u | awk 'END {print NR - 1}'
 ```
 
-## Five reusable boundaries
+## Six reusable boundaries
 
 Arrows show normal Cargo dependencies. Compatibility re-exports let
 callers mix the original and new paths without conversions.
@@ -129,6 +131,10 @@ flowchart LR
     ninep --> fs["tunnel-fs-core"]
     client["tunnel-client"] --> tls["tunnel-identity"]
     transport["tunnel-transport"] --> tls
+    client -->|masque feature| masque["tunnel-masque"]
+    relay --> masque
+    masque --> tls
+    masque --> protocol["tunnel-protocol"]
     publisher["tunnel-authority"] --> tls
     cluster["tunnel-cluster"] --> values["tunnel-authority-core"]
     catalog["tunnel-catalog"] --> values
@@ -234,6 +240,21 @@ Production devices never need the fixture. Process supervision remains in
 The client's `cua` feature and the runtime opt-in are both required. Use
 synthetic data and dedicated disposable VMs for any real desktop tests.
 
+### 6. Adapt CONNECT-UDP once for both endpoints
+
+[`tunnel-masque`](../crates/tunnel-masque/src/lib.rs) provides HTTP/3 over
+UDP and HTTP/2 over TCP. Both share [negotiation](../crates/tunnel-masque/src/handshake.rs),
+[bounded DATAGRAM capsules](../crates/tunnel-masque/src/codec.rs) and a
+[message socket](../crates/tunnel-masque/src/socket.rs). The association
+targets the relay’s own device endpoint. It needs no additional deployment.
+`tunnel-protocol` owns the shared control and data protocol identifiers.
+
+The [device](../crates/tunnel-client/src/lib.rs) selects one transport
+per session. [Relay admission](../crates/tunnel-relay/src/http/masque.rs)
+checks identity and reserves the same permits as the WebSocket path.
+Ticket consumption, grant checks, rotation, replay and private peer routing
+remain in the existing actors. See the [selection rules](device-transports.md#when-auto-can-switch).
+
 ## Where further splits would pay off
 
 **Consolidate the protocol conversions.** The [client](../crates/tunnel-client/src/m2_runtime.rs)
@@ -241,8 +262,7 @@ and [relay](../crates/tunnel-relay/src/actor.rs) both implement
 `direction_snapshot_from_resume`. Put that conversion beside
 [`ResumeDirectionState::from_sequence_snapshot`](../crates/tunnel-protocol/src/rotation_control.rs).
 Test terminal sequences and zeroed local replay and reorder counters.
-Centralize the control and data WebSocket subprotocol strings, the
-`owner-fencing-v1` feature and direction indexing. Test the conversion from
+Centralize the `owner-fencing-v1` feature and direction indexing. Test the conversion from
 configuration seconds to protocol milliseconds. Keep the private rotation
 attempt and validators with the transition functions.
 
@@ -315,9 +335,9 @@ rules, ACP prompts and callbacks, and CUA leases, capture and backend health.
 
 ## Verification
 
-The [boundary check](../scripts/check-crate-boundaries.py) creates five
-independent Cargo projects for the default and CUA-enabled device, service
-profiles, cluster and relay. It copies the repository lock into each temporary root and checks sources,
+The [boundary check](../scripts/check-crate-boundaries.py) creates six
+independent Cargo projects for the default, CUA-enabled and MASQUE-enabled
+device builds, service profiles, cluster and relay. It copies the repository lock into each temporary root and checks sources,
 dependency exclusions and allowed versions offline. The Linux CI job also
 compiles those projects and checks compatibility imports. [Task history](tasks.md) tracks the current
 workspace, socket and Redis acceptance runs.
@@ -419,11 +439,11 @@ checks. Track local, hosted and release evidence separately.
 
 ## Distribution
 
-**The client works as a path dependency.** The relay uses methods and
-runtime changes in the vendored HTTP/3 and QUIC sources. Cargo reads
+**The default client works as a path dependency.** The relay and the
+optional MASQUE client use the vendored HTTP/3 and QUIC sources. Cargo reads
 patches at the consuming workspace root. For a checkout at `../agentuplink`,
-put the following in the root manifest of a project embedding the relay.
-Keep all three directories at the same revision as the relay.
+put the following in the root manifest of a project using either transport stack.
+Keep all three directories at the same revision as the checkout.
 
 ```toml
 [patch.crates-io]

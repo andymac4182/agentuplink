@@ -322,7 +322,7 @@ pub struct ChaosEvidence {
     /// Asserted, not merely recorded, and true only if *every* Redis round
     /// re-armed.  Membership trust no longer lapses mid-run, so the re-arm no
     /// longer depends on the round's position in the schedule.  See
-    /// [`CHAOS_SCHEDULE`].
+    /// `CHAOS_SCHEDULE`.
     pub redis_membership_recovery_observed: bool,
     /// Number of Redis rounds that observed every relay return to `Ready`
     /// within the budget.  Must equal `redis_pause_rounds`, so a schedule that

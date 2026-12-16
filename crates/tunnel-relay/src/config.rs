@@ -709,6 +709,10 @@ pub struct ServeConfig {
     pub consumer_bind: SocketAddr,
     #[serde(default = "default_device_bind")]
     pub device_bind: SocketAddr,
+    /// Also admit device CONNECT-UDP on this port, via H3/UDP and H2/TCP.
+    /// Requires the relay's own mTLS listener.
+    #[serde(default)]
+    pub device_masque: bool,
     pub oidc_issuer: String,
     pub oidc_audience: Vec<String>,
     pub oidc_jwks_path: PathBuf,
@@ -1155,6 +1159,11 @@ impl ServeConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.device_masque && self.embedded.is_some() {
+            return Err(ConfigError::Invalid(
+                "device_masque requires the relay's own mTLS device listener",
+            ));
+        }
         if self.oidc_issuer.trim().is_empty()
             || self.oidc_audience.is_empty()
             || self.redis_namespace.trim().is_empty()
@@ -1345,12 +1354,16 @@ impl ServeConfig {
         Ok(())
     }
 
-    /// File descriptors the two public listeners alone can hold at once
-    /// (task row M6-C155): each serves `listener_max_connections` and
-    /// refuses up to `listener_refusal_margin` more.  Redis, peer, metrics
-    /// and file descriptors come on top, so this is a floor, not a budget.
+    /// Descriptor floor for the public listeners (M6-C155). Each TCP
+    /// listener has a serving pool and refusal margin. MASQUE needs one
+    /// shared QUIC socket plus a loopback UDP pair for each H2 or H3 offer,
+    /// including offers awaiting application admission. Redis, peer and
+    /// metrics connections need additional descriptors.
     pub fn listener_descriptor_demand(&self) -> u64 {
-        2 * (self.listener_max_connections as u64 + self.listener_refusal_margin as u64)
+        let limit = self.listener_max_connections as u64;
+        let tcp = 2 * (limit + self.listener_refusal_margin as u64);
+        let udp = if self.device_masque { 1 + 4 * limit } else { 0 };
+        tcp + udp
     }
 
     /// The startup warning for a soft `RLIMIT_NOFILE` (`None`: unlimited)
@@ -1360,10 +1373,15 @@ impl ServeConfig {
         let demand = self.listener_descriptor_demand();
         let soft = soft_limit?;
         (soft < demand).then(|| {
+            let extra = if self.device_masque {
+                " + MASQUE (1 + 4 x listener_max_connections)"
+            } else {
+                ""
+            };
             format!(
                 "tunnel-relay warning: open-file soft limit {soft} is below the {demand} descriptors \
                  the public listeners can hold (2 x (listener_max_connections {} + \
-                 listener_refusal_margin {})); accept will fail with EMFILE under load. \
+                 listener_refusal_margin {}){extra}). Accept will fail with EMFILE under load. \
                  Raise it (ulimit -n, LimitNOFILE=) or lower listener_max_connections.",
                 self.listener_max_connections, self.listener_refusal_margin
             )
@@ -1399,6 +1417,7 @@ impl ServeConfig {
     pub fn listener_options(&self) -> Result<crate::ListenerSocketOptions, ConfigError> {
         let capacity = self.listener_capacity();
         Ok(crate::ListenerSocketOptions {
+            device_masque: self.device_masque,
             // M6-C193: only consumer HTTP connections turn over; device
             // control and data sockets never do.
             consumer: tunnel_transport::AcceptedSocketOptions {
@@ -2071,6 +2090,19 @@ consumer_tls_private_key = "consumer-key.pem"
     }
 
     #[test]
+    fn masque_requires_an_explicit_direct_device_listener() {
+        let default = ServeConfig::parse(valid_toml()).unwrap();
+        assert!(!default.listener_options().unwrap().device_masque);
+        let enabled =
+            ServeConfig::parse(&format!("device_masque = true\n{}", valid_toml())).unwrap();
+        assert!(enabled.listener_options().unwrap().device_masque);
+        let embedded = embedded_toml("relay_hostnames = [\"relay.example.test\"]");
+        let rejected =
+            ServeConfig::parse(&format!("device_masque = true\n{embedded}")).unwrap_err();
+        assert!(rejected.to_string().contains("device_masque"));
+    }
+
+    #[test]
     fn an_embedded_table_needs_no_listener_tls_material() {
         let config = ServeConfig::parse(&embedded_toml(
             "relay_hostnames = [\"relay.example.test\"]\npath_prefix = \"/tunnel\"",
@@ -2299,6 +2331,19 @@ consumer_tls_private_key = "consumer-key.pem"
         .expect("large");
         assert_eq!(large.listener_descriptor_demand(), 8_224);
         assert!(large.descriptor_limit_warning(Some(256)).is_some());
+
+        let mut masque = config;
+        masque.device_masque = true;
+        assert_eq!(masque.listener_descriptor_demand(), 417);
+        let warning = masque
+            .descriptor_limit_warning(Some(416))
+            .expect("UDP descriptors counted");
+        assert!(warning.contains("417") && warning.contains("MASQUE"));
+        assert!(masque.descriptor_limit_warning(Some(417)).is_none());
+        assert!(masque.descriptor_limit_warning(None).is_none());
+        masque.listener_max_connections = 1;
+        masque.listener_refusal_margin = 0;
+        assert_eq!(masque.listener_descriptor_demand(), 7);
     }
 
     /// M6-C153: the listener limit and refusal margin are configurable,

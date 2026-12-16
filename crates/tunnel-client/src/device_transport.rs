@@ -1,7 +1,8 @@
 //! How a device socket reaches the relay and proves the device's key (task
 //! row E1-06).
 //!
-//! Two profiles, chosen by `[connection] device_auth`:
+//! Authentication profiles are chosen by `[connection] device_auth`; the
+//! physical carrier is chosen independently by `[connection] transport`:
 //!
 //! * `mtls` (default): the TLS handshake presents the device certificate, as
 //!   the relay's own device listener requires.  Nothing here runs after the
@@ -16,8 +17,11 @@
 //! is used only when the profile names it; no environment variable is read.
 //! TLS to the relay runs inside the tunnel, so the proxy sees the relay's
 //! host name and port and nothing else.
+//!
+//! MASQUE is a separate, opt-in carrier.  It always uses device mTLS and a
+//! direct UDP path; key proof and HTTP proxies are rejected by configuration.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -38,7 +42,7 @@ use url::Url;
 
 use crate::{
     CONTROL_SUBPROTOCOL, ClientError, ClientWebSocket, DATA_SUBPROTOCOL, PROTOCOL_MAJOR,
-    config::{DeviceAuth, RuntimeConfig, RuntimeConfigError},
+    config::{ConnectionTransport, DeviceAuth, RuntimeConfig, RuntimeConfigError},
     credentials::{
         CredentialError, load_client_config, load_key_proof_client_config, pinned_or_read,
     },
@@ -68,6 +72,8 @@ pub(crate) struct DeviceTransport {
     tls: Arc<rustls::ClientConfig>,
     key_proof: Option<Arc<KeyProofIdentity>>,
     proxy: Option<(String, u16)>,
+    transport: ConnectionTransport,
+    auto_selected: Arc<OnceLock<ConnectionTransport>>,
 }
 
 /// What the device signs with and names itself as in a key proof.
@@ -88,6 +94,8 @@ impl From<Arc<rustls::ClientConfig>> for DeviceTransport {
             tls,
             key_proof: None,
             proxy: None,
+            transport: ConnectionTransport::WebSocket,
+            auto_selected: Arc::new(OnceLock::new()),
         }
     }
 }
@@ -97,6 +105,22 @@ impl DeviceTransport {
     /// here (or taken from the pinned copy), so a socket opened later in the
     /// same session uses the same pair.
     pub(crate) fn from_config(config: &RuntimeConfig) -> Result<Self, ClientError> {
+        if config.connection.transport != ConnectionTransport::WebSocket {
+            if config.connection.device_auth != DeviceAuth::Mtls {
+                return Err(ClientError::Config(RuntimeConfigError::Invalid(
+                    "non-WebSocket connection.transport requires device_auth = \"mtls\"",
+                )));
+            }
+            if config.connection.proxy.is_some() {
+                return Err(ClientError::Config(RuntimeConfigError::Invalid(
+                    "non-WebSocket connection.transport does not support connection.proxy",
+                )));
+            }
+            #[cfg(not(feature = "masque"))]
+            return Err(ClientError::Config(RuntimeConfigError::Invalid(
+                "connection.transport requires the non-default masque feature",
+            )));
+        }
         let proxy = config
             .connection
             .proxy_address()
@@ -106,6 +130,8 @@ impl DeviceTransport {
                 tls: load_client_config(&config.credentials).map_err(ClientError::Credential)?,
                 key_proof: None,
                 proxy,
+                transport: config.connection.transport,
+                auto_selected: Arc::new(OnceLock::new()),
             }),
             DeviceAuth::KeyProof => {
                 let credentials =
@@ -139,6 +165,8 @@ impl DeviceTransport {
                         signer,
                     })),
                     proxy,
+                    transport: config.connection.transport,
+                    auto_selected: Arc::new(OnceLock::new()),
                 })
             }
         }
@@ -146,6 +174,19 @@ impl DeviceTransport {
 
     pub(crate) fn tls(&self) -> Arc<rustls::ClientConfig> {
         Arc::clone(&self.tls)
+    }
+
+    pub(crate) fn transport(&self) -> ConnectionTransport {
+        self.auto_selected.get().copied().unwrap_or(self.transport)
+    }
+
+    /// Pin the successful carrier for an `auto` connection.  Control, data
+    /// share the decision. The session passes it on to rotation candidates.
+    #[cfg(feature = "masque")]
+    pub(crate) fn pin_auto_transport(&self, transport: ConnectionTransport) {
+        if self.transport == ConnectionTransport::Auto {
+            let _ = self.auto_selected.set(transport);
+        }
     }
 
     /// The subprotocol to offer for `base`: itself under mTLS, its
@@ -412,3 +453,7 @@ mod tests {
 #[cfg(test)]
 #[path = "device_transport_close_tests.rs"]
 mod close_tests;
+
+#[cfg(all(test, feature = "masque"))]
+#[path = "device_transport_masque_tests.rs"]
+mod masque_tests;

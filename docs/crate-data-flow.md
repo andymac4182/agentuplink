@@ -7,6 +7,12 @@ the owner directly stays in process. A different ingress opens one private
 stream to the owner. The device's control and data sockets can reach
 different relays independently.
 
+The device opens both sockets with **WebSocket over TLS** by default. With
+[MASQUE enabled](device-transports.md), it can instead use **HTTP/3 over UDP**
+or **HTTP/2 over TCP** on the same relay. The optional `tunnel-masque`
+client feature handles CONNECT-UDP. The private link between relays always
+uses separate peer identities and a separate listener.
+
 ![Requests descend from the consumer through the session owner to a device export. Replies return along the same path. A separate control socket coordinates the session. Redis supplies authorization and lease state.](crate-data-flow.svg)
 
 [Open the full-size diagram](crate-data-flow.svg) · [Compare Cargo dependencies](reusable-crates.md)
@@ -16,7 +22,8 @@ different relays independently.
 The **owner** is the relay holding the current lease for this tenant and
 device. Only that relay opens logical streams and manages sequence numbers,
 credit, bounded replay and rotation. A consumer and the device's two
-outbound WebSockets can all reach different relays. The example uses A for the consumer, B for the
+outbound sockets can all reach different relays. The example uses A for
+the consumer, B for the
 owner and C for device data. The two private streams terminate at B.
 
 ```mermaid
@@ -26,8 +33,8 @@ sequenceDiagram
     participant B as Relay B · owner
     participant C as Relay C · data ingress
     participant D as Device · tunnel-client
-    D->>B: Control WSS
-    D->>C: Data WSS
+    D->>B: Control over WSS or MASQUE
+    D->>C: Data over the selected transport
     C->>B: Private HTTP/3 · attach data socket
     User->>A: WebSocket upgrade and grant revision
     A->>B: Private HTTP/3 · fs:connect
@@ -44,9 +51,9 @@ sequenceDiagram
     User->>A: Tread
     A->>B: ConsumerChunk
     B->>C: DATA over HTTP/3
-    C->>D: DATA on data WSS
+    C->>D: DATA on the data socket
     D->>D: Check policy and read file
-    D-->>C: Framed Rread on data WSS
+    D-->>C: Framed Rread on the data socket
     C-->>B: DATA over HTTP/3
     B->>B: Reassemble the 9P reply
     B-->>A: ConsumerChunk
@@ -74,14 +81,15 @@ to B. Neither forwards through the other.
 | Echo | HTTPS `/echo` or WSS `/stream` | [Unary and streaming echo](../crates/tunnel-relay/src/http.rs) use the consumer peer route with `echo:invoke`. |
 | MCP, ACP, opt-in computer use | HTTPS `/http/…`. ACP and computer use require HTTP/2. | [HTTP forwarding](../crates/tunnel-relay/src/http/forward.rs) carries framed `http-forward/1` records with `http:invoke`. The owner selects the profile independently. |
 | Filesystem | HTTPS descriptor and 9P WebSocket on `/fs` | Ingress serves the descriptor. The [owner accepts the 9P profile](../crates/tunnel-relay/src/http/fs/peer.rs) over HTTP/3 before ingress returns `101`. |
-| Device control and data | Two outbound WSS connections, each with device key proof | [Separate private paths](../crates/tunnel-relay/src/peer_runtime.rs) carry complete control text or binary data to the same owner. This already works for a device serving 9P. |
+| Device control and data | Two outbound [WebSocket or MASQUE](device-transports.md) connections, each with device key proof | [Separate private paths](../crates/tunnel-relay/src/peer_runtime.rs) carry complete control text or binary data to the same owner. This already works for a device serving 9P. |
 
-Keep the public HTTPS/WSS and [embedded](embedding.md) contracts. Moving
+Keep the public consumer HTTPS/WSS and [embedded](embedding.md) contracts. Moving
 devices onto the relay-only listener would change enrollment, trust and
 proxy requirements. Each device keeps one control and one data socket, with
 one extra data socket only during bounded rotation. Private QUIC uses
 [approved relay identities and mutual TLS](cluster.md#peer-topology-and-http3-listener).
-There is no fallback through another owner or transport.
+If the private hop fails, the ingress cannot try a different owner or
+transport. Device `auto` selection happens separately, before control admission.
 
 Redis remains authoritative for tenant grants, ownership and coordination.
 Relays consult it directly. File bytes, HTTP bodies and device messages

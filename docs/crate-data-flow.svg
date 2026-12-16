@@ -3,7 +3,8 @@
   <title id="title">Agent Uplink — how a service call reaches a device</title>
   <desc id="description">Blue arrows follow requests down to one local export. Orange arrows carry replies back up.
     HTTP and filesystem sessions can cross a private HTTP/3 link to the owning relay.
-    The owner admits the device stream. The device initiates separate control and data WebSockets.
+    The owner admits the device stream. The device opens a control socket and a data socket using WebSocket or MASQUE.
+    MASQUE runs on HTTP/3 over UDP or HTTP/2 over TCP. A third socket is temporary during rotation.
     An ingress holding either device socket can forward it to the owner over HTTP/3. Redis stores
     grants, leases and signed relay membership. The bottom strip shows the shared Rust libraries.</desc>
   <style>
@@ -176,8 +177,8 @@
     <text x="474" y="685" class="hint">ACK and window updates</text>
     <text x="92" y="732" class="crate">tunnel-protocol</text>
     <text x="92" y="755" class="hint">Shared by both endpoints</text>
-    <text x="474" y="732" class="station">Two outbound WebSockets</text>
-    <text x="474" y="755" class="hint">A third only during handover</text>
+    <text x="474" y="732" class="station">WSS · MASQUE on UDP or TCP</text>
+    <text x="474" y="755" class="hint">Two sockets, three at rotation</text>
     <rect class="surface" x="806" y="611" width="322" height="155" rx="10"/>
     <text x="828" y="642" class="section">REMOTE DEVICE SOCKET</text>
     <text x="828" y="671" class="hint">If either socket lands elsewhere,</text>
@@ -192,6 +193,7 @@
     <use xlink:href="#laptop" x="55" y="824"/>
     <text x="119" y="826" class="label">Device connector</text>
     <text x="316" y="826" class="crate hero">tunnel-client</text>
+    <text x="515" y="826" class="crate hero">tunnel-masque</text>
     <text x="119" y="859">Opens both sockets, proves its key on each and enforces export policy.</text>
   </g>
 

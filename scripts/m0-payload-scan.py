@@ -144,6 +144,7 @@ LOG_FILTER = ",".join(
         for crate in (
             "tunnel_relay",
             "tunnel_client",
+            "tunnel_masque",
             "tunnel_transport",
             "tunnel_identity",
             "tunnel_authority_core",
@@ -910,6 +911,10 @@ def main() -> int:
     os.environ.setdefault("TUNNEL_CATALOG_REDIS_URL", os.environ["TEST_REDIS_URL"])
 
     known = {gate.command: gate for gate in GATES}
+    # The default workspace binary omits these opt-in commands.
+    # CI runs the same scanner and witness against a MASQUE-enabled binary.
+    for name in ("verify-masque", "verify-masque-faults", "verify-masque-split"):
+        known[name] = Gate("M2", name, EVERY_KIND, min_snapshots=1, relay_debug=False)
     unknown = [name for name in args.gate if name not in known]
     if unknown:
         print(f"m0-payload-scan: unknown gate(s): {', '.join(unknown)}", file=sys.stderr)

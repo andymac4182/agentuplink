@@ -60,6 +60,9 @@ async fn socket_ended_with(ending: Ending) -> ClientWebSocket {
     let (socket, _) = connect_async(format!("ws://{address}/"))
         .await
         .expect("connect");
+    #[cfg(feature = "masque")]
+    return socket.into();
+    #[cfg(not(feature = "masque"))]
     socket
 }
 
@@ -274,6 +277,8 @@ fn key_proof_transport() -> super::DeviceTransport {
             signer: tunnel_transport::KeyProofSigner::new(&der).expect("signer"),
         })),
         proxy: None,
+        transport: crate::ConnectionTransport::WebSocket,
+        auto_selected: std::sync::Arc::new(std::sync::OnceLock::new()),
     }
 }
 
@@ -301,9 +306,13 @@ async fn proved(script: Script) -> Result<(), ClientError> {
         // Stay open: the device must not be waiting for a close.
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
     });
-    let (mut socket, _) = connect_async(format!("ws://{address}/"))
+    let (socket, _) = connect_async(format!("ws://{address}/"))
         .await
         .expect("connect");
+    #[cfg(feature = "masque")]
+    let mut socket: ClientWebSocket = socket.into();
+    #[cfg(not(feature = "masque"))]
+    let mut socket = socket;
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         key_proof_transport().prove(

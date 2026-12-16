@@ -21148,6 +21148,9 @@ pub struct Relay;
 /// consumer setting to make a physical writer-stall fixture deterministic.
 #[derive(Clone, Debug, Default)]
 pub struct ListenerSocketOptions {
+    /// Admit the MASQUE device carriers over HTTP/3 and HTTP/2 on the mTLS
+    /// device listener's address. WebSockets remain available on TCP.
+    pub device_masque: bool,
     /// Options applied to each accepted public consumer TCP socket.
     pub consumer: tunnel_transport::AcceptedSocketOptions,
     /// Options applied to each accepted device TCP socket. Empty in
@@ -21351,6 +21354,11 @@ impl Relay {
         }
         let mut listener_options = listener_options;
         if let PublicListeners::Embedded(embedded) = &listeners {
+            if listener_options.device_masque {
+                return Err(RelayError::Config(
+                    "device_masque requires a direct device listener".into(),
+                ));
+            }
             validate_embedded_options(embedded)?;
             // An embedded relay always runs the key proof, and a control
             // socket's message limit is fixed at its upgrade, before the
@@ -21438,6 +21446,22 @@ impl Relay {
                 (consumer_addr, device_addr)
             }
             PublicListeners::Embedded(_) => (unspecified, unspecified),
+        };
+        // Bind the device UDP port before starting any public or private
+        // listener task. The boot-fence startup path owns failure cleanup.
+        let masque_server = match &listeners {
+            PublicListeners::Sockets { device_tls, .. } if listener_options.device_masque => Some(
+                tunnel_masque::Server::bind(
+                    device_addr,
+                    device_tls.clone(),
+                    listener_options.device.capacity.max_connections,
+                )
+                .map_err(|error| {
+                    cancel.cancel();
+                    RelayError::Transport(format!("device MASQUE listener unavailable: {error}"))
+                })?,
+            ),
+            _ => None,
         };
         let (peer_runtime, peer_task, peer_diagnostics, peer_planned_cancel, peer_stop) =
             if let Some((peer, peer_runtime)) = peer {
@@ -21571,7 +21595,7 @@ impl Relay {
             PublicListeners::Embedded(embedded) => Some(embedded.device_key_proof.clone()),
             PublicListeners::Sockets { .. } => None,
         };
-        let device_router = http::device_router_with_key_proof(
+        let (device_router, masque_handler) = http::device_router_and_masque(
             handle.clone(),
             Some(catalog.clone()),
             options.limits.clone(),
@@ -21605,15 +21629,43 @@ impl Relay {
                     )
                     .await
                 });
+                let stop_masque = stop_accepting.clone();
                 let device_task = spawn_transport_listener(cancel.clone(), async move {
-                    tunnel_transport::serve_with_socket_options(
+                    let h2 = masque_server.as_ref().map(|_| {
+                        let handler = masque_handler.clone();
+                        let serve: tunnel_transport::AuthenticatedH2 =
+                            Arc::new(move |io, identity| {
+                                let handler = handler.clone();
+                                Box::pin(async move {
+                                    let _ =
+                                        tunnel_masque::serve_h2(io, identity, device_addr, handler)
+                                            .await;
+                                })
+                            });
+                        serve
+                    });
+                    let tcp = tunnel_transport::serve_with_authenticated_h2(
                         device_listener,
                         device_router,
                         device_tls,
-                        device_cancel,
+                        device_cancel.clone(),
                         device_socket_options,
-                    )
-                    .await
+                        h2,
+                    );
+                    if let Some(server) = masque_server {
+                        let udp = async move {
+                            server
+                                .serve(masque_handler, stop_masque, device_cancel)
+                                .await
+                                .map_err(|error| {
+                                    tunnel_transport::TransportError::Http(error.to_string())
+                                })
+                        };
+                        tokio::try_join!(tcp, udp)?;
+                        Ok(())
+                    } else {
+                        tcp.await
+                    }
                 });
                 (consumer_task, device_task, None)
             }

@@ -7,7 +7,7 @@ Existing `tunnel-*` binaries, package names, and wire identifiers are unchanged.
 A Rust reverse tunnel that will let hosts and agents access MCP servers, virtual filesystems, computer-use services, and CLI agents on enrolled computers through outbound connections.
 
 ```text
-Agent in the cloud → Agent Tunnel Server → WebSocket tunnel → Desktop machine
+Agent in the cloud → Agent Tunnel Server → WebSocket or MASQUE tunnel → Desktop machine
                                                               ├─ ACP agent
                                                               ├─ MCP services
                                                               ├─ CUA computer use
@@ -49,8 +49,8 @@ Hosted verification: [CI runs on `main`](https://github.com/andymac4182/agentupl
 ## What we are building
 
 - An Axum relay cluster serving multiple users, with multiple connected devices and concurrent host/agent consumers per user.
-- A Rust M1 client CLI authenticating to the relay with mandatory mTLS on both device WebSockets.
-- One control WebSocket and one data WebSocket per M1 device session. A transport failure closes the pair and requires a fresh session; M1 has no data-socket rotation or retained replay.
+- A Rust client CLI authenticating with mTLS on both connections to the direct device listener. WebSockets are the default. [MASQUE](docs/device-transports.md) adds HTTP/3 over UDP and HTTP/2 over TCP on the same relay, with optional automatic selection.
+- One control socket and one data socket per M1 device session. A transport failure closes the pair and requires a fresh session; M1 has no data-socket rotation or retained replay.
 - M1 catalog authority uses Redis for tenant, user, membership, device, service, grant, and credential records. Its persistence, restore, and fail-closed behavior are explicit deployment requirements.
 - A private HTTP/3 mutual-TLS peer transport with signed Redis membership/key approval, owner routing/fencing, dynamic pins, and a three-relay synthetic acceptance harness. Automatic Redis promotion and HA recovery remain outside the supported profile.
 - M2 data connection rotation every **300 seconds by default**, configurable per deployment, with explicit per-stream drain watermarks and acknowledgements before handover.
@@ -92,6 +92,7 @@ restoration of arbitrary backups.
 | [Join an existing relay](docs/join-relay.md) | Testers: download a release, get a device certificate from an operator, connect, and call the echo |
 | [Operator guide](docs/operator.md) | Download, verify, credentials, deployment, readiness and diagnostics, executed by a docs check; what the alpha cannot do yet |
 | [Production deployment goal](docs/production-readiness.md) | Current readiness review, release-blocking work, candidate checks and deployment completion criteria |
+| [Device transports](docs/device-transports.md) | Choose WebSocket, MASQUE over UDP or TCP, or automatic selection |
 | [Runtime and client CLI](docs/runtime.md) | Axum listeners, device mTLS, commands, debug surfaces |
 | [M1 acceptance harness](docs/m1-harness.md) | Redis-backed real-socket verification, credentials, fixtures, and evidence |
 | [M2 verification](docs/m2-verification.md) | Rotation implementation status and required recovery/real-socket evidence |

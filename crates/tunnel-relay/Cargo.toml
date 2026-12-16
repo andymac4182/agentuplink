@@ -39,6 +39,7 @@ tunnel-acp = { path = "../tunnel-acp" }
 # M5: the `computer-v1` profile tables (pure; no screen or input dependency).
 tunnel-cua = { path = "../tunnel-cua" }
 tunnel-http-forward = { path = "../tunnel-http-forward" }
+tunnel-masque = { path = "../tunnel-masque" }
 tunnel-mcp = { path = "../tunnel-mcp" }
 tunnel-protocol = { path = "../tunnel-protocol" }
 tunnel-transport = { path = "../tunnel-transport" }

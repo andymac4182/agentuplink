@@ -1,0 +1,371 @@
+//! Real TLS and wire tests. No service, fixed port, or external network
+//! access is required.
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, SanType};
+use std::{
+    net::Ipv4Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{net::TcpListener, task::JoinSet, time::timeout};
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+use tunnel_identity::{
+    load_client_config_from_pem, load_server_config_from_pem, parse_leaf_identity,
+};
+use tunnel_masque::{Error, Handler, Message, Role, Server, Socket, connect, connect_h2, serve_h2};
+use tunnel_protocol::{MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN};
+
+fn certificates(role: &str) -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+    let _ = tunnel_identity::install_process_crypto_provider();
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = params.self_signed(&key).unwrap();
+    let make_leaf = |mut params: CertificateParams, usage| {
+        let pair = KeyPair::generate().unwrap();
+        params.extended_key_usages.push(usage);
+        (
+            params.signed_by(&pair, &ca, &key).unwrap().pem(),
+            pair.serialize_pem(),
+        )
+    };
+    let (server_cert, server_key) = make_leaf(
+        CertificateParams::new(vec!["127.0.0.1".into(), "localhost".into()]).unwrap(),
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let mut device = CertificateParams::default();
+    device.subject_alt_names.push(SanType::URI(
+        format!("urn:agent-tunnel:{role}:test-device")
+            .try_into()
+            .unwrap(),
+    ));
+    let (client_cert, client_key) = make_leaf(device, ExtendedKeyUsagePurpose::ClientAuth);
+    let roots = ca.pem();
+    let server = load_server_config_from_pem(
+        server_cert.as_bytes(),
+        server_key.as_bytes(),
+        Some(roots.as_bytes()),
+    )
+    .unwrap();
+    let client = load_client_config_from_pem(
+        client_cert.as_bytes(),
+        client_key.as_bytes(),
+        roots.as_bytes(),
+    )
+    .unwrap();
+    (server, client)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Carrier {
+    H2,
+    H3,
+}
+
+async fn dial(
+    carrier: Carrier,
+    port: u16,
+    tls: Arc<rustls::ClientConfig>,
+    role: Role,
+    ticket: Option<&str>,
+) -> Result<Socket, Error> {
+    let limit = if role == Role::Control {
+        MAX_CONTROL_MESSAGE_BYTES
+    } else {
+        MAX_FRAME_LEN
+    };
+    match carrier {
+        Carrier::H3 => connect("127.0.0.1", port, tls, role, ticket, limit).await,
+        Carrier::H2 => connect_h2("127.0.0.1", port, tls, role, ticket, limit).await,
+    }
+}
+
+struct Fixture {
+    port: u16,
+    client: Arc<rustls::ClientConfig>,
+    stop: CancellationToken,
+    tasks: JoinSet<()>,
+}
+
+impl Fixture {
+    async fn start(role: &str, handler: Handler) -> Self {
+        let (server, client) = certificates(role);
+        let stop = CancellationToken::new();
+        let mut tasks = JoinSet::new();
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let udp = Server::bind(addr, server.clone(), 8).unwrap();
+        let h3_stop = stop.clone();
+        let h3_handler = handler.clone();
+        tasks.spawn(async move {
+            udp.serve(h3_handler, CancellationToken::new(), h3_stop)
+                .await
+                .unwrap()
+        });
+        let h2_stop = stop.clone();
+        tasks.spawn(async move{
+            let acceptor=TlsAcceptor::from(server);
+            let mut sessions=JoinSet::new();
+            loop{
+                tokio::select!{
+                    ()=h2_stop.cancelled()=>break,
+                    Some(result)=sessions.join_next()=>result.unwrap(),
+                    socket=tcp.accept()=>{
+                        let (stream,_)=socket.unwrap();
+                        let handler=handler.clone();
+                        let accept=acceptor.clone();
+                        sessions.spawn(async move{
+                            let Ok(stream)=accept.accept(stream).await else{return};
+                            assert_eq!(stream.get_ref().1.alpn_protocol(),Some(b"h2".as_slice()));
+                            let identity=parse_leaf_identity(stream.get_ref().1.peer_certificates().unwrap()).unwrap();
+                            let _=serve_h2(stream,identity,addr,handler).await;
+                        });
+                    }
+                }
+            }
+            sessions.shutdown().await;
+        });
+        Self {
+            port: addr.port(),
+            client,
+            stop,
+            tasks,
+        }
+    }
+
+    async fn shutdown(mut self) {
+        self.stop.cancel();
+        while let Some(result) = self.tasks.join_next().await {
+            result.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn authenticated_carriers_preserve_boundaries_and_close_reasons() {
+    timeout(Duration::from_secs(20), async {
+        let fixture = Fixture::start(
+            "device",
+            Arc::new(|incoming| {
+                Box::pin(async move {
+                    let limit = match incoming.role() {
+                        Role::Control => {
+                            assert!(incoming.ticket().is_none());
+                            MAX_CONTROL_MESSAGE_BYTES
+                        }
+                        Role::Data => {
+                            assert_eq!(incoming.ticket(), Some("fixture"));
+                            MAX_FRAME_LEN
+                        }
+                    };
+                    let Ok(mut socket) = incoming.accept(limit).await else {
+                        return;
+                    };
+                    while let Some(Ok(message)) = socket.next().await {
+                        let done = matches!(message, Message::Close(_));
+                        socket.send(message).await.expect("server send");
+                        if done {
+                            break;
+                        }
+                    }
+                })
+            }),
+        )
+        .await;
+        for carrier in [Carrier::H3, Carrier::H2] {
+            for role in [Role::Control, Role::Data] {
+                let mut socket = dial(
+                    carrier,
+                    fixture.port,
+                    fixture.client.clone(),
+                    role,
+                    (role == Role::Data).then_some("fixture"),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{carrier:?} {role:?} handshake failed: {e}"));
+                let large = match role {
+                    Role::Control => Message::Text("a".repeat(MAX_CONTROL_MESSAGE_BYTES)),
+                    Role::Data => Message::Binary(vec![0xa5; MAX_FRAME_LEN].into()),
+                };
+                for message in [
+                    large.clone(),
+                    Message::Ping(Bytes::from_static(b"hello")),
+                    large,
+                    Message::Close(Some((4001, "AUTH_EXPIRED".into()))),
+                ] {
+                    socket.send(message.clone()).await.unwrap();
+                    assert_eq!(
+                        socket
+                            .next()
+                            .await
+                            .unwrap_or_else(|| panic!(
+                                "{carrier:?} {role:?} unexpected EOF waiting for {message:?}"
+                            ))
+                            .unwrap(),
+                        message
+                    );
+                }
+                assert!(socket.next().await.is_none());
+            }
+        }
+        fixture.shutdown().await;
+    })
+    .await
+    .expect("wire exchanges timed out");
+}
+
+#[tokio::test]
+async fn wrong_certificate_role_never_reaches_device_admission() {
+    timeout(Duration::from_secs(15), async {
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let count = admitted.clone();
+        let fixture = Fixture::start(
+            "peer",
+            Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {})
+            }),
+        )
+        .await;
+        for carrier in [Carrier::H3, Carrier::H2] {
+            let result = dial(
+                carrier,
+                fixture.port,
+                fixture.client.clone(),
+                Role::Control,
+                None,
+            )
+            .await;
+            assert!(result.is_err() && !matches!(result, Err(Error::Unavailable)));
+        }
+        fixture.shutdown().await;
+        assert_eq!(admitted.load(Ordering::SeqCst), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn refusal_is_explicit_and_retains_retry_hint_on_each_carrier() {
+    timeout(Duration::from_secs(15), async {
+        let fixture = Fixture::start(
+            "device",
+            Arc::new(|incoming| {
+                Box::pin(async move {
+                    incoming.reject(429).await.unwrap();
+                })
+            }),
+        )
+        .await;
+        for carrier in [Carrier::H3, Carrier::H2] {
+            let result = dial(
+                carrier,
+                fixture.port,
+                fixture.client.clone(),
+                Role::Data,
+                Some("fixture"),
+            )
+            .await;
+            match result {
+                Err(Error::Refused {
+                    status: 429,
+                    retry_after_ms: Some(1000),
+                }) => {}
+                Err(err) => panic!("{carrier:?} returned {err:?}"),
+                Ok(_) => panic!("refused association accepted"),
+            }
+        }
+        fixture.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn closing_the_sink_sends_one_terminal_message() {
+    timeout(Duration::from_secs(12), async {
+        let fixture = Fixture::start(
+            "device",
+            Arc::new(|incoming| {
+                Box::pin(async move {
+                    let mut socket = incoming.accept(MAX_CONTROL_MESSAGE_BYTES).await.unwrap();
+                    assert_eq!(socket.next().await.unwrap().unwrap(), Message::Close(None));
+                    assert!(socket.next().await.is_none());
+                    socket.close().await.unwrap();
+                })
+            }),
+        )
+        .await;
+        for carrier in [Carrier::H3, Carrier::H2] {
+            let mut socket = dial(
+                carrier,
+                fixture.port,
+                fixture.client.clone(),
+                Role::Control,
+                None,
+            )
+            .await
+            .unwrap();
+            socket.close().await.unwrap();
+            socket.close().await.unwrap();
+            assert!(socket.send(Message::Text(String::new())).await.is_err());
+            assert_eq!(socket.next().await.unwrap().unwrap(), Message::Close(None));
+            assert!(socket.next().await.is_none());
+        }
+        fixture.shutdown().await;
+    })
+    .await
+    .expect("close timed out");
+}
+
+#[tokio::test]
+async fn automatic_pongs_keep_the_original_ping_visible_to_silence_detection() {
+    timeout(Duration::from_secs(12), async {
+        let fixture = Fixture::start(
+            "device",
+            Arc::new(|incoming| {
+                Box::pin(async move {
+                    let mut socket = incoming.accept(MAX_CONTROL_MESSAGE_BYTES).await.unwrap();
+                    let bytes = Bytes::from_static(b"fixture");
+                    for _ in 0..3 {
+                        socket.send(Message::Ping(bytes.clone())).await.unwrap();
+                        assert_eq!(
+                            socket.next().await.unwrap().unwrap(),
+                            Message::Pong(bytes.clone())
+                        );
+                    }
+                    socket.close().await.unwrap();
+                })
+            }),
+        )
+        .await;
+        for carrier in [Carrier::H3, Carrier::H2] {
+            let mut socket = dial(
+                carrier,
+                fixture.port,
+                fixture.client.clone(),
+                Role::Control,
+                None,
+            )
+            .await
+            .unwrap();
+            socket.enable_auto_pong();
+            let (_writer, mut reader) = socket.split();
+            for _ in 0..3 {
+                assert_eq!(
+                    reader.next().await.unwrap().unwrap(),
+                    Message::Ping(Bytes::from_static(b"fixture"))
+                );
+            }
+            assert_eq!(reader.next().await.unwrap().unwrap(), Message::Close(None));
+        }
+        fixture.shutdown().await;
+    })
+    .await
+    .expect("automatic pong timed out");
+}

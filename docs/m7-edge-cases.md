@@ -491,7 +491,16 @@ and [write](../crates/tunnel-test-harness/src/production_cluster/fs_write_path.r
 fixtures exercise these cases alongside the installed SDK and adapters.
 A transport acknowledgment cannot establish a write outcome.
 
-In progress. Completed at —. The full M4 suite passed locally. The full M7 rerun is pending.
+In progress. Completed at —. M4 and 47 isolated SDK repeats passed. Hosted M7 passed on `f9f6b6dd`. The combined networking rerun is in progress.
+
+## Device transports (M0-23 and M2-08)
+
+The device listener can carry control and data over WebSockets, HTTP/3
+CONNECT-UDP or HTTP/2 CONNECT-UDP. This adds device coverage to EC-019,
+EC-023, EC-025 and EC-056. The 98 original peer cases keep their original
+completion dates. The inter-relay protocol and trust remain separate.
+
+In progress. Completed at —. Mixed traffic, quiet sockets, fallback, the three-relay path and seven TCP faults passed locally. Verify default-interval rotations and the combined M7 rerun.
 
 ## M7 completion rule
 
@@ -628,3 +637,7 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-14T14:30:19+10:00 — [E1-89](tasks.md) first completion locally. Ten nine-device runs at `90525869` verified exact overlap capacity, typed refusals, healthy sibling traffic and non-empty sequence fences before traffic on the replacement.
 - 2026-12-16T15:03:57+10:00 — [M4-76 and M4-79 through M4-81](tasks.md) added the [private filesystem sessions](#private-filesystem-sessions-m4-76-and-m4-79-through-m4-81) extension to the existing matrix. Original scope and dates are preserved.
 - 2026-12-16T15:13:14+10:00 — The complete M4 suite passed for M4-79 through M4-81, including the two-tenant admission gate and live adapter rotation. The combined scope with M4-76 remains open for the cluster rerun.
+- 2026-12-16T15:35:59+10:00 — New [device transport scope](tasks.md) opened for M0-23 and M2-08. Repeat M7 after client and listener integration.
+- 2026-12-16T16:01:58+10:00 — Reopened the M4-81 SDK check after two zero-exchange timeouts. M0-23 and M2-08 now include a silent UDP path, idle heartbeat coverage and a split ingress over the existing private link.
+- 2026-12-16T16:26:46+10:00 — [M4-76 and M4-81](tasks.md) passed the full M4 rerun and the SDK case passed 47 repeats. Hosted M7 passed on `f9f6b6dd`. Earlier intermittent ledger waits remain unexplained. For M0-23 and M2-08 the split route, 33-second idle check, all seven TCP faults and three diagnostic scans passed locally. Added a three-rotation default-interval run on both MASQUE carriers. The complete M7 rerun is pending.
+- 2026-12-16T16:35:23+10:00 — [M2-08](tasks.md) first local completion. Each carrier passed 3,522 authenticated records over three 300-second rotations. Both returned to two steady sockets with zero replay and closed with no sessions left. The [split route](../crates/tunnel-test-harness/src/production_cluster/masque.rs) and all three scanner gates also passed. M0-23 awaits the full M7 run.

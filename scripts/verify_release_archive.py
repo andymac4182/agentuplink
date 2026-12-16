@@ -372,6 +372,16 @@ def check_cli(root: Path, target: str, work: Path) -> Result:
     if completed.returncode != 0 or verdict.get("ok") is not True:
         return fail("cli", "config-check", f"config check on the shipped m1-client.toml exited "
                                            f"{completed.returncode}: {(completed.stderr or completed.stdout)[:160]}")
+    # Verify the actual shipped executable, including device-only targets.
+    # A source build without the optional transport must fail this check.
+    for mode in ("masque", "masque-h2", "auto"):
+        profile = work / f"device-{mode}.toml"
+        profile.write_text(example.read_text(encoding="utf-8")
+                           + f'\n[connection]\ntransport = "{mode}"\n', encoding="utf-8")
+        completed = probe(client, ["config", "check", "--config", str(profile), "--json"], work)
+        probes += 1
+        if completed.returncode != 0:
+            return fail("cli", "transport-config", f"packaged client refused {mode}")
     serving = []
     if "tunnel-relay" in binaries_for(target):
         relay = root / "bin" / "tunnel-relay"

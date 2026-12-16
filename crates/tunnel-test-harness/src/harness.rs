@@ -17,7 +17,9 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsConnector;
 use tunnel_catalog::{ApprovedJwk, Catalog, OidcConfig, OidcVerifier, RedisCatalog};
 use tunnel_core::RotationConfig;
-use tunnel_relay::{Relay, RelayLimits, RelayOptions, RelaySnapshot, RunningRelay};
+use tunnel_relay::{
+    ListenerSocketOptions, Relay, RelayLimits, RelayOptions, RelaySnapshot, RunningRelay,
+};
 
 const FIXTURE_DEPLOYMENT_INCARNATION: &str = "m1-local";
 
@@ -52,17 +54,17 @@ pub struct HarnessOptions {
     /// gate ([`MCP_GATE_SERVICES`]) on the first tenant-A device, each with
     /// mirrored `http:invoke` grants.  Only that gate enables it.
     pub mcp_services: bool,
-    /// Seed the filesystem services of the M4 gates ([`FS_GATE_SERVICES`]) on
+    /// Seed the filesystem services of the M4 gates (`FS_GATE_SERVICES`) on
     /// the first tenant-A device.  Only the two M4 filesystem gates enable it,
     /// and both seed the whole table: a gate looks its exports up by label, so
     /// a row one gate does not use costs it a catalog record and nothing else.
     pub fs_services: bool,
     /// Seed the ACP `http-forward` service of the M8-04 gate
-    /// ([`ACP_GATE_SERVICE`]) on the first tenant-A device, with mirrored
+    /// (`ACP_GATE_SERVICE`) on the first tenant-A device, with mirrored
     /// `http:invoke` grants.  Only `verify-m8-acp-real-path` enables it.
     pub acp_services: bool,
     /// Also seed an ACP export on the first **tenant-B** device
-    /// ([`ACP_GATE_SERVICE_B`]), for the M8 chunk-5 cluster gate.
+    /// (`ACP_GATE_SERVICE_B`), for the M8 chunk-5 cluster gate.
     ///
     /// The second row is appended after tenant A's, so a gate reading
     /// `acp_services.first()` still gets tenant A and
@@ -481,6 +483,7 @@ impl Harness {
             production_catalog: Some(catalog),
             production_relay: None,
             rotation: options.rotation,
+            device_masque: false,
             http_forward: None,
             http_forward_service,
             mcp_services,
@@ -508,6 +511,8 @@ pub struct RunningHarness {
     production_catalog: Option<RedisCatalog>,
     production_relay: Option<RunningRelay>,
     rotation: RotationConfig,
+    /// Enable both direct device MASQUE listeners before starting a fixture.
+    pub(crate) device_masque: bool,
     /// Optional `http-forward/1` export served by production cluster relays
     /// started from this harness (the implementation gate 3 fixture).
     pub http_forward: Option<tunnel_relay::HttpForwardExports>,
@@ -869,9 +874,7 @@ impl RunningHarness {
             .await
     }
 
-    /// Start the production relay with explicit bounded runtime limits.  M1
-    /// admission tests use this to make queue saturation deterministic while
-    /// retaining the exact production relay and transport stack.
+    /// Start the production relay with explicit transport limits.
     pub async fn start_production_relay_with_limits(
         &mut self,
         limits: RelayLimits,
@@ -910,13 +913,17 @@ impl RunningHarness {
         options.deployment_incarnation = FIXTURE_DEPLOYMENT_INCARNATION.to_owned();
         options.rotation = self.rotation.clone();
         let shared_catalog: tunnel_catalog::SharedCatalog = Arc::new(catalog.clone());
-        let relay = Relay::start(
+        let relay = Relay::start_with_listener_options(
             options,
             shared_catalog,
             consumer_listener,
             device_listener,
             consumer_tls,
             device_tls,
+            ListenerSocketOptions {
+                device_masque: self.device_masque,
+                ..Default::default()
+            },
         )
         .await
         .map_err(|error| HarnessError::Process(format!("starting production relay: {error}")))?;

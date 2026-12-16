@@ -228,7 +228,7 @@ pub struct FsRealPathEvidence {
     /// protocol itself permits a victim's reply to arrive first — that is the
     /// flush losing the race — so what makes this assertable is the
     /// arrangement rather than the protocol: the victim is queued behind
-    /// [`FLUSH_PIPELINE_DEPTH`] full reads, so the flush is readable long
+    /// `FLUSH_PIPELINE_DEPTH` full reads, so the flush is readable long
     /// before the device reaches it.  A run where the flush lost would fail
     /// here, and that is the intent: on this path the flush winning is the
     /// only way the drop is reachable from a client at all.

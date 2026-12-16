@@ -397,7 +397,7 @@ pub struct WireCounts {
     pub first_failure: Option<String>,
     /// POST response streams rmcp released after their final response but
     /// before the body ended, which the gate then read to its end (M3-23;
-    /// see [`DrainAfterResponse`]).  Diagnostics only.
+    /// see `DrainAfterResponse`).  Diagnostics only.
     pub post_streams_drained_after_response: u64,
     /// The same drains by the call whose response each stream carried.
     pub drained_by_call: BTreeMap<String, u64>,

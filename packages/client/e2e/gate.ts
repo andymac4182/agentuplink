@@ -25,7 +25,8 @@
  *   of the synthetic content each case expects. It is a file rather than an
  *   argument vector because a token must not appear in a process listing.
  * * **stdout** is newline-delimited JSON. Exactly one `report` line ends the
- *   run; a `descriptor` line is the rendezvous below.
+ *   run; descriptor, bracket completion and bracket failure lines are the
+ *   bounded rendezvous below.
  * * **stdin** carries one `go` line, which is how the grant-revision case is
  *   made a race the harness wins rather than a sleep.
  *
@@ -272,7 +273,7 @@ function blankReport(): Report {
 
 /** A `FilesystemError`'s code, or a closed label naming what else it was. */
 function codeOf(error: unknown): string {
-  return error instanceof FilesystemError ? error.code : `NOT_A_FILESYSTEM_ERROR:${(error as Error)?.name ?? 'unknown'}`;
+  return error instanceof FilesystemError ? error.code : 'NOT_A_FILESYSTEM_ERROR';
 }
 
 function outcomeOf(error: unknown): string {
@@ -316,11 +317,11 @@ function emitFinal(line: unknown): Promise<void> {
 /**
  * Run one case between a pair of rendezvous, and **always** close the pair.
  *
- * The closing event is emitted from a `finally`, because a case that throws
- * between the two leaves the harness blocked on a rendezvous that never
- * arrives — which it can only report as a timeout, burying the failure the
- * report was about to carry. The harness treats the closing event as "this
- * case is over", not as "this case succeeded".
+ * A successful case gets a `*-done` line. A case that throws gets a bounded
+ * `*-failed` line first, so the harness can release the closing rendezvous
+ * without waiting for a ledger event that the failed setup could never create.
+ * The harness treats either line as "this case is over", not as "this case
+ * succeeded".
  */
 async function bracket(
   name: string,
@@ -329,22 +330,25 @@ async function bracket(
 ): Promise<void> {
   emit({ event: `${name}-start` });
   await awaitGo(lines);
+  let succeeded = false;
   try {
     await body();
+    succeeded = true;
+  } catch (error) {
+    // `codeOf` exposes only the client's closed error vocabulary. In
+    // particular, a native exception's message/name never crosses the process
+    // boundary or reaches the harness log.
+    emit({ event: `${name}-failed`, stage: 'body', code: codeOf(error) });
+    throw error;
   } finally {
-    // The closing rendezvous must not be able to *replace* the body's error.
-    // A `finally` that throws discards whatever was propagating through it, so
-    // a harness that had closed stdin would turn "the read-only case failed
-    // with EPERM" into "stdin closed" — the same class of burying the `finally`
-    // itself was added to prevent. Today the harness never closes stdin early,
-    // and a rule that is only true because of what the peer happens to do is
-    // not a rule.
-    emit({ event: `${name}-done` });
+    if (succeeded) {
+      emit({ event: `${name}-done` });
+    }
     try {
       await awaitGo(lines);
     } catch (error) {
       process.stderr.write(
-        `gate6-e2e: the ${name} rendezvous did not close: ${(error as Error)?.name ?? 'unknown'}\n`,
+        `gate6-e2e: the ${name} rendezvous did not close: ${codeOf(error)}\n`,
       );
     }
   }
@@ -1154,7 +1158,7 @@ main().then(
     process.exit(0);
   },
   (error: unknown) => {
-    process.stderr.write(`gate6-e2e: the driver failed: ${(error as Error)?.name ?? 'unknown'}\n`);
+    process.stderr.write(`gate6-e2e: the driver failed: ${codeOf(error)}\n`);
     process.exit(1);
   },
 );

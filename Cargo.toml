@@ -23,6 +23,7 @@ members = [
     "crates/relay-napi",
     "crates/tunnel-http-forward",
     "crates/tunnel-identity",
+    "crates/tunnel-masque",
     "crates/tunnel-mcp",
     "crates/tunnel-mcp-export",
     "crates/tunnel-mcp-fixture",

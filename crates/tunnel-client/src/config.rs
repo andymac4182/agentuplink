@@ -146,6 +146,49 @@ impl RuntimeConfig {
 
         self.credentials.validate()?;
         self.connection.proxy_address()?;
+        if self.connection.transport != ConnectionTransport::WebSocket {
+            if self.connection.device_auth != DeviceAuth::Mtls {
+                return Err(RuntimeConfigError::Invalid(
+                    match self.connection.transport {
+                        ConnectionTransport::Masque => {
+                            "connection.transport = \"masque\" requires device_auth = \"mtls\""
+                        }
+                        ConnectionTransport::MasqueH2 => {
+                            "connection.transport = \"masque-h2\" requires device_auth = \"mtls\""
+                        }
+                        ConnectionTransport::Auto => {
+                            "connection.transport = \"auto\" requires device_auth = \"mtls\""
+                        }
+                        ConnectionTransport::WebSocket => unreachable!(),
+                    },
+                ));
+            }
+            if self.connection.proxy.is_some() {
+                return Err(RuntimeConfigError::Invalid(
+                    match self.connection.transport {
+                        ConnectionTransport::Masque => {
+                            "connection.transport = \"masque\" does not support connection.proxy"
+                        }
+                        ConnectionTransport::MasqueH2 => {
+                            "connection.transport = \"masque-h2\" does not support connection.proxy"
+                        }
+                        ConnectionTransport::Auto => {
+                            "connection.transport = \"auto\" does not support connection.proxy"
+                        }
+                        ConnectionTransport::WebSocket => unreachable!(),
+                    },
+                ));
+            }
+            if url.path() != "/v1/tunnel/control" {
+                return Err(RuntimeConfigError::Invalid(
+                    "MASQUE and auto require the direct /v1/tunnel/control endpoint",
+                ));
+            }
+            #[cfg(not(feature = "masque"))]
+            return Err(RuntimeConfigError::Invalid(
+                "connection.transport requires the non-default masque feature",
+            ));
+        }
         self.limits.validate()?;
         self.rotation
             .validate()
@@ -370,10 +413,38 @@ pub enum DeviceAuth {
     KeyProof,
 }
 
+/// The physical device-to-relay transport selected by `[connection]`.
+///
+/// WebSockets remain the default and preserve the existing control/data
+/// behavior.  MASQUE is deliberately opt-in so a profile cannot silently
+/// change its socket protocol when a binary is rebuilt with another feature
+/// set.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ConnectionTransport {
+    /// HTTP/1.1 WebSocket control and data sockets (the default profile).
+    #[default]
+    #[serde(rename = "websocket")]
+    WebSocket,
+    /// MASQUE CONNECT-UDP control and data sockets.
+    #[serde(rename = "masque")]
+    Masque,
+    /// MASQUE over HTTP/2/TCP, also opt-in.
+    #[serde(rename = "masque-h2")]
+    MasqueH2,
+    /// Try MASQUE over HTTP/3/UDP, then HTTP/2/TCP, then WebSockets when a
+    /// MASQUE implementation explicitly reports it is unavailable before
+    /// CONNECT-UDP admission.
+    #[serde(rename = "auto")]
+    Auto,
+}
+
 /// `[connection]`: the device's authentication profile and optional proxy.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConnectionConfig {
+    /// `"websocket"` (default), `"masque"`, `"masque-h2"`, or `"auto"`
+    /// (the latter three require the non-default `masque` Cargo feature).
+    pub transport: ConnectionTransport,
     /// `"mtls"` (default) or `"key-proof"`.
     pub device_auth: DeviceAuth,
     /// An HTTP proxy to reach the relay through, `http://host:port`.  The
@@ -1110,9 +1181,94 @@ device_canary = "fixture-one"
     fn parses_flat_fixture_configuration() {
         let config = RuntimeConfig::parse(valid_toml()).expect("valid runtime configuration");
         assert_eq!(config.device_id, "fixture-one");
+        assert_eq!(config.connection.transport, ConnectionTransport::WebSocket);
         assert_eq!(
             config.exports["echo"].device_canary.as_deref(),
             Some("fixture-one")
+        );
+    }
+
+    #[test]
+    fn masque_transport_is_explicit_and_requires_the_feature() {
+        let input = format!("{}\n[connection]\ntransport = \"masque\"\n", valid_toml());
+        let result = RuntimeConfig::parse(&input);
+        if cfg!(feature = "masque") {
+            let config = result.expect("MASQUE should parse in an opted-in build");
+            assert_eq!(config.connection.transport, ConnectionTransport::Masque);
+            assert_eq!(config.connection.device_auth, DeviceAuth::Mtls);
+            assert!(config.connection.proxy.is_none());
+        } else {
+            let error = result.expect_err("MASQUE must fail without its feature");
+            assert!(
+                error
+                    .to_string()
+                    .contains("requires the non-default masque feature"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_opt_in_transport_uses_its_stable_toml_name() {
+        for (name, expected) in [
+            ("masque", ConnectionTransport::Masque),
+            ("masque-h2", ConnectionTransport::MasqueH2),
+            ("auto", ConnectionTransport::Auto),
+        ] {
+            let input = format!("{}\n[connection]\ntransport = \"{name}\"\n", valid_toml());
+            let result = RuntimeConfig::parse(&input);
+            if cfg!(feature = "masque") {
+                assert_eq!(
+                    result
+                        .expect("opt-in transport should parse")
+                        .connection
+                        .transport,
+                    expected
+                );
+            } else {
+                assert!(
+                    result
+                        .expect_err("opt-in transport must fail without its feature")
+                        .to_string()
+                        .contains("requires the non-default masque feature")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn masque_rejects_key_proof_and_http_proxy() {
+        let key_proof = format!(
+            "{}\n[connection]\ntransport = \"masque\"\ndevice_auth = \"key-proof\"\n",
+            valid_toml()
+        );
+        let key_proof_error = RuntimeConfig::parse(&key_proof).expect_err("key proof + MASQUE");
+        assert!(
+            key_proof_error
+                .to_string()
+                .contains("requires device_auth = \"mtls\""),
+            "unexpected error: {key_proof_error}"
+        );
+
+        let proxy = format!(
+            "{}\n[connection]\ntransport = \"masque\"\nproxy = \"http://127.0.0.1:8080\"\n",
+            valid_toml()
+        );
+        let proxy_error = RuntimeConfig::parse(&proxy).expect_err("proxy + MASQUE");
+        assert!(
+            proxy_error
+                .to_string()
+                .contains("does not support connection.proxy"),
+            "unexpected error: {proxy_error}"
+        );
+    }
+
+    #[test]
+    fn serialized_default_does_not_gain_a_connection_table() {
+        let serialized = serde_json::to_string(&RuntimeConfig::default()).expect("serialize");
+        assert!(
+            !serialized.contains("connection"),
+            "the default profile changed its serialized shape: {serialized}"
         );
     }
 

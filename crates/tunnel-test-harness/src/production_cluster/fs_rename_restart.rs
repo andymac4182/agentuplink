@@ -588,7 +588,7 @@ pub struct FsRenameRestartEvidence {
     /// Whether re-issuing the held `Trename` on the fid it was originally
     /// issued on is refused *above* the dispatch boundary.
     pub retry_refused_above_dispatch: bool,
-    /// The errno that refusal carried.  [`UNKNOWN_FID_ERRNO`].
+    /// The errno that refusal carried.  `UNKNOWN_FID_ERRNO`.
     pub retry_refusal_errno: Option<u32>,
     /// The held pair's namespace after that retry.
     pub held_namespace_after_retry: NamespaceState,
@@ -598,7 +598,7 @@ pub struct FsRenameRestartEvidence {
     /// The same rename, issued on a **valid, freshly bound** directory fid in
     /// the replacement session, naming the same absent source.  It reaches
     /// the host, whose `renameat` finds no source, and it must carry
-    /// [`ABSENT_SOURCE_ERRNO`].
+    /// `ABSENT_SOURCE_ERRNO`.
     ///
     /// Without this, [`Self::retry_refusal_errno`] is a rule that can only
     /// ever read one value, and an errno channel that answered `Einval`

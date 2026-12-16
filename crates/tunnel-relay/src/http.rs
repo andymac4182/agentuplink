@@ -44,8 +44,7 @@ pub use device_proof::{
 };
 use uuid::Uuid;
 
-const CONTROL_SUBPROTOCOL: &str = "agent-tunnel.control.v1";
-const DATA_SUBPROTOCOL: &str = "agent-tunnel.data.v1";
+use tunnel_protocol::{CONTROL_SUBPROTOCOL, DATA_SUBPROTOCOL};
 const ECHO_STREAM_SUBPROTOCOL: &str = "agent-tunnel.echo.v1";
 const MAX_ECHO_CANARY_BYTES: usize = 256;
 /// Bounded retry hint for a consumer admission refusal.  It matches the
@@ -540,6 +539,8 @@ pub(crate) mod device_proof;
 pub(crate) mod forward;
 /// The filesystem endpoint: descriptor, WSS upgrade and byte pump.
 pub(crate) mod fs;
+/// The MASQUE carrier for authenticated device control/data sockets.
+pub(crate) mod masque;
 
 /// Per-owner-scope consumer admission permits.
 ///
@@ -979,6 +980,32 @@ pub fn device_router_with_key_proof(
     ))
 }
 
+/// Build the device WebSocket router and its alternate MASQUE ingress using
+/// one [`HttpState`].  The MASQUE handler is returned separately because its
+/// listener is owned by the transport integration rather than Axum; both
+/// carriers still share the same admission semaphore and all other state.
+pub(crate) fn device_router_and_masque(
+    handle: RelayHandle,
+    catalog: Option<SharedCatalog>,
+    limits: RelayLimits,
+    peer: Option<Arc<PeerRuntime>>,
+    control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
+    device_key_proof: Option<DeviceKeyProofConfig>,
+) -> Result<(Router, tunnel_masque::Handler), RelayError> {
+    if device_key_proof.is_some() {
+        require_key_proof_control_limit(&limits)?;
+    }
+    let (router, state) = device_routes_and_state(
+        handle,
+        catalog,
+        limits,
+        peer,
+        control_attach_barrier,
+        device_key_proof,
+    );
+    Ok((router, masque::handler(state)))
+}
+
 /// Refuse a control message limit too small to read a device key proof.
 ///
 /// The one rule both the embedded start and
@@ -1008,6 +1035,25 @@ fn device_routes(
     control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
     device_key_proof: Option<DeviceKeyProofConfig>,
 ) -> Router {
+    device_routes_and_state(
+        handle,
+        catalog,
+        limits,
+        peer,
+        control_attach_barrier,
+        device_key_proof,
+    )
+    .0
+}
+
+fn device_routes_and_state(
+    handle: RelayHandle,
+    catalog: Option<SharedCatalog>,
+    limits: RelayLimits,
+    peer: Option<Arc<PeerRuntime>>,
+    control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
+    device_key_proof: Option<DeviceKeyProofConfig>,
+) -> (Router, HttpState) {
     // E1-34: these routes refuse device sockets while `peer` is not ready
     // (`cluster_readiness_gate`), so the actor's policy timer reads the same
     // thing before it asks a connector for a candidate.  Installed here, where
@@ -1043,14 +1089,16 @@ fn device_routes(
         http_forward: None,
         device_key_proof,
     };
-    Router::new()
+    let router_state = state.clone();
+    let router = Router::new()
         .route("/v1/tunnel/control", get(control))
         .route("/v1/tunnel/data", get(data))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             cluster_readiness_gate,
         ))
-        .with_state(state)
+        .with_state(state);
+    (router, router_state)
 }
 
 async fn list_devices(State(state): State<HttpState>, headers: HeaderMap) -> Response {
@@ -3023,7 +3071,12 @@ async fn control(
             else {
                 return;
             };
-            handle_control_ingress(socket, identity, state).await;
+            handle_control_ingress(
+                masque::DeviceSocket::WebSocket(Box::new(socket)),
+                identity,
+                state,
+            )
+            .await;
         })
         .into_response()
 }
@@ -3100,7 +3153,13 @@ async fn data(
             else {
                 return;
             };
-            handle_data_ingress(socket, identity, ticket, state).await;
+            handle_data_ingress(
+                masque::DeviceSocket::WebSocket(Box::new(socket)),
+                identity,
+                ticket,
+                state,
+            )
+            .await;
         })
         .into_response()
 }
@@ -3362,7 +3421,11 @@ async fn cluster_readiness_gate(
     }
 }
 
-async fn handle_control_ingress(socket: WebSocket, identity: TlsIdentity, state: HttpState) {
+async fn handle_control_ingress(
+    mut socket: masque::DeviceSocket,
+    identity: TlsIdentity,
+    state: HttpState,
+) {
     match remote_device_route(&state, &identity, true).await {
         Ok(Some((peer, route))) => {
             // The forwarded attach is answered on its own request stream, and
@@ -3373,7 +3436,6 @@ async fn handle_control_ingress(socket: WebSocket, identity: TlsIdentity, state:
             // status here left a remote duplicate claim reporting an untyped
             // transport failure while a local one reported the exact terminal
             // diagnostic, for the same condition.
-            let mut socket = socket;
             let device = identity.role_id().to_owned();
             let forwarded = handle_remote_device_control(&mut socket, identity, peer, route).await;
             if let Err(error) = forwarded {
@@ -3381,15 +3443,14 @@ async fn handle_control_ingress(socket: WebSocket, identity: TlsIdentity, state:
                 // the device typed, exactly as the owner-local path closes it.
                 if let Some((close, refusal)) = remote_control_refusal_close(&error) {
                     log_device_refusal("control_forwarded", refusal, &device);
-                    let _ = send_socket(&mut socket, close).await;
+                    let _ = send_device_socket(&mut socket, close).await;
                 }
                 tracing::debug!(?error, "remote device control forwarding stopped");
             }
         }
         Ok(None) => {
             if !cluster_is_ready(&state) {
-                let mut socket = socket;
-                let _ = send_socket(&mut socket, Message::Close(None)).await;
+                let _ = send_device_socket(&mut socket, Message::Close(None)).await;
                 return;
             }
             let control_attach_barrier = state.control_attach_barrier.clone();
@@ -3408,19 +3469,17 @@ async fn handle_control_ingress(socket: WebSocket, identity: TlsIdentity, state:
             // path.  Before this the socket closed without a reason, which the
             // device's reconnect loop retried indefinitely.
             log_device_refusal("control_route", "credential_not_active", identity.role_id());
-            let mut socket = socket;
-            let _ = send_socket(&mut socket, identity_rejected_close()).await;
+            let _ = send_device_socket(&mut socket, identity_rejected_close()).await;
         }
         Err(DeviceRouteError::Peer(error)) => {
             tracing::debug!(?error, "device control owner lookup failed");
-            let mut socket = socket;
-            let _ = send_socket(&mut socket, Message::Close(None)).await;
+            let _ = send_device_socket(&mut socket, Message::Close(None)).await;
         }
     }
 }
 
 async fn handle_data_ingress(
-    socket: WebSocket,
+    mut socket: masque::DeviceSocket,
     identity: TlsIdentity,
     ticket: String,
     state: HttpState,
@@ -3435,16 +3494,14 @@ async fn handle_data_ingress(
         }
         Ok(None) => {
             if !cluster_is_ready(&state) {
-                let mut socket = socket;
-                let _ = send_socket(&mut socket, Message::Close(None)).await;
+                let _ = send_device_socket(&mut socket, Message::Close(None)).await;
                 return;
             }
             handle_data(socket, identity, ticket, state.handle).await;
         }
         Err(error) => {
             tracing::debug!(?error, "device data owner lookup failed");
-            let mut socket = socket;
-            let _ = send_socket(&mut socket, Message::Close(None)).await;
+            let _ = send_device_socket(&mut socket, Message::Close(None)).await;
         }
     }
 }
@@ -3457,7 +3514,7 @@ fn is_no_live_owner(error: &PeerRuntimeError) -> bool {
 }
 
 async fn handle_remote_device_control(
-    socket: &mut WebSocket,
+    socket: &mut masque::DeviceSocket,
     identity: TlsIdentity,
     peer: Arc<PeerRuntime>,
     route: OwnerRoute,
@@ -3501,7 +3558,7 @@ async fn handle_remote_device_control(
                             send.send_message(PeerRecordKind::CompleteControlText, text.as_bytes()).await?;
                         }
                         Message::Ping(payload) => {
-                            if !send_socket(&mut *socket, Message::Pong(payload)).await { break; }
+                            if !send_device_socket(&mut *socket, Message::Pong(payload)).await { break; }
                         }
                         Message::Close(_) => break,
                         Message::Pong(_) => {}
@@ -3513,14 +3570,14 @@ async fn handle_remote_device_control(
                     match record.kind() {
                         PeerRecordKind::CompleteControlText => {
                             let text = record.as_text().map_err(PeerRuntimeError::Frame)?;
-                            if !send_socket(&mut *socket, Message::Text(text.to_owned().into())).await { break; }
+                            if !send_device_socket(&mut *socket, Message::Text(text.to_owned().into())).await { break; }
                         }
                         PeerRecordKind::Close => break,
                         _ => break,
                     }
                 }
                 ForwardedControlEvent::Ping => {
-                    if !send_socket(&mut *socket, Message::Ping(Default::default())).await { break; }
+                    if !send_device_socket(&mut *socket, Message::Ping(Default::default())).await { break; }
                 }
                 ForwardedControlEvent::IdleTimeout => {
                     tracing::info!(
@@ -3543,7 +3600,7 @@ async fn handle_remote_device_control(
     recv.cancel();
     // Preserve the caller's typed admission-refusal close on errors.
     if result.is_ok() {
-        let _ = send_socket(&mut *socket, Message::Close(None)).await;
+        let _ = send_device_socket(&mut *socket, Message::Close(None)).await;
     }
     result
 }
@@ -3583,7 +3640,7 @@ where
 }
 
 async fn handle_remote_device_data(
-    mut socket: WebSocket,
+    mut socket: masque::DeviceSocket,
     identity: TlsIdentity,
     ticket: String,
     peer: Arc<PeerRuntime>,
@@ -3640,7 +3697,7 @@ async fn handle_remote_device_data(
         let peer_deadline = last_peer_inbound + peer_idle_timeout;
         tokio::select! {
             _ = pings.tick() => {
-                if !send_socket(&mut socket, Message::Ping(Default::default())).await { break; }
+                if !send_device_socket(&mut socket, Message::Ping(Default::default())).await { break; }
             }
             _ = keepalives.tick() => {
                 // Bounded by the record send budget like a data record, so a
@@ -3655,7 +3712,7 @@ async fn handle_remote_device_data(
                         send.send_message(PeerRecordKind::CompleteDeviceData, &bytes).await?;
                     }
                     Message::Ping(payload) => {
-                        if !send_socket(&mut socket, Message::Pong(payload)).await { break; }
+                        if !send_device_socket(&mut socket, Message::Pong(payload)).await { break; }
                     }
                     Message::Close(_) => break,
                     Message::Pong(_) => {}
@@ -3667,7 +3724,7 @@ async fn handle_remote_device_data(
                 last_peer_inbound = tokio::time::Instant::now();
                 match record.kind() {
                     PeerRecordKind::CompleteDeviceData => {
-                        if !send_socket(&mut socket, Message::Binary(record.body().to_vec().into())).await { break; }
+                        if !send_device_socket(&mut socket, Message::Binary(record.body().to_vec().into())).await { break; }
                     }
                     // The owner's answer: it refreshed the deadline above and
                     // is never answered, so keepalives cannot echo.
@@ -3680,7 +3737,7 @@ async fn handle_remote_device_data(
     }
     send.cancel();
     recv.cancel();
-    let _ = send_socket(&mut socket, Message::Close(None)).await;
+    let _ = send_device_socket(&mut socket, Message::Close(None)).await;
     Ok(())
 }
 
@@ -5014,7 +5071,7 @@ async fn handle_peer_consumer_stream(
 }
 
 async fn handle_control(
-    mut socket: WebSocket,
+    mut socket: masque::DeviceSocket,
     identity: TlsIdentity,
     handle: RelayHandle,
     control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
@@ -5046,14 +5103,14 @@ async fn handle_control(
             // faults no retry can fix.
             if let Some((close, refusal)) = control_refusal_close(&error) {
                 log_device_refusal("control_hello", refusal, &device);
-                let _ = send_socket(&mut socket, close).await;
+                let _ = send_device_socket(&mut socket, close).await;
             }
             return;
         }
     };
     let key = registration.key.clone();
     let mut cleanup = handle.control_cleanup_guard(key.clone());
-    if !send_socket(&mut socket, Message::Text(registration.welcome.into())).await {
+    if !send_device_socket(&mut socket, Message::Text(registration.welcome.into())).await {
         finish_control_task(&handle, key, TaskClosureCause::WriteFailed, &mut cleanup).await;
         return;
     }
@@ -5096,7 +5153,7 @@ async fn handle_control(
                             let _ = handle.inbound_control(key.clone(), message).await;
                         } else { closure_cause = TaskClosureCause::ProtocolError; break; }
                     }
-                    Some(Ok(Message::Ping(payload))) => { if !send_socket(&mut socket, Message::Pong(payload)).await { closure_cause = TaskClosureCause::WriteFailed; break; } }
+                    Some(Ok(Message::Ping(payload))) => { if !send_device_socket(&mut socket, Message::Pong(payload)).await { closure_cause = TaskClosureCause::WriteFailed; break; } }
                     // The answer to the relay's own liveness Ping.  Its only
                     // effect is the `observe_inbound` above.
                     Some(Ok(Message::Pong(_))) => {}
@@ -5113,15 +5170,15 @@ async fn handle_control(
                 match outbound {
                     Some(crate::actor::ControlOutbound::Text(text)) => {
                         let (text, mut charge) = text.into_parts();
-                        let sent = send_socket(&mut socket, Message::Text(text.into())).await;
+                        let sent = send_device_socket(&mut socket, Message::Text(text.into())).await;
                         charge.release();
                         if !sent { closure_cause = TaskClosureCause::WriteFailed; break; }
                     }
-                    Some(crate::actor::ControlOutbound::Close) | None => { let _ = send_socket(&mut socket, Message::Close(None)).await; closure_cause = TaskClosureCause::ServerClose; break; }
+                    Some(crate::actor::ControlOutbound::Close) | None => { let _ = send_device_socket(&mut socket, Message::Close(None)).await; closure_cause = TaskClosureCause::ServerClose; break; }
                 }
             }
             _ = pings.tick() => {
-                if !send_socket(&mut socket, Message::Ping(Default::default())).await { closure_cause = TaskClosureCause::WriteFailed; break; }
+                if !send_device_socket(&mut socket, Message::Ping(Default::default())).await { closure_cause = TaskClosureCause::WriteFailed; break; }
             }
             () = tokio::time::sleep_until(idle_deadline) => {
                 tracing::info!(
@@ -5232,7 +5289,7 @@ async fn finish_control_task(
 }
 
 async fn handle_data(
-    mut socket: WebSocket,
+    mut socket: masque::DeviceSocket,
     identity: TlsIdentity,
     ticket: String,
     handle: RelayHandle,
@@ -5259,7 +5316,7 @@ async fn handle_data(
                     Some(Ok(Message::Binary(bytes))) if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN => {
                         let _ = handle.inbound_data(carrier.clone(), bytes.to_vec()).await;
                     }
-                    Some(Ok(Message::Ping(payload))) => { if !send_socket(&mut socket, Message::Pong(payload)).await { closure_cause = TaskClosureCause::WriteFailed; break; } }
+                    Some(Ok(Message::Ping(payload))) => { if !send_device_socket(&mut socket, Message::Pong(payload)).await { closure_cause = TaskClosureCause::WriteFailed; break; } }
                     // The answer to a keepalive Ping; it carries nothing.
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => { closure_cause = TaskClosureCause::PeerClosed; break; }
@@ -5273,18 +5330,18 @@ async fn handle_data(
                 match outbound {
                     Some(crate::actor::DataOutbound::Binary(bytes)) => {
                         let (bytes, mut charge) = bytes.into_parts();
-                        let sent = send_socket(&mut socket, Message::Binary(bytes.into())).await;
+                        let sent = send_device_socket(&mut socket, Message::Binary(bytes.into())).await;
                         charge.release();
                         if !sent { closure_cause = TaskClosureCause::WriteFailed; break; }
                     }
                     Some(crate::actor::DataOutbound::Barrier(done)) => {
                         let _ = done.send(());
                     }
-                    Some(crate::actor::DataOutbound::Close) | None => { let _ = send_socket(&mut socket, Message::Close(None)).await; closure_cause = TaskClosureCause::ServerClose; break; }
+                    Some(crate::actor::DataOutbound::Close) | None => { let _ = send_device_socket(&mut socket, Message::Close(None)).await; closure_cause = TaskClosureCause::ServerClose; break; }
                 }
             }
             _ = pings.tick() => {
-                if !send_socket(&mut socket, Message::Ping(Default::default())).await { closure_cause = TaskClosureCause::WriteFailed; break; }
+                if !send_device_socket(&mut socket, Message::Ping(Default::default())).await { closure_cause = TaskClosureCause::WriteFailed; break; }
             }
         }
     }
@@ -5425,6 +5482,10 @@ fn log_device_refusal(stage: &'static str, refusal: &'static str, certificate_de
 
 async fn send_socket(socket: &mut WebSocket, message: Message) -> bool {
     send_socket_outcome(socket, message).await.is_sent()
+}
+
+async fn send_device_socket(socket: &mut masque::DeviceSocket, message: Message) -> bool {
+    socket.send(message).await
 }
 
 async fn send_socket_until(

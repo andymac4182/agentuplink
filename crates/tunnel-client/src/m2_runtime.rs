@@ -316,14 +316,14 @@ pub(super) async fn connect_m2(
     if options.cancellation.is_cancelled() {
         return Err(ClientError::Cancelled);
     }
-    let tls = crate::device_transport::DeviceTransport::from_config(&options.config)?;
+    let transport = crate::device_transport::DeviceTransport::from_config(&options.config)?;
     let control_url = Url::parse(&options.config.relay_url)
         .map_err(|_| ClientError::Invalid("relay_url is not a valid URL"))?;
     let (readiness_tx, readiness_rx) = watch::channel(Readiness::Connecting);
     let (status_tx, status_rx) = watch::channel(ConnectionStatus::default());
     let mut control = open_socket(
         &control_url,
-        tls.clone(),
+        transport.clone(),
         None,
         super::CONTROL_SUBPROTOCOL,
         MAX_CONTROL_MESSAGE_BYTES,
@@ -375,7 +375,7 @@ pub(super) async fn connect_m2(
         .map_err(|_| ClientError::Cancelled)?;
     let data = open_socket(
         &data_url,
-        tls.clone(),
+        transport.clone(),
         Some(&welcome.attachment_ticket),
         super::DATA_SUBPROTOCOL,
         MAX_FRAME_LEN,
@@ -387,8 +387,8 @@ pub(super) async fn connect_m2(
     let rotation_config = negotiated_rotation_config(&options.config, &welcome)?;
     let control_local_addr = super::socket_local_addr(&control);
     let active_local_addr = super::socket_local_addr(&data);
-    let (control_sink, control_stream) = control.split();
-    let (data_sink, data_stream) = data.split();
+    let (control_sink, control_stream) = super::split_device_socket(control);
+    let (data_sink, data_stream) = super::split_device_socket(data);
     let ready_info = SessionInfo {
         session_id: data_ready.session_id.clone(),
         epoch: data_ready.epoch,
@@ -397,7 +397,11 @@ pub(super) async fn connect_m2(
     let cancellation = options.cancellation.clone();
     let actor_cancel = cancellation.clone();
     let actor_readiness = readiness_tx.clone();
-    let actor_config = options.config.clone();
+    // Only this session's config is pinned. A later full reconnect can
+    // negotiate again. Candidate dials still use the usual credential path.
+    let selected = transport.transport();
+    let mut actor_config = options.config.clone();
+    actor_config.connection.transport = selected;
     let mut initial_status = status_rx.borrow().clone();
     initial_status.phase = "active".to_owned();
     initial_status.session_id = Some(session.session_id.clone());
@@ -435,6 +439,7 @@ pub(super) async fn connect_m2(
         .map_err(|_| ClientError::Cancelled)?;
     let lifecycle = ConnectionLifecycle::spawn(cancellation, join);
     Ok(ConnectionHandle {
+        transport: selected,
         readiness: readiness_rx,
         status: status_rx,
         lifecycle,
@@ -8595,7 +8600,7 @@ impl M2Actor {
                 "recovery candidate installed outside recovery phase".to_owned(),
             ));
         }
-        let (sink, stream) = (*socket).split();
+        let (sink, stream) = super::split_device_socket(*socket);
         let carrier = spawn_carrier(
             CarrierKey::new(attempt.new_generation, attempt.new_connection_id.clone()),
             sink,
@@ -10521,6 +10526,11 @@ async fn close_unattached_socket(
     mut socket: ClientWebSocket,
     connection_id: String,
 ) -> ClosureEvidence {
+    #[cfg(feature = "masque")]
+    let close_completed = tokio::time::timeout(M2_CLOSE_TIMEOUT, socket.close())
+        .await
+        .is_ok();
+    #[cfg(not(feature = "masque"))]
     let close_completed = tokio::time::timeout(M2_CLOSE_TIMEOUT, socket.close(None))
         .await
         .is_ok();
@@ -20012,6 +20022,9 @@ mod tests {
         })
         .await
         .map_err(|_| "test websocket setup exceeded its bounded deadline".to_owned())??;
+        #[cfg(feature = "masque")]
+        return Ok((result.0.0.into(), result.1));
+        #[cfg(not(feature = "masque"))]
         Ok((result.0.0, result.1))
     }
 

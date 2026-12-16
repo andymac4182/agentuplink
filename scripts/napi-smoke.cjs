@@ -51,6 +51,25 @@ async function native(name, loaded) {
     // client: the profile is not a profile.
     const text = { profileToml: 'not = [a profile', certificatePem: 'x', privateKeyPem: 'x', serverCaPem: 'x' }
     assert.throws(() => loaded.startClient(text), (error) => error.code === 'INVALID_CONFIG' && /TOML/.test(error.message))
+    // A client built without MASQUE fails during config validation. A
+    // packaged client reaches the deliberately invalid PEM and stops there.
+    for (const transport of ['masque', 'masque-h2', 'auto']) {
+      const profileToml = `device_id = "fixture-one"
+relay_url = "wss://relay.example.test/v1/tunnel/control"
+client_cert = "client.pem"
+private_key = "client-key.pem"
+server_ca = "ca.pem"
+[exports.echo]
+type = "echo"
+device_canary = "fixture-one"
+[connection]
+transport = "${transport}"
+`
+      assert.throws(
+        () => loaded.startClient({ ...text, profileToml }),
+        (error) => error.code === 'CREDENTIAL_ERROR',
+      )
+    }
   }
 }
 

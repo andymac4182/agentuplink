@@ -22,7 +22,9 @@
 //! * a **plan file** named in argv, carrying the endpoints, one consumer token
 //!   and the shape of the synthetic content — a file rather than an argument
 //!   vector, so a token never appears in a process listing;
-//! * **stdout**, one JSON object per line, ending in exactly one `report`;
+//! * **stdout**, one JSON object per line, ending in exactly one `report`; a
+//!   bracket failure is a bounded diagnostic line before the harness releases
+//!   that bracket;
 //! * **stdin**, carrying `go` lines, which is how the two rendezvous below are
 //!   made races the harness wins rather than sleeps.
 //!
@@ -1044,14 +1046,18 @@ enum DriverEvent {
     Descriptor { revision: String },
     /// Nothing has connected for the `unknown` case yet.
     UnknownStart,
-    /// The `unknown` case is over — successfully or not — and the ledger may be
-    /// read. The driver emits this from a `finally`, so a case that threw does
-    /// not leave this side waiting on a rendezvous that never comes.
+    /// The `unknown` case completed, so the ledger may be read.
     UnknownDone,
+    /// The `unknown` case failed before it could produce a completed exchange.
+    /// The harness releases the driver's closing rendezvous and reports this
+    /// bounded diagnostic instead of waiting on the ledger.
+    UnknownFailed { stage: String, code: String },
     /// Nothing has connected for the read-only case yet.
     ReadOnlyStart,
     /// The read-only case is over, on either path.
     ReadOnlyDone,
+    /// The read-only case failed before its closing rendezvous.
+    ReadOnlyFailed { stage: String, code: String },
     /// The negative TLS probe, from its own process.
     #[serde(rename_all = "camelCase")]
     TlsProbe {
@@ -1131,6 +1137,36 @@ struct DriverReport {
     non_owner_listing_names: usize,
     non_owner_public_entry_point_used: bool,
     failures: Vec<String>,
+}
+
+/// Keep a child-process failure useful without allowing arbitrary exception
+/// text into the harness error or partial evidence. The TypeScript driver emits
+/// the client's closed error vocabulary, but the harness still treats its
+/// stdout as untrusted input.
+fn bracket_failure(
+    evidence: &mut FsClientE2eEvidence,
+    case: &'static str,
+    stage: &str,
+    code: &str,
+) -> HarnessError {
+    const MAX_CODE_BYTES: usize = 64;
+    let stage = match stage {
+        "body" => "body",
+        _ => "unknown",
+    };
+    let code = if !code.is_empty()
+        && code.len() <= MAX_CODE_BYTES
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        code.to_owned()
+    } else {
+        "UNSANITIZED".to_owned()
+    };
+    let label = format!("{case}:{stage}:{code}");
+    evidence.driver_failures.push(label.clone());
+    HarnessError::Process(format!("node driver bracket failure: {label}"))
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1362,6 +1398,14 @@ async fn exercise(
                 evidence.ledger_after = await_exchanges(device_client, 1).await?;
                 release(&mut stdin).await?;
             }
+            DriverEvent::UnknownFailed { stage, code } => {
+                let failure = bracket_failure(evidence, "unknown", &stage, &code);
+                // The driver is waiting for this closing rendezvous in its
+                // finally block. Do not wait for a ledger event that this
+                // failed case could not have produced.
+                let _ = release(&mut stdin).await;
+                return Err(failure);
+            }
             DriverEvent::TlsProbe { .. } => {
                 // Read from the probe's own process, not this one.
             }
@@ -1380,6 +1424,11 @@ async fn exercise(
             DriverEvent::ReadOnlyDone => {
                 evidence.read_only_ledger_after = await_exchanges(device_client, 3).await?;
                 release(&mut stdin).await?;
+            }
+            DriverEvent::ReadOnlyFailed { stage, code } => {
+                let failure = bracket_failure(evidence, "read-only", &stage, &code);
+                let _ = release(&mut stdin).await;
+                return Err(failure);
             }
             DriverEvent::Report { report: reported } => {
                 report = Some(*reported);

@@ -903,6 +903,9 @@ fn planned_idle_result(
 /// `unknown`-certainty contract for work that may have been dispatched.
 fn classify_client_stream_error(error: h3::error::StreamError) -> PeerTransportError {
     match &error {
+        // Downstream transport-only builds see a non-exhaustive variant.
+        // Cargo unifies the H3 backend feature when MASQUE is linked.
+        #[allow(clippy::unneeded_struct_pattern)]
         h3::error::StreamError::RemoteClosing { .. } => PeerTransportError::GoAway,
         h3::error::StreamError::RemoteTerminate { code, .. }
             if *code == h3::error::Code::H3_REQUEST_REJECTED =>

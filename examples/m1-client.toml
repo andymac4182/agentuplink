@@ -14,6 +14,12 @@
 device_id = "33333333-3333-4333-8333-333333333333"
 relay_url = "wss://relay.example.test/v1/tunnel/control"
 
+# WebSocket is the default. With the masque feature and a direct mTLS
+# listener, try MASQUE over UDP, MASQUE over TCP, then WebSocket.
+# See docs/device-transports.md for explicit modes and fallback rules.
+# [connection]
+# transport = "auto"
+
 [credentials]
 client_certificate = "credentials/device-cert-chain.pem"
 client_key = "credentials/device-key.pem"

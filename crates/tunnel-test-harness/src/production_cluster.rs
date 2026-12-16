@@ -106,6 +106,8 @@ mod i08_goaway_rotation;
 mod i08_synthetic_rotation;
 mod m7_i08_recovery_attempts;
 mod m7_i08_rotation_faults;
+#[cfg(feature = "masque")]
+mod masque;
 mod pending_owner;
 pub use c11_diagnostics::{
     C11MatrixReport, OG02_CORRELATION_FIELDS, Og02CorrelationReport, Og02RowReport, Og02Shortfall,
@@ -134,6 +136,8 @@ pub use m7_i08_rotation_faults::{
     I08RotationFaultEvidence, validate_i08_rotation_fault_evidence,
     verify as verify_i08_rotation_faults,
 };
+#[cfg(feature = "masque")]
+pub use masque::verify_masque_split;
 pub use pending_owner::successor_unready::{
     SuccessorPendingOwnerEvidence, validate_successor_pending_owner_evidence,
     verify as verify_successor_pending_owner,
@@ -6361,6 +6365,7 @@ async fn start_relay(
     let config = ServeConfig {
         consumer_bind,
         device_bind,
+        device_masque: harness.device_masque,
         oidc_issuer: harness.oidc.issuer.clone(),
         oidc_audience: vec![harness.oidc.audience.clone()],
         oidc_jwks_path,
@@ -6463,6 +6468,7 @@ async fn start_relay(
             },
             Arc::clone(&peer_runtime),
             ListenerSocketOptions {
+                device_masque: config.device_masque,
                 consumer: AcceptedSocketOptions {
                     send_buffer_bytes: consumer_send_buffer_bytes,
                     diagnostics: consumer_socket_diagnostics.clone(),

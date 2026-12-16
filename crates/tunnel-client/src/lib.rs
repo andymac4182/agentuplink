@@ -46,6 +46,11 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
+#[cfg(feature = "masque")]
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
@@ -74,10 +79,10 @@ use url::Url;
 use uuid::Uuid;
 
 pub use config::{
-    CUA_OPT_IN_ENV, CUA_PROFILE_ID, ConnectionConfig, CredentialConfig, CuaBackendSettings,
-    CuaExportSettings, DEFAULT_SUPERVISOR_SOCKET_NAME, DeviceAuth, ExportConfig as LocalExport,
-    ExportKind as LocalExportKind, LimitsConfig, ReconnectConfig, RuntimeConfig as ConnectConfig,
-    RuntimeConfigError, SupervisorConfig,
+    CUA_OPT_IN_ENV, CUA_PROFILE_ID, ConnectionConfig, ConnectionTransport, CredentialConfig,
+    CuaBackendSettings, CuaExportSettings, DEFAULT_SUPERVISOR_SOCKET_NAME, DeviceAuth,
+    ExportConfig as LocalExport, ExportKind as LocalExportKind, LimitsConfig, ReconnectConfig,
+    RuntimeConfig as ConnectConfig, RuntimeConfigError, SupervisorConfig,
 };
 pub use credentials::{CsrOutput, ImportedCredential};
 pub use device_liveness::DEVICE_SOCKET_RECEIVE_TIMEOUT;
@@ -152,8 +157,7 @@ const WRITER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_QUEUE_BYTES: usize = 64 * 1024;
 const DATA_QUEUE_BYTES: usize = 8 * 1024 * 1024;
-const CONTROL_SUBPROTOCOL: &str = "agent-tunnel.control.v1";
-const DATA_SUBPROTOCOL: &str = "agent-tunnel.data.v1";
+use tunnel_protocol::{CONTROL_SUBPROTOCOL, DATA_SUBPROTOCOL};
 
 #[cfg(test)]
 pub(crate) mod test_hooks {
@@ -242,12 +246,192 @@ pub(crate) type WriterTestGate = std::sync::Arc<test_hooks::ControlWriterGate>;
 #[cfg(not(test))]
 pub(crate) type WriterTestGate = ();
 
+#[cfg(not(feature = "masque"))]
 type ClientWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// One logical device carrier.  The protocol/session actor deliberately sees
+/// the existing tungstenite `Message` shape for both transports; the MASQUE
+/// adapter below translates at this boundary, so all queue, cancellation,
+/// rotation and frame handling remain shared.
+#[cfg(feature = "masque")]
+enum ClientWebSocket {
+    WebSocket(Box<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>),
+    Masque(tunnel_masque::Socket),
+}
+
+#[cfg(feature = "masque")]
+impl Unpin for ClientWebSocket {}
+
+#[cfg(feature = "masque")]
+impl fmt::Debug for ClientWebSocket {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::WebSocket(_) => "ClientWebSocket::WebSocket",
+            Self::Masque(_) => "ClientWebSocket::Masque",
+        })
+    }
+}
+
+#[cfg(feature = "masque")]
+impl From<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>> for ClientWebSocket {
+    fn from(socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>) -> Self {
+        Self::WebSocket(Box::new(socket))
+    }
+}
+
+#[cfg(feature = "masque")]
+#[derive(Clone, Copy, Debug)]
+enum ClientSocketError {
+    WebSocket,
+    Masque,
+    UnsupportedMessage,
+}
+
+#[cfg(feature = "masque")]
+impl fmt::Display for ClientSocketError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::WebSocket => "WebSocket transport failure",
+            Self::Masque => "MASQUE transport failure",
+            Self::UnsupportedMessage => "message is not representable by MASQUE",
+        })
+    }
+}
+
+#[cfg(feature = "masque")]
+impl Error for ClientSocketError {}
+
+#[cfg(feature = "masque")]
+fn masque_message_to_websocket(message: tunnel_masque::Message) -> Message {
+    match message {
+        tunnel_masque::Message::Text(text) => Message::Text(text.into()),
+        tunnel_masque::Message::Binary(bytes) => Message::Binary(bytes),
+        tunnel_masque::Message::Ping(bytes) => Message::Ping(bytes),
+        tunnel_masque::Message::Pong(bytes) => Message::Pong(bytes),
+        tunnel_masque::Message::Close(close) => {
+            Message::Close(close.map(|(code, reason)| CloseFrame {
+                code: CloseCode::from(code),
+                reason: reason.into(),
+            }))
+        }
+    }
+}
+
+#[cfg(feature = "masque")]
+fn websocket_message_to_masque(
+    message: Message,
+) -> Result<tunnel_masque::Message, ClientSocketError> {
+    Ok(match message {
+        Message::Text(text) => tunnel_masque::Message::Text(text.to_string()),
+        Message::Binary(bytes) => tunnel_masque::Message::Binary(bytes),
+        Message::Ping(bytes) => tunnel_masque::Message::Ping(bytes),
+        Message::Pong(bytes) => tunnel_masque::Message::Pong(bytes),
+        Message::Close(close) => tunnel_masque::Message::Close(
+            close.map(|frame| (u16::from(frame.code), frame.reason.to_string())),
+        ),
+        Message::Frame(_) => return Err(ClientSocketError::UnsupportedMessage),
+    })
+}
+
+#[cfg(feature = "masque")]
+impl futures_util::Stream for ClientWebSocket {
+    type Item = Result<Message, ClientSocketError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.get_mut() {
+            Self::WebSocket(socket) => Pin::new(socket)
+                .poll_next(cx)
+                .map(|item| item.map(|result| result.map_err(|_| ClientSocketError::WebSocket))),
+            Self::Masque(socket) => Pin::new(socket).poll_next(cx).map(|item| {
+                item.map(|result| {
+                    result
+                        .map(masque_message_to_websocket)
+                        .map_err(|_| ClientSocketError::Masque)
+                })
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "masque")]
+impl futures_util::Sink<Message> for ClientWebSocket {
+    type Error = ClientSocketError;
+
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        match self.get_mut() {
+            Self::WebSocket(socket) => Pin::new(socket)
+                .poll_ready(cx)
+                .map_err(|_| ClientSocketError::WebSocket),
+            Self::Masque(socket) => Pin::new(socket)
+                .poll_ready(cx)
+                .map_err(|_| ClientSocketError::Masque),
+        }
+    }
+
+    fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+        match self.get_mut() {
+            Self::WebSocket(socket) => Pin::new(socket)
+                .start_send(item)
+                .map_err(|_| ClientSocketError::WebSocket),
+            Self::Masque(socket) => {
+                let item = websocket_message_to_masque(item)?;
+                Pin::new(socket)
+                    .start_send(item)
+                    .map_err(|_| ClientSocketError::Masque)
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        match self.get_mut() {
+            Self::WebSocket(socket) => Pin::new(socket)
+                .poll_flush(cx)
+                .map_err(|_| ClientSocketError::WebSocket),
+            Self::Masque(socket) => Pin::new(socket)
+                .poll_flush(cx)
+                .map_err(|_| ClientSocketError::Masque),
+        }
+    }
+
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        match self.get_mut() {
+            Self::WebSocket(socket) => Pin::new(socket)
+                .poll_close(cx)
+                .map_err(|_| ClientSocketError::WebSocket),
+            Self::Masque(socket) => Pin::new(socket)
+                .poll_close(cx)
+                .map_err(|_| ClientSocketError::Masque),
+        }
+    }
+}
+
 type ClientStream = futures_util::stream::SplitStream<ClientWebSocket>;
 type ClientSink = futures_util::stream::SplitSink<ClientWebSocket, Message>;
 type SupervisorJoin = JoinHandle<Result<(), ClientError>>;
 
+// During the handshake the caller answers Ping directly. Once the
+// two halves separate, heartbeats are the carrier's responsibility.
+fn split_device_socket(socket: ClientWebSocket) -> (ClientSink, ClientStream) {
+    #[cfg(feature = "masque")]
+    let socket = {
+        let mut socket = socket;
+        if let ClientWebSocket::Masque(inner) = &mut socket {
+            inner.enable_auto_pong();
+        }
+        socket
+    };
+    socket.split()
+}
+
 fn socket_local_addr(socket: &ClientWebSocket) -> Option<SocketAddr> {
+    #[cfg(feature = "masque")]
+    if let ClientWebSocket::Masque(socket) = socket {
+        return Some(socket.local_addr());
+    }
+    #[cfg(feature = "masque")]
+    let ClientWebSocket::WebSocket(socket) = socket else {
+        unreachable!("MASQUE socket handled above")
+    };
     socket.get_ref().get_ref().local_addr().ok()
 }
 
@@ -650,6 +834,7 @@ impl Readiness {
 /// Handle for observing and stopping the foreground connector supervisor.
 #[derive(Clone)]
 pub struct ConnectionHandle {
+    transport: ConnectionTransport,
     readiness: watch::Receiver<Readiness>,
     status: watch::Receiver<ConnectionStatus>,
     lifecycle: Arc<ConnectionLifecycle>,
@@ -666,6 +851,13 @@ impl fmt::Debug for ConnectionHandle {
 }
 
 impl ConnectionHandle {
+    /// The negotiated device carrier. This is fixed for the session,
+    /// including data rotation, even when configured with `auto`.
+    #[must_use]
+    pub fn transport(&self) -> ConnectionTransport {
+        self.transport
+    }
+
     /// Subscribe to lifecycle changes without exposing payloads or secrets.
     #[must_use]
     pub fn readiness(&self) -> watch::Receiver<Readiness> {
@@ -813,6 +1005,7 @@ pub async fn connect(options: ConnectOptions) -> Result<ConnectionHandle, Client
     readiness_tx
         .send(Readiness::DataOpening)
         .map_err(|_| ClientError::Cancelled)?;
+    let selected = tls.transport();
     let data = open_socket(
         &data_url,
         tls,
@@ -828,8 +1021,8 @@ pub async fn connect(options: ConnectOptions) -> Result<ConnectionHandle, Client
     let data_ready = receive_data_ready(&mut control, &options.cancellation).await?;
     validate_data_ready(&data_ready, &session, &welcome)?;
 
-    let (control_sink, control_stream) = control.split();
-    let (data_sink, data_stream) = data.split();
+    let (control_sink, control_stream) = split_device_socket(control);
+    let (data_sink, data_stream) = split_device_socket(data);
     let cancellation = options.cancellation.clone();
     let actor_config = options.config.clone();
     let actor_readiness = readiness_tx.clone();
@@ -858,6 +1051,7 @@ pub async fn connect(options: ConnectOptions) -> Result<ConnectionHandle, Client
         .map_err(|_| ClientError::Cancelled)?;
     let lifecycle = ConnectionLifecycle::spawn(cancellation, join);
     Ok(ConnectionHandle {
+        transport: selected,
         readiness: readiness_rx,
         status: status_rx,
         lifecycle,
@@ -903,6 +1097,109 @@ async fn open_socket(
     .await
 }
 
+/// Only an unpinned control socket can negotiate. In particular, no
+/// availability outcome can cause a second use of an attachment ticket.
+#[cfg(feature = "masque")]
+async fn try_open_masque_socket(
+    url: &Url,
+    transport: &device_transport::DeviceTransport,
+    ticket: Option<&str>,
+    base_subprotocol: &'static str,
+    max_message_size: usize,
+    refusal: &mut Option<m2_runtime::UpgradeRefusal>,
+) -> Result<Option<ClientWebSocket>, ClientError> {
+    use ConnectionTransport::{Auto, Masque, MasqueH2};
+    let role = match (base_subprotocol, ticket) {
+        (CONTROL_SUBPROTOCOL, None) => tunnel_masque::Role::Control,
+        (DATA_SUBPROTOCOL, Some(_)) => tunnel_masque::Role::Data,
+        _ => return Err(ClientError::Invalid("invalid MASQUE device role or ticket")),
+    };
+    let host = url
+        .host_str()
+        .ok_or(ClientError::Invalid("relay_url has no host"))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or(ClientError::Invalid("relay_url has no port"))?;
+    let modes: &[ConnectionTransport] = match transport.transport() {
+        Auto if role == tunnel_masque::Role::Control => &[Masque, MasqueH2],
+        Masque => &[Masque],
+        MasqueH2 => &[MasqueH2],
+        _ => {
+            return Err(ClientError::Invalid(
+                "device transport has not been selected",
+            ));
+        }
+    };
+    for &mode in modes {
+        let result = if mode == MasqueH2 {
+            tunnel_masque::connect_h2(host, port, transport.tls(), role, ticket, max_message_size)
+                .await
+        } else {
+            tunnel_masque::connect(host, port, transport.tls(), role, ticket, max_message_size)
+                .await
+        };
+        match result {
+            Ok(socket) => {
+                transport.pin_auto_transport(mode);
+                return Ok(Some(ClientWebSocket::Masque(socket)));
+            }
+            Err(tunnel_masque::Error::Unavailable) if transport.transport() == Auto => continue,
+            Err(error) => {
+                if let tunnel_masque::Error::Refused {
+                    status: status @ (429 | 503),
+                    retry_after_ms,
+                } = &error
+                {
+                    *refusal = Some(m2_runtime::UpgradeRefusal {
+                        status: *status,
+                        retry_after_ms: retry_after_ms
+                            .map(|hint| hint.min(MAX_HONOURED_RETRY_AFTER_MS)),
+                    });
+                }
+                return Err(map_masque_error(error));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "masque")]
+fn map_masque_error(error: tunnel_masque::Error) -> ClientError {
+    match error {
+        tunnel_masque::Error::Tls(error) => match classify_rustls_refusal(&error) {
+            Some(TlsFailure::Refused(reason)) => ClientError::TlsRefused(reason),
+            Some(TlsFailure::RelayUntrusted(reason)) => ClientError::RelayUntrusted(reason),
+            Some(TlsFailure::NoCommonVersion) => ClientError::Transport {
+                scope: "masque TLS handshake",
+                detail: "the relay and client have no compatible TLS version".to_owned(),
+            },
+            Some(TlsFailure::NotCurrent { scope, detail }) => ClientError::Transport {
+                scope,
+                detail: detail.to_owned(),
+            },
+            None => ClientError::Transport {
+                scope: "masque TLS handshake",
+                detail: "transport failure".to_owned(),
+            },
+        },
+        tunnel_masque::Error::Refused {
+            status,
+            retry_after_ms: Some(retry_after_ms),
+        } if matches!(status, 429 | 503) => ClientError::RetryAfter {
+            status,
+            retry_after_ms: retry_after_ms.min(MAX_HONOURED_RETRY_AFTER_MS),
+        },
+        tunnel_masque::Error::Refused { .. } => ClientError::Transport {
+            scope: "masque admission",
+            detail: "the relay refused the MASQUE connection".to_owned(),
+        },
+        _ => ClientError::Transport {
+            scope: "masque transport",
+            detail: "transport failure".to_owned(),
+        },
+    }
+}
+
 /// [`open_socket`], also recording a `429` or `503` answer to the upgrade
 /// request itself (task row E1-34).  `refusal` is set only for that answer:
 /// the relay refused before the upgrade, so nothing attached and a ticket
@@ -917,6 +1214,40 @@ async fn open_socket_noting_refusal(
     refusal: &mut Option<m2_runtime::UpgradeRefusal>,
 ) -> Result<ClientWebSocket, ClientError> {
     let transport = transport.into();
+    let auto_deadline = (transport.transport() == config::ConnectionTransport::Auto)
+        .then(|| tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
+    if !matches!(
+        transport.transport(),
+        config::ConnectionTransport::WebSocket
+    ) {
+        #[cfg(feature = "masque")]
+        {
+            let deadline =
+                auto_deadline.unwrap_or_else(|| tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
+            let attempt = try_open_masque_socket(
+                url,
+                &transport,
+                ticket,
+                base_subprotocol,
+                max_message_size,
+                refusal,
+            );
+            let socket = tokio::select! {
+                biased;
+                ()=cancellation.cancelled()=>return Err(ClientError::Cancelled),
+                result=tokio::time::timeout_at(deadline,attempt)=>result.map_err(|_| ClientError::HandshakeTimeout)??,
+            };
+            if let Some(socket) = socket {
+                return Ok(socket);
+            }
+        }
+        #[cfg(not(feature = "masque"))]
+        {
+            return Err(ClientError::Config(RuntimeConfigError::Invalid(
+                "connection.transport requires the non-default masque feature",
+            )));
+        }
+    }
     // Under the key-proof profile the device offers the `+keyproof` form of
     // the socket's subprotocol and proves its key after the upgrade (E1-06).
     let subprotocol = transport.subprotocol(base_subprotocol);
@@ -949,7 +1280,9 @@ async fn open_socket_noting_refusal(
     config.max_frame_size = Some(max_message_size + 16);
     config.accept_unmasked_frames = false;
     let proxy_transport = transport.clone();
-    let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
+    let handshake_deadline =
+        auto_deadline.unwrap_or_else(|| tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
+    let handshake = tokio::time::timeout_at(handshake_deadline, async move {
         match proxy_transport.dial_through_proxy(url).await {
             // `true` is `disable_nagle`: TCP_NODELAY on the control and data
             // sockets, which carry small frames that wait for replies (task
@@ -980,7 +1313,7 @@ async fn open_socket_noting_refusal(
     if let Err(error) = &outcome {
         *refusal = upgrade_refusal(error);
     }
-    let (mut socket, response) = outcome.map_err(|error| match tls_refusal(&error) {
+    let (socket, response) = outcome.map_err(|error| match tls_refusal(&error) {
         // M6-C194 (a): a relay listener at its connection limit
         // answers `503 CONNECTION_LIMIT`; keep its retry hint.
         None if connection_limit_retry_after_ms(&error).is_some() => ClientError::ConnectionLimit {
@@ -1020,6 +1353,10 @@ async fn open_socket_noting_refusal(
             detail: sanitize_error(&error.to_string()),
         },
     })?;
+    #[cfg(feature = "masque")]
+    let mut socket = ClientWebSocket::from(socket);
+    #[cfg(not(feature = "masque"))]
+    let mut socket = socket;
     let selected_protocol = response
         .headers()
         .get("sec-websocket-protocol")
@@ -1032,6 +1369,8 @@ async fn open_socket_noting_refusal(
     transport
         .prove(&mut socket, base_subprotocol, ticket, cancellation)
         .await?;
+    #[cfg(feature = "masque")]
+    transport.pin_auto_transport(ConnectionTransport::WebSocket);
     Ok(socket)
 }
 
@@ -3375,6 +3714,10 @@ mod barrier_detail_tests {
 /// cannot be read (task row M6-C124).
 #[cfg(test)]
 fn socket_nodelay(socket: &ClientWebSocket) -> Option<bool> {
+    #[cfg(feature = "masque")]
+    let ClientWebSocket::WebSocket(socket) = socket else {
+        return None;
+    };
     let tcp = match socket.get_ref() {
         MaybeTlsStream::Plain(stream) => stream,
         MaybeTlsStream::Rustls(stream) => stream.get_ref().0,
@@ -4095,6 +4438,7 @@ mod tests {
         });
         let lifecycle = ConnectionLifecycle::spawn(cancellation, join);
         let handle = ConnectionHandle {
+            transport: ConnectionTransport::WebSocket,
             readiness: readiness_rx,
             status: status_rx,
             lifecycle: lifecycle.clone(),
@@ -4142,6 +4486,7 @@ mod tests {
         });
         let lifecycle = ConnectionLifecycle::spawn(cancellation, join);
         let handle = ConnectionHandle {
+            transport: ConnectionTransport::WebSocket,
             readiness: readiness_rx,
             status: status_rx,
             lifecycle: lifecycle.clone(),

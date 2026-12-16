@@ -28,8 +28,8 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::Catalog;
 use tunnel_client::{
-    ClientError, ConnectConfig, ConnectOptions, ConnectionHandle, ConnectionStatus, Readiness,
-    TransportProfile,
+    ClientError, ConnectConfig, ConnectOptions, ConnectionHandle, ConnectionStatus,
+    ConnectionTransport, Readiness, TransportProfile,
 };
 use tunnel_core::RotationConfig;
 use tunnel_relay::{RelaySessionSnapshot, RelaySnapshot, RelayStreamSnapshot};
@@ -65,6 +65,7 @@ type ConsumerSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 #[derive(Clone, Debug)]
 struct RunPlan {
     name: &'static str,
+    transport: ConnectionTransport,
     rotation: RotationConfig,
     rotations: u64,
     deadline: Duration,
@@ -75,6 +76,7 @@ impl RunPlan {
     fn accelerated() -> Self {
         Self {
             name: "accelerated",
+            transport: ConnectionTransport::WebSocket,
             rotation: RotationConfig {
                 interval_seconds: 3,
                 handshake_timeout_seconds: 1,
@@ -89,6 +91,7 @@ impl RunPlan {
     fn default_intervals() -> Self {
         Self {
             name: "default",
+            transport: ConnectionTransport::WebSocket,
             rotation: RotationConfig::default(),
             rotations: 3,
             // Three complete 300-second intervals are a required acceptance
@@ -102,6 +105,7 @@ impl RunPlan {
     fn faults() -> Self {
         Self {
             name: "faults",
+            transport: ConnectionTransport::WebSocket,
             rotation: RotationConfig {
                 interval_seconds: 3,
                 handshake_timeout_seconds: 1,
@@ -146,6 +150,19 @@ pub async fn verify_faults() -> Result<()> {
     run(RunPlan::faults()).await
 }
 
+/// Reuse all seven M2 TCP fault injections and their exact evidence checks
+/// against MASQUE. The pass-through fixture identifies each carrier by its
+/// local TCP address, independently of HTTP framing.
+#[cfg(feature = "masque")]
+pub async fn verify_masque_faults() -> Result<()> {
+    run(RunPlan {
+        name: "masque-h2-faults",
+        transport: ConnectionTransport::MasqueH2,
+        ..RunPlan::faults()
+    })
+    .await
+}
+
 async fn run(plan: RunPlan) -> Result<()> {
     let options = HarnessOptions::from_env()?.rotation(plan.rotation.clone());
     let mut harness = timeout(STARTUP_TIMEOUT, Harness::start(options))
@@ -182,6 +199,7 @@ async fn run(plan: RunPlan) -> Result<()> {
 
 async fn run_scenario(harness: &mut RunningHarness, plan: RunPlan) -> Result<()> {
     let scenario_started = Instant::now();
+    harness.device_masque = plan.transport == ConnectionTransport::MasqueH2;
     let (consumer_addr, device_addr) = harness.start_production_relay().await?;
 
     // The relay address is ephemeral, so the proxy is attached after relay
@@ -221,6 +239,7 @@ async fn run_scenario(harness: &mut RunningHarness, plan: RunPlan) -> Result<()>
         &harness.pki.server_ca.certificate_pem,
     )?;
     profile.config.rotation = plan.rotation.clone();
+    profile.config.connection.transport = plan.transport;
     profile.config.validate().map_err(|error| {
         HarnessError::InvalidInput(format!("M2 device profile is invalid: {error}"))
     })?;
@@ -259,6 +278,12 @@ async fn run_scenario(harness: &mut RunningHarness, plan: RunPlan) -> Result<()>
         Ok(Ok(session)) => session,
     };
 
+    if handle.transport() != plan.transport {
+        let _ = handle.stop().await;
+        return Err(HarnessError::Process(
+            "M2 carrier did not match the test plan".into(),
+        ));
+    }
     let consumer_token = harness.oidc.issue_with(
         &harness.topology.consumers_a[0].name,
         OidcTokenOptions {
@@ -604,7 +629,7 @@ pub struct ContinuousTrafficEvidence {
     /// `committing`, i.e. while its old writer had to be frozen.
     pub records_during_freeze: u64,
     /// Of those, records written while the harness **held** the freeze open
-    /// (see [`write_record_inside_a_held_freeze`]): the relay reported the
+    /// (see `write_record_inside_a_held_freeze`): the relay reported the
     /// same frozen phase of the same rotation before the write and after it, with
     /// the record's bytes queued at the relay and not yet emitted. This is
     /// the deterministic half of `records_during_freeze`; the sampled half
@@ -1208,7 +1233,7 @@ fn annotate_revocation_handle_failure(
     ))
 }
 
-fn redacted_relay_snapshot(snapshot: &RelaySnapshot) -> String {
+pub(crate) fn redacted_relay_snapshot(snapshot: &RelaySnapshot) -> String {
     let sessions = snapshot
         .sessions
         .iter()
@@ -3229,8 +3254,9 @@ fn record_payload(index: u64) -> Vec<u8> {
     format!("m2-record-{index:04}-{}", Uuid::new_v4()).into_bytes()
 }
 
-struct ConsumerStream {
+pub(crate) struct ConsumerStream {
     socket: ConsumerSocket,
+    peer_chunks: bool,
     stream_id: Option<u64>,
     peer_close_received: bool,
 }
@@ -3244,7 +3270,7 @@ impl ConsumerStream {
         self.stream_id = Some(stream_id);
     }
 
-    async fn round_trip(&mut self, payload: &[u8], canary: &[u8]) -> Result<()> {
+    pub(crate) async fn round_trip(&mut self, payload: &[u8], canary: &[u8]) -> Result<()> {
         self.send_record(payload).await?;
         let response = self.receive_response().await?;
         self.validate_response(&response, canary, payload)
@@ -3278,10 +3304,42 @@ impl ConsumerStream {
         Ok(())
     }
 
+    // Private ConsumerChunk bodies are capped at 64 KiB. A maximum-size
+    // reply includes a length prefix and canary, so a remote ingress may
+    // deliver multiple messages. A local owner can send the whole frame in
+    // one message. Bound the complete record across either route.
+    #[cfg(feature = "masque")]
+    pub(crate) fn with_peer_chunks(mut self) -> Self {
+        self.peer_chunks = true;
+        self
+    }
+
     async fn receive_response(&mut self) -> Result<Vec<u8>> {
         let bytes = timeout(Duration::from_secs(30), async {
+            let mut response = Vec::new();
             loop {
                 match self.socket.next().await {
+                    Some(Ok(Message::Binary(bytes))) if self.peer_chunks => {
+                        const MAX: usize = MAX_RECORD_BYTES + MAX_CANARY_BYTES + 4;
+                        if bytes.is_empty() || response.len().saturating_add(bytes.len()) > MAX {
+                            break Err(HarnessError::Http(
+                                "invalid forwarded echo chunk size".into(),
+                            ));
+                        }
+                        response.extend_from_slice(&bytes);
+                        if let Some(prefix) = response.first_chunk::<4>() {
+                            let expected =
+                                4usize.saturating_add(u32::from_be_bytes(*prefix) as usize);
+                            if expected > MAX || response.len() > expected {
+                                break Err(HarnessError::Http(
+                                    "invalid forwarded echo record length".into(),
+                                ));
+                            }
+                            if response.len() == expected {
+                                break Ok(response);
+                            }
+                        }
+                    }
                     Some(Ok(Message::Binary(bytes))) => break Ok(bytes.to_vec()),
                     Some(Ok(Message::Ping(bytes))) => {
                         self.socket
@@ -3398,7 +3456,7 @@ impl ConsumerStream {
         Ok(())
     }
 
-    async fn close(&mut self) -> Result<()> {
+    pub(crate) async fn close(&mut self) -> Result<()> {
         if self.peer_close_received {
             return match timeout(Duration::from_secs(5), self.socket.flush()).await {
                 Err(_) => Err(HarnessError::Timeout(
@@ -3509,7 +3567,10 @@ fn encode_record(payload: &[u8]) -> Result<Vec<u8>> {
     Ok(frame)
 }
 
-async fn verify_record_framing(stream: &mut ConsumerStream, canary: &[u8]) -> Result<()> {
+pub(crate) async fn verify_record_framing(
+    stream: &mut ConsumerStream,
+    canary: &[u8],
+) -> Result<()> {
     // Empty records are valid and must still produce the canary-prefixed
     // response record.
     stream
@@ -3635,7 +3696,7 @@ async fn verify_slow_consumer(
     Ok(())
 }
 
-async fn open_consumer_stream(
+pub(crate) async fn open_consumer_stream(
     consumer_addr: std::net::SocketAddr,
     server_ca_der: &[u8],
     token: &str,
@@ -3687,6 +3748,7 @@ async fn open_consumer_stream(
             }
             Ok(ConsumerStream {
                 socket,
+                peer_chunks: false,
                 stream_id: None,
                 peer_close_received: false,
             })
@@ -3713,12 +3775,12 @@ fn consumer_tls(server_ca_der: &[u8]) -> Result<Arc<ClientConfig>> {
         .map_err(|error| HarnessError::Pki(format!("building consumer TLS: {error}")))
 }
 
-enum ConnectFailure {
+pub(crate) enum ConnectFailure {
     Status(u16),
     Harness(HarnessError),
 }
 
-fn connect_failure_to_harness(error: ConnectFailure) -> HarnessError {
+pub(crate) fn connect_failure_to_harness(error: ConnectFailure) -> HarnessError {
     match error {
         ConnectFailure::Status(status) => HarnessError::Http(format!(
             "authorized M2 consumer WebSocket was rejected with HTTP status {status}"

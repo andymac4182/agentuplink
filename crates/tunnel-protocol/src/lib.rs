@@ -5,6 +5,11 @@
 //! validation.  This crate provides the fixed binary frame codec, strict
 //! bounded JSON control messages, and pure per-stream sequence/credit state.
 
+/// Device control profile for mTLS WebSockets and MASQUE associations.
+pub const CONTROL_SUBPROTOCOL: &str = "agent-tunnel.control.v1";
+/// Device data profile for mTLS WebSockets and MASQUE associations.
+pub const DATA_SUBPROTOCOL: &str = "agent-tunnel.data.v1";
+
 pub mod control;
 pub mod control_journal;
 pub mod device_proof;

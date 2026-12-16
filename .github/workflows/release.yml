@@ -125,7 +125,8 @@ jobs:
           for binary in $(python3 -c 'import sys; sys.path.insert(0, "scripts"); from package_release import binaries_for; print(" ".join(binaries_for(sys.argv[1])))' "${{ matrix.target }}"); do
             packages+=(-p "$binary")
           done
-          cargo +1.95.0 build --release --locked --target "${{ matrix.target }}" "${packages[@]}" --bins
+          # The shipped CLI supports all carriers. Profiles still default to WebSocket.
+          cargo +1.95.0 build --release --locked --target "${{ matrix.target }}" "${packages[@]}" --features tunnel-client/masque --bins
       # There is deliberately no smoke test of `target/` here any more: the
       # `verify` job below runs every probe it ran, and more, against the
       # unpacked archive on a runner that never built it (M6-C13).

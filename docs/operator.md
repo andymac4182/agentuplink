@@ -309,6 +309,11 @@ relay's listener identities and the Redis credentials are files you supply.
 
 ### 2.1 Device credentials
 
+WebSocket is the default transport. A relay terminating device mTLS can
+also accept [MASQUE over UDP and TCP](device-transports.md) on its device
+port. Enable the relay before choosing `transport = "auto"` under
+`[connection]` in the client profile. Keep WebSocket for embedded relays.
+
 The device creates its private key locally and never sends it anywhere. Your
 issuer signs a certificate signing request (CSR), and the client imports the
 certificate only if it matches the pending key. Start from the example profile.
@@ -1340,10 +1345,12 @@ The consumer listener also resumes TLS 1.3 sessions (stateless tickets, no
 early data) unless `consumer_tls_client_ca` is set, so these reconnects are
 cheaper for clients that resume.
 
-**Open-file limit (M6-C155).** Every connection is a file descriptor. The two
-public listeners alone can hold `2 x (listener_max_connections +
-listener_refusal_margin)` at once (160 with the defaults); Redis, peer and
-metrics connections come on top. At startup the relay prints `tunnel-relay
+**Open-file limit (M6-C155).** The two public TCP listeners can hold
+`2 x (listener_max_connections + listener_refusal_margin)` sockets
+(160 with the defaults). Enabling MASQUE adds `1 + 4 x listener_max_connections`
+descriptors for one shared QUIC socket and a UDP pair per pending or active
+HTTP/2 and HTTP/3 association. That raises the default floor to 417. Allow
+extra capacity for Redis, private peers, metrics and open files. At startup the relay prints `tunnel-relay
 warning: open-file soft limit N is below the M descriptors ...` when the soft
 `RLIMIT_NOFILE` is lower. Raise it before raising `listener_max_connections`:
 `ulimit -n 4096` in the shell that starts the relay, or `LimitNOFILE=` in the

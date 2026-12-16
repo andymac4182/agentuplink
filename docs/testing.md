@@ -41,6 +41,33 @@ Configuration tests must preserve these defaults and reject invalid values:
 
 Every arm now builds its future through `boxed` in `src/main.rs`: the future is created in that helper's frame and `main` holds a pointer. After the change `main`'s frame is 19 KiB and `verify-m2-faults` needs between 2048 and 2304 KiB, so about 5.8 MiB of the default stack is free at its deepest point. **A new command arm must go through `boxed`.** `tests/main_stack_frame.rs` runs the built binary's `--help` with the main-thread stack limited to 1024 KiB (`ulimit -s`); the frame is allocated on the first poll whichever command is asked for, so an arm added without `boxed` that brings the frame back over that limit aborts the test (red against the previous `main`: SIGABRT). The stack a gate needs is measured the same way: `( ulimit -s <KiB> && tunnel-test-harness <gate> )`.
 
+## Direct device transport checks
+
+Use a disposable Redis instance with `TEST_REDIS_URL` set as below.
+Run the regular WebSocket checks as well as these [MASQUE](device-transports.md)
+checks after changing device networking or authorization.
+
+```sh
+cargo clippy --locked -p tunnel-client -p tunnel-test-harness --features masque --all-targets -- -D warnings
+cargo test --locked -p tunnel-masque
+cargo test --locked -p tunnel-client --features masque --lib
+cargo run --locked -p tunnel-test-harness --features masque -- verify-masque
+cargo run --locked -p tunnel-test-harness --features masque -- verify-masque-split
+cargo run --locked -p tunnel-test-harness --features masque -- verify-masque-faults
+python3 -P scripts/m0-payload-scan.py --gate verify-masque --gate verify-masque-split --gate verify-masque-faults
+cargo run --locked -p tunnel-test-harness --features masque -- verify-masque-default
+```
+
+The first gate checks all three transports, a silent UDP path, a
+WebSocket-only endpoint, maximum-sized messages, idle heartbeats and
+bounded rotation. The second spreads the control, data and candidate
+connections across three relays using HTTP/2 on the device side and
+private HTTP/3 between relays. Two tenants share a device UUID. Each
+must receive only its own responses. The fault gate runs seven injections
+through HTTP/2 over TCP. The last gate requires three real five-minute
+rotations on each of the two MASQUE carriers while checking echo responses
+and socket counts. Run the WebSocket M2 suite separately.
+
 ## Repeatable M7 harness commands
 
 Build the workspace binaries with `cargo build --workspace --locked` before
@@ -1195,6 +1222,36 @@ Repeat the authorization matrix for descriptor retrieval, WebSocket upgrade, 9P 
 
 Node is the initial adapter runtime; verify its supported credential transport, TLS validation, cleanup, deadlines, and cancellation. Browser support gets separate Origin, CORS, credential-transport, and buffering tests before it is advertised. Credentials cannot appear in URL queries, exception messages, or snapshots. If short-lived attachment tickets are introduced, test expiry, intended audience, single-use/binding rules, and concurrent redemption independently of the long-lived device data-ticket tests.
 
+### Private filesystem admission
+
+Run `sh scripts/m4-harness-verify.sh` against a disposable Redis primary
+with Node 24 and the pinned client dependencies installed. For the admission
+race alone, run this command with the same test environment.
+
+```sh
+cargo run --locked -p tunnel-test-harness -- verify-m4-fs-peer-admission
+```
+
+The [fixture](../crates/tunnel-test-harness/src/production_cluster/fs_peer_admission.rs)
+holds the private request and the public upgrade at separate points. It
+checks that each refusal happens before `101` with zero new application
+dispatches. Each case has a fresh read to prove capacity returns.
+
+| Condition | Required observation |
+| --- | --- |
+| Two tenants fill the shared ingress | A new session receives `429`. The independent tenant can read before and after the other device changes owner. |
+| The owner changes before upgrade | The pending upgrade receives `503 BACKEND_UNAVAILABLE`. A new session reads from the successor. |
+| The grant revision changes before upgrade | The stale upgrade receives `409 CAPABILITIES_CHANGED`. A fresh descriptor and session work. |
+| A reader requests the other tenant's export | The reader gets no session and no file bytes. |
+| The connector disconnects during an active read session | The WebSocket closes with `1012` and the fixture joins its remaining tasks. |
+
+The [data flow](crate-data-flow.md#9p-forwarding) describes the transport.
+In the split socket tests, `relay-a` owns the device and receives its control
+socket. `relay-b` receives its data socket. `relay-c` receives the consumer
+WebSocket. The two private streams terminate at `relay-a`. The write path
+also withholds a reply after the device writes the file. The client must
+report the outstanding mutation as unknown and refrain from retrying it.
+
 ### Implementation gate 4: the endpoint, the upgrade and the read path
 
 The gate is `verify-m4-fs-real-path`, registered in
@@ -1208,10 +1265,11 @@ requires every one of those rules to notice a field weakened on its own.
 
 **Case (s), a live session across its grant deadline (M4-22).** After the read,
 listing, flush, fid-reuse and mutation cases, the same attached session is held
-idle for 12 s, more than two whole grant windows, while the owner's snapshot is
-polled. Three rules require the owner's own monotonic clock to pass the stream's
-initial admission deadline, at least one later admission deadline to be
-confirmed during the hold, and a `Tgetattr` afterwards to be answered. With the
+idle for 70 seconds. The owner's monotonic clock must pass the original
+grant deadline and the owner must confirm a later one. Every relay must
+observe newer signed membership during the idle interval. The same handle
+must answer a `Tgetattr` afterwards. A separate short-lived token must close
+its idle session with `1008`. With the
 connector's refresh guards reverted to omit the filesystem operation, the gate
 fails with the session closed 1008 where a reply was expected.
 
@@ -1233,7 +1291,7 @@ be admitted; a checksummed read of a file large enough to span many messages; a
 `read`-without-`list` cases; a flushed request whose late reply is dropped
 without closing the session; a fid number re-bound while a descriptor for its
 previous binding is held; every mutating opcode refused with the export
-unchanged; and a non-owner relay refusing the upgrade.
+unchanged. The test also requires a successful non-owner upgrade and a separate owner-local read.
 
 **A cached descriptor never authorizes access.** A stale header value proves
 only that the relay compares numbers, so the gate also moves a grant for real.
@@ -1287,12 +1345,10 @@ because one validator test reddens for every rule it checks. Those cases are
 attributed at suite level only -- their red is the suite's own validator
 noticing *a* defeated rule, not evidence that it noticed *this* one.
 
-**What this gate does not prove, and must not be read as proving.** A filesystem
-session across the relay-to-relay peer hop, because gate 4 admits one only at
-the owning relay. Anything across a scheduled data-socket rotation, a consumer
-loss or a control-epoch change. Any write, and therefore any partial or unknown
-mutation outcome. Any adapter, any TypeScript client, and any second
-implementation reading gate 3's golden fixtures.
+**Scope.** Gate 4 covers discovery, authorization and 9P reads, including
+the private hop. Later gates cover writes, scheduled rotation, consumer
+loss, epoch changes and the TypeScript client. The [admission race](#private-filesystem-admission)
+checks the final authorization and owner decisions before the upgrade.
 
 ### Implementation gate 5: write grants and partial failure
 
@@ -1864,18 +1920,13 @@ the rule list is a fixed-length array and removing an entry stops the crate
 compiling, which that script refuses to call a red test — and requires the
 mutation table in the same file to go red. **14 of 14** deletions do.
 
-**What this gate does not prove.** The seventh component, the AI SDK live
-directory tools, still does not exist. Three of the four adapters have still
-never spoken to a relay, and the one that has reached its framework as stand-in
-error classes with the same constructor shapes the offline suites use — so
-"registered with the real thing that consumes it" (task row M4-14) and "driven
-against real relay and device sockets" (this row) are two facts proven
-separately rather than one fact proven once. No grant has been revoked under a
-live *client* session, a consumer still reaches only the owning relay, and the
-shared dataset across all four views, two adapters borrowing one client, clocks
-and budgets are exactly as gate 6 left them. A filesystem session **has** now
-been held across a scheduled data-socket rotation, but by the harness's own 9P
-client and not by the shared TypeScript client: that is gate 7 below.
+**Scope.** The shared client gate also uses a non-owner ingress,
+checks a new session after owner handoff and measures unknown writes
+against the device ledger. The [installed framework gate](m4-adapters-rotation.md)
+checks separate non-owner reads through Files SDK, Mastra, AI SDK and
+just-bash, followed by owner-local rotation and revocation. Those checks
+cover separate adapter sessions. They make no claim about sharing fids
+across frameworks.
 
 ### Implementation gate 7: a live 9P session across a real rotation (`verify-m4-fs-rotation`)
 
@@ -1947,14 +1998,10 @@ revoked filesystem session without the contractual `1008`, so
 `verify-m4-fs-real-path` is red 3 of 3. The two must land together. Nothing in
 this gate's own evidence touches revocation.
 
-**What this gate does not prove.** Only **rotation**, of M4-06's five transport
-events. Consumer loss is now gate 8 below and epoch change gate 9; device
-process restart is still uncovered on the filesystem path, and revocation is
-covered by gate 4 and not here. The session runs against the **owning** relay, because
-gate 4 admits a filesystem session only there, so the rotation crossed the
-device data socket and not the relay-to-relay peer hop. Nothing here is driven
-by the shared TypeScript client. Nothing here covers a **write** spanning a
-rotation, and nothing here exercises `Tflush` across one.
+**Scope.** This gate follows a live read across a scheduled data-socket
+rotation with [three separate relays](#private-filesystem-admission).
+Gate 12 covers a write and flush across rotation. The installed framework
+gate covers the TypeScript adapters.
 
 ### Implementation gate 8: a 9P session lost mid-exchange (`verify-m4-fs-consumer-loss`)
 
@@ -2019,15 +2066,10 @@ pre-attach probe closed with **1002**, **786,432 of 786,432** bytes over **13**
 *derived* from `FsErrorCode::Einval`, never these figures; three runs at this
 tip agreed on them, but nothing depends on that.
 
-**What this gate does not prove.** Only **consumer loss**, of the three events
-M4-06 still named as uncovered. Epoch change is now gate 9 below; **device
-process restart** remains uncovered on the filesystem path. The loss is of the consumer's own
-WebSocket, so nothing here faults the device carrier or the control socket, and
-the "data-only recovery" clause of the same-owner contract — a replacement of a
-*failed* data socket — is still untested. The session runs against the
-**owning** relay, because gate 4 admits a filesystem session only there.
-Nothing here is driven by the shared TypeScript client, and the outstanding
-operation is a **read**: no write and no `Tflush` has been lost mid-exchange.
+**Scope.** This gate closes the consumer's own WebSocket while a read
+is outstanding on an owner-local session. Gate 9 changes the control epoch.
+Gate 10 restarts the device process. Gate 11 replaces a failed data socket
+with separate consumer and data ingress relays.
 
 ### Implementation gate 9: a 9P session across a control-epoch change (`verify-m4-fs-epoch-change`)
 
@@ -2146,15 +2188,9 @@ is **28 of 28** red at this tip, with **one** further case reported as
 record toward the device", shared by name with gate 8 and subsumed by the
 composite in-flight rule beside it for the same reason.
 
-**What this gate does not prove.** Only **control-epoch change**, of the two
-events M4-06 still named as uncovered. **Device process restart remains
-uncovered**: it needs the append-only journal pattern from M5 chunk 4, because
-an in-memory ledger dies with the process and makes "the count did not
-increase" true of nothing. The operation held across the change is a **read**:
-no write and no `Tflush` has been held across an epoch change. The session runs
-against the **owning** relay, because gate 4 admits a filesystem session only
-there, so nothing here crosses the relay-to-relay peer hop. Nothing here is
-driven by the shared TypeScript client. The `CarrierEvent::Fin` / `CarrierEvent::Closed`
+**Scope.** This gate holds a read across a control-epoch change on an
+owner-local session. Gate 10 checks process restart using a durable
+journal. The `CarrierEvent::Fin` / `CarrierEvent::Closed`
 sibling of the path M4-28 fixed is **not** changed, and is now **measured as
 not taken**: across **24** instrumented runs of this gate the consumer pump
 left through `closed.cancelled()` every time and through that arm never, so

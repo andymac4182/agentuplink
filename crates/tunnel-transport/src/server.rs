@@ -373,6 +373,22 @@ pub struct AcceptedSocketOptions {
     pub stop_accepting: Option<CancellationToken>,
 }
 
+/// An opt-in callback for an authenticated device connection that negotiated
+/// HTTP/2 over the TCP listener.
+///
+/// The callback receives the already-established TLS stream and the identity
+/// parsed from its verified device certificate.  The listener invokes it only
+/// for ALPN `h2` with a `CertificateRole::Device` identity; all other
+/// connections continue through the ordinary HTTP/1.1/HTTP/2 router path.
+pub type AuthenticatedH2 = std::sync::Arc<
+    dyn Fn(
+            tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+            crate::TlsIdentity,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Resolves when `token` is cancelled; never, without one.
 async fn stop_accepting_requested(token: Option<&CancellationToken>) {
     match token {
@@ -501,6 +517,35 @@ pub async fn serve_with_socket_options(
     .await
 }
 
+/// Serve an Axum router while optionally handing authenticated device HTTP/2
+/// connections to a callback.
+///
+/// The callback is selected only after a successful TLS handshake negotiated
+/// ALPN `h2` and produced a verified device identity.  An opted-in `h2`
+/// connection without that identity is closed without reaching the router or
+/// callback.  Capacity refusals remain on the existing bounded 503 path.
+/// Connections that negotiate HTTP/1.1, listeners without a callback, and all
+/// consumer connections retain [`serve_with_socket_options`] behaviour.
+pub async fn serve_with_authenticated_h2(
+    listener: TcpListener,
+    router: Router,
+    config: Arc<rustls::ServerConfig>,
+    cancel: CancellationToken,
+    socket_options: AcceptedSocketOptions,
+    h2: Option<AuthenticatedH2>,
+) -> Result<(), TransportError> {
+    serve_with_listener_options_and_h2(
+        listener,
+        router,
+        config,
+        cancel,
+        socket_options,
+        ListenerTimeouts::default(),
+        h2,
+    )
+    .await
+}
+
 /// Serve an Axum router with explicit accepted-socket options and explicit
 /// bounded listener deadlines.
 ///
@@ -516,6 +561,27 @@ pub async fn serve_with_listener_options(
     cancel: CancellationToken,
     socket_options: AcceptedSocketOptions,
     timeouts: ListenerTimeouts,
+) -> Result<(), TransportError> {
+    serve_with_listener_options_and_h2(
+        listener,
+        router,
+        config,
+        cancel,
+        socket_options,
+        timeouts,
+        None,
+    )
+    .await
+}
+
+async fn serve_with_listener_options_and_h2(
+    listener: TcpListener,
+    router: Router,
+    config: Arc<rustls::ServerConfig>,
+    cancel: CancellationToken,
+    socket_options: AcceptedSocketOptions,
+    timeouts: ListenerTimeouts,
+    h2: Option<AuthenticatedH2>,
 ) -> Result<(), TransportError> {
     validate_socket_options(&socket_options)?;
     timeouts.validate()?;
@@ -628,6 +694,7 @@ pub async fn serve_with_listener_options(
         match slot {
             Slot::Serve(permit) => {
                 let router = router.clone();
+                let h2 = h2.clone();
                 let turnover = turnover.map(|policy| {
                     crate::fairness::ConnectionTurnover::new(policy, pressure.clone())
                 });
@@ -636,7 +703,7 @@ pub async fn serve_with_listener_options(
                     if let Err(error) = serve_connection(
                         stream,
                         acceptor,
-                        router,
+                        AuthenticatedRoutes { router, h2 },
                         connection_cancel,
                         timeouts,
                         listener_name,
@@ -658,6 +725,7 @@ pub async fn serve_with_listener_options(
                 let router = router.clone();
                 let pressure = pressure.clone();
                 let diagnostics = socket_options.diagnostics.clone();
+                let h2 = h2.clone();
                 tasks.spawn(async move {
                     if let Some((policy, permits)) = handoff {
                         let permit = tokio::select! {
@@ -675,7 +743,7 @@ pub async fn serve_with_listener_options(
                             if let Err(error) = serve_connection(
                                 stream,
                                 acceptor,
-                                router,
+                                AuthenticatedRoutes {router,h2},
                                 connection_cancel,
                                 timeouts,
                                 listener_name,
@@ -1051,15 +1119,21 @@ where
     }
 }
 
+struct AuthenticatedRoutes {
+    router: Router,
+    h2: Option<AuthenticatedH2>,
+}
+
 async fn serve_connection(
     stream: TcpStream,
     acceptor: TlsAcceptor,
-    router: Router,
+    routes: AuthenticatedRoutes,
     cancel: CancellationToken,
     timeouts: ListenerTimeouts,
     listener: &'static str,
     turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
 ) -> Result<(), TransportError> {
+    let AuthenticatedRoutes { router, h2 } = routes;
     let handshake = timeout(timeouts.handshake_timeout, acceptor.accept(stream));
     let tls_stream = match tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
@@ -1085,6 +1159,27 @@ async fn serve_connection(
     };
 
     let identity = verified_identity(&tls_stream)?;
+    if tls_stream
+        .get_ref()
+        .1
+        .alpn_protocol()
+        .is_some_and(|protocol| protocol == &b"h2"[..])
+        && let Some(handler) = h2
+    {
+        let Some(identity) = identity.filter(|identity| identity.role().is_device()) else {
+            tracing::debug!(
+                "closing opted-in HTTP/2 device connection without a verified device identity"
+            );
+            return Ok(());
+        };
+        let callback = async move { handler(tls_stream, identity).await };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
+            _ = callback => {}
+        }
+        return Ok(());
+    }
     serve_authenticated_io(
         tls_stream,
         router,

@@ -180,6 +180,11 @@ jobs:
       - name: Check independent Rust consumers
         if: runner.os == 'Linux'
         run: python3 -P scripts/check-crate-boundaries.py --compile
+      - name: Check the opt-in MASQUE client and harness
+        if: runner.os == 'Linux'
+        run: |
+          cargo +1.95.0 clippy --locked -p tunnel-client -p tunnel-test-harness --features masque --all-targets -- -D warnings
+          cargo +1.95.0 test --locked -p tunnel-client --features masque --lib
       - name: Test opt-in computer-use device with synthetic fixtures
         if: runner.os == 'Linux'
         run: cargo +1.95.0 test --locked -p tunnel-client --features cua --lib cua
@@ -436,6 +441,44 @@ jobs:
       - name: Verify three rotations at the actual 300-second interval
         run: sh scripts/m2-harness-verify.sh default
 
+  masque-acceptance:
+    name: Device MASQUE over UDP and TCP (Redis)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      redis:
+        image: redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 20
+          --memory 256m
+    env:
+      RUST_LOG: info
+      TEST_REDIS_URL: redis://127.0.0.1:6379/
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.95.0
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Build the device transport harness
+        run: cargo +1.95.0 build --locked -p tunnel-test-harness --features masque
+      - name: Check mixed devices, idle heartbeats and fallback
+        run: target/debug/tunnel-test-harness verify-masque
+      - name: Check device routing across separate relay ingresses
+        run: target/debug/tunnel-test-harness verify-masque-split
+      - name: Verify replay, cancellation and revocation over HTTP/2
+        run: target/debug/tunnel-test-harness verify-masque-faults
+      - name: Check diagnostics with planted witnesses
+        run: python3 scripts/m0-payload-scan.py --gate verify-masque --gate verify-masque-split --gate verify-masque-faults
+      - name: Verify three five-minute rotations on both MASQUE transports
+        run: target/debug/tunnel-test-harness verify-masque-default
+
   m7-acceptance:
     name: M7 integration and Redis acceptance (Linux)
     runs-on: ubuntu-latest
@@ -635,7 +678,7 @@ jobs:
   # and for fixed credential shapes.  It fails on any hit, on a gate whose
   # domain is empty (no sentinel of a declared kind, fewer managed streams or
   # snapshots than the gate writes, no DEBUG relay event, no text payload),
-  # and on any of its 21 planted controls -- one per gate -- that does not go
+  # and on any planted control -- one per gate -- that does not go
   # red with its declared witness.  It runs as its own job, beside the milestone jobs rather than
   # inside them, so it adds no time to their critical path and M8's gates run
   # in hosted CI at all.
@@ -678,7 +721,7 @@ jobs:
         run: python3 scripts/m0-payload-scan.py --unit
       - name: Build runnable workspace binaries
         run: cargo +1.95.0 build --workspace --bins --locked
-      - name: Scan the M1, M2, M3, M4 and M8 gates, with 21 planted witnesses, one per gate
+      - name: Scan M1, M2, M3, M4 and M8 with one planted witness per gate
         run: python3 scripts/m0-payload-scan.py
 
   # E1-15: the two napi-rs addons (`relay-napi`, `client-napi`) built as the

@@ -30,6 +30,8 @@ pub mod cluster_transport;
 pub mod http_relay_hold;
 #[cfg(unix)]
 pub mod m2_acceptance;
+#[cfg(all(unix, feature = "masque"))]
+pub mod masque;
 #[cfg(unix)]
 pub mod mcp_demo_client;
 /// The client addon's npm package, assembled for a test (E1-09).

@@ -3370,6 +3370,7 @@ dependencies = [
  "tunnel-http-bridge",
  "tunnel-http-forward",
  "tunnel-identity",
+ "tunnel-masque",
  "tunnel-mcp-export",
  "tunnel-protocol",
  "tunnel-transport",
@@ -3515,6 +3516,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunnel-masque"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "h2",
+ "h3",
+ "h3-quinn",
+ "http",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tunnel-identity",
+ "tunnel-protocol",
+]
+
+[[package]]
 name = "tunnel-mcp"
 version = "0.1.0"
 dependencies = [
@@ -3625,6 +3647,7 @@ dependencies = [
  "tunnel-fs-ninep",
  "tunnel-http-bridge",
  "tunnel-http-forward",
+ "tunnel-masque",
  "tunnel-mcp",
  "tunnel-protocol",
  "tunnel-transport",

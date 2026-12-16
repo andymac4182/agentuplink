@@ -12,7 +12,7 @@ The cluster separates durable catalog data from incarnation-scoped leases.
 
 ## Product boundary
 
-An agent runs wherever its owner chooses, including the cloud. Each enrolled computer initiates outbound WSS connections to a relay. Consumers address an explicit device and service; no inbound port forwarding is required on the computer. The relay is a capability gateway, not the agent's memory, scheduler, model runtime, or conversation store.
+An agent runs wherever its owner chooses, including the cloud. Each enrolled computer connects outbound to a relay using [WebSocket or MASQUE](device-transports.md). Consumers address an explicit device and service; no inbound port forwarding is required on the computer. The relay is a capability gateway, not the agent's memory, scheduler, model runtime, or conversation store.
 
 The inspiration is a cloud agent with access to several enrolled machines ([source post](https://x.com/gakonst/status/2097279023764140358)). VM provisioning, mobile apps, desktop video streaming, and a durable agent harness are separate future integrations. The tunnel can serve host or VM devices without implementing a hypervisor.
 
@@ -23,8 +23,8 @@ flowchart LR
     B[Files SDK, Mastra, AI SDK, just-bash] -->|9P2000.L over WSS| R
     R --- K[(Single authoritative Redis: trust, durable catalog and leases)]
     O --- K
-    D1[User 1 desktop CLI] -->|Outbound control WSS with mTLS| O
-    D1 -->|Data WSS with mTLS, drain and rotate| O
+    D1[User 1 desktop CLI] -->|Outbound control with mTLS| O
+    D1 -->|Data with mTLS, drain and rotate| O
     D2[User 1 workstation daemon] -->|Own control and data pair| R
     D3[User 2 device daemon] -->|Own control and data pair| R
     D1 --> M[Allowlisted local MCP service]
@@ -78,8 +78,8 @@ Durable catalog and live presence are different records. An offline device remai
 
 1. An authenticated user starts enrollment for their tenant. The relay issues a single-use, short-lived enrollment code scoped to that user and device creation operation.
 2. The CLI creates its private key locally and obtains a role-constrained device certificate from the trusted enrollment authority. The first implementation supports operator-provisioned certificates; interactive code/CSR enrollment follows under the same trust rules. Private keys go to protected local storage and are never uploaded to Redis. The device cannot declare its own trusted tenant ID.
-3. The CLI establishes the control WSS connection with mTLS. The relay validates its chain, role, identity, active key, expiry and revocation before HTTP/stream admission. It assigns an ownership epoch and a one-use data attachment ticket bound to device certificate identity/SPKI, tenant, owner, control epoch, generation and audience.
-4. The data WSS connection independently performs mTLS using that device identity, then verifies and atomically consumes its attachment ticket. The ticket cannot replace certificate authentication. Peer relays use separate role-constrained mTLS identities over HTTP/3; device credentials cannot act as peers.
+3. The CLI establishes the control connection with mTLS. The relay validates its chain, role, identity, active key, expiry and revocation before HTTP/stream admission. It assigns an ownership epoch and a one-use data attachment ticket bound to device certificate identity/SPKI, tenant, owner, control epoch, generation and audience.
+4. The data connection independently performs mTLS using that device identity, then verifies and atomically consumes its attachment ticket. The ticket cannot replace certificate authentication. Peer relays use separate role-constrained mTLS identities over HTTP/3; device credentials cannot act as peers.
 5. Consumers authenticate independently. The relay authorizes each API request and stream admission; the daemon checks every local operation against the bound grant and local policy. For opaque 9P streams, per-operation enforcement is in the Rust filesystem server. Effective access is the intersection of consumer grants and local exports.
 6. Revoking a device, consumer, membership, or grant closes affected streams and prevents subsequent dispatch, including buffered/replayed work. A locally visible stop command can disable all exports immediately.
 
@@ -137,7 +137,7 @@ Emit structured audit events with principal, tenant, device, service, operation 
 
 The private alpha requires multiple Linux relay nodes and one authoritative Redis deployment. Redis holds the durable tenant/device/grant catalog and the signed peer-key directory in separate durable namespaces, while presence, owner leases and one-use tickets live in separate incarnation-scoped ephemeral namespaces. Durable catalog records do not use lease TTLs and remain valid when a deployment incarnation changes; ephemeral records never substitute for catalog authorization. A one-node echo fixture is an implementation step using these same boundaries. Catalog mutations affecting authorization commit before acknowledgment; authorization snapshots expire within five seconds and failed refresh stops new admission. If the authoritative Redis endpoint is unavailable or its role or restore state is ambiguous, services fail closed and remain unready. Redis AOF/fsync and backups are durability choices, not consensus or permission to promote another writer. See [cluster.md](cluster.md) for the authoritative trust and revocation bounds.
 
-Public consumer traffic reaches Axum over HTTPS. Device control and data WebSockets perform mTLS at the Rust device listener; a load balancer must use TCP pass-through for this profile. Where TLS must end before the relay — a relay embedded in a host web server behind a TLS-terminating load balancer — the device proves the same key in protocol instead ([protocol.md](protocol.md#key-proof-in-protocol)), every instance runs in cluster mode, and the relay opens no public listener ([embedding.md](embedding.md)). Private relay-to-relay HTTP/3 runs on QUIC/UDP with separate peer mTLS. Verified ingress identity and bounded bytes are forwarded directly to the device's owner; arbitrary worker placement cannot be solved by a shared database alone.
+Public consumer traffic reaches Axum over HTTPS. The Rust device listener authenticates each control and data connection with mTLS. A load balancer must pass TCP through for WebSocket and HTTP/2. Pass UDP through to the same device port for MASQUE over HTTP/3. Where TLS must end before the relay — a relay embedded in a host web server behind a TLS-terminating load balancer — the device proves the same key in protocol instead ([protocol.md](protocol.md#key-proof-in-protocol)), every instance runs in cluster mode, and the relay opens no public listener ([embedding.md](embedding.md)). Private relay-to-relay HTTP/3 runs on QUIC/UDP with separate peer mTLS. Verified ingress identity and bounded bytes are forwarded directly to the device's owner; arbitrary worker placement cannot be solved by a shared database alone.
 
 The single authoritative Redis deployment stores the durable catalog, signed approved-public-key records, presence, owner leases and one-use tickets in separate namespaces; it never stores private keys or payloads. Deployment issuers, operator-installed roots and signed membership checkpoints establish trust independently of Redis: a signed peer key or a Redis key's presence can never bootstrap root trust. The initial coordination profile has one Redis primary with no automatic promotion; restart, restore, rollback or ambiguous primary identity requires quiescence and an externally approved new deployment incarnation. If that recovery proof is missing, relays remain unready and reject new admission. Owner failure creates fresh sessions and reports interruptions/unknown effects; durable catalog data does not recover lost stream buffers or agent memory.
 

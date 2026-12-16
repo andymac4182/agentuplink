@@ -3,15 +3,15 @@
 //! Implementation gate 4 must rotate a stream while its owner→device record
 //! stream stops at a named position: inside a BODY record's eight-byte
 //! header, inside a BODY payload, or after END but before the outer FIN.
-//! An armed [`HttpRelayHold`] makes the owner's peer relay stop its next
+//! An armed [`HttpRelayHold`](crate::http_relay_hold::HttpRelayHold) makes the owner's peer relay stop its next
 //! actor write at that position until the fixture releases it; the rotation,
 //! sequencing, carriers and device are unchanged and real.
 //!
 //! This implementation lives only in the harness (gate 5).  `tunnel-relay`
-//! defines the [`HttpRelayInterposer`] hook and ships no implementation, so
+//! defines the [`HttpRelayInterposer`](tunnel_relay::HttpRelayInterposer) hook and ships no implementation, so
 //! no relay artifact can honour a hold; the harness attaches this one through
 //! `HttpForwardExports::with_fixture_interposer`.  An unarmed hold is a
-//! pass-through, and a hold releases itself after [`HOLD_CEILING`] so a
+//! pass-through, and a hold releases itself after [`HOLD_CEILING`](crate::http_relay_hold::HOLD_CEILING) so a
 //! fixture that forgets to release cannot wedge a stream forever.
 
 use std::future::Future;

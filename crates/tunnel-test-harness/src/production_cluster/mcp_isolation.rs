@@ -347,12 +347,12 @@ pub struct RevocationEvidence {
     /// The revoked principal's call was answered before revocation.
     pub baseline_status: u16,
     /// Whether the admitted exchange was withdrawn by the revocation itself,
-    /// inside [`REVOCATION_BOUND`], rather than only ending when the gate
+    /// inside `REVOCATION_BOUND`, rather than only ending when the gate
     /// released the fixture afterwards.
     pub in_flight_withdrawn: bool,
     /// How long after the revocation the admitted exchange ended.  The
     /// `rotation-span` case holds an identical call, unrevoked, for longer
-    /// than [`REVOCATION_BOUND`] and it completes with a result, so a
+    /// than `REVOCATION_BOUND` and it completes with a result, so a
     /// withdrawal inside the bound is the revocation's doing and not a
     /// deadline every held call would hit.
     pub withdrawn_within_ms: u128,

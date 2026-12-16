@@ -25,6 +25,9 @@ tunnel-mcp-export = { path = "../tunnel-mcp-export" }
 tunnel-cua = { path = "../tunnel-cua", optional = true }
 tunnel-cua-export = { path = "../tunnel-cua-export", optional = true }
 tunnel-cua-device = { path = "../tunnel-cua-device", optional = true }
+# MASQUE is an opt-in UDP transport.  Keep the path dependency optional so
+# the default WebSocket build has exactly the existing dependency surface.
+tunnel-masque = { path = "../tunnel-masque", optional = true }
 bytes = "1"
 http = "1"
 http-body-util = "0.1"
@@ -84,6 +87,9 @@ rustix = { version = "1.1", default-features = false, features = ["net", "std"] 
 default = []
 # M5 Lane B (see the optional dependencies above). Non-default on purpose.
 cua = ["dep:tunnel-cua", "dep:tunnel-cua-export", "dep:tunnel-cua-device"]
+# Non-default on purpose: WebSockets remain the serialized/configuration
+# default, and a profile naming MASQUE is rejected unless this feature is on.
+masque = ["dep:tunnel-masque"]
 # M6-06: rotation holds for the shutdown-phase gate only
 # (`src/rotation_hooks.rs`); never enabled in a shipped build.
 test-hooks = []

@@ -11,7 +11,7 @@ The current M1 Redis layout keeps owner fields and their expiry in durable devic
 
 ## Decisions and deployment boundary
 
-- The public web server is Axum. The Rust client CLI opens mutually authenticated TLS WebSockets to the device listener.
+- The public web server is Axum. The direct device listener uses mTLS. It accepts WebSockets by default. [MASQUE](device-transports.md) adds HTTP/3 on UDP and HTTP/2 on TCP at the same device port. Each carrier passes the same authenticated messages to the session owner.
 - Each relay additionally exposes a private HTTP/3 listener over QUIC with mutual TLS. HTTP/3 support is a separate transport adapter; do not assume Axum's ordinary server listener supplies it.
 - The single authoritative Redis deployment is the only shared storage authority. Its durable catalog namespace stores tenants, memberships, identities, grants, device certificate registrations and revocation versions; separate ephemeral namespaces store signed-directory cache state, presence, owner leases and one-use tickets. Redis never carries private keys, file contents, screenshots, MCP/ACP bodies, or tunnel replay buffers.
 - Relay serving configuration must use an authenticated `rediss://` Redis URL. The low-level catalog API remains transport-agnostic only so the disposable local test harness can use loopback plaintext Redis; `redis://` is rejected at the `tunnel-relay serve` configuration boundary and is not a production profile.
@@ -24,9 +24,9 @@ The current M1 Redis layout keeps owner fields and their expiry in durable devic
 ```mermaid
 flowchart LR
     C[Consumer: echo / MCP / ACP / computer API] -->|HTTPS or WSS| A[Axum ingress A]
-    D[Device CLI] -->|mTLS control WSS| B[Axum relay B: owner]
+    D[Device CLI] -->|mTLS control| B[Axum relay B: owner]
     F[Filesystem consumer] -->|9P over WSS| A
-    D -->|mTLS data WSS| E[Axum ingress C]
+    D -->|mTLS data| E[Axum ingress C]
     A <-->|Private mTLS HTTP/3| B
     E <-->|Private mTLS HTTP/3: forwarded data socket| B
     A --- R[(Single authoritative Redis: signed trust, durable catalog and ephemeral leases)]
@@ -39,7 +39,7 @@ private stream to B before answering the upgrade. C independently carries
 the device's data socket to B. Both paths terminate at the exact owner
 named by the lease. See the [crate and data-flow diagram](crate-data-flow.md).
 
-The device still has two steady-state WebSockets and at most one replacement data socket during bounded rotation. HTTP/3 peer connections are shared infrastructure between servers. They do not add device sockets. Two peer segments can exist in an end-to-end operation, one between each ingress and the owner. Each segment routes directly to the owner. Recursive forwarding is forbidden.
+The device still has two steady-state sockets and at most one replacement data socket during bounded rotation. HTTP/3 peer connections are shared infrastructure between servers. They do not add device sockets. Two peer segments can exist in an end-to-end operation, one between each ingress and the owner. Each segment routes directly to the owner. Recursive forwarding is forbidden.
 
 ## Identity types and ownership
 
@@ -208,7 +208,7 @@ Root or membership-signer rotation requires an operator-installed overlapping tr
 
 ## Device CLI mTLS is a separate contract
 
-Both control and data WSS handshakes require the CLI's device client certificate. Server certificate verification also remains mandatory. Consumer SDK requests use consumer credentials and grants; they do not need the device's private key. The private relay HTTP/3 certificate cannot authenticate as a device or an SDK consumer.
+Both direct control and data handshakes require the CLI's device client certificate. Server certificate verification also remains mandatory. Consumer SDK requests use consumer credentials and grants; they do not need the device's private key. The private relay HTTP/3 certificate cannot authenticate as a device or an SDK consumer.
 
 The first networking implementation can import operator-issued device credentials from an existing PKI and register their public identity in the catalog. It must still verify both WSS handshakes and revocation. The interactive enrollment flow below is planned product behavior; do not create a new custom CA implementation merely to complete the echo fixture.
 
@@ -274,7 +274,7 @@ HTTP/3 requests use reliable QUIC streams. Request and response bodies carry bou
 | Private route | Purpose |
 | --- | --- |
 | `GET /internal/v1/health` | [Authenticated reachability probe](../crates/tunnel-relay/src/peer_runtime.rs#L1746). Success currently has an empty body. |
-| `POST /internal/v1/device/control` | Forward an authenticated control WebSocket to its selected owner. |
+| `POST /internal/v1/device/control` | Forward an authenticated control socket to its selected owner. |
 | `POST /internal/v1/device/data` | Forward one ticket-bound active or candidate data WebSocket. |
 | `POST /internal/v1/streams` | Forward echo, HTTP services and [9P sessions](crate-data-flow.md#9p-forwarding) to the owner. |
 | `POST /internal/v1/operations/status` | Reserved for scoped outcome lookup. The [current handler](../crates/tunnel-relay/src/http.rs#L4012) returns an empty `200`. It cannot confirm the outcome of a dispatched operation. |
@@ -532,7 +532,7 @@ A consumer request arriving anywhere authenticates, authorizes its target, and r
 | Relay is running but unreachable from a peer | Its beacon is present, so the peer stays unready for as long as the path is broken. Not excused. |
 | Beacon read fails (Redis slow or unreachable from the reader) | Not excused; counted. |
 | Device reconnects to a new owner | Reset adapter sessions whose recovery contract excludes owner change, including v0 filesystem fids. |
-| Device certificate revoked | Stop ownership/admission and terminate both WSS legs plus forwarded peer streams. |
+| Device certificate revoked | Stop ownership/admission and terminate both device connections plus forwarded peer streams. |
 | UDP blocked or peer identity mismatches | Fail route readiness explicitly; never disable verification or downgrade transport. A blocked path to a running peer is never excused by the liveness beacon. |
 | Local lease expires while action runs | Stop further dispatch; best-effort cancel; completed external effects are not rolled back. |
 
@@ -554,7 +554,7 @@ Each forwarding hop accounts for its own bounded buffers as well as the owner's 
 
 | Peer record kind | Maximum body | Maximum including eight-byte prefix |
 | --- | ---: | ---: |
-| Complete device data WebSocket message | 65,600 bytes = 64-byte tunnel header + 65,536-byte payload | 65,608 bytes |
+| Complete device data message | 65,600 bytes = 64-byte tunnel header + 65,536-byte payload | 65,608 bytes |
 | Complete device control text message | 32,768 bytes | 32,776 bytes |
 | Ordinary consumer byte chunk | 65,536 bytes | 65,544 bytes |
 | Close message | 125 bytes, including close code and bounded reason | 133 bytes |

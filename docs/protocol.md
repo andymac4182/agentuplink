@@ -14,12 +14,18 @@ M1 rejects gapped or duplicate DATA/FIN, DATA after FIN, and stale session/gener
 
 ## Connection model
 
-A **connector** runs on a computer and opens outbound connections to the **relay**. Each online connector has two WebSockets in steady state:
+A **connector** runs on a computer and opens outbound connections to the **relay**. Each online connector has two sockets in steady state.
 
-1. A control WebSocket for authentication, capability discovery, stream creation, cancellation, heartbeats, configuration and rotation coordination.
-2. A binary data WebSocket multiplexing the payloads of all admitted logical streams.
+1. A control socket for authentication, capability discovery, stream creation, cancellation, heartbeats, configuration and rotation coordination.
+2. A binary data socket multiplexing the payloads of all admitted logical streams.
 
-Data rotation briefly requires one additional data WebSocket. The maximum is therefore **two steady-state sockets, three during a bounded transition**, per connector. The default rotation interval is five minutes, configurable per connector within relay policy. An exact two-socket maximum would require closing the old data socket before establishing its replacement, producing a delivery pause. That is a different policy and is not the proposed v0 default.
+The default carrier is WebSocket over TLS. An opted-in direct mTLS device
+can use [MASQUE over HTTP/3 or HTTP/2](device-transports.md#wire-profile)
+on both sockets. It carries the same text, binary, ping, pong and close
+messages. The wire profile defines the handshake and fragment boundaries.
+The session, ticket, sequence and replay rules below apply to both carriers.
+
+Data rotation briefly requires one additional data socket. The maximum is therefore **two steady-state sockets, three during a bounded transition**, per connector. The default rotation interval is five minutes, configurable per connector within relay policy. An exact two-socket maximum would require closing the old data socket before establishing its replacement, producing a delivery pause. That is a different policy and is not the proposed v0 default.
 
 A stream belongs to an authenticated connector session, not to a particular physical data socket. Rotating a socket does not restart an in-flight MCP exchange, a file transfer, or a computer-use operation. Tunnel sessions are internal transport state and do not imply that every MCP protocol version has an MCP session identifier.
 
@@ -64,10 +70,10 @@ Cluster ownership is part of the first usable core. Both device sockets route to
 
 ## Bootstrap and attachment
 
-1. The Rust CLI connector establishes the control WSS connection with **mutual TLS**: verify the relay server certificate and present an enrolled device client certificate. The relay verifies its trust chain, identity, validity and revocation before WebSocket upgrade. See [runtime and CLI design](runtime.md). HTTP headers claiming a certificate identity are not an authentication substitute.
+1. The Rust CLI connector establishes the control connection with **mutual TLS**: verify the relay server certificate and present an enrolled device client certificate. The relay verifies its trust chain, identity, validity and revocation before WebSocket upgrade. See [runtime and CLI design](runtime.md). HTTP headers claiming a certificate identity are not an authentication substitute.
 2. `HELLO` advertises supported protocol major/minor versions, connector identity and supported transport features. The relay authenticates and negotiates a common version before allocating stream resources.
 3. `WELCOME` returns the session, epoch, negotiated limits, heartbeat policy, effective rotation policy and an opaque reconnect credential. It also returns a short-lived, single-use attachment ticket for the initial data generation.
-4. The connector opens every initial, candidate and recovery data WSS connection using mTLS with the same enrolled device identity. An authorization header carries the attachment ticket. The owner consumes it atomically, verifying expiry and binding to tenant, connector, device certificate public-key fingerprint, session, epoch, generation, connection ID and intended data endpoint. The ticket supplements mTLS; neither alone authorizes a data attachment.
+4. The connector opens every initial, candidate and recovery data connection using mTLS with the same enrolled device identity. An authorization header carries the attachment ticket. The owner consumes it atomically, verifying expiry and binding to tenant, connector, device certificate public-key fingerprint, session, epoch, generation, connection ID and intended data endpoint. The ticket supplements mTLS; neither alone authorizes a data attachment.
 5. The relay reports `DATA_READY` on the control channel after the attachment is accepted. It accepts streams only once an active data socket is ready.
 
 Attachment tickets cannot create a control session, select a different tenant or generation, or be reused. A reconnect credential also supplements device mTLS and must match the original active device credential binding; it never bypasses certificate verification or revocation. Tickets and reconnect credentials are redacted from logs. Retry after an ambiguous attachment failure closes the uncertain transport before a fresh attachment attempt with a new ticket, generation and connection ID.

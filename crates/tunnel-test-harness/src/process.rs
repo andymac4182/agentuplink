@@ -211,7 +211,7 @@ impl ManagedProcess {
         self.stderr.borrow().clone()
     }
 
-    /// The last [`OVERFLOW_TAIL`] bytes written past the capture bound, or
+    /// The last `OVERFLOW_TAIL` bytes written past the capture bound, or
     /// empty when stdout never exceeded it.
     pub fn stdout_overflow_tail(&self) -> Vec<u8> {
         self.stdout_tail.borrow().clone()

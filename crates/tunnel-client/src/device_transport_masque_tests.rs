@@ -1,0 +1,196 @@
+//! The TCP listener acts as a tripwire. Neither a TLS failure nor an
+//! explicit refusal may cause a second control request or a ticket replay.
+use super::DeviceTransport;
+use crate::{
+    CONTROL_SUBPROTOCOL, ClientError, ConnectionTransport, DATA_SUBPROTOCOL,
+    open_socket_noting_refusal,
+};
+use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, SanType};
+use std::{
+    net::Ipv4Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{net::TcpListener, time::timeout};
+use tokio_util::sync::CancellationToken;
+use tunnel_masque::{Role, Server};
+use tunnel_protocol::{MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN};
+use url::Url;
+
+fn credentials() -> (Arc<rustls::ServerConfig>, DeviceTransport) {
+    let _ = tunnel_identity::install_process_crypto_provider();
+    let ca_key = KeyPair::generate().unwrap();
+    let mut issuer = CertificateParams::default();
+    issuer.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = issuer.self_signed(&ca_key).unwrap();
+    let leaf = |mut cert: CertificateParams, usage| {
+        cert.extended_key_usages.push(usage);
+        let key = KeyPair::generate().unwrap();
+        (
+            cert.signed_by(&key, &ca, &ca_key).unwrap().pem(),
+            key.serialize_pem(),
+        )
+    };
+    let mut device = CertificateParams::default();
+    device.subject_alt_names.push(SanType::URI(
+        "urn:agent-tunnel:device:auto-test".try_into().unwrap(),
+    ));
+    let (server_cert, server_key) = leaf(
+        CertificateParams::new(vec!["127.0.0.1".into()]).unwrap(),
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let (device_cert, device_key) = leaf(device, ExtendedKeyUsagePurpose::ClientAuth);
+    let roots = ca.pem();
+    let server = tunnel_identity::load_server_config_from_pem(
+        server_cert.as_bytes(),
+        server_key.as_bytes(),
+        Some(roots.as_bytes()),
+    )
+    .unwrap();
+    let client = tunnel_identity::load_client_config_from_pem(
+        device_cert.as_bytes(),
+        device_key.as_bytes(),
+        roots.as_bytes(),
+    )
+    .unwrap();
+    let mut transport = DeviceTransport::from(client);
+    transport.transport = ConnectionTransport::Auto;
+    (server, transport)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Case {
+    WrongIssuer,
+    Unauthorized,
+    Busy,
+    DataTicket,
+    LostResponse,
+}
+
+#[tokio::test]
+async fn auto_only_falls_back_on_pre_admission_unavailability() {
+    for case in [
+        Case::WrongIssuer,
+        Case::Unauthorized,
+        Case::Busy,
+        Case::DataTicket,
+        Case::LostResponse,
+    ] {
+        timeout(Duration::from_secs(12), check(case))
+            .await
+            .unwrap_or_else(|_| panic!("{case:?} timed out"));
+    }
+}
+
+async fn check(case: Case) {
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let (server, mut transport) = credentials();
+    if matches!(case, Case::WrongIssuer) {
+        transport = credentials().1;
+    }
+    let control = Url::parse(&format!("wss://{addr}/v1/tunnel/control")).unwrap();
+    let server = Server::bind(addr, server, 5).unwrap();
+    let stop = CancellationToken::new();
+    let shutdown = stop.clone();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    let task = tokio::spawn(server.serve(
+        Arc::new(move |incoming| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                match (case, incoming.role()) {
+                    (Case::DataTicket, Role::Control) => {
+                        let _socket = incoming.accept(MAX_CONTROL_MESSAGE_BYTES).await.unwrap();
+                        // Keep the successful control path live while data admission is refused.
+                        std::future::pending::<()>().await;
+                    }
+                    (Case::DataTicket, Role::Data) => {
+                        assert_eq!(incoming.ticket(), Some("synthetic"));
+                        incoming.reject(429).await.unwrap();
+                    }
+                    (Case::Unauthorized, _) => incoming.reject(401).await.unwrap(),
+                    (Case::Busy, _) => incoming.reject(503).await.unwrap(),
+                    (Case::LostResponse, _) => drop(incoming),
+                    _ => panic!("untrusted connection reached admission"),
+                }
+            })
+        }),
+        CancellationToken::new(),
+        shutdown,
+    ));
+    let scenario = async {
+        let cancel = CancellationToken::new();
+        let mut refusal = None;
+        let result = open_socket_noting_refusal(
+            &control,
+            transport.clone(),
+            None,
+            CONTROL_SUBPROTOCOL,
+            MAX_CONTROL_MESSAGE_BYTES,
+            &cancel,
+            &mut refusal,
+        )
+        .await;
+        match case {
+            Case::DataTicket => {
+                let _control = result.unwrap();
+                assert_eq!(transport.transport(), ConnectionTransport::Masque);
+                let data = crate::data_url_for(&control);
+                let result = open_socket_noting_refusal(
+                    &data,
+                    transport.clone(),
+                    Some("synthetic"),
+                    DATA_SUBPROTOCOL,
+                    MAX_FRAME_LEN,
+                    &cancel,
+                    &mut refusal,
+                )
+                .await;
+                assert!(matches!(
+                    result,
+                    Err(ClientError::RetryAfter { status: 429, .. })
+                ));
+                let hint = refusal.unwrap();
+                assert_eq!((hint.status, hint.retry_after_ms), (429, Some(1_000)));
+            }
+            Case::Busy => {
+                assert!(matches!(
+                    result,
+                    Err(ClientError::RetryAfter { status: 503, .. })
+                ));
+                assert_eq!(refusal.unwrap().status, 503);
+            }
+            Case::Unauthorized => {
+                assert!(matches!(
+                    result,
+                    Err(ClientError::Transport {
+                        scope: "masque admission",
+                        ..
+                    })
+                ));
+                assert!(refusal.is_none());
+            }
+            Case::LostResponse | Case::WrongIssuer => {
+                assert!(result.is_err());
+                assert!(refusal.is_none());
+            }
+        }
+        let count = match case {
+            Case::WrongIssuer => 0,
+            Case::DataTicket => 2,
+            _ => 1,
+        };
+        assert_eq!(requests.load(Ordering::SeqCst), count, "{case:?}");
+    };
+    tokio::select! {
+        biased;
+        _=tcp.accept()=>panic!("unexpected TCP fallback after {case:?}"),
+        ()=scenario=>{},
+    }
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}

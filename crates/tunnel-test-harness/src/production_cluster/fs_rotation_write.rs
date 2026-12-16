@@ -250,7 +250,7 @@ pub enum RegionState {
     /// The file could not be read at all, or is shorter than the region.
     #[default]
     Unreadable,
-    /// Every byte in the region is still [`FILLER_BYTE`].
+    /// Every byte in the region is still `FILLER_BYTE`.
     Untouched,
     /// The region is exactly the expected payload.
     Written,

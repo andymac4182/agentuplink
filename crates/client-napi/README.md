@@ -32,6 +32,12 @@ process.on('SIGTERM', () => client.stop())
 
 In Electron, load the package in a `utilityProcess`, not the main process, and unpack `**/*.node` from the asar archive. The profile, the events, the cause codes and Electron packaging are in the [embedding guide](https://github.com/andymac4182/agentuplink/blob/main/docs/embedding-guide.md) and the [reference](https://github.com/andymac4182/agentuplink/blob/main/docs/embedding.md).
 
+The packaged client supports WebSocket (default) and [MASQUE over HTTP/3
+or HTTP/2](https://github.com/andymac4182/agentuplink/blob/main/docs/device-transports.md).
+For a direct mTLS relay with MASQUE enabled, set `transport = "auto"`
+in the profile’s `[connection]` table. Embedded key proof and explicit
+proxies use WebSocket. For a local Cargo build, enable `client-napi/masque`.
+
 ## Device credentials
 
 In the trusted utility process, `createDeviceCsr(deviceId)` returns
