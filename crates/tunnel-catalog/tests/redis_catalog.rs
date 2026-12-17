@@ -84,6 +84,304 @@ fn fixture() -> CatalogFixture {
     }
 }
 
+fn add_second_tenant(records: &mut CatalogFixture) -> (AuthenticatedConsumer, Uuid) {
+    let other = fixture();
+    let principal = AuthenticatedConsumer {
+        tenant_id: other.tenants[0].tenant_id,
+        principal_id: other.users[0].user_id,
+    };
+    let device_id = other.devices[0].device_id;
+    records.tenants.extend(other.tenants);
+    records.users.extend(other.users);
+    records.identities.extend(other.identities);
+    records.memberships.extend(other.memberships);
+    records.devices.extend(other.devices);
+    records.credentials.extend(other.credentials);
+    records.services.extend(other.services);
+    records.grants.extend(other.grants);
+    (principal, device_id)
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn redis_visible_device_matches_default_list_and_preserves_filters() {
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
+        .expect("visible-device parity test requires TUNNEL_CATALOG_REDIS_URL");
+    let namespace = format!("test-visible-device-parity-{}", Uuid::new_v4());
+    let catalog = RedisCatalog::connect_for_recovery(&url, &namespace, "visible-device")
+        .await
+        .expect("connect Redis catalog");
+    catalog
+        .activate_deployment_incarnation()
+        .await
+        .expect("activate visible-device fixture incarnation");
+
+    let mut records = fixture();
+    let tenant_a = records.tenants[0].tenant_id;
+    let user_a = records.users[0].user_id;
+    let device_a = records.devices[0].device_id;
+    let duplicate_service = Uuid::new_v4();
+    records.services.push(ServiceSpec {
+        service_id: duplicate_service,
+        version: 2,
+        ..records.services[0].clone()
+    });
+    records.grants.push(GrantSpec {
+        service_id: duplicate_service,
+        ..records.grants[0].clone()
+    });
+    let (principal_b, device_b) = add_second_tenant(&mut records);
+    catalog.seed_fixture(&records).await.expect("seed fixture");
+
+    let principal_a = AuthenticatedConsumer {
+        tenant_id: tenant_a,
+        principal_id: user_a,
+    };
+    let now = Utc::now();
+    let listed = catalog
+        .list_devices_filtered(&principal_a, &DeviceListFilter::default(), now)
+        .await
+        .expect("list visible devices");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].device_id, device_a);
+    assert_eq!(listed[0].services.len(), 2);
+    assert_eq!(
+        listed[0]
+            .services
+            .iter()
+            .filter(|service| service.service_type == "echo")
+            .count(),
+        2,
+        "visible listing retains duplicate service labels for identifier selection"
+    );
+
+    let visible = catalog
+        .visible_device(&principal_a, device_a, now)
+        .await
+        .expect("targeted visible-device lookup")
+        .expect("fixture device is visible");
+    assert_eq!(
+        visible, listed[0],
+        "targeted and default list results stay equal"
+    );
+
+    let filtered = catalog
+        .list_devices_filtered(
+            &principal_a,
+            &DeviceListFilter {
+                service_id: Some(duplicate_service),
+                owner_user_id: Some(user_a),
+                include_inactive: false,
+            },
+            now,
+        )
+        .await
+        .expect("filtered device list");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].device_id, device_a);
+    assert_eq!(filtered[0].services.len(), 1);
+    assert_eq!(filtered[0].services[0].service_id, duplicate_service);
+    assert!(
+        catalog
+            .list_devices_filtered(
+                &principal_a,
+                &DeviceListFilter {
+                    service_id: None,
+                    owner_user_id: Some(Uuid::new_v4()),
+                    include_inactive: false,
+                },
+                now,
+            )
+            .await
+            .expect("unmatched owner filter")
+            .is_empty()
+    );
+
+    assert!(
+        catalog
+            .visible_device(&principal_a, device_b, now)
+            .await
+            .expect("cross-tenant targeted lookup")
+            .is_none(),
+        "a tenant-A principal cannot select the tenant-B device"
+    );
+    assert!(
+        catalog
+            .visible_device(&principal_b, device_a, now)
+            .await
+            .expect("reverse cross-tenant targeted lookup")
+            .is_none(),
+        "a tenant-B principal cannot select the tenant-A device"
+    );
+
+    // Leave the hashes and grants intact. A targeted lookup must honor the
+    // indexes even when the identifier is already known to the caller.
+    let mut connection = redis::Client::open(url.as_str())
+        .expect("open fixture Redis")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect to fixture Redis");
+    let prefix = format!("tunnel-catalog:{namespace}:idx");
+    assert_eq!(
+        redis::cmd("SREM")
+            .arg(format!("{prefix}:services:{tenant_a}:{device_a}"))
+            .arg(duplicate_service.to_string())
+            .query_async::<u64>(&mut connection)
+            .await
+            .expect("remove service index entry"),
+        1
+    );
+    let unindexed = DeviceListFilter {
+        service_id: Some(duplicate_service),
+        ..DeviceListFilter::default()
+    };
+    assert!(
+        catalog
+            .list_devices_filtered(&principal_a, &unindexed, Utc::now())
+            .await
+            .expect("list by service after index removal")
+            .is_empty()
+    );
+    let selected = catalog
+        .visible_device(&principal_a, device_a, Utc::now())
+        .await
+        .expect("targeted lookup after service removal")
+        .expect("other service is still indexed");
+    assert_eq!(selected.services.len(), 1);
+    assert_eq!(
+        selected.services[0].service_id,
+        records.services[0].service_id
+    );
+
+    assert_eq!(
+        redis::cmd("SREM")
+            .arg(format!("{prefix}:devices:{tenant_a}"))
+            .arg(device_a.to_string())
+            .query_async::<u64>(&mut connection)
+            .await
+            .expect("remove device index entry"),
+        1
+    );
+    assert!(
+        catalog
+            .visible_device(&principal_a, device_a, Utc::now())
+            .await
+            .expect("targeted lookup after device index removal")
+            .is_none()
+    );
+
+    catalog
+        .cleanup_fixture_namespace()
+        .await
+        .expect("cleanup visible-device parity namespace");
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn redis_visible_device_hides_a_deactivated_device() {
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
+        .expect("visible-device deactivation test requires TUNNEL_CATALOG_REDIS_URL");
+    let namespace = format!("test-visible-device-deactivated-{}", Uuid::new_v4());
+    let catalog = RedisCatalog::connect_for_recovery(&url, &namespace, "visible-device")
+        .await
+        .expect("connect Redis catalog");
+    catalog
+        .activate_deployment_incarnation()
+        .await
+        .expect("activate deactivation fixture incarnation");
+    let records = fixture();
+    let principal = AuthenticatedConsumer {
+        tenant_id: records.tenants[0].tenant_id,
+        principal_id: records.users[0].user_id,
+    };
+    let device_id = records.devices[0].device_id;
+    catalog.seed_fixture(&records).await.expect("seed fixture");
+    catalog
+        .revoke_device(principal.tenant_id, device_id, Utc::now())
+        .await
+        .expect("deactivate fixture device");
+
+    assert!(
+        catalog
+            .visible_device(&principal, device_id, Utc::now())
+            .await
+            .expect("targeted lookup after deactivation")
+            .is_none()
+    );
+    assert!(
+        catalog
+            .list_devices_filtered(&principal, &DeviceListFilter::default(), Utc::now())
+            .await
+            .expect("default list after deactivation")
+            .is_empty()
+    );
+
+    catalog
+        .cleanup_fixture_namespace()
+        .await
+        .expect("cleanup deactivation namespace");
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn redis_visible_device_hides_an_expired_grant() {
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
+        .expect("visible-device expiry test requires TUNNEL_CATALOG_REDIS_URL");
+    let namespace = format!("test-visible-device-expiry-{}", Uuid::new_v4());
+    let catalog = RedisCatalog::connect_for_recovery(&url, &namespace, "visible-device")
+        .await
+        .expect("connect Redis catalog");
+    catalog
+        .activate_deployment_incarnation()
+        .await
+        .expect("activate expiry fixture incarnation");
+    let records = fixture();
+    let principal = AuthenticatedConsumer {
+        tenant_id: records.tenants[0].tenant_id,
+        principal_id: records.users[0].user_id,
+    };
+    let device_id = records.devices[0].device_id;
+    let service_id = records.services[0].service_id;
+    catalog.seed_fixture(&records).await.expect("seed fixture");
+
+    let client = redis::Client::open(url.as_str()).expect("open Redis client");
+    let mut connection = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect Redis client");
+    let expired_at = (Utc::now() - Duration::seconds(1)).timestamp_micros();
+    redis::cmd("HSET")
+        .arg(format!(
+            "tunnel-catalog:{namespace}:grant:{}:{}:{}:{}",
+            principal.tenant_id, principal.principal_id, device_id, service_id
+        ))
+        .arg("expires_at_us")
+        .arg(expired_at)
+        .query_async::<()>(&mut connection)
+        .await
+        .expect("expire fixture grant in Redis");
+
+    assert!(
+        catalog
+            .visible_device(&principal, device_id, Utc::now())
+            .await
+            .expect("targeted lookup after grant expiry")
+            .is_none()
+    );
+    assert!(
+        catalog
+            .list_devices_filtered(&principal, &DeviceListFilter::default(), Utc::now())
+            .await
+            .expect("default list after grant expiry")
+            .is_empty()
+    );
+
+    catalog
+        .cleanup_fixture_namespace()
+        .await
+        .expect("cleanup expiry namespace");
+}
+
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn redis_catalog_enforces_authorization_and_owner_fencing() {

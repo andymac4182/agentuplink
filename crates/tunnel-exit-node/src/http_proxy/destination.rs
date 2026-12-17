@@ -115,13 +115,16 @@ pub(super) fn request_host(
         .map(|host| host.unwrap_or_else(|| fallback.authority.clone()))
 }
 
-/// Resolve and connect one already-validated pool member before HTTP data is
-/// handed to hyper.
-pub(super) async fn connect_origin(
+/// Proof of a fresh, complete address-policy check for one candidate.
+/// Reuse is allowed only for a socket in this result. Dialing consumes
+/// exactly these addresses and cannot trigger a second DNS lookup.
+pub(super) struct ApprovedAddresses(Vec<SocketAddr>);
+
+pub(super) async fn approve(
     config: &super::HttpProxyConfig,
     upstream: &ParsedUpstream,
     deadline: Instant,
-) -> Result<TcpStream, crate::http_forward::HttpHandlerError> {
+) -> Result<ApprovedAddresses, crate::http_forward::HttpHandlerError> {
     let addresses = resolve_once_until(upstream, deadline)
         .await
         .map_err(|_| crate::http_forward::HttpHandlerError)?;
@@ -130,16 +133,31 @@ pub(super) async fn connect_origin(
         config.forward_authorization && upstream.scheme == HTTP_SCHEME,
     )
     .map_err(|_| crate::http_forward::HttpHandlerError)?;
+    Ok(ApprovedAddresses(addresses))
+}
 
-    for address in addresses {
-        if Instant::now() >= deadline {
-            break;
-        }
-        if let Ok(Ok(stream)) = timeout_at(deadline, TcpStream::connect(address)).await {
-            return Ok(stream);
-        }
+impl ApprovedAddresses {
+    pub(super) fn contains(&self, address: SocketAddr) -> bool {
+        self.0.contains(&address)
     }
-    Err(crate::http_forward::HttpHandlerError)
+
+    pub(super) async fn dial(
+        self,
+        deadline: Instant,
+    ) -> Result<(TcpStream, SocketAddr), crate::http_forward::HttpHandlerError> {
+        for address in self.0 {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Ok(Ok(stream)) = timeout_at(deadline, TcpStream::connect(address)).await {
+                stream
+                    .set_nodelay(true)
+                    .map_err(|_| crate::http_forward::HttpHandlerError)?;
+                return Ok((stream, address));
+            }
+        }
+        Err(crate::http_forward::HttpHandlerError)
+    }
 }
 
 fn parse_upstream(config: &super::HttpProxyConfig) -> Result<ParsedUpstream, &'static str> {

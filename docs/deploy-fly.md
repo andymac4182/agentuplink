@@ -173,8 +173,8 @@ The decisions, and what each rests on:
 ### Redis: our own, not a managed Redis
 
 The relay needs, from Redis: `EVAL` of Lua scripts that call `SCAN`, `TIME`,
-`GET`, `SET`, `HGET`, `HSET`, `HGETALL`, `HLEN`, `EXISTS`, `EXPIRE`,
-`PEXPIREAT`, `SADD`, `SMEMBERS`, `SCARD`, `DEL`, `INCR`, `STRLEN`, `ZADD`,
+`GET`, `SET`, `HGET`, `HMGET`, `HSET`, `HGETALL`, `HLEN`, `EXISTS`, `EXPIRE`,
+`PEXPIREAT`, `SADD`, `SMEMBERS`, `SISMEMBER`, `SCARD`, `DEL`, `INCR`, `STRLEN`, `ZADD`,
 `ZRANGE`, `ZREM`, `ZREMRANGEBYSCORE` and `ZCARD`, including keys the script
 finds by `SCAN MATCH` rather than receives in `KEYS`; `MULTI`/`EXEC`
 pipelines; `WATCH`/`UNWATCH`; `SCAN`, `TYPE`, `SETNX`, `HSETNX`, `PTTL`, `PING`;

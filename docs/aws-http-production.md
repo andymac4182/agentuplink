@@ -277,6 +277,18 @@ Use a test tenant or isolated namespace and a non-mutating endpoint for
 each exercise. Record times, versions, counts and decisions. Omit tokens,
 private key material, certificate contents, request bodies and user data.
 
+First [measure the selected binaries](http-load.md) on a disposable server
+with the same CPU and memory limits. Compare short bursts, large transfers
+and traffic across a data-socket rotation. Then repeat representative
+requests on the intended staging path. The shared AWS and laptop modes
+exercise only the synthetic demo. For a 1,000 requests/s target on each
+exit, run the [pinned and group capacity checks](http-load.md#check-1000-successful-requests-per-second-per-exit)
+on the isolated host. Keep the two per-exit rates, error counts, one-second
+dips, tail latency, rotation and CPU observations with the binary digests.
+Budget for the real tunnel RTT, service time, transfer sizes and any
+Envoy authorization exchange separately. Do not direct the capacity
+workload at the shared CloudFront demo.
+
 | Exercise | Required observation |
 | --- | --- |
 | Authentication | Anonymous calls get 401. Missing grants and invalid device trust produce no upstream call. Removing a grant takes the affected member out of authorized routing. |

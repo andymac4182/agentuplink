@@ -246,6 +246,9 @@ pub(crate) struct OpenRequest<'a> {
     /// provider enforces primitives, and the grant's own permission set lives
     /// in the catalog, which the device never reads.
     pub(crate) fs_capabilities: Option<&'a str>,
+    /// The authenticated HTTP forwarding origin-pool identity. This is
+    /// deliberately absent for echo and filesystem OPENs.
+    pub(crate) http_pool_scope: Option<&'a str>,
 }
 
 pub(crate) fn open(request: OpenRequest<'_>) -> ControlMessage {
@@ -280,16 +283,28 @@ pub(crate) fn open(request: OpenRequest<'_>) -> ControlMessage {
         open.metadata
             .insert("fs_capabilities".into(), capabilities.to_owned());
     }
+    if request.operation == crate::actor::HTTP_FORWARD_STREAM_OPERATION
+        && let Some(scope) = request.http_pool_scope
+    {
+        open.metadata
+            .insert("http_pool_scope".into(), scope.to_owned());
+    }
     ControlMessage::Open(open)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_BODY_BYTES, MAX_ECHO_CANARY_BYTES, MAX_ECHO_WINDOW_BYTES, OpenRequest, open};
+    use super::{
+        MAX_BODY_BYTES, MAX_ECHO_CANARY_BYTES, MAX_ECHO_WINDOW_BYTES, OpenRequest, http_pool_scope,
+        open,
+    };
+    use chrono::Utc;
+    use tunnel_catalog::{GrantSnapshot, PermissionSet};
     use tunnel_protocol::{
         ControlMessage, Frame,
         sequence::{Direction, StreamState},
     };
+    use uuid::Uuid;
 
     /// Task row E1-24.  The token keeps its wire form -- 43 characters of
     /// unpadded URL-safe base64 -- and is filled from the system generator.
@@ -334,7 +349,7 @@ mod tests {
         );
     }
 
-    fn open_for(operation: &'static str) -> tunnel_protocol::Open {
+    fn open_with_scope(operation: &str, pool_scope: Option<&str>) -> tunnel_protocol::Open {
         let ControlMessage::Open(open) = open(OpenRequest {
             session_id: "session",
             epoch: 1,
@@ -346,10 +361,82 @@ mod tests {
             digest: "digest",
             operation,
             fs_capabilities: None,
+            http_pool_scope: pool_scope,
         }) else {
             panic!("wire::open must return an OPEN control message");
         };
         open
+    }
+
+    fn open_for(operation: &'static str) -> tunnel_protocol::Open {
+        open_with_scope(operation, None)
+    }
+
+    fn pool_grant() -> GrantSnapshot {
+        GrantSnapshot {
+            tenant_id: Uuid::from_u128(1),
+            principal_id: Uuid::from_u128(2),
+            device_id: Uuid::from_u128(3),
+            service_id: Uuid::from_u128(4),
+            revision: 5,
+            permissions: PermissionSet::default(),
+            constraints: serde_json::Value::Null,
+            valid_until: Utc::now(),
+            read_started_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn http_pool_scope_is_64_lowercase_hex_and_isolated_by_every_input() {
+        let grant = pool_grant();
+        let scope = http_pool_scope(&grant, "session", 7);
+        assert_eq!(scope.len(), 64);
+        assert!(
+            scope
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')),
+            "scope must be canonical lower-case hex"
+        );
+
+        let mut changed = grant.clone();
+        changed.tenant_id = Uuid::from_u128(10);
+        assert_ne!(scope, http_pool_scope(&changed, "session", 7));
+        changed = grant.clone();
+        changed.principal_id = Uuid::from_u128(11);
+        assert_ne!(scope, http_pool_scope(&changed, "session", 7));
+        changed = grant.clone();
+        changed.device_id = Uuid::from_u128(12);
+        assert_ne!(scope, http_pool_scope(&changed, "session", 7));
+        changed = grant.clone();
+        changed.service_id = Uuid::from_u128(13);
+        assert_ne!(scope, http_pool_scope(&changed, "session", 7));
+        changed = grant.clone();
+        changed.revision = 14;
+        assert_ne!(scope, http_pool_scope(&changed, "session", 7));
+        assert_ne!(scope, http_pool_scope(&grant, "other-session", 7));
+        assert_ne!(scope, http_pool_scope(&grant, "session", 8));
+    }
+
+    #[test]
+    fn http_pool_scope_metadata_is_limited_to_http_forward() {
+        let scope = "a".repeat(64);
+        assert_eq!(
+            open_with_scope(crate::actor::HTTP_FORWARD_STREAM_OPERATION, Some(&scope))
+                .metadata
+                .get("http_pool_scope")
+                .map(String::as_str),
+            Some(scope.as_str())
+        );
+        assert!(
+            !open_with_scope(crate::actor::FS_STREAM_OPERATION, Some(&scope))
+                .metadata
+                .contains_key("http_pool_scope")
+        );
+        assert!(
+            !open_with_scope("echo_stream", Some(&scope))
+                .metadata
+                .contains_key("http_pool_scope")
+        );
     }
 
     #[test]
@@ -708,6 +795,36 @@ pub fn permission_digest(grant: &tunnel_catalog::GrantSnapshot, service_id: &str
         digest.update(operation.as_bytes());
         digest.update([0]);
     }
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Build the opaque identity an exit may use for HTTP origin connection
+/// reuse. The fixed UUID byte order and the explicit session length make the
+/// input unambiguous; the domain tag prevents this digest from being reused as
+/// an authorization or permission digest.
+pub(crate) fn http_pool_scope(
+    grant: &tunnel_catalog::GrantSnapshot,
+    session_id: &str,
+    epoch: u64,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    const DOMAIN: &[u8] = b"agent-uplink/http-pool-scope/v1";
+    let mut digest = Sha256::new();
+    digest.update(DOMAIN);
+    digest.update([0]);
+    digest.update(grant.tenant_id.as_bytes());
+    digest.update(grant.principal_id.as_bytes());
+    digest.update(grant.device_id.as_bytes());
+    digest.update(grant.service_id.as_bytes());
+    digest.update(grant.revision.to_be_bytes());
+    digest.update((session_id.len() as u64).to_be_bytes());
+    digest.update(session_id.as_bytes());
+    digest.update(epoch.to_be_bytes());
     digest
         .finalize()
         .iter()

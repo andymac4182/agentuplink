@@ -123,6 +123,23 @@ pub trait Catalog: Send + Sync {
         at: DateTime<Utc>,
     ) -> Result<Vec<DeviceSummary>, CatalogError>;
 
+    /// Read one device from the same principal-filtered visible set as the
+    /// default device list. Implementations with a targeted authoritative
+    /// lookup may override this method. Custom adapters retain equivalent
+    /// behavior by inheriting the bounded list-and-select implementation.
+    async fn visible_device(
+        &self,
+        principal: &AuthenticatedConsumer,
+        device_id: Uuid,
+        at: DateTime<Utc>,
+    ) -> Result<Option<DeviceSummary>, CatalogError> {
+        Ok(self
+            .list_devices_filtered(principal, &DeviceListFilter::default(), at)
+            .await?
+            .into_iter()
+            .find(|s| s.tenant_id == principal.tenant_id && s.device_id == device_id))
+    }
+
     /// Compatibility spelling for route handlers that already apply a
     /// principal-derived filter.
     async fn list_devices(
@@ -625,18 +642,38 @@ mod tests {
             tenant_id: Uuid::from_u128(2),
             principal_id: Uuid::from_u128(12),
         };
+        let visible = catalog
+            .list_devices_filtered(&bob, &DeviceListFilter::default(), now)
+            .await
+            .unwrap();
+        assert_eq!(visible.len(), 1);
+        let id = visible[0].device_id;
         assert_eq!(
             catalog
-                .list_devices_filtered(&bob, &DeviceListFilter::default(), now)
+                .visible_device(&bob, id, now)
                 .await
                 .unwrap()
-                .len(),
-            1
+                .as_ref(),
+            visible.first()
+        );
+        assert_eq!(
+            catalog
+                .visible_device(&bob, Uuid::nil(), now)
+                .await
+                .unwrap(),
+            None
         );
         let wrong_tenant = AuthenticatedConsumer {
             tenant_id: Uuid::from_u128(1),
             principal_id: Uuid::from_u128(12),
         };
+        assert_eq!(
+            catalog
+                .visible_device(&wrong_tenant, id, now)
+                .await
+                .unwrap(),
+            None
+        );
         assert!(
             catalog
                 .authorize(

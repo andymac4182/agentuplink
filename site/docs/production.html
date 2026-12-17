@@ -14,6 +14,42 @@
       <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#small-aws-http-deployment">Review the test results <span>See what ran on AWS, what ran in isolation and what to check in your account.</span></a>
     </div>
     <aside class="note">The shared demo uses synthetic identities on one host. Use your own issuer, keys, durable catalog, monitoring and recovery procedure for production.</aside>
+    <h2 id="load">Plan and measure traffic</h2>
+    <section class="traffic-plan" data-traffic hidden aria-labelledby="traffic-title">
+      <h3 id="traffic-title">Estimate your tunnel traffic</h3>
+      <div class="traffic-controls">
+        <label>Online exits<input data-exits type="number" min="1" max="32" value="2" required inputmode="numeric"></label>
+        <label>Requests/s per exit<input data-rps type="number" min="1" max="100000" value="1000" required inputmode="numeric"></label>
+        <label>Payload per call<select data-profile>
+          <option value="small">256 B reply</option>
+          <option value="medium">64 KiB each way</option>
+          <option value="upload">1 MiB up, 256 B back</option>
+          <option value="download">4 MiB reply</option>
+        </select></label>
+      </div>
+      <div aria-live="polite" aria-atomic="true">
+        <p data-invalid hidden>Enter 1 to 32 exits and 1 to 100,000 requests per second per exit. Use whole numbers.</p>
+        <div data-estimate>
+          <dl>
+            <div><dt>Relay total</dt><dd data-total></dd></div>
+            <div><dt>To each exit</dt><dd data-up></dd></div>
+            <div><dt>From each exit</dt><dd data-down></dd></div>
+          </dl>
+          <p data-failover></p>
+        </div>
+      </div>
+      <p class="traffic-note">Estimates assume an even split and count HTTP bodies only. Allow room for headers, TLS, tunnel framing and retransmissions. This calculator runs in your browser and sends no traffic.</p>
+    </section>
+    <p>Start with an isolated relay, Redis and two exit nodes. The same runner measures small replies, 64 KiB each way, 1 MiB uploads and 4 MiB downloads. It checks every returned byte and the exit that answered.</p>
+    <pre><code>cargo build --release --locked --bins -p tunnel-relay -p tunnel-exit-node
+python3 -I -B scripts/http-load.py local --steps 1,4,8
+python3 -I -B scripts/http-load.py capacity</code></pre>
+    <p>The capacity check requires <strong>1,000 successful requests per second on each exit</strong> for each of the four sizes. Each size runs for 335 seconds and both tunnels must rotate. Allow about 23 minutes plus setup. A fast small response cannot offset a slower 4 MiB download. Measure on the hardware and network you intend to use.</p>
+    <p>Open the HTML report and check the lowest per-exit average. The one-second breakdown shows how often each exit dipped below target during the run, including rotation. Compare first byte and body time as concurrency rises. For slow downloads, compare caller HTTP/2 receive windows before changing the tunnel.</p>
+    <div class="guide-links">
+      <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md">Run the load tests <span>Check prerequisites, compare HTTP/1.1 with HTTP/2 and set latency limits.</span></a>
+      <a href="https://github.com/andymac4182/agentuplink/blob/main/deploy/aws/README.md#operator-load-tests">Compare AWS and laptop routes <span>The demo operator can run the same payloads through CloudFront. Guest browsers only send status requests.</span></a>
+    </div>
     <h2 id="checks">Before you route traffic</h2>
     <p>Check each item after you have evidence. This list stays in this tab and clears on reload. It never contacts your relay or asks for a credential.</p>
     <div class="rollout" data-rollout>

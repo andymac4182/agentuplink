@@ -178,6 +178,19 @@ keeps one absolute receive deadline that only the other relay's records move.
 
 `OPEN` names an advertised adapter and an allowed operation, not an arbitrary local executable, filesystem root or network URL. The connector independently enforces its local allowlist. Adapter metadata is bounded and validated before work starts.
 
+For `http_forward` the relay can attach the optional `http_pool_scope`
+metadata field. It is a SHA-256 digest written as 64 lowercase hex digits.
+Hash the ASCII tag `agent-uplink/http-pool-scope/v1`, one zero byte, the
+tenant, principal, device and service UUIDs (16 bytes each, in that order),
+the grant revision, the length in bytes of the UTF-8 session ID, the session
+ID bytes and the epoch. Integers are unsigned 64-bit big-endian values.
+The exit trusts the authenticated session owner to compute it and
+treats it as an opaque partition for
+[idle HTTP connections](http-proxy.md#origin-connection-reuse) after admission.
+It grants no authority and never becomes an HTTP header. Absent or malformed
+values select a fresh connection. The normal permission digest, key proof,
+challenge and grant checks apply to every stream, including on reuse.
+
 Control-plane state changes are idempotent for an identical `message_id` within a bounded retention period. A reused identifier with different contents is a protocol error. The relay is the only rotation coordinator: the connector may request rotation, but cannot independently commit a competing generation.
 
 An identical pending `OPEN` coalesces with the original request and retains its

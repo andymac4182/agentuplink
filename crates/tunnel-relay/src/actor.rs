@@ -4578,9 +4578,9 @@ enum Command {
     /// Read-only owner-session eligibility for an active-active HTTP group.
     /// The actor checks the exact token and live M2 carrier state without
     /// allocating any stream or queue capacity.
-    HttpGroupMemberReady {
+    HttpGroupMemberAvailability {
         owner: OwnerToken,
-        response: oneshot::Sender<bool>,
+        response: oneshot::Sender<HttpGroupAvailability>,
     },
     Snapshot {
         response: oneshot::Sender<RelaySnapshot>,
@@ -4637,7 +4637,7 @@ impl Command {
             }
             Self::Snapshot { .. }
             | Self::RecordConsumerResponseTimeout { .. }
-            | Self::HttpGroupMemberReady { .. } => HttpMaintenanceScope::None,
+            | Self::HttpGroupMemberAvailability { .. } => HttpMaintenanceScope::None,
             #[cfg(test)]
             Self::TestMutate(_) => HttpMaintenanceScope::None,
             Self::RegisterControl { .. }
@@ -4734,6 +4734,14 @@ pub(crate) struct ActorLoadSnapshot {
     pub(crate) busy_nanos: u64,
     pub(crate) queue_depth: u64,
     pub(crate) queue_capacity: u64,
+}
+
+/// A read-only hint. Only normal stream admission can reserve a slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HttpGroupAvailability {
+    Offline,
+    ScheduledFreeze,
+    Ready,
 }
 
 /// A cloneable, bounded command handle used by HTTP and WebSocket tasks.
@@ -5678,13 +5686,13 @@ impl RelayHandle {
     /// Read whether `owner` still names a locally usable M2 HTTP session.
     /// This is only a group-selection hint; the eventual HTTP admission
     /// repeats the complete authorization and stream checks on the actor.
-    pub(crate) async fn http_group_member_ready(
+    pub(crate) async fn http_group_availability(
         &self,
         owner: tunnel_catalog::OwnerToken,
-    ) -> Result<bool, RelayError> {
+    ) -> Result<HttpGroupAvailability, RelayError> {
         let (response, receiver) = oneshot::channel();
         self.tx
-            .send(Command::HttpGroupMemberReady { owner, response })
+            .send(Command::HttpGroupMemberAvailability { owner, response })
             .await
             .map_err(|_| RelayError::Shutdown)?;
         self.reply(receiver).await.ok_or(RelayError::Shutdown)
@@ -6627,8 +6635,8 @@ impl RelayActor {
             Command::RecordConsumerResponseTimeout { scope } => {
                 self.consumer_write_diagnostics.record_timeout(scope);
             }
-            Command::HttpGroupMemberReady { owner, response } => {
-                let _ = response.send(self.http_group_member_ready(&owner));
+            Command::HttpGroupMemberAvailability { owner, response } => {
+                let _ = response.send(self.http_group_availability(&owner));
             }
             Command::Snapshot { response } => {
                 let _ = response.send(self.snapshot());
@@ -8153,6 +8161,7 @@ impl RelayActor {
             digest: &digest,
             operation: "echo",
             fs_capabilities: None,
+            http_pool_scope: None,
         });
         let forget = match &open_message {
             ControlMessage::Open(open) => UnaryForgetIdentity {
@@ -8432,6 +8441,15 @@ impl RelayActor {
         let operation_id = Uuid::new_v4().to_string();
         let service_name = service_id.to_string();
         let digest = wire::permission_digest(&grant, &service_name);
+        let operation = if fs {
+            FS_STREAM_OPERATION
+        } else if http {
+            HTTP_FORWARD_STREAM_OPERATION
+        } else {
+            "echo_stream"
+        };
+        let http_pool_scope = (operation == HTTP_FORWARD_STREAM_OPERATION)
+            .then(|| wire::http_pool_scope(&grant, &session.key.session_id, session.key.epoch));
         let open_message = wire::open(wire::OpenRequest {
             session_id: &session.key.session_id,
             epoch: session.key.epoch,
@@ -8441,14 +8459,9 @@ impl RelayActor {
             body_len: 0,
             grant_revision: grant.revision,
             digest: &digest,
-            operation: if fs {
-                FS_STREAM_OPERATION
-            } else if http {
-                HTTP_FORWARD_STREAM_OPERATION
-            } else {
-                "echo_stream"
-            },
+            operation,
             fs_capabilities: fs_capabilities.as_deref(),
+            http_pool_scope: http_pool_scope.as_deref(),
         });
         let open_message_id = match &open_message {
             ControlMessage::Open(open) => open.message_id.clone(),
@@ -9420,13 +9433,13 @@ impl RelayActor {
     /// final HTTP admission repeats its own authorization, stream, rotation
     /// and queue checks after this hint, so this method grants no permission
     /// and reserves no state.
-    fn http_group_member_ready(&self, owner: &OwnerToken) -> bool {
+    fn http_group_availability(&self, owner: &OwnerToken) -> HttpGroupAvailability {
         if self.node_fence.is_fenced() {
-            return false;
+            return HttpGroupAvailability::Offline;
         }
         let scope = DeviceScope::new(owner.tenant_id, owner.device_id);
         let Some(session) = self.sessions.get(&scope) else {
-            return false;
+            return HttpGroupAvailability::Offline;
         };
         if session.closed
             || session.key.tenant_id != owner.tenant_id
@@ -9440,10 +9453,10 @@ impl RelayActor {
             || session.last_lease_renewal.elapsed() >= self.options.owner_lease
             || session.control_tx.is_closed()
         {
-            return false;
+            return HttpGroupAvailability::Offline;
         }
         let Some(carrier) = session.active_carrier.as_ref() else {
-            return false;
+            return HttpGroupAvailability::Offline;
         };
         if carrier.tx.is_closed()
             || carrier.context.session_id != session.key.session_id
@@ -9451,7 +9464,7 @@ impl RelayActor {
             || carrier.context.generation != session.generation
             || carrier.context.connection_id != session.connection_id
         {
-            return false;
+            return HttpGroupAvailability::Offline;
         }
         // A retained recovery freezes admission until a successor carrier is
         // activated.  Treat even a stalled/incomplete recovery as unavailable
@@ -9460,9 +9473,13 @@ impl RelayActor {
         if session.rotation.as_ref().is_some_and(|rotation| {
             rotation.recovery.is_some() || rotation.state.phase() == RotationPhase::Recovering
         }) {
-            return false;
+            return HttpGroupAvailability::Offline;
         }
-        true
+        if Self::rotation_frozen(session) {
+            HttpGroupAvailability::ScheduledFreeze
+        } else {
+            HttpGroupAvailability::Ready
+        }
     }
 
     /// Build, sequence and queue one relay->connector terminal frame on the

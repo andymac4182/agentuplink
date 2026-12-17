@@ -2095,6 +2095,53 @@ impl RedisCatalog {
             ],
         ))
     }
+
+    async fn read_visible_devices(
+        &self,
+        principal: &AuthenticatedConsumer,
+        filter: &DeviceListFilter,
+        at: DateTime<Utc>,
+        requested_device: Option<Uuid>,
+    ) -> Result<Vec<DeviceSummary>, CatalogError> {
+        let at_us = datetime_micros(at)?;
+        let args = [
+            self.prefix.clone(),
+            principal.tenant_id.to_string(),
+            principal.principal_id.to_string(),
+            filter
+                .service_id
+                .map_or_else(String::new, |id| id.to_string()),
+            filter
+                .owner_user_id
+                .map_or_else(String::new, |id| id.to_string()),
+            bool_string(filter.include_inactive).into(),
+            at_us.to_string(),
+            self.max_list_items.to_string(),
+            (self.max_list_items.saturating_mul(32)).to_string(),
+            MAX_AUTHORITY_CLOCK_SKEW_US.to_string(),
+            MAX_AUTHORITY_CALLER_LAG_US.to_string(),
+            requested_device.map_or_else(String::new, |id| id.to_string()),
+        ];
+        let reply: Vec<String> = self
+            .eval(
+                SCRIPT_LIST_DEVICES,
+                &[
+                    self.tenant_key(principal.tenant_id),
+                    self.membership_key(principal.tenant_id, principal.principal_id),
+                ],
+                &args,
+            )
+            .await?;
+        match reply.first().map(String::as_str) {
+            Some("none") => Ok(Vec::new()),
+            Some("clock_skew") => Err(CatalogError::Conflict("authority clock skew")),
+            Some("bound") => Err(CatalogError::Conflict("Redis catalog list bound")),
+            Some("ok") => parse_device_summaries(&reply),
+            _ => Err(CatalogError::Serialization(
+                "invalid Redis device list reply".into(),
+            )),
+        }
+    }
 }
 
 /// The operation list of the seed script (task row M6-C35): each entry is
@@ -2253,42 +2300,29 @@ impl Catalog for RedisCatalog {
         filter: &DeviceListFilter,
         at: DateTime<Utc>,
     ) -> Result<Vec<DeviceSummary>, CatalogError> {
-        let at_us = datetime_micros(at)?;
-        let reply: Vec<String> = self
-            .eval(
-                SCRIPT_LIST_DEVICES,
-                &[
-                    self.tenant_key(principal.tenant_id),
-                    self.membership_key(principal.tenant_id, principal.principal_id),
-                ],
-                &[
-                    self.prefix.clone(),
-                    principal.tenant_id.to_string(),
-                    principal.principal_id.to_string(),
-                    filter
-                        .service_id
-                        .map_or_else(String::new, |id| id.to_string()),
-                    filter
-                        .owner_user_id
-                        .map_or_else(String::new, |id| id.to_string()),
-                    bool_string(filter.include_inactive).into(),
-                    at_us.to_string(),
-                    self.max_list_items.to_string(),
-                    (self.max_list_items.saturating_mul(32)).to_string(),
-                    MAX_AUTHORITY_CLOCK_SKEW_US.to_string(),
-                    MAX_AUTHORITY_CALLER_LAG_US.to_string(),
-                ],
-            )
+        self.read_visible_devices(principal, filter, at, None).await
+    }
+
+    async fn visible_device(
+        &self,
+        principal: &AuthenticatedConsumer,
+        device_id: Uuid,
+        at: DateTime<Utc>,
+    ) -> Result<Option<DeviceSummary>, CatalogError> {
+        let mut devices = self
+            .read_visible_devices(principal, &DeviceListFilter::default(), at, Some(device_id))
             .await?;
-        match reply.first().map(String::as_str) {
-            Some("none") => Ok(Vec::new()),
-            Some("clock_skew") => Err(CatalogError::Conflict("authority clock skew")),
-            Some("bound") => Err(CatalogError::Conflict("Redis catalog list bound")),
-            Some("ok") => parse_device_summaries(&reply),
-            _ => Err(CatalogError::Serialization(
-                "invalid Redis device list reply".into(),
-            )),
+        let device = devices.pop();
+        if !devices.is_empty()
+            || device.as_ref().is_some_and(|d| {
+                d.device_id != device_id || d.tenant_id != principal.tenant_id || !d.active
+            })
+        {
+            return Err(CatalogError::Serialization(
+                "invalid Redis device visibility reply".into(),
+            ));
         }
+        Ok(device)
     }
 
     async fn upsert_grant(&self, spec: &GrantSpec) -> Result<GrantSnapshot, CatalogError> {
@@ -4067,6 +4101,7 @@ local requested_service = ARGV[4]
 local requested_owner = ARGV[5]
 local include_inactive = ARGV[6] == '1'
 local caller_at = tonumber(ARGV[7])
+local requested_device = ARGV[12] or ''
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
 if not caller_at or caller_at - now > tonumber(ARGV[10])
@@ -4077,26 +4112,35 @@ local max_services = tonumber(ARGV[9])
 local output = {'ok', '0'}
 local device_count = 0
 local service_total = 0
-for _, device_id in ipairs(redis.call('SMEMBERS', prefix .. 'idx:devices:' .. tenant)) do
+-- A targeted read must still observe the authoritative index. A leftover
+-- hash alone never makes a device or service visible.
+local function members(key, requested)
+  if requested == '' then return redis.call('SMEMBERS', key) end
+  if redis.call('SISMEMBER', key, requested) == 1 then return {requested} end
+  return {}
+end
+for _, device_id in ipairs(members(prefix .. 'idx:devices:' .. tenant, requested_device)) do
   local device_key = prefix .. 'device:' .. tenant .. ':' .. device_id
-  local device_active = h(device_key, 'active')
-  local owner = h(device_key, 'owner_user_id')
+  local device_values = redis.call('HMGET', device_key, 'active', 'owner_user_id', 'display_name', 'last_seen_at_us')
+  local device_active = device_values[1] or ''
+  local owner = device_values[2] or ''
   if (include_inactive or device_active == '1') and (requested_owner == '' or requested_owner == owner) then
     local services = {}
     local max_revision = '0'
-    for _, service_id in ipairs(redis.call('SMEMBERS', prefix .. 'idx:services:' .. tenant .. ':' .. device_id)) do
-      if requested_service == '' or requested_service == service_id then
+    local service_index = prefix .. 'idx:services:' .. tenant .. ':' .. device_id
+    for _, service_id in ipairs(members(service_index, requested_service)) do
+      local grant_key = prefix .. 'grant:' .. tenant .. ':' .. principal .. ':' .. device_id .. ':' .. service_id
+      local grant = redis.call('HMGET', grant_key, 'active', 'expires_at_us', 'revision')
+      local expiry = grant[2] or ''
+      if grant[1] == '1' and (expiry == '' or (tonumber(expiry) and tonumber(expiry) > at)) then
         local service_key = prefix .. 'service:' .. tenant .. ':' .. device_id .. ':' .. service_id
-        local grant_key = prefix .. 'grant:' .. tenant .. ':' .. principal .. ':' .. device_id .. ':' .. service_id
-        local grant_active = h(grant_key, 'active')
-        local expiry = h(grant_key, 'expires_at_us')
-        local grant_live = grant_active == '1' and (expiry == '' or (tonumber(expiry) and tonumber(expiry) > at))
-        if grant_live and (include_inactive or h(service_key, 'active') == '1') then
+        local service = redis.call('HMGET', service_key, 'active', 'service_type', 'display_name', 'capabilities', 'version')
+        if include_inactive or service[1] == '1' then
           service_total = service_total + 1
           if service_total > max_services then return {'bound'} end
-          local revision = h(grant_key, 'revision')
+          local revision = grant[3] or ''
           if #revision > #max_revision or (#revision == #max_revision and revision > max_revision) then max_revision = revision end
-          table.insert(services, {service_id, h(service_key, 'service_type'), h(service_key, 'display_name'), h(service_key, 'capabilities'), h(service_key, 'version'), h(service_key, 'active')})
+          table.insert(services, {service_id, service[2] or '', service[3] or '', service[4] or '', service[5] or '', service[1] or ''})
         end
       end
     end
@@ -4106,9 +4150,9 @@ for _, device_id in ipairs(redis.call('SMEMBERS', prefix .. 'idx:devices:' .. te
       output[#output + 1] = tenant
       output[#output + 1] = device_id
       output[#output + 1] = owner
-      output[#output + 1] = h(device_key, 'display_name')
+      output[#output + 1] = device_values[3] or ''
       output[#output + 1] = device_active
-      output[#output + 1] = h(device_key, 'last_seen_at_us')
+      output[#output + 1] = device_values[4] or ''
       output[#output + 1] = max_revision
       output[#output + 1] = tostring(#services)
       for _, service in ipairs(services) do

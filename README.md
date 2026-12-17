@@ -23,6 +23,17 @@ Caller ──HTTPS──▶ Relay ──private HTTP/3 when needed──▶ Owni
 one relay, CloudFront mTLS, a group of exit nodes and optional Envoy.
 The public demo has synthetic services and a shared host.
 
+**Measuring performance?** The [HTTP load guide](docs/http-load.md)
+covers a disposable two-exit stack, the hosted AWS group and a tunnel back
+to the operator laptop. Compare small requests, 1 MiB uploads and 4 MiB
+downloads with HTML and JSON reports. Run
+`python3 -I -B scripts/http-load.py capacity` after a release build to
+check for an average of 1,000 validated requests per second **on each
+exit for each payload size**. Every profile runs for 335 seconds,
+including a data-socket rotation.
+The [traffic calculator](https://agentuplink.dev/docs/production#load)
+estimates how much bandwidth and failover capacity to test.
+
 **Upgrade notice.** The former `tunnel-client` binary and crate are now
 `tunnel-exit-node` and `tunnel_exit_node` in Rust code. On the dedicated
 HTTP proxy, send `X-Service-ID` with either `X-Exit-Node-ID` or
@@ -121,6 +132,7 @@ restoration of arbitrary backups.
 | [CloudFront device connections](docs/cloudfront.md) | Authenticate a device over WebSockets through a pinned CloudFront origin |
 | [Guided AWS demo](deploy/aws/README.md#try-the-guided-demo) | Try the hosted group, enroll your own computer and test a fixed HTTP service |
 | [HTTP proxy](docs/http-proxy.md) | Pass an ordinary path and query to a fixed device service using two routing headers |
+| [HTTP load testing](docs/http-load.md) | Compare HTTP/1.1 and HTTP/2, connection reuse, payload size, exit balance and rotation latency |
 | [Device transports](docs/device-transports.md) | Choose WebSocket, MASQUE over UDP or TCP, or automatic selection |
 | [Direct private CA walkthrough](docs/direct-pki.md) | Create and verify disposable ML-DSA-65 issuer, server, peer and exit-node identities |
 | [Device certificates](docs/device-certificate-lifecycle.md) | Approve a first device, bind its key to one identity and renew or revoke access |

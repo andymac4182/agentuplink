@@ -412,6 +412,52 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         await page.goto(url('/docs/production'), { waitUntil: 'networkidle' });
         assert.equal(await page.locator('h2#build').count(), 1);
         const repository = 'https://github.com/andymac4182/agentuplink/blob/main/docs/';
+        assert.equal(await page.locator('h2#load').count(), 1);
+        assert.equal(await page.locator('a[href="' + repository + 'http-load.md"]').count(), 1);
+        assert.equal(await page.locator('a[href$="/deploy/aws/README.md#operator-load-tests"]').count(), 1);
+        assert((await page.locator('h2#load ~ pre').first().innerText()).includes('scripts/http-load.py local'));
+        assert((await page.locator('h2#load ~ pre').first().innerText()).includes('scripts/http-load.py capacity'));
+        const plan = page.locator('[data-traffic]');
+        assert(await plan.isVisible());
+        const traffic = key => plan.locator(`[data-${key}]`);
+        const trafficRequests = [];
+        const onTrafficRequest = request => trafficRequests.push(request.resourceType());
+        page.on('request', onTrafficRequest);
+        assert.equal(await traffic('total').innerText(), '2,000 req/s');
+        assert.match(await traffic('failover').innerText(), /2,000 req\/s/);
+        for (const [profile, up, down] of [
+          ['small', '0 bit/s', '2.05 Mbit/s'],
+          ['medium', '524.29 Mbit/s', '524.29 Mbit/s'],
+          ['upload', '8.39 Gbit/s', '2.05 Mbit/s'],
+          ['download', '0 bit/s', '33.55 Gbit/s'],
+        ]) {
+          await traffic('profile').selectOption(profile);
+          assert.equal(await traffic('up').innerText(), up);
+          assert.equal(await traffic('down').innerText(), down);
+          assert(await fits(page), 'Bandwidth estimate overflow at ' + width);
+        }
+        await traffic('exits').fill('1');
+        assert.match(await traffic('failover').innerText(), /no remaining route/);
+        await traffic('exits').fill('4');
+        await traffic('rps').fill('2000');
+        assert.equal(await traffic('total').innerText(), '8,000 req/s');
+        assert.match(await traffic('failover').innerText(), /2,667 req\/s/);
+        await traffic('exits').fill('33');
+        assert(await traffic('invalid').isVisible());
+        assert(await traffic('estimate').isHidden());
+        await traffic('exits').fill('32');
+        await traffic('rps').fill('100000');
+        assert.equal(await traffic('total').innerText(), '3,200,000 req/s');
+        assert(await fits(page), 'Maximum traffic estimate overflow at ' + width);
+        await traffic('rps').fill('');
+        assert(await traffic('estimate').isHidden());
+        await traffic('exits').fill('2');
+        await traffic('rps').fill('1000');
+        await traffic('profile').selectOption('small');
+        assert(await traffic('invalid').isHidden());
+        page.off('request', onTrafficRequest);
+        assert.deepEqual(trafficRequests, []);
+        await plan.screenshot({ path: path.join(shots, 'agentuplink-traffic-' + width + '.png') });
         for (const [link, label] of [
           ['aws-http-production.md#pin-one-verified-build', 'Pin a release'],
           ['production-readiness.md#small-aws-http-deployment', 'Review the test results'],

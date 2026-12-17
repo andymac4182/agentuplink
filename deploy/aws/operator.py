@@ -11,8 +11,10 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from prepare import REPO_ROOT, _validate_host
 
 HEADER = """#!/bin/zsh -f
@@ -32,7 +34,25 @@ TERMINAL_NAMES = {
     "Enroll a new client": "agentuplink-enroll",
     "Start local client": "agentuplink-start",
     "Test two clients locally": "agentuplink-local-test",
+    "Test HTTP load": "agentuplink-load",
 }
+
+LOAD_DOMAIN = "demo.agentuplink.dev"
+LOAD_LAUNCHER = """#!/bin/zsh -f
+set -euo pipefail
+umask 077
+base="${0:A:h}"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+load="$base/app/http-load/scripts/http-load.py"
+case "${1:-}" in
+  local|capacity)
+    binaries="$base/app/target/debug"
+    exec python3 -I -B "$load" "$@" --bin-dir "$binaries" ;;
+  aws|laptop) exec python3 -I -B "$load" "$@" --bundle "$base" ;;
+  ""|-h|--help) exec python3 -I -B "$load" --help ;;
+  *) echo 'Choose capacity, local, aws or laptop. Run agentuplink-load --help for options.' >&2; exit 2 ;;
+esac
+"""
 
 
 def install_terminal_shortcuts(base, labels):
@@ -62,6 +82,67 @@ def _put(path, data, mode):
         os.fchmod(output.fileno(), mode)
         output.write(data)
     os.replace(tmp, path)
+
+
+def _load_binaries(app, source):
+    """Install a matched pair for local tests without touching the live laptop exit."""
+    names = ("tunnel-relay", "tunnel-exit-node")
+    if not all((source / name).is_file() and os.access(source / name, os.X_OK) for name in names):
+        raise ValueError("A complete release binary pair is required.")
+    with tempfile.TemporaryDirectory(dir=app) as tmp:
+        digest = hashlib.sha256()
+        for name in names:
+            binary = Path(tmp) / name
+            shutil.copyfile(source / name, binary)
+            binary.chmod(0o700)
+            with binary.open("rb") as incoming:
+                digest.update(hashlib.file_digest(incoming, "sha256").digest())
+        destination = app / ("bin-" + digest.hexdigest())
+        if not os.path.lexists(destination):
+            os.rename(tmp, destination)
+        else:
+            if destination.is_symlink() or not destination.is_dir():
+                raise ValueError("Unexpected local load binary directory.")
+            for name in names:
+                existing = destination / name
+                if existing.is_symlink() or not existing.is_file() or existing.stat().st_mode & 0o077:
+                    raise ValueError("Unexpected local load binary.")
+                with existing.open("rb") as old, (Path(tmp) / name).open("rb") as new:
+                    if hashlib.file_digest(old, "sha256").digest() != hashlib.file_digest(new, "sha256").digest():
+                        raise ValueError("Mismatched local load binary.")
+        return destination.name
+
+
+def install_load(base, domain, group, service, *, terminal_shortcuts=False, binary_dir=None):
+    """Upgrade just the synthetic fixture. Leave existing operator scripts and keys in place."""
+    base = base.expanduser().resolve(strict=True)
+    if (base.is_relative_to(REPO_ROOT) or base.stat().st_uid != os.getuid()
+            or base.stat().st_mode & 0o077 or domain != LOAD_DOMAIN):
+        raise ValueError("Use the private synthetic demo bundle.")
+    _group_command(domain, group, service)  # Validate the two UUIDs before writing anything.
+    if json.loads((base / "manifest.json").read_text()).get("synthetic") is not True:
+        raise ValueError("Use the synthetic demo.")
+    app = base / "app/http-load"
+    for directory in (base / "app", app, app / "scripts", app / "examples", app / "deploy", app / "deploy/aws"):
+        directory.mkdir(exist_ok=True, mode=0o700)
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("Use a private, user-owned directory for the load fixture.")
+    for relative in (
+        "scripts/http-load.py", "scripts/http-load.cjs", "scripts/http-load-origin.cjs",
+        "scripts/http-load-report.cjs", "scripts/http-load-metrics.cjs", "scripts/http-load-demo.cjs",
+        "deploy/aws/local_demo.py", "deploy/aws/prepare.py", "deploy/aws/status.py",
+        "examples/cloudfront-relay.toml", "examples/m6-catalog-proxy.toml", "examples/http-proxy-client.toml",
+    ):
+        _put(app / relative, (REPO_ROOT / relative).read_text(), 0o600)
+    _put(base / "load-targets.json", json.dumps(dict(domain=domain, group=group, service=service)) + "\n", 0o600)
+    launcher = LOAD_LAUNCHER
+    if binary_dir is not None:
+        pair = _load_binaries(app, binary_dir)
+        launcher = launcher.replace("app/target/debug", f"app/http-load/{pair}")
+    _put(base / "Test HTTP load.command", launcher, 0o700)
+    if terminal_shortcuts:
+        install_terminal_shortcuts(base, ["Test HTTP load"])
 
 
 def _group_command(domain, group, service):
@@ -100,7 +181,7 @@ def setup(root, domain, binary_dir, group=None, service=None, *, terminal_shortc
             raise ValueError("Prepare a device and offline signing bundle first")
     app = base / "app"
     scripts, examples, binaries = app / "deploy/aws", app / "examples", app / "target/debug"
-    for directory in (scripts, examples, binaries):
+    for directory in (app, scripts, examples, binaries):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     for script in ("prepare.py", "status.py", "approve.py", "check-guest.py", "local_demo.py", "viewer_roots.py"):
         _put(scripts / script, Path(__file__).with_name(script).read_text(), 0o600)
@@ -158,6 +239,8 @@ tunnel-exit-node connect --config "$PWD/device/client.toml"
         subprocess.run(["/bin/zsh", "-n", str(dest)], check=True)
     if terminal_shortcuts:
         install_terminal_shortcuts(base, shortcuts)
+    if group_command and domain == LOAD_DOMAIN:
+        install_load(base, domain, group, service, terminal_shortcuts=terminal_shortcuts)
 
 
 if __name__ == "__main__":
@@ -165,19 +248,27 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--domain", required=True)
-    parser.add_argument("--bin", type=Path, default=REPO_ROOT / "target/debug")
+    parser.add_argument("--bin", type=Path, help="binary directory, with --load-only affects only local tests")
     parser.add_argument("--group", help="hosted group UUID for the optional curl shortcut")
     parser.add_argument("--service", help="hosted group service UUID for the optional curl shortcut")
     parser.add_argument("--terminal-shortcuts", action="store_true",
                         help="also link space-free commands under ~/.local/bin on the operator Mac")
+    parser.add_argument("--load-only", action="store_true", help="only install the synthetic HTTP load tester")
     args = parser.parse_args()
     try:
-        setup(args.bundle, args.domain, args.bin, args.group, args.service,
-              terminal_shortcuts=args.terminal_shortcuts)
+        if args.load_only:
+            install_load(args.bundle, args.domain, args.group, args.service,
+                         terminal_shortcuts=args.terminal_shortcuts, binary_dir=args.bin)
+        else:
+            setup(args.bundle, args.domain, args.bin or REPO_ROOT / "target/debug", args.group, args.service,
+                  terminal_shortcuts=args.terminal_shortcuts)
     except FileExistsError:
         sys.exit("Another shortcut exists. Check ~/.local/bin or use the Finder launchers in the bundle.")
     except (ValueError, OSError, subprocess.SubprocessError):
         sys.exit("Check the private bundle, server hostname and required binaries.")
-    if args.terminal_shortcuts:
+    if args.load_only:
+        print("Installed the private HTTP load tester. Run agentuplink-load --help with terminal shortcuts.")
+    elif args.terminal_shortcuts:
         print("Run ~/.local/bin/agentuplink-approve for your browser or an invited guest.")
-    print("Installed private demo shortcuts. Only enrollment-verifier.json goes to the demo host.")
+    if not args.load_only:
+        print("Installed private demo shortcuts. Only enrollment-verifier.json goes to the demo host.")

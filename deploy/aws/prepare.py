@@ -30,6 +30,7 @@ import tomllib
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_BIN_DIR = REPO_ROOT / "target/debug"
 CERT_DAYS = 45
 DEFAULT_HOST = "dexample.cloudfront.net"
 DEFAULT_UPSTREAM = "https://api.example.com"
@@ -457,10 +458,10 @@ def _validate_upstream(value: str) -> str:
     return value
 
 
-def _make_device_key(device: Path, client_config: Path) -> Path:
+def _make_device_key(device: Path, client_config: Path, bin_dir: Path = DEFAULT_BIN_DIR) -> Path:
     key = device / "credentials/device-key.pem"
     csr = device / "credentials/device.csr"
-    client_binary = REPO_ROOT / "target/debug/tunnel-exit-node"
+    client_binary = bin_dir / "tunnel-exit-node"
     algorithm = _config_certificate_algorithm(client_config)
     if client_binary.is_file() and os.access(client_binary, os.X_OK):
         _run_binary(
@@ -652,8 +653,8 @@ def _write_jwt_manifest(root: Path, hostname: str, upstream: str, role: str) -> 
     _write(root / "manifest.json", json.dumps(manifest, indent=2) + "\n")
 
 
-def _verify_available_binaries(root: Path) -> None:
-    relay = REPO_ROOT / "target/debug/tunnel-relay"
+def _verify_available_binaries(root: Path, bin_dir: Path = DEFAULT_BIN_DIR) -> None:
+    relay = bin_dir / "tunnel-relay"
     if (root / "relay/relay.toml").exists() and relay.is_file() and os.access(relay, os.X_OK):
         _run_binary(relay, ["check-serve-config", "--config", "relay/relay.toml"], cwd=root)
         if (root / "relay/records.toml").exists():
@@ -665,12 +666,12 @@ def _verify_available_binaries(root: Path) -> None:
                 "relay/records.toml",
                 "--dry-run",
             ], cwd=root)
-    client = REPO_ROOT / "target/debug/tunnel-exit-node"
+    client = bin_dir / "tunnel-exit-node"
     if (root / "device/client.toml").exists() and client.is_file() and os.access(client, os.X_OK):
         _run_binary(client, ["config", "check", "--config", "device/client.toml"], cwd=root)
 
 
-def _prepare_client(root: Path, hostname: str, upstream: str, scratch: Path) -> None:
+def _prepare_client(root: Path, hostname: str, upstream: str, scratch: Path, bin_dir: Path) -> None:
     device, private, relay = root / "device", root / "private-ca", root / "relay"
     _mkdir(device)
     _mkdir(device / "credentials")
@@ -690,7 +691,7 @@ def _prepare_client(root: Path, hostname: str, upstream: str, scratch: Path) -> 
         "Agent Uplink synthetic device CA",
         algorithm=certificate_algorithm,
     )
-    device_csr = _make_device_key(device, client_config)
+    device_csr = _make_device_key(device, client_config, bin_dir)
     device_cert = device / "credentials/device-cert.pem"
     _sign(
         device_csr,
@@ -811,6 +812,8 @@ def prepare_bundle(
     hostname: str = DEFAULT_HOST,
     upstream: str = DEFAULT_UPSTREAM,
     role: str = "full",
+    *,
+    bin_dir: Path = DEFAULT_BIN_DIR,
 ) -> Path:
     """Generate only the requested side. The two roles exchange public files."""
     if role not in {"client", "host", "full"}:
@@ -825,11 +828,11 @@ def prepare_bundle(
                 _mkdir(path)
             with tempfile.TemporaryDirectory(dir=root / "private-ca") as temporary:
                 if role in ("client", "full"):
-                    _prepare_client(root, hostname, upstream, Path(temporary))
+                    _prepare_client(root, hostname, upstream, Path(temporary), bin_dir)
                 if role in ("host", "full"):
                     _prepare_host(root, Path(temporary))
             _write_jwt_manifest(root, hostname, upstream, role)
-            _verify_available_binaries(root)
+            _verify_available_binaries(root, bin_dir)
             return root
         except BaseException:
             shutil.rmtree(root, ignore_errors=True)

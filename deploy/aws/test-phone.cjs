@@ -214,6 +214,7 @@ test('group run requests reject mixed selectors, non-canonical UUIDs and unknown
   const cookie = pair.cookie.split(';')[0];
   assert.equal((await send('approve', {code: pair.data.code}, '', auth)).status, 200);
   const invalid = [
+    {...groupSample, path: '/load/0/0?upload=0&download=256'},
     {...groupSample, device: groupTargets[1].device},
     {...groupSample, extra: 'not allowed'},
     {...groupSample, group: '00000000-0000-0000-0000-000000000000'},

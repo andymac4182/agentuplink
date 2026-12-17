@@ -201,6 +201,7 @@ function render() {
       <p>Have an invitation? <a href="https://demo.agentuplink.dev/enroll">Connect your computer ↗</a> to test a new exit node on its own or in a group. For your own deployment, <a href="/docs/configure">configure an exit node</a>.</p>
     </div>
   </div>
+  <p>To compare response times through two hosted exits and a laptop, see <a href="/docs/production#load">HTTP load testing</a>. The operator runs the measurements separately from the guest walkthrough.</p>
   <h2>Try the request on your relay</h2>
   <p>This walkthrough runs entirely in your browser. The example below needs a running relay, an enrolled exit node and a token with <code>http:invoke</code>. Use Bash and curl with OpenSSL 3.5 or newer for hybrid TLS 1.3. Replace the relay hostname and catalog IDs before running the command. Enter the caller token at the hidden prompt.</p>
   <div class="hp-command"><button type="button" hidden>Copy curl</button><pre><code>${escape(statusCall)}</code></pre></div>

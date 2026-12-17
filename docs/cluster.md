@@ -88,6 +88,15 @@ Planned authorization snapshots have a five-second maximum lifetime measured fro
 
 Before dispatch, the device's effective permission is the intersection of the bound grant, an unexpired catalog snapshot, current ownership confirmation, and local allowlists. Transport replay does not bypass a revoked grant. Already executing operations follow adapter-specific cancellation/outcome semantics. Durable catalog availability does not renew a failed ephemeral owner lease, and an ephemeral lease does not authorize work when the catalog policy snapshot expires.
 
+For a stream addressed to one device, the ingress and the owner each
+read that device's visible services from the authenticated principal's
+tenant. Redis checks the device index, active tenant and membership, and
+current service grants in one script. The complete visible service set on
+that device preserves ambiguous-name rejection. Group selection still
+reads the eligible devices first. Neither visibility read authorizes a
+dispatch. The relay repeats the operation grant and owner checks and the
+device enforces its own admission checks.
+
 ### Device authorization confirmation
 
 The device enforces this five-second authorization deadline independently of the longer ownership confirmation. A grant revision alone is insufficient. Each admitted logical stream has one frozen authorization context containing its principal, tenant/device/service, mount or capability scope, effective permission digest, and authorization revision. The initial `OPEN` may allocate a bounded pending context, but the device cannot dispatch an adapter request until that context receives the following confirmation.

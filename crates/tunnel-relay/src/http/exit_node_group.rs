@@ -23,6 +23,7 @@ use super::{
     forward::{forwards_workload, proxy_group_capability_matches},
     is_no_live_owner, peer_failure_response,
 };
+use crate::actor::HttpGroupAvailability;
 use crate::peer_runtime::peer_readiness::PeerRouteTarget;
 
 /// Limit the authority work any one admitted request can cause. Never choose
@@ -122,7 +123,11 @@ fn unavailable() -> Response {
     failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched")
 }
 
-async fn online(state: &HttpState, scope: Scope, device: Uuid) -> Result<bool, Response> {
+async fn availability(
+    state: &HttpState,
+    scope: Scope,
+    device: Uuid,
+) -> Result<HttpGroupAvailability, Response> {
     let owner = if let Some(peer) = &state.peer {
         // A cached route can survive a handover. A group request always
         // starts from a fresh owner read and the signed peer binding.
@@ -130,16 +135,25 @@ async fn online(state: &HttpState, scope: Scope, device: Uuid) -> Result<bool, R
             .resolve_fresh(OwnerScope::new(scope.tenant, device), Utc::now())
             .await
         {
-            Err(error) if is_no_live_owner(&error) => return Ok(false),
+            Err(error) if is_no_live_owner(&error) => return Ok(HttpGroupAvailability::Offline),
             Err(error) => return Err(peer_failure_response(error)),
             Ok(OwnerRoute::Remote {
                 peer: Some(binding),
                 ..
             }) => {
                 let target = PeerRouteTarget::from_verified_binding(&binding);
-                return Ok(!peer
-                    .peer_readiness()
-                    .is_some_and(|r| r.route_excused(&target)));
+                return Ok(
+                    if peer
+                        .peer_readiness()
+                        .is_some_and(|r| r.route_excused(&target))
+                    {
+                        HttpGroupAvailability::Offline
+                    } else {
+                        // A remote lease gives no visibility into a short local
+                        // freeze. Admission still goes to the exact owner.
+                        HttpGroupAvailability::Ready
+                    },
+                );
             }
             Ok(OwnerRoute::Remote { peer: None, .. }) => return Err(unavailable()),
             Ok(OwnerRoute::Local { owner }) => owner,
@@ -151,7 +165,7 @@ async fn online(state: &HttpState, scope: Scope, device: Uuid) -> Result<bool, R
             .await
             .map_err(catalog_error)?
         else {
-            return Ok(false);
+            return Ok(HttpGroupAvailability::Offline);
         };
         owner
     };
@@ -159,13 +173,39 @@ async fn online(state: &HttpState, scope: Scope, device: Uuid) -> Result<bool, R
         return Err(unavailable());
     }
     if owner.lease_expires_at <= Utc::now() {
-        return Ok(false);
+        return Ok(HttpGroupAvailability::Offline);
     }
     state
         .handle
-        .http_group_member_ready(owner.token)
+        .http_group_availability(owner.token)
         .await
         .map_err(|_| unavailable())
+}
+
+#[derive(Default)]
+struct Candidates {
+    ready: Vec<Uuid>,
+    frozen: Vec<Uuid>,
+}
+
+impl Candidates {
+    fn observe(&mut self, device: Uuid, state: HttpGroupAvailability) {
+        match state {
+            HttpGroupAvailability::Ready => self.ready.push(device),
+            HttpGroupAvailability::ScheduledFreeze => self.frozen.push(device),
+            HttpGroupAvailability::Offline => {}
+        }
+    }
+
+    fn preferred(self) -> Vec<Uuid> {
+        // Preserve the owner's ordinary bounded FIFO when every remaining
+        // member is frozen. Never add a second wait queue at the ingress.
+        if self.ready.is_empty() {
+            self.frozen
+        } else {
+            self.ready
+        }
+    }
 }
 
 async fn select(
@@ -194,7 +234,7 @@ async fn select(
     }
 
     let mut authorized = false;
-    let mut ready = Vec::new();
+    let mut candidates = Candidates::default();
     for device in members {
         // List visibility alone is not a grant to invoke HTTP. Check before
         // consulting presence, then repeat the ordinary exact service check
@@ -217,9 +257,7 @@ async fn select(
             continue;
         }
         authorized = true;
-        if online(state, scope, device).await? {
-            ready.push(device);
-        }
+        candidates.observe(device, availability(state, scope, device).await?);
     }
     if !authorized {
         return Err(error_response(
@@ -229,6 +267,7 @@ async fn select(
             "not_dispatched",
         ));
     }
+    let ready = candidates.preferred();
     if ready.is_empty() {
         return Err(failure_outcome("DEVICE_OFFLINE", "not_dispatched"));
     }
@@ -276,6 +315,24 @@ mod tests {
             group: id(3),
             service: id(4),
             workload: false,
+        }
+    }
+
+    #[test]
+    fn a_ready_sibling_wins_and_simultaneous_freezes_keep_the_normal_hold() {
+        use HttpGroupAvailability::{Offline, Ready, ScheduledFreeze as Frozen};
+        for (states, expected) in [
+            ([Offline, Offline, Offline], vec![]),
+            ([Offline, Frozen, Offline], vec![id(2)]),
+            ([Frozen, Offline, Frozen], vec![id(1), id(3)]),
+            ([Ready, Frozen, Ready], vec![id(1), id(3)]),
+            ([Frozen, Ready, Offline], vec![id(2)]),
+        ] {
+            let mut candidates = Candidates::default();
+            for (key, state) in [id(1), id(2), id(3)].into_iter().zip(states) {
+                candidates.observe(key, state);
+            }
+            assert_eq!(candidates.preferred(), expected);
         }
     }
 

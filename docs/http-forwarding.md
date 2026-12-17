@@ -19,6 +19,13 @@ Read [runtime.md](runtime.md), [cluster.md](cluster.md), and [protocol.md](proto
 
 ## One exchange, one stream
 
+An [idle HTTP/1.1 connection](http-proxy.md#origin-connection-reuse)
+can serve sequential exchanges at one exit. Each exchange still uses a
+new authorized tunnel stream. The optional `http_pool_scope` travels on
+the outer `OPEN` only. It stays out of the record codec, the caller and
+destination headers, and the private peer request. After the exit hands
+a request to its origin connection, it never retries it on a fresh socket.
+
 An authorized `OPEN` selects a fixed device export, its application compatibility profile, and `http-forward/1`. The accepted context binds tenant, principal, device, service, owner token, grant version, operation/request IDs, deadline, and negotiated byte limits. These authoritative fields are outside the HTTP heads. The caller cannot override them with HTTP headers, JSON fields, paths, or an embedded URL.
 
 One admitted logical stream contains exactly one HTTP request in the owner→device direction and one HTTP response in the device→owner direction. A second HTTP request needs a new stream. A long-lived SSE GET keeps its stream; concurrent ACP POSTs get separate streams bound to the same independently authorized ACP connection. There is no HTTP pipelining or request multiplexing inside one logical stream.

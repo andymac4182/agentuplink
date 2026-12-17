@@ -76,7 +76,11 @@ redis_namespace = "production"
 Require no eviction. A new Redis run ID fences admission. Follow
 [recovery and restart checks](operator.md#4-service-installation-upgrade-backup-and-recovery) before resuming traffic.
 The relay must have the commands and scripting permissions needed by the
-catalog. Test the chosen engine and parameter group before production.
+catalog. The selected-device lookup requires `SISMEMBER` on the tenant
+index and `HMGET` for catalog fields inside the Lua script. Test the chosen
+engine, ACL and parameter group before production. Run a direct request and
+a group request, revoke one grant, then confirm the revoked member receives
+no new calls.
 [Local Valkey tests](../scripts/test-valkey-tls.py) cover a named ACL user,
 CA verification, durable catalog writes, revocation and restart with a
 disposable container. A live managed endpoint is a separate acceptance step.

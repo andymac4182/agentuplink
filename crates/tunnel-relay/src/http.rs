@@ -2801,7 +2801,6 @@ pub(crate) async fn service_and_grant_of_type(
     service: &str,
     service_type: &str,
 ) -> Result<(Uuid, tunnel_catalog::GrantSnapshot, serde_json::Value), Response> {
-    let filter = DeviceListFilter::default();
     let Some(catalog) = state.catalog.as_ref() else {
         return Err(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2810,13 +2809,13 @@ pub(crate) async fn service_and_grant_of_type(
             "not_dispatched",
         ));
     };
-    let devices = catalog
-        .list_devices_filtered(consumer, &filter, Utc::now())
+    // Re-read the selected device even after group selection. The complete
+    // visible service list is needed to reject ambiguous labels.
+    let device = catalog
+        .visible_device(consumer, device_id, Utc::now())
         .await
-        .map_err(catalog_error)?;
-    let device = devices
-        .into_iter()
-        .find(|summary| summary.device_id == device_id)
+        .map_err(catalog_error)?
+        .filter(|device| device.tenant_id == consumer.tenant_id && device.device_id == device_id)
         .ok_or_else(|| {
             error_response(
                 StatusCode::NOT_FOUND,
@@ -4246,13 +4245,11 @@ async fn owner_stream_grant_of_type(
     service_type: &str,
     operation: &str,
 ) -> Result<(tunnel_catalog::GrantSnapshot, serde_json::Value), PeerRuntimeError> {
-    let devices = catalog
-        .list_devices_filtered(consumer, &DeviceListFilter::default(), Utc::now())
+    let Some(device) = catalog
+        .visible_device(consumer, device_id, Utc::now())
         .await
-        .map_err(|_| PeerRuntimeError::Membership(OWNER_DEVICE_CATALOG_UNAVAILABLE.to_owned()))?;
-    let Some(device) = devices
-        .into_iter()
-        .find(|device| device.device_id == device_id)
+        .map_err(|_| PeerRuntimeError::Membership(OWNER_DEVICE_CATALOG_UNAVAILABLE.to_owned()))?
+        .filter(|device| device.tenant_id == consumer.tenant_id && device.device_id == device_id)
     else {
         return Err(PeerRuntimeError::Membership(
             "service is not available".to_owned(),

@@ -45,6 +45,38 @@ pub(super) const HTTP_FORWARD_OPERATION: &str = "http_forward";
 /// does not serve a refusal rather than a surprise.
 pub(super) const FS_STREAM_OPERATION: &str = "fs_9p";
 
+/// Opaque, authenticated HTTP origin-pool identity supplied by the relay.
+///
+/// It is intentionally private to the exit's HTTP adapter: handlers may use
+/// it for connection reuse, but it is not a public request header or an
+/// authorization primitive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HttpPoolScope([u8; 32]);
+
+impl HttpPoolScope {
+    fn parse(value: &str) -> Option<Self> {
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        {
+            return None;
+        }
+        let mut bytes = [0_u8; 32];
+        for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            let high = pair[0] - if pair[0] <= b'9' { b'0' } else { b'a' - 10 };
+            let low = pair[1] - if pair[1] <= b'9' { b'0' } else { b'a' - 10 };
+            bytes[index] = (high << 4) | low;
+        }
+        Some(Self(bytes))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(value: u8) -> Self {
+        Self([value; 32])
+    }
+}
+
 /// How far past the bridge's own terminal bound the actor's operation
 /// deadline for an admitted HTTP exchange lies.  The bridge ends the
 /// exchange itself, with the right code; the actor's deadline is only the
@@ -482,6 +514,7 @@ impl M2Actor {
         service_id: &str,
         export: HttpExport,
         receive_window: u64,
+        pool_scope: Option<&str>,
     ) -> DeviceHttpState {
         let (notifier, signal) = reset_signal_pair();
         let (request_tx, request_rx, request_handoff) = channel(HANDOFF_CAPACITY);
@@ -503,6 +536,7 @@ impl M2Actor {
         let slot = Arc::clone(&body_stats);
         let handler = Arc::clone(&export.handler);
         let service_id = service_id.to_owned();
+        let pool_scope = pool_scope.and_then(HttpPoolScope::parse);
         // The caller settled this exchange's bounds at admission
         // (`http_exchange_bounds`, M4-71): the head bound, then the export's
         // absolute deadline.
@@ -517,7 +551,10 @@ impl M2Actor {
                 request_rx,
                 response_tx,
                 pause,
-                move |request| {
+                move |mut request| {
+                    if let Some(scope) = pool_scope {
+                        request.extensions_mut().insert(scope);
+                    }
                     let _ = slot.set(request.body().stats());
                     handler.call(request)
                 },
@@ -1389,6 +1426,30 @@ fn merge_json(target: &mut serde_json::Value, extra: serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_pool_scope_requires_canonical_lowercase_sha256_hex() {
+        let valid = "01".repeat(32);
+        assert!(matches!(
+            HttpPoolScope::parse(&valid),
+            Some(scope) if scope == HttpPoolScope([0x01; 32])
+        ));
+        let malformed = [
+            String::new(),
+            "0".repeat(63),
+            "0".repeat(65),
+            "0123456789ABCDEF".repeat(4),
+            "g".repeat(64),
+        ];
+        for malformed in &malformed {
+            assert!(HttpPoolScope::parse(malformed).is_none(), "{malformed:?}");
+        }
+        assert!(
+            Option::<&str>::None
+                .and_then(HttpPoolScope::parse)
+                .is_none()
+        );
+    }
 
     // Direct claim/slot ordering controls, not an executed multi-worker reset
     // schedule. The real provider/actor coverage lives in fs_report_retirement.

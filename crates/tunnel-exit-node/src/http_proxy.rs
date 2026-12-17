@@ -7,7 +7,11 @@
 //! scheme, port, or path prefix.
 
 mod destination;
+mod idle;
+#[cfg(test)]
+mod reuse_tests;
 
+use std::net::SocketAddr;
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicUsize, Ordering},
@@ -23,8 +27,10 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
+use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tunnel_http_bridge::{BridgeConfig, ChannelBody, HandlerCancellation};
 use tunnel_http_forward::proxy::{
     DEFAULT_REQUEST_BYTES, DEFAULT_RESPONSE_BYTES, REQUEST_HEADERS, RESPONSE_HEADERS,
@@ -32,6 +38,7 @@ use tunnel_http_forward::proxy::{
 };
 
 use crate::http_forward::{HttpBody, HttpExport, HttpHandler, HttpHandlerError, HttpHandlerFuture};
+use crate::m2_runtime::HttpPoolScope;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -81,26 +88,26 @@ impl HttpProxyConfig {
     /// Build the authenticated `http-forward/1` export.
     ///
     /// The returned handler owns no listener and consults no ambient proxy
-    /// configuration.  It opens a direct TCP connection to the validated
-    /// configured origin, optionally wraps it in rustls, and runs a hyper HTTP/1
-    /// client connection with the request body streamed through the bounded
-    /// bridge body.
+    /// configuration. Each request rechecks the origin's address policy.
+    /// HTTP/1 connections may be reused after complete responses within a
+    /// single authenticated grant and session. Exports translating workload
+    /// credentials always dial a new connection.
     pub fn export(&self) -> Result<HttpExport, &'static str> {
-        self.validate()?;
+        let origins = destination::pool(self)?;
         let mut profile = policies(DEFAULT_REQUEST_BYTES, DEFAULT_RESPONSE_BYTES)?;
         if self.forward_authorization {
             allow_workload_authorization(&mut profile.request)?;
         }
-        let config = self.clone();
-        // This state belongs to the exported handler, rather than to an
-        // individual request, so round-robin selection survives every bridge
-        // call made through this export.
-        let next_candidate = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(Proxy {
+            config: self.clone(),
+            origins,
+            next_candidate: AtomicUsize::new(0),
+            idle: Arc::new(idle::Pool::default()),
+        });
         let handler: Arc<dyn HttpHandler> =
             Arc::new(move |request: Request<ChannelBody>| -> HttpHandlerFuture {
-                let config = config.clone();
-                let next_candidate = Arc::clone(&next_candidate);
-                Box::pin(async move { serve_request(&config, request, next_candidate).await })
+                let state = Arc::clone(&state);
+                Box::pin(async move { serve_request(&state, request).await })
             });
         Ok(HttpExport {
             profile: Arc::new(profile),
@@ -110,10 +117,18 @@ impl HttpProxyConfig {
     }
 }
 
+/// This state belongs to one export. A candidate index always names the
+/// same scheme, origin authority and TLS name, even with an overridden Host.
+struct Proxy {
+    config: HttpProxyConfig,
+    origins: Vec<destination::ParsedUpstream>,
+    next_candidate: AtomicUsize,
+    idle: Arc<idle::Pool>,
+}
+
 async fn serve_request(
-    config: &HttpProxyConfig,
+    proxy: &Proxy,
     request: Request<ChannelBody>,
-    next_candidate: Arc<AtomicUsize>,
 ) -> Result<Response<HttpBody>, HttpHandlerError> {
     let cancellation = request
         .extensions()
@@ -123,125 +138,99 @@ async fn serve_request(
     if cancellation.is_cancelled() {
         return Err(HttpHandlerError);
     }
-    // If this future fails or is dropped before the head is handed back,
-    // stop the connection driver even when no bridge token was provided.
     let cancel_on_failure = cancellation.clone().drop_guard();
-
+    let config = &proxy.config;
     let (parts, body) = request.into_parts();
     reject_device_destination_headers(&parts.headers)?;
     if parts.method == http::Method::CONNECT {
         return Err(HttpHandlerError);
     }
     let uri = origin_form_uri(&parts.uri)?;
-    let origins = destination::pool(config).map_err(|_| HttpHandlerError)?;
-    let initial = next_candidate.fetch_add(1, Ordering::Relaxed) % origins.len();
+    let authorization = workload_authorization(&parts.headers, config.forward_authorization)?;
+    // A binding comes only from the authorized OPEN. A caller cannot ask for
+    // a connection by header. Keep credential-translating exports single use.
+    let scope = parts
+        .extensions
+        .get::<HttpPoolScope>()
+        .copied()
+        .filter(|_| !config.forward_authorization);
+    let origins = &proxy.origins;
+    let initial = proxy.next_candidate.fetch_add(1, Ordering::Relaxed) % origins.len();
     let host = HeaderValue::from_str(
         destination::request_host(config, &origins[initial])
             .map_err(|_| HttpHandlerError)?
             .as_str(),
     )
     .map_err(|_| HttpHandlerError)?;
-    let authorization = workload_authorization(&parts.headers, config.forward_authorization)?;
     let mut request = build_upstream_request(parts, body, uri, host, authorization)?;
-
-    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
     for offset in 0..origins.len() {
         let index = (initial + offset) % origins.len();
-        let now = tokio::time::Instant::now();
+        let now = Instant::now();
         if now >= deadline {
             break;
         }
-        let remaining_candidates = (origins.len() - offset) as u32;
-        let attempt_deadline = if remaining_candidates == 1 {
-            deadline
-        } else {
-            now + deadline.saturating_duration_since(now) / remaining_candidates
-        };
-        if attempt_deadline <= now {
-            continue;
-        }
+        let remaining = (origins.len() - offset) as u32;
+        let until = now + deadline.saturating_duration_since(now) / remaining;
         let candidate = &origins[index];
-        let tcp = tokio::select! {
+        let key = scope.map(|scope| idle::Key {
+            scope,
+            candidate: index,
+        });
+        let mut connection = tokio::select! {
+            biased;
             _ = cancellation.cancelled() => return Err(HttpHandlerError),
-            result = destination::connect_origin(config, candidate, attempt_deadline) => {
-                match result {
-                    Ok(tcp) => tcp,
-                    Err(_) => continue,
-                }
+            result = timeout_at(until, connect(proxy, candidate, key, until)) => match result {
+                Ok(Ok(connection)) => connection,
+                _ => continue,
             }
         };
-
-        let attempt_cancellation = cancellation.child_token();
-        if candidate.scheme == "https" {
-            let name = server_name(&candidate.host)?;
-            let tls = tokio::select! {
-                _ = cancellation.cancelled() => return Err(HttpHandlerError),
-                result = tokio::time::timeout_at(
-                    attempt_deadline,
-                    TlsConnector::from(client_config()).connect(name, tcp),
-                ) => match result {
-                    Ok(Ok(tls)) => tls,
-                    Ok(Err(_)) | Err(_) => continue,
-                },
-            };
-            let mut sender =
-                match prepare_upstream(tls, &attempt_cancellation, attempt_deadline).await {
-                    Ok(sender) => sender,
-                    Err(_) if cancellation.is_cancelled() => return Err(HttpHandlerError),
-                    Err(_) => continue,
-                };
-            if sender_ready(&mut sender, &attempt_cancellation, attempt_deadline)
-                .await
-                .is_err()
-            {
-                if cancellation.is_cancelled() {
-                    return Err(HttpHandlerError);
-                }
-                attempt_cancellation.cancel();
-                continue;
-            }
-            // Sending the request is the handoff boundary.  Any failure after
-            // this point is terminal and must never replay the request on a
-            // different origin.
-            if config.host_header.is_none() {
-                let host = HeaderValue::from_str(candidate.authority.as_str())
-                    .map_err(|_| HttpHandlerError)?;
-                request.headers_mut().insert(header::HOST, host);
-            }
-            let response = send_upstream(sender, request, cancellation.clone()).await?;
-            let response = response_to_handler(response)?;
-            cancel_on_failure.disarm();
-            return Ok(response);
-        }
-
-        let mut sender = match prepare_upstream(tcp, &attempt_cancellation, attempt_deadline).await
-        {
-            Ok(sender) => sender,
-            Err(_) if cancellation.is_cancelled() => return Err(HttpHandlerError),
-            Err(_) => continue,
-        };
-        if sender_ready(&mut sender, &attempt_cancellation, attempt_deadline)
-            .await
-            .is_err()
-        {
-            if cancellation.is_cancelled() {
-                return Err(HttpHandlerError);
-            }
-            attempt_cancellation.cancel();
-            continue;
-        }
-        // Sending the request is the handoff boundary; see the TLS branch.
-        if config.host_header.is_none() {
+        if config.host_header.is_none() && index != initial {
             let host = HeaderValue::from_str(candidate.authority.as_str())
                 .map_err(|_| HttpHandlerError)?;
             request.headers_mut().insert(header::HOST, host);
         }
-        let response = send_upstream(sender, request, cancellation.clone()).await?;
-        let response = response_to_handler(response)?;
+        // This is the one handoff boundary, for a fresh or reused socket.
+        // Even a stale keep-alive failure here is terminal. Never try a
+        // sibling or replay a request that could have reached the service.
+        let response = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(HttpHandlerError),
+            result = tokio::time::timeout(RESPONSE_HEAD_TIMEOUT, connection.sender.send_request(request)) => {
+                result.map_err(|_| HttpHandlerError)?.map_err(|_| HttpHandlerError)?
+            }
+        };
+        let destination = key.map(|key| (Arc::clone(&proxy.idle), key));
+        let response = response_to_handler(response, connection, destination, cancellation)?;
         cancel_on_failure.disarm();
         return Ok(response);
     }
     Err(HttpHandlerError)
+}
+
+async fn connect(
+    proxy: &Proxy,
+    candidate: &destination::ParsedUpstream,
+    key: Option<idle::Key>,
+    deadline: Instant,
+) -> Result<idle::Connection, HttpHandlerError> {
+    let approved = destination::approve(&proxy.config, candidate, deadline).await?;
+    if let Some(key) = key
+        && let Some(connection) = proxy.idle.take(key, &approved).await
+    {
+        return Ok(connection);
+    }
+    let (tcp, address) = approved.dial(deadline).await?;
+    if candidate.scheme == "https" {
+        let name = server_name(&candidate.host)?;
+        let tls = TlsConnector::from(client_config())
+            .connect(name, tcp)
+            .await
+            .map_err(|_| HttpHandlerError)?;
+        prepare_upstream(tls, address).await
+    } else {
+        prepare_upstream(tcp, address).await
+    }
 }
 
 fn build_upstream_request(
@@ -352,57 +341,32 @@ fn server_name(host: &str) -> Result<ServerName<'static>, HttpHandlerError> {
 
 async fn prepare_upstream<S>(
     stream: S,
-    cancellation: &CancellationToken,
-    deadline: tokio::time::Instant,
-) -> Result<http1::SendRequest<ChannelBody>, HttpHandlerError>
+    address: SocketAddr,
+) -> Result<idle::Connection, HttpHandlerError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (sender, connection) = tokio::select! {
-        _ = cancellation.cancelled() => return Err(HttpHandlerError),
-        result = tokio::time::timeout_at(
-            deadline,
-            http1::handshake(TokioIo::new(stream)),
-        ) => result.map_err(|_| HttpHandlerError)?.map_err(|_| HttpHandlerError)?,
-    };
-    let driver_cancellation = cancellation.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = driver_cancellation.cancelled() => {}
-            _ = connection => {}
-        }
-    });
-    Ok(sender)
-}
-
-async fn sender_ready(
-    sender: &mut http1::SendRequest<ChannelBody>,
-    cancellation: &CancellationToken,
-    deadline: tokio::time::Instant,
-) -> Result<(), HttpHandlerError> {
-    tokio::select! {
-        _ = cancellation.cancelled() => Err(HttpHandlerError),
-        result = tokio::time::timeout_at(deadline, sender.ready()) => {
-            result.map_err(|_| HttpHandlerError)?.map_err(|_| HttpHandlerError)
-        }
-    }
-}
-
-async fn send_upstream(
-    mut sender: http1::SendRequest<ChannelBody>,
-    request: Request<ChannelBody>,
-    cancellation: CancellationToken,
-) -> Result<Response<Incoming>, HttpHandlerError> {
-    tokio::select! {
-        _ = cancellation.cancelled() => Err(HttpHandlerError),
-        result = tokio::time::timeout(RESPONSE_HEAD_TIMEOUT, sender.send_request(request)) => {
-            result.map_err(|_| HttpHandlerError)?.map_err(|_| HttpHandlerError)
-        }
-    }
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| HttpHandlerError)?;
+    let driver = AbortOnDropHandle::new(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    sender.ready().await.map_err(|_| HttpHandlerError)?;
+    Ok(idle::Connection {
+        sender,
+        address,
+        driver,
+        created: Instant::now(),
+        exchanges: 0,
+    })
 }
 
 fn response_to_handler(
     response: Response<Incoming>,
+    connection: idle::Connection,
+    destination: Option<(Arc<idle::Pool>, idle::Key)>,
+    cancellation: CancellationToken,
 ) -> Result<Response<HttpBody>, HttpHandlerError> {
     let (parts, body) = response.into_parts();
     // Hyper has already consumed the HTTP/1 message framing. Never forward
@@ -418,9 +382,25 @@ fn response_to_handler(
             headers.append(name.clone(), value.clone());
         }
     }
-    let body = body
-        .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
-        .boxed();
+    // Leave delimiting to hyper. Conservatively exclude connection-close,
+    // close-delimited, HTTP/1.0 and nonstandard connection semantics.
+    let persistent = parts.version == Version::HTTP_11
+        && (parts.headers.contains_key(header::CONTENT_LENGTH)
+            || parts.headers.contains_key(header::TRANSFER_ENCODING)
+            || parts.status == http::StatusCode::NO_CONTENT)
+        && parts
+            .headers
+            .get_all(header::CONNECTION)
+            .iter()
+            .all(|value| value.as_bytes().eq_ignore_ascii_case(b"keep-alive"));
+    let body = idle::ResponseBody::new(
+        body,
+        connection,
+        destination.filter(|_| persistent),
+        cancellation,
+    )
+    .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+    .boxed();
     Response::builder()
         .status(parts.status)
         .version(Version::HTTP_11)
@@ -870,7 +850,11 @@ mod tests {
         request
             .extensions_mut()
             .insert(HandlerCancellation(cancellation.clone()));
-        let response = serve_request(&config, request, Arc::new(AtomicUsize::new(0)))
+        let response = config
+            .export()
+            .expect("valid proxy")
+            .handler
+            .call(request)
             .await
             .expect("proxy response");
         assert_eq!(response.status(), http::StatusCode::OK);
@@ -937,7 +921,11 @@ mod tests {
         request
             .extensions_mut()
             .insert(HandlerCancellation(cancellation.clone()));
-        let response = serve_request(&config, request, Arc::new(AtomicUsize::new(0)))
+        let response = config
+            .export()
+            .expect("valid proxy")
+            .handler
+            .call(request)
             .await
             .expect("proxy response");
         assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
@@ -966,7 +954,11 @@ mod tests {
             .body(ChannelBody::full(Bytes::new()))
             .expect("request");
         assert!(
-            serve_request(&config, request, Arc::new(AtomicUsize::new(0)))
+            config
+                .export()
+                .expect("valid proxy")
+                .handler
+                .call(request)
                 .await
                 .is_err()
         );
@@ -982,7 +974,11 @@ mod tests {
             .body(ChannelBody::full(Bytes::new()))
             .expect("request");
         assert!(
-            serve_request(&config, request, Arc::new(AtomicUsize::new(0)))
+            config
+                .export()
+                .expect("valid proxy")
+                .handler
+                .call(request)
                 .await
                 .is_err()
         );

@@ -172,7 +172,11 @@ HEADERS
 Each ingress relay rotates through authorized, eligible devices in UUID order
 for this tenant, caller, group and service. The relay checks fresh ownership,
 uses its local session state or a verified peer route, and rechecks the
-selected service and grant before opening a stream. A remote lease may still
+selected service and grant before opening a stream. During a scheduled
+handover, the relay prefers an eligible sibling over a locally frozen
+exit. If every eligible exit is locally frozen, normal round-robin
+selection and the bounded rotation hold still apply. A remote lease gives
+no immediate view of the remote owner's freeze. A remote lease may still
 be converging on a disconnect. A last-moment disconnect can therefore fail
 one call. The next request makes a fresh selection. No accepted request is
 replayed on a sibling. A group balances new requests and never migrates an
@@ -197,7 +201,9 @@ grant checks there. It does not fall back to an arbitrary remote device or
 caller-selected host.
 
 Try the [interactive group walkthrough](https://agentuplink.dev/docs/http-proxy#groups).
-For a disposable local run on a Unix host with Python 3.11+, OpenSSL 3, curl,
+Use the [load guide](http-load.md) to test payload size, concurrency and
+data-socket rotation through two exits.
+For a disposable local run on a Unix host with Python 3.11+, OpenSSL 3.5 or newer, curl,
 `redis-server`, and the pinned Rust toolchain, run
 
 ```sh
@@ -225,7 +231,7 @@ cargo build --locked -p tunnel-exit-node -p tunnel-relay
 python3 -B examples/envoy/verify.py
 ```
 
-The verifier requires Python 3.11+, OpenSSL 3, Node 20+, Docker with the
+The verifier requires Python 3.11+, OpenSSL 3.5 or newer, Node 26, Docker with the
 already-present pinned images, `redis-server` and `curl`; it uses
 `--pull=never` and only ephemeral loopback ports. It is synthetic/local-only,
 does not contact AWS or a live issuer, and does not prove a hosted Envoy or
@@ -266,6 +272,31 @@ Add the new service UUID and fixed origin to the device export. The caller chang
 ## Retry rules and limitations
 
 The relay and device do not replay an accepted request. A break or timeout can leave an upstream side effect ambiguous. A refusal marked retryable may include a bounded hint for an admission or rotation condition. Retry only before dispatch and only when the application can prove replay is safe. The client never follows redirects or forwards cookies or credentials. A grant covers all supported methods and paths on the selected origin. Expose only a service suitable for that caller.
+
+## Origin connection reuse
+
+The exit checks DNS and address policy on every request. After a complete
+HTTP/1.1 response it can reuse that socket for the same service, configured
+origin and approved peer IP and port. The relay adds an opaque
+`http_pool_scope` to the authorized HTTP `OPEN` metadata. It binds the
+tenant, principal, device, service, grant revision, session and epoch.
+The exit consumes this value internally. It never sends it as an HTTP
+header. Each request still goes through normal authentication, grants,
+ownership and stream admission.
+
+Each export holds at most 64 idle sockets, including pending returns.
+An idle socket expires after two seconds. Its reuse lifetime ends at
+60 seconds or 8,192 completed requests. An in-flight request keeps its
+socket until the exchange ends. Missing or malformed scope, workload
+authorization translation, a close response, cancellation, early
+response during upload or an incomplete response prevent reuse.
+No caller, token or body is queued in the idle pool.
+
+If the origin closes an idle connection during handoff, that request
+can fail with unknown execution. The exit never resends it. The next
+request can dial a fresh socket. The two WebSocket tunnel connections
+and the bounded third socket during rotation are independent of the
+HTTP connections from the exit to its configured destinations.
 
 ## Local verification
 

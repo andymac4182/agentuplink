@@ -111,6 +111,60 @@ to toggle B. Type `q` to stop the temporary exit nodes, relay and Redis.
 This exercise runs entirely on loopback. Use the phone test to demonstrate
 the real CloudFront connection.
 
+## Operator load tests
+
+Use the [HTTP load guide](../../docs/http-load.md) for repeatable tests
+on the operator Mac, the AWS exit group and the laptop exit. The guest
+portal accepts only its status paths. Keep the signing bundle on the
+operator Mac. Only the synthetic demo at `demo.agentuplink.dev` uses the
+two shared modes.
+
+On the existing two-exit demo host, after installing the replica and
+Node runtime, opt in with the two reviewed `scripts/http-load-{origin,demo}.cjs`
+files from the same checkout as the installer. From the checkout run
+
+```bash
+sudo python3 -I -B deploy/aws/install-load-fixture.py --enable scripts
+```
+
+This installs a versioned pair of scripts under `/opt/agentuplink` and a
+systemd drop-in for each existing loopback status service. It verifies the
+replica before changing the primary, keeps the original service users and
+network restrictions and restores the previous drop-ins if checks fail.
+Each check verifies status and a small reply. When enabled it also checks
+a chunked 1 MiB upload and every byte of a 4 MiB download over loopback.
+The only extra routes verify fixed synthetic uploads and generate fixed
+responses. No new instance, listener, catalog grant or DNS change is needed.
+To restore the original status handlers, run
+
+```bash
+sudo python3 -I -B deploy/aws/install-load-fixture.py --disable
+```
+
+On the operator Mac, new installs with the hosted group and service include
+the shortcut. For an existing prepared bundle, use its group ID and service
+ID. This updates only the test files and launcher.
+
+```bash
+python3 -I -B deploy/aws/operator.py --load-only --terminal-shortcuts \
+  --domain demo.agentuplink.dev --bundle "$B" --group "$GROUP_ID" --service "$SERVICE_ID" \
+  --bin /path/to/verified/release/binaries
+agentuplink-load capacity
+agentuplink-check
+agentuplink-load local
+agentuplink-load aws
+agentuplink-load laptop
+agentuplink-check
+```
+
+Close the interactive laptop demo before the last load test. The driver
+checks the laptop profile and starts and stops its own loopback origin
+and exit. Each run creates a private report directory and prints its path.
+Use the isolated local mode for saturation testing. The `--bin` option
+on `--load-only` installs a separate matched pair for the local and capacity
+checks. The laptop exit and the public service keep their deployed binaries.
+Omit `--bin` to use the existing demo binaries for local tests too.
+
 ## Budget and lifetime
 
 Northern Virginia list prices checked on 16 December 2026, in USD before tax.
@@ -391,7 +445,9 @@ python3 -B deploy/aws/operator.py --bundle "$B" --domain "$DEMO_DOMAIN" \
   --service "${SERVICE_ID:?set the shared status service UUID}" --terminal-shortcuts
 ```
 
-Omitting both group options leaves out `agentuplink-call` and `agentuplink-check`.
+Omitting both group options leaves out `agentuplink-call`, `agentuplink-check`
+and the [operator load shortcut](#operator-load-tests). The load shortcut
+is available for the prepared synthetic demo domain only.
 The curl shortcut looks for Homebrew curl on Apple Silicon and Intel first.
 It checks for OpenSSL 3.5 or newer before asking the demo issuer for a token.
 If the Mac has only the bundled LibreSSL build, use `agentuplink-check`
@@ -413,6 +469,7 @@ private bundle and bearer tokens on the operator side.
 | `agentuplink-enroll` | Enroll a new client.command |
 | `agentuplink-start` | Start local client.command |
 | `agentuplink-local-test` | Test two clients locally.command |
+| `agentuplink-load` | Test HTTP load.command (pass `local`, `aws` or `laptop` in Terminal) |
 
 The operator setup writes the launchers and a random enrollment password into the private bundle.
 Transfer **only** `enrollment-verifier.json` from that bundle to the
@@ -493,6 +550,9 @@ python3 -I -B deploy/aws/test-prepare-gateways.py
 python3 -I -B deploy/aws/test-enroll.py
 python3 -I -B deploy/aws/test-replica.py
 python3 -I -B deploy/aws/test-operator.py
+python3 -I -B deploy/aws/test-install-load-fixture.py
+python3 -I -B scripts/test_http_load.py
+node --test scripts/test-http-load*.cjs
 python3 -I -B deploy/aws/test-gateway-runtime.py
 python3 -I -B deploy/aws/test-live-status.py
 python3 -I -B deploy/aws/test-migrate-exit-node-groups.py

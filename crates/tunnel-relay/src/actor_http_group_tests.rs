@@ -13,6 +13,7 @@ use tunnel_protocol::rotation::{RecoveryReason, RotationPhase};
 use tunnel_protocol::rotation_control::RotationAttemptIdentity;
 use uuid::Uuid;
 
+use super::HttpGroupAvailability;
 use super::stream_identity_tests::admitted_control_actor;
 use super::{
     CarrierKey, Command, ControlOutbound, ControlRegistration, DataCarrier, DataOutbound,
@@ -87,7 +88,7 @@ impl ActorFixture {
     }
 
     fn ready(&self) -> bool {
-        self.actor.http_group_member_ready(&self.owner)
+        self.actor.http_group_availability(&self.owner) == HttpGroupAvailability::Ready
     }
 
     fn restore_carrier(&mut self) {
@@ -141,14 +142,18 @@ async fn handle_queries_the_actor_without_opening_a_stream() -> Result<(), Relay
         .expect("actor accepts fixture session");
     done_rx.await.expect("fixture session inserted");
 
-    assert!(handle.http_group_member_ready(owner.clone()).await?);
-    assert!(
-        !handle
-            .http_group_member_ready(OwnerToken {
+    assert_eq!(
+        handle.http_group_availability(owner.clone()).await?,
+        HttpGroupAvailability::Ready
+    );
+    assert_eq!(
+        handle
+            .http_group_availability(OwnerToken {
                 epoch: owner.epoch + 1,
                 ..owner
             })
-            .await?
+            .await?,
+        HttpGroupAvailability::Offline
     );
     // Keep the transport halves alive until after the actor replies.  The
     // variables also make the test explicit about using synthetic channels,
@@ -163,10 +168,16 @@ fn readiness_fails_closed_for_each_live_session_exclusion() {
 
     let mut wrong_tenant = fixture.owner.clone();
     wrong_tenant.tenant_id = Uuid::from_u128(0x7aff);
-    assert!(!fixture.actor.http_group_member_ready(&wrong_tenant));
+    assert_eq!(
+        fixture.actor.http_group_availability(&wrong_tenant),
+        HttpGroupAvailability::Offline
+    );
     let mut wrong_epoch = fixture.owner.clone();
     wrong_epoch.epoch += 1;
-    assert!(!fixture.actor.http_group_member_ready(&wrong_epoch));
+    assert_eq!(
+        fixture.actor.http_group_availability(&wrong_epoch),
+        HttpGroupAvailability::Offline
+    );
 
     fixture
         .actor
@@ -324,5 +335,22 @@ fn readiness_fails_closed_for_each_live_session_exclusion() {
     assert!(
         !fixture.ready(),
         "a stalled recovery cannot receive new HTTP work"
+    );
+}
+
+#[tokio::test]
+async fn scheduled_rotation_is_a_distinct_bounded_admission_hint() {
+    let mut fixture = ActorFixture::new();
+    assert!(fixture.ready());
+    fixture.actor.enter_rotation_freeze_for_test(&fixture.key);
+    assert_eq!(
+        fixture.actor.http_group_availability(&fixture.owner),
+        HttpGroupAvailability::ScheduledFreeze
+    );
+    let mut stale = fixture.owner.clone();
+    stale.epoch += 1;
+    assert_eq!(
+        fixture.actor.http_group_availability(&stale),
+        HttpGroupAvailability::Offline
     );
 }

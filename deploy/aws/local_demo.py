@@ -184,10 +184,13 @@ class Layout:
     add_device: Path
     add_service: Path
     set_grant: Path
+    relay_binary: Path = RELAY_BINARY
+    client_binary: Path = CLIENT_BINARY
 
 
-def _write_server_tls(root: Path, scratch: Path) -> tuple[Path, Path]:
-    """Create direct ML-DSA device TLS and classical consumer TLS identities."""
+def _write_server_tls(root: Path, scratch: Path, *,
+                      consumer_algorithm: str = prepare.CLASSICAL_P256) -> tuple[Path, Path]:
+    """Use independent credentials for the direct tunnel and HTTPS caller."""
     private = root / "private-ca"
     relay_credentials = root / "relay/credentials"
     device_ca_key = private / "local-device-ca-key.pem"
@@ -202,13 +205,13 @@ def _write_server_tls(root: Path, scratch: Path) -> tuple[Path, Path]:
         "Agent Uplink local device CA",
         algorithm=prepare.ML_DSA_65,
     )
-    # curl/Node consume the public listener through ordinary HTTPS. Keep this
-    # independent classical identity for client compatibility.
+    # The interactive demo uses a browser-compatible leaf. The local load
+    # fixture also tests ML-DSA on the consumer listener.
     prepare._ca(
         consumer_ca_key,
         consumer_ca_certificate,
         "Agent Uplink local consumer CA",
-        algorithm=prepare.CLASSICAL_P256,
+        algorithm=consumer_algorithm,
     )
     for name, ca_certificate, ca_key, algorithm in (
         (
@@ -221,7 +224,7 @@ def _write_server_tls(root: Path, scratch: Path) -> tuple[Path, Path]:
             "consumer-server",
             consumer_ca_certificate,
             consumer_ca_key,
-            prepare.CLASSICAL_P256,
+            consumer_algorithm,
         ),
     ):
         key = relay_credentials / f"{name}-key.pem"
@@ -326,7 +329,7 @@ def _rewrite_client_config(
     prepare._write(path, text)
 
 
-def _prepare_direct_client(root: Path, config: Path, scratch: Path) -> None:
+def _prepare_direct_client(root: Path, config: Path, scratch: Path, bin_dir: Path) -> None:
     """Replace the staged CloudFront viewer credential with a direct one."""
     device = root / "device"
     credentials = device / "credentials"
@@ -347,7 +350,7 @@ def _prepare_direct_client(root: Path, config: Path, scratch: Path) -> None:
         "Agent Uplink synthetic direct device CA",
         algorithm=prepare.ML_DSA_65,
     )
-    csr = prepare._make_device_key(device, config)
+    csr = prepare._make_device_key(device, config, bin_dir)
     certificate = credentials / "device-cert.pem"
     prepare._sign(
         csr,
@@ -374,6 +377,7 @@ def _prepare_direct_client(root: Path, config: Path, scratch: Path) -> None:
 def _prepare_second_client(
     root: Path,
     *,
+    bin_dir: Path,
     client_a_config: Path,
     device_id: str,
     device_port: int,
@@ -393,7 +397,7 @@ def _prepare_second_client(
         device_port=device_port,
         upstream_port=upstream_port,
     )
-    csr = prepare._make_device_key(device, config)
+    csr = prepare._make_device_key(device, config, bin_dir)
     device_ca_key = root / "private-ca/device-ca-key.pem"
     device_ca_certificate = root / "private-ca/device-ca.pem"
     certificate = credentials / "device-cert.pem"
@@ -472,10 +476,13 @@ operations = ["http:invoke"]
     return add_device, add_service, set_grant
 
 
-def _build_layout(root: Path) -> Layout:
+def _build_layout(root: Path, *, bin_dir: Path | None = None,
+                  consumer_algorithm: str = prepare.CLASSICAL_P256) -> Layout:
     if os.name != "posix":
         _fail("the local demo requires a Mac or Unix process environment")
-    for binary in (RELAY_BINARY, CLIENT_BINARY):
+    relay = bin_dir / "tunnel-relay" if bin_dir else RELAY_BINARY
+    client = bin_dir / "tunnel-exit-node" if bin_dir else CLIENT_BINARY
+    for binary in (relay, client):
         if not binary.is_file() or not os.access(binary, os.X_OK):
             _fail(f"build {binary.name} before running the local demo")
     for executable in ("openssl", "redis-server", "curl"):
@@ -483,11 +490,10 @@ def _build_layout(root: Path) -> Layout:
             _fail(f"{executable} is required for the local demo")
 
     bundle = root / "bundle"
-    _run_silent(
-        [sys.executable, "-B", "-P", str(PREPARE), "--role", "full", "--output", str(bundle)],
-        cwd=REPO_ROOT,
-        timeout=120,
-    )
+    try:
+        prepare.prepare_bundle(str(bundle), bin_dir=client.parent)
+    except prepare.PrepareError as error:
+        raise DemoError("could not prepare the local demo bundle") from error
     records = tomllib.loads((bundle / "relay/records.toml").read_text(encoding="utf-8"))
     tenant_id = records["tenant"]["id"]
     user_id = records["user"]["id"]
@@ -504,7 +510,9 @@ def _build_layout(root: Path) -> Layout:
     status_b_port = _free_port(used)
     with tempfile.TemporaryDirectory(dir=bundle / "private-ca") as temporary:
         scratch = Path(temporary)
-        relay_ca, consumer_ca = _write_server_tls(bundle, scratch)
+        relay_ca, consumer_ca = _write_server_tls(
+            bundle, scratch, consumer_algorithm=consumer_algorithm,
+        )
         _rewrite_relay_config(
             bundle,
             consumer_port=consumer_port,
@@ -518,10 +526,11 @@ def _build_layout(root: Path) -> Layout:
             device_port=device_port,
             upstream_port=status_a_port,
         )
-        _prepare_direct_client(bundle, client_a_config, scratch)
+        _prepare_direct_client(bundle, client_a_config, scratch, client.parent)
         prepare._copy(relay_ca, bundle / "device/credentials/relay-server-ca.pem")
         client_b_config = _prepare_second_client(
             bundle,
+            bin_dir=client.parent,
             client_a_config=client_a_config,
             device_id=client_b_id,
             device_port=device_port,
@@ -539,6 +548,8 @@ def _build_layout(root: Path) -> Layout:
         )
     return Layout(
         root=bundle,
+        relay_binary=relay,
+        client_binary=client,
         consumer_port=consumer_port,
         device_port=device_port,
         redis_port=redis_port,
@@ -583,6 +594,24 @@ def _wait_for(predicate, *, timeout: float, message: str) -> None:
     _fail(message)
 
 
+def fresh_token(bundle: Path, ttl: int = 120) -> bytes:
+    """Create a short-lived demo token for a single test, only over pipes."""
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(PREPARE), "token", "--bundle", str(bundle), "--ttl", str(ttl)],
+            cwd=REPO_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise DemoError("could not mint the demo token") from error
+    if result.returncode != 0 or not result.stdout.strip():
+        _fail("could not mint the demo token")
+    return result.stdout.strip()
+
+
 class LocalDemo:
     def __init__(self, layout: Layout) -> None:
         self.layout = layout
@@ -592,7 +621,7 @@ class LocalDemo:
         self.status: dict[str, StatusFixture] = {}
 
     def _relay_command(self, command: str, records: Path | None = None, *, dry_run: bool = False) -> None:
-        args = [str(RELAY_BINARY), command, "--config", "relay/relay.toml"]
+        args = [str(self.layout.relay_binary), command, "--config", "relay/relay.toml"]
         if records is not None:
             args.extend(["--records", str(records.relative_to(self.layout.root))])
         if dry_run:
@@ -611,9 +640,12 @@ class LocalDemo:
         self._relay_command("set-grant", self.layout.set_grant, dry_run=True)
         self._relay_command("set-grant", self.layout.set_grant)
 
-    def start(self) -> None:
+    def _start_status(self) -> None:
         self.status["a"] = StatusFixture(self.layout.status_a_port, "local-demo-a")
         self.status["b"] = StatusFixture(self.layout.status_b_port, "local-demo-b")
+
+    def start(self) -> None:
+        self._start_status()
         self.redis = _spawn(
             "Redis",
             ["redis-server", "redis.conf", "--tls-port", str(self.layout.redis_port)],
@@ -627,7 +659,7 @@ class LocalDemo:
         self._provision_catalog()
         self.relay = _spawn(
             "relay",
-            [str(RELAY_BINARY), "serve", "--config", "relay/relay.toml"],
+            [str(self.layout.relay_binary), "serve", "--config", "relay/relay.toml"],
             cwd=self.layout.root,
         )
         _wait_for(self._consumer_tls_ready, timeout=20, message="relay did not become ready")
@@ -652,7 +684,7 @@ class LocalDemo:
         directory = config.parent
         self.clients[name] = _spawn(
             f"client {name}",
-            [str(CLIENT_BINARY), "connect", "--config", "client.toml"],
+            [str(self.layout.client_binary), "connect", "--config", "client.toml"],
             cwd=directory,
         )
 
@@ -661,24 +693,8 @@ class LocalDemo:
         if child is not None:
             child.stop()
 
-    def _fresh_token(self) -> bytes:
-        try:
-            result = subprocess.run(
-                [sys.executable, "-B", "-P", str(PREPARE), "token", "--bundle", str(self.layout.root), "--ttl", "120"],
-                cwd=REPO_ROOT,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                check=False,
-                timeout=20,
-            )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise DemoError("could not mint the local demo token") from error
-        if result.returncode != 0 or not result.stdout.strip():
-            _fail("could not mint the local demo token")
-        return result.stdout.strip()
-
     def probe(self, selector: str) -> str | None:
-        token = self._fresh_token()
+        token = fresh_token(self.layout.root)
         if selector == "a":
             selector_header = (EXIT_NODE_ID_HEADER, self.layout.client_a_id)
         elif selector == "b":
@@ -696,6 +712,9 @@ class LocalDemo:
             result = subprocess.run(
                 [
                     "curl",
+                    "-q",
+                    "--noproxy",
+                    "*",
                     "--silent",
                     "--show-error",
                     "--http1.1",

@@ -58,6 +58,7 @@ pub(crate) use candidate_redial::max_dials as max_candidate_dials;
 mod forget_barriers;
 #[path = "m2_http.rs"]
 mod m2_http;
+pub(crate) use m2_http::HttpPoolScope;
 mod stream_state;
 use crate::http_forward::{HttpActorRequest, HttpHandlers};
 pub(crate) use candidate_redial::UpgradeRefusal;
@@ -5176,6 +5177,7 @@ impl M2Actor {
                 &open.service_id,
                 http_export,
                 receive_credit,
+                open.metadata.get("http_pool_scope").map(String::as_str),
             ));
         } else if let Some((settings, granted)) = fs_export {
             // The authority the provider reads before every host call.  It is

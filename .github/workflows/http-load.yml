@@ -1,0 +1,99 @@
+name: HTTP load test
+
+# Only disposable loopback fixtures. No credentials or operator bundle.
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Run through the local TLS relay and both exit nodes
+        type: choice
+        options:
+          - all
+          - throughput
+          - rotation
+          - latency
+          - capacity
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: '0'
+      SUITE: ${{ inputs.suite }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Bootstrap pinned OpenSSL for ML-DSA and Redis TLS
+        uses: ./.github/actions/setup-openssl-35
+      - name: Install Node 26
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Install Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Build the locked release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends redis-server
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo build --locked --release --bins -p tunnel-relay -p tunnel-exit-node
+      - name: Measure validated requests and reconcile origin receipts
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          case "$SUITE" in all|throughput|rotation|latency|capacity) ;; *) exit 2 ;; esac
+          verdict=0
+          run_load() {
+            local label=$1
+            shift
+            echo "::group::$label"
+            python3 -I -B scripts/http-load.py local --out "$RUNNER_TEMP/http-load/$label" "$@" || verdict=1
+            echo "::endgroup::"
+          }
+          if [[ $SUITE == all || $SUITE == throughput ]]; then
+            for mode in reuse h2; do
+              run_load "$mode-small" --connection "$mode" --profiles small --steps 1,4,8,16,32,64 --requests 5000 --warmup 8
+              run_load "$mode-payloads" --connection "$mode" --profiles medium,upload,download --steps 1,4,8,16 --requests 48
+            done
+            run_load fresh --connection fresh --profiles small --steps 1,8 --requests 128
+          fi
+          if [[ $SUITE == all || $SUITE == rotation ]]; then
+            run_load rotation --profiles small --steps 16 --rate 250 --seconds 335 --require-rotation
+          fi
+          if [[ $SUITE == all || $SUITE == latency ]]; then
+            run_load delayed-tunnel --profiles small,upload,download --tunnel-rtt-ms 200 --steps 1,4 --requests 4 --warmup 1
+          fi
+          # This is an explicit hardware-dependent target. The ordinary
+          # diagnostics must still run to completion on a smaller runner.
+          if [[ $SUITE == all || $SUITE == capacity ]]; then
+            for mode in a b group; do
+              echo "::group::capacity-$mode"
+              python3 -I -B scripts/http-load.py capacity --selector "$mode" \
+                --out "$RUNNER_TEMP/http-load/capacity-$mode" || verdict=1
+              echo "::endgroup::"
+            done
+          fi
+          exit "$verdict"
+      - name: Keep only sanitized reports, including failed steps
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: http-load-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/http-load/*/report.json
+            ${{ runner.temp }}/http-load/*/report.html
+          retention-days: 14
+          if-no-files-found: error

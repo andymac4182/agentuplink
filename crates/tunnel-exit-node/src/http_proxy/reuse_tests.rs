@@ -1,0 +1,263 @@
+//! Exercise the actual HTTP/1 driver and count accepted sockets at the origin.
+use super::*;
+use bytes::Bytes;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
+};
+
+struct Fixture {
+    origin: String,
+    requests: Arc<AtomicUsize>,
+    _server: AbortOnDropHandle<()>,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            let mut clients = JoinSet::new();
+            for id in 1..=128 {
+                let (socket, _) = listener.accept().await.unwrap();
+                clients.spawn(handle(socket, id, Arc::clone(&count)));
+            }
+        });
+        Self {
+            origin,
+            requests,
+            _server: AbortOnDropHandle::new(server),
+        }
+    }
+
+    fn export(&self, forward_authorization: bool) -> HttpExport {
+        HttpProxyConfig {
+            upstream: self.origin.clone(),
+            forward_authorization,
+            ..Default::default()
+        }
+        .export()
+        .unwrap()
+    }
+}
+
+async fn handle(socket: TcpStream, id: u8, count: Arc<AtomicUsize>) {
+    let mut reader = BufReader::new(socket);
+    loop {
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            if request.len() > 8192
+                || !matches!(reader.read_line(&mut request).await, Ok(n) if n > 0)
+            {
+                return;
+            }
+        }
+        count.fetch_add(1, Ordering::Relaxed);
+        assert!(!request.contains("http_pool_scope"));
+        assert!(
+            !request
+                .to_ascii_lowercase()
+                .contains("tunnel-principal-binding:")
+        );
+        let socket = reader.get_mut();
+        let path = request.split_whitespace().nth(1).unwrap();
+        let response = match path {
+            "/reset" => return,
+            "/close" => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+            "/partial" | "/broken" => "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n",
+            _ => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n",
+        };
+        let mut bytes = response.as_bytes().to_vec();
+        bytes.push(id);
+        if socket.write_all(&bytes).await.is_err() || matches!(path, "/close" | "/broken") {
+            return;
+        }
+    }
+}
+
+fn get(path: &'static str, scope: Option<u8>) -> Request<ChannelBody> {
+    let mut req = Request::get(path)
+        .body(ChannelBody::full(Bytes::new()))
+        .unwrap();
+    if let Some(value) = scope {
+        req.extensions_mut().insert(HttpPoolScope::for_test(value));
+    }
+    req
+}
+
+async fn call(export: &HttpExport, request: Request<ChannelBody>) -> Response<HttpBody> {
+    tokio::time::timeout(Duration::from_secs(3), export.handler.call(request))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn socket(export: &HttpExport, request: Request<ChannelBody>) -> u8 {
+    let bytes = call(export, request)
+        .await
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert_eq!(bytes.len(), 1);
+    bytes[0]
+}
+
+#[tokio::test]
+async fn reuses_only_for_same_scope_export_and_origin() {
+    let server = Fixture::start().await;
+    let first = server.export(false);
+    let second = server.export(false);
+    let a = socket(&first, get("/first", Some(1))).await;
+    let b = socket(&first, get("/second", Some(2))).await;
+    assert_ne!(a, b);
+    assert_ne!(a, socket(&second, get("/", Some(1))).await);
+    assert_eq!(a, socket(&first, get("/other", Some(1))).await);
+    assert_eq!(b, socket(&first, get("/other", Some(2))).await);
+    assert_ne!(
+        socket(&first, get("/", None)).await,
+        socket(&first, get("/", None)).await
+    );
+    assert_ne!(a, socket(&first, get("/", None)).await);
+    assert_eq!(server.requests.load(Ordering::Relaxed), 8);
+}
+
+#[tokio::test]
+async fn credential_translation_and_connection_close_stay_single_use() {
+    let server = Fixture::start().await;
+    let auth = server.export(true);
+    for id in 1..=3 {
+        let mut req = get("/", Some(1));
+        req.headers_mut().insert(
+            WORKLOAD_AUTHORIZATION,
+            HeaderValue::from_static("Bearer synthetic"),
+        );
+        assert_eq!(socket(&auth, req).await, id);
+    }
+    let plain = server.export(false);
+    for id in 4..=6 {
+        assert_eq!(socket(&plain, get("/close", Some(1))).await, id);
+    }
+}
+
+#[tokio::test]
+async fn an_incomplete_cancelled_or_failed_response_never_reenters_the_pool() {
+    let server = Fixture::start().await;
+    let export = server.export(false);
+    let mut partial = call(&export, get("/partial", Some(1))).await.into_body();
+    let frame = partial.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(frame[0], 1);
+    assert_eq!(socket(&export, get("/", Some(1))).await, 2);
+    drop(partial);
+    let broken = call(&export, get("/broken", Some(1))).await;
+    assert!(broken.into_body().collect().await.is_err());
+    let token = CancellationToken::new();
+    let mut req = get("/", Some(1));
+    req.extensions_mut()
+        .insert(HandlerCancellation(token.clone()));
+    let response = call(&export, req).await;
+    token.cancel();
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes()[0],
+        3
+    );
+    assert_eq!(socket(&export, get("/", Some(1))).await, 4);
+}
+
+#[tokio::test]
+async fn early_response_retires_incomplete_upload_and_a_new_request_dials() {
+    let server = Fixture::start().await;
+    let export = server.export(false);
+    let abandoned = CancellationToken::new();
+    let (tx, body) = ChannelBody::channel(1, Some(4), Some(abandoned.clone()));
+    tx.send(Bytes::from_static(b"a")).await.unwrap();
+    let mut request = get("/respond-early", Some(1));
+    *request.method_mut() = http::Method::POST;
+    *request.body_mut() = body;
+    assert_eq!(socket(&export, request).await, 1);
+    // Closing the lease releases the upload, even without another call.
+    tokio::time::timeout(Duration::from_secs(1), abandoned.cancelled())
+        .await
+        .expect("origin driver is still reading an incomplete upload");
+    assert_eq!(socket(&export, get("/", Some(1))).await, 2);
+}
+
+#[tokio::test]
+async fn bound_is_shared_across_callers_and_the_age_limit_survives_refreshes() {
+    let server = Fixture::start().await;
+    let export = server.export(false);
+    // The first 64 distinct callers fill the idle budget.
+    for id in 1..=65 {
+        assert_eq!(socket(&export, get("/", Some(id))).await, id);
+    }
+    assert_eq!(socket(&export, get("/", Some(65))).await, 66);
+    assert_eq!(socket(&export, get("/", Some(1))).await, 1);
+    // Keep the first connection under its idle timeout, but pass 60s
+    // in total. Pause only for virtual jumps, never during socket I/O.
+    for _ in 0..61 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        socket(&export, get("/", Some(1))).await;
+    }
+    assert_ne!(socket(&export, get("/", Some(1))).await, 1);
+}
+
+#[tokio::test]
+async fn failure_after_handoff_on_a_reused_socket_never_replays() {
+    let server = Fixture::start().await;
+    let export = server.export(false);
+    assert_eq!(socket(&export, get("/", Some(1))).await, 1);
+    let mut req = get("/reset", Some(1));
+    *req.method_mut() = http::Method::POST;
+    assert!(export.handler.call(req).await.is_err());
+    assert_eq!(server.requests.load(Ordering::Relaxed), 2);
+    assert_eq!(socket(&export, get("/", Some(1))).await, 2);
+}
+
+#[tokio::test]
+async fn idle_sockets_are_expired_and_a_changed_dns_answer_cannot_reuse_one() {
+    let server = Fixture::start().await;
+    let export = server.export(false);
+    let first = socket(&export, get("/", Some(1))).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::time::resume();
+    assert_ne!(first, socket(&export, get("/", Some(1))).await);
+
+    let other = Fixture::start().await;
+    let config = HttpProxyConfig {
+        upstream: other.origin.clone(),
+        ..Default::default()
+    };
+    let origins = destination::pool(&config).unwrap();
+    let approved = destination::approve(&config, &origins[0], Instant::now() + CONNECT_TIMEOUT)
+        .await
+        .unwrap();
+    let proxy = Proxy {
+        config: HttpProxyConfig {
+            upstream: server.origin.clone(),
+            ..Default::default()
+        },
+        origins: destination::pool(&HttpProxyConfig {
+            upstream: server.origin.clone(),
+            ..Default::default()
+        })
+        .unwrap(),
+        next_candidate: AtomicUsize::new(0),
+        idle: Arc::new(idle::Pool::default()),
+    };
+    let req = get("/", Some(1));
+    let res = serve_request(&proxy, req).await.unwrap();
+    res.into_body().collect().await.unwrap();
+    let key = idle::Key {
+        scope: HttpPoolScope::for_test(1),
+        candidate: 0,
+    };
+    assert!(proxy.idle.take(key, &approved).await.is_none());
+    assert_eq!(other.requests.load(Ordering::Relaxed), 0);
+}

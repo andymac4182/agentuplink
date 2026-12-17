@@ -42,3 +42,40 @@
 .rollout-row span span { display: block; }
 .rollout-row input:checked + span strong { color: var(--accent-text); }
 .rollout :focus-visible { outline: 3px solid var(--accent-text); outline-offset: 4px; }
+
+.traffic-plan {
+  background: var(--bg-raised);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: var(--sp-5);
+  margin: var(--sp-4) 0;
+}
+.traffic-plan h3 { margin: 0 0 var(--sp-4); }
+.traffic-controls, .traffic-plan dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: var(--sp-3);
+}
+.traffic-plan [hidden] { display: none; }
+.traffic-controls label, .traffic-plan dt, .traffic-plan .traffic-note {
+  font-size: 14px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+.traffic-controls label { display: grid; gap: var(--sp-1); min-width: 0; }
+.traffic-plan :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  padding: 9px;
+  font: inherit;
+  font-size: 16px;
+}
+.traffic-plan :focus-visible { outline: 2px solid var(--accent-text); outline-offset: 3px; }
+.traffic-plan dl { margin: var(--sp-5) 0 var(--sp-3); border-top: 1px solid var(--line); padding-top: var(--sp-4); }
+.traffic-plan dd { margin: 0; font-size: 21px; font-weight: 650; color: var(--accent-text); font-variant-numeric: tabular-nums; }
+.traffic-plan p { margin: var(--sp-3) 0 0; }

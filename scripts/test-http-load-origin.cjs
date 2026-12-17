@@ -1,0 +1,239 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const test = require('node:test');
+
+const SCRIPT = path.join(__dirname, 'http-load-origin.cjs');
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address !== null ? address.port : null;
+      server.close((error) => {
+        if (error) {
+          reject(error);
+        } else if (port === null) {
+          reject(new Error('no loopback port'));
+        } else {
+          resolve(port);
+        }
+      });
+    });
+  });
+}
+
+function request(port, options, body) {
+  return new Promise((resolve, reject) => {
+    const headers = { connection: 'close', ...(options.headers || {}) };
+    const requestOptions = {
+      host: '127.0.0.1',
+      port,
+      method: options.method || 'GET',
+      path: options.path,
+      headers,
+      agent: false,
+    };
+    const client = http.request(requestOptions, (response) => {
+      const chunks = [];
+      response.on('data', (chunk) => chunks.push(chunk));
+      response.once('end', () => resolve({
+        statusCode: response.statusCode,
+        headers: response.headers,
+        body: Buffer.concat(chunks),
+      }));
+    });
+    client.once('error', reject);
+    if (body !== undefined) {
+      client.end(body);
+    } else {
+      client.end();
+    }
+  });
+}
+
+function startCli(port, label, uploadBytes, downloadBytes, delayMs) {
+  const child = spawn(process.execPath, [SCRIPT, String(port), label, String(uploadBytes), String(downloadBytes), String(delayMs)], {
+    cwd: path.join(__dirname, '..'),
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  let readyResolve;
+  let readyReject;
+  const ready = new Promise((resolve, reject) => {
+    readyResolve = resolve;
+    readyReject = reject;
+  });
+  let lineBuffer = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    stdout += chunk;
+    lineBuffer += chunk;
+    let newline;
+    while ((newline = lineBuffer.indexOf('\n')) !== -1) {
+      const line = lineBuffer.slice(0, newline);
+      lineBuffer = lineBuffer.slice(newline + 1);
+      if (line === 'ready') {
+        readyResolve();
+      }
+    }
+  });
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk;
+  });
+  child.once('error', readyReject);
+  const timeout = setTimeout(() => readyReject(new Error('origin did not become ready')), 3000);
+  timeout.unref();
+  return ready.then(() => ({ child, getOutput: () => ({ stdout, stderr }) }));
+}
+
+function stopCli(running, input = 'finish\n') {
+  running.child.stdin.end(input);
+  return new Promise((resolve, reject) => {
+    running.child.once('error', reject);
+    running.child.once('close', (code, signal) => {
+      const output = running.getOutput();
+      const lines = output.stdout.trim().split('\n');
+      let summary;
+      try {
+        summary = JSON.parse(lines.at(-1));
+      } catch (error) {
+        reject(new Error(`invalid origin output: ${String(error)}\n${output.stdout}`));
+        return;
+      }
+      resolve({ code, signal, summary, ...output });
+    });
+  });
+}
+
+function listen(server) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      if (typeof address !== 'object' || address === null) {
+        reject(new Error('origin did not expose a port'));
+      } else {
+        resolve(address.port);
+      }
+    });
+  });
+}
+
+test('CLI status and fixed GET profile are exact and aggregate only', async () => {
+  const port = await freePort();
+  const running = await startCli(port, 'a', 0, 4, 0);
+
+  const status = await request(port, { path: '/status?detail=1' });
+  assert.equal(status.statusCode, 200);
+  assert.equal(status.body.toString('ascii'), '{"status": "ok", "client": "local-demo-a", "path": "/status", "detail": 1}\n');
+  const measured = await request(port, { path: '/load/0/1?upload=0&download=4' });
+  assert.equal(measured.statusCode, 200);
+  assert.deepEqual(measured.body, Buffer.concat([Buffer.from('a:0:1\n', 'ascii'), Buffer.alloc(4, 0x7a)]));
+  const duplicate = await request(port, { path: '/load/0/1?upload=0&download=4' });
+  assert.equal(duplicate.statusCode, 200);
+  const forbidden = await request(port, {
+    path: '/load/0/2?upload=0&download=4',
+    headers: { authorization: 'Bearer fixture-header-marker' },
+  });
+  assert.equal(forbidden.statusCode, 400);
+  const wrongPath = await request(port, { path: '/load/100/0?upload=0&download=4' });
+  assert.equal(wrongPath.statusCode, 400);
+
+  const stopped = await stopCli(running);
+  assert.equal(stopped.code, 0);
+  assert.equal(stopped.signal, null);
+  assert.equal(stopped.summary.invalid, 2);
+  assert.deepEqual(stopped.summary.phases['0'], { received: 2, unique: 1, duplicates: 1, connections: 2 });
+  assert.doesNotMatch(stopped.stdout, /fixture-header-marker/);
+  assert.equal(stopped.stderr, '');
+});
+
+test('CLI fixed POST profile verifies bounded upload and rejects wrong fill', async () => {
+  const port = await freePort();
+  const running = await startCli(port, 'b', 4, 5, 0);
+  const valid = await request(port, {
+    method: 'POST',
+    path: '/load/2/7?upload=4&download=5',
+    headers: { 'content-length': '4' },
+  }, Buffer.alloc(4, 0x78));
+  assert.equal(valid.statusCode, 200);
+  assert.deepEqual(valid.body, Buffer.concat([Buffer.from('b:2:7\n', 'ascii'), Buffer.alloc(5, 0x7a)]));
+  const chunked = await request(port, {
+    method: 'POST',
+    path: '/load/2/9?upload=4&download=5',
+    headers: { 'transfer-encoding': 'chunked' },
+  }, Buffer.alloc(4, 0x78));
+  assert.equal(chunked.statusCode, 200);
+  assert.deepEqual(chunked.body, Buffer.concat([Buffer.from('b:2:9\n', 'ascii'), Buffer.alloc(5, 0x7a)]));
+  const wrongFill = await request(port, {
+    method: 'POST',
+    path: '/load/2/8?upload=4&download=5',
+    headers: { 'content-length': '4' },
+  }, Buffer.alloc(4, 0x79));
+  assert.equal(wrongFill.statusCode, 400);
+  const stopped = await stopCli(running);
+  assert.equal(stopped.code, 0);
+  assert.equal(stopped.summary.invalid, 1);
+  assert.deepEqual(stopped.summary.phases['2'], { received: 2, unique: 2, duplicates: 0, connections: 2 });
+});
+
+test('shared factory supports guest probes, four profiles, and an eight-request cap', async () => {
+  const { createOrigin } = require('./http-load-origin.cjs');
+  const origin = createOrigin({ label: 'a', delayMs: 25 });
+  const port = await listen(origin.server);
+  const status = await request(port, { path: '/' });
+  assert.equal(status.statusCode, 200);
+  assert.equal(status.body.toString('ascii'), '{"status": "ok", "client": "aws-demo"}\n');
+  const head = await request(port, { method: 'HEAD', path: '/status' });
+  assert.equal(head.statusCode, 200);
+  assert.equal(head.body.length, 0);
+  const sharedProfiles = [[0, 256], [65536, 65536], [1048576, 256], [0, 4194304]];
+  for (const [[uploadBytes, downloadBytes], index] of sharedProfiles.map((profile, index) => [profile, index])) {
+    const profile = await request(port, {
+      method: uploadBytes === 0 ? 'GET' : 'POST',
+      path: `/load/3/${index}?upload=${uploadBytes}&download=${downloadBytes}`,
+      headers: uploadBytes === 0 ? {} : { 'content-length': String(uploadBytes) },
+    }, uploadBytes === 0 ? undefined : Buffer.alloc(uploadBytes, 0x78));
+    assert.equal(profile.statusCode, 200);
+    const marker = Buffer.from(`a:3:${index}\n`, 'ascii');
+    assert.equal(profile.body.length, marker.length + downloadBytes);
+    assert.ok(profile.body.subarray(0, marker.length).equals(marker));
+    assert.ok(profile.body.subarray(marker.length).equals(Buffer.alloc(downloadBytes, 0x7a)));
+    assert.equal(origin.summary().phases['3'].received, index + 1);
+  }
+  const profilePath = '/load/4/9?upload=0&download=256';
+  const results = await Promise.all(Array.from({ length: 9 }, () => request(port, { path: profilePath })));
+  assert.equal(results.filter((result) => result.statusCode === 200).length, 8);
+  assert.equal(results.filter((result) => result.statusCode === 429).length, 1);
+  const successful = results.find((result) => result.statusCode === 200);
+  assert.ok(successful);
+  assert.deepEqual(successful.body, Buffer.concat([Buffer.from('a:4:9\n', 'ascii'), Buffer.alloc(256, 0x7a)]));
+  const wrongProfile = await request(port, { path: '/load/4/10?upload=1&download=1' });
+  assert.equal(wrongProfile.statusCode, 400);
+  const summary = await origin.server.shutdown();
+  assert.equal(origin.server.listening, false);
+  assert.equal(summary.invalid, 1);
+  assert.equal(summary.phases['3'].received, 4);
+  assert.equal(summary.phases['4'].received, 8);
+  assert.equal(summary.phases['4'].unique, 0);
+  assert.equal(summary.phases['4'].duplicates, 0);
+});
+
+test('CLI EOF performs bounded cleanup and prints one aggregate line', async () => {
+  const port = await freePort();
+  const running = await startCli(port, 'a', 0, 0, 0);
+  const stopped = await stopCli(running, '');
+  assert.equal(stopped.code, 0);
+  assert.equal(stopped.signal, null);
+  assert.equal(stopped.stdout.split('\n').filter(Boolean).length, 2);
+  assert.equal(stopped.stderr, '');
+});

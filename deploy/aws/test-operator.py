@@ -1,6 +1,7 @@
 """Check the optional Mac launchers in a disposable home directory."""
 
 import importlib.util
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -76,6 +77,68 @@ class TerminalShortcuts(unittest.TestCase):
         self.bin = self.home / ".local/bin"
         self.bundle = self.home / "a demo with spaces"
         self.bundle.mkdir(mode=0o700)
+
+    def test_load_upgrade_is_private_and_does_not_start_a_test(self):
+        group = "77777777-7777-4777-8777-777777777777"
+        service = "88888888-8888-4888-8888-888888888888"
+        (self.bundle / "manifest.json").write_text('{"synthetic":true}')
+        old = self.bundle / "Check hosted demo.command"
+        old.write_text("keep")
+        for bad_host in ("other.example.test", "demo.agentuplink.dev.example.test"):
+            with self.assertRaises(ValueError):
+                demo.install_load(self.bundle, bad_host, group, service)
+        for _ in range(2):
+            demo.install_load(self.bundle, demo.LOAD_DOMAIN, group, service, terminal_shortcuts=True)
+        meta = self.bundle / "load-targets.json"
+        self.assertEqual(meta.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(meta.read_text()), dict(domain=demo.LOAD_DOMAIN, group=group, service=service))
+        self.assertEqual(old.read_text(), "keep")
+        self.assertEqual((self.bin / "agentuplink-load").stat().st_mode & 0o777, 0o700)
+        script = self.bundle / "app/http-load/scripts/http-load.py"
+        help_text = subprocess.check_output([sys.executable, "-IB", str(script), "--help"], text=True)
+        self.assertIn("local,aws,laptop", help_text)
+        self.assertIn("capacity", help_text)
+        if Path("/bin/zsh").exists():
+            subprocess.run(["/bin/zsh", "-n", str(self.bin / "agentuplink-load")], check=True)
+
+    def test_local_release_pair_is_separate_verified_and_switches_together(self):
+        args = (self.bundle, demo.LOAD_DOMAIN, "77777777-7777-4777-8777-777777777777",
+                "88888888-8888-4888-8888-888888888888")
+        (self.bundle / "manifest.json").write_text('{"synthetic":true}')
+        source = self.home / "bin"
+        source.mkdir()
+        for name in ("tunnel-exit-node", "tunnel-relay"):
+            (source / name).write_bytes(b"first")
+            (source / name).chmod(0o700)
+        for _ in range(2):
+            demo.install_load(*args, binary_dir=source)
+        launcher = self.bundle / "Test HTTP load.command"
+        original = launcher.read_text()
+        first, = (self.bundle / "app/http-load").glob("bin-*")
+        self.assertIn(first.name, original)
+        self.assertFalse((self.bundle / "app/target").exists())
+        (source / "tunnel-relay").write_bytes(b"second")
+        demo.install_load(*args, binary_dir=source)
+        self.assertNotIn(first.name, launcher.read_text())
+        self.assertEqual((first / "tunnel-relay").read_bytes(), b"first")
+        (first / "tunnel-relay").write_bytes(b"wrong")
+        (source / "tunnel-relay").write_bytes(b"first")
+        with self.assertRaises(ValueError):
+            demo.install_load(*args, binary_dir=source)
+        self.assertNotIn(first.name, launcher.read_text())
+
+    def test_load_installer_checks_manifest_and_destination_before_copying(self):
+        values = (self.bundle, demo.LOAD_DOMAIN, "77777777-7777-4777-8777-777777777777",
+                  "88888888-8888-4888-8888-888888888888")
+        manifest = self.bundle / "manifest.json"
+        manifest.write_text('{"synthetic":false}')
+        with self.assertRaises(ValueError):
+            demo.install_load(*values)
+        manifest.write_text('{"synthetic":true}')
+        (self.bundle / "app").symlink_to(self.home)
+        with self.assertRaises(ValueError):
+            demo.install_load(*values)
+        self.assertFalse((self.home / "http-load").exists())
 
     def test_existing_finder_launchers_remain_the_targets_after_an_update(self):
         for label in demo.TERMINAL_NAMES:

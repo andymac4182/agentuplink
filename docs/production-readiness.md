@@ -33,7 +33,7 @@ The following checks finished on 17 December 2026 UTC.
 The packaged exercises used isolated fixtures. The measurements below
 describe a separate AWS installation running an earlier pinned release.
 
-### Hosted HTTP rehearsal on 16 December 2026 UTC
+### Hosted HTTP rehearsal on 16–17 December 2026 UTC
 
 The demo used the [verified Arm64 build at `b246d52d`](https://github.com/andymac4182/agentuplink/releases/tag/v0.1.0-main.49884541879.b246d52dee43)
 with the guest instructions, selector and live monitor updates tracked in
@@ -41,6 +41,8 @@ with the guest instructions, selector and live monitor updates tracked in
 
 | Exercise | Result |
 | --- | --- |
+| [HTTP payload checks](http-load.md) | With each of HTTP/1.1 and HTTP/2, the operator Mac verified 96/96 calls through the hosted group (48 per exit) and 96/96 through the laptop exit. Each run transferred 42 MiB of useful synthetic payload across 256 B reads, 64 KiB in each direction, 1 MiB uploads and 4 MiB downloads. The driver capped the shared demo at eight starts/s and four concurrent requests. |
+| HTTP/2 during rotation | Separate 335-second checks capped at four starts/s verified 1,334/1,334 small responses on the hosted group (667 per exit) and 1,330/1,330 through the laptop. End-to-end p95 was 295 ms and 823 ms respectively. The laptop supervisor reported one data-socket rotation. The guest checks still passed after the tests. |
 | Guest walkthrough | Mobile Chromium and WebKit paired, compared both hosted responses, selected each exit and exercised both Envoy routes. Two separate guest sessions ran concurrently. One unused code expired after 181 seconds and an approved browser returned to the signed-out view after 597 seconds. Signed-out calls returned 401. The operator rehearsal also passed with the optional Mac exit stopped. |
 | Small burst of reads | From the operator Mac, the Node SDK sent 30 pairs of simultaneous status requests five seconds apart, each using a fresh TLS connection. All 60 returned the expected status, path and query. Each exit handled 30. Median latency was 689 ms and p95 was 812 ms for that route and sample. |
 | Guest requests during rotation | One approved session sent a group request every eight seconds. All 45 returned the expected result without a caller retry. Hosted A served seven status requests and Hosted B served eight. Both Envoys participated in the 15 Orders and 15 Reports exchanges. The live counters showed two data rotations on A and one on B. Anonymous requests returned 401 before pairing and after sign-out. |
@@ -73,6 +75,34 @@ Run the [traffic checks](aws-http-production.md#decide-whether-to-take-traffic)
 against the chosen release and actual deployment.
 
 ### Shared capacity
+
+#### HTTP proxy measurements
+
+The target is **1,000 successful requests/s per exit for every payload
+size**. The local baseline on 17 December 2026 UTC missed that target.
+These separate HTTP/2 trials used one 10-core Apple M1 Pro with 16 GiB of
+RAM. The generator, TLS Redis, relay, two direct mTLS WebSocket exits and
+two loopback origins shared that machine with other verification work.
+The release builds had SHA-256 prefixes `04c32b216f69` (relay) and
+`d8bd89750be0` (exit node). Neither CloudFront nor Envoy was in this path.
+
+| Synthetic profile | Duration | Workers | Valid replies | Exit A req/s | Exit B req/s | Overall p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B read | 335 s | 12 | 728,835 | 1,087.80 | 1,087.80 | 7.76 ms |
+| 64 KiB each way | 30 s | 16 | 39,195 | 652.71 | 652.74 | 20.59 ms |
+| 1 MiB upload | 30 s | 16 | 8,639 | 143.59 | 143.63 | 84.67 ms |
+| 4 MiB download | 30 s | 16 | 3,924 | 65.22 | 65.22 | 211.33 ms |
+
+Every reply matched its origin receipt. Both exits rotated once during
+the small-response trial. Each fell below 1,000 completions in 94 of
+335 full seconds. Separate 60-second small-response tests routed solely
+to A and then solely to B measured 1,583.90 and 1,617.16 requests/s.
+These are diagnostic samples. The [capacity check](http-load.md#check-1000-successful-requests-per-second-per-exit)
+now runs **each** group workload for 335 seconds with rotation and
+fails on any individual miss. Run it on the proposed deployment hardware
+before committing to that traffic level.
+
+#### Echo and MCP
 
 The [121-minute soak](https://github.com/andymac4182/agentuplink/actions/runs/49924864258/job/153872916180)
 on `4f4f6fb4` kept one direct WebSocket session across 24 rotations.

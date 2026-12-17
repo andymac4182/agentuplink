@@ -12,12 +12,20 @@ on:
       - 'deploy/docker/verify-http-proxy.py'
       - 'deploy/docker/test_verify_http_proxy.py'
       - 'docs/http-proxy.md'
+      - 'docs/http-load.md'
       - 'docs/sdks.md'
       - 'site/build-*.cjs'
       - 'site/test-*.cjs'
+      - 'site/verify.cjs'
+      - 'site/production.js'
+      - 'site/production.css'
       - 'site/configure-model.js'
       - 'site/docs/*.html'
       - 'scripts/http-production-check.py'
+      - 'scripts/http-load*'
+      - 'scripts/test-http-load*'
+      - 'scripts/test_http_load*.py'
+      - '.github/workflows/http-load.yml'
       - 'scripts/test_http_production_check.py'
       - 'scripts/m6-soak.py'
       - 'scripts/m6-soak-all.sh'
@@ -47,12 +55,20 @@ on:
       - 'deploy/docker/verify-http-proxy.py'
       - 'deploy/docker/test_verify_http_proxy.py'
       - 'docs/http-proxy.md'
+      - 'docs/http-load.md'
       - 'docs/sdks.md'
       - 'site/build-*.cjs'
       - 'site/test-*.cjs'
+      - 'site/verify.cjs'
+      - 'site/production.js'
+      - 'site/production.css'
       - 'site/configure-model.js'
       - 'site/docs/*.html'
       - 'scripts/http-production-check.py'
+      - 'scripts/http-load*'
+      - 'scripts/test-http-load*'
+      - 'scripts/test_http_load*.py'
+      - '.github/workflows/http-load.yml'
       - 'scripts/test_http_production_check.py'
       - 'scripts/m6-soak.py'
       - 'scripts/m6-soak-all.sh'
@@ -117,6 +133,10 @@ jobs:
           python3 -I -B deploy/docker/test_verify_http_proxy.py
           python3 -I -B scripts/test_http_production_check.py
           python3 -I -B scripts/test_m6_soak.py
+          python3 -I -B scripts/test_http_load.py
+          python3 -I -B scripts/test_http_load_receipts.py
+          python3 -I -B deploy/aws/test-install-load-fixture.py
+          node --test scripts/test-http-load*.cjs
           python3 -I -B deploy/monitoring/validate.py
       - name: Check Prometheus alert behavior with synthetic samples
         working-directory: deploy/monitoring
@@ -142,6 +162,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends redis-server
           rustup toolchain install 1.100.1 --profile minimal
           cargo build --locked --bins -p tunnel-relay -p tunnel-exit-node
+      - name: Verify small and large HTTP transfers through two real exits
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          for connection in reuse h2; do
+            python3 -I -B scripts/http-load.py local --bin-dir target/debug --connection "$connection" \
+              --steps 1,4 --requests 6 --out "$RUNNER_TEMP/http-$connection"
+          done
+          python3 -I -B scripts/http-load.py local --bin-dir target/debug --connection fresh \
+            --selector a --tunnel-rtt-ms 20 --profiles small --steps 2 --requests 6 --out "$RUNNER_TEMP/http-fresh"
       - name: Check published HTTP commands and generated service profiles
         run: |
           set -euo pipefail
