@@ -14,6 +14,7 @@ on:
           - latency
           - capacity
           - sockets
+          - replay
         default: all
       generator_workers:
         description: HTTP/2 generator threads for the capacity suite, sharing one concurrency limit
@@ -48,16 +49,26 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - name: Build the locked release binaries
+      - name: Install Redis and Rust
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends redis-server
           rustup toolchain install 1.100.1 --profile minimal
-          cargo build --locked --release --bins -p tunnel-relay -p tunnel-exit-node
+      - name: Build the locked release binaries
+        if: ${{ inputs.suite != 'sockets' && inputs.suite != 'replay' }}
+        run: cargo build --locked --release --bins -p tunnel-relay -p tunnel-exit-node
+      - name: Compare receiver fingerprints using disposable builds
+        if: ${{ inputs.suite == 'replay' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          python3 -IB scripts/http-load-replay.py "$RUNNER_TEMP/http-load/replay"
+          cat "$RUNNER_TEMP/http-load/replay/comparison.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure validated requests and reconcile origin receipts
-        if: ${{ inputs.suite != 'sockets' }}
+        if: ${{ inputs.suite != 'sockets' && inputs.suite != 'replay' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -121,10 +132,12 @@ jobs:
             --example ws_capacity --example sha256_capacity --example replay_fingerprint_capacity
           python3 -I -B scripts/http-load-sockets.py --out "$RUNNER_TEMP/http-load/sockets" | tee -a "$GITHUB_STEP_SUMMARY"
           target/release/examples/sha256_capacity | tee "$RUNNER_TEMP/http-load/sockets/sha256.txt"
+          summary="$RUNNER_TEMP/fingerprint-summary.md"
           target/release/examples/replay_fingerprint_capacity \
             > "$RUNNER_TEMP/http-load/sockets/fingerprints.csv" \
-            2> "$RUNNER_TEMP/fingerprint-summary.md" || { cat "$RUNNER_TEMP/fingerprint-summary.md" >&2; exit 1; }
-          cat "$RUNNER_TEMP/fingerprint-summary.md" >> "$GITHUB_STEP_SUMMARY"
+            2> "$summary" || { cat "$summary" >&2; exit 1; }
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          mv "$summary" "$RUNNER_TEMP/http-load/sockets/"
       - name: Keep only sanitized reports, including failed steps
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -140,5 +153,9 @@ jobs:
             ${{ runner.temp }}/http-load/sockets/ws.sha256
             ${{ runner.temp }}/http-load/sockets/sha256.txt
             ${{ runner.temp }}/http-load/sockets/fingerprints.csv
+            ${{ runner.temp }}/http-load/sockets/fingerprint-summary.md
+            ${{ runner.temp }}/http-load/replay/builds.json
+            ${{ runner.temp }}/http-load/replay/comparison.md
+            ${{ runner.temp }}/http-load/replay/pair-*/report.json
           retention-days: 14
           if-no-files-found: error

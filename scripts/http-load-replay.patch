@@ -1,0 +1,43 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3513,6 +3513,7 @@
+ version = "0.1.0"
+ dependencies = [
+  "base64 0.23.1",
++ "blake3",
+  "serde",
+  "serde_json",
+  "sha2",
+--- a/crates/tunnel-protocol/Cargo.toml
++++ b/crates/tunnel-protocol/Cargo.toml
+@@ -10,6 +10,7 @@
+ [dependencies]
+ # The key-proof exchange carries DER certificates and a signature in JSON.
+ base64 = "0.23.1"
++blake3 = "1.8.9"
+ serde.workspace = true
+ serde_json = "1.0.157"
+ sha2 = "0.11.3"
+--- a/crates/tunnel-protocol/src/sequence.rs
++++ b/crates/tunnel-protocol/src/sequence.rs
+@@ -12,8 +12,6 @@
+
+ use core::fmt;
+ use std::{borrow::Cow, collections::BTreeMap};
+-
+-use sha2::{Digest, Sha256};
+
+ use crate::frame::{Frame, FrameError, FrameKind};
+
+@@ -2089,9 +2087,8 @@
+
+ impl FrameFingerprint {
+     fn of(frame: &Frame) -> Self {
+-        // SHA-256 is used only to avoid retaining application bytes in
+-        // bounded duplicate metadata; it is not an authentication primitive.
+-        let payload_hash: [u8; 32] = Sha256::digest(&frame.payload).into();
++        // Disposable HTTP comparison build only.
++        let payload_hash = *blake3::hash(&frame.payload).as_bytes();
+         Self {
+             kind: frame.kind,
+             flags: frame.flags,

@@ -141,6 +141,8 @@ jobs:
           python3 -I -B scripts/test_http_load_profile.py
           python3 -I -B scripts/test_http_load_summary.py
           python3 -I -B scripts/test_http_load_sockets.py
+          python3 -I -B scripts/test_http_load_replay.py
+          python3 -I -B scripts/test_http_load_compare.py
           python3 -I -B deploy/aws/test-install-load-fixture.py
           node --test scripts/test-http-load*.cjs
           python3 -I -B deploy/monitoring/validate.py

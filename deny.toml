@@ -63,6 +63,11 @@ ignore = [
 ]
 
 [licenses]
+# Match the normal, build and dev edges in the release target check. The
+# replay benchmark is the only consumer of the BLAKE3 dependency tree.
+include-build = true
+include-dev = true
+
 # **Fail-closed allowlist.**  Any SPDX expression that cannot be satisfied
 # from this list is an error, not a warning.  cargo-deny evaluates the whole
 # expression, so a crate offering `MIT OR Apache-2.0 OR LGPL-2.1-or-later`

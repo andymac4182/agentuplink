@@ -1224,21 +1224,39 @@ async fn request_with_auth(
     let request = builder
         .body(Full::new(Bytes::copy_from_slice(body)))
         .map_err(|error| HarnessError::Http(format!("building consumer request: {error}")))?;
+    let started = tokio::time::Instant::now();
     let response = timeout(IO_TIMEOUT, sender.send_request(request))
         .await
-        .map_err(|_| HarnessError::Timeout("HTTP proxy consumer request timed out".to_owned()))?
+        .map_err(|_| {
+            HarnessError::Timeout(format!(
+                "HTTP proxy consumer request timed out before headers: request_bytes={}",
+                body.len()
+            ))
+        })?
         .map_err(|error| HarnessError::Http(format!("HTTP proxy consumer request: {error}")))?;
+    let headers_ms = started.elapsed().as_millis();
     let status = response.status();
     let headers = response.headers().clone();
-    let body = timeout(
-        IO_TIMEOUT,
-        Limited::new(response.into_body(), RESPONSE_BODY_LIMIT).collect(),
-    )
-    .await
-    .map_err(|_| HarnessError::Timeout("HTTP proxy response timed out".to_owned()))?
-    .map_err(|error| HarnessError::Http(format!("reading HTTP proxy response: {error}")))?
-    .to_bytes()
-    .to_vec();
+    let mut received = 0;
+    let response_body =
+        Limited::new(response.into_body(), RESPONSE_BODY_LIMIT).map_frame(|frame| {
+            if let Some(data) = frame.data_ref() {
+                received += data.len();
+            }
+            frame
+        });
+    let result = timeout(IO_TIMEOUT, response_body.collect()).await;
+    let body = result
+        .map_err(|_| {
+            HarnessError::Timeout(format!(
+                "HTTP proxy response timed out: status={} request_bytes={} headers_ms={headers_ms} response_bytes={received}",
+                status.as_u16(),
+                body.len()
+            ))
+        })?
+        .map_err(|error| HarnessError::Http(format!("reading HTTP proxy response: {error}")))?
+        .to_bytes()
+        .to_vec();
     task.abort();
     let _ = task.await;
     Ok(ConsumerResponse {

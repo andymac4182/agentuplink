@@ -913,6 +913,12 @@ async fn proxy_connection(
     mode: HeaderMode,
     mismatched: Option<Arc<Vec<u8>>>,
 ) {
+    // Match both tunnel endpoints. An 8 KiB flow-control window needs
+    // hundreds of short credit updates for a single large response.
+    // Holding them for TCP acknowledgements can exhaust the HTTP deadline.
+    if stream.set_nodelay(true).is_err() {
+        return;
+    }
     let mut viewer = match timeout(IO_TIMEOUT, acceptor.accept(stream)).await {
         Ok(Ok(stream)) => stream,
         _ => return,
@@ -940,6 +946,9 @@ async fn proxy_connection(
         Ok(Ok(stream)) => stream,
         _ => return,
     };
+    if upstream.set_nodelay(true).is_err() {
+        return;
+    }
     let name = match rustls::pki_types::ServerName::try_from("localhost".to_owned()) {
         Ok(name) => name,
         Err(_) => return,

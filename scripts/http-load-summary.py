@@ -31,22 +31,20 @@ def milliseconds(value):
     return value
 
 
-def measured_row(selector, profile, plan, step, workers):
-    """Emit only fixed labels and counters, never input strings or error details."""
+def verify_measurement(selected, profile, plan, step, workers, *, phase, seconds, concurrency, rate, rotation):
+    """Reconcile one timed HTTP step with the expected plan and both origins."""
     _, upload, download = PAYLOADS[profile]
-    group = selector == "group"
-    seconds = 335 if group else 60
-    selected = "ab" if group else selector
     check(plan["profile"] == step["profile"] == profile and plan["seconds"] == seconds)
-    check(count(plan["phase"]) == count(step["phase"]) == tuple(PAYLOADS).index(profile))
-    check(step["concurrency"] == plan["concurrency"] == (12 if group else 16))
+    check(count(plan["phase"]) == count(step["phase"]) == phase)
+    check(step["concurrency"] == plan["concurrency"] == concurrency)
     check(count(step["generatorWorkers"]) == workers and 1 <= count(step["peakInFlight"]) <= plan["concurrency"])
-    check(plan["rate"] == (2950 if group else 1800) and plan["requests"] == 0 and plan["warmup"] == 64)
+    check(plan["rate"] == rate and plan["requests"] == 0 and plan["warmup"] == 64)
     check(step["uploadBytes"] == upload and step["downloadBytes"] == download)
     duration = milliseconds(step["elapsedMs"])
     p95 = milliseconds(step["latencyMs"]["p95"])
     ok = count(step["ok"])
-    check(duration >= seconds * 1000 and 0 < ok <= seconds * plan["rate"] and ok == count(step["attempted"]))
+    check(duration >= seconds * 1000 and 0 < ok == count(step["attempted"]))
+    check(rate == 0 or ok <= seconds * rate)
     check(count(step["failed"]) == count(step["unknownPosts"]) == 0 and step["errors"] == {})
     for field in ("exits", "exitRps", "warmupExits"):
         check(set(step[field]) == set("abl"))
@@ -58,7 +56,7 @@ def measured_row(selector, profile, plan, step, workers):
         check(totals[key] == count(step["originReceipts"][key]))
         check((totals[key] > 0) == (key in selected))
         check(math.isclose(step["exitRps"][key], totals[key] * 1000 / duration, abs_tol=0.001))
-        if group:
+        if rotation:
             check(count(step["rotations"][key]) > 0)
         for field in ("originAborted", "originRejected"):
             if field in step:
@@ -89,20 +87,35 @@ def measured_row(selector, profile, plan, step, workers):
     # every completion with the per-exit receipts, including the drain.
     if full_seconds < seconds:
         lowest = 0
+    return ok, totals, duration, p95, lowest
+
+
+def measured_row(selector, profile, plan, step, workers):
+    """Emit only fixed labels and counters, never input strings or error details."""
+    group = selector == "group"
+    selected = "ab" if group else selector
+    ok, totals, duration, p95, lowest = verify_measurement(
+        selected, profile, plan, step, workers, phase=tuple(PAYLOADS).index(profile),
+        seconds=335 if group else 60, concurrency=12 if group else 16,
+        rate=2950 if group else 1800, rotation=group,
+    )
     below = any(totals[key] * 1000 < FLOOR * duration for key in selected)
     check(step["failures"] == (["BELOW_MIN_EXIT_RPS"] if below else []))
     rates = [f"{totals[key] * 1000 / duration:,.2f}" if key in selected else "—" for key in "ab"]
     return [f"{ok:,}", *rates, f"{lowest:,}", f"{p95:,.2f}"], below
 
 
-def read_report(directory, selector):
-    path = directory / f"capacity-{selector}" / "report.json"
+def read_json(path):
     with path.open("rb") as source:
         content = source.read(8_000_001)
     check(len(content) <= 8_000_000)
-    report = json.loads(content)
+    return json.loads(content)
+
+
+def read_measurements(path, selector, *, floor, rotation, steps):
+    report = read_json(path)
     check(report["schema"] == 1 and report["target"] == "local" and report["selector"] == selector)
-    check(report["connection"] == "h2" and report["minExitRps"] == FLOOR)
+    check(report["connection"] == "h2" and report["minExitRps"] == floor)
     check(report["h2WindowKiB"] == 5120 and 1 <= count(report["generatorWorkers"]) <= 8)
     check(all(key not in report for key in ("relayQueueKiB", "exitQueueKiB", "callerRttMs")))
     for field, required in (
@@ -116,10 +129,15 @@ def read_report(directory, selector):
     check(isinstance(report["runtime"], dict) and {"node", "python"} <= report["runtime"].keys())
     check(report["warmup"] == 64 and report["originClose"] is False and report.get("observer") is None)
     check(report["delayMs"] == report["tunnelRttMs"] == 0)
-    check(report["requireRotation"] is (selector == "group"))
-    check(report["requestedSteps"] == len(PAYLOADS) == len(report["plan"]) == len(report["steps"]))
+    check(report["requireRotation"] is rotation)
+    check(report["requestedSteps"] == steps == len(report["plan"]) == len(report["steps"]))
     check(report["status"] == ("fail" if any(s["failures"] for s in report["steps"]) else "pass"))
     return report
+
+
+def read_report(directory, selector):
+    return read_measurements(directory / f"capacity-{selector}" / "report.json", selector,
+                             floor=FLOOR, rotation=selector == "group", steps=len(PAYLOADS))
 
 
 def summary(directory):

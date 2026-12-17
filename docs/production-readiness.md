@@ -642,6 +642,26 @@ the HTTP service and relay routing. The full HTTP run matched 1,540,959
 requests to origin receipts across the pinned and group tests and missed
 the throughput requirement.
 
+The [standalone socket run](https://github.com/andymac4182/agentuplink/actions/runs/50107185185)
+on x86-64 Linux at `0af4e661` validated 192 transfers of 512 MiB each.
+The table holds aggregate in-flight data at 1 MiB and reports median
+download MiB/s across three trials. Every trial used mTLS and verified
+the received bytes.
+
+| Receiver | 1 data socket | 2 | 4 | 8 |
+| --- | ---: | ---: | ---: | ---: |
+| Shared verifier, SHA-256 | 552 | 878 | 1,211 | 1,230 |
+| Inline verification, SHA-256 | 624 | 887 | 1,236 | 1,261 |
+| Shared verifier, no extra digest | 941 | 1,252 | 1,595 | 1,538 |
+
+In the separate 64 KiB frame test on this runner, median MiB/s were
+1,513 for RustCrypto SHA-256, 1,512 for AWS-LC SHA-256, 3,398 for
+BLAKE3 and 545 and 512 for the two SHA-384 implementations. The order
+differs from the [M1 Pro results](#comparing-replay-hashes). Additional
+sockets helped this isolated workload up to four. Production still
+uses a control socket and one data socket with a temporary replacement
+during rotation.
+
 #### Echo and MCP
 
 The [121-minute soak](https://github.com/andymac4182/agentuplink/actions/runs/49924864258/job/153872916180)

@@ -489,6 +489,33 @@ On the M1 Pro, AWS-LC hashed 64 KiB frames 12% faster. The
 [paired HTTP comparison](production-readiness.md#does-a-faster-sha-256-implementation-help-http)
 found a modest reduction in relay CPU per reply and no throughput gain.
 
+### Compare SHA-256 and BLAKE3 over HTTP
+
+Use the separate `replay` workflow or run the comparison on a test
+machine with the [local prerequisites](#run-from-source-on-a-mac-or-linux-server).
+Start with a clean checkout, enough space for a temporary Cargo build
+and a new output directory.
+
+```bash
+python3 -IB scripts/http-load-replay.py ./replay-trials
+python3 -IB scripts/http-load-compare.py ./replay-trials
+```
+
+The first command exports the committed sources to a temporary directory.
+It builds the release pair there, applies a [benchmark-only change](../scripts/http-load-replay.patch)
+to that copy and rebuilds. Only the local DATA fingerprint changes.
+Both builds run the protocol tests and keep the same TLS, identity
+checks and pinned dependency versions. The experiment never installs
+either build. The second command reproduces the table from the reports.
+
+Eight matched pairs alternate build order. Each build runs 1 MiB
+uploads and 4 MiB downloads with 12 calls in flight, three HTTP/2
+generator threads and two exits. Each measurement lasts 18 seconds
+after 64 warm-ups. The profile order changes every two pairs. Compare
+receiver CPU per validated call, latency and throughput on the same
+machine. The short trials measure performance. Use the separate
+capacity suite to verify rotation and the per-exit floor.
+
 ### Does the replay hash need to change for post-quantum TLS?
 
 Keep SHA-256 for this check. A retransmission has to match a particular
@@ -768,7 +795,9 @@ ones. The HTML opens offline and has no external dependencies.
 
 Open [HTTP load test](https://github.com/andymac4182/agentuplink/actions/workflows/http-load.yml)
 and choose **Run workflow**. Select `throughput`, `rotation`, `latency`,
-`capacity`, `sockets` or `all`. The latency suite saves separate
+`capacity`, `sockets` or `all`. The [`replay` experiment](#compare-sha-256-and-blake3-over-http)
+runs only when explicitly selected. Its archive includes the two build
+identities, 16 paired reports and `comparison.md`. The latency suite saves separate
 `delayed-caller` and `delayed-tunnel` reports. The capacity suite runs both pinned checks and the
 group rotation test. A runner that misses the target fails the job and keeps
 its reports. Compare the CPU allocation before extrapolating to another host.
@@ -780,7 +809,7 @@ for session continuity and origin receipts under pressure. These two
 diagnostic runs use three caller threads. The optional generator count
 applies to the capacity suite. The `sockets` suite saves the reused-buffer
 comparison in `sha256.txt`, the five-implementation results in
-`fingerprints.csv` and three pairs of the transport experiment in
+`fingerprints.csv`, their medians in `fingerprint-summary.md` and three pairs of the transport experiment in
 `transport.txt`. See `depth.txt` for the
 eight-socket results and the larger shared allowance. `workers.txt` compares
 the two queued verification modes with the same 1 MiB limit. The workflow

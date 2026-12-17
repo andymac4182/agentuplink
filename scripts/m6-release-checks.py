@@ -648,6 +648,43 @@ def crate_floor_verdict(examined: int) -> tuple[bool, str]:
     return True, f"  crates whose licence was resolved: {examined} (floor {CRATES_FLOOR})"
 
 
+def checked_licences(
+    binary: str, policy: Path | None = None,
+) -> tuple[dict[str, dict[str, int]], set[tuple[str, str]]]:
+    """Read the packages accepted by the actual policy run.
+
+    cargo-deny 0.19.6's list command omits dev-only crates even with
+    licenses.include-dev enabled. Debug JSON from check identifies each
+    accepted package at the root of its graph. Its parents are context.
+    """
+    proc = run([
+        binary, "deny", "--locked", *OFFLINE, "--format", "json", "--log-level", "debug",
+        "check", *(["--config", str(policy)] if policy else []), "licenses", "bans", "sources",
+    ])
+    summaries: dict[str, dict[str, int]] = {}
+    accepted: set[tuple[str, str]] = set()
+    for line in proc.stderr.splitlines() + proc.stdout.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            record = json.loads(line)
+            fields = record["fields"]
+            if record["type"] == "summary":
+                summaries.update(fields)
+            elif record["type"] == "diagnostic" and fields.get("code") == "accepted":
+                (root,) = fields["graphs"]
+                crate = root["Krate"]
+                accepted.add((crate["name"], crate["version"]))
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("invalid cargo-deny JSON diagnostic") from error
+    if proc.returncode:
+        raise ValueError(f"cargo-deny check exited {proc.returncode}: {summaries}")
+    reported = summaries.get("licenses", {}).get("helps")
+    if not accepted or len(accepted) != reported:
+        raise ValueError(f"{len(accepted)} unique licence approvals, summary reports {reported}")
+    return summaries, accepted
+
+
 def check_deps() -> Result:
     result = Result("deps")
     binary = cargo_deny_binary()
@@ -681,29 +718,10 @@ def check_deps() -> Result:
         result.note("  FAIL: deny.toml is missing; there is no policy to enforce.")
         return result
 
-    proc = run(
-        [binary, "deny", *OFFLINE, "--format", "json", "check", "licenses", "bans", "sources"]
-    )
-    summaries: dict[str, dict[str, int]] = {}
-    for line in proc.stderr.splitlines() + proc.stdout.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if record.get("type") == "summary":
-            for check_name, counts in record.get("fields", {}).items():
-                summaries[check_name] = counts
-
-    if not summaries:
-        result.passed = False
-        result.note(
-            "  FAIL: cargo-deny emitted no summary record. Without it this check "
-            "cannot say how many crates it examined, and a policy that examined "
-            "nothing looks exactly like a policy that passed."
-        )
+    try:
+        summaries, accepted = checked_licences(binary)
+    except ValueError as error:
+        result.note(f"  FAIL: {error}")
         return result
 
     ok = True
@@ -742,10 +760,9 @@ def check_deps() -> Result:
     # The patched crates must be *in* the checked graph. If `[patch.crates-io]`
     # ever drops them, the licence policy would stop covering the three crates
     # whose provenance is least like a registry crate's.
-    listing = run([binary, "deny", *OFFLINE, "list", "-l", "crate"])
-    listed = listing.stdout
+    listed = {name for name, _ in accepted}
     for crate in VENDORED:
-        present = re.search(rf"(?m)^{re.escape(crate)}@", listed) is not None
+        present = crate in listed
         result.note(f"  patched crate in graph: {crate} = {present}")
         if not present:
             result.note(f"  FAIL: patched crate {crate} is absent from the checked graph.")
@@ -755,7 +772,7 @@ def check_deps() -> Result:
     # flipping to true would exclude all of them, since every member is
     # `publish = false`.
     members = workspace_members()
-    missing = [m for m in members if re.search(rf"(?m)^{re.escape(m)}@", listed) is None]
+    missing = [m for m in members if m not in listed]
     result.note(f"  workspace members in checked graph: {len(members) - len(missing)}/{len(members)}")
     if missing:
         result.note(
@@ -766,7 +783,7 @@ def check_deps() -> Result:
         ok = False
 
     # The licence policy's scope, proved per advertised target (M6-C05).
-    scope_ok, scope_notes = licence_scope(binary)
+    scope_ok, scope_notes = licence_scope(accepted)
     for line in scope_notes:
         result.note(line)
     if not scope_ok:
@@ -813,26 +830,19 @@ TARGET_REACH_FLOOR = 250
 TREE_PACKAGE_RE = re.compile(r"^(\S+) v(\S+)(.*)$")
 
 
-def lockfile_registry_crates(lock_text: str) -> set[tuple[str, str]]:
-    packages = tomllib.loads(lock_text).get("package", [])
-    return {
-        (p["name"], p["version"]) for p in packages if p.get("source") == REGISTRY_SOURCE
-    }
-
-
-def checked_registry_crates(binary: str) -> set[tuple[str, str]] | None:
-    """The registry crates cargo-deny's graph holds, from its own JSON listing."""
-    proc = run([binary, "deny", *OFFLINE, "list", "-l", "crate", "-f", "json"])
-    try:
-        listing = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return None
-    crates = set()
-    for key in listing:
-        parts = key.split(" ")
-        if len(parts) >= 3 and parts[2] == REGISTRY_SOURCE:
-            crates.add((parts[0], parts[1]))
-    return crates
+def registry_coverage(
+    accepted: set[tuple[str, str]], lock_text: str,
+) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+    """Resolve the name/version pairs in check diagnostics to unique pinned sources."""
+    packages = tomllib.loads(lock_text)["package"]
+    sources = {(p["name"], p["version"]): p.get("source") for p in packages}
+    if len(sources) != len(packages):
+        raise ValueError("ambiguous package name/version in Cargo.lock")
+    unknown = accepted - sources.keys()
+    if unknown:
+        raise ValueError(f"unlocked licence approvals: {sorted(unknown)[:3]}")
+    registry = {crate for crate, source in sources.items() if source == REGISTRY_SOURCE}
+    return registry, accepted & registry
 
 
 def target_reach(target: str) -> set[tuple[str, str]] | None:
@@ -906,15 +916,12 @@ def licence_scope_verdict(
     return ok, notes
 
 
-def licence_scope(binary: str) -> tuple[bool, list[str]]:
+def licence_scope(accepted: set[tuple[str, str]]) -> tuple[bool, list[str]]:
     try:
         targets = declared_targets()
+        lock, checked = registry_coverage(accepted, (REPO / "Cargo.lock").read_text(encoding="utf-8"))
     except ValueError as error:
-        return False, [f"  FAIL: licence scope: no advertised targets to prove it for: {error}"]
-    checked = checked_registry_crates(binary)
-    if checked is None:
-        return False, ["  FAIL: licence scope: cargo-deny's JSON crate listing did not parse"]
-    lock = lockfile_registry_crates((REPO / "Cargo.lock").read_text(encoding="utf-8"))
+        return False, [f"  FAIL: licence scope: {error}"]
     reach = {target: target_reach(target) for target in targets}
     return licence_scope_verdict(lock, checked, reach)
 
@@ -1954,13 +1961,11 @@ def control_deps_empty_graph_would_not_pass() -> tuple[bool, str]:
     binary = cargo_deny_binary()
     if binary is None:
         return False, "cargo-deny absent, so the live half of this control DID NOT RUN"
-    listing = run([binary, "deny", *OFFLINE, "list", "-l", "crate"])
-    if listing.returncode != 0:
-        return False, (
-            "`cargo deny list` failed, so this control could not measure the live "
-            f"graph: {listing.stderr.strip().splitlines()[:1]}"
-        )
-    live = len([line for line in listing.stdout.splitlines() if "@" in line])
+    try:
+        _, accepted = checked_licences(binary)
+    except ValueError as error:
+        return False, str(error)
+    live = len(accepted)
     live_ok, live_note = crate_floor_verdict(live)
     if not live_ok:
         return False, (
@@ -1970,7 +1975,7 @@ def control_deps_empty_graph_would_not_pass() -> tuple[bool, str]:
     return True, (
         f"`crate_floor_verdict` rejects 0 and {CRATES_FLOOR - 1}, accepts "
         f"{CRATES_FLOOR}, and accepts the live graph of **{live}** crates measured "
-        "now from `cargo deny list` -- so the floor has headroom in both directions "
+        "now from `cargo deny check` -- so the floor has headroom in both directions "
         "and both branches were exercised against the function the check uses"
     )
 
@@ -2789,10 +2794,11 @@ def control_deps_licence_scope_covers_every_target() -> tuple[bool, str]:
     binary = cargo_deny_binary()
     if binary is None:
         return False, "cargo-deny absent, so this control DID NOT RUN"
-    checked = checked_registry_crates(binary)
-    if checked is None:
-        return False, "cargo-deny's JSON listing did not parse; the control did not run"
-    lock = lockfile_registry_crates((REPO / "Cargo.lock").read_text(encoding="utf-8"))
+    try:
+        _, accepted = checked_licences(binary)
+        lock, checked = registry_coverage(accepted, (REPO / "Cargo.lock").read_text(encoding="utf-8"))
+    except ValueError as error:
+        return False, str(error)
     reach = {target: target_reach(target) for target in declared_targets()}
     if any(r is None for r in reach.values()):
         return False, "`cargo tree` failed for an advertised target; the control did not run"
@@ -2820,6 +2826,26 @@ def control_deps_licence_scope_covers_every_target() -> tuple[bool, str]:
         f"real graphs pass; withdrawing {name} (reached only on {target}) fails naming "
         "both; an empty reach fails the floor"
     )
+
+
+def control_deps_dev_licences() -> tuple[bool, str]:
+    """Turn off dev licence checks in a copy. The release gate must catch the gap."""
+    binary = cargo_deny_binary()
+    if binary is None:
+        return False, "cargo-deny absent, so this control DID NOT RUN"
+    policy = (REPO / "deny.toml").read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory() as tmp:
+        narrowed = Path(tmp) / "deny.toml"
+        narrowed.write_text(policy.replace("include-dev = true", "include-dev = false"), encoding="utf-8")
+        try:
+            _, accepted = checked_licences(binary, narrowed)
+        except ValueError as error:
+            return False, str(error)
+    ok, notes = licence_scope(accepted)
+    uncovered = [n for n in notes if "FAIL:" in n and "blake3@" in n]
+    if ok or len(uncovered) != len(declared_targets()):
+        return False, "disabling dev licence review did not flag the benchmark on every target"
+    return True, f"removing dev approvals trips the licence scope check on {len(uncovered)} targets"
 
 
 def control_provenance_requires_every_upstream_commit() -> tuple[bool, str]:
@@ -2883,6 +2909,7 @@ CONTROLS: dict[str, list[tuple[str, object]]] = {
     "deps": [
         ("a licence outside the allowlist turns the policy red", control_deps_fails_closed),
         ("the crate floor can still fire", control_deps_empty_graph_would_not_pass),
+        ("development-only licences stay in scope", control_deps_dev_licences),
         (
             "every crate an advertised target builds is licence-checked",
             control_deps_licence_scope_covers_every_target,
