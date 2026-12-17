@@ -44,7 +44,8 @@ if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
           request.emit('response', {':status':200});
           const label = index % 2 ? 'b' : 'a';
           request.emit('data', Buffer.from(`${label}:${phase}:${index}\n`));
-          request.emit('data', Buffer.alloc(256, 0x7a));
+          const byte = process.env.HTTP_LOAD_INVALID_BODY === '1' ? 0 : 0x7a;
+          request.emit('data', Buffer.alloc(256, byte));
           request.emit('end');
         }, responseDelayMs);
       };
@@ -71,15 +72,41 @@ if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
     warmup:2, requests:0, seconds:3, rate:4, h2WindowKiB:0,
   };
 
-  test('parallel coordinator shares rate/concurrency and drains merged receipts', () => {
+  function runFixture(plan, env = {}) {
     const script = path.join(__dirname, 'http-load.cjs');
-    const result = JSON.parse(execFileSync(process.execPath, ['--require', __filename, script], {
-      env: {HTTP_LOAD_PARALLEL_FIXTURE: '1'},
-      input: JSON.stringify(config),
+    return JSON.parse(execFileSync(process.execPath, ['--require', __filename, script], {
+      env: {HTTP_LOAD_PARALLEL_FIXTURE: '1', ...env},
+      input: JSON.stringify(plan),
       encoding: 'utf8',
       timeout: 15_000,
       maxBuffer: 512 * 1024,
     }));
+  }
+
+  test('a fatal response stops the clock after outstanding calls finish', () => {
+    const plan = {...config, seconds:30, warmup:0};
+    const result = runFixture(plan, {HTTP_LOAD_INVALID_BODY:'1'});
+    assert.ok(result.failures.includes('INCOMPLETE_RUN'));
+    assert.ok(result.failures.includes('INVALID_BODY'));
+    assert.ok(result.failures.includes('REQUEST_ERRORS'));
+    assert.ok(result.attempted > 0);
+    assert.equal(result.failed, result.attempted);
+    assert.equal(result.errors.INVALID_BODY, result.attempted);
+    const last = result.intervals.at(-1).second;
+    assert.equal(Math.floor(result.elapsedMs / 1000), last);
+    assert.ok(result.elapsedMs < plan.seconds * 1000);
+  });
+
+  test('a complete paced step counts the time after its last slot', () => {
+    const result = runFixture({...config, seconds:2, rate:1, warmup:0});
+    assert.deepEqual(result.failures, []);
+    assert.equal(result.ok, 2);
+    assert.ok(result.elapsedMs >= 2000);
+    assert.ok(result.rps <= 1);
+  });
+
+  test('parallel coordinator shares rate/concurrency and drains merged receipts', () => {
+    const result = runFixture(config);
 
     // rate * seconds is the shared measured-call ceiling, excluding the two
     // warm-ups. A worker-local allocator would overshoot this under two

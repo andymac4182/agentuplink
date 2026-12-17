@@ -427,6 +427,10 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert(await replayLink.isHidden());
         await replayCost.locator('summary').click();
         assert(await replayLink.isVisible());
+        const fingerprintPolicy = await replayLink.locator('..').innerText();
+        for (const term of ['local comparison', 'TLS key exchange', 'certificate signatures', 'Category 3', 'SHA-384']) {
+          assert(fingerprintPolicy.includes(term), term);
+        }
         const profiling = await page.locator('h3#profile ~ p, #replay-cost p').allInnerTexts();
         for (const term of ['perf', 'sample', 'alloc-relay', 'alloc-exit', 'resident memory',
           'Inside TLS and cryptography', 'SHA-256', 'duplicate frames', '32-byte fingerprint', 'mTLS handshakes',
@@ -438,15 +442,6 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert.equal(await page.locator('a[href="' + repository + 'http-load-ec2.md"]').count(), 1);
         assert.equal(await page.locator('a[href="' + repository + 'production-readiness.md#mixed-versions"]').count(), 1);
         assert(await fits(page), 'Profiling instructions overflow at ' + width);
-        await replayCost.locator('summary').press('Enter');
-        assert(await replayLink.isHidden());
-        const plan = page.locator('[data-traffic]');
-        assert(await plan.isVisible());
-        const traffic = key => plan.locator(`[data-${key}]`);
-        const results = page.locator('.load-results');
-        const measured = results.locator('[data-result]');
-        const original = await measured.allInnerTexts();
-        assert.equal(original.length, 4);
         const source = await fs.readFile(path.join(__dirname, '..', 'docs', 'production-readiness.md'), 'utf8');
         const paired = source.split('##### Does a faster SHA-256 implementation help HTTP?')[1].split('#####')[0];
         const wins = paired.split('\n').find(row => row.startsWith('| 4 MiB reply |')).split('|').at(-2).trim();
@@ -455,6 +450,22 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
           text.includes('AWS-LC') && text.includes(wins + ' paired HTTP trials') && text.includes('RustCrypto')));
         assert.equal(await replayCost.locator('a[href="' + repository +
           'production-readiness.md#does-a-faster-sha-256-implementation-help-http"]').count(), 1);
+        const digestLink = replayCost.locator('a[href="' + repository +
+          'production-readiness.md#sha-256-and-blake3-over-http"]');
+        assert(await digestLink.isVisible());
+        const comparisons = source.split('##### SHA-256 and BLAKE3 over HTTP')[1].split('#####')[0]
+          .split('\n').filter(row => row.match(/^\| (Linux x86-64|Mac M1 Pro) \| [14] MiB /))
+          .map(row => row.split('|').slice(1, -1).map(cell => cell.trim()));
+        assert.equal(comparisons.length, 4);
+        const verifiedCalls = comparisons.reduce((sum, cells) => sum + Number(cells[6].replaceAll(',', '')), 0);
+        assert.equal(await digestLink.innerText(), verifiedCalls.toLocaleString('en-US') + ' verified HTTP calls');
+        const digestText = await digestLink.locator('..').innerText();
+        for (const [machine, payload, , change] of comparisons) {
+          if (payload === '4 MiB reply') {
+            const verb = change.startsWith('+') ? 'increased throughput for 4 MiB replies' : 'reduced it';
+            assert(digestText.includes(verb + ' by ' + change.slice(1) + ' on ' + (machine === 'Mac M1 Pro' ? 'the M1 Pro' : machine)));
+          }
+        }
         const replay = source.split('##### Preparing replay fingerprints in the reader')[1].split('#####')[0];
         const beforeAfter = ['Actor', 'Reader'].map(location => replay.split('\n')
           .find(line => line.startsWith(`| 4 MiB reply | ${location} |`)).split('|').map(cell => cell.trim()));
@@ -466,6 +477,16 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         }
         assert.equal(await page.locator('a[href="' + repository +
           'production-readiness.md#preparing-replay-fingerprints-in-the-reader"]').count(), 1);
+        await replayCost.locator('summary').press('Enter');
+        assert(await replayLink.isHidden());
+        assert(await digestLink.isHidden());
+        const plan = page.locator('[data-traffic]');
+        assert(await plan.isVisible());
+        const traffic = key => plan.locator(`[data-${key}]`);
+        const results = page.locator('.load-results');
+        const measured = results.locator('[data-result]');
+        const original = await measured.allInnerTexts();
+        assert.equal(original.length, 4);
         const experiment = source.split('##### Isolated AWS host')[1].split('#####')[0];
         for (const row of await measured.all()) {
           const [label, rate, p95] = await row.locator('th, td').allInnerTexts();

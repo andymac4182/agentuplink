@@ -56,8 +56,6 @@ const request = (url, headers = {}) => ({
   httpVersion: '1.1',
 })
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 10))
-
 test('relay mounts must be explicit and non-empty', () => {
   assert.equal(assertRelayMount(relayShape()), null)
   assert.equal(assertRelayMount(relayShape({ pathPrefix: '' })).code, 'HOST_CONFIG_ERROR')
@@ -98,14 +96,17 @@ test('metadata and relay probes are public, while consumer HTTP awaits async log
   assert.equal(probe.calls[0].options, undefined)
 
   const anonymous = response()
-  dispatcher.handleRequest(request('/tunnel/v1/devices/x', { cookie: 'private' }), anonymous)
-  await settle()
+  const denial = dispatcher.handleRequest(request('/tunnel/v1/devices/x', { cookie: 'private' }), anonymous)
+  assert.equal(anonymous.headersSent, false)
+  await denial
   assert.equal(anonymous.status, 401)
+  assert.equal(anonymous.calls.length, 0)
   assert.match(anonymous.headers['www-authenticate'], /^Bearer /)
 
   const consumer = response()
-  dispatcher.handleRequest(request('/tunnel/v1/devices/x', { 'x-user': 'alice', cookie: 'private' }), consumer)
-  await settle()
+  const admission = dispatcher.handleRequest(request('/tunnel/v1/devices/x', { 'x-user': 'alice', cookie: 'private' }), consumer)
+  assert.equal(consumer.calls.length, 0)
+  await admission
   assert.equal(consumer.status, 200)
   assert.equal(consumer.calls.length, 1)
   assert.deepEqual(consumer.calls[0].options, {
@@ -126,11 +127,10 @@ test('default auth challenges never reflect request values', async () => {
     authenticate: async () => null,
   })
   const anonymous = response()
-  defaultDispatcher.handleRequest(request('/tunnel/v1/evil%0d%0a', {
+  await defaultDispatcher.handleRequest(request('/tunnel/v1/evil%0d%0a', {
     host: 'attacker.example',
     cookie: 'session=secret',
   }), anonymous)
-  await settle()
   assert.equal(anonymous.headers['www-authenticate'], 'Bearer realm="agentuplink"')
   assert.doesNotMatch(anonymous.headers['www-authenticate'], /attacker|evil|secret/u)
 
@@ -143,8 +143,7 @@ test('default auth challenges never reflect request values', async () => {
   const withMetadata = response()
   const deviceId = '01234567-89ab-cdef-0123-456789abcdef'
   const serviceId = 'fedcba98-7654-3210-fedc-ba9876543210'
-  configured.handleRequest(request(`/tunnel/v1/devices/${deviceId}/services/${serviceId}/http/mcp`, { host: 'attacker.example' }), withMetadata)
-  await settle()
+  await configured.handleRequest(request(`/tunnel/v1/devices/${deviceId}/services/${serviceId}/http/mcp`, { host: 'attacker.example' }), withMetadata)
   assert.equal(
     withMetadata.headers['www-authenticate'],
     `Bearer realm="agentuplink", resource_metadata="https://public.example/.well-known/oauth-protected-resource/tunnel/v1/devices/${deviceId}/services/${serviceId}/http/mcp"`,
@@ -152,8 +151,7 @@ test('default auth challenges never reflect request values', async () => {
   assert.doesNotMatch(withMetadata.headers['www-authenticate'], /attacker|evil/u)
 
   const nonMcp = response()
-  configured.handleRequest(request(`/tunnel/v1/devices/${deviceId}/services/${serviceId}/echo`, { host: 'attacker.example' }), nonMcp)
-  await settle()
+  await configured.handleRequest(request(`/tunnel/v1/devices/${deviceId}/services/${serviceId}/echo`, { host: 'attacker.example' }), nonMcp)
   assert.equal(nonMcp.headers['www-authenticate'], 'Bearer realm="agentuplink"')
 
   const explicit = createHostDispatcher({
@@ -164,8 +162,7 @@ test('default auth challenges never reflect request values', async () => {
     authenticate: async () => null,
   })
   const explicitResponse = response()
-  explicit.handleRequest(request('/tunnel/v1/evil', { host: 'attacker.example' }), explicitResponse)
-  await settle()
+  await explicit.handleRequest(request('/tunnel/v1/evil', { host: 'attacker.example' }), explicitResponse)
   assert.equal(explicitResponse.headers['www-authenticate'], 'Bearer realm="trusted", resource_metadata="https://public.example/metadata"')
 })
 
@@ -228,8 +225,7 @@ test('unrelated upgrades go to the application and relay upgrades await async lo
 
   const socket = new EventEmitter()
   socket.destroyed = false
-  dispatcher.handleUpgrade(request('/tunnel/v1/consumer'), socket, Buffer.alloc(0))
-  await settle()
+  await dispatcher.handleUpgrade(request('/tunnel/v1/consumer'), socket, Buffer.alloc(0))
   assert.equal(socket.upgrade.options.headers.authorization, 'Bearer relay')
 })
 
@@ -292,8 +288,7 @@ test('missing credential edits never forward the application bearer', async () =
       authenticate: () => ({ options: edits }),
     })
     const res = response()
-    dispatcher.handleRequest(request('/tunnel/v1/devices', { authorization: 'Bearer caller' }), res)
-    await new Promise(resolve => setImmediate(resolve))
+    await dispatcher.handleRequest(request('/tunnel/v1/devices', { authorization: 'Bearer caller' }), res)
     assert.equal(res.status, 503)
     assert.equal(res.calls.length, 0)
   }
@@ -313,13 +308,13 @@ test('draining or replacing a relay during login refuses both HTTP and upgrades'
     const res = response()
     const socket = new EventEmitter()
     socket.end = value => { socket.refusal = value; socket.emit('close') }
-    dispatcher.handleRequest(request('/tunnel/v1/devices'), res)
-    dispatcher.handleUpgrade(request('/tunnel/v1/devices/a/echo'), socket, Buffer.alloc(0))
+    const http = dispatcher.handleRequest(request('/tunnel/v1/devices'), res)
+    const upgrade = dispatcher.handleUpgrade(request('/tunnel/v1/devices/a/echo'), socket, Buffer.alloc(0))
     await new Promise(resolve => setImmediate(resolve))
     if (replace) relay = relayShape()
     else state = 'stopped'
     finishLogin({ options: { headers: { authorization: 'Bearer relay' } } })
-    await new Promise(resolve => setImmediate(resolve))
+    await Promise.all([http, upgrade])
     assert.equal(res.status, 503)
     assert.equal(res.calls.length, 0)
     assert.match(socket.refusal, /^HTTP\/1\.1 503/u)

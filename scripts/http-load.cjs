@@ -965,18 +965,20 @@ async function runParallelStep(c, sizes) {
   }
 
   const spent = cpu ? process.cpuUsage(cpu) : {user:0, system:0};
-  const elapsedNs = startNs ? (aggregate.lastCompletionNs > deadlineNs ? aggregate.lastCompletionNs : deadlineNs) - startNs : 1n;
-  const elapsedMs = Math.max(0.001, Number(elapsedNs) / 1e6);
-  if (!startNs) aggregate.failures.add('INCOMPLETE_RUN');
   const claimed = Atomics.load(state, PARALLEL_NEXT);
-  if (startNs && Atomics.load(state, PARALLEL_STOP_REASON)) {
-    // Only an explicit worker/metrics stop makes the run incomplete. A normal
-    // deadline leaves the active flag untouched
-    // until cleanup and can legitimately stop between pacing slots.
+  const exhausted = claimed === maxLocalCalls && (!c.rate || c.rate * c.seconds > maxLocalCalls);
+  let endNs = aggregate.lastCompletionNs;
+  if (!startNs || Atomics.load(state, PARALLEL_STOP_REASON) || exhausted) {
+    // A stopped run ends with the final in-flight response. Padding it to the
+    // planned deadline invents idle seconds and understates the observed rate.
     aggregate.failures.add('INCOMPLETE_RUN');
+    if (!endNs) endNs = process.hrtime.bigint();
+  } else if (endNs < deadlineNs) {
+    // A successful paced run can finish its last slot before the deadline.
+    // Charge the entire plan in that case, plus any actual drain otherwise.
+    endNs = deadlineNs;
   }
-  if (startNs && claimed === maxLocalCalls &&
-      (!c.rate || c.rate * c.seconds > maxLocalCalls)) aggregate.failures.add('INCOMPLETE_RUN');
+  const elapsedMs = Math.max(0.001, startNs ? Number(endNs - startNs) / 1e6 : 0);
   const intervalOk = [...aggregate.intervals.values()].reduce((sum, bucket) => sum + bucket.ok, 0);
   const intervalFailed = [...aggregate.intervals.values()].reduce((sum, bucket) => sum + bucket.failed, 0);
   if (aggregate.completedWorkers !== workerCount || intervalOk !== aggregate.ok ||

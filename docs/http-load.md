@@ -80,7 +80,8 @@ The relay can hold eight new requests on each exit during scheduled
 rotation. Twelve group workers leave headroom in the combined hold if
 both exits rotate at once. At higher concurrency or with only one
 exit online, monitor `ROTATION_FREEZE` and the hold-full counter.
-See [the admission rules](protocol.md#scheduled-handover-prepare-fence-drain-commit-retire).
+The [24- and 32-request trials](production-readiness.md#caller-concurrency-during-rotation)
+both filled those queues. See [the admission rules](protocol.md#scheduled-handover-prepare-fence-drain-commit-retire).
 
 The pass condition is **at least 1,000 validated responses per second
 on each selected exit for every profile**, measured over the same elapsed
@@ -356,6 +357,24 @@ writer pressure, flow control and origin timing before increasing any
 queue. The short run cannot establish capacity through rotation. Keep the
 full `capacity` run as the acceptance check.
 
+On a shared host, the relay and each exit also have their own Tokio
+worker pool. Compare automatic sizing with a fixed count without
+changing the HTTP/2 caller or setting a permanent environment variable.
+
+```bash
+env -u TOKIO_WORKER_THREADS agentuplink-load local --connection h2 --selector group \
+  --profiles medium --steps 12 --generator-workers 3 --warmup 64 --seconds 335 \
+  --rate 2950 --min-exit-rps 1000 --require-rotation
+TOKIO_WORKER_THREADS=3 agentuplink-load local --connection h2 --selector group \
+  --profiles medium --steps 12 --generator-workers 3 --warmup 64 --seconds 335 \
+  --rate 2950 --min-exit-rps 1000 --require-rotation
+```
+
+The override applies to **each** Rust process started by the command.
+Record the setting with the reports and repeat in reverse order.
+[Laptop results](production-readiness.md#rust-worker-counts-on-a-shared-laptop)
+varied considerably even with identical settings.
+
 Use the following separate runs to investigate one component. On a
 checkout, replace `agentuplink-load` with `python3 -I -B scripts/http-load.py`.
 
@@ -513,8 +532,10 @@ uploads and 4 MiB downloads with 12 calls in flight, three HTTP/2
 generator threads and two exits. Each measurement lasts 18 seconds
 after 64 warm-ups. The profile order changes every two pairs. Compare
 receiver CPU per validated call, latency and throughput on the same
-machine. The short trials measure performance. Use the separate
-capacity suite to verify rotation and the per-exit floor.
+machine. The [Mac and Linux results](production-readiness.md#sha-256-and-blake3-over-http)
+show why raw hash throughput alone cannot predict HTTP performance.
+The short trials measure performance. Use the separate capacity suite
+to verify rotation and the per-exit floor.
 
 ### Does the replay hash need to change for post-quantum TLS?
 
@@ -752,6 +773,13 @@ There is no public metrics listener or arbitrary destination flag.
 | Many new origin connections or `LOCAL_PORT` | Inspect the caller and exit host socket limits. Slow the ramp, let ports recover and compare on an isolated Linux runner. `--origin-close` asks the synthetic origin to initiate connection close. |
 | `CONNECTION_LIMIT` or other explicit refusal | Compare listener and actor pressure. Refusals and unknown execution are counted separately. A failed write may already have reached the service. |
 | Mismatched body, label, duplicate receipt or changed session | Stop the test and reconcile with the origin. Never treat an ambiguous operation as safe to replay. |
+
+Exclude any step marked `INCOMPLETE_RUN` from capacity comparisons.
+For a parallel generator that stops early, elapsed time ends at the
+last measured response, including failures and outstanding calls that
+finish after the stop. A complete paced run counts the entire planned
+window even if its final response arrives early. If calls finish late,
+their drain time counts too.
 
 Goodput is validated responses divided by elapsed time. Payload rate is
 successful upload plus download bytes per second, excluding TLS, headers,

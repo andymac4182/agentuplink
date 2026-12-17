@@ -209,7 +209,7 @@ protocol question.
 ##### Laptop with negotiated windows and reader fingerprints
 
 We repeated the full capacity check with relay `60f8f2517b16`, exit
-`162ae241fddc` and Node 26.15.0. These builds include the
+`162ae241fddc` and Node 26.15.1. These builds include the
 [pressure fixes](#large-replies-under-pressure) and compute fingerprints
 for large DATA frames in the tunnel reader. All 467,746 pinned and
 1,673,431 group calls matched the two origins. Both exits rotated once
@@ -232,6 +232,66 @@ including a repository evidence check during part of the B download
 test. Use the [alternating trials](#preparing-replay-fingerprints-in-the-reader)
 to compare fingerprint placement.
 
+##### Caller concurrency during rotation
+
+The same laptop ran the 64 KiB bidirectional workload with one, two,
+three, four or six HTTP/2 caller threads and 6, 8, 12, 16, 24 or 32
+requests in flight across both exits. Each combination ran twice for
+15 seconds, with the order reversed on the second pass. The ceiling
+remained 2,950 starts/s for the group. All 1,388,509 calls matched the
+origins. Only three steps reached the target, and no setting reached
+it twice.
+
+The two most promising short runs then faced a full rotation. A third
+run reduced concurrency to the combined limit of the two
+[admission queues](protocol.md#scheduled-handover-prepare-fence-drain-commit-retire).
+
+| Caller threads | In flight | Verified calls | Refused before dispatch | Outcome |
+| ---: | ---: | ---: | ---: | --- |
+| 4 | 24 | 580,581 | 69 | Stopped during rotation |
+| 3 | 32 | 552,537 | 66 | Stopped during rotation |
+| 2 | 16 | 525,879 | 0 | Completed 335 s at 784.88 req/s per exit |
+
+Both exits rotated once in each run. In the first two, the relay
+held eight calls per exit and admitted all 16 on commit. Every refusal
+was a full queue during the same second. The generator stopped issuing
+work after repeated `ROTATION_FREEZE` responses. Those reports used
+the planned 335 seconds for their rates even though the final calls
+finished in second 300. We exclude both rates. No POST had an unknown
+outcome. The 16-request run finished at p95 14.86 ms. The standard
+12-request run above had a lower p95 and a higher average rate.
+
+The [updated generator](../scripts/http-load.cjs) then repeated the
+32-request test. The relay admitted all 16 held calls and refused
+40 more before dispatch. The last response completed at 300.27 s and
+the final interval was second 300. All 549,368 successful responses
+matched the origins, with no unknown POST outcomes. The run correctly
+failed as incomplete. Increasing caller concurrency beyond the combined
+hold is unsafe as a capacity assumption during simultaneous rotations.
+
+##### Rust worker counts on a shared laptop
+
+For the same 64 KiB workload, we kept three HTTP/2 caller threads and
+12 total requests in flight. We changed the number of Tokio workers in
+each of the three Rust processes. Each setting ran for 15 seconds, then
+we repeated the series in reverse order. All 256,494 calls matched the
+origins. None of the 12 steps met the rate target. Three workers had
+the highest slower repeat at 793 requests/s per exit.
+
+We compared that setting with automatic sizing over another 335 seconds
+each. All 1,032,103 requests matched their receipts, both exits rotated
+in each run and no operation had an unknown outcome.
+
+| Workers per process | Verified calls | A req/s | B req/s | Group p95 | Relay CPU cores |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3 | 563,113 | 840.45 | 840.45 | 10.67 ms | 2.10 |
+| Automatic | 468,990 | 699.97 | 699.98 | 12.51 ms | 2.18 |
+
+The earlier [automatic run](#laptop-with-negotiated-windows-and-reader-fingerprints)
+on the same binaries averaged 868.25/s per exit. The variation across
+runs exceeds the difference in the table. Leave the default in place
+and [compare on the intended host](http-load.md#locate-cpu-and-allocation-costs).
+
 ##### Linux CI
 
 The [four-core x86-64 run](https://github.com/andymac4182/agentuplink/actions/runs/49986105350)
@@ -250,6 +310,39 @@ rotated once per group step. Throughput was the only failed check.
 During 4 MiB group downloads the relay averaged 1.63 CPU cores, the
 exits together used 1.06 and the caller used 0.72. They shared four
 cores with the origins, Redis and the runner.
+
+The [repeat with reader fingerprints](https://github.com/andymac4182/agentuplink/actions/runs/50107204307)
+used `0af4e661` and Node 26.15.0 on four x86-64 cores. The two exits
+completed eight group rotations. All 304,341 pinned calls and 657,883
+group calls matched their origins. The two small pinned runs met the
+rate requirement. The other ten steps fell short. Another 151,362 calls
+passed across the separate concurrency, queue, rotation and latency tests.
+
+| Payload | Pinned A req/s | Pinned B req/s | Group A req/s | Group B req/s | Group p95 | Valid group calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply | 1,339.79 | 1,329.95 | 466.20 | 466.21 | 15.30 ms | 312,371 |
+| 64 KiB each way | 869.99 | 866.50 | 347.30 | 347.30 | 20.93 ms | 232,702 |
+| 1 MiB upload | 260.03 | 262.89 | 128.47 | 128.47 | 57.22 ms | 86,084 |
+| 4 MiB reply | 70.88 | 71.00 | 39.88 | 39.88 | 168.19 ms | 26,726 |
+
+The [next four-core run](https://github.com/andymac4182/agentuplink/actions/runs/50117304277)
+at `dcd40ed9` used the same relay and exit executables and the same
+six driver files by SHA-256. The hosted runner changed and Node was
+26.13.1. All 1,516,100 calls matched, both exits rotated once per
+group workload and eight rate checks failed. The remaining 16 fixture
+reports verified another 155,304 calls across 103 steps.
+
+| Payload | Pinned A req/s | Pinned B req/s | Group A req/s | Group B req/s | Group p95 | Valid group calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply | 1,786.94 | 1,784.20 | 754.62 | 754.62 | 9.45 ms | 505,605 |
+| 64 KiB each way | 1,403.78 | 1,393.64 | 556.13 | 556.13 | 12.92 ms | 372,615 |
+| 1 MiB upload | 454.58 | 454.57 | 211.03 | 211.03 | 34.43 ms | 141,400 |
+| 4 MiB reply | 120.23 | 116.78 | 67.94 | 67.94 | 98.75 ms | 45,525 |
+
+The same binaries reached 39.88 and 67.94 replies/s per exit on the
+largest group workload. That difference across hosts is much larger
+than the [paired hash comparison](#sha-256-and-blake3-over-http).
+Use repeated tests on the same hardware to attribute a change to code.
 
 ##### Upload pressure on the laptop
 
@@ -534,6 +627,46 @@ Rates varied even on the same build. The experiment leaves the
 RustCrypto replay implementation in place. Repeat both tests on the
 target CPU before choosing a different implementation.
 
+##### SHA-256 and BLAKE3 over HTTP
+
+**Keep SHA-256 for replay checks.** BLAKE3 reduced receiver CPU time
+on the [four-core Linux x86-64 runner](https://github.com/andymac4182/agentuplink/actions/runs/50117269496).
+On the M1 Pro, it cost more CPU in both directions and slowed large
+replies. Neither machine reached the capacity target with either hash.
+We have no matched comparison on Graviton.
+
+The [experiment](http-load.md#compare-sha-256-and-blake3-over-http)
+changed only the local DATA fingerprint in a temporary build. TLS,
+certificates, connection counts and replay rules stayed the same.
+Each machine ran eight pairs of trials in alternating order with
+two exits and 12 calls in flight. All 327,303 calls matched their
+origins. Each percentage is the median change **within a pair** from
+SHA-256 to BLAKE3. CPU is time per verified call on the receiving side,
+the relay for replies and the two exits together for uploads.
+
+| Machine | Payload | Receiver CPU | Group req/s | Faster pairs | p95 latency | Verified calls |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Linux x86-64 | 1 MiB upload | −6.6% | +4.1% | 7 of 8 | −4.9% | 74,668 |
+| Linux x86-64 | 4 MiB reply | −7.5% | +5.3% | 8 of 8 | −7.5% | 23,383 |
+| Mac M1 Pro | 1 MiB upload | +6.6% | +7.6% | 7 of 8 | −11.8% | 174,905 |
+| Mac M1 Pro | 4 MiB reply | +3.3% | −4.7% | 2 of 8 | +8.9% | 54,347 |
+
+For 4 MiB replies the median paired change in relay CPU was −1.520 ms
+on Linux and +0.414 ms on the Mac. The Linux group processed a median
+78.8 requests/s with SHA-256 and 83.5 with BLAKE3. These are medians
+of the eight rates for each build. The gains in the table compare
+adjacent runs to account for changes in machine load.
+
+| Machine | Node | SHA-256 build, relay / exit | BLAKE3 build, relay / exit |
+| --- | --- | --- | --- |
+| Linux x86-64 | 26.13.1 | `3b3450ef2c7a` / `ee45cb2b9e0c` | `d782c8c62a23` / `0511719ed723` |
+| Mac M1 Pro | 26.15.1 | `c96e1c196a1c` / `2e8355f8717e` | `839804896d45` / `9d8fa78b83af` |
+
+The build identifiers are prefixes of the executables' SHA-256 checksums.
+Only the experimental executable uses BLAKE3 for replay. The
+[post-quantum TLS decision](http-load.md#does-the-replay-hash-need-to-change-for-post-quantum-tls)
+is independent of these timings.
+
 ##### Preparing replay fingerprints in the reader
 
 The [paired comparison](http-load.md#compare-where-the-receiver-hashes-data)
@@ -661,6 +794,16 @@ differs from the [M1 Pro results](#comparing-replay-hashes). Additional
 sockets helped this isolated workload up to four. Production still
 uses a control socket and one data socket with a temporary replacement
 during rotation.
+
+At `dcd40ed9`, two x86-64 runners used the same socket benchmark
+executable (`b17efc4fd8b1`). Each verified 192 transfers through
+direct mTLS. With 1 MiB of shared credit and SHA-256, the
+[standalone run](https://github.com/andymac4182/agentuplink/actions/runs/50117319022)
+reached 620, 833, 1,130 and 1,123 MiB/s with one, two, four and eight
+data sockets. The [combined run](https://github.com/andymac4182/agentuplink/actions/runs/50117304277)
+reached 949, 1,328, 1,271 and 1,267 MiB/s. Both used a shared verifier.
+A second socket helped both times. The benefit beyond two depended on
+the runner. Neither reached 4,000 MiB/s with this receiver.
 
 #### Echo and MCP
 
