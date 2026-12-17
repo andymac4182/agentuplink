@@ -102,25 +102,34 @@ function selectedRunService(target, kind = selectedService()) {
   return kind === 'status' ? target.service : gatewaysFor(target)?.[kind] || '';
 }
 
-function updatePathForService(target) {
-  const gateway = Boolean(target && selectedService() !== 'status' && selectedRunService(target));
-  for (const option of path.options) option.disabled = gateway && option.value === '/';
-  if (gateway && path.value === '/') path.value = '/status';
+function targetHint(target, gateway) {
+  if (!target) return '';
+  if (gateway) return target.group
+    ? 'The relay picks an online exit node. The reply names the gateway and service.'
+    : 'This exit node can reach either Envoy. The reply names the gateway and service.';
+  if (target.group) return 'Two exit nodes share one AWS machine. Run twice to compare their separate HTTP status services.';
+  // Both configurations place the operator laptop last, with different names.
+  return target === targets.at(-1)
+    ? 'This calls the Mac’s local-demo service. If offline, run agentuplink-start on the Mac and leave Terminal open.'
+    : 'This calls only this exit node’s HTTP status service on AWS. Look for its name in the JSON reply.';
 }
 
 function configureService(target) {
-  const gateways = gatewaysFor(target);
-  const available = Boolean(gateways);
+  const available = Boolean(gatewaysFor(target));
   if (!available && serviceSelect) serviceSelect.value = 'status';
+  const gateway = available && selectedService() !== 'status';
   if (serviceField) serviceField.hidden = !available;
   if (serviceHelp) {
     serviceHelp.hidden = !available;
-    serviceHelp.textContent = available
-      ? 'Gateway services use their configured Envoy route and the /status endpoint.'
-      : '';
+    serviceHelp.textContent = gateway
+      ? 'The exit node sends the X-Authorization token as Authorization to Envoy. Envoy uses ext_authz to exchange it for a single-use service token.'
+      : 'Choose Orders or Reports to see Envoy exchange a workload token.';
   }
-  updatePathForService(target);
-  byId('service-id-value').textContent = selectedRunService(target) || target?.service || '';
+  for (const option of path.options) option.disabled = gateway && option.value === '/';
+  if (gateway && path.value === '/') path.value = '/status';
+  byId('client-help').textContent = targetHint(target, gateway);
+  byId('workload-row').hidden = !gateway;
+  byId('service-id-value').textContent = selectedRunService(target);
 }
 
 function error(message = '') {
@@ -162,13 +171,6 @@ function showTarget() {
   configureService(target);
   // Switching targets can reveal a selector disabled by the previous call.
   buttons(busy);
-  // Both demo configurations place the operator laptop last. Its display
-  // name differs between the direct-only and the grouped demonstration.
-  byId('client-help').textContent = !target ? '' : group
-    ? 'Two exit nodes share one AWS machine. Run twice to compare their separate HTTP status services.'
-    : target === targets.at(-1)
-      ? 'This calls the Mac’s local-demo service. If offline, run agentuplink-start on the Mac and leave Terminal open.'
-      : 'This calls only this exit node’s HTTP status service on AWS. Look for its name in the JSON reply.';
 }
 
 function validLiveNode(value) {

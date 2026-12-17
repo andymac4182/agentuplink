@@ -189,6 +189,21 @@ jobs:
           node --check deploy/aws/phone/app.js
           node --check deploy/aws/phone/enroll.js
           node --test deploy/aws/test-phone.cjs deploy/aws/test-enrollment.cjs
+      - name: Check guest and enrollment screens in Chrome on loopback
+        run: |
+          set -euo pipefail
+          # Use the runner's Chrome. Verify the dependency before unpacking it.
+          temp="$(mktemp -d)"
+          trap 'rm -rf -- "$temp"' EXIT
+          curl --fail --silent --show-error --max-time 90 --retry 3 --proto '=https' \
+            https://registry.npmjs.org/playwright-core/-/playwright-core-1.66.0.tgz \
+            --output "$temp/playwright-core.tgz"
+          echo "56302d9afa08d04e6835879ab3b978b153726ebd90d1f5baed82d019d5d0818bc6e185760e2bed48345a2a756e26e45886a13a941b3f31babb0741442eea528c  $temp/playwright-core.tgz" | sha512sum -c -
+          mkdir "$temp/playwright-core"
+          tar -xzf "$temp/playwright-core.tgz" -C "$temp/playwright-core" --strip-components=1
+          export NODE_PATH="$temp"
+          node deploy/aws/verify-phone.cjs
+          node deploy/aws/verify-enrollment.cjs
       - name: Run lightweight script fixture checks
         run: |
           set -euo pipefail

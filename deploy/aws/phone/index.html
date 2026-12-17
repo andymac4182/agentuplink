@@ -164,11 +164,12 @@
           <details id="routing">
             <summary>Routing headers <span id="target-kind" class="target-kind">Exit node</span></summary>
             <dl class="header-list">
+              <dt>Authorization</dt><dd>Relay access token (hidden)</dd>
               <dt id="selector-label">X-Exit-Node-ID</dt><dd id="client-id-value"></dd>
               <dt>X-Service-ID</dt><dd id="service-id-value"></dd>
-              <div id="workload-row" hidden><dt>X-Authorization</dt><dd>Bearer · demo workload JWT</dd></div>
+              <div id="workload-row" hidden><dt>X-Authorization</dt><dd>Workload JWT (hidden)</dd></div>
             </dl>
-            <p class="helper-text">The relay checks the group or exit-node ID together with the service ID.</p>
+            <p class="helper-text">The portal sends these headers to the relay. The relay checks access to the selected exit node or group and service. The relay access token stops there.</p>
           </details>
         </div>
         <p id="error" class="error-text" role="alert" hidden></p>

@@ -139,6 +139,8 @@ async function verify(browser, base, width, height, colorScheme) {
     assert.equal(await el('response-body').locator('strong').count(), 0);
   }
   await el('routing').locator('summary').click();
+  assert.equal(await el('workload-row').locator('dt').isVisible(), false);
+  assert.match(await el('routing').innerText(), /Authorization\s+Relay access token \(hidden\)/);
   await fits('result');
   if (width === 320) {
     now += 601000;
@@ -226,9 +228,17 @@ async function verifyEnhanced(browser, base, shotDir) {
     assert.deepEqual(session.targets[2].gateways, gatewayServices);
     assert.equal(session.targets[3].gateways, undefined, 'personal laptop must not receive gateway selectors');
 
+    await el('routing').locator('summary').click();
+    const workloadHeader = el('workload-row').locator('dt');
+    assert.equal(await workloadHeader.isVisible(), false);
     await el('client-select').selectOption('1');
     assert.equal(await el('service-field').isVisible(), true);
     await el('service-select').selectOption('orders');
+    assert.equal(await workloadHeader.isVisible(), true, 'direct Envoy requests include the workload header');
+    assert.equal(await workloadHeader.innerText(), 'X-Authorization');
+    assert.equal(await el('workload-row').locator('dd').innerText(), 'Workload JWT (hidden)');
+    assert.match(await el('service-help').innerText(), /Authorization.*Envoy.*ext_authz/);
+    assert.doesNotMatch(await el('client-help').innerText(), /HTTP status service/);
     assert.equal(await el('service-id-value').textContent(), gatewayServices.orders);
     assert.equal(await el('path-select').inputValue(), '/status?detail=1');
     assert.equal(await el('path-select').locator('option').nth(2).isDisabled(), true);
@@ -250,6 +260,7 @@ async function verifyEnhanced(browser, base, shotDir) {
     assert.match(workloadTokens.at(-1), /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
     assert.doesNotMatch(await pageText(), /fixture-enhanced\./);
     assert.doesNotMatch(await el('response-body').textContent(), /Bearer|eyJ/);
+    assert.equal((await pageText()).includes(workloadTokens.at(-1)), false);
 
     const rejectedGatewayPath = await context.request.post(base + '/api/run', {
       headers: {Origin: base}, data: {device: targets[1].device, service: gatewayServices.orders, path: '/'},
@@ -258,6 +269,11 @@ async function verifyEnhanced(browser, base, shotDir) {
 
     await el('client-select').selectOption('0');
     await el('service-select').selectOption('reports');
+    assert.equal(await workloadHeader.isVisible(), true, 'group Envoy requests include the workload header');
+    assert.equal(await el('selector-label').innerText(), 'X-Exit-Node-Group-ID');
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.equal(await el('service-id-value').textContent(), gatewayServices.reports);
+    assert.doesNotMatch(await el('client-help').innerText(), /status services/);
     await el('path-select').selectOption('/status');
     await el('run-button').click();
     await el('response-body').waitFor();
@@ -271,8 +287,16 @@ async function verifyEnhanced(browser, base, shotDir) {
     assert.equal(gatewayCalls.at(-1).target.group, targets[0].group);
     assert.equal(gatewayCalls.at(-1).service, 'reports');
     assert.equal(gatewayCalls.at(-1).route, '/status');
+    assert.equal((await pageText()).includes(workloadTokens.at(-1)), false);
+    await el('service-select').selectOption('status');
+    assert.equal(await workloadHeader.isVisible(), false);
+    assert.equal(await el('service-id-value').textContent(), targets[0].service);
+    assert.match(await el('client-help').innerText(), /share one AWS machine/);
+    await el('service-select').selectOption('orders');
+    assert.equal(await workloadHeader.isVisible(), true);
 
     await el('client-select').selectOption('3');
+    assert.equal(await workloadHeader.isVisible(), false);
     assert.equal(await el('service-field').isHidden(), true, 'personal laptop must not show gateway services');
     assert.equal(await el('service-select').inputValue(), 'status');
     await el('path-select').selectOption('/status');

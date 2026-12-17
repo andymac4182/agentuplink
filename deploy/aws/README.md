@@ -47,6 +47,12 @@ It verifies the portal API. Use a real browser to check the visual walkthrough.
   directly to check both. If one is offline the group can still use the other.
   With the gateways enabled, try **Orders via Envoy** and **Reports via
   Envoy** and compare the service, gateway and token exchange result.
+  Open **Routing headers**. The portal sends `Authorization` to the relay
+  and adds a separate `X-Authorization` workload token for these two routes.
+  The exit node forwards the workload token as `Authorization` to Envoy.
+  Envoy uses `ext_authz` to exchange it for a single-use service token.
+  The panel hides the values of both tokens. Switch to **Exit node status**
+  to see the workload header disappear.
   Sign out when done.
   The browser has at most ten minutes, bounded by the test token lifetime.
   On the prepared Mac, `agentuplink-call` performs the same pair
@@ -473,8 +479,10 @@ need its `lib` directory first on `LD_LIBRARY_PATH` for these tests only.
 
 With a locked debug build of the exit node, relay and deadman, run the
 disposable real-Redis test and browser fixtures. The browser checks need
-Node 26, Playwright, Chrome and OpenSSL 3.5. The offline preparation and
-renderer tests do not use AWS or the operator's keys.
+Node 26, Playwright or Playwright Core, Chrome and OpenSSL 3.5.
+The [demo workflow](../../.github/workflows/demo.yml) runs both browser
+fixtures on loopback with a checksum-pinned Playwright Core package.
+The offline preparation and renderer tests do not use AWS or the operator's keys.
 
 ```sh
 python3 -I -B deploy/aws/verify-enrollment.py
