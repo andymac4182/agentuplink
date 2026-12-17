@@ -539,7 +539,8 @@ to verify rotation and the per-exit floor.
 
 ### Does the replay hash need to change for post-quantum TLS?
 
-Keep SHA-256 for this check. A retransmission has to match a particular
+Keep SHA-256 for this [replay check](https://agentuplink.dev/docs/production#replay-cost).
+A retransmission has to match a particular
 frame the receiver already accepted. The receiver compares the sequence,
 metadata, length and local digest while it still has the fingerprint.
 It never sends or signs that digest. Changing it would leave both the

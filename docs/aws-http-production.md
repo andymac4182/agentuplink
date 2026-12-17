@@ -49,7 +49,7 @@ credentials separate from your installation.
 
 ## Pin one verified build
 
-Use [`v0.1.0-main.49938343918.175afc946ca1`](https://github.com/andymac4182/agentuplink/releases/tag/v0.1.0-main.49938343918.175afc946ca1)
+Use [`v0.1.0-main.50117198555.dcd40ed9a770`](https://github.com/andymac4182/agentuplink/releases/tag/v0.1.0-main.50117198555.dcd40ed9a770)
 to reproduce the [release checks](production-readiness.md#verified-http-build).
 Use the same version on the relay and exits for the first rollout. These
 are GitHub development prereleases. Record the commit, source CI run,
@@ -57,8 +57,8 @@ platform, archive digest and previous working version. Check subsequent
 builds independently before changing the pin.
 
 ```bash
-SHA=175afc946ca16b9b8bfaed2be54e649e5cd6ac75
-RUN=49938343918
+SHA=dcd40ed9a7706d0dba30673d35e8a20333d6c851
+RUN=50117198555
 ```
 
 ### Verify the Linux archive
@@ -93,21 +93,21 @@ on a separate test network. Check CloudFront independently in either case.
 
 ### Pin the container images
 
-These are the [published](https://github.com/andymac4182/agentuplink/actions/runs/49948762218)
+These are the [published](https://github.com/andymac4182/agentuplink/actions/runs/50143338721)
 **Linux platform digests** for the same build. Use the pair for your runner
 or host. The [two-exit check](../deploy/docker/verify-http-proxy.md) reads
 `RELAY` and `EXIT_NODE`. Set both in the same shell.
 
 ```bash
 # Linux arm64 (AWS Graviton)
-RELAY=ghcr.io/andymac4182/agentuplink/tunnel-relay@sha256:c80dbaa667580b9fc5019126686b265fb16b94be63f567397a9704939bac2cf5
-EXIT_NODE=ghcr.io/andymac4182/agentuplink/tunnel-exit-node@sha256:99188766c9ae7769936e9df88e28d271b805ddde6de7f1e263f7ef52c1a4fbe7
+RELAY=ghcr.io/andymac4182/agentuplink/tunnel-relay@sha256:83bda86237da11d6ef927396b020ba375ed0551915122a6e6c62f2e341a75de3
+EXIT_NODE=ghcr.io/andymac4182/agentuplink/tunnel-exit-node@sha256:9948e8e274502e9de0cb7a4c23a3e17d1d07ff720da6fc82c94625bf25bcee16
 ```
 
 ```bash
 # Linux amd64 (Intel or AMD)
-RELAY=ghcr.io/andymac4182/agentuplink/tunnel-relay@sha256:f3557d53254d8b399a01a509efd885141faa39ae044c1f6eb78f9809111cd8d8
-EXIT_NODE=ghcr.io/andymac4182/agentuplink/tunnel-exit-node@sha256:c3f3bf342dd754473f2805981cf95e17f893efcce0a04ced45cef44f8ca0947e
+RELAY=ghcr.io/andymac4182/agentuplink/tunnel-relay@sha256:4bce46403f461f31e902169704aee8ceda66ff5c685a29116383b38f984a5a93
+EXIT_NODE=ghcr.io/andymac4182/agentuplink/tunnel-exit-node@sha256:7503fbb6c4fee488952dcbfbcdb5ea2f037dbcd6ea79fcff0170e1c719ed009c
 ```
 
 For a new build, recheck the release and source tags, provenance and

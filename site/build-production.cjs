@@ -76,7 +76,7 @@ function render() {
           <p data-failover></p>
         </div>
       </div>
-      <p class="traffic-note">Estimates assume an even split and count HTTP bodies only. Allow room for headers, TLS, tunnel framing and retransmissions. This calculator runs in your browser and sends no traffic. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#size-the-group-and-its-failover-path">See the calculation</a>.</p>
+      <p class="traffic-note">Estimates assume an even split and count HTTP bodies only. Allow room for headers, TLS, tunnel framing and retransmissions. This calculator runs in your browser and sends no traffic. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#size-the-group-and-its-failover-path">See the calculation</a> or <a href="#replay-cost">learn why the receiver hashes each chunk</a>.</p>
     </section>
     <section class="load-results" aria-labelledby="aws-results">
       <h3 id="aws-results">What two exits delivered on AWS</h3>
@@ -108,9 +108,9 @@ python3 -I -B scripts/http-load.py profile --mode cpu --payload download
 python3 -I -B scripts/http-load.py profile --mode cpu --payload upload</code></pre>
     <p>The profiler starts a separate local relay and exit nodes. Linux samples CPU with <code>perf</code>. On macOS, <code>sample</code> includes time spent waiting, so compare the stacks with the CPU and resident memory table under <strong>Optional local diagnostics</strong>. Use the unprofiled runs to judge throughput.</p>
     <p>Open <strong>Inside TLS and cryptography</strong> to see where samples landed. The relay decrypts tunnel traffic and encrypts the HTTPS response. Check the connection count before attributing time to mTLS handshakes.</p>
-    <details class="replay-cost" id="replay-cost">
+    <details class="replay-cost">
       <summary>Why SHA-256 shows up on large transfers</summary>
-      <p>If the acknowledgement for frame 42 gets lost, the sender can replay it during recovery. The sequence number lets the receiver ignore duplicate frames. A 32-byte fingerprint lets it reject a different payload claiming to be frame 42. The relay does this work on downloads and the exit does it on uploads.</p>
+      <p id="replay-cost">If the acknowledgement for frame 42 gets lost, the sender can replay it during recovery. The sequence number lets the receiver ignore duplicate frames. A 32-byte fingerprint lets it reject a different payload claiming to be frame 42. The relay does this work on downloads and the exit does it on uploads.</p>
       <p>SHA-256 is suitable for this local comparison on a post-quantum tunnel. The fingerprint stays on the receiver. Changing it would leave the TLS key exchange and certificate signatures unchanged. If your policy requires NIST Category 3 or higher for every collision check, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#does-the-replay-hash-need-to-change-for-post-quantum-tls">review how NIST classifies SHA-256 and SHA-384</a>.</p>
       <p>The receiver hashes the first copy because it may have already forwarded and released those bytes when a duplicate arrives. It keeps fingerprints for the last 128 contiguous frames in each stream direction. At 64 KiB per frame, 8 MiB of payloads leave just 4 KiB of hashes plus bookkeeping. Older duplicates still get ignored while session state survives, but the receiver can no longer compare their contents. A transport acknowledgement cannot tell you whether an upstream POST succeeded.</p>
       <p>In <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#cpu-samples-on-the-isolated-aws-host">separate CPU profiles on the same AWS host</a>, SHA-256 accounted for 35.3% of relay samples during 4 MiB replies and 20.2% of exit samples during 1 MiB uploads. The CPU samples cover established connections. They cannot tell you the cost of a new handshake.</p>

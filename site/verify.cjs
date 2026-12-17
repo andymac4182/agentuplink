@@ -420,7 +420,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         const profileCommands = page.locator('h3#profile ~ pre').first();
         assert.match(await profileCommands.innerText(), /capacity --selector a --generator-workers 3/);
         assert.match(await profileCommands.innerText(), /profile --mode cpu --payload download/);
-        const replayCost = page.locator('details#replay-cost');
+        const replayCost = page.locator('details.replay-cost');
         const replayLink = replayCost.locator('a[href="' + repository +
           'http-load.md#does-the-replay-hash-need-to-change-for-post-quantum-tls"]');
         assert.equal(await replayLink.count(), 1);
@@ -431,7 +431,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         for (const term of ['local comparison', 'TLS key exchange', 'certificate signatures', 'Category 3', 'SHA-384']) {
           assert(fingerprintPolicy.includes(term), term);
         }
-        const profiling = await page.locator('h3#profile ~ p, #replay-cost p').allInnerTexts();
+        const profiling = await page.locator('h3#profile ~ p, .replay-cost p').allInnerTexts();
         for (const term of ['perf', 'sample', 'alloc-relay', 'alloc-exit', 'resident memory',
           'Inside TLS and cryptography', 'SHA-256', 'duplicate frames', '32-byte fingerprint', 'mTLS handshakes',
           '128 contiguous frames', '4 KiB of hashes', 'Where SHA-256 ran', 'Actor commands per call', 'Actor time per call',
@@ -566,6 +566,14 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         page.off('request', onTrafficRequest);
         assert.deepEqual(trafficRequests, []);
         await plan.screenshot({ path: path.join(shots, 'agentuplink-traffic-' + width + '.png') });
+        // Navigation can prompt a separate favicon fetch in Chrome.
+        await plan.locator('a[href="#replay-cost"]').click();
+        assert(await replayLink.isVisible(), 'Calculator link opens the SHA-256 explanation');
+        assert(await digestLink.isVisible());
+        assert.equal(new URL(page.url()).hash, '#replay-cost');
+        assert.equal(await traffic('total').innerText(), '2,000 req/s');
+        await replayCost.locator('summary').press('Enter');
+        assert(await replayLink.isHidden());
         for (const [link, label] of [
           ['aws-http-production.md#pin-one-verified-build', 'Pin a release'],
           ['production-readiness.md#small-aws-http-deployment', 'Review the test results'],
@@ -623,7 +631,8 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     }
     if (!only || only === 'production') {
       const { context, page, failures } = await open({ viewport: { width: 320, height: 900 }, javaScriptEnabled: false });
-      await page.goto(url('/docs/production'), { waitUntil: 'networkidle' });
+      await page.goto(url('/docs/production#replay-cost'), { waitUntil: 'networkidle' });
+      assert(await page.locator('.replay-cost p').first().isVisible(), 'Shared link opens the explanation without JavaScript');
       assert(await page.locator('[data-traffic]').isHidden());
       assert.equal(await page.locator('.load-results [data-result]:visible').count(), 4);
       assert(await fits(page), 'AWS measurements without JavaScript overflow');

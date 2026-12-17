@@ -319,7 +319,7 @@ const reviewed = Object.fromEntries([
 ].map(slug => [slug, rolloutReview]));
 const partlyReviewed = {};
 for (const slug of ['production', 'downloads', 'setup', 'support', 'join', 'cua', 'sdks', 'http-proxy']) {
-  reviewed[slug] = { revision: '175afc946ca16b9b8bfaed2be54e649e5cd6ac75', date: '2026-12-17' };
+  reviewed[slug] = { revision: 'dcd40ed9a7706d0dba30673d35e8a20333d6c851', date: '2026-12-17' };
 }
 const siteNav = '<nav class="site-nav" aria-label="Site"><a href="/docs/">Documentation</a><a href="/docs/architecture">Architecture</a><a href="/docs/setup">Setup</a><a href="/docs/configure">Configure</a><a href="/docs/support">Support</a><a href="https://demo.agentuplink.dev/">Live demo</a></nav>';
 for (const [slug, label, title, body, sources] of pages) {

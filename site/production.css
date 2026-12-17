@@ -103,6 +103,8 @@
 .replay-cost summary:is(:hover, :focus-visible) { color: var(--accent-text); }
 .replay-cost summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .replay-cost[open] summary { border-bottom: 1px solid var(--line); }
+/* Link inside the disclosure so the browser opens it and keeps the title in view. */
+#replay-cost { scroll-margin-block-start: 6rem; }
 .load-results table { min-width: 0; margin-bottom: var(--sp-4); font-variant-numeric: tabular-nums; }
 .load-results td { white-space: nowrap; }
 .load-results :is(th, td) { padding: clamp(7px, 1.4vw, 14px); vertical-align: middle; }
