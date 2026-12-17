@@ -949,6 +949,8 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24"
+      - name: Verify terminal receipts in the utility process and example
+        run: node --test tests/electron-host/terminal.test.cjs
       - name: Install the pinned Electron and audit the fixture's dependencies
         working-directory: tests/electron-host
         run: |

@@ -12,13 +12,11 @@ The optional phone app serves the guided test and a password-protected
 enrollment page on HTTPS 443. The registration command accepts only a
 local socket. No SSH rule, load balancer or NAT gateway is needed.
 
-The hosted example and the operator’s computer each have their own exit-node
-certificate and service UUID. Both can expose a small local status endpoint.
-Only the service configured on that exit node receives the request. The
-hosted exit node connects out through the distribution just like the
-operator exit node. Running that fixture on the same host saves a second
-instance.
-It does not establish high availability or isolation between machines.
+Hosted A and Hosted B have separate exit-node IDs and certificates. They
+share the group’s status service UUID. Both connect out through CloudFront
+and can serve the walkthrough while the optional laptop exit node is offline.
+The laptop has its own identity and a separate service. All hosted processes
+share one EC2 instance, so a host outage interrupts the demo.
 
 ## Try the guided demo
 
@@ -42,9 +40,14 @@ It verifies the portal API. Use a real browser to check the visual walkthrough.
   On the prepared Mac, run `agentuplink-approve` in Terminal or double-click
   **Approve phone.command** in Finder. Enter the eight digits at the prompt.
   Approval tests the hosted service before activating the
-  session. Send the same request twice to the hosted group and compare the
-  responding exit nodes. The group can use one member if the other is offline.
-  Select a specific exit node to check it independently. Sign out when done.
+  session. Leave **Hosted group** selected and tap **Run request** twice.
+  Compare **Previous reply** with **Latest reply**. The expected status
+  services are `aws-demo` on **Hosted A** and `aws-demo-replica` on **Hosted B**.
+  Another guest’s requests can affect the selection. Choose each exit
+  directly to check both. If one is offline the group can still use the other.
+  With the gateways enabled, try **Orders via Envoy** and **Reports via
+  Envoy** and compare the service, gateway and token exchange result.
+  Sign out when done.
   The browser has at most ten minutes, bounded by the test token lifetime.
   On the prepared Mac, `agentuplink-call` performs the same pair
   of requests with curl. It pipes the authorization header to curl and
@@ -86,7 +89,9 @@ It verifies the portal API. Use a real browser to check the visual walkthrough.
 
 The hosted group and the enrollment test group use different service IDs
 and different principals. An invitation never adds an unknown computer to
-the hosted group. The browser can request only the predefined status test.
+the hosted group. The enrollment page tests only the new exit node’s
+predefined status service. The hosted tester offers read-only status checks
+and, when configured, the two synthetic Envoy routes.
 To configure a separate deployment, use the [configuration generator](https://agentuplink.dev/docs/configure).
 It generates TOML locally and never submits it to the demo.
 
@@ -118,7 +123,8 @@ DNS queries and direct EC2 internet egress after applicable account
 allowances. Public traffic, even refused requests, can incur costs.
 The estimate is neither a cap nor a measured bill.
 
-The private demo certificates last 45 days. Set a review date when you
+The preconfigured demo certificates last 45 days. Certificates for newly
+invited exit nodes last one hour. Set a review date when you
 create the stack. **Nothing expires the stack automatically.** Delete it
 at the end of the pilot. The one-time DNS policy is removed during
 distribution creation. There is no automatic certificate renewal.

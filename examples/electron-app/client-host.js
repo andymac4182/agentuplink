@@ -462,9 +462,14 @@ class ClientHost extends EventEmitter {
       this.#resolveStatusRequest(record)
       return
     }
-    if (type === 'ended') {
+    if (type === 'ended' || (type === 'failed' && message.terminal === true)) {
+      if (record.ended) return
       record.ended = true
       this.#finishPreflight(record, 'REPLACEMENT_UNAVAILABLE')
+      // Only the worker that supplied the final result may exit on this receipt.
+      this.#post(record, { type: 'terminal-received' }, 'terminal-received')
+    }
+    if (type === 'ended') {
       const ended = {
         ok: message.ok === true,
         ...(message.ok === true ? {} : { code: safeCode(message.code, 'WORKER_ERROR') }),

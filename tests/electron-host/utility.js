@@ -6,7 +6,8 @@
 // under `node_modules`.
 //
 // From the main process: {type: 'start', options}, {type: 'status'},
-// {type: 'stop'}, {type: 'reconnect-now'}.  To it: 'hello', 'loaded',
+// {type: 'stop'}, {type: 'reconnect-now'}, {type: 'terminal-received'}.
+// To it: 'hello', 'loaded',
 // 'started', 'start_refused', 'event', 'status', 'reconnect_now', 'ended',
 // 'failed'.
 
@@ -14,6 +15,17 @@ const port = process.parentPort
 const tell = (message) => port.postMessage(message)
 
 let client = null
+let terminalCode = null
+let receiptTimer
+
+// postMessage queues a message. Exiting immediately can discard it on
+// Windows. Stay within the main process's two-second driver-loss bound.
+function finish(result, code) {
+  if (terminalCode !== null) return
+  terminalCode = code
+  receiptTimer = setTimeout(() => process.exit(code || 1), 1500)
+  tell(result)
+}
 
 // The addon as this process mapped it: the path the operating system's
 // loader has for it, from the process's own diagnostic report.  In a
@@ -41,19 +53,22 @@ const start = (options) => {
   // (measured: neither the addon nor the `message` listener below is what
   // keeps it; see docs/embedding.md).
   client.wait().then(
-    () => {
-      tell({ type: 'ended', ok: true })
-      process.exit(0)
-    },
+    () => finish({ type: 'ended', ok: true }, 0),
     (error) => {
       // `error.code` is the cause code; never parse the message.
-      tell({ type: 'ended', ok: false, code: error.code, message: String(error.message) })
-      process.exit(3)
+      finish({ type: 'ended', ok: false, code: error.code, message: String(error.message) }, 3)
     },
   )
 }
 
 port.on('message', ({ data }) => {
+  if (terminalCode !== null) {
+    if (data.type === 'terminal-received') {
+      clearTimeout(receiptTimer)
+      process.exit(terminalCode)
+    }
+    return
+  }
   try {
     if (data.type === 'start') {
       if (client) {
@@ -78,13 +93,11 @@ port.on('message', ({ data }) => {
         client.stop()
       } else {
         // Nothing was started: there is nothing to stop in order.
-        tell({ type: 'ended', ok: true })
-        process.exit(0)
+        finish({ type: 'ended', ok: true }, 0)
       }
     }
   } catch (error) {
-    tell({ type: 'failed', on: data.type, message: String(error.message) })
-    process.exit(2)
+    finish({ type: 'failed', on: data.type, message: String(error.message) }, 2)
   }
 })
 

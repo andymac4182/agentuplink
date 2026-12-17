@@ -199,13 +199,31 @@ const client = startClient(
   { profileToml, certificatePem, privateKeyPem, serverCaPem },
   (event) => { /* ready, status, disconnected, backoff, reconnecting, reconnected, stopped */ },
 )
+function finish(result, code) {
+  // One client per worker. Allow the main process to receive the result.
+  const timer = setTimeout(() => process.exit(1), 1500)
+  process.parentPort.on('message', ({ data }) => {
+    if (data?.type !== 'terminal-received') return
+    clearTimeout(timer)
+    process.exit(code)
+  })
+  process.parentPort.postMessage(result)
+}
 client.wait().then(
-  () => process.exit(0),                       // stop() was called
-  (error) => { report(error.code); process.exit(1) },   // a terminal cause
+  () => finish({ type: 'ended', ok: true }, 0),
+  (error) => finish({ type: 'ended', ok: false, code: error.code }, 1),
 )
 // on the main process's request: client.stop()
 // when the system resumes from sleep or the network returns: client.reconnectNow()
 ```
+
+In the main process, receive the final message and reply on that worker’s
+port with `worker.postMessage({ type: 'terminal-received' })`. Exiting
+immediately after posting can drop the result on Windows. The receipt covers
+only the local message. Wait for the worker’s actual exit before starting
+its replacement. The [worker](../examples/electron-app/tunnel-worker.js)
+and [host](../examples/electron-app/client-host.js) also cover a rejected
+startup, a stop before startup and a lost parent.
 
 `startClient` validates its arguments before anything runs and throws an error whose `code` is `INVALID_CONFIG` and whose message names the key, never its value: `options` must be an object; `profileToml`, `certificatePem`, `privateKeyPem` and `serverCaPem` must be non-empty strings of at most 1 048 576 characters; `reconnect` must be a boolean or absent; `onEvent` must be a function or absent; and a key that is not one of those five is refused, so a typo (`reconect`) is not silently ignored. PEM text that is not a usable credential is `CREDENTIAL_ERROR`, and a profile the client refuses is `INVALID_CONFIG`.
 
@@ -239,7 +257,7 @@ The first two rows differ because nobody attends an embedded device: an untruste
 
 ### Lifecycle
 
-- **Stopping is `stop()`, then `await wait()`, then `process.exit()`.** `stop()` asks for an ordered stop. It is idempotent: every call is the same request and returns the same promise, which resolves when the client has ended and never rejects, so two handlers reacting to the same quit are one ordered stop. `wait()` says how the client ended.
+- **Stop the client, wait for it to end, then deliver the result before exiting.** Every call to `stop()` requests the same ordered stop and returns the same promise. It resolves when the client has ended and never rejects. `wait()` says how the client ended.
 - **`abort()` abandons.** It stops without waiting for what an ordered stop waits for: a connect attempt in flight or a live session's drain is given up, `wait()` rejects `CANCELLED`, and no `stopped` event is delivered. If the client was only waiting to reconnect there is nothing to abandon and it is `stop()`. Idempotent, valid after `stop()` (to give up on a stop that takes too long), and it returns the promise `stop()` returns.
 - **A `Client` is single-use.** Once it has ended it stays ended: `stop()`, `abort()` and `reconnectNow()` do nothing, `status()` is the last snapshot it published, and `wait()` keeps its outcome. Call `startClient` again for another; nothing of the first reaches the second.
 - **`wait()` resolves** when the client stopped because `stop()` was called, in any phase: with a live session, during a connect attempt, or while waiting to reconnect.
@@ -279,6 +297,7 @@ that hosted verification is currently available or passing.
 `crates/tunnel-test-harness/tests/e1_electron_utility.rs` runs the addon in a real Electron `utilityProcess` (task rows E1-15 and E1-17), from a source directory and from a packaged layout. It is an explicit gate, not part of `cargo test --workspace`:
 
 ```sh
+node --test tests/electron-host/terminal.test.cjs
 (cd tests/electron-host && npm ci && node node_modules/electron/install.js)   # Electron 45.7.0; the binary is ~130 MB to download, ~260 MB unpacked
 CARGO_PROFILE_DEV_STRIP=none cargo build --locked -p client-napi
 CARGO_PROFILE_DEV_STRIP=none cargo test --locked -p tunnel-test-harness --test e1_electron_utility -- --ignored --nocapture

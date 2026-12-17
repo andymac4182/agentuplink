@@ -9,11 +9,12 @@
 //        { type: 'abort' }
 //        { type: 'status' }
 //        { type: 'reconnect-now', reason }
+//        { type: 'terminal-received' }
 //   out  { type: 'event', event }       safe event fields only
 //        { type: 'preflight', requestId, ok, code? }
 //        { type: 'status', status }     safe status fields only
 //        { type: 'ended', ok, code }    no human-readable error text
-//        { type: 'failed', code }       no human-readable error text
+//        { type: 'failed', code, terminal? } no human-readable error text
 
 const { errorCode, sanitizeEvent, sanitizeStatus, safeCode } = require('./client-diagnostics')
 
@@ -22,6 +23,8 @@ let client = null
 let parentAlive = true
 let ending = false
 let parentLossTimer = null
+let terminalCode = null
+let receiptTimer = null
 
 function post(message) {
   if (!parentAlive || !port || typeof port.postMessage !== 'function') return false
@@ -38,11 +41,22 @@ function exit(code) {
   if (ending) return
   ending = true
   if (parentLossTimer !== null) clearTimeout(parentLossTimer)
+  if (receiptTimer !== null) clearTimeout(receiptTimer)
   process.exit(code)
+}
+
+// Electron can drop a queued postMessage on process.exit. Each worker has
+// one terminal result. Only a receipt from its own main process releases it.
+function finish(result, code) {
+  if (ending || terminalCode !== null) return
+  terminalCode = code
+  receiptTimer = setTimeout(() => exit(1), 1500)
+  if (!post(result)) exit(1)
 }
 
 function stopAfterParentLoss() {
   if (ending) return
+  if (terminalCode !== null) return exit(1)
   if (!client) {
     exit(0)
     return
@@ -63,6 +77,10 @@ function reportFailed(code) {
   post({ type: 'failed', code: safeCode(code, 'WORKER_ERROR') })
 }
 
+function finishFailed(code) {
+  finish({ type: 'failed', code: safeCode(code, 'WORKER_ERROR'), terminal: true }, 1)
+}
+
 function start(options) {
   if (client) {
     reportFailed('INVALID_COMMAND')
@@ -80,22 +98,15 @@ function start(options) {
       post({ type: 'event', event: sanitizeEvent(event) })
     })
   } catch (error) {
-    reportFailed(errorCode(error, 'WORKER_ERROR'))
-    exit(1)
+    finishFailed(errorCode(error, 'WORKER_ERROR'))
     return
   }
 
   Promise.resolve()
     .then(() => client.wait())
     .then(
-      () => {
-        post({ type: 'ended', ok: true })
-        exit(0)
-      },
-      (error) => {
-        post({ type: 'ended', ok: false, code: errorCode(error, 'WORKER_ERROR') })
-        exit(1)
-      },
+      () => finish({ type: 'ended', ok: true }, 0),
+      (error) => finish({ type: 'ended', ok: false, code: errorCode(error, 'WORKER_ERROR') }, 1),
     )
 }
 
@@ -130,6 +141,11 @@ function preflight({ requestId, options }) {
 }
 
 function handleMessage(data) {
+  if (terminalCode !== null) {
+    if (data?.type === 'terminal-received') exit(terminalCode)
+    return
+  }
+  if (data?.type === 'terminal-received') return
   if (!data || typeof data !== 'object') {
     reportFailed('INVALID_COMMAND')
     return
@@ -144,34 +160,14 @@ function handleMessage(data) {
     } else if (data.type === 'reconnect-now' || data.type === 'reconnect') {
       if (client) client.reconnectNow()
       post({ type: 'reconnect-now', started: client !== null })
-    } else if (data.type === 'stop') {
-      if (client) ignoreRejection(client.stop())
-      else {
-        post({ type: 'ended', ok: true })
-        exit(0)
-      }
-    } else if (data.type === 'abort') {
-      if (client) ignoreRejection(client.abort())
-      else {
-        post({ type: 'ended', ok: true })
-        exit(0)
-      }
+    } else if (data.type === 'stop' || data.type === 'abort') {
+      if (client) ignoreRejection(data.type === 'stop' ? client.stop() : client.abort())
+      else finish({ type: 'ended', ok: true }, 0)
     } else {
       reportFailed('INVALID_COMMAND')
     }
   } catch (error) {
-    reportFailed(errorCode(error, 'WORKER_ERROR'))
-    // A command failure must not leave a native client orphaned.  `abort`
-    // itself can throw if the addon is already ending, so exit is a fallback.
-    if (client) {
-      try {
-        ignoreRejection(client.abort())
-      } catch {
-        exit(1)
-      }
-    } else {
-      exit(1)
-    }
+    abortOnError(errorCode(error, 'WORKER_ERROR'))
   }
 }
 
@@ -193,24 +189,23 @@ if (!port || typeof port.on !== 'function') {
   }
 }
 
-function uncaught(kind) {
-  reportFailed(kind)
-  if (client) {
-    try {
-      ignoreRejection(client.abort())
-    } catch {
-      exit(1)
-    }
-  } else {
-    exit(1)
+function abortOnError(kind) {
+  if (ending || terminalCode !== null) return
+  if (!client) return finishFailed(kind)
+  try {
+    ignoreRejection(client.abort())
+  } catch {
+    return finishFailed(kind)
   }
+  // wait() will supply the final result after the abort.
+  reportFailed(kind)
 }
 
-process.on('uncaughtException', () => uncaught('UNCAUGHT_EXCEPTION'))
-process.on('unhandledRejection', () => uncaught('UNHANDLED_REJECTION'))
+process.on('uncaughtException', () => abortOnError('UNCAUGHT_EXCEPTION'))
+process.on('unhandledRejection', () => abortOnError('UNHANDLED_REJECTION'))
 
 function signal() {
-  if (ending) return
+  if (ending || terminalCode !== null) return
   if (!client) {
     exit(0)
     return

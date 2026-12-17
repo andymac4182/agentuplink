@@ -104,8 +104,12 @@ the menu or with Cmd-Q goes through the same ordered stop.
 - **Hold `before-quit`** until the worker has exited, with a bound. Without
   it the device vanishes instead of leaving, and the relay keeps it owned for
   up to about 30 s.
-- **Call `process.exit()` in the worker after `wait()` settles.** An Electron
-  utility process does not exit by itself.
+- **Deliver the final result before calling `process.exit()`.** A queued
+  message can be lost if the worker exits immediately. The host replies to
+  `ended` or a terminal `failed` with `terminal-received`. The worker exits
+  unsuccessfully if the receipt is missing after 1.5 seconds. The host
+  still waits for the worker to exit before replacing it. This receipt
+  confirms only local delivery and says nothing about upstream requests.
 - **Call `reconnectNow()` on `powerMonitor`'s `resume`** (and when a renderer
   reports `online`).
 - **Do not restart the client in a loop.** It already retries everything that

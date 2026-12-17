@@ -50,11 +50,12 @@ const env = (name) => {
 // outlived a killed driver until this was guarded.
 process.stdout.on('error', () => {})
 process.stderr.on('error', () => {})
-const say = (message) => {
+const say = (message, written) => {
   try {
-    process.stdout.write(`${JSON.stringify({ at: Date.now(), ...message })}\n`)
+    process.stdout.write(`${JSON.stringify({ at: Date.now(), ...message })}\n`, written)
   } catch {
     // Nobody is listening; what matters is that the caller goes on.
+    written?.()
   }
 }
 
@@ -190,7 +191,14 @@ function main() {
     })
     // Everything the utility process sends arrives here, over its message
     // port, and nowhere else.
-    child.on('message', (message) => say({ type: 'utility_message', message }))
+    child.on('message', (message) => {
+      const terminal = message.type === 'ended' || message.type === 'failed'
+      // Confirm receipt after forwarding the result, so the worker's exit
+      // cannot take the main process down with the line still buffered.
+      say({ type: 'utility_message', message }, terminal ? () => {
+        if (!childExited) child.postMessage({ type: 'terminal-received' })
+      } : undefined)
+    })
     child.on('error', (type, location) => say({ type: 'utility_error', error: type, location }))
     // The client's wait to reconnect is timed by a clock that, on macOS,
     // does not advance while the machine sleeps: after a wake most of a

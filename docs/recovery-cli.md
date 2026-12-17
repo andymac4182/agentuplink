@@ -126,3 +126,35 @@ The executable `tests/recovery_workflow.rs` cases assert through the public
 The binary-level `tests/recovery_cli.rs` cases cover strict argument rejection,
 create-only initialization, missing-fence fail-closed recovery, and the
 read-only observation boundary using a loopback connection fixture.
+
+### Rehearse a release before admitting traffic
+
+Use an empty, disposable Redis primary bound to loopback. The fixture uses
+plaintext RESP for setup and a local TLS forwarder for the relay CLI.
+Keep it separate from the deployment. The backup test saves and restores
+synthetic catalog records, changes revocation state and checks the result
+of a signed activation. It also verifies an unrelated sentinel key.
+
+From a matching source checkout on Unix, set `TUNNEL_RELAY_BIN` to the
+absolute path of the [verified relay](aws-http-production.md#pin-one-verified-build)
+and `TEST_PORT` to the dedicated Redis port. Start with a clean shell that
+has no deployment credentials.
+
+```bash
+set -euo pipefail
+: "${TEST_PORT:?set the disposable loopback port}" "${TUNNEL_RELAY_BIN:?set the verified relay path}"
+[[ $TEST_PORT =~ ^[1-9][0-9]{0,4}$ && $TEST_PORT -le 65535 ]]
+[[ $TUNNEL_RELAY_BIN = /* && -x $TUNNEL_RELAY_BIN ]]
+export TUNNEL_RELAY_BIN
+export TUNNEL_CATALOG_REDIS_URL="redis://127.0.0.1:$TEST_PORT/"
+export TEST_REDIS_URL="$TUNNEL_CATALOG_REDIS_URL"
+cargo test --locked -p tunnel-catalog --test redis_recovery --test redis_recovery_races -- --ignored --test-threads=1
+cargo test --locked -p tunnel-authority --test recovery_redis -- --ignored --test-threads=1
+cargo test --locked -p tunnel-relay --test recovery_workflow --test recovery_backup_rollback -- --ignored --test-threads=1
+```
+
+Check that all five test binaries ran nonzero test counts and passed.
+Stop the disposable primary afterwards. The CLI override affects the
+subprocess cases. The library cases use the checkout. A successful
+rehearsal still leaves the operator responsible for restoring a real
+backup in isolation and reconciling revocations made since the backup.

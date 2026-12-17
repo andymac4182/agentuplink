@@ -166,7 +166,7 @@ test('starts, reports status/reconnect commands, and replaces credentials in ord
   await assert.rejects(host.replaceCredentials(options('three')), { code: 'REPLACEMENT_BUSY' })
   await tick()
   assert.deepEqual(preflighted, ['secret-two'])
-  assert.deepEqual(workerOne.messages.at(-1), { type: 'stop' })
+  assert.deepEqual(workerOne.messages.slice(-2), [{ type: 'stop' }, { type: 'terminal-received' }])
   await tick()
   const workerTwo = factory.workers[1]
   assert.ok(workerTwo)
@@ -257,7 +257,7 @@ test('a stop in the starting callback cancels the start and sends no credentials
   worker.emit('spawn')
   await assert.rejects(Promise.race([start, tick()]), { code: 'CANCELLED' })
   await stop
-  assert.deepEqual(worker.messages, [{ type: 'stop' }])
+  assert.deepEqual(worker.messages, [{ type: 'stop' }, { type: 'terminal-received' }])
   assert.equal(host.state, 'stopped')
 })
 
@@ -319,7 +319,7 @@ test('a worker started in the stopped callback owns a new stop promise', async (
   assert.notEqual(stop, nextStop)
   await Promise.all([stop, nextStart, nextStop])
   assert.equal(host.hasWorker, false)
-  assert.deepEqual(factory.workers[1].messages.at(-1), { type: 'stop' })
+  assert.deepEqual(factory.workers[1].messages.slice(-2), [{ type: 'stop' }, { type: 'terminal-received' }])
 })
 
 test('public stop always cancels replacement and validates command bounds', async () => {
@@ -510,7 +510,7 @@ test('only the active worker can approve the matching immutable replacement', as
   assert.equal(worker.messages.some(({ type }) => type === 'stop'), false)
   worker.emit('message', { type: 'preflight', requestId: check.requestId, ok: true })
   await tick()
-  assert.equal(worker.messages.at(-1).type, 'stop')
+  assert.deepEqual(worker.messages.slice(-2), [{ type: 'stop' }, { type: 'terminal-received' }])
   factory.workers[1].emit('spawn')
   await replacing
   assert.deepEqual(factory.workers[1].messages[0], { type: 'start', options: options('next', 'first') })
@@ -566,4 +566,24 @@ test('worker failures expose only stable codes', async () => {
   worker.emit('error', Object.assign(new Error('private-key-marker'), { code: 'CREDENTIAL_ERROR' }))
   assert.deepEqual(failures, [{ code: 'CREDENTIAL_ERROR' }, { code: 'CREDENTIAL_ERROR' }])
   assert.equal(JSON.stringify(failures).includes('private-key-marker'), false)
+})
+
+test('only the final failure gets a receipt, once, and shutdown still waits for exit', async () => {
+  const factory = new FakeFactory({ stopExits: false })
+  const host = hostFor(factory)
+  const start = host.start(options('one'))
+  const worker = factory.workers[0]
+  worker.emit('spawn')
+  await start
+  worker.emit('message', { type: 'failed', code: 'STATUS_UNAVAILABLE' })
+  assert.equal(worker.messages.length, 1)
+  const stopping = host.stop()
+  const failed = { type: 'failed', code: 'INVALID_CONFIG', terminal: true }
+  worker.emit('message', failed)
+  worker.emit('message', failed)
+  assert.deepEqual(worker.messages.slice(1), [{ type: 'stop' }, { type: 'terminal-received' }])
+  assert.equal(host.hasWorker, true)
+  worker.emit('exit', 1, null)
+  await stopping
+  assert.equal(host.state, 'failed')
 })

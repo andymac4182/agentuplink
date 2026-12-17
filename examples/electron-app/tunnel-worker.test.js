@@ -88,9 +88,25 @@ test('worker turns synchronous native startup errors into stable diagnostics', (
     },
   })
   port.emit('message', { data: { type: 'start', options: {} } })
-  assert.deepEqual(JSON.parse(JSON.stringify(port.sent)), [{ type: 'failed', code: 'INVALID_CONFIG' }])
+  assert.deepEqual(JSON.parse(JSON.stringify(port.sent)), [{ type: 'failed', code: 'INVALID_CONFIG', terminal: true }])
+  assert.equal(processStub.exitCode, null)
+  port.emit('message', { data: { type: 'terminal-received' } })
   assert.equal(processStub.exitCode, 1)
   assert.equal(JSON.stringify(port.sent).includes('credential-marker'), false)
+})
+
+test('a lost parent or a closed port cannot leave a terminal worker waiting', () => {
+  for (const failPost of [true, false]) {
+    const { port, processStub, processHandlers } = loadWorker({ startClient: assert.fail })
+    if (failPost) port.postMessage = () => { throw new Error('closed') }
+    port.emit('message', { data: { type: 'abort' } })
+    if (!failPost) {
+      processHandlers.get('SIGINT')()
+      assert.equal(processStub.exitCode, null)
+      port.emit('close')
+    }
+    assert.equal(processStub.exitCode, 1)
+  }
 })
 
 test('the worker checks the next key without stopping the current client or returning any input', () => {
