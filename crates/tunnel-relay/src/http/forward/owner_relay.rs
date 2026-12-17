@@ -26,8 +26,9 @@ use bytes::Bytes;
 use tokio::sync::watch;
 use tunnel_http_bridge::{CarrierClosed, CarrierWriter, Execution, FrameSender, ResetDetail};
 use tunnel_http_forward::{
-    CodecError, HeaderRule, HttpErrorCode, Method, RecordKind, RecordPosition, RecordTracker,
-    RequestEvent, RequestPolicy, RequestReader, ResponsePolicy, ResponseReader,
+    CodecError, HeaderRule, HttpErrorCode, Method, RECORD_HEADER_LEN, RecordHeader, RecordKind,
+    RecordPosition, RecordTracker, RequestEvent, RequestPolicy, RequestReader, ResponsePolicy,
+    ResponseReader,
 };
 
 use super::hold::{HttpRelayHoldPoint, HttpRelayInterposer};
@@ -137,6 +138,11 @@ impl<W: CarrierWriter> OwnerRequestWriter<W> {
                 Some((usize::from(bytes), point))
             }
             HttpRelayHoldPoint::InsideBodyPayload
+                if snapshot.position == RecordPosition::Boundary =>
+            {
+                coalesced_body_payload_split(chunk).map(|prefix_len| (prefix_len, point))
+            }
+            HttpRelayHoldPoint::InsideBodyPayload
                 if matches!(
                     snapshot.position,
                     RecordPosition::Payload {
@@ -169,6 +175,38 @@ impl<W: CarrierWriter> OwnerRequestWriter<W> {
         self.other.reset(detail);
         self.inner.reset(detail).await;
     }
+}
+
+/// Return a prefix that ends strictly inside the first BODY payload in a
+/// coalesced carrier chunk.  The old bridge shape delivered the BODY header
+/// and payload in separate chunks, which the tracker exposes as
+/// `Payload { received: 0, .. }`.  The optimized bridge can deliver both in
+/// one chunk, so derive the split from the actual bytes while still requiring
+/// the declared payload to remain incomplete at the hold point.
+fn coalesced_body_payload_split(chunk: &[u8]) -> Option<usize> {
+    let bytes: [u8; RECORD_HEADER_LEN] = chunk.get(..RECORD_HEADER_LEN)?.try_into().ok()?;
+    let header = RecordHeader::decode(bytes).ok()?;
+    if header.kind() != RecordKind::Body {
+        return None;
+    }
+    let declared = usize::try_from(header.payload_len()).ok()?;
+    if declared < 2 {
+        return None;
+    }
+    let available = chunk.len().checked_sub(RECORD_HEADER_LEN)?.min(declared);
+    if available == 0 {
+        return None;
+    }
+    let payload_prefix = if available < declared {
+        (available / 2).max(1)
+    } else {
+        declared / 2
+    };
+    if payload_prefix == 0 || payload_prefix >= declared {
+        return None;
+    }
+    let prefix_len = RECORD_HEADER_LEN.checked_add(payload_prefix)?;
+    (prefix_len <= chunk.len()).then_some(prefix_len)
 }
 
 #[allow(clippy::manual_async_fn)]
@@ -938,5 +976,110 @@ mod tests {
         hold.release();
         task.await.unwrap();
         assert_eq!(actor.events().last().map(String::as_str), Some("fin"));
+    }
+
+    #[test]
+    fn coalesced_payload_split_requires_a_real_body_and_bounded_bytes() {
+        let mut body = Vec::new();
+        encode_body(&[9u8; 4], &mut body);
+        assert_eq!(coalesced_body_payload_split(&[]), None);
+        assert_eq!(
+            coalesced_body_payload_split(&body[..RECORD_HEADER_LEN - 1]),
+            None
+        );
+        assert_eq!(
+            coalesced_body_payload_split(&body[..RECORD_HEADER_LEN]),
+            None
+        );
+        assert_eq!(
+            coalesced_body_payload_split(&body[..RECORD_HEADER_LEN + 1]),
+            Some(RECORD_HEADER_LEN + 1)
+        );
+        assert_eq!(
+            coalesced_body_payload_split(&body),
+            Some(RECORD_HEADER_LEN + 2)
+        );
+        assert_eq!(coalesced_body_payload_split(&END_RECORD), None);
+
+        let mut one_byte_body = Vec::new();
+        encode_body(&[9], &mut one_byte_body);
+        assert_eq!(coalesced_body_payload_split(&one_byte_body), None);
+    }
+
+    #[tokio::test]
+    async fn an_armed_payload_hold_stops_a_coalesced_body_record() {
+        let (request_policy, _) = policies();
+        let mut actor = Recorder::default();
+        let hold = Arc::new(TestHold::default());
+        let (to_ingress, _rx, _) = channel(1 << 16);
+        let mut writer = OwnerRequestWriter::new(
+            actor.clone(),
+            request_policy.clone(),
+            watch::channel(None).0,
+            Some(Arc::clone(&hold) as Arc<dyn HttpRelayInterposer>),
+            Arc::new(OwnerVerdict::default()),
+            None,
+            to_ingress,
+        );
+        let head = valid_head(&request_policy);
+        writer.data(Bytes::from(head.clone())).await.unwrap();
+        let head_len = actor.bytes().len();
+        let mut body = Vec::new();
+        encode_body(&[9u8; 32], &mut body);
+        assert!(hold.arm(HttpRelayHoldPoint::InsideBodyPayload));
+        let expected = body.clone();
+        let task = tokio::spawn(async move {
+            writer.data(Bytes::from(body)).await.unwrap();
+        });
+        hold.reached().await;
+        assert!(!task.is_finished());
+        assert_eq!(actor.bytes().len(), head_len + RECORD_HEADER_LEN + 16);
+        hold.release();
+        task.await.unwrap();
+        let mut forwarded = head;
+        forwarded.extend_from_slice(&expected);
+        assert_eq!(actor.bytes(), forwarded);
+    }
+
+    #[tokio::test]
+    async fn an_armed_payload_hold_stops_a_split_body_payload() {
+        let (request_policy, _) = policies();
+        let mut actor = Recorder::default();
+        let hold = Arc::new(TestHold::default());
+        let (to_ingress, _rx, _) = channel(1 << 16);
+        let mut writer = OwnerRequestWriter::new(
+            actor.clone(),
+            request_policy.clone(),
+            watch::channel(None).0,
+            Some(Arc::clone(&hold) as Arc<dyn HttpRelayInterposer>),
+            Arc::new(OwnerVerdict::default()),
+            None,
+            to_ingress,
+        );
+        let head = valid_head(&request_policy);
+        writer.data(Bytes::from(head.clone())).await.unwrap();
+        let body = {
+            let mut body = Vec::new();
+            encode_body(&[9u8; 32], &mut body);
+            body
+        };
+        writer
+            .data(Bytes::copy_from_slice(&body[..RECORD_HEADER_LEN]))
+            .await
+            .unwrap();
+        let before_payload = actor.bytes();
+        assert!(hold.arm(HttpRelayHoldPoint::InsideBodyPayload));
+        let payload = Bytes::copy_from_slice(&body[RECORD_HEADER_LEN..]);
+        let task = tokio::spawn(async move {
+            writer.data(payload).await.unwrap();
+        });
+        hold.reached().await;
+        assert!(!task.is_finished());
+        assert_eq!(actor.bytes().len(), before_payload.len() + 16);
+        hold.release();
+        task.await.unwrap();
+        let mut forwarded = head;
+        forwarded.extend_from_slice(&body);
+        assert_eq!(actor.bytes(), forwarded);
     }
 }

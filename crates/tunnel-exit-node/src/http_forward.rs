@@ -638,7 +638,7 @@ impl<S: ActorSink> CarrierWriter for DeviceWriter<S> {
             if !sink
                 .send(HttpActorRequest::Write {
                     stream_id,
-                    data: data.to_vec(),
+                    data: tunnel_http_bridge::carrier::into_payload(data),
                     reply,
                 })
                 .await

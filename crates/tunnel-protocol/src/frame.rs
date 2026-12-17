@@ -372,7 +372,10 @@ impl Frame {
                 length: self.payload.len(),
                 maximum: MAX_PAYLOAD_LEN,
             })?;
-        let mut encoded = vec![0_u8; HEADER_LEN + self.payload.len()];
+        // Initialize only the fixed header. The payload is written exactly
+        // once when appended, without zeroing a full DATA frame first.
+        let mut encoded = Vec::with_capacity(HEADER_LEN + self.payload.len());
+        encoded.resize(HEADER_LEN, 0);
         encoded[0..4].copy_from_slice(&MAGIC);
         encoded[4] = self.version;
         encoded[5] = self.kind.code();
@@ -386,7 +389,7 @@ impl Frame {
         encoded[44..52].copy_from_slice(&self.ack.to_be_bytes());
         encoded[52..60].copy_from_slice(&self.window.to_be_bytes());
         encoded[60..64].copy_from_slice(&payload_len.to_be_bytes());
-        encoded[HEADER_LEN..].copy_from_slice(&self.payload);
+        encoded.extend_from_slice(&self.payload);
         Ok(encoded)
     }
 

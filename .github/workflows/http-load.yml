@@ -13,7 +13,13 @@ on:
           - rotation
           - latency
           - capacity
+          - sockets
         default: all
+      generator_workers:
+        description: HTTP/2 generator threads for the capacity suite, sharing one concurrency limit
+        type: choice
+        options: ['1', '2', '3', '4']
+        default: '1'
 
 permissions:
   contents: read
@@ -25,6 +31,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: '0'
       SUITE: ${{ inputs.suite }}
+      GENERATORS: ${{ inputs.generator_workers || '1' }}
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -81,12 +88,24 @@ jobs:
           if [[ $SUITE == all || $SUITE == capacity ]]; then
             for mode in a b group; do
               echo "::group::capacity-$mode"
-              python3 -I -B scripts/http-load.py capacity --selector "$mode" \
+              python3 -I -B scripts/http-load.py capacity --selector "$mode" --generator-workers "$GENERATORS" \
                 --out "$RUNNER_TEMP/http-load/capacity-$mode" || verdict=1
               echo "::endgroup::"
             done
           fi
           exit "$verdict"
+      - name: Compare transport capacity at a fixed aggregate in-flight limit
+        if: ${{ !cancelled() && (inputs.suite == 'sockets' || inputs.suite == 'all') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p tunnel-test-harness --example ws_capacity
+          mkdir -p "$RUNNER_TEMP/http-load/sockets"
+          for trial in 1 2 3; do
+            echo "trial=$trial"
+            target/release/examples/ws_capacity --fingerprint
+            target/release/examples/ws_capacity
+          done | tee "$RUNNER_TEMP/http-load/sockets/transport.txt"
       - name: Keep only sanitized reports, including failed steps
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -95,5 +114,6 @@ jobs:
           path: |
             ${{ runner.temp }}/http-load/*/report.json
             ${{ runner.temp }}/http-load/*/report.html
+            ${{ runner.temp }}/http-load/sockets/transport.txt
           retention-days: 14
           if-no-files-found: error

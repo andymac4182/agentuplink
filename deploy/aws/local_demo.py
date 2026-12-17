@@ -96,8 +96,10 @@ def _run_silent(
         _fail(f"local demo command failed: {Path(args[0]).name}")
 
 
-def _spawn(name: str, args: list[str], *, cwd: Path) -> "Child":
+def _spawn(name: str, args: list[str], *, cwd: Path, extra_env: dict[str, str] | None = None) -> "Child":
     environment = os.environ.copy()
+    if extra_env:
+        environment.update(extra_env)
     environment.setdefault("RUST_LOG", "warn")
     try:
         process = subprocess.Popen(
@@ -620,6 +622,10 @@ class LocalDemo:
         self.clients: dict[str, Child] = {}
         self.status: dict[str, StatusFixture] = {}
 
+    def child_environment(self, role: str) -> dict[str, str]:
+        """Per-process instrumentation for the disposable load fixture."""
+        return {}
+
     def _relay_command(self, command: str, records: Path | None = None, *, dry_run: bool = False) -> None:
         args = [str(self.layout.relay_binary), command, "--config", "relay/relay.toml"]
         if records is not None:
@@ -661,6 +667,7 @@ class LocalDemo:
             "relay",
             [str(self.layout.relay_binary), "serve", "--config", "relay/relay.toml"],
             cwd=self.layout.root,
+            extra_env=self.child_environment("relay"),
         )
         _wait_for(self._consumer_tls_ready, timeout=20, message="relay did not become ready")
         self.start_client("a")
@@ -686,6 +693,7 @@ class LocalDemo:
             f"client {name}",
             [str(self.layout.client_binary), "connect", "--config", "client.toml"],
             cwd=directory,
+            extra_env=self.child_environment(name),
         )
 
     def stop_client(self, name: str) -> None:

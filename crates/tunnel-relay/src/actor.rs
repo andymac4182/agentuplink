@@ -4419,7 +4419,7 @@ enum Command {
     },
     InboundData {
         carrier: CarrierKey,
-        bytes: Vec<u8>,
+        bytes: bytes::Bytes,
     },
     DisconnectControl(SessionKey),
     DisconnectData(CarrierKey),
@@ -5246,10 +5246,13 @@ impl RelayHandle {
     pub(crate) async fn inbound_data(
         &self,
         carrier: CarrierKey,
-        bytes: Vec<u8>,
+        bytes: impl Into<bytes::Bytes>,
     ) -> Result<(), RelayError> {
         self.tx
-            .send(Command::InboundData { carrier, bytes })
+            .send(Command::InboundData {
+                carrier,
+                bytes: bytes.into(),
+            })
             .await
             .map_err(|_| RelayError::Shutdown)
     }
@@ -9535,37 +9538,32 @@ impl RelayActor {
                 Frame::reset(epoch, generation, stream_id, sequence, ack, reason)
             }
         };
-        let mut candidate_sequence = stream.sequence.clone();
-        if candidate_sequence
-            .send_frame(Direction::RelayToConnector, &frame)
-            .is_err()
-        {
-            return false;
-        }
-        let Ok(encoded) = frame.encode() else {
-            return false;
-        };
         // A budget refusal must still be able to cancel its own stream.
-        // Charge the RESET's replay bytes until acknowledged and the
-        // encoded writer item only until it leaves the carrier queue.
-        if stream
+        // Charge an overload RESET's replay bytes until acknowledged and
+        // the encoded writer item only until it leaves the carrier queue.
+        let overload_reset = stream
             .sequence
             .direction(Direction::ConnectorToRelay)
             .discarding_data()
-            && matches!(terminal, Terminal::Reset(_))
-        {
-            let retained = frame.payload.len();
-            if !reserve_m2_inbound_bytes(&queue_budget, stream, FrameKind::Reset, retained) {
-                return false;
-            }
-            if queue_flow_control(&data_tx, &queue_budget, encoded).is_err() {
-                release_m2_bytes(&queue_budget, stream, retained);
-                return false;
-            }
-        } else if queue_data(&data_tx, &queue_budget, encoded).is_err() {
+            && matches!(terminal, Terminal::Reset(_));
+        let retained = if overload_reset {
+            frame.payload.len()
+        } else {
+            0
+        };
+        if !reserve_m2_inbound_bytes(&queue_budget, stream, FrameKind::Reset, retained) {
             return false;
         }
-        stream.sequence = candidate_sequence;
+        if !queue_sequence_update(
+            &data_tx,
+            &queue_budget,
+            &mut stream.sequence,
+            frame,
+            overload_reset,
+        ) {
+            release_m2_bytes(&queue_budget, stream, retained);
+            return false;
+        }
         if let Some(http) = stream.http.as_mut() {
             http.note_terminal_sequenced(terminal, sequence, generation);
         }
@@ -9937,10 +9935,80 @@ impl RelayActor {
             return;
         }
 
-        let mut record = Vec::with_capacity(record_len);
-        if !raw {
-            record.extend_from_slice(&record_len_u32.to_be_bytes());
+        if raw {
+            let body = match http_stream::enqueue_http_chunk(
+                stream,
+                key.epoch,
+                generation,
+                &data_tx,
+                &queue_budget,
+                body,
+            ) {
+                Ok(()) => {
+                    let _ = response.send(Ok(Vec::new()));
+                    self.http_maintenance.clear_writer_held(&key, stream_id);
+                    self.record_application_dispatch();
+                    return;
+                }
+                Err(http_stream::HttpQueueError::Refused(code)) => {
+                    let _ = response.send(Err(EchoOutcome::Failure {
+                        code,
+                        execution: "not_dispatched",
+                    }));
+                    return;
+                }
+                Err(http_stream::HttpQueueError::WriterFull(body)) => body,
+            };
+            // M6-C190: before this, a chunk refused by a momentarily full
+            // writer queue failed the write, the ingress's outbound pump
+            // ended without telling the device, and the device waited out
+            // its 10 s first-HEAD or record budget, or its 30 s operation
+            // deadline, before the consumer learned anything (measured on
+            // hosted load: 6 -- 59 `HTTP_DEADLINE_EXCEEDED` per 30 s MCP
+            // step from 32 workers).  The chunk now parks at the head of the
+            // stream's bounded FIFO, charged to the same budgets as a
+            // credit-held record, and is retried in order after every
+            // command and on the tick until the writer takes it.  Nothing is
+            // sequenced, so there is no gap and nothing to replay.
+            if stream.pending_records.len() < max_pending_operations
+                && stream.pending_record_bytes.saturating_add(body.len()) <= max_queue_bytes
+                && reserve_m2_bytes(&queue_budget, stream, body.len())
+            {
+                stream.pending_record_bytes =
+                    stream.pending_record_bytes.saturating_add(body.len());
+                let parked = stream.pending_record_bytes;
+                let first_park = stream.http.as_mut().is_some_and(|http| {
+                    http.note_parked(parked);
+                    let first = !http.trace.head_writer_parked;
+                    http.trace.head_writer_parked = true;
+                    if first {
+                        http.trace.writer_parks = http.trace.writer_parks.saturating_add(1);
+                    }
+                    first
+                });
+                // Either this record came off the head of the FIFO for a
+                // retry, or the FIFO was empty (a later write queues behind
+                // a non-empty one above): the head is its place either way.
+                stream.pending_records.push_front((body, response));
+                self.http_maintenance.note_writer_held(&key, stream_id);
+                if first_park {
+                    self.http_maintenance.writer_parks_total =
+                        self.http_maintenance.writer_parks_total.saturating_add(1);
+                } else {
+                    self.http_maintenance.writer_reparks_total =
+                        self.http_maintenance.writer_reparks_total.saturating_add(1);
+                }
+                return;
+            }
+            let _ = response.send(Err(EchoOutcome::Failure {
+                code: "REVERSE_CHANNEL_UNAVAILABLE",
+                execution: "not_dispatched",
+            }));
+            return;
         }
+
+        let mut record = Vec::with_capacity(record_len);
+        record.extend_from_slice(&record_len_u32.to_be_bytes());
         record.extend_from_slice(&body);
         // Sequence reservation and enqueue are one transaction for the whole
         // record (docs/m7-edge-cases.md EC-030): the sequence numbers are
@@ -10009,9 +10077,6 @@ impl RelayActor {
                 }
             }
         }
-        // M6-C190: a raw HTTP chunk the writer queue refuses only because
-        // it is momentarily full is backpressure, not a failure.
-        let mut writer_full = false;
         if failure.is_none() {
             let total_queued_bytes = encoded_chunks.iter().map(Vec::len).sum::<usize>();
             if !queue_budget.reserve_data(total_queued_bytes) {
@@ -10033,10 +10098,9 @@ impl RelayActor {
                         }
                         pressure.latch_data_depth(data_occupancy(&data_tx).depth);
                     }
-                    Err(error) => {
+                    Err(_) => {
                         queue_budget.release(total_queued_bytes);
                         queue_budget.pressure().record_data_refusal();
-                        writer_full = raw && matches!(error, mpsc::error::TrySendError::Full(()));
                         failure = Some(EchoOutcome::Failure {
                             code: "REVERSE_CHANNEL_UNAVAILABLE",
                             execution: "not_dispatched",
@@ -10047,71 +10111,12 @@ impl RelayActor {
         }
         if let Some(outcome) = failure {
             release_m2_bytes(&queue_budget, stream, reserved_stream_bytes);
-            // M6-C190: before this, a chunk refused by a momentarily full
-            // writer queue failed the write, the ingress's outbound pump
-            // ended without telling the device, and the device waited out
-            // its 10 s first-HEAD or record budget, or its 30 s operation
-            // deadline, before the consumer learned anything (measured on
-            // hosted load: 6 -- 59 `HTTP_DEADLINE_EXCEEDED` per 30 s MCP
-            // step from 32 workers).  The chunk now parks at the head of the
-            // stream's bounded FIFO, charged to the same budgets as a
-            // credit-held record, and is retried in order after every
-            // command and on the tick until the writer takes it.  Nothing is
-            // sequenced, so there is no gap and nothing to replay.
-            if writer_full
-                && stream.pending_records.len() < max_pending_operations
-                && stream.pending_record_bytes.saturating_add(body.len()) <= max_queue_bytes
-                && reserve_m2_bytes(&queue_budget, stream, body.len())
-            {
-                stream.pending_record_bytes =
-                    stream.pending_record_bytes.saturating_add(body.len());
-                let parked = stream.pending_record_bytes;
-                let first_park = stream.http.as_mut().is_some_and(|http| {
-                    http.note_parked(parked);
-                    let first = !http.trace.head_writer_parked;
-                    http.trace.head_writer_parked = true;
-                    if first {
-                        http.trace.writer_parks = http.trace.writer_parks.saturating_add(1);
-                    }
-                    first
-                });
-                // Either this record came off the head of the FIFO for a
-                // retry, or the FIFO was empty (a later write queues behind
-                // a non-empty one above): the head is its place either way.
-                stream.pending_records.push_front((body, response));
-                self.http_maintenance.note_writer_held(&key, stream_id);
-                if first_park {
-                    self.http_maintenance.writer_parks_total =
-                        self.http_maintenance.writer_parks_total.saturating_add(1);
-                } else {
-                    self.http_maintenance.writer_reparks_total =
-                        self.http_maintenance.writer_reparks_total.saturating_add(1);
-                }
-                return;
-            }
             let _ = response.send(Err(outcome));
             return;
         }
         stream.sequence = candidate_sequence;
         stream.send_bytes = stream.send_bytes.saturating_add(body.len());
-        if raw {
-            let replay = stream
-                .sequence
-                .direction(Direction::RelayToConnector)
-                .replay_bytes();
-            if let Some(http) = stream.http.as_mut() {
-                http.note_replay(replay);
-                http.observe_sequenced(&body);
-                http.trace.head_writer_parked = false;
-            }
-            let _ = response.send(Ok(Vec::new()));
-        } else {
-            stream.response_records.push_back(response);
-        }
-        if raw {
-            // Sequenced: no longer waiting for writer room.
-            self.http_maintenance.clear_writer_held(&key, stream_id);
-        }
+        stream.response_records.push_back(response);
         self.record_application_dispatch();
     }
 
@@ -16983,12 +16988,13 @@ impl RelayActor {
         }
     }
 
-    async fn inbound_data(&mut self, carrier: CarrierKey, bytes: Vec<u8>) {
+    async fn inbound_data(&mut self, carrier: CarrierKey, bytes: impl AsRef<[u8]>) {
+        let bytes = bytes.as_ref();
         let key = carrier.session.clone();
         if bytes.len() > tunnel_protocol::frame::MAX_FRAME_LEN {
             return self.protocol_failure(&key, "FRAME_LIMIT").await;
         }
-        let frame = match wire::decode_frame(&bytes) {
+        let frame = match wire::decode_frame(bytes) {
             Ok(frame) => frame,
             Err(_) => return self.protocol_failure(&key, "INVALID_FRAME").await,
         };
@@ -17641,7 +17647,12 @@ impl RelayActor {
                 invalid = true;
                 break 'data;
             }
-            let frame = held.frame();
+            let frame_ack = held.frame().ack;
+            let reset_reason = if frame_kind == FrameKind::Reset {
+                held.frame().reset_reason().ok().flatten()
+            } else {
+                None
+            };
             let replay_before = stream
                 .sequence
                 .direction(Direction::RelayToConnector)
@@ -17651,7 +17662,7 @@ impl RelayActor {
             // uncharged payload can survive this synchronous actor turn.
             let (disposition, discarded) = match stream
                 .sequence
-                .receive_held_frame(Direction::ConnectorToRelay, &held)
+                .receive_owned_held_frame(Direction::ConnectorToRelay, held)
             {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -17667,12 +17678,12 @@ impl RelayActor {
                         device_id = %key.device_id,
                         session_id = %key.session_id,
                         epoch = key.epoch,
-                        stream_id = frame.stream_id,
+                        stream_id = received_stream_id,
                         carrier_generation = carrier.generation,
                         carrier_connection_id = %carrier.connection_id,
-                        frame_kind = ?frame.kind,
-                        frame_sequence = frame.sequence,
-                        frame_ack = frame.ack,
+                        frame_kind = ?frame_kind,
+                        frame_sequence = frame_sequence,
+                        frame_ack = frame_ack,
                         receive_contiguous = receive.recv_contiguous,
                         send_last_emitted = send.last_emitted,
                         error = %error,
@@ -17699,10 +17710,9 @@ impl RelayActor {
                     overloaded_operation = Some(stream.operation_id.clone());
                 }
                 replayed_inbound = is_retained_replay;
-                let ready = stream.sequence.ready_frames(Direction::ConnectorToRelay);
-                let mut delivered_through = None;
-                for ready_frame in ready {
-                    delivered_through = Some(ready_frame.sequence);
+                while let Some(ready_frame) =
+                    stream.sequence.take_next_ready(Direction::ConnectorToRelay)
+                {
                     if stream
                         .sequence
                         .direction(Direction::ConnectorToRelay)
@@ -17720,10 +17730,9 @@ impl RelayActor {
                         // window; FIN half-closes only the response direction.
                         match ready_frame.kind {
                             FrameKind::Data => {
-                                if !http.accept_data(
-                                    &ready_frame.payload,
-                                    wire::M2_INITIAL_WINDOW_BYTES,
-                                ) {
+                                if !http
+                                    .accept_data(ready_frame.payload, wire::M2_INITIAL_WINDOW_BYTES)
+                                {
                                     invalid = true;
                                     break;
                                 }
@@ -17785,13 +17794,12 @@ impl RelayActor {
                     }
                 }
                 let receive = stream.sequence.direction(Direction::ConnectorToRelay);
-                if receive.discarding_data() {
-                    delivered_through = Some(receive.recv_contiguous());
-                }
-                if let Some(through) = delivered_through
+                // Omitted DATA carries ordering evidence but has no payload in
+                // the ready queue. Drain that evidence only on the discard path.
+                if receive.discarding_data()
                     && stream
                         .sequence
-                        .mark_delivered(Direction::ConnectorToRelay, through)
+                        .mark_delivered(Direction::ConnectorToRelay, receive.recv_contiguous())
                         .is_err()
                 {
                     invalid = true;
@@ -17836,7 +17844,7 @@ impl RelayActor {
                                 device_id = %key.device_id,
                                 session_id = %key.session_id,
                                 epoch = key.epoch,
-                                stream_id = frame.stream_id,
+                                stream_id = received_stream_id,
                                 record_bytes = total,
                                 stage = "m2_late_response_discarded",
                             );
@@ -17916,12 +17924,17 @@ impl RelayActor {
                     }
                 }
             }
-            if !invalid && Self::should_ack_m2_frame(frame.kind) {
+            if !invalid && Self::should_ack_m2_frame(frame_kind) {
                 let ack_sequence = stream
                     .sequence
                     .direction(Direction::ConnectorToRelay)
                     .recv_contiguous();
-                let ack = Frame::ack(key.epoch, carrier.generation, frame.stream_id, ack_sequence);
+                let ack = Frame::ack(
+                    key.epoch,
+                    carrier.generation,
+                    received_stream_id,
+                    ack_sequence,
+                );
                 if let Ok(bytes) = ack.encode() {
                     queue = Some((data_tx.clone(), queue_budget.clone(), bytes));
                     ack_owed_as = Some((carrier.generation, ack_sequence));
@@ -17949,7 +17962,7 @@ impl RelayActor {
                     }
                 };
                 let update =
-                    Frame::window_update(key.epoch, carrier.generation, frame.stream_id, limit);
+                    Frame::window_update(key.epoch, carrier.generation, received_stream_id, limit);
                 if !invalid
                     && stream
                         .sequence
@@ -17965,7 +17978,7 @@ impl RelayActor {
                 }
             }
             if !invalid
-                && frame.kind == FrameKind::Reset
+                && frame_kind == FrameKind::Reset
                 && disposition == ReceiveDisposition::Accepted
                 && !writer_frozen
                 && stream
@@ -17979,7 +17992,7 @@ impl RelayActor {
                 // skipped and `peer_terminal` (the connector's RESET) routes
                 // through `queue_peer_terminal_reply`, which holds it until
                 // activation.  docs/protocol.md "Freeze each writer".
-                let reason = frame.reset_reason().ok().flatten().unwrap_or(4_002);
+                let reason = reset_reason.unwrap_or(4_002);
                 let send_direction = stream.sequence.direction(Direction::RelayToConnector);
                 let Some(sequence) = send_direction.last_emitted().checked_add(1) else {
                     invalid = true;
@@ -17988,7 +18001,7 @@ impl RelayActor {
                 let reset = Frame::reset(
                     key.epoch,
                     carrier.generation,
-                    frame.stream_id,
+                    received_stream_id,
                     sequence,
                     stream
                         .sequence
@@ -20547,6 +20560,52 @@ impl QueueRefusal {
             Self::Budget | Self::Full => FLOW_CONTROL_UNDELIVERABLE,
         }
     }
+}
+
+/// Atomically admit a single terminal or WINDOW_UPDATE without cloning the
+/// active stream's replay, reorder, ready and duplicate maps. Refusals leave
+/// the sequence and its credit untouched. The reserved slot cannot refuse
+/// after the sequence commits. DATA has separate replay accounting.
+fn queue_sequence_update(
+    sender: &mpsc::Sender<DataOutbound>,
+    budget: &QueueBudget,
+    sequence: &mut StreamState,
+    frame: Frame,
+    use_control_reserve: bool,
+) -> bool {
+    debug_assert!(matches!(
+        frame.kind,
+        FrameKind::Fin | FrameKind::Reset | FrameKind::WindowUpdate
+    ));
+    let Ok(encoded) = frame.encode() else {
+        return false;
+    };
+    let reserved = if use_control_reserve {
+        budget.reserve_control(encoded.len())
+    } else {
+        budget.reserve_data(encoded.len())
+    };
+    if !reserved {
+        budget.pressure().record_data_refusal();
+        return false;
+    }
+    let queued = QueuedBytes::new(encoded, budget.clone());
+    let Ok(permit) = sender.try_reserve() else {
+        budget.pressure().record_data_refusal();
+        return false;
+    };
+    if sequence
+        .send_owned_frame(Direction::RelayToConnector, frame)
+        .is_err()
+    {
+        return false;
+    }
+    permit.send(DataOutbound::Binary(queued));
+    budget.pressure().record_data_enqueue();
+    budget
+        .pressure()
+        .latch_data_depth(data_occupancy(sender).depth);
+    true
 }
 
 fn queue_data(
@@ -26215,7 +26274,7 @@ mod stream_identity_tests {
                     .http
                     .as_mut()
                     .expect("an fs stream carries raw bidirectional state")
-                    .accept_data(BUFFERED, super::wire::M2_INITIAL_WINDOW_BYTES),
+                    .accept_data(BUFFERED.to_vec(), super::wire::M2_INITIAL_WINDOW_BYTES),
                 "the window admits this much"
             );
             assert!(session.queue_budget.reserve_data(BUFFERED.len()));
@@ -26361,7 +26420,7 @@ mod stream_identity_tests {
                     .http
                     .as_mut()
                     .expect("an fs stream carries raw bidirectional state")
-                    .accept_data(REPLY, super::wire::M2_INITIAL_WINDOW_BYTES)
+                    .accept_data(REPLY.to_vec(), super::wire::M2_INITIAL_WINDOW_BYTES)
             );
             assert!(session.queue_budget.reserve_data(REPLY.len()));
             stream.budget_bytes = stream.budget_bytes.saturating_add(REPLY.len());

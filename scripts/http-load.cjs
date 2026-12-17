@@ -3,6 +3,7 @@
 'use strict';
 const https = require('node:https');
 const http2 = require('node:http2');
+const {Worker, isMainThread, parentPort} = require('node:worker_threads');
 const { performance, createHistogram, monitorEventLoopDelay } = require('node:perf_hooks');
 const { setTimeout: delay } = require('node:timers/promises');
 
@@ -16,10 +17,12 @@ const localRate = 10000;
 const maxLocalCalls = 1000000;
 const maxIntervals = 700;
 const maxMetricSamples = 700;
+const maxGeneratorWorkers = 8;
 const limit = (n, min, max) => Number.isSafeInteger(n) && min <= n && n <= max;
 
 function validate(c) {
   const local = c.target === 'local';
+  const generatorWorkers = c.generatorWorkers === undefined ? 1 : c.generatorWorkers;
   const selectors = { local: ['group', 'a', 'b'], aws: ['group'], laptop: ['l'] };
   if (!Object.hasOwn(selectors, c.target) || !selectors[c.target].includes(c.selector) ||
       !profiles.has(c.profile) || !['reuse', 'fresh', 'h2'].includes(c.connection) ||
@@ -28,10 +31,14 @@ function validate(c) {
       typeof c.id !== 'string' || typeof c.service !== 'string' || typeof c.bearer !== 'string' ||
       !uuid.test(c.id) || !uuid.test(c.service) || !/^[A-Za-z0-9._-]{1,8192}$/.test(c.bearer) ||
       !limit(c.phase, 0, 47) || !limit(c.concurrency, 1, local ? 128 : 4) ||
+      !limit(generatorWorkers, 1, maxGeneratorWorkers) || generatorWorkers > c.concurrency ||
       !limit(c.warmup, 0, local ? 256 : 4) || !limit(c.seconds, 0, local ? 600 : 360) ||
       (local ? !limit(c.rate, 0, localRate) : !limit(c.rate, 1, liveRate)) ||
       !limit(c.requests, 0, local ? maxLocalCalls : 256) || Boolean(c.requests) === Boolean(c.seconds) ||
       (c.requests && c.requests < c.concurrency)) throw Error('invalid plan');
+  if (generatorWorkers > 1 && !(local && c.connection === 'h2' && c.seconds > 0)) {
+    throw Error('parallel mode is local timed HTTP/2 only');
+  }
   const [uploadBytes, downloadBytes] = profiles.get(c.profile);
   if (local) {
     if (!limit(c.port, 1024, 65535) || !limit(c.metricsPort, 1024, 65535) ||
@@ -254,7 +261,7 @@ function requester(c, sizes) {
   }};
 }
 
-async function runStep(c) {
+async function runSingleStep(c) {
   const sizes = validate(c);
   const local = c.target === 'local';
   const metrics = local ? require('./http-load-metrics.cjs') : null;
@@ -425,7 +432,7 @@ async function runStep(c) {
     const exitRps = Object.fromEntries(Object.entries(exits).map(([key, count]) => [key, round(count / seconds)]));
     return {
       profile:c.profile, phase:c.phase, ...sizes, concurrency:c.concurrency, peakInFlight,
-      elapsedMs:round(elapsedMs), attempted:next, ok, failed:next-ok, errors,
+      elapsedMs, attempted:next, ok, failed:next-ok, errors,
       rps:round(ok / seconds), bytesPerSecond:round(ok * (sizes.uploadBytes + sizes.downloadBytes) / seconds),
       latencyMs:stats(latency), ttfbMs:stats(first), tlsConnectMs:stats(tls), connections, reused, exits,
       exitRps, warmupExits, unknownPosts,
@@ -444,8 +451,578 @@ async function runStep(c) {
   }
 }
 
+const PARALLEL_ACTIVE = 0;
+const PARALLEL_NEXT = 1;
+const PARALLEL_WARMUP = 2;
+const PARALLEL_IN_FLIGHT = 3;
+const PARALLEL_PEAK = 4;
+const PARALLEL_STOP_REASON = 5;
+// The first six 32-bit counters precede one aligned nanosecond timestamp.
+const PARALLEL_CLOCK_OFFSET = 6 * Int32Array.BYTES_PER_ELEMENT;
+const PARALLEL_SHARED_BYTES = PARALLEL_CLOCK_OFFSET + BigInt64Array.BYTES_PER_ELEMENT;
+const parallelFatalErrors = new Set([
+  'LOCAL_PORT', 'AUTH', 'WRONG_EXIT', 'INVALID_BODY', 'HTTP_4XX', 'OVERSIZE_ERROR',
+  'UNEXPECTED_STATUS',
+]);
+
+function parallelZeroExits() { return {a:0, b:0, l:0}; }
+
+// The receiver only reads completed histograms from worker messages.
+// Use Node's native addition so percentile weights follow receipt counts.
+// Store fewer significant digits for the bounded one-second summaries.
+function intervalHistogram() {
+  return createHistogram({highest: 1_000_000_000, figures: 2});
+}
+function parallelHistograms() {
+  return {
+    latency:createHistogram(), first:createHistogram(), tls:createHistogram(),
+    transfer:createHistogram(), readGap:createHistogram(),
+    byExit:{a:createHistogram(), b:createHistogram(), l:createHistogram()},
+  };
+}
+
+function addHistogram(target, source) {
+  if (!source || !Number.isSafeInteger(source.count) || source.count < 0 ||
+      target.count + source.count > maxLocalCalls || source.exceeds) {
+    throw Error('invalid parallel histogram');
+  }
+  const expected = target.count + source.count;
+  if (source.count) target.add(source);
+  if (target.count !== expected || target.exceeds) throw Error('incomplete histogram merge');
+}
+
+function claimParallelIndex(state, slot, limitValue) {
+  let current = Atomics.load(state, slot);
+  while (current < limitValue) {
+    if (Atomics.compareExchange(state, slot, current, current + 1) === current) return current;
+    current = Atomics.load(state, slot);
+  }
+  return null;
+}
+
+function updateParallelPeak(state, current) {
+  let previous = Atomics.load(state, PARALLEL_PEAK);
+  while (current > previous) {
+    const observed = Atomics.compareExchange(state, PARALLEL_PEAK, previous, current);
+    if (observed === previous) return;
+    previous = observed;
+  }
+}
+
+function stopParallel(state) {
+  Atomics.compareExchange(state, PARALLEL_STOP_REASON, 0, 1);
+  Atomics.store(state, PARALLEL_ACTIVE, 0);
+}
+
+function sharedClock(state) {
+  return new BigInt64Array(state.buffer, PARALLEL_CLOCK_OFFSET, 1);
+}
+
+// Claim only due start times. A slow request, a GC pause or a rotation must
+// not accumulate a backlog of starts to be replayed at line rate.
+function parallelPacer(state, rate, deadline) {
+  const clock = sharedClock(state);
+  const period = rate ? (1_000_000_000n + BigInt(rate) - 1n) / BigInt(rate) : 0n;
+  const maxLag = period * BigInt(Math.max(1, Math.ceil(rate / 1000)));
+  return async () => {
+    while (Atomics.load(state, PARALLEL_ACTIVE)) {
+      const next = Atomics.load(clock, 0);
+      const now = process.hrtime.bigint();
+      if (deadline && (now >= deadline || next >= deadline)) return false;
+      if (now < next) {
+        await delay(Math.min(25, Math.max(1, Number((next - now) / 1_000_000n))));
+        continue;
+      }
+      if (!period) return true;
+      const slot = now - next >= maxLag ? now : next;
+      if (Atomics.compareExchange(clock, 0, next, slot + period) === next) return true;
+    }
+    return false;
+  };
+}
+
+function postWorkerInterval(workerId, phase, bucket) {
+  parentPort.postMessage({
+    type:'interval', workerId, phase, second:bucket.second, ok:bucket.ok, failed:bucket.failed,
+    exits:bucket.exits, histogram:bucket.histogram,
+  });
+}
+
+function emptyParallelWorkerResult(workerId, phase) {
+  const histograms = parallelHistograms();
+  return {
+    type:'done', workerId, phase, attempted:0, ok:0, failed:0, errors:{}, exits:parallelZeroExits(),
+    warmupExits:parallelZeroExits(), unknownPosts:0, connections:0, reused:0,
+    lastCompletionNs:0n, intervalsSent:0, eventLoopP99Ms:null, histograms, failures:[],
+  };
+}
+
+async function performWorkerWarmup(workerId, c, sizes, state, request) {
+  const warmupExits = parallelZeroExits();
+  const failures = [];
+  const pace = parallelPacer(state, c.rate);
+  while (Atomics.load(state, PARALLEL_ACTIVE)) {
+    const index = claimParallelIndex(state, PARALLEL_WARMUP, c.warmup);
+    if (index === null || !await pace()) break;
+    let warm;
+    try {
+      warm = await request.send(c.phase + 50, index);
+    } catch {
+      warm = {error:'CONNECTION'};
+    }
+    if (warm.error) {
+      failures.push('WARMUP', warm.error);
+      if (sizes.uploadBytes && warm.execution !== 'not_dispatched') failures.push('WARMUP_POST_UNKNOWN');
+      stopParallel(state);
+      break;
+    }
+    if (warm.exit) ++warmupExits[warm.exit];
+  }
+  parentPort.postMessage({type:'warmupDone', workerId, phase:c.phase, warmupExits, failures:[...new Set(failures)]});
+}
+
+function mergeParallelError(errors, code, amount = 1) {
+  if (!Number.isSafeInteger(amount) || amount < 0 || amount > maxLocalCalls) throw Error('parallel error count');
+  errors[code] = (errors[code] || 0) + amount;
+}
+
+async function performWorkerMeasurement(workerId, c, sizes, state, request, command) {
+  const histograms = parallelHistograms();
+  const exits = parallelZeroExits();
+  const errors = {};
+  const failures = new Set();
+  let bucket;
+  const eventLoop = monitorEventLoopDelay({resolution:10});
+  const workerConcurrency = command.workerConcurrency;
+  const startNs = command.startNs;
+  const deadlineNs = command.deadlineNs;
+  const ceiling = command.ceiling;
+  const local = c.target === 'local';
+  let attempted = 0, ok = 0, unknownPosts = 0, connections = 0, reused = 0;
+  let lastCompletionNs = 0n, consecutive = 0, intervalsSent = 0;
+  function flushInterval() {
+    if (!bucket) return;
+    postWorkerInterval(workerId, c.phase, bucket);
+    ++intervalsSent;
+  }
+  const recordCompletion = (result, finishedNs) => {
+    // Each worker records completions synchronously against a monotonic
+    // clock. There can only be one unfinished interval in that worker.
+    lastCompletionNs = finishedNs;
+    const second = Math.min(maxIntervals - 1, Number((finishedNs - startNs) / 1_000_000_000n));
+    if (bucket?.second !== second) {
+      flushInterval();
+      bucket = {second, ok:0, failed:0, exits:parallelZeroExits(), histogram:intervalHistogram()};
+    }
+    if (result.error) {
+      ++bucket.failed;
+      mergeParallelError(errors, result.error);
+      if (sizes.uploadBytes && result.execution !== 'not_dispatched') ++unknownPosts;
+    } else {
+      ++bucket.ok;
+      ++bucket.exits[result.exit];
+      ++ok;
+      ++exits[result.exit];
+      record(histograms.latency, result.elapsed);
+      record(histograms.byExit[result.exit], result.elapsed);
+      record(histograms.first, result.ttfb);
+      record(bucket.histogram, result.elapsed);
+      record(histograms.transfer, result.elapsed - result.ttfb);
+      record(histograms.readGap, result.gap);
+    }
+    if (result.connected && result.reused) ++reused;
+    if (result.handshake !== undefined) {
+      ++connections;
+      record(histograms.tls, result.handshake);
+    }
+  };
+
+  const pace = parallelPacer(state, c.rate, deadlineNs);
+  while (process.hrtime.bigint() < startNs) {
+    await delay(Math.max(1, Number((startNs - process.hrtime.bigint()) / 1_000_000n)));
+  }
+  eventLoop.enable();
+  async function loop() {
+    while (Atomics.load(state, PARALLEL_ACTIVE)) {
+      if (process.hrtime.bigint() >= deadlineNs) break;
+      if (c.rate && !await pace()) break;
+      const index = claimParallelIndex(state, PARALLEL_NEXT, ceiling);
+      if (index === null) break;
+      if (!Atomics.load(state, PARALLEL_ACTIVE) || process.hrtime.bigint() >= deadlineNs) break;
+      const inFlight = Atomics.add(state, PARALLEL_IN_FLIGHT, 1) + 1;
+      updateParallelPeak(state, inFlight);
+      let result;
+      try {
+        result = await request.send(c.phase, index);
+      } catch {
+        result = {error:'CONNECTION'};
+      } finally {
+        Atomics.sub(state, PARALLEL_IN_FLIGHT, 1);
+      }
+      const finishedNs = process.hrtime.bigint();
+      ++attempted;
+      recordCompletion(result, finishedNs);
+      if (result.error) {
+        if (!local || ++consecutive >= 24 || parallelFatalErrors.has(result.error)) {
+          failures.add(result.error);
+          stopParallel(state);
+        }
+      } else {
+        consecutive = 0;
+      }
+    }
+  }
+
+  try {
+    await Promise.all(Array.from({length:workerConcurrency}, () => loop()));
+  } catch {
+    failures.add('WORKER_FAILURE');
+    stopParallel(state);
+  }
+  eventLoop.disable();
+  flushInterval();
+  return {
+    type:'done', workerId, phase:c.phase, attempted, ok, failed:attempted - ok, errors, exits,
+    warmupExits:parallelZeroExits(), unknownPosts, connections, reused, lastCompletionNs,
+    intervalsSent, eventLoopP99Ms:eventLoop.count ? round(eventLoop.percentile(99) / 1e6) : null,
+    histograms, failures:[...failures],
+  };
+}
+
+function receiveWorkerMessage() {
+  return new Promise((resolve, reject) => {
+    const onMessage = value => { cleanup(); resolve(value); };
+    const onError = error => { cleanup(); reject(error); };
+    const cleanup = () => {
+      parentPort.off('message', onMessage);
+      parentPort.off('messageerror', onError);
+    };
+    parentPort.once('message', onMessage);
+    parentPort.once('messageerror', onError);
+  });
+}
+
+async function workerThreadMain() {
+  const config = await receiveWorkerMessage();
+  if (!config || config.type !== 'config' || !Number.isSafeInteger(config.workerId) ||
+      !config.c || !config.sizes || !(config.sharedBuffer instanceof SharedArrayBuffer)) throw Error('worker config');
+  const state = new Int32Array(config.sharedBuffer);
+  const request = requester(config.c, config.sizes);
+  try {
+    parentPort.postMessage({type:'ready', workerId:config.workerId});
+    const warmup = await receiveWorkerMessage();
+    if (!warmup || warmup.type !== 'warmup') throw Error('worker warmup');
+    await performWorkerWarmup(config.workerId, config.c, config.sizes, state, request);
+    const command = await receiveWorkerMessage();
+    if (!command || command.type !== 'measure') throw Error('worker measure');
+    if (command.abort) {
+      parentPort.postMessage(emptyParallelWorkerResult(config.workerId, config.c.phase));
+      return;
+    }
+    const result = await performWorkerMeasurement(config.workerId, config.c, config.sizes, state, request, command);
+    parentPort.postMessage(result);
+  } finally {
+    request.close();
+  }
+}
+
+async function runParallelStep(c, sizes) {
+  const metrics = require('./http-load-metrics.cjs');
+  const local = c.target === 'local';
+  const workerCount = c.generatorWorkers;
+  const state = new Int32Array(new SharedArrayBuffer(PARALLEL_SHARED_BYTES));
+  Atomics.store(state, PARALLEL_ACTIVE, 1);
+  const workers = [];
+  const warmupExits = parallelZeroExits();
+  const aggregate = {
+    attempted:0, ok:0, unknownPosts:0, connections:0, reused:0, exits:parallelZeroExits(),
+    errors:{}, failures:new Set(), histograms:parallelHistograms(), intervals:new Map(),
+    lastIntervalByWorker:new Map(), intervalMessagesByWorker:new Map(), completedWorkers:0,
+    lastCompletionNs:0n, eventLoopP99Ms:null,
+  };
+  const workerConcurrency = Array.from({length:workerCount}, (_, id) =>
+    Math.floor(c.concurrency / workerCount) + (id < c.concurrency % workerCount ? 1 : 0));
+  let phaseType = null, phaseCount = 0, phaseResolve, phaseReject, phaseTimer;
+  let fatal = false;
+  let stopping = false;
+  const finishPhase = () => {
+    if (phaseCount !== workerCount || !phaseResolve) return;
+    clearTimeout(phaseTimer);
+    const resolve = phaseResolve;
+    phaseType = phaseResolve = phaseReject = null;
+    resolve();
+  };
+  const failPhase = error => {
+    if (!phaseReject) return;
+    clearTimeout(phaseTimer);
+    const reject = phaseReject;
+    phaseType = phaseResolve = phaseReject = null;
+    reject(error);
+  };
+  const waitPhase = type => new Promise((resolve, reject) => {
+    phaseType = type; phaseCount = 0; phaseResolve = resolve; phaseReject = reject;
+    phaseTimer = setTimeout(() => {
+      phaseType = phaseResolve = phaseReject = null;
+      reject(Error('parallel worker timeout'));
+    }, 750_000);
+  });
+  const mergeInterval = message => {
+    if (!Number.isSafeInteger(message.workerId) || message.workerId < 0 || message.workerId >= workerCount ||
+        message.phase !== c.phase || !Number.isSafeInteger(message.second) ||
+        message.second < 0 || message.second >= maxIntervals || !message.exits ||
+        !Number.isSafeInteger(message.ok) || !Number.isSafeInteger(message.failed)) throw Error('parallel interval');
+    const previous = aggregate.lastIntervalByWorker.get(message.workerId);
+    if (previous !== undefined && message.second <= previous) throw Error('parallel interval order');
+    aggregate.lastIntervalByWorker.set(message.workerId, message.second);
+    const expected = parallelZeroExits();
+    for (const key of Object.keys(expected)) {
+      if (!Number.isSafeInteger(message.exits[key]) || message.exits[key] < 0) throw Error('parallel interval exits');
+      expected[key] = message.exits[key];
+    }
+    if (expected.a + expected.b + expected.l !== message.ok) throw Error('parallel interval count');
+    if (message.ok + message.failed > maxLocalCalls) throw Error('parallel interval bound');
+    if (!message.histogram || message.histogram.count !== message.ok) throw Error('parallel interval histogram');
+    aggregate.intervalMessagesByWorker.set(message.workerId,
+      (aggregate.intervalMessagesByWorker.get(message.workerId) || 0) + 1);
+    let bucket = aggregate.intervals.get(message.second);
+    if (!bucket) {
+      bucket = {second:message.second, ok:0, failed:0, exits:parallelZeroExits(), histogram:intervalHistogram()};
+      aggregate.intervals.set(message.second, bucket);
+    }
+    bucket.ok += message.ok;
+    bucket.failed += message.failed;
+    for (const key of Object.keys(expected)) bucket.exits[key] += expected[key];
+    addHistogram(bucket.histogram, message.histogram);
+  };
+  const handleMessage = (workerId, message) => {
+    if (!message || message.workerId !== workerId) return failPhase(Error('parallel worker identity'));
+    try {
+      if (message.type === 'interval') return mergeInterval(message);
+      if (message.type === 'fatal') {
+        fatal = true;
+        stopParallel(state);
+        return failPhase(Error('parallel worker failure'));
+      }
+      if (message.type !== phaseType) return failPhase(Error('parallel worker phase'));
+      ++phaseCount;
+      if (message.type === 'warmupDone') {
+        for (const key of Object.keys(warmupExits)) warmupExits[key] += message.warmupExits[key] || 0;
+        for (const failure of message.failures || []) aggregate.failures.add(failure);
+      } else if (message.type === 'done') {
+        if (!Number.isSafeInteger(message.attempted) || message.attempted < 0 ||
+            !Number.isSafeInteger(message.ok) || message.ok < 0 || message.ok > message.attempted ||
+            message.failed !== message.attempted - message.ok ||
+            !Number.isSafeInteger(message.intervalsSent) || message.intervalsSent < 0 ||
+            (aggregate.intervalMessagesByWorker.get(workerId) || 0) !== message.intervalsSent) {
+          throw Error('parallel worker accounting');
+        }
+        const exitCount = Object.values(message.exits || {}).reduce((sum, value) => sum + value, 0);
+        const errorCount = Object.values(message.errors || {}).reduce((sum, value) => sum + value, 0);
+        if (exitCount !== message.ok || errorCount !== message.failed ||
+            message.unknownPosts > message.failed || !Number.isSafeInteger(message.unknownPosts) ||
+            message.unknownPosts < 0) throw Error('parallel worker receipts');
+        for (const key of ['latency','first','transfer','readGap']) {
+          if (!message.histograms?.[key] || message.histograms[key].count !== message.ok) {
+            throw Error('parallel worker histogram');
+          }
+        }
+        for (const key of Object.keys(aggregate.histograms.byExit)) {
+          if (!message.histograms?.byExit?.[key] ||
+              message.histograms.byExit[key].count !== message.exits[key]) {
+            throw Error('parallel worker exit histogram');
+          }
+        }
+        ++aggregate.completedWorkers;
+        aggregate.attempted += message.attempted;
+        aggregate.ok += message.ok;
+        aggregate.unknownPosts += message.unknownPosts;
+        aggregate.connections += message.connections;
+        aggregate.reused += message.reused;
+        aggregate.lastCompletionNs = message.lastCompletionNs > aggregate.lastCompletionNs
+          ? message.lastCompletionNs : aggregate.lastCompletionNs;
+        for (const key of Object.keys(aggregate.exits)) aggregate.exits[key] += message.exits[key];
+        for (const [key, amount] of Object.entries(message.errors)) mergeParallelError(aggregate.errors, key, amount);
+        for (const failure of message.failures || []) aggregate.failures.add(failure);
+        for (const key of ['latency','first','tls','transfer','readGap']) {
+          addHistogram(aggregate.histograms[key], message.histograms[key]);
+        }
+        if (message.eventLoopP99Ms !== null &&
+            (!Number.isFinite(message.eventLoopP99Ms) || message.eventLoopP99Ms < 0)) {
+          throw Error('parallel worker event loop');
+        }
+        if (message.eventLoopP99Ms !== null) {
+          // A busy worker can stall even when the other workers are idle.
+          aggregate.eventLoopP99Ms = aggregate.eventLoopP99Ms === null
+            ? message.eventLoopP99Ms : Math.max(aggregate.eventLoopP99Ms, message.eventLoopP99Ms);
+        }
+        for (const key of Object.keys(aggregate.histograms.byExit)) {
+          addHistogram(aggregate.histograms.byExit[key], message.histograms.byExit[key]);
+        }
+      }
+      finishPhase();
+    } catch {
+      fatal = true;
+      stopParallel(state);
+      failPhase(Error('parallel worker result'));
+    }
+  };
+  workers.push(...Array.from({length:workerCount}, (_, workerId) => {
+    // Do not inherit node:test's runner flags when a unit test exercises the
+    // parallel path; the worker is this script's private protocol endpoint.
+    const worker = new Worker(__filename, {
+      execArgv:process.execArgv.filter(argument => !argument.startsWith('--test')),
+    });
+    worker.on('message', message => handleMessage(workerId, message));
+    worker.on('error', () => {
+      fatal = true;
+      stopParallel(state);
+      failPhase(Error('parallel worker failure'));
+    });
+    worker.on('exit', code => {
+      if (code !== 0 && !fatal && !stopping) {
+        fatal = true;
+        stopParallel(state);
+        failPhase(Error('parallel worker exit'));
+      }
+    });
+    const workerConfig = {...c, generatorWorkers:1, concurrency:workerConcurrency[workerId]};
+    worker.postMessage({type:'config', workerId, c:workerConfig, sizes, sharedBuffer:state.buffer});
+    return worker;
+  }));
+
+  let polling, sampler;
+  const samples = [];
+  const sample = async () => {
+    try {
+      const value = await metrics.sample(c.metricsPort);
+      if (samples.length < maxMetricSamples) samples.push(value);
+      else samples[maxMetricSamples - 1] = value;
+    } catch (error) {
+      aggregate.failures.add('METRICS_UNAVAILABLE');
+      if (error.code === 'LOCAL_PORT') {
+        aggregate.failures.add('LOCAL_PORT');
+        stopParallel(state);
+      }
+    }
+  };
+  let summary;
+  let startNs = 0n, deadlineNs = 0n;
+  let cpu;
+  try {
+    await waitPhase('ready');
+    const warmupDone = waitPhase('warmupDone');
+    for (const worker of workers) worker.postMessage({type:'warmup'});
+    await warmupDone;
+    if (aggregate.failures.has('WARMUP')) {
+      stopParallel(state);
+    } else {
+      await sample();
+      startNs = process.hrtime.bigint() + 100_000_000n;
+      deadlineNs = startNs + BigInt(c.seconds) * 1_000_000_000n;
+      Atomics.store(sharedClock(state), 0, startNs);
+      cpu = process.cpuUsage();
+      // The shared allocator is the one receipt ceiling for all workers. A
+      // paced plan may have more nominal slots than the local safety cap, but
+      // it must never claim beyond that cap.
+      const ceiling = c.rate ? Math.min(maxLocalCalls, c.rate * c.seconds) : maxLocalCalls;
+      sampler = setInterval(() => {
+        if (!polling) polling = sample().finally(() => { polling = null; });
+      }, 1000);
+      const done = waitPhase('done');
+      for (const worker of workers) worker.postMessage({
+        type:'measure', startNs, deadlineNs, ceiling, workerConcurrency:workerConcurrency[workers.indexOf(worker)], abort:false,
+      });
+      await done;
+      clearInterval(sampler);
+      sampler = undefined;
+      if (polling) await polling;
+      if (samples.length && Date.now() <= samples.at(-1).at) await delay(2);
+      await sample();
+      if (samples.length >= 2) {
+        try {
+          summary = metrics.summarize(samples);
+          if (summary.sampled.ready.min !== 1 || summary.sampled.deviceSessions.min !== 2) {
+            aggregate.failures.add('EXIT_NOT_READY');
+          }
+        } catch { aggregate.failures.add('METRICS_INVALID'); }
+      }
+    }
+    if (aggregate.failures.has('WARMUP')) {
+      const done = waitPhase('done');
+      for (const worker of workers) worker.postMessage({type:'measure', abort:true});
+      await done;
+    }
+  } catch {
+    fatal = true;
+    stopParallel(state);
+    aggregate.failures.add('WORKER_FAILURE');
+    if (phaseReject) failPhase(Error('parallel worker failure'));
+  } finally {
+    stopping = true;
+    Atomics.store(state, PARALLEL_ACTIVE, 0);
+    if (sampler) clearInterval(sampler);
+    await Promise.all(workers.map(worker => worker.terminate().catch(() => undefined)));
+  }
+
+  const spent = cpu ? process.cpuUsage(cpu) : {user:0, system:0};
+  const elapsedNs = startNs ? (aggregate.lastCompletionNs > deadlineNs ? aggregate.lastCompletionNs : deadlineNs) - startNs : 1n;
+  const elapsedMs = Math.max(0.001, Number(elapsedNs) / 1e6);
+  if (!startNs) aggregate.failures.add('INCOMPLETE_RUN');
+  const claimed = Atomics.load(state, PARALLEL_NEXT);
+  if (startNs && Atomics.load(state, PARALLEL_STOP_REASON)) {
+    // Only an explicit worker/metrics stop makes the run incomplete. A normal
+    // deadline leaves the active flag untouched
+    // until cleanup and can legitimately stop between pacing slots.
+    aggregate.failures.add('INCOMPLETE_RUN');
+  }
+  if (startNs && claimed === maxLocalCalls &&
+      (!c.rate || c.rate * c.seconds > maxLocalCalls)) aggregate.failures.add('INCOMPLETE_RUN');
+  const intervalOk = [...aggregate.intervals.values()].reduce((sum, bucket) => sum + bucket.ok, 0);
+  const intervalFailed = [...aggregate.intervals.values()].reduce((sum, bucket) => sum + bucket.failed, 0);
+  if (aggregate.completedWorkers !== workerCount || intervalOk !== aggregate.ok ||
+      intervalFailed !== aggregate.attempted - aggregate.ok) aggregate.failures.add('WORKER_FAILURE');
+  if (aggregate.ok !== aggregate.attempted || !aggregate.ok) aggregate.failures.add('REQUEST_ERRORS');
+  if (local && c.selector === 'group' && aggregate.ok >= 2 && (!aggregate.exits.a || !aggregate.exits.b)) {
+    aggregate.failures.add('MISSING_EXIT');
+  }
+  const intervals = [...aggregate.intervals.values()].sort((a, b) => a.second - b.second).map(bucket => ({
+    second:bucket.second, ok:bucket.ok, failed:bucket.failed, exits:bucket.exits, p95Ms:stats(bucket.histogram).p95,
+  }));
+  const seconds = elapsedMs / 1000;
+  const exitRps = Object.fromEntries(Object.entries(aggregate.exits).map(([key, count]) => [key, round(count / seconds)]));
+  const result = {
+    profile:c.profile, phase:c.phase, ...sizes, concurrency:c.concurrency, generatorWorkers:workerCount,
+    peakInFlight:Atomics.load(state, PARALLEL_PEAK), elapsedMs,
+    attempted:aggregate.attempted, ok:aggregate.ok, failed:aggregate.attempted - aggregate.ok,
+    errors:aggregate.errors, rps:round(aggregate.ok / seconds),
+    bytesPerSecond:round(aggregate.ok * (sizes.uploadBytes + sizes.downloadBytes) / seconds),
+    latencyMs:stats(aggregate.histograms.latency), ttfbMs:stats(aggregate.histograms.first),
+    tlsConnectMs:stats(aggregate.histograms.tls), connections:aggregate.connections, reused:aggregate.reused,
+    exits:aggregate.exits, exitRps, warmupExits, unknownPosts:aggregate.unknownPosts,
+    bodyMs:stats(aggregate.histograms.transfer), maxBodyGapMs:stats(aggregate.histograms.readGap),
+    exitLatencyMs:Object.fromEntries(Object.entries(aggregate.histograms.byExit).map(([key, h]) => [key,stats(h)])),
+    eventLoopP99Ms:aggregate.eventLoopP99Ms,
+    generatorCpuMs:round((spent.user + spent.system) / 1000),
+    generatorPeakRssKiB:process.resourceUsage().maxRSS, intervals,
+    ...(summary ? {metrics:summary} : {}), failures:[...aggregate.failures],
+  };
+  return result;
+}
+
+async function runStep(c) {
+  const sizes = validate(c);
+  if ((c.generatorWorkers ?? 1) > 1) return runParallelStep(c, sizes);
+  return runSingleStep(c);
+}
+
 module.exports = {validate, classify, stats, runStep};
-if (require.main === module) {
+if (!isMainThread) {
+  // The parent sends all configuration over this private message channel. In
+  // particular, credentials are never placed in workerData, argv or env.
+  workerThreadMain().catch(() => {
+    parentPort.postMessage({type:'fatal'});
+  });
+} else if (require.main === module) {
   (async () => {
     let raw = '';
     for await (const chunk of process.stdin) {

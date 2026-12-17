@@ -311,6 +311,99 @@ impl HttpMaintenance {
     }
 }
 
+/// A temporarily full carrier returns the exact unsequenced body for
+/// the ordered HTTP retry queue. All other refusals end the write.
+pub(super) enum HttpQueueError {
+    WriterFull(Vec<u8>),
+    Refused(&'static str),
+}
+
+/// One raw HTTP write is bounded by one DATA payload. Reserve both charges
+/// and the writer slot first, so no failed handoff can advance a sequence
+/// cursor or clone the stream's retained replay and fingerprint maps (EC-030).
+pub(super) fn enqueue_http_chunk(
+    stream: &mut M2Stream,
+    epoch: u64,
+    generation: u64,
+    data_tx: &mpsc::Sender<DataOutbound>,
+    budget: &QueueBudget,
+    body: Vec<u8>,
+) -> Result<(), HttpQueueError> {
+    use HttpQueueError::{Refused, WriterFull};
+
+    const { assert!(wire::MAX_BODY_BYTES <= tunnel_protocol::MAX_PAYLOAD_LEN) };
+    if body.is_empty() {
+        return Ok(());
+    }
+    let sequence = stream
+        .sequence
+        .direction(Direction::RelayToConnector)
+        .last_emitted()
+        .checked_add(1)
+        .ok_or(Refused("STREAM_LIMIT"))?;
+    let ack = stream
+        .sequence
+        .direction(Direction::ConnectorToRelay)
+        .recv_contiguous();
+    let payload_len = body.len();
+    let frame = Frame::data(
+        epoch,
+        generation,
+        stream.sequence.stream_id(),
+        sequence,
+        ack,
+        body,
+    );
+    let encoded = frame.encode().map_err(|_| Refused("FRAME_LIMIT"))?;
+    let total = payload_len + encoded.len();
+    if !budget.reserve_data(total) {
+        budget.pressure().record_data_refusal();
+        return Err(Refused("RESOURCE_EXHAUSTED"));
+    }
+    let permit = match data_tx.try_reserve() {
+        Ok(permit) => permit,
+        Err(error) => {
+            budget.release(total);
+            budget.pressure().record_data_refusal();
+            return Err(match error {
+                mpsc::error::TrySendError::Full(()) => WriterFull(frame.payload),
+                mpsc::error::TrySendError::Closed(()) => Refused("REVERSE_CHANNEL_UNAVAILABLE"),
+            });
+        }
+    };
+    if stream
+        .sequence
+        .send_owned_frame(Direction::RelayToConnector, frame)
+        .is_err()
+    {
+        budget.release(total);
+        return Err(Refused("RESOURCE_EXHAUSTED"));
+    }
+    // After commit the replay charge belongs to the stream until ACK and
+    // the encoded charge belongs to the carrier queue until the writer drains.
+    stream.budget_bytes += payload_len;
+    stream.send_bytes = stream.send_bytes.saturating_add(payload_len);
+    if let Some(http) = stream.http.as_mut() {
+        http.note_replay(
+            stream
+                .sequence
+                .direction(Direction::RelayToConnector)
+                .replay_bytes(),
+        );
+        http.observe_sequenced(&encoded[tunnel_protocol::HEADER_LEN..]);
+        http.trace.head_writer_parked = false;
+    }
+    permit.send(DataOutbound::Binary(QueuedBytes::new(
+        encoded,
+        budget.clone(),
+    )));
+    budget.pressure().record_data_enqueue();
+    budget
+        .pressure()
+        .latch_data_depth(data_occupancy(data_tx).depth);
+    Ok(())
+}
+
 impl HttpStreamState {
     pub(crate) fn new(frozen: bool) -> (Self, HttpStreamWatchers) {
         let (reset_tx, reset_rx) = watch::channel(None);
@@ -455,7 +548,7 @@ impl HttpStreamState {
     /// Accept one ordered connector DATA payload.  Returns `false` when it
     /// would exceed the advertised window, which the sequence state already
     /// forbids, so a violation is a protocol error.
-    pub(crate) fn accept_data(&mut self, payload: &[u8], window: usize) -> bool {
+    pub(crate) fn accept_data(&mut self, payload: Vec<u8>, window: usize) -> bool {
         if payload.is_empty() {
             return true;
         }
@@ -465,10 +558,10 @@ impl HttpStreamState {
         if buffered > window {
             return false;
         }
-        self.response_tracker.observe(payload);
+        self.response_tracker.observe(&payload);
         self.buffered = buffered;
         self.buffered_high_water = self.buffered_high_water.max(buffered);
-        self.chunks.push_back(payload.to_vec());
+        self.chunks.push_back(payload);
         self.wake_reader();
         true
     }
@@ -767,14 +860,7 @@ impl RelayActor {
             return false;
         };
         let update = Frame::window_update(epoch, generation, stream_id, limit);
-        let mut candidate = stream.sequence.clone();
-        if candidate
-            .send_frame(Direction::RelayToConnector, &update)
-            .is_ok()
-            && let Ok(encoded) = update.encode()
-            && queue_flow_control(data_tx, queue_budget, encoded).is_ok()
-        {
-            stream.sequence = candidate;
+        if queue_sequence_update(data_tx, queue_budget, &mut stream.sequence, update, true) {
             if let Some(http) = stream.http.as_mut() {
                 http.settle_credit();
             }
@@ -1451,11 +1537,11 @@ mod tests {
     #[test]
     fn received_data_is_bounded_by_the_window_and_owes_credit_only_when_read() {
         let (mut http, _) = state();
-        assert!(http.accept_data(&[1; 100_000], WINDOW));
-        assert!(http.accept_data(&[2; 31_072], WINDOW));
+        assert!(http.accept_data(vec![1; 100_000], WINDOW));
+        assert!(http.accept_data(vec![2; 31_072], WINDOW));
         // One byte above the advertised window is a protocol violation and
         // is not buffered.
-        assert!(!http.accept_data(&[3; 1], WINDOW));
+        assert!(!http.accept_data(vec![3; 1], WINDOW));
         assert_eq!(http.buffered(), WINDOW);
         assert_eq!(http.credit_owed(), 0, "receipt never releases credit");
         let ReadStep::Chunk(chunk) = http.next_read(false) else {
@@ -1479,7 +1565,7 @@ mod tests {
         let (mut http, _) = state();
         let (reader, mut parked) = oneshot::channel();
         http.park_reader(reader);
-        assert!(http.accept_data(b"abc", WINDOW));
+        assert!(http.accept_data(b"abc".to_vec(), WINDOW));
         assert_eq!(parked.try_recv(), Ok(HttpRead::Data(Vec::new())), "woken");
         http.accept_fin();
         assert!(!http.completed(), "the owner has not finished its side");
@@ -1496,7 +1582,7 @@ mod tests {
     #[test]
     fn reset_after_fin_is_published_with_its_order_and_discards_unread_bytes() {
         let (mut http, watchers) = state();
-        assert!(http.accept_data(&[9; 500], WINDOW));
+        assert!(http.accept_data(vec![9; 500], WINDOW));
         http.accept_fin();
         assert_eq!(http.accept_reset(reset_reason::CANCELLED), 500);
         assert_eq!(
@@ -1533,7 +1619,7 @@ mod tests {
             Ok(HttpRead::Reset(reset_reason::ADAPTER_FAILURE))
         );
         let (mut http, _) = state();
-        assert!(http.accept_data(&[1; 10], WINDOW));
+        assert!(http.accept_data(vec![1; 10], WINDOW));
         let (reader, mut reader_rx) = oneshot::channel();
         http.park_reader(reader);
         // Terminal discard: release returns the charge of unread bytes.
@@ -1579,7 +1665,7 @@ mod tests {
         encode_body(&[5; 40], &mut request);
         // Sequenced: HEAD plus the BODY header and 10 payload bytes.
         http.observe_sequenced(&request[..10 + 8 + 10]);
-        assert!(http.accept_data(&END_RECORD[..3], WINDOW));
+        assert!(http.accept_data(END_RECORD[..3].to_vec(), WINDOW));
         http.publish_freeze(true);
         assert!(watchers.freeze.is_paused());
         http.capture_freeze(30, Some(Terminal::Reset(reset_reason::CANCELLED)), 7);

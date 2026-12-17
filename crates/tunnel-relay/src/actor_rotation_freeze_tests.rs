@@ -2934,7 +2934,7 @@ async fn http_freeze_is_republished_only_on_its_own_sessions_transition() {
 
     let inbound = super::Command::InboundData {
         carrier: fixture.old_carrier.clone(),
-        bytes: Vec::new(),
+        bytes: bytes::Bytes::new(),
     };
     assert_eq!(
         inbound.http_maintenance_scope(),
@@ -3093,6 +3093,121 @@ async fn m6c151_refused_http_fin_is_retried_and_the_session_survives() {
     // The next deadline check therefore has nothing to fail closed on.
     fixture.actor.tick().await;
     assert!(fixture.session_alive());
+}
+
+#[tokio::test]
+async fn credit_update_needs_a_slot_and_a_valid_sequence_before_commit() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let budget = super::QueueBudget::with_control_reserve(
+        tunnel_protocol::HEADER_LEN,
+        tunnel_protocol::HEADER_LEN,
+    );
+    let mut state = StreamState::new(STREAM_ID, 1024).unwrap();
+    let before = state.snapshot();
+    let update = Frame::window_update(1, 1, STREAM_ID, 2048);
+    tx.try_send(DataOutbound::Close).unwrap();
+    assert!(!super::queue_sequence_update(
+        &tx,
+        &budget,
+        &mut state,
+        update.clone(),
+        true
+    ));
+    assert_eq!(state.snapshot(), before);
+    assert_eq!(budget.used(), 0);
+    assert!(matches!(rx.try_recv(), Ok(DataOutbound::Close)));
+    let wrong = Frame::window_update(1, 1, STREAM_ID + 1, 4096);
+    assert!(!super::queue_sequence_update(
+        &tx, &budget, &mut state, wrong, true
+    ));
+    assert_eq!(state.snapshot(), before);
+    assert_eq!(tx.capacity(), 1);
+    assert_eq!(budget.used(), 0);
+    assert!(super::queue_sequence_update(
+        &tx,
+        &budget,
+        &mut state,
+        update.clone(),
+        true
+    ));
+    assert_eq!(
+        state
+            .direction(Direction::ConnectorToRelay)
+            .receive_credit(),
+        2048
+    );
+    assert_eq!(budget.used(), tunnel_protocol::HEADER_LEN);
+    assert!(matches!(drain_data(&mut rx).as_slice(), [Observed::Frame(sent)] if *sent == update));
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn http_single_frame_commit_reserves_both_charges_and_rolls_back_refusals() {
+    use super::http_stream::{HttpQueueError, enqueue_http_chunk};
+
+    let mut fixture = FreezeFixture::new("http-single-commit", false);
+    let _watchers = attach_http(&mut fixture);
+    let epoch = fixture.key.epoch;
+    let generation = fixture.attempt.old_generation;
+    let stream = fixture
+        .actor
+        .sessions
+        .get_mut(&fixture.key.scope())
+        .unwrap()
+        .streams
+        .get_mut(&STREAM_ID)
+        .unwrap();
+    let payload = tunnel_protocol::MAX_PAYLOAD_LEN;
+    let total = 2 * payload + tunnel_protocol::HEADER_LEN;
+    let before = stream.sequence.snapshot();
+    let original = stream.budget_bytes;
+    let (tx, mut rx) = mpsc::channel(1);
+    let short = super::QueueBudget::with_control_reserve(total - 1, 0);
+    assert!(matches!(
+        enqueue_http_chunk(stream, epoch, generation, &tx, &short, vec![5; payload]),
+        Err(HttpQueueError::Refused("RESOURCE_EXHAUSTED"))
+    ));
+    assert_eq!(short.used(), 0);
+    assert_eq!(tx.capacity(), 1);
+    let budget = super::QueueBudget::with_control_reserve(total, 0);
+    tx.try_send(DataOutbound::Close).unwrap();
+    let body = vec![7; payload];
+    let ptr = body.as_ptr();
+    let Err(HttpQueueError::WriterFull(body)) =
+        enqueue_http_chunk(stream, epoch, generation, &tx, &budget, body)
+    else {
+        panic!("writer pressure must return the unsequenced payload")
+    };
+    assert_eq!(body.as_ptr(), ptr);
+    assert_eq!(budget.used(), 0);
+    assert_eq!(stream.budget_bytes, original);
+    assert_eq!(stream.sequence.snapshot(), before);
+    assert!(matches!(rx.try_recv(), Ok(DataOutbound::Close)));
+    assert!(enqueue_http_chunk(stream, epoch, generation, &tx, &budget, body).is_ok());
+    assert_eq!(budget.used(), total);
+    assert_eq!(stream.budget_bytes, original + payload);
+    let frames = drain_data(&mut rx);
+    let [Observed::Frame(frame)] = frames.as_slice() else {
+        panic!("expected one DATA frame")
+    };
+    assert_eq!(frame.sequence, 1);
+    assert_eq!(frame.payload, vec![7; payload]);
+    assert_eq!(budget.used(), payload);
+    assert_eq!(
+        stream
+            .sequence
+            .retained_replay(Direction::RelayToConnector, 1, 1)
+            .unwrap(),
+        vec![frame.clone()]
+    );
+    let committed = stream.sequence.snapshot();
+    drop(rx);
+    assert!(matches!(
+        enqueue_http_chunk(stream, epoch, generation, &tx, &budget, vec![1]),
+        Err(HttpQueueError::Refused("REVERSE_CHANNEL_UNAVAILABLE"))
+    ));
+    assert_eq!(budget.used(), payload);
+    assert_eq!(stream.sequence.snapshot(), committed);
 }
 
 /// M6-C190: an HTTP DATA chunk that a momentarily full writer queue refuses

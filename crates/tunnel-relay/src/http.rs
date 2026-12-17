@@ -5373,7 +5373,7 @@ async fn handle_data(
             inbound = socket.next() => {
                 match inbound {
                     Some(Ok(Message::Binary(bytes))) if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN => {
-                        let _ = handle.inbound_data(carrier.clone(), bytes.to_vec()).await;
+                        let _ = handle.inbound_data(carrier.clone(), bytes).await;
                     }
                     Some(Ok(Message::Ping(payload))) => { if !send_device_socket(&mut socket, Message::Pong(payload)).await { closure_cause = TaskClosureCause::WriteFailed; break; } }
                     // The answer to a keepalive Ping; it carries nothing.

@@ -79,6 +79,8 @@ const FAILURE_LABELS = Object.freeze({
   ABOVE_INTERVAL_P95: 'one-second p95 threshold exceeded',
   EXIT_NOT_READY: 'the relay or an exit was unavailable',
   HEALTH_SNAPSHOT_UNAVAILABLE: 'health snapshot was unavailable',
+  PROFILE_UNAVAILABLE: 'profiling data was incomplete or unavailable',
+  WORKER_FAILURE: 'a caller thread failed to complete the step',
   SESSION_CHANGED: 'an exit started a new session',
   SESSION_SNAPSHOT_UNAVAILABLE: 'session snapshot was unavailable',
   ROTATION_MISSING: 'a required tunnel rotation was missing',
@@ -340,6 +342,38 @@ function expectedExitKeys(target, selector) {
   return target === 'laptop' ? ['l'] : ['a', 'b']
 }
 
+const PROFILE_CATEGORIES = Object.freeze({
+  io:'Socket I/O', crypto:'Cryptography', memory:'Memory operations', http:'HTTP',
+  tunnel:'Tunnel', redis:'Redis', runtime:'Runtime', wait:'Waiting', other:'Other',
+})
+
+function safeProfile(input, ok) {
+  if (input?.schema !== 1 || input.status !== 'ok' || !ok) return null
+  const roles = {relay:'Relay', a:'Exit A'}
+  if (input.mode === 'cpu') {
+    const kind = input.platform === 'darwin' ? 'wall' : 'cpu'
+    const rows = Object.keys(PROFILE_CATEGORIES).map(key => [
+      PROFILE_CATEGORIES[key],
+      ...Object.keys(roles).map(role => count(input.targets?.[role]?.stacks?.[kind]?.categories?.[key])),
+    ])
+    return {kind, rows}
+  }
+  if (input.mode !== 'alloc-relay' && input.mode !== 'alloc-exit') return null
+  const role = input.mode === 'alloc-relay' ? 'relay' : 'a'
+  const data = input.targets?.[role]?.allocation
+  const perRequest = (label, calls, bytes) => {
+    const events = count(calls, Number.MAX_SAFE_INTEGER)
+    const volume = count(bytes, Number.MAX_SAFE_INTEGER)
+    return [label, events === null ? null : events / ok, volume === null ? null : volume / ok]
+  }
+  const rows = Object.entries(PROFILE_CATEGORIES).map(([key, label]) => {
+    const group = data?.categories?.[key]
+    return perRequest(label, group?.count, group?.bytes)
+  })
+  rows.unshift(perRequest('Total', data?.events, data?.bytes))
+  return {kind:'allocation', role:roles[role], rows}
+}
+
 function normalizeStep(input, target) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null
   const profile = enumValue(input.profile, PROFILE_LABELS)
@@ -372,11 +406,14 @@ function normalizeStep(input, target) {
     maxBodyGapMs: safePercentiles(input.maxBodyGapMs),
     generatorCpuMs: finiteNumber(input.generatorCpuMs),
     generatorPeakRssKiB: count(input.generatorPeakRssKiB),
+    diagnostic: target === 'local' ? safeProfile(input.diagnostics, ok) : null,
     originConnections: count(input.originConnections),
     rotations: safeExits(input.rotations),
     processes: Object.fromEntries(['relay','exitA','exitB','redis','originA','originB'].map(name => [name, {
       cpu: finiteNumber(input.processes?.[name]?.cpuPercent, 0, 100000),
       rss: count(input.processes?.[name]?.endRssKiB),
+      peakCpu: finiteNumber(input.processes?.[name]?.peakSampledCpuPercent, 0, 100000),
+      peakRss: count(input.processes?.[name]?.peakSampledRssKiB),
     }])),
     latencyMs: safePercentiles(input.latencyMs),
     ttfbMs: safePercentiles(input.ttfbMs),
@@ -429,6 +466,7 @@ function normalizeReport(report) {
     status: complete && target && selector && connection && input.schema === 1 ? status : 'fail',
     rate: count(input.plan?.[0]?.rate, 10_000),
     h2WindowKiB: connection === 'h2' ? count(input.h2WindowKiB, 8192) : null,
+    generatorWorkers: count(input.generatorWorkers, 8),
     warmup: count(input.warmup, 256),
     delay: count(input.delayMs, 2000),
     rtt: count(input.tunnelRttMs, 350),
@@ -649,6 +687,21 @@ function renderDiagnostics(steps, target) {
   ² For each successful request, the longest wait for another response chunk. Loop p99 measures scheduling delay in the generator.</p>`
 }
 
+function renderProfileSamples({diagnostic}) {
+  if (!diagnostic) return ''
+  const {kind, role, rows} = diagnostic
+  if (kind === 'allocation') {
+    return table(`${role} allocation traffic per verified request`, ['Category','Allocations','Allocated bytes'],
+      rows.map(([name, n, bytes]) => [name,formatNumber(n,1),formatNumber(bytes)])) +
+      '<p class="muted">Cumulative heap allocations during this run include connection setup and temporary buffers. Resident memory is measured separately.</p>'
+  }
+  const wall = kind === 'wall'
+  const title = wall ? 'Wall-clock stack samples' : 'User-space CPU samples'
+  return table(title, ['Category','Relay','Exit A'],rows.map(([name, r, e])=>[name,formatCount(r),formatCount(e)])) +
+    (wall ? '<p class="muted">macOS samples include waiting threads. The table counts frequently observed top frames. See process CPU for time on cores.</p>' :
+      '<p class="muted">Linux perf sampled user-space instructions. Kernel time and off-CPU waits are outside this sample.</p>')
+}
+
 function renderMetrics(steps, target) {
   if (target !== 'local') return ''
   const keys = [...new Set(steps.flatMap(s => s.metrics.map(m => m.key)))]
@@ -659,13 +712,16 @@ function renderMetrics(steps, target) {
   })])
   const procs = {relay:'Relay',exitA:'Exit A',exitB:'Exit B',redis:'Redis',originA:'Origin A',originB:'Origin B'}
   const processRows = Object.entries(procs).map(([key, label]) => [label, ...steps.map(s => {
-    const {cpu,rss} = s.processes[key]
-    return cpu === null || rss === null ? 'Unavailable' : `${formatNumber(cpu,1)}% · ${formatBytesPlain(rss * 1024)}`
+    const {cpu,rss,peakCpu,peakRss} = s.processes[key]
+    if (cpu === null || rss === null) return 'Unavailable'
+    const summary = `${formatNumber(cpu,1)}% · ${formatBytesPlain(rss * 1024)}`
+    if (peakCpu === null || peakRss === null) return summary
+    return `${summary} · Peak ${formatNumber(peakCpu,1)}% · ${formatBytesPlain(peakRss * 1024)}`
   })])
   const headings = steps.map(s => `${formatCount(s.concurrency)} workers`)
   const cpu = steps.some(s => s.processes.relay.cpu !== null)
     ? `${table('CPU and resident memory', ['Process', ...headings],processRows)}
-    <p class="muted">One full core is 100%. CPU includes warm-up and measurement setup. Memory is resident size at the end of each step.</p>` : ''
+    <p class="muted">One full core is 100%. Average CPU includes warm-up and setup. Memory is the resident size at the end of each step. Timed runs also show the highest CPU and resident memory observed at roughly one-second intervals. Short spikes can fall between samples.</p>` : ''
   return `<details><summary>Optional local diagnostics</summary>
   ${table('Relay counters and sampled gauges',['Metric', ...headings],rows)}
   <p class="muted">Gauge peaks come from start, end and one-second observations. Short events can fall between samples.</p>${cpu}</details>`
@@ -731,7 +787,7 @@ function renderProfile({profile,steps},target) {
   return `<section class="profile" id="${id}">
     <div class="heading"><h2>${escapeHtml(PROFILE_LABELS[profile])}</h2>
     <span>${formatBytesPlain(uploadBytes)} up · ${formatBytesPlain(downloadBytes)} down</span></div>
-    ${chart}${renderIntervals(steps)}${renderDiagnostics(steps,target)}${renderMetrics(steps,target)}
+    ${chart}${steps.map(renderProfileSamples).join('')}${renderIntervals(steps)}${renderDiagnostics(steps,target)}${renderMetrics(steps,target)}
     <a href="#report-content" class="top">Back to summary ↑</a></section>`
 }
 
@@ -809,12 +865,14 @@ function renderReport(report) {
   }
   const notes = []
   if(r.schema===null) notes.push('Unrecognized report schema.')
+  if (r.steps.some(step => step.diagnostic)) notes.push('Profiling adds overhead. Use a separate uninstrumented run to measure throughput.')
   if(!r.steps.length) notes.push('No valid benchmark steps were available.')
   if(r.required!==null && r.steps.length!==r.required) {
     notes.push(`Only ${formatCount(r.steps.length)} of ${formatCount(r.required)} planned steps returned results.`)
   }
   const context = [TARGET_LABELS[r.target] ?? 'Unspecified target', SELECTOR_LABELS[r.selector], CONNECTION_LABELS[r.connection]]
   if (r.rate) context.push(`Up to ${formatCount(r.rate)} starts/s`)
+  if (r.generatorWorkers > 1) context.push(`${formatCount(r.generatorWorkers)} caller threads sharing total concurrency`)
   if (r.h2WindowKiB !== null) {
     context.push(r.h2WindowKiB ? `Caller window · ${formatCount(r.h2WindowKiB)} KiB/stream` : 'Default Node receive windows')
   }

@@ -125,7 +125,7 @@ operations = ["http:invoke"]
                     self._relay_command(command, path)
 
     def call(self, name, selector, workload, *, status=200, extra=(), caller=None, target=TARGET):
-        relay = caller if caller is not None else self._fresh_token().decode("ascii")
+        relay = caller if caller is not None else demo.fresh_token(self.layout.root).decode("ascii")
         exit_header = (demo.EXIT_NODE_GROUP_HEADER, self.layout.group_id) if selector == "group" else (
             demo.EXIT_NODE_ID_HEADER, self.nodes[selector])
         service = self.layout.service_id if name == "plain" else self.routes[name]
@@ -201,7 +201,7 @@ operations = ["http:invoke"]
             "AGENT_UPLINK_SDK": str(HERE.parents[1] / "packages/sdk/client.js"),
             "AGENT_UPLINK_ORIGIN": f"https://127.0.0.1:{self.layout.consumer_port}",
             "AGENT_UPLINK_CA": str(self.layout.consumer_ca),
-            "AGENT_UPLINK_TOKEN": self._fresh_token().decode("ascii"),
+            "AGENT_UPLINK_TOKEN": demo.fresh_token(self.layout.root).decode("ascii"),
             "AGENT_UPLINK_WORKLOAD": token,
             "AGENT_UPLINK_GROUP": self.layout.group_id,
             "AGENT_UPLINK_SERVICE": self.routes[name],
@@ -250,7 +250,7 @@ def check(demo_run, key, first, second):
     print("PASS @agentuplink/sdk called the grouped HTTP proxy", flush=True)
 
     before = snapshot()
-    relay = demo_run._fresh_token().decode("ascii")
+    relay = demo.fresh_token(demo_run.layout.root).decode("ascii")
     demo_run.call("orders", "group", valid, caller=valid, status=401)
     demo_run.call("orders", "a", relay, caller=relay, status=400)
     demo_run.call("plain", "a", valid, status=403)

@@ -53,7 +53,7 @@ struct Shared {
 
 /// The pump's half.
 pub struct BodySender {
-    tx: mpsc::Sender<Bytes>,
+    tx: mpsc::Sender<(Bytes, QueueCharge)>,
     shared: Arc<Shared>,
 }
 
@@ -67,14 +67,18 @@ impl BodySender {
     /// # Errors
     /// [`BodyClosed`] when the body was dropped.
     pub async fn send(&self, data: Bytes) -> Result<(), BodyClosed> {
-        let len = data.len();
-        // Charged before the send so the reader never releases bytes that
-        // were not yet counted.
-        self.shared.stats.add(len);
-        self.tx.send(data).await.map_err(|_| {
-            self.shared.stats.sub(len);
-            BodyClosed
-        })
+        // Credit follows an accepted queue entry until it is read or
+        // discarded. A cancelled wait for capacity cannot leak a charge.
+        let permit = match self.tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.tx.reserve().await.map_err(|_| BodyClosed)?
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => return Err(BodyClosed),
+        };
+        let charge = QueueCharge::new(&self.shared.stats, data.len());
+        permit.send((data, charge));
+        Ok(())
     }
 
     /// End the body successfully after already queued chunks.
@@ -85,6 +89,27 @@ impl BodySender {
     /// Fail the body; the error is visible on the next poll.
     pub fn fail(self, code: HttpErrorCode) {
         let _ = self.shared.terminal.set(Terminal::Error(code));
+    }
+}
+
+struct QueueCharge {
+    stats: Arc<QueueStats>,
+    len: usize,
+}
+
+impl QueueCharge {
+    fn new(stats: &Arc<QueueStats>, len: usize) -> Self {
+        stats.add(len);
+        Self {
+            stats: Arc::clone(stats),
+            len,
+        }
+    }
+}
+
+impl Drop for QueueCharge {
+    fn drop(&mut self) {
+        self.stats.sub(self.len);
     }
 }
 
@@ -103,7 +128,7 @@ impl fmt::Debug for BodySender {
 /// Whether a body can still yield frames.  The queue exists only while it
 /// can.
 enum Reading {
-    Streaming(mpsc::Receiver<Bytes>),
+    Streaming(mpsc::Receiver<(Bytes, QueueCharge)>),
     /// The terminal frame (a clean end or the error) was returned.
     Done,
 }
@@ -181,8 +206,8 @@ impl ChannelBody {
         let (sender, body) = Self::channel(1, Some(length), None);
         if !data.is_empty() {
             // A fresh one-slot queue always has room.
-            sender.shared.stats.add(data.len());
-            let _ = sender.tx.try_send(data);
+            let charge = QueueCharge::new(&sender.shared.stats, data.len());
+            let _ = sender.tx.try_send((data, charge));
         }
         sender.finish();
         body
@@ -223,8 +248,7 @@ impl Body for ChannelBody {
         };
         match rx.poll_recv(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(data)) => {
-                this.shared.stats.sub(data.len());
+            Poll::Ready(Some((data, _charge))) => {
                 this.delivered = this.delivered.saturating_add(data.len() as u64);
                 Poll::Ready(Some(Ok(Frame::data(data))))
             }
@@ -270,6 +294,27 @@ impl Drop for ChannelBody {
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn cancelled_sends_and_discarded_chunks_release_queue_bytes() {
+        let (sender, body) = ChannelBody::channel(1, None, None);
+        let stats = body.stats();
+        sender.send(Bytes::from_static(b"abc")).await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::ZERO,
+                sender.send(Bytes::from_static(b"pending"))
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(stats.queued(), 3);
+        assert_eq!(stats.high_water(), 3);
+        drop(body);
+        assert_eq!(stats.queued(), 0);
+        assert!(sender.send(Bytes::from_static(b"closed")).await.is_err());
+        assert_eq!(stats.queued(), 0);
+    }
 
     #[tokio::test]
     async fn dropping_a_fully_delivered_declared_body_is_not_a_cancellation() {

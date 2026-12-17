@@ -58,6 +58,15 @@ impl core::fmt::Debug for CarrierEvent {
     }
 }
 
+/// Transfer a unique record allocation into a carrier's replay buffer.
+/// A small slice of a larger read buffer must not pin uncharged spare capacity.
+#[must_use]
+pub fn into_payload(data: Bytes) -> Vec<u8> {
+    let mut payload = Vec::from(data);
+    payload.shrink_to_fit();
+    payload
+}
+
 /// The sending half of a real carrier.
 pub trait CarrierWriter: Send + 'static {
     /// Send DATA in order, resolving once the carrier accepted the whole

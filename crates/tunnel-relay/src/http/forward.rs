@@ -320,7 +320,12 @@ impl CarrierWriter for ActorWriter {
         let reset_on_refusal = self.reset_on_refusal;
         async move {
             match handle
-                .write_http_stream(key.clone(), stream_id, operation_id.clone(), data.to_vec())
+                .write_http_stream(
+                    key.clone(),
+                    stream_id,
+                    operation_id.clone(),
+                    tunnel_http_bridge::carrier::into_payload(data),
+                )
                 .await
             {
                 Ok(()) => Ok(()),

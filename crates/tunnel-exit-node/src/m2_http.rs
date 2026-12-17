@@ -978,6 +978,21 @@ impl M2Actor {
         stream_id: u64,
         data: Vec<u8>,
     ) -> Result<Option<Vec<u8>>, ClientError> {
+        // A normal HTTP handoff fits one frame. Keep its original allocation
+        // whether admitted to replay, queued, or returned for a later retry.
+        if !data.is_empty() && data.len() <= MAX_PAYLOAD_LEN {
+            let mut output = PendingOutput {
+                stream_id,
+                kind: FrameKind::Data,
+                payload: data,
+                reset_reason: None,
+            };
+            return match self.emit_or_defer_with(&mut output, false).await {
+                Ok(()) => Ok(None),
+                Err(ClientError::QueueLimit) => Ok(Some(output.payload)),
+                Err(error) => Err(error),
+            };
+        }
         let mut offset = 0;
         while offset < data.len() {
             let end = data.len().min(offset.saturating_add(MAX_PAYLOAD_LEN));
@@ -2076,6 +2091,29 @@ mod tests {
         answered.send(true).expect("receiver held");
         retry.write_rx = receiver;
         drained_stream_frames(retry).await
+    }
+
+    #[tokio::test]
+    async fn one_frame_write_keeps_the_same_allocation_on_refusal_and_deferral() {
+        let mut full = saturated();
+        let body = vec![42; MAX_PAYLOAD_LEN];
+        let ptr = body.as_ptr();
+        let body = full
+            .actor
+            .emit_parked_chunks(1, body)
+            .await
+            .unwrap()
+            .expect("full queue");
+        assert_eq!(body.as_ptr(), ptr);
+        assert_eq!(body.len(), MAX_PAYLOAD_LEN);
+        let (mut actor, _key, _receiver, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_RESERVED_FRAMES);
+        actor.streams.insert(1, http_stream(Some(state().0)));
+        assert!(actor.emit_parked_chunks(1, body).await.unwrap().is_none());
+        assert_eq!(actor.pending_outputs.len(), 1);
+        assert_eq!(actor.pending_outputs[0].payload.as_ptr(), ptr);
+        assert_eq!(actor.pending_output_bytes, MAX_PAYLOAD_LEN);
+        assert_eq!(actor.pending_outputs[0].payload, vec![42; MAX_PAYLOAD_LEN]);
     }
 
     /// Task row M6-C277: a write longer than one frame whose later chunk is

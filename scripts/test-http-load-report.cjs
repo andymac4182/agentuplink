@@ -129,10 +129,42 @@ test('a partial run or invalid step cannot display a passing report', () => {
   const full = report({ connection:'h2', h2WindowKiB:5120, requestedSteps:1, steps:[good] })
   assert.match(render(full), /class="pass"/)
   assert.match(render(full), /5,120 KiB\/stream/)
+  assert.match(render({...full, generatorWorkers:4}), /4 caller threads sharing total concurrency/)
+  assert.doesNotMatch(render({...full, generatorWorkers:9}), /caller threads/)
   assert.match(render({...full, requestedSteps:2}), /class="fail"/)
   assert.match(render({...full, steps:[good, null]}), /class="fail"/)
   assert.match(render({...full, steps:[{...good, attempted:19}]}), /class="fail"/)
 })
+test('timed local runs show measured memory and CPU peaks separately from averages', () => {
+  const relay = {cpuPercent:87, endRssKiB:1024, peakSampledCpuPercent:213.5, peakSampledRssKiB:5120}
+  const html = render(report({steps:[step({processes:{relay}})]}))
+  assert.match(html, /Peak 213\.5% · 5(?:\.0+)? MiB/)
+  assert.match(html, /one-second intervals/)
+  assert.doesNotMatch(render(report({steps:[step()]})), /Peak 213/)
+})
+test('profiles distinguish cumulative allocations, CPU time and wall samples with fixed labels', () => {
+  const injected = '<script>UNTRUSTED_SYMBOL</script>'
+  const renderOne = diagnostics => render(report({steps:[step({diagnostics})]}))
+  const allocation = {events:1800, bytes:18432, bytesPerOk:98765,
+    categories:{runtime:{count:90,bytes:900},[injected]:{count:1,bytes:1}}}
+  const meta = {schema:1,status:'ok',platform:'darwin'}
+  const receipt = renderOne({...meta,mode:'alloc-exit',targets:{a:{allocation}}})
+  assert.match(receipt, /Exit A allocation traffic per verified request/)
+  assert.match(receipt, /1,024/)
+  assert.doesNotMatch(receipt, /98,765|UNTRUSTED_SYMBOL/)
+  const stacks = {cpu:{categories:{crypto:1212}},wall:{categories:{wait:3456}}}
+  const cpu = {...meta,mode:'cpu',targets:{relay:{stacks},a:{stacks}}}
+  const mac = renderOne(cpu)
+  assert.match(mac, /Wall-clock stack samples/)
+  assert.match(mac, /3,456/)
+  assert.doesNotMatch(mac, /1,212/)
+  const linux = renderOne({...cpu, platform:'linux'})
+  assert.match(linux, /User-space CPU samples/)
+  assert.match(linux, /1,212/)
+  assert.doesNotMatch(linux, /3,456/)
+  assert.doesNotMatch(renderOne({...cpu, status:'partial'}), /Wall-clock stack samples/)
+})
+
 test('shows an isolated spike after five minutes and exposes the rotation evidence', () => {
   const intervals = Array.from({ length: 335 }, (_, second) => ({
     second, ok: 10, failed: 0, p95Ms: second === 300 ? 488.19 : 4.1,

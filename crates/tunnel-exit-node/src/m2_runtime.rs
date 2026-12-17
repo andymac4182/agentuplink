@@ -1091,6 +1091,16 @@ struct PendingOutput {
     reset_reason: Option<u16>,
 }
 
+impl PendingOutput {
+    /// Transfer the payload only after a bounded pending slot was admitted.
+    fn take_for_queue(&mut self) -> Self {
+        Self {
+            payload: std::mem::take(&mut self.payload),
+            ..*self
+        }
+    }
+}
+
 /// The first response pair prepared for a deferred OPEN.  The IDs and grant
 /// deadline are retained so a retry cannot refresh an authorization window or
 /// nonce while waiting for bounded writer capacity.
@@ -7149,7 +7159,8 @@ impl M2Actor {
         {
             return Ok(());
         }
-        let acknowledge_frame = should_ack_incoming_frame(frame.kind);
+        let frame_kind = frame.kind;
+        let acknowledge_frame = should_ack_incoming_frame(frame_kind);
         let payload_bytes = frame.payload.len();
         if payload_bytes > 0 {
             self.ensure_bulk_retained_capacity(payload_bytes)?;
@@ -7159,17 +7170,13 @@ impl M2Actor {
         };
         let disposition = stream
             .sequence
-            .receive_frame(Direction::RelayToConnector, &frame)
+            .receive_owned_frame(Direction::RelayToConnector, frame)
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
         let received_cursor = stream
             .sequence
             .direction(Direction::RelayToConnector)
             .recv_contiguous();
-        let ready = if disposition != tunnel_protocol::ReceiveDisposition::Duplicate {
-            stream.sequence.ready_frames(Direction::RelayToConnector)
-        } else {
-            Vec::new()
-        };
+        let drain_ready = disposition != tunnel_protocol::ReceiveDisposition::Duplicate;
         let confirmed = stream.auth.confirmed();
         // An invalidated authorization can never be confirmed, so nothing
         // will ever drain this stream's buffered input: `dispatch_payload`
@@ -7199,13 +7206,10 @@ impl M2Actor {
         let mut awaited_close_fin = false;
         let mut awaited_close_record = false;
         if !confirmed {
-            for ready_frame in &ready {
-                let sequence = ready_frame.sequence;
-                let payload = ready_frame.payload.clone();
-                stream
-                    .sequence
-                    .mark_delivered(Direction::RelayToConnector, sequence)
-                    .map_err(|error| ClientError::Protocol(error.to_string()))?;
+            while drain_ready
+                && let Some(ready_frame) =
+                    stream.sequence.take_next_ready(Direction::RelayToConnector)
+            {
                 if ready_frame.kind == FrameKind::Reset {
                     peer_reset_reason = ready_frame.reset_reason().ok().flatten();
                 }
@@ -7221,6 +7225,7 @@ impl M2Actor {
                         awaited_close_record |= stream.peer_close_awaited;
                     }
                     FrameKind::Data => {
+                        let payload = ready_frame.payload;
                         if stream.pending_bytes.saturating_add(payload.len())
                             > self.config.limits.max_queue_bytes
                         {
@@ -7244,21 +7249,16 @@ impl M2Actor {
                 }
             }
         } else {
-            // Copy the bounded ready set before releasing the stream borrow;
-            // dispatch can enqueue frames and therefore mutably borrow the
-            // actor again.
-            let ready = ready
-                .into_iter()
-                .map(|ready_frame| (ready_frame.sequence, ready_frame.kind, ready_frame.payload))
-                .collect::<Vec<_>>();
-            let _ = stream;
-            for (sequence, kind, payload) in ready {
-                if let Some(stream) = self.streams.get_mut(&stream_id) {
-                    stream
-                        .sequence
-                        .mark_delivered(Direction::RelayToConnector, sequence)
-                        .map_err(|error| ClientError::Protocol(error.to_string()))?;
-                }
+            // Hand off each ordered payload before dispatch. Dispatch can borrow
+            // the actor again, so release the stream borrow between frames.
+            while drain_ready
+                && let Some(ready_frame) = self
+                    .streams
+                    .get_mut(&stream_id)
+                    .and_then(|stream| stream.sequence.take_next_ready(Direction::RelayToConnector))
+            {
+                let kind = ready_frame.kind;
+                let payload = ready_frame.payload;
                 if kind == FrameKind::Data && !http_stream {
                     released_receive_bytes = released_receive_bytes
                         .checked_add(payload.len())
@@ -7323,7 +7323,7 @@ impl M2Actor {
             }
             self.handle_peer_reset(stream_id).await?;
         }
-        if http_stream && matches!(frame.kind, FrameKind::Ack | FrameKind::WindowUpdate) {
+        if http_stream && matches!(frame_kind, FrameKind::Ack | FrameKind::WindowUpdate) {
             self.retry_http_parked(stream_id).await?;
         }
         if acknowledge_frame {
@@ -7338,7 +7338,7 @@ impl M2Actor {
             // M6-C159, M6-C149).  Feedback never overtakes this stream's own
             // retained output on the carrier, so while that FIFO holds frames
             // the ACK still waits for it.
-            if matches!(frame.kind, FrameKind::Fin | FrameKind::Reset)
+            if matches!(frame_kind, FrameKind::Fin | FrameKind::Reset)
                 && !has_pending_output_for_stream(&self.pending_outputs, stream_id)
             {
                 self.flush_pending_carrier_controls_matching(&key, Some(stream_id))?;
@@ -8051,8 +8051,8 @@ impl M2Actor {
     /// HTTP handler turns into a parked write or a held terminal (task row
     /// M6-C277).  Every other FIN and RESET goes through
     /// [`Self::emit_terminal`].
-    async fn emit_or_defer(&mut self, output: PendingOutput) -> Result<(), ClientError> {
-        self.emit_or_defer_with(output, false).await
+    async fn emit_or_defer(&mut self, mut output: PendingOutput) -> Result<(), ClientError> {
+        self.emit_or_defer_with(&mut output, false).await
     }
 
     /// Sequence a stream's FIN or RESET now or retain it, in order behind
@@ -8066,14 +8066,14 @@ impl M2Actor {
     /// other stream with it.  Dropping it instead would leave the owner
     /// waiting for a terminal that never comes.  It takes the stream's
     /// reserved terminal slot (see [`Self::defer_pending_output_with`]).
-    async fn emit_terminal(&mut self, output: PendingOutput) -> Result<(), ClientError> {
+    async fn emit_terminal(&mut self, mut output: PendingOutput) -> Result<(), ClientError> {
         debug_assert!(matches!(output.kind, FrameKind::Fin | FrameKind::Reset));
-        self.emit_or_defer_with(output, true).await
+        self.emit_or_defer_with(&mut output, true).await
     }
 
     async fn emit_or_defer_with(
         &mut self,
-        output: PendingOutput,
+        output: &mut PendingOutput,
         reserved_terminal: bool,
     ) -> Result<(), ClientError> {
         if self
@@ -8118,7 +8118,7 @@ impl M2Actor {
         if self.admission.writes_frozen() {
             return self.defer_pending_output_with(output, reserved_terminal);
         }
-        match self.emit_output_now(&output) {
+        match self.emit_output_now(output) {
             Ok(()) => Ok(()),
             Err(ClientError::QueueLimit) => {
                 self.defer_pending_output_with(output, reserved_terminal)
@@ -8147,7 +8147,7 @@ impl M2Actor {
     /// its stream has retained, and leaves through the ordinary flush.
     fn defer_pending_output_with(
         &mut self,
-        output: PendingOutput,
+        output: &mut PendingOutput,
         reserved_terminal: bool,
     ) -> Result<(), ClientError> {
         if reserved_terminal
@@ -8159,7 +8159,7 @@ impl M2Actor {
                 .iter()
                 .any(|queued| queued.stream_id == output.stream_id && queued.kind == output.kind)
             {
-                self.pending_outputs.push_back(output);
+                self.pending_outputs.push_back(output.take_for_queue());
                 self.publish_status();
             }
             return Ok(());
@@ -8186,12 +8186,12 @@ impl M2Actor {
             return Err(error);
         }
         self.pending_output_bytes = self.pending_output_bytes.saturating_add(bytes);
-        self.pending_outputs.push_back(output);
+        self.pending_outputs.push_back(output.take_for_queue());
         self.publish_status();
         Ok(())
     }
 
-    fn emit_output_now(&mut self, output: &PendingOutput) -> Result<(), ClientError> {
+    fn emit_output_now(&mut self, output: &mut PendingOutput) -> Result<(), ClientError> {
         let critical = matches!(
             output.kind,
             FrameKind::Ack | FrameKind::WindowUpdate | FrameKind::Fin | FrameKind::Reset
@@ -8201,7 +8201,7 @@ impl M2Actor {
             let key = self.active.key.clone();
             (key.generation, key)
         };
-        let frame = {
+        let (sequence, ack) = {
             let Some(stream) = self.streams.get(&output.stream_id) else {
                 return Ok(());
             };
@@ -8231,50 +8231,71 @@ impl M2Actor {
                 .sequence
                 .direction(Direction::RelayToConnector)
                 .recv_contiguous();
-            match output.kind {
-                FrameKind::Data => Frame::data(
-                    self.session.epoch,
-                    generation,
-                    output.stream_id,
-                    sequence,
-                    ack,
-                    output.payload.clone(),
-                ),
-                FrameKind::Fin => Frame::fin(
-                    self.session.epoch,
-                    generation,
-                    output.stream_id,
-                    sequence,
-                    ack,
-                ),
-                FrameKind::Reset => Frame::reset(
-                    self.session.epoch,
-                    generation,
-                    output.stream_id,
-                    sequence,
-                    ack,
-                    output.reset_reason.unwrap_or(M2_RESET_PROTOCOL),
-                ),
-                FrameKind::Ack => Frame::ack(self.session.epoch, generation, output.stream_id, ack),
-                FrameKind::WindowUpdate => {
-                    Frame::window_update(self.session.epoch, generation, output.stream_id, 0)
-                }
+            (sequence, ack)
+        };
+        // All state and retained-capacity checks that can refuse the output
+        // without a carrier reservation have passed.  Transfer DATA into the
+        // frame so replay owns the original allocation; encode and admission
+        // errors below put it back before returning to the caller, which may
+        // retain the output for a later retry.
+        let mut frame = match output.kind {
+            FrameKind::Data => Frame::data(
+                self.session.epoch,
+                generation,
+                output.stream_id,
+                sequence,
+                ack,
+                std::mem::take(&mut output.payload),
+            ),
+            FrameKind::Fin => Frame::fin(
+                self.session.epoch,
+                generation,
+                output.stream_id,
+                sequence,
+                ack,
+            ),
+            FrameKind::Reset => Frame::reset(
+                self.session.epoch,
+                generation,
+                output.stream_id,
+                sequence,
+                ack,
+                output.reset_reason.unwrap_or(M2_RESET_PROTOCOL),
+            ),
+            FrameKind::Ack => Frame::ack(self.session.epoch, generation, output.stream_id, ack),
+            FrameKind::WindowUpdate => {
+                Frame::window_update(self.session.epoch, generation, output.stream_id, 0)
             }
         };
-        let encoded = frame
-            .encode()
-            .map_err(|error| ClientError::Protocol(error.to_string()))?;
-        self.ensure_retained_capacity_with_reserve(encoded.len(), !critical)?;
-        let (permit, budget) = self.reserve_carrier_frame(&key, encoded.len(), !critical)?;
+        let admitted = (|| {
+            let encoded = frame
+                .encode()
+                .map_err(|error| ClientError::Protocol(error.to_string()))?;
+            self.ensure_retained_capacity_with_reserve(encoded.len(), !critical)?;
+            let (permit, budget) = self.reserve_carrier_frame(&key, encoded.len(), !critical)?;
+            Ok((encoded, permit, budget))
+        })();
+        let (encoded, permit, budget) = match admitted {
+            Ok(parts) => parts,
+            Err(error) => {
+                if output.kind == FrameKind::Data {
+                    output.payload = std::mem::take(&mut frame.payload);
+                }
+                return Err(error);
+            }
+        };
         {
             let Some(stream) = self.streams.get_mut(&output.stream_id) else {
+                if output.kind == FrameKind::Data {
+                    output.payload = std::mem::take(&mut frame.payload);
+                }
                 budget.release(encoded.len());
                 drop(permit);
                 return Ok(());
             };
             if let Err(error) = stream
                 .sequence
-                .send_frame(Direction::ConnectorToRelay, &frame)
+                .send_owned_frame(Direction::ConnectorToRelay, frame)
             {
                 budget.release(encoded.len());
                 drop(permit);
@@ -10026,7 +10047,8 @@ impl M2Actor {
             };
             let output_bytes = output.payload.len();
             self.pending_output_bytes = self.pending_output_bytes.saturating_sub(output_bytes);
-            match self.emit_output_now(&output) {
+            let mut output = output;
+            match self.emit_output_now(&mut output) {
                 Ok(()) => {}
                 Err(ClientError::QueueLimit) => {
                     self.pending_output_bytes =

@@ -50,6 +50,10 @@ The driver stops the processes it started and removes the temporary bundle.
 No running relay, production data, CloudFront deployment or AWS access is
 required for `local`.
 
+To run the same workload on a disposable Graviton host, follow the
+[isolated EC2 runbook](http-load-ec2.md). The `aws` command below uses
+the low-rate shared demo and does not provision a test host.
+
 ## Check 1,000 successful requests per second per exit
 
 On the prepared Mac run `agentuplink-load capacity`. On a dedicated test
@@ -198,6 +202,97 @@ connection first used during warm-up can serve many measured calls
 without adding to this count. Use `--origin-close` to disable reuse at
 the synthetic service and measure the cost of a new TCP socket per call.
 
+## Locate CPU and allocation costs
+
+Start with an ordinary timed run. Open the local diagnostics under the
+payload in the HTML report. CPU time is measured for the generator,
+relay, exits, Redis and origins. One full core reads 100%. Resident memory
+is a snapshot at the end of each step.
+
+To find out whether the caller is limiting throughput, repeat an identical
+local HTTP/2 workload with more caller threads.
+
+```bash
+for workers in 1 3; do
+  agentuplink-load local --connection h2 --steps 12 --seconds 30 \
+    --profiles small,upload,download --generator-workers "$workers"
+done
+```
+
+Both runs allow **12 requests in flight total**. Each caller thread uses
+its own HTTP/2 session. They share the start time, deadline, rate cap,
+warm-up count and receipt IDs. The parallel report merges latency
+histograms using Node’s native counters and shows the highest event loop
+p99 across threads. The one-second summaries retain two significant digits. The option accepts 1–8 threads up to the smallest
+concurrency step. Multiple threads require a timed local HTTP/2 run or the
+`capacity` preset. Changing this count leaves the exit WebSocket count
+unchanged.
+
+Use the following separate runs to investigate one component. On a
+checkout, replace `agentuplink-load` with `python3 -I -B scripts/http-load.py`.
+
+```bash
+agentuplink-load profile --mode cpu --payload download
+agentuplink-load profile --mode alloc-relay --payload download
+agentuplink-load profile --mode alloc-exit --payload upload
+```
+
+Each invocation starts a private loopback stack and pins requests to
+exit A. Only newly launched child processes are eligible. Choose
+`small`, `medium`, `upload` or `download`. The commands have no endpoint
+or PID option. They cannot profile the AWS guest site or an existing
+installation. Run them on a dedicated test machine.
+
+* On macOS, `sample` collects five seconds of wall-clock stacks from the
+  relay and exit A. Its frequently observed top frames include waits.
+  Use the process CPU counters to distinguish waiting from work.
+* On Linux, `perf` samples user-space CPU for those processes. The host
+  must permit process-scoped profiling. The tool leaves kernel settings
+  alone. A missing tool or incomplete capture fails the diagnostic.
+* On macOS, the two allocation modes enable non-compacting malloc stack
+  logging for one child at a time. They count new heap allocations and
+  bytes between two snapshots around 16 verified calls, four in flight,
+  with no warm-up. Connection setup and incidental runtime work count
+  toward these totals. The totals include memory freed during the run.
+  The second snapshot must start with the same ordered allocation events.
+  Symbol names can resolve later, so only new events are classified.
+
+The reports contain numeric totals grouped by subsystem. Treat attribution
+as approximate because optimized builds inline functions. Profiling adds
+overhead. Use uninstrumented runs for the per-exit throughput decision.
+
+## Does another WebSocket help?
+
+Measure transport capacity independently of the HTTP service. Run this on
+one machine with other heavy work stopped. Repeat each command several
+times and compare medians for each direction.
+
+```bash
+cargo build --locked --release -p tunnel-test-harness --example ws_capacity
+target/release/examples/ws_capacity --fingerprint
+target/release/examples/ws_capacity
+```
+
+Each case transfers 512 MiB through one, two or four loopback data sockets.
+The aggregate cap stays at four 64 KiB frames. Every socket uses direct
+ML-DSA-65 mTLS with hybrid TLS 1.3. The HTTP response travels from the
+WebSocket client to the relay, so downloads use masked frames. Timing
+starts after the handshakes. Each receiver decodes and checks every frame.
+`--fingerprint` adds a SHA-256 pass like the duplicate check.
+
+If adding a second socket improves throughput here, compare the result
+with the pinned and group HTTP tests. This experiment omits the relay
+actor, catalog, application service, sequence credit, replay and rotation.
+It cannot establish HTTP requests/s. Multiple generator threads also do
+not add exit sockets.
+
+An exit still maintains one control and one data WebSocket. During rotation
+it can briefly open a replacement data socket. Any future multi-socket
+protocol needs explicit negotiation, authentication of every socket, one
+ordered path per stream, shared memory limits and per-stream fences that
+survive a path failure. A transport acknowledgement alone cannot justify
+retrying an operation with an unknown result.
+
 ## Test a rotation and set a regression threshold
 
 ```bash
@@ -283,7 +378,9 @@ SHA-256 digests also identify the executables. Each local origin keeps a
 bounded request ledger and reports its independent counts. Local metrics
 are sampled before, during and after each step. Gauge peaks can miss brief
 spikes. CPU for the local child processes includes generator startup and warm-up.
-Their RSS is measured at the end of the step. The live demo returns synthetic
+Their RSS is measured at the end of the step. Timed loopback tests also
+sample CPU and resident memory about once a second. The reported peaks
+can miss shorter spikes. The live demo returns synthetic
 receipts without a persistent ledger. Reports contain aggregate measurements
 and fixed error classes. They omit tokens, request bodies and deployment IDs.
 The `unknownPosts` count includes measured POST failures without an explicit
@@ -300,10 +397,12 @@ ones. The HTML opens offline and has no external dependencies.
 
 Open [HTTP load test](https://github.com/andymac4182/agentuplink/actions/workflows/http-load.yml)
 and choose **Run workflow**. Select `throughput`, `rotation`, `latency`,
-`capacity` or `all`. The capacity suite runs both pinned checks and the
+`capacity`, `sockets` or `all`. The capacity suite runs both pinned checks and the
 group rotation test. A runner that misses the target fails the job and keeps
 its reports. Compare the CPU allocation before extrapolating to another host.
-This builds release binaries on an isolated GitHub runner. Only JSON and HTML
-reports are uploaded. Normal [demo CI](../.github/workflows/demo.yml) also
+The optional generator count applies to the capacity suite. The `sockets`
+suite runs three pairs of the transport experiment and saves `transport.txt`.
+This builds release binaries on an isolated GitHub runner. The artifact
+contains the selected reports only. Normal [demo CI](../.github/workflows/demo.yml) also
 runs shorter checks against both HTTP versions and a pinned exit.
 [The older soak harness](../scripts/m6-soak.py) tests echo and MCP separately.

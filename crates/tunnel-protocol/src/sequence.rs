@@ -11,7 +11,7 @@
 //! application effect automatically.
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use sha2::{Digest, Sha256};
 
@@ -490,7 +490,7 @@ impl DirectionState {
         Ok(())
     }
 
-    fn emit(&mut self, frame: &Frame) -> Result<(), SequenceError> {
+    fn emit(&mut self, frame: Cow<'_, Frame>) -> Result<(), SequenceError> {
         match frame.kind {
             FrameKind::Ack | FrameKind::WindowUpdate => {
                 debug_assert_eq!(frame.sequence, 0);
@@ -525,13 +525,12 @@ impl DirectionState {
                         attempted,
                     });
                 }
-                self.ensure_replay_capacity(frame)?;
+                self.ensure_replay_capacity(&frame)?;
 
                 if frame.kind == FrameKind::Data {
                     self.sent_bytes = attempted;
                 }
                 self.last_emitted = frame.sequence;
-                self.retain_replay(frame);
                 match frame.kind {
                     FrameKind::Fin => {
                         self.send_terminal = Some(Terminal::Fin);
@@ -544,6 +543,8 @@ impl DirectionState {
                     }
                     FrameKind::Data | FrameKind::Ack | FrameKind::WindowUpdate => {}
                 }
+                self.replay_bytes += frame.payload.len();
+                self.replay.insert(frame.sequence, frame.into_owned());
                 Ok(())
             }
         }
@@ -590,35 +591,25 @@ impl DirectionState {
         Ok(())
     }
 
-    fn retain_replay(&mut self, frame: &Frame) {
-        self.replay_bytes += frame.payload.len();
-        self.replay.insert(frame.sequence, frame.clone());
-    }
-
     fn prune_replay(&mut self) {
-        let acknowledged = self.peer_acked;
-        let keys: Vec<u64> = self
-            .replay
-            .range(..=acknowledged)
-            .map(|(&key, _)| key)
-            .collect();
-        for key in keys {
-            if let Some(frame) = self.replay.remove(&key) {
-                self.replay_bytes -= frame.payload.len();
+        while let Some(entry) = self.replay.first_entry() {
+            if *entry.key() > self.peer_acked {
+                break;
             }
+            self.replay_bytes -= entry.remove().payload.len();
         }
     }
 
     fn receive(
         &mut self,
-        frame: &Frame,
+        frame: Cow<'_, Frame>,
         omitted: Option<FrameFingerprint>,
     ) -> Result<(ReceiveDisposition, usize), SequenceError> {
         if matches!(frame.kind, FrameKind::Ack | FrameKind::WindowUpdate) {
             return Ok((ReceiveDisposition::Accepted, 0));
         }
-        let fingerprint = omitted.unwrap_or_else(|| FrameFingerprint::of(frame));
-        let disposition = self.preflight_receive(frame, &fingerprint, omitted.is_some())?;
+        let fingerprint = omitted.unwrap_or_else(|| FrameFingerprint::of(&frame));
+        let disposition = self.preflight_receive(&frame, &fingerprint, omitted.is_some())?;
         if disposition == ReceiveDisposition::Duplicate {
             return Ok((disposition, 0));
         }
@@ -639,11 +630,11 @@ impl DirectionState {
                     ..*frame
                 }
             } else {
-                frame.clone()
+                frame.into_owned()
             };
             self.reorder_bytes += retained.payload.len();
             self.reorder.insert(
-                frame.sequence,
+                retained.sequence,
                 ReorderedFrame {
                     frame: retained,
                     fingerprint,
@@ -760,7 +751,7 @@ impl DirectionState {
 
     fn accept_contiguous(
         &mut self,
-        frame: &Frame,
+        frame: Cow<'_, Frame>,
         fingerprint: FrameFingerprint,
     ) -> Result<(), SequenceError> {
         self.validate_receive_terminal(frame.kind)?;
@@ -778,10 +769,6 @@ impl DirectionState {
         }
         self.recv_contiguous = frame.sequence;
         self.retain_fingerprint(frame.sequence, fingerprint);
-        if !self.discarding_data || frame.kind != FrameKind::Data {
-            self.ready_bytes += frame.payload.len();
-            self.ready.insert(frame.sequence, frame.clone());
-        }
         match frame.kind {
             FrameKind::Fin => {
                 self.receive_terminal = Some(Terminal::Fin);
@@ -792,6 +779,10 @@ impl DirectionState {
                 self.receive_terminal_sequence = Some(frame.sequence);
             }
             FrameKind::Data | FrameKind::Ack | FrameKind::WindowUpdate => {}
+        }
+        if !self.discarding_data || frame.kind != FrameKind::Data {
+            self.ready_bytes += frame.payload.len();
+            self.ready.insert(frame.sequence, frame.into_owned());
         }
         Ok(())
     }
@@ -808,7 +799,7 @@ impl DirectionState {
                 return Ok(());
             };
             self.reorder_bytes -= pending.frame.payload.len();
-            self.accept_contiguous(&pending.frame, pending.fingerprint)?;
+            self.accept_contiguous(Cow::Owned(pending.frame), pending.fingerprint)?;
         }
     }
 
@@ -892,11 +883,11 @@ impl DirectionState {
         if through <= self.delivered_contiguous {
             return Ok(());
         }
-        let keys: Vec<u64> = self.ready.range(..=through).map(|(&key, _)| key).collect();
-        for key in keys {
-            if let Some(frame) = self.ready.remove(&key) {
-                self.ready_bytes -= frame.payload.len();
+        while let Some(entry) = self.ready.first_entry() {
+            if *entry.key() > through {
+                break;
             }
+            self.ready_bytes -= entry.remove().payload.len();
         }
         self.delivered_contiguous = through;
         Ok(())
@@ -1191,16 +1182,26 @@ impl StreamState {
 
     /// Validate and account for a locally emitted frame.
     pub fn send_frame(&mut self, direction: Direction, frame: &Frame) -> Result<(), SequenceError> {
-        self.send_frame_inner(direction, frame)
+        self.send_frame_inner(direction, Cow::Borrowed(frame))
+    }
+
+    /// Transfer a frame into replay storage without cloning its payload.
+    /// This has the same validation and accounting as [`Self::send_frame`].
+    pub fn send_owned_frame(
+        &mut self,
+        direction: Direction,
+        frame: Frame,
+    ) -> Result<(), SequenceError> {
+        self.send_frame_inner(direction, Cow::Owned(frame))
     }
 
     fn send_frame_inner(
         &mut self,
         direction: Direction,
-        frame: &Frame,
+        frame: Cow<'_, Frame>,
     ) -> Result<(), SequenceError> {
         frame.validate()?;
-        self.check_stream(frame)?;
+        self.check_stream(&frame)?;
         let opposite = direction.opposite().index();
         if frame.ack > self.directions[opposite].recv_contiguous {
             return Err(SequenceError::AcknowledgementBeyondReceived {
@@ -1225,7 +1226,18 @@ impl StreamState {
         direction: Direction,
         frame: &Frame,
     ) -> Result<ReceiveDisposition, SequenceError> {
-        self.receive_frame_inner(direction, frame, None)
+        self.receive_frame_inner(direction, Cow::Borrowed(frame), None)
+            .map(|(disposition, _)| disposition)
+    }
+
+    /// Receive a frame by value, transferring its payload to the bounded
+    /// reorder or ready set after the normal sequence and credit checks.
+    pub fn receive_owned_frame(
+        &mut self,
+        direction: Direction,
+        frame: Frame,
+    ) -> Result<ReceiveDisposition, SequenceError> {
+        self.receive_frame_inner(direction, Cow::Owned(frame), None)
             .map(|(disposition, _)| disposition)
     }
 
@@ -1238,17 +1250,27 @@ impl StreamState {
         direction: Direction,
         held: &HeldFrame,
     ) -> Result<(ReceiveDisposition, usize), SequenceError> {
-        self.receive_frame_inner(direction, &held.frame, held.omitted)
+        self.receive_frame_inner(direction, Cow::Borrowed(&held.frame), held.omitted)
+    }
+
+    /// Consume a one-shot hold, including the original fingerprint and
+    /// wire length when the receiver could not retain the payload.
+    pub fn receive_owned_held_frame(
+        &mut self,
+        direction: Direction,
+        held: HeldFrame,
+    ) -> Result<(ReceiveDisposition, usize), SequenceError> {
+        self.receive_frame_inner(direction, Cow::Owned(held.frame), held.omitted)
     }
 
     fn receive_frame_inner(
         &mut self,
         direction: Direction,
-        frame: &Frame,
+        frame: Cow<'_, Frame>,
         omitted: Option<FrameFingerprint>,
     ) -> Result<(ReceiveDisposition, usize), SequenceError> {
         frame.validate()?;
-        self.check_stream(frame)?;
+        self.check_stream(&frame)?;
         let opposite = direction.opposite().index();
         if frame.ack > self.directions[opposite].last_emitted {
             return Err(SequenceError::AcknowledgementBeyondSent {
@@ -1256,10 +1278,12 @@ impl StreamState {
                 last_emitted: self.directions[opposite].last_emitted,
             });
         }
+        let ack = frame.ack;
+        let window = (frame.kind == FrameKind::WindowUpdate).then_some(frame.window);
         let disposition = self.directions[direction.index()].receive(frame, omitted)?;
-        self.directions[opposite].apply_ack(frame.ack)?;
-        if frame.kind == FrameKind::WindowUpdate {
-            self.directions[opposite].apply_send_credit(frame.window)?;
+        self.directions[opposite].apply_ack(ack)?;
+        if let Some(window) = window {
+            self.directions[opposite].apply_send_credit(window)?;
         }
         Ok(disposition)
     }
@@ -1308,6 +1332,19 @@ impl StreamState {
     /// Borrow ready records in sequence order without cloning payloads.
     pub fn ready_iter(&self, direction: Direction) -> impl Iterator<Item = &Frame> {
         self.directions[direction.index()].ready_iter()
+    }
+
+    /// Hand one ordered frame to an adapter that has accepted responsibility
+    /// for it. Advances the delivery cursor exactly as `mark_delivered` would.
+    /// The adapter is still responsible for releasing receive credit only
+    /// when space is available. This does not acknowledge application effects.
+    #[must_use]
+    pub fn take_next_ready(&mut self, direction: Direction) -> Option<Frame> {
+        let state = &mut self.directions[direction.index()];
+        let (sequence, frame) = state.ready.pop_first()?;
+        state.ready_bytes -= frame.payload.len();
+        state.delivered_contiguous = sequence;
+        Some(frame)
     }
 
     /// Return retained unacknowledged frames in an inclusive range.
@@ -2019,6 +2056,83 @@ mod tests {
 
     fn data(sequence: u64, byte: u8) -> Frame {
         Frame::data(EPOCH, GENERATION, 7, sequence, 0, vec![byte])
+    }
+
+    #[test]
+    fn ownership_transfer_matches_borrowed_sequence_replay_and_delivery() {
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let mut borrowed = StreamState::new(7, 2).unwrap();
+            let mut owned = borrowed.clone();
+            for seq in [1, 2] {
+                let f = data(seq, seq as u8);
+                let allocation = f.payload.as_ptr();
+                borrowed.send_frame(direction, &f).unwrap();
+                owned.send_owned_frame(direction, f).unwrap();
+                assert_eq!(
+                    owned.direction(direction).replay[&seq].payload.as_ptr(),
+                    allocation
+                );
+                assert_eq!(owned.snapshot(), borrowed.snapshot());
+            }
+            let ack = Frame::ack(EPOCH, GENERATION, 7, 2);
+            borrowed.receive_frame(direction.opposite(), &ack).unwrap();
+            owned
+                .receive_owned_frame(direction.opposite(), ack)
+                .unwrap();
+            assert_eq!(owned.snapshot(), borrowed.snapshot());
+            assert_eq!(owned.direction(direction).replay_bytes(), 0);
+
+            let second = data(2, 2);
+            let allocation = second.payload.as_ptr();
+            borrowed.receive_frame(direction, &second).unwrap();
+            assert_eq!(
+                owned.receive_owned_frame(direction, second),
+                Ok(ReceiveDisposition::Buffered)
+            );
+            assert!(owned.take_next_ready(direction).is_none());
+            let first = HeldFrame::from(data(1, 1));
+            let expected = borrowed.receive_held_frame(direction, &first);
+            assert_eq!(owned.receive_owned_held_frame(direction, first), expected);
+            assert_eq!(owned.snapshot(), borrowed.snapshot());
+            for seq in [1, 2] {
+                let f = owned.take_next_ready(direction).unwrap();
+                assert_eq!(f, data(seq, seq as u8));
+                if seq == 2 {
+                    assert_eq!(f.payload.as_ptr(), allocation);
+                }
+                borrowed.mark_delivered(direction, seq).unwrap();
+                assert_eq!(owned.snapshot(), borrowed.snapshot());
+            }
+            assert!(owned.take_next_ready(direction).is_none());
+            assert_eq!(
+                owned.receive_owned_frame(direction, data(2, 2)),
+                Ok(ReceiveDisposition::Duplicate)
+            );
+            assert_eq!(owned.snapshot(), borrowed.snapshot());
+            assert!(owned.receive_owned_frame(direction, data(2, 3)).is_err());
+            assert!(owned.receive_owned_frame(direction, data(3, 4)).is_err());
+            assert_eq!(owned.snapshot(), borrowed.snapshot());
+        }
+    }
+
+    #[test]
+    fn taking_an_ordered_terminal_after_an_omitted_hold_cannot_revive_data() {
+        let mut state = StreamState::new(7, 4).unwrap();
+        let direction = Direction::ConnectorToRelay;
+        state.receive_owned_frame(direction, data(1, 1)).unwrap();
+        let mut held = HeldFrame::from(data(2, 2));
+        held.omit_data().unwrap();
+        assert_eq!(
+            state.receive_owned_held_frame(direction, held),
+            Ok((ReceiveDisposition::Accepted, 1))
+        );
+        assert!(state.take_next_ready(direction).is_none());
+        let fin = Frame::fin(EPOCH, GENERATION, 7, 3, 0);
+        state.receive_owned_frame(direction, fin.clone()).unwrap();
+        assert_eq!(state.take_next_ready(direction), Some(fin));
+        assert_eq!(state.direction(direction).delivered_contiguous(), 3);
+        assert_eq!(state.direction(direction).received_bytes(), 2);
+        assert_eq!(state.direction(direction).ready_bytes(), 0);
     }
 
     #[derive(Clone, Copy)]

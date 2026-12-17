@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 import tomllib
 import uuid
@@ -53,7 +54,9 @@ def require(ok, message):
 
 def cli():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
-          epilog="Use capacity [--selector a|b|group] for 1,000 validated requests/s per exit on every profile.")
+          epilog="Use capacity [--selector a|b|group] for 1,000 validated requests/s per exit on every profile. "
+                 "Use profile --help to diagnose CPU or allocations on disposable local processes.")
+    p.set_defaults(observer=None)
     p.add_argument("target", choices=["local", "aws", "laptop"],
                    help="local stack, AWS group or AWS relay to the prepared Mac")
     p.add_argument("--profiles", default=",".join(PROFILES), help="comma-separated small,medium,upload,download")
@@ -66,6 +69,8 @@ def cli():
     p.add_argument("--require-rotation", action="store_true", help="verify each local or laptop exit rotates")
     p.add_argument("--connection", choices=["reuse", "fresh", "h2"], default="reuse",
                    help="caller HTTP/1.1 keep-alive, new TLS for every call, or multiplexed HTTP/2")
+    p.add_argument("--generator-workers", type=int, default=1,
+                   help="split total concurrency across 1 to 8 caller threads (timed local HTTP/2 only)")
     p.add_argument("--h2-window-kib", type=int,
                    help="HTTP/2 caller receive credit per stream, 64 to 8192 KiB (default 5120), 0 for Node defaults")
     p.add_argument("--origin-close", action="store_true", help="have the local HTTP origin initiate TCP close")
@@ -87,18 +92,34 @@ def parse_command(argv):
     """Keep the capacity contract fixed, independent of the smoke-test defaults."""
     argv = sys.argv[1:] if argv is None else argv
     parser = cli()
+    if argv and argv[0] == "profile":
+        profile = argparse.ArgumentParser(prog=f"{parser.prog} profile", allow_abbrev=False,
+            description="Instrument new loopback processes only. Timings include profiling overhead.")
+        profile.add_argument("--mode", choices=["cpu", "alloc-relay", "alloc-exit"], required=True)
+        profile.add_argument("--payload", choices=list(PROFILES), required=True)
+        profile.add_argument("--bin-dir", type=Path)
+        profile.add_argument("--out", type=Path)
+        options = profile.parse_args(argv[1:])
+        workload = (["--steps", "12", "--seconds", "12", "--warmup", "16"] if options.mode == "cpu"
+                    else ["--steps", "4", "--requests", "16", "--warmup", "0"])
+        args = parser.parse_args(["local", "--selector", "a", "--connection", "h2",
+                                  "--profiles", options.payload, *workload])
+        args.observer, args.bin_dir, args.out = options.mode, options.bin_dir, options.out
+        return args
     if not argv or argv[0] != "capacity":
         return parser.parse_args(argv)
     capacity = argparse.ArgumentParser(prog=f"{parser.prog} capacity", allow_abbrev=False,
         description="Require 1,000 validated requests/s per exit, independently for all four payload sizes. "
                     "Run both for 335s per profile including rotation, or pin one for 60s per profile.")
     capacity.add_argument("--selector", choices=["a", "b", "group"], default="group")
+    capacity.add_argument("--generator-workers", type=int, default=1)
     capacity.add_argument("--out", type=Path)
     capacity.add_argument("--bin-dir", type=Path)
     options = capacity.parse_args(argv[1:])
     group = options.selector == "group"
     args = parser.parse_args([
         "local", "--profiles", ",".join(PROFILES), "--selector", options.selector, "--connection", "h2",
+        "--generator-workers", str(options.generator_workers),
         "--steps", "12" if group else "16", "--warmup", "64", "--min-exit-rps", "1000",
         "--seconds", "335" if group else "60", "--rate", "2950" if group else "1800",
         *(["--require-rotation"] if group else []),
@@ -122,6 +143,9 @@ def plan(args):
     levels = list(map(int, text.split(",")))
     require(len(set(levels)) == len(levels) and max(levels) <= (128 if local else 4),
             "Concurrency must be unique, up to 128 locally or 4 on the shared demo.")
+    require(1 <= args.generator_workers <= min(8, min(levels)) and
+            (args.generator_workers == 1 or (local and args.connection == "h2" and args.seconds)),
+            "Use 1 to 8 generator workers within every concurrency level. Multiple workers require local --connection h2 --seconds.")
     require(0 <= args.warmup <= (256 if local else 4), "Warm-up is outside the allowed range.")
     require(args.rate is None or 1 <= args.rate <= (10000 if local else 8),
             "Use up to 10,000 starts/s locally or 8 starts/s on the shared demo.")
@@ -223,7 +247,6 @@ def delayed_tunnel(layout, rtt_ms):
         async with await asyncio.start_server(connect, sock=sock):
             await asyncio.to_thread(stop.wait)
 
-    from threading import Event
     stop = Event()
     with socket.socket() as sock, ThreadPoolExecutor(max_workers=1) as worker:
         sock.bind(("127.0.0.1", 0))
@@ -309,8 +332,9 @@ class Origin:
 
 
 class LoadStack(demo.LocalDemo):
-    def __init__(self, layout, profile, delay, close=False):
+    def __init__(self, layout, profile, delay, close=False, observer=None):
         super().__init__(layout)
+        self.observer = observer
         self.sizes = PROFILES[profile][:2]
         self.delay = delay
         self.close = close
@@ -318,6 +342,9 @@ class LoadStack(demo.LocalDemo):
                                        layout.status_a_port, layout.status_b_port})
         config = layout.root / "relay/relay.toml"
         demo.prepare._write(config, f'metrics_bind = "127.0.0.1:{self.metrics}"\n' + config.read_text())
+
+    def child_environment(self, role):
+        return self.observer.environment(role) if self.observer else {}
 
     def _start_status(self):
         for name, port in (("a", self.layout.status_a_port), ("b", self.layout.status_b_port)):
@@ -410,7 +437,8 @@ def report_step(args, stage, step=None):
     if step is None:
         length = (f"{stage['seconds']} seconds" if type(stage.get("seconds")) is int and stage["seconds"]
                   else f"{stage.get('requests', '?')} requests")
-        print(f"Running {target} · {profile} · {workers} workers · {length}", flush=True)
+        generators = f" · {args.generator_workers} generators" if args.generator_workers > 1 else ""
+        print(f"Running {target} · {profile} · {workers} workers{generators} · {length}", flush=True)
         return
 
     error_names = {
@@ -425,7 +453,7 @@ def report_step(args, stage, step=None):
     # Failed warm-ups carry a bounded request error code alongside WARMUP.
     failure_names = error_names | {
         "ABOVE_INTERVAL_P95", "EXIT_NOT_READY", "SESSION_CHANGED", "ROTATION_MISSING", "WARMUP",
-        "WARMUP_POST_UNKNOWN",
+        "WARMUP_POST_UNKNOWN", "WORKER_FAILURE", "PROFILE_UNAVAILABLE",
         "METRICS_INVALID", "ABOVE_MAX_P95", "BELOW_MIN_RPS", "BELOW_MIN_EXIT_RPS",
         "DUPLICATE_RECEIPT", "INCOMPLETE_RUN", "METRICS_UNAVAILABLE", "MISSING_EXIT",
         "RECEIPT_MISMATCH", "REQUEST_ERRORS", "HEALTH_SNAPSHOT_UNAVAILABLE", "SESSION_SNAPSHOT_UNAVAILABLE",
@@ -491,7 +519,7 @@ def h2_window(args):
 
 def measure(args, stage, config, token):
     request = {**stage, **config, "target": args.target, "connection": args.connection,
-               "h2WindowKiB": h2_window(args), "bearer": token.decode("ascii")}
+               "generatorWorkers": args.generator_workers, "h2WindowKiB": h2_window(args), "bearer": token.decode("ascii")}
     result = subprocess.run(["node", str(HERE / "http-load.cjs")], input=json.dumps(request).encode(),
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=750 + args.warmup, check=False)
     require(result.returncode == 0 and 0 < len(result.stdout) <= 512 * 1024,
@@ -515,6 +543,12 @@ def check_result(args, stage, step):
             counts(seconds) and seconds == sorted(set(seconds)), "Invalid receipt or interval counters.")
     require(step["phase"] == stage["phase"] and step["profile"] == stage["profile"]
             and step["concurrency"] == stage["concurrency"]
+            and type(step.get("generatorWorkers", 1)) is int
+            and step.get("generatorWorkers", 1) == args.generator_workers
+            and type(step.get("peakInFlight")) is int
+            and int(bool(step["attempted"])) <= step["peakInFlight"] <= stage["concurrency"]
+            and (not stage["seconds"] or not stage["rate"]
+                 or step["attempted"] <= stage["seconds"] * stage["rate"])
             and (step["uploadBytes"], step["downloadBytes"]) == sizes
             and step["attempted"] == step["ok"] + step["failed"]
             and math.isfinite(step["elapsedMs"]) and step["elapsedMs"] > 0
@@ -582,12 +616,48 @@ def process_snapshot(stack):
     return now, values
 
 
-def process_usage(before, after):
+@contextmanager
+def sample_processes(stack, enabled):
+    # Keep sampler work off the request path. Only this disposable stack's
+    # known children are included, and a failed step always joins the worker.
+    samples = []
+    if not enabled:
+        yield samples
+        return
+    stop = Event()
+
+    def poll():
+        while len(samples) < 700 and not stop.wait(1):
+            samples.append(process_snapshot(stack))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(poll)
+        try:
+            yield samples
+        finally:
+            stop.set()
+            pending.result()
+
+
+def process_usage(before, after, samples=()):
     elapsed = after[0] - before[0]
     if elapsed <= 0:
         return {}
-    return {name: dict(cpuPercent=round((cpu - before[1][name][0]) * 100 / elapsed, 2), endRssKiB=rss)
-            for name, (cpu, rss) in after[1].items() if name in before[1] and cpu >= before[1][name][0]}
+    usage = {name: dict(cpuPercent=round((cpu - before[1][name][0]) * 100 / elapsed, 2), endRssKiB=rss)
+             for name, (cpu, rss) in after[1].items() if name in before[1] and cpu >= before[1][name][0]}
+    for name, summary in usage.items():
+        window = [(t, values[name]) for t, values in (before, *samples, after) if name in values]
+        if len(window) <= 2:
+            continue
+        summary["observations"] = len(window)
+        summary["peakSampledRssKiB"] = max(value[1] for _, value in window)
+        # Discard very short tails, where a single clock tick dominates.
+        rates = [(b[0] - a[0]) * 100 / (end - start)
+                 for (start, a), (end, b) in zip(window, window[1:])
+                 if end - start >= 0.75 and b[0] >= a[0]]
+        if rates:
+            summary["peakSampledCpuPercent"] = round(max(rates), 2)
+    return usage
 
 
 def local(args, stages, report):
@@ -605,7 +675,12 @@ def local(args, stages, report):
 
 
 def local_profile(args, stages, report, profile, layout):
-    stack = LoadStack(layout, profile, args.delay_ms, args.origin_close)
+    observer = None
+    if args.observer:
+        sys.path.insert(0, str(HERE))
+        from http_load_profile import Profile
+        observer = Profile(args.observer, layout.root)
+    stack = LoadStack(layout, profile, args.delay_ms, args.origin_close, observer)
     selector = report["selector"]
     config = dict(port=layout.consumer_port, metricsPort=stack.metrics, ca=layout.consumer_ca.read_text(),
                   id={"group":layout.group_id, "a":layout.client_a_id, "b":layout.client_b_id}[selector],
@@ -645,14 +720,21 @@ def local_profile(args, stages, report, profile, layout):
                         mark(current[-1], "SESSION_SNAPSHOT_UNAVAILABLE")
                         break
                     raise
+                if observer:
+                    observer.start(stack)
                 processes = process_snapshot(stack)
-                step = measure(args, stage, config, token)
+                with sample_processes(stack, stage.get("seconds", 0) > 0) as samples:
+                    step = measure(args, stage, config, token)
                 report["steps"].append(step)
                 current.append(step)
                 try:
-                    step["processes"] = process_usage(processes, process_snapshot(stack))
+                    step["processes"] = process_usage(processes, process_snapshot(stack), samples)
                 except Exception:
                     mark(step, "HEALTH_SNAPSHOT_UNAVAILABLE")
+                if observer:
+                    step["diagnostics"] = observer.finish(step["ok"])
+                    if step["diagnostics"]["status"] != "ok":
+                        mark(step, "PROFILE_UNAVAILABLE")
                 try:
                     check_sessions(step, before, stack.snapshots(), args.require_rotation)
                 except Exception:
@@ -680,7 +762,11 @@ def local_profile(args, stages, report, profile, layout):
             collect_receipts(final=True)
         finally:
             try:
-                stack.cleanup()
+                try:
+                    if observer:
+                        observer.close()
+                finally:
+                    stack.cleanup()
             except Exception:
                 if not current:
                     raise
@@ -850,13 +936,18 @@ def main(argv=None):
     args = parse_command(argv)
     os.umask(0o077)
     for key in ("SSLKEYLOGFILE", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED",
-                "NODE_USE_ENV_PROXY", "NODE_DEBUG", "NODE_DEBUG_NATIVE", "NODE_V8_COVERAGE"):
+                "NODE_USE_ENV_PROXY", "NODE_DEBUG", "NODE_DEBUG_NATIVE", "NODE_V8_COVERAGE",
+                "MallocStackLogging", "MallocStackLoggingNoCompact", "MallocStackLoggingDirectory"):
         os.environ.pop(key, None)
     os.environ["PATH"] = "/opt/homebrew/opt/curl/bin:/usr/local/opt/curl/bin:" + os.environ.get("PATH", "")
     try:
         stages = plan(args)
         runtime = prerequisites(args.target)
         scripts = source_digests()
+        if args.observer:
+            require(sys.platform == "darwin" or (args.observer == "cpu" and sys.platform.startswith("linux")),
+                    "Use macOS for allocation histories, or macOS or Linux for CPU profiles.")
+            scripts["http_load_profile.py"] = fingerprint(HERE / "http_load_profile.py")
         path = args.out or Path("target/http-load") / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
         path = path.expanduser().absolute()
         path.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -867,6 +958,7 @@ def main(argv=None):
         print("Use a new writable report directory.", file=sys.stderr)
         return 2
     report = dict(schema=1, target=args.target, connection=args.connection, h2WindowKiB=h2_window(args),
+                  generatorWorkers=args.generator_workers, observer=args.observer,
                   selector=args.selector or ("l" if args.target == "laptop" else "group"),
                   startedAt=datetime.now(timezone.utc).isoformat(timespec="seconds"), status="fail",
                   host=dict(os=platform.system(), arch=platform.machine(), cpus=os.cpu_count()),
@@ -880,7 +972,7 @@ def main(argv=None):
         (local if args.target == "local" else live)(args, stages, report)
         if len(report["steps"]) == len(stages) and not any(x["failures"] for x in report["steps"]):
             report["status"] = "pass"
-    except (OSError, KeyError, IndexError, TypeError, ValueError, subprocess.SubprocessError,
+    except (OSError, KeyError, IndexError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError,
             demo.prepare.PrepareError, demo.DemoError, LoadError) as error:
         print(str(error) if isinstance(error, (LoadError, demo.DemoError)) else
               "Test setup or measurement failed. Check the installed tools and private demo setup.", file=sys.stderr)

@@ -45,12 +45,12 @@ base="${0:A:h}"
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 load="$base/app/http-load/scripts/http-load.py"
 case "${1:-}" in
-  local|capacity)
+  local|capacity|profile)
     binaries="$base/app/target/debug"
     exec python3 -I -B "$load" "$@" --bin-dir "$binaries" ;;
   aws|laptop) exec python3 -I -B "$load" "$@" --bundle "$base" ;;
   ""|-h|--help) exec python3 -I -B "$load" --help ;;
-  *) echo 'Choose capacity, local, aws or laptop. Run agentuplink-load --help for options.' >&2; exit 2 ;;
+  *) echo 'Choose capacity, profile, local, aws or laptop. Run agentuplink-load --help for options.' >&2; exit 2 ;;
 esac
 """
 
@@ -131,6 +131,7 @@ def install_load(base, domain, group, service, *, terminal_shortcuts=False, bina
     for relative in (
         "scripts/http-load.py", "scripts/http-load.cjs", "scripts/http-load-origin.cjs",
         "scripts/http-load-report.cjs", "scripts/http-load-metrics.cjs", "scripts/http-load-demo.cjs",
+        "scripts/http_load_profile.py",
         "deploy/aws/local_demo.py", "deploy/aws/prepare.py", "deploy/aws/status.py",
         "examples/cloudfront-relay.toml", "examples/m6-catalog-proxy.toml", "examples/http-proxy-client.toml",
     ):

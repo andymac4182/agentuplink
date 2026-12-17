@@ -1,0 +1,128 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: A single disposable Graviton host for the Agent Uplink loopback HTTP load test. Delete the stack after collecting results.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    ref:
+      - at: docs/http-load.md
+        has: Payload sizes, acceptance criteria, isolation and teardown.
+    must:
+      - Do not reference a running relay, demo, production catalog or existing customer identity.
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PublicSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Existing subnet in this VPC with auto-assigned public IPv4 and an internet gateway for outbound HTTPS.
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id
+Resources:
+  HostRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Allow the test machine to register with Systems Manager and receive commands.
+        must:
+          - No account parameter reads, artifact uploads, provisioning or access to the HTTP demo.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns: [!Ref TestChannels]
+  TestChannels:
+    Type: AWS::IAM::ManagedPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Restrict command transport to the regional instance role without granting the broader standard agent policy.
+        must:
+          - Allow the heartbeat and message channels only.
+    Properties:
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: ssm:UpdateInstanceInformation
+            Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+          - Effect: Allow
+            Action:
+              - ssmmessages:CreateControlChannel
+              - ssmmessages:OpenControlChannel
+              - ssmmessages:CreateDataChannel
+              - ssmmessages:OpenDataChannel
+            Resource: '*' # These channel actions have no resource ARN.
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref AWS::Region
+  HostProfile:
+    Type: AWS::IAM::InstanceProfile
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Bind just the temporary Systems Manager role to this host.
+        must:
+          - Delete with the host and keep independent of the demo instance profile.
+    Properties:
+      Roles: [!Ref HostRole]
+  TestNetwork:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Use the existing public subnet for outbound HTTPS without adding a NAT gateway.
+        must:
+          - No incoming connections, including SSH. Bind test listeners only to loopback.
+    Properties:
+      GroupDescription: Outbound HTTPS for Systems Manager and downloads, no ingress
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0 # The package mirrors and GitHub use changing addresses. HTTPS egress only.
+          Description: Systems Manager, package mirrors and HTTPS release downloads
+  TestHost:
+    Type: AWS::EC2::Instance
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Compare four workloads on one isolated 16-core machine with identical loopback paths.
+        must:
+          - Use only synthetic fixtures. No public benchmark service, SSH key or shared state.
+          - Check shutdown on boot and delete the stack within the approved testing window.
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: c8g.4xlarge
+      EbsOptimized: true # Keep the build volume on the dedicated EBS path.
+      Monitoring: false # The short benchmark collects process metrics locally.
+      IamInstanceProfile: !Ref HostProfile
+      InstanceInitiatedShutdownBehavior: terminate
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      SubnetId: !Ref PublicSubnetId # Use the subnet's temporary public IPv4 for outbound traffic.
+      SecurityGroupIds: [!GetAtt TestNetwork.GroupId] # No inbound rules or SSH.
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 16
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -eu
+          # Backstop only. The operator also verifies termination and stack deletion.
+          shutdown -P +51 || { poweroff; exit 1; }
+          systemctl disable --now ssh.socket ssh.service || true
+          touch /run/agentuplink-shutdown-scheduled
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-load'
+Outputs:
+  InstanceId:
+    Value: !Ref TestHost

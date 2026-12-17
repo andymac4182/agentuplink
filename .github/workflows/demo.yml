@@ -23,6 +23,7 @@ on:
       - 'site/docs/*.html'
       - 'scripts/http-production-check.py'
       - 'scripts/http-load*'
+      - 'scripts/http_load_profile.py'
       - 'scripts/test-http-load*'
       - 'scripts/test_http_load*.py'
       - '.github/workflows/http-load.yml'
@@ -66,6 +67,7 @@ on:
       - 'site/docs/*.html'
       - 'scripts/http-production-check.py'
       - 'scripts/http-load*'
+      - 'scripts/http_load_profile.py'
       - 'scripts/test-http-load*'
       - 'scripts/test_http_load*.py'
       - '.github/workflows/http-load.yml'
@@ -135,6 +137,7 @@ jobs:
           python3 -I -B scripts/test_m6_soak.py
           python3 -I -B scripts/test_http_load.py
           python3 -I -B scripts/test_http_load_receipts.py
+          python3 -I -B scripts/test_http_load_profile.py
           python3 -I -B deploy/aws/test-install-load-fixture.py
           node --test scripts/test-http-load*.cjs
           python3 -I -B deploy/monitoring/validate.py
@@ -172,6 +175,25 @@ jobs:
           done
           python3 -I -B scripts/http-load.py local --bin-dir target/debug --connection fresh \
             --selector a --tunnel-rtt-ms 20 --profiles small --steps 2 --requests 6 --out "$RUNNER_TEMP/http-fresh"
+          # Cross a one-second boundary with several caller threads on the
+          # same receipt ledger. Cover unequal work distribution and POSTs.
+          python3 -I -B scripts/http-load.py local --bin-dir target/debug --connection h2 \
+            --generator-workers 3 --steps 5 --seconds 3 --rate 32 --warmup 7 \
+            --profiles small,upload --out "$RUNNER_TEMP/http-parallel"
+          # The final two requests complete after the nominal deadline. The
+          # pinned path must include that drain time and report only exit B.
+          python3 -I -B scripts/http-load.py local --bin-dir target/debug --connection h2 \
+            --generator-workers 2 --steps 2 --seconds 1 --warmup 0 --delay-ms 1100 \
+            --profiles small --selector b --out "$RUNNER_TEMP/http-parallel-drain"
+          python3 -I -B - "$RUNNER_TEMP/http-parallel-drain/report.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          step, = json.loads(Path(sys.argv[1]).read_text())["steps"]
+          assert step["exits"] == {"a": 0, "b": 2, "l": 0}
+          assert step["peakInFlight"] == 2 and step["elapsedMs"] >= 1100
+          assert step["latencyMs"]["p95"] >= 1000
+          assert step["exitRps"]["b"] == step["rps"] < 2
+          PY
       - name: Check published HTTP commands and generated service profiles
         run: |
           set -euo pipefail

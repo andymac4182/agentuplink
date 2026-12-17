@@ -60,22 +60,22 @@ impl QueueStats {
     /// DATA bytes currently queued.
     #[must_use]
     pub fn queued(&self) -> usize {
-        self.queued.load(Ordering::SeqCst)
+        self.queued.load(Ordering::Relaxed)
     }
 
     /// The largest number of DATA bytes ever queued at once.
     #[must_use]
     pub fn high_water(&self) -> usize {
-        self.high_water.load(Ordering::SeqCst)
+        self.high_water.load(Ordering::Relaxed)
     }
 
     pub(crate) fn add(&self, len: usize) {
-        let now = self.queued.fetch_add(len, Ordering::SeqCst) + len;
-        self.high_water.fetch_max(now, Ordering::SeqCst);
+        let now = self.queued.fetch_add(len, Ordering::Relaxed) + len;
+        self.high_water.fetch_max(now, Ordering::Relaxed);
     }
 
     pub(crate) fn sub(&self, len: usize) {
-        self.queued.fetch_sub(len, Ordering::SeqCst);
+        self.queued.fetch_sub(len, Ordering::Relaxed);
     }
 }
 
@@ -134,7 +134,14 @@ impl FrameSender {
                 return Err(SendError::Terminated);
             }
             let take = data.len().min(self.capacity);
-            let chunk = data.split_to(take);
+            // Moving an already bounded chunk avoids the split bookkeeping
+            // and an extra slice handle on the common path.  Larger DATA is
+            // still split without copying.
+            let chunk = if take == data.len() {
+                std::mem::replace(&mut data, Bytes::new())
+            } else {
+                data.split_to(take)
+            };
             // `capacity` is clamped to u32 at construction.
             let permits = u32::try_from(take).map_err(|_| SendError::Closed)?;
             let credit = Arc::clone(&self.credit)
@@ -151,14 +158,71 @@ impl FrameSender {
                 stats: Arc::clone(&self.stats),
                 _credit: Some(credit),
             };
-            // Never waits: every queued DATA holds at least one byte permit,
-            // and the channel has `capacity + 2` slots.
-            self.tx
-                .send(envelope)
-                .await
-                .map_err(|_| SendError::Closed)?;
+            // Every queued DATA holds at least one byte permit, and the
+            // channel has `capacity + 2` slots.  The fast path therefore
+            // normally succeeds without polling an async send future.  A
+            // cloned sender can still consume the last slot concurrently, so
+            // retain the awaited fallback for that race.
+            match self.tx.try_send(envelope) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(SendError::Closed);
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(envelope)) => {
+                    self.tx
+                        .send(envelope)
+                        .await
+                        .map_err(|_| SendError::Closed)?;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Try to queue one DATA item without entering an async wait.  `Ok(None)`
+    /// means the item was queued.  `Ok(Some(data))` means that no credit or
+    /// queue slot was available and the caller should use [`Self::send_data`]
+    /// for the bounded wait.  A chunk larger than this direction's credit is
+    /// also returned unchanged so the async path can split it.
+    pub(crate) fn try_send_data(&self, data: Bytes) -> Result<Option<Bytes>, SendError> {
+        if data.is_empty() {
+            return Ok(None);
+        }
+        if data.len() > self.capacity {
+            return Ok(Some(data));
+        }
+        if self.state.state.load(Ordering::SeqCst) != OPEN {
+            return Err(SendError::Terminated);
+        }
+        let permits = u32::try_from(data.len()).map_err(|_| SendError::Closed)?;
+        let credit = match Arc::clone(&self.credit).try_acquire_many_owned(permits) {
+            Ok(credit) => credit,
+            Err(tokio::sync::TryAcquireError::NoPermits) => return Ok(Some(data)),
+            Err(tokio::sync::TryAcquireError::Closed) => return Err(SendError::Closed),
+        };
+        if self.state.state.load(Ordering::SeqCst) != OPEN {
+            return Err(SendError::Terminated);
+        }
+        let len = data.len();
+        self.stats.add(len);
+        let envelope = Envelope {
+            frame: Some(Frame::Data(data)),
+            len,
+            stats: Arc::clone(&self.stats),
+            _credit: Some(credit),
+        };
+        match self.tx.try_send(envelope) {
+            Ok(()) => Ok(None),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(SendError::Closed),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(mut envelope)) => {
+                let data = match envelope.frame.take() {
+                    Some(Frame::Data(data)) => data,
+                    _ => return Err(SendError::Closed),
+                };
+                drop(envelope);
+                Ok(Some(data))
+            }
+        }
     }
 
     /// Queue the ordered FIN.

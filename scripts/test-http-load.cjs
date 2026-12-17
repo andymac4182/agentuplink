@@ -40,6 +40,22 @@ test('closed plans and upload/download bounds', () => {
   assert.throws(() => validate({...shared, h2WindowKiB:5120}));
 });
 
+test('parallel generator mode is bounded to timed local HTTP/2 plans', () => {
+  const timedH2 = {...local, connection:'h2', concurrency:4, generatorWorkers:4,
+    requests:0, seconds:2, rate:100};
+  assert.deepEqual(validate(timedH2), {uploadBytes:0, downloadBytes:256});
+  assert.deepEqual(validate({...timedH2, generatorWorkers:1}), {uploadBytes:0, downloadBytes:256});
+  for (const change of [
+    {generatorWorkers:0}, {generatorWorkers:9}, {generatorWorkers:1.5},
+    {generatorWorkers:5, concurrency:4}, {generatorWorkers:2, connection:'reuse'},
+    {generatorWorkers:2, seconds:0, requests:2},
+    {generatorWorkers:2, target:'aws', selector:'group', ca:undefined,
+      port:undefined, metricsPort:undefined, rate:8},
+  ]) assert.throws(() => validate({...timedH2, ...change}));
+  assert.doesNotThrow(() => validate({...timedH2, concurrency:128, generatorWorkers:8}));
+  assert.throws(() => validate({...timedH2, concurrency:129, generatorWorkers:8}));
+});
+
 test('caller h2 receive windows are bounded per stream and connection', async t => {
   const observed = [];
   fixture(t, () => assert.fail('unexpected HTTP/1 request'));

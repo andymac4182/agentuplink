@@ -18,7 +18,7 @@ def parse(*argv):
 
 
 def result():
-    return dict(phase=0, profile="small", concurrency=1, attempted=2, ok=2, failed=0,
+    return dict(phase=0, profile="small", concurrency=1, peakInFlight=1, attempted=2, ok=2, failed=0,
                 uploadBytes=0, downloadBytes=256, latencyMs={"p95": 12}, rps=48.25, unknownPosts=0,
                 elapsedMs=2000 / 48.25, exitRps={"a": 24.125, "b": 24.125, "l": 0},
                 exits={"a": 1, "b": 1, "l": 0}, intervals=[
@@ -28,6 +28,39 @@ def result():
 
 
 class Plans(unittest.TestCase):
+    def test_profile_can_only_target_new_local_processes(self):
+        for mode in ("cpu", "alloc-relay", "alloc-exit"):
+            argv = ["profile", "--mode", mode, "--payload", "download"]
+            args = load.parse_command(argv)
+            self.assertEqual((args.target, args.observer, args.selector), ("local", mode, "a"))
+            stage, = load.plan(args)
+            self.assertEqual(stage["profile"], "download")
+            self.assertEqual(stage["requests"], 0 if mode == "cpu" else 16)
+            if mode != "cpu":
+                self.assertEqual(stage["warmup"], 0)
+            for extra in ("--pid 1", "--bundle .", "--selector group", "--seconds 600", "--requests 1024"):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    load.parse_command([*argv, *extra.split()])
+
+    def test_worker_threads_split_the_same_local_h2_budget(self):
+        mode = ["local", "--connection", "h2", "--seconds", "3", "--steps", "4,16",
+                "--rate", "90", "--generator-workers", "4"]
+        self.assertEqual([(s["concurrency"], s["rate"]) for s in load.plan(parse(*mode))],
+                         [(4, 90), (16, 90)] * 4)
+        args = load.parse_command(["capacity", "--generator-workers", "4"])
+        self.assertEqual((args.generator_workers, args.min_exit_rps), (4, 1000))
+        self.assertEqual(len(load.plan(args)), 4)
+        for invalid in ("--steps 1,8", "--generator-workers 0", "--steps 12 --generator-workers 9",
+                        "--connection fresh", "--connection reuse"):
+            with self.subTest(invalid=invalid), self.assertRaises(load.LoadError):
+                load.plan(parse(*mode, *invalid.split()))
+        for target in ("aws", "laptop"):
+            with self.assertRaises(load.LoadError):
+                load.plan(parse(target, "--profiles", "small", "--connection", "h2", "--seconds", "10",
+                                "--steps", "4", "--generator-workers", "2"))
+        with self.assertRaises(load.LoadError):
+            load.plan(parse("local", "--connection", "h2", "--steps", "4", "--requests", "12", "--generator-workers", "2"))
+
     def test_reproducibility_metadata_omits_runtime_suffixes_and_private_inputs(self):
         with patch.object(load.subprocess, "run") as runtime:
             runtime.return_value.stdout = b'["26.15.0","3.5.10+quic"]'
@@ -203,6 +236,19 @@ class Plans(unittest.TestCase):
         with self.assertRaises(load.LoadError):
             load.check_result(args, stage, item)
 
+    def test_parallel_generation_cannot_multiply_the_budget(self):
+        args = parse("local", "--steps", "3", "--seconds", "1", "--rate", "2", "--warmup", "0",
+                     "--connection", "h2", "--generator-workers", "2")
+        stage = load.plan(args)[0]
+        item = dict(result(), concurrency=3, generatorWorkers=2, peakInFlight=2, elapsedMs=1001)
+        load.check_result(args, stage, item)
+        for bad in (dict(generatorWorkers=1), dict(peakInFlight=4), dict(peakInFlight=0),
+                    dict(peakInFlight=True)):
+            with self.subTest(bad=bad), self.assertRaises(load.LoadError):
+                load.check_result(args, stage, {**item, **bad})
+        with self.assertRaises(load.LoadError):
+            load.check_result(args, {**stage, "rate": 1}, item)
+
     def test_origin_counts_and_duplicate_ledger_are_independent(self):
         receipt = dict(received=1, unique=1, duplicates=0, connections=1)
         origins = {label: dict(invalid=0, phases={"0":receipt.copy(), "50":receipt.copy()}) for label in "ab"}
@@ -238,6 +284,10 @@ class Plans(unittest.TestCase):
         before = (10, {"relay": (10, 500), "redis": (6, 400)})
         after = (12, {"relay": (13, 600), "redis": (1, 300), "exitA": (2, 500)})
         self.assertEqual(load.process_usage(before, after), {"relay": {"cpuPercent": 150.0, "endRssKiB": 600}})
+        samples = [(11, {"relay": (12, 1200)}), (11.95, {"relay": (12.5, 700)})]
+        usage = load.process_usage(before, after, samples)
+        self.assertEqual(usage["relay"], dict(cpuPercent=150, endRssKiB=600, peakSampledRssKiB=1200,
+                                              peakSampledCpuPercent=200, observations=4))
 
 
 class PreparedTarget(unittest.TestCase):

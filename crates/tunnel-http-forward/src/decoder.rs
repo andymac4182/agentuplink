@@ -104,15 +104,25 @@ impl RecordDecoder {
                 if *filled == 0 {
                     self.records_started = self.records_started.saturating_add(1);
                 }
-                let take = (RECORD_HEADER_LEN - *filled).min(input.len());
-                let (head, rest) = input.split_at(take);
-                buf[*filled..*filled + take].copy_from_slice(head);
-                *filled += take;
-                *input = rest;
-                if *filled < RECORD_HEADER_LEN {
-                    return Ok(None);
-                }
-                let header = match RecordHeader::decode(*buf) {
+                // Use a contiguous header in place. A fragmented header
+                // takes the same validation and transition path once full.
+                let bytes = if let (0, Some((header, rest))) =
+                    (*filled, input.split_first_chunk::<RECORD_HEADER_LEN>())
+                {
+                    *input = rest;
+                    *header
+                } else {
+                    let take = (RECORD_HEADER_LEN - *filled).min(input.len());
+                    let (head, rest) = input.split_at(take);
+                    buf[*filled..*filled + take].copy_from_slice(head);
+                    *filled += take;
+                    *input = rest;
+                    if *filled < RECORD_HEADER_LEN {
+                        return Ok(None);
+                    }
+                    *buf
+                };
+                let header = match RecordHeader::decode(bytes) {
                     Ok(header) => header,
                     Err(error) => {
                         self.state = State::Failed(error);

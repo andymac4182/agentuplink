@@ -7,7 +7,7 @@ use std::pin::Pin;
 use bytes::Bytes;
 use http_body::Body;
 use tunnel_http_forward::{
-    END_RECORD, HttpErrorCode, MAX_BODY_PAYLOAD_LEN, RecordHeader, RecordKind,
+    END_RECORD, HttpErrorCode, MAX_BODY_PAYLOAD_LEN, RecordKind, encode_record,
 };
 
 use crate::body::BodySender;
@@ -33,6 +33,21 @@ pub(crate) enum PumpError {
 /// than the credit-stall budget (not counting this endpoint's recorded
 /// freeze) fails; each completed send starts a fresh stall clock.
 pub(crate) async fn send(exchange: &Exchange, data: Bytes) -> Result<(), PumpError> {
+    if exchange.is_stopped() {
+        return Err(PumpError::Stopped);
+    }
+    match exchange.peer.try_send_data(data) {
+        Ok(None) => Ok(()),
+        Ok(Some(data)) => send_waiting(exchange, data).await,
+        Err(SendError::Terminated) => Err(PumpError::Stopped),
+        Err(SendError::Closed) => Err(PumpError::Sink(HttpErrorCode::StreamInterrupted)),
+    }
+}
+
+/// Await one DATA send after the synchronous queue/credit fast path could not
+/// accept it.  Keeping this slow path separate means ordinary body chunks do
+/// not construct a progress clock or a `select!` future when credit is ready.
+async fn send_waiting(exchange: &Exchange, data: Bytes) -> Result<(), PumpError> {
     let mut stall = BudgetClock::new(ProgressKind::CreditStall, &exchange.budgets);
     stall.arm();
     let mark = WaitMark::now(&exchange.pause);
@@ -50,17 +65,15 @@ pub(crate) async fn send(exchange: &Exchange, data: Bytes) -> Result<(), PumpErr
     }
 }
 
-/// Encode `data` as consecutive BODY records without copying the payload.
+/// Put header and payload in one bounded allocation. Both owner actors can
+/// transfer this allocation to replay. Splits at smaller credit windows are
+/// still handled by the queue and carry no record semantics.
 async fn send_body_records(exchange: &Exchange, data: Bytes) -> Result<(), PumpError> {
-    let mut rest = data;
-    while !rest.is_empty() {
-        let payload = rest.split_to(rest.len().min(MAX_BODY_PAYLOAD_LEN));
-        // Invariant: 1..=MAX_BODY_PAYLOAD_LEN bytes is always a valid BODY.
-        let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
-        let header = RecordHeader::new(RecordKind::Body, len)
+    for chunk in data.chunks(MAX_BODY_PAYLOAD_LEN) {
+        let mut record = Vec::new();
+        encode_record(RecordKind::Body, chunk, &mut record)
             .map_err(|_| PumpError::Source(HttpErrorCode::BadRecord))?;
-        send(exchange, Bytes::copy_from_slice(&header.encode())).await?;
-        send(exchange, payload).await?;
+        send(exchange, Bytes::from(record)).await?;
     }
     Ok(())
 }
@@ -307,6 +320,35 @@ mod tests {
 
     use super::*;
     use crate::body::ChannelBody;
+
+    #[tokio::test]
+    async fn each_body_record_uses_one_handoff_and_returns_its_credit() {
+        use crate::stream::{Frame, channel};
+        use tunnel_http_forward::{MAX_RECORD_LEN, RECORD_HEADER_LEN, RecordHeader};
+
+        let (peer, mut rx, stats) = channel(2 * MAX_RECORD_LEN);
+        let exchange = Exchange::new(
+            peer,
+            crate::status::Execution::NotDispatched,
+            crate::progress::PauseSignal::never(),
+            crate::BridgeConfig::default().progress(),
+        );
+        let source = Bytes::from(vec![9; MAX_BODY_PAYLOAD_LEN + 17]);
+        send_body_records(&exchange, source).await.unwrap();
+        assert_eq!(stats.queued(), MAX_RECORD_LEN + RECORD_HEADER_LEN + 17);
+        for len in [MAX_BODY_PAYLOAD_LEN, 17] {
+            let Some(Frame::Data(data)) = rx.recv().await else {
+                panic!("expected DATA");
+            };
+            let header = RecordHeader::new(RecordKind::Body, len as u32).unwrap();
+            assert_eq!(data[..RECORD_HEADER_LEN], header.encode());
+            assert_eq!(data[RECORD_HEADER_LEN..], vec![9; len]);
+            let original = data.as_ptr();
+            let owned = crate::carrier::into_payload(data);
+            assert_eq!(owned.as_ptr(), original);
+        }
+        assert_eq!(stats.queued(), 0);
+    }
 
     fn head(declared: Option<u64>) -> (DeliveryEvent, ChannelBody) {
         let (sender, body) = ChannelBody::channel(4, declared, None);

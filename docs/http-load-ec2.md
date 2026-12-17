@@ -1,0 +1,123 @@
+# Measure the HTTP proxy on one disposable EC2 host
+
+Use this run to reproduce [the capacity checks](http-load.md#check-1000-successful-requests-per-second-per-exit)
+on Linux ARM64. The caller, TLS Redis, one relay, two exits and two origins
+share one 16-core Graviton host. All test traffic stays on loopback. The
+caller uses HTTP/2 over TLS. Each exit opens a control socket and a data
+socket with direct hybrid TLS 1.3 and ML-DSA-65 mutual authentication.
+
+This measures a shared host. CloudFront, managed Valkey, the public internet,
+the optional Envoy exchange and a second availability zone are outside this
+measurement. Use the [shared demo checks](http-load.md#run-the-shared-aws-and-laptop-checks)
+for connectivity and edge certificate checks. Never point the capacity test at a live deployment.
+
+## Prepare before starting the clock
+
+1. Pin one source revision and [verify its Linux ARM64 release](aws-http-production.md#verify-the-linux-archive).
+   Record the archive SHA-256 and each binary SHA-256 from the verified archive.
+   Use the scripts, examples and deployment files from the same revision.
+2. Review [the CloudFormation template](../deploy/aws/http-load.yaml).
+   Use an existing VPC and a public subnet in the same VPC that assigns a
+   public IPv4 address and routes outbound traffic through an internet gateway.
+   Check instance availability, the account's logging configuration and billing.
+   The template creates one On-Demand `c8g.4xlarge`, one 16 GiB encrypted
+   gp3 root volume, a security group, a temporary instance profile, a role
+   and a policy for Systems Manager. EC2, the address and storage incur charges.
+3. Validate the template and review a CREATE change set with `CAPABILITY_IAM`.
+   The role, session and data do not need access to the demo account's
+   application resources. The caller operating the stack needs permission to
+   manage these temporary resources and run Systems Manager commands.
+
+Three AWS Guard controls need review for this short-lived fixture.
+
+| Control | Reason and alternative |
+| --- | --- |
+| `EC2_SECURITY_GROUP_EGRESS_OPEN_TO_WORLD_RULE` | HTTPS egress to rotating package mirrors, GitHub and Systems Manager uses `0.0.0.0/0`. There are no incoming rules or SSH key. In a restricted VPC use approved mirrors and endpoint security groups, and remove the public IPv4 requirement. |
+| `IAM_POLICYDOCUMENT_NO_WILDCARD_RESOURCE` | The four [Systems Manager message channel actions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonmessagegatewayservice.html) have no resource ARN. Only those actions use `Resource: '*'`, limited to the stack region. The heartbeat is scoped to instances in the account and region. Delete the role after the run. |
+| `EC2_INSTANCE_DETAILED_MONITORING_ENABLED` | The short test uses local process samples. Set `Monitoring: true` if detailed CloudWatch monitoring is required and budgeted. |
+
+## Start and verify the host
+
+Execute the reviewed change set and record the EC2 launch time in UTC, the
+instance ID, root volume ID, security group and IAM resources. Set a separate
+operator deadline for cleanup. The host requests poweroff 51 minutes after
+its startup script runs. Instance-initiated shutdown terminates the host and
+deletes its disk. **The stack and its other resources still need deletion.**
+
+Check that the instance has the expected architecture and size, no ingress
+permissions, mandatory IMDSv2, an encrypted root volume with delete on
+termination and an online Systems Manager agent. Through Run Command, check
+the timer before installing anything.
+
+```bash
+test -f /run/agentuplink-shutdown-scheduled
+shutdown --show
+uname -m
+nproc
+```
+
+If the timer or network checks fail, delete the stack immediately. Do not
+open an inbound port for troubleshooting.
+
+## Run as a dedicated unprivileged user
+
+Use the Ubuntu ARM64 package repositories over HTTPS. Install the compiler
+toolchain, Perl, Python 3.11 or newer, curl, Redis with TLS and matching
+Linux perf tools. Leave the packaged Redis service stopped. On this fresh
+host, the reviewed [Node installer](../deploy/aws/install-node-runtime.sh)
+installs a digest-pinned Node 26 runtime under `/opt/agentuplink/runtime`.
+Run the installer as root. Do not install application credentials or a
+GitHub token. Check downloaded files against the preverified digests
+before using them.
+
+From the checked source directory as the test user, with the two verified
+executables in `$HOME/bin`, build a private OpenSSL and smoke-test the
+fixture. The library path below applies to the test process tree only.
+
+```bash
+set -eu
+umask 077
+bash deploy/aws/build-openssl.sh "$HOME/openssl" 4
+export PATH="$HOME/openssl/bin:/opt/agentuplink/runtime:$PATH"
+export LD_LIBRARY_PATH="$HOME/openssl/lib"
+python3 -I -B -c 'import ssl; print(ssl.OPENSSL_VERSION)'
+python3 -I -B scripts/http-load.py local --bin-dir "$HOME/bin" \
+  --connection h2 --steps 2 --requests 4 --warmup 2 --out "$HOME/smoke"
+```
+
+Confirm the smoke test passed. In the same environment allow at least 35
+minutes for the three checks and report retrieval, plus separate cleanup
+time. Start the group first. Keep the chosen generator count fixed when
+comparing runs. Use one generator to reproduce the default, or try three
+to measure the effect of sharing the work across caller threads.
+
+```bash
+for selector in group a b; do
+  rc=0
+  python3 -I -B scripts/http-load.py capacity --selector "$selector" \
+    --bin-dir "$HOME/bin" --generator-workers 3 --out "$HOME/$selector" || rc=$?
+  echo "$selector exit code $rc"
+  test "$rc" -le 1 || exit "$rc"
+done
+```
+
+A rate failure keeps its measured report. Inspect all failure classes before
+continuing after any other failure. Keep CPU and allocation diagnostics
+separate from throughput runs. If the installed perf tool has permission to
+sample these child processes, run the [CPU diagnostic](http-load.md#locate-cpu-and-allocation-costs)
+using the same `--bin-dir`. Keep system-wide profiling settings unchanged.
+The malloc history diagnostic runs on macOS.
+
+## Retain the reports and delete the stack
+
+Collect only `report.json` and `report.html` from each result directory
+before shutdown. Systems Manager output can be truncated. Transfer larger
+reports in checked chunks and compare SHA-256 values at both ends. Do not
+export the temporary identity directory, environment, command logs or raw
+stack samples. Keep the test revision and runtime versions with the results.
+
+Delete the stack even on a failed or interrupted test. Verify deletion in
+CloudFormation and check the recorded resource IDs independently. The EC2
+instance must be terminated, the volume and network interfaces removed, the
+public address released, and the test security group, role, managed policy
+and instance profile gone. A shutdown timer alone cannot verify cleanup.
