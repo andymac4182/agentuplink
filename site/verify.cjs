@@ -410,6 +410,19 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       const { context, page, failures } = await open({ viewport: { width, height: 920 } });
       if (!only || only === 'production') {
         await page.goto(url('/docs/production'), { waitUntil: 'networkidle' });
+        assert.equal(await page.locator('h2#build').count(), 1);
+        const repository = 'https://github.com/andymac4182/agentuplink/blob/main/docs/';
+        for (const [link, label] of [
+          ['aws-http-production.md#pin-one-verified-build', 'Pin a release'],
+          ['production-readiness.md#small-aws-http-deployment', 'Review the test results'],
+        ]) {
+          const anchor = page.locator(`a[href="${repository}${link}"]`);
+          assert((await anchor.innerText()).includes(label));
+          const [file, slug] = link.split('#');
+          const guide = await fs.readFile(path.join(__dirname, '..', 'docs', file), 'utf8');
+          const headings = guide.split('\n').filter(s => s.startsWith('## '));
+          assert(headings.some(s => s.slice(3).toLowerCase().replaceAll(' ', '-') === slug), link);
+        }
         const report = page.locator('[data-rollout] output');
         const progress = page.locator('[data-rollout] progress');
         assert.equal(await report.textContent(), '0 of 9 checked');
@@ -506,7 +519,34 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         }
         const links = await page.locator('a[href^="/"]').evaluateAll(elements => [...new Set(elements.map(a => a.href))]);
         for (const link of links) assert.equal((await page.request.get(link)).status(), 200, link);
-        if (slug === 'setup') await page.screenshot({ path: path.join(shots, `agentuplink-docs-${width}.png`), fullPage: true });
+        if (['http-proxy', 'sdks', 'setup', 'join'].includes(slug)) {
+          const commands = await page.locator('pre code').filter({ hasText: 'curl -q' }).allTextContents();
+          const [caller] = commands;
+          assert.match(caller, /--header @- <<HEADERS\nAuthorization: Bearer \$TOKEN\nHEADERS/);
+          assert.match(caller, /--proto '=https' --tlsv1\.3 --curves X25519MLKEM768/);
+          assert.equal(caller.match(/\$TOKEN/g)?.length, 1, 'caller token only appears on stdin');
+          if (slug === 'http-proxy' || slug === 'sdks') {
+            const { statusCall, groupCall } = require('./build-curl.cjs');
+            assert.deepEqual(commands, slug === 'sdks' ? [statusCall] : [statusCall, groupCall]);
+            assert(groupCall.includes('X-Exit-Node-Group-ID:') && !groupCall.includes('X-Exit-Node-ID:'));
+          } else {
+            assert.match(caller, /--data-binary hello/);
+          }
+        }
+        if (slug === 'setup') {
+          const renewal = await page.locator('#renew + ol').innerText();
+          for (const required of ['previous_credential', 'credential id', 'overlap_until', 'add-credential', '--dry-run']) {
+            assert(renewal.includes(required), `Missing renewal step or field: ${required}`);
+          }
+          const proxy = await page.locator('tr').filter({ hasText: 'm6-catalog-proxy.toml' }).innerText();
+          assert(proxy.includes('http-proxy-v1') && proxy.includes('http:invoke'));
+          const change = page.getByRole('cell', { name: 'add-credential', exact: true });
+          assert.equal(await change.count(), 1);
+          await page.screenshot({ path: path.join(shots, `agentuplink-docs-${width}.png`), fullPage: true });
+        }
+        if (slug === 'support') assert.equal(await page.locator('a[href="/docs/setup#renew"]').count(), 1);
+        if (slug === 'downloads') assert.equal(await page.locator('a[href="/docs/production#build"]').count(), 1);
+        if (slug === 'cua') assert((await page.locator('main').innerText()).includes('m6-catalog-cua.toml'));
       }
       assert.deepEqual(failures, []);
       console.log(`PASS ${width}x${height}: homepage, brand lab, ${DOCS.length} docs pages, links, themes, images, layout, console, CSP`);

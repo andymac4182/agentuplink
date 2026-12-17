@@ -54,7 +54,15 @@ steps. Edit the steps, diagram labels and example settings in
 `build-http-proxy.cjs` and regenerate the docs. The page exposes every step
 as text before `http-proxy.js` adds navigation, playback, linkable steps
 and examples of refused requests. It makes no tunnel connections and needs
-no credentials. The copy button copies a literal `$TOKEN` placeholder.
+no credentials. The copy button copies a Bash command that reads the token
+privately in the terminal and passes the authorization header to curl on stdin.
+The SDK, HTTP, join and setup guides share the examples in `build-curl.cjs`.
+After rebuilding, run `node site/test-curl.cjs` with Node 26, Bash, OpenSSL
+3.5 or newer and curl linked to OpenSSL 3.5 or newer. It generates a temporary
+ML-DSA-65 certificate and exercises the examples against two local listeners.
+It checks the route and body with hybrid TLS 1.3 and requires rejection of a
+classical-only key exchange before the server receives an HTTP request.
+
 The `#phone` link jumps to the public QR code and instructions for the
 separate AWS tester. The browser checks read the button labels from
 `../deploy/aws/phone/index.html`, so run them with the full checkout.

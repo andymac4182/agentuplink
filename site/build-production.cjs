@@ -41,7 +41,13 @@ function render() {
     </div>
     <p>Place the two exits on separate machines when possible. Give them different keys and certificates, then register the same service and group on both. Each exit fixes the destination. If you use Envoy, enable <code>X-Authorization</code> in both the catalog and export for that service only. Keep the caller’s <code>Authorization</code> separate.</p>
     <p>CloudFront uses a P-256 exit-node certificate with hybrid TLS 1.3 key exchange on the viewer connection. Origin TLS negotiates separately. Direct deployments use ML-DSA-65. See the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/aws-pqc-compatibility.md">AWS compatibility notes</a>.</p>
-    <aside class="note">The public <a href="/docs/downloads">downloads</a> are development builds. The shared demo has a single host and synthetic identities. Your own deployment needs its own issuer, keys, durable catalog, monitoring and recovery procedure.</aside>
+    <h2 id="build">Choose a build</h2>
+    <p>The <a href="/docs/downloads">downloads page</a> follows the latest complete development build. For a repeatable deployment, use the same release on the relay and both exit nodes. Verify the archive and its checksum before running either binary.</p>
+    <div class="guide-links">
+      <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/aws-http-production.md#pin-one-verified-build">Pin a release <span>Find the source commit, CI run and verification commands for Linux.</span></a>
+      <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#small-aws-http-deployment">Review the test results <span>See what ran on AWS, what ran in isolation and what to check in your account.</span></a>
+    </div>
+    <aside class="note">The shared demo uses synthetic identities on one host. Use your own issuer, keys, durable catalog, monitoring and recovery procedure for production.</aside>
     <h2 id="checks">Before you route traffic</h2>
     <p>Check each item after you have evidence. This list stays in this tab and clears on reload. It never contacts your relay or asks for a credential.</p>
     <div class="rollout" data-rollout>

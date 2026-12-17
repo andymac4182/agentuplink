@@ -178,13 +178,22 @@ response_body_bytes = 16777216</code></pre>
     </div>
   </div>
   <h2>Try the request on your relay</h2>
-  <p>This walkthrough runs entirely in your browser. The example below needs a running relay, an enrolled exit node and a token with <code>http:invoke</code>. Set <code>TOKEN</code> in your shell, replace the relay hostname and use your catalog IDs.</p>
-  <div class="hp-command"><button type="button" hidden>Copy curl</button><pre><code>curl 'https://relay.example.test:8443/status?detail=1' \
-  -H 'X-Exit-Node-ID: 33333333-3333-4333-8333-333333333333' \
-  -H 'X-Service-ID: 88888888-8888-4888-8888-888888888888' \
-  -H @- &lt;&lt;EOF
+  <p>This walkthrough runs entirely in your browser. The example below needs a running relay, an enrolled exit node and a token with <code>http:invoke</code>. Use Bash and curl with OpenSSL 3.5 or newer for hybrid TLS 1.3. Replace the relay hostname and catalog IDs before running the command. Enter the caller token at the hidden prompt.</p>
+  <div class="hp-command"><button type="button" hidden>Copy curl</button><pre><code>(
+  set +ax
+  set -euo pipefail
+  unset TOKEN
+  read -rs -p 'Short-lived caller token &gt; ' TOKEN
+  printf '\n'
+  curl -q --proto '=https' --tlsv1.3 --curves X25519MLKEM768 \
+    --max-time 30 \
+    -H 'X-Exit-Node-ID: 33333333-3333-4333-8333-333333333333' \
+    -H 'X-Service-ID: 88888888-8888-4888-8888-888888888888' \
+    'https://relay.example.test:8443/status?detail=1' \
+    --header @- &lt;&lt;HEADERS
 Authorization: Bearer $TOKEN
-EOF</code></pre></div>
+HEADERS
+)</code></pre></div>
   <p>The relay consumes the routing headers and its relay bearer. In the optional Envoy flow below, a distinct <code>X-Authorization</code> workload bearer is forwarded only when both records opt in. The exit node chooses the origin from its service configuration. With this example, the service receives <code>GET https://api.example.com/status?detail=1</code>. To use another service, register it, grant access and configure its export on the exit node.</p>
   <section id="envoy" class="hp-envoy" aria-labelledby="hp-envoy-title">
     <div class="hp-envoy-head">
@@ -342,12 +351,21 @@ forward_authorization = true</code></pre>
       <p>Give each exit node its own ID, mTLS key and certificate, and an exact per-exit-node Redis grant for <code>http:invoke</code>. Register the same service on both exit nodes. Add the following group ID to each <code>[service]</code> section.</p>
       <pre><code>exit_node_group_id = "77777777-7777-4777-8777-777777777777"</code></pre>
       <p>Each exit node opens its own two sockets to the relay. Its export maps the shared service ID to its own configured origin.</p>
-      <pre><code>curl 'https://relay.example.test:8443/status?detail=1' \
-  -H 'X-Exit-Node-Group-ID: 77777777-7777-4777-8777-777777777777' \
-  -H 'X-Service-ID: 88888888-8888-4888-8888-888888888888' \
-  -H @- &lt;&lt;EOF
+      <pre><code>(
+  set +ax
+  set -euo pipefail
+  unset TOKEN
+  read -rs -p 'Short-lived caller token &gt; ' TOKEN
+  printf '\n'
+  curl -q --proto '=https' --tlsv1.3 --curves X25519MLKEM768 \
+    --max-time 30 \
+    -H 'X-Exit-Node-Group-ID: 77777777-7777-4777-8777-777777777777' \
+    -H 'X-Service-ID: 88888888-8888-4888-8888-888888888888' \
+    'https://relay.example.test:8443/status?detail=1' \
+    --header @- &lt;&lt;HEADERS
 Authorization: Bearer $TOKEN
-EOF</code></pre>
+HEADERS
+)</code></pre>
       <p>See <a href="/docs/tenant-routing">tenant routing</a>, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-proxy.md#active-active-client-groups">group registration and failure behavior</a> and <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/device-certificate-lifecycle.md">how each key binds to one exit node</a>.</p>
     </div>
     <dl class="hp-ha-outcomes" aria-label="Active-active outcomes without JavaScript">
@@ -359,4 +377,4 @@ EOF</code></pre>
   </section>
   <h2>Match the four configurations</h2>
   <dl class="hp-files"><div><dt><a href="https://github.com/andymac4182/agentuplink/blob/main/examples/http-proxy-client.toml">http-proxy-client.toml</a></dt><dd>The exit node connects to the distribution. Each service UUID maps to one fixed HTTP or HTTPS origin.</dd></div><div><dt><a href="https://github.com/andymac4182/agentuplink/blob/main/examples/cloudfront-relay.toml">cloudfront-relay.toml</a></dt><dd>The two listeners use distinct authentication rules. The relay trusts the exit-node CA and the pinned CloudFront origin key separately.</dd></div><div><dt><a href="https://github.com/andymac4182/agentuplink/blob/main/examples/m6-catalog-proxy.toml">m6-catalog-proxy.toml</a></dt><dd>The exit-node certificate, service and user grant must agree with the two selectors and the token subject.</dd></div><div><dt><a href="https://github.com/andymac4182/agentuplink/blob/main/deploy/aws/http-proxy.yaml">http-proxy.yaml</a></dt><dd>The distribution forwards exit-node upgrades only. The demo places the relay and its local TLS Redis on one EC2 host.</dd></div></dl>
-  <p>Read the <a href="https://github.com/andymac4182/agentuplink/blob/main/deploy/aws/README.md">AWS demo guide</a> for setup, costs and cleanup. See <a href="/docs/architecture">Architecture</a> for the private HTTP/3 link used when a different relay owns the exit node.</p><section class="provenance"><h2>Source & review</h2><p>Reviewed against <code>5a96b6a9047b</code> on 2026-12-17. Based on <code>docs/cloudfront.md</code>, <code>docs/http-proxy.md</code>, <code>examples/envoy/envoy.yaml</code>, <code>deploy/aws/http-proxy.yaml</code>. Historical test evidence is not a new test run.</p></section></main></div><footer class="site-footer wrap"><p>Agent Uplink for desktops and servers.</p><nav aria-label="Footer"><a href="/docs/setup">Setup</a><a href="/docs/architecture">Architecture</a><a href="/docs/support">Support boundaries</a><a href="/">Agent Uplink home</a></nav></footer></body></html>
+  <p>Read the <a href="https://github.com/andymac4182/agentuplink/blob/main/deploy/aws/README.md">AWS demo guide</a> for setup, costs and cleanup. See <a href="/docs/architecture">Architecture</a> for the private HTTP/3 link used when a different relay owns the exit node.</p><section class="provenance"><h2>Source & review</h2><p>Reviewed against <code>175afc946ca1</code> on 2026-12-17. Based on <code>docs/cloudfront.md</code>, <code>docs/http-proxy.md</code>, <code>examples/envoy/envoy.yaml</code>, <code>deploy/aws/http-proxy.yaml</code>. Historical test evidence is not a new test run.</p></section></main></div><footer class="site-footer wrap"><p>Agent Uplink for desktops and servers.</p><nav aria-label="Footer"><a href="/docs/setup">Setup</a><a href="/docs/architecture">Architecture</a><a href="/docs/support">Support boundaries</a><a href="/">Agent Uplink home</a></nav></footer></body></html>

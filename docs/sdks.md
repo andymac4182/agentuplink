@@ -47,12 +47,14 @@ development pre-releases and platform archives when a matching build exists.
 Those archives are not a production signing or notarisation claim. Verify the
 published checksum and provenance policy before placing one in a company image.
 
-Check a profile before starting the process:
+Validate the paired HTTP proxy and CloudFront configuration templates before
+starting the processes. These commands only check the documents. Replace
+example values before serving traffic.
 
 ```sh
-cargo run --locked -p tunnel-exit-node -- check-config examples/client.toml
+cargo run --locked -p tunnel-exit-node -- config check --config examples/http-proxy-client.toml
 cargo run --locked -p tunnel-relay -- check-serve-config \
-  --config examples/m1-relay.toml
+  --config examples/cloudfront-relay.toml
 ```
 
 The [reusable-crate guide](reusable-crates.md) is for Rust programs that need a
@@ -258,25 +260,29 @@ These examples use synthetic UUIDs and placeholder tokens. Store real tokens in
 the caller's secret manager or token provider. Never commit a token, private
 key, certificate chain or unredacted request body.
 
-The Rust example above uses `tunnel-caller`. The same boundary is an HTTPS
-contract, so it can also be checked with `curl`:
-
 ### HTTPS wire contract with curl
 
-The HTTPS wire contract is language-neutral, so a Rust service can first prove
-its integration with `curl` and then use its own HTTPS client. This targets a
-standalone relay listener serving `http-proxy-v1`:
+Use Bash and curl with OpenSSL 3.5 or newer. Replace the relay hostname
+and catalog IDs before pasting this block. Enter the caller token at the
+hidden prompt. The command sends the header through standard input and
+requires hybrid TLS 1.3 to the relay.
 
-```sh
-read -r -s TOKEN
-printf '\n'
-curl 'https://relay.example.test:8443/status?detail=1' \
-  -H 'X-Exit-Node-ID: 33333333-3333-4333-8333-333333333333' \
-  -H 'X-Service-ID: 88888888-8888-4888-8888-888888888888' \
-  -H @- <<EOF
+```bash
+(
+  set +ax
+  set -euo pipefail
+  unset TOKEN
+  read -rs -p 'Short-lived caller token > ' TOKEN
+  printf '\n'
+  curl -q --proto '=https' --tlsv1.3 --curves X25519MLKEM768 \
+    --max-time 30 \
+    -H 'X-Exit-Node-ID: 33333333-3333-4333-8333-333333333333' \
+    -H 'X-Service-ID: 88888888-8888-4888-8888-888888888888' \
+    'https://relay.example.test:8443/status?detail=1' \
+    --header @- <<HEADERS
 Authorization: Bearer $TOKEN
-EOF
-unset TOKEN
+HEADERS
+)
 ```
 
 The access token must satisfy the configured issuer, audience, expiry and

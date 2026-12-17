@@ -11,6 +11,12 @@ on:
       - 'deploy/monitoring/**'
       - 'deploy/docker/verify-http-proxy.py'
       - 'deploy/docker/test_verify_http_proxy.py'
+      - 'docs/http-proxy.md'
+      - 'docs/sdks.md'
+      - 'site/build-*.cjs'
+      - 'site/test-*.cjs'
+      - 'site/configure-model.js'
+      - 'site/docs/*.html'
       - 'scripts/http-production-check.py'
       - 'scripts/test_http_production_check.py'
       - 'scripts/m6-soak.py'
@@ -40,6 +46,12 @@ on:
       - 'deploy/monitoring/**'
       - 'deploy/docker/verify-http-proxy.py'
       - 'deploy/docker/test_verify_http_proxy.py'
+      - 'docs/http-proxy.md'
+      - 'docs/sdks.md'
+      - 'site/build-*.cjs'
+      - 'site/test-*.cjs'
+      - 'site/configure-model.js'
+      - 'site/docs/*.html'
       - 'scripts/http-production-check.py'
       - 'scripts/test_http_production_check.py'
       - 'scripts/m6-soak.py'
@@ -130,6 +142,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends redis-server
           rustup toolchain install 1.100.1 --profile minimal
           cargo build --locked --bins -p tunnel-relay -p tunnel-exit-node
+      - name: Check published HTTP commands and generated service profiles
+        run: |
+          set -euo pipefail
+          node site/build-docs.cjs
+          git diff --exit-code --stat -- site/docs
+          node site/test-configure.cjs
+          node site/test-service-profiles.cjs
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          node site/test-curl.cjs
       - name: Verify Valkey TLS, ACLs, catalog and durable revocation
         run: |
           python3 -I -B scripts/test-valkey-tls.py --timeout 120

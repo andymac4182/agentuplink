@@ -1,5 +1,6 @@
 // Build-time body for the SDK guide. build-docs.cjs supplies the page title and
 // outer document; this module deliberately exports only the article fragment.
+const { statusCall } = require('./build-curl.cjs');
 const escape = value => String(value)
   .replaceAll('&', '&amp;')
   .replaceAll('<', '&lt;')
@@ -45,15 +46,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("status={}", response.status());
     Ok(())
 }`;
-  const curlExample = `read -r -s TOKEN
-printf '\\n'
-curl 'https://relay.example.test:8443/status?detail=1' \\
-  -H 'X-Exit-Node-ID: 33333333-3333-4333-8333-333333333333' \\
-  -H 'X-Service-ID: 88888888-8888-4888-8888-888888888888' \\
-  -H @- <<EOF
-Authorization: Bearer $TOKEN
-EOF
-unset TOKEN`;
   const nodeExample = `const { createRelayClient } = require('@agentuplink/sdk')
 
 const relay = createRelayClient({
@@ -104,7 +96,7 @@ server.listen(8080)`;
     <tr><td>Existing Node server</td><td><code>@agentuplink/sdk/relay</code></td><td>The wrapper lazily loads optional <code>@agentuplink/relay-napi</code>; Node owns the public listener</td></tr>
     <tr><td>Calling application</td><td><code>tunnel-caller</code>, HTTPS contract or local <code>@agentuplink/sdk</code></td><td>Rust crate is in the workspace; the dependency-free Node package is in this checkout and is not published</td></tr>
   </tbody></table></div>
-  <p>Read the <a href="/docs/sdks">full SDK guide</a>, ${doc('docs/embedding.md', 'embedding reference')} and ${doc('docs/embedding-guide.md', 'integration guide')} for the configuration and certificate contracts.</p>
+  <p>Read the ${doc('docs/sdks.md', 'full SDK guide')}, ${doc('docs/embedding.md', 'embedding reference')} and ${doc('docs/embedding-guide.md', 'integration guide')} for the configuration and certificate contracts.</p>
 
   <h2 id="rust">Rust on exit nodes and calling services</h2>
   <p>The same <code>tunnel-exit-node</code> binary serves the fixed export on a desktop, server or other approved host. The local export owns its destination, so the caller cannot turn an enrolled host into an arbitrary HTTP proxy. A separate <code>tunnel-relay</code> owns the relay listeners and catalog checks.</p>
@@ -112,9 +104,10 @@ server.listen(8080)`;
   <p>Use the pinned Rust toolchain and <code>Cargo.lock</code>. Release archives are development pre-releases, not a claim of company signing or notarisation. <code>tunnel-caller</code> is the bounded HTTPS caller for the dedicated <code>http-proxy-v1</code> profile; ${doc('docs/reusable-crates.md', '<code>tunnel-identity</code>, <code>tunnel-http-forward</code> and the filesystem crates')} cover lower-level boundaries and leave authorization, I/O ownership and cancellation with the caller.</p>
   ${code(rustCaller)}
   <p><code>Caller::call</code> adds <code>X-Exit-Node-ID</code> or <code>X-Exit-Node-Group-ID</code> and <code>X-Service-ID</code>; the group target is only for the dedicated <code>http-proxy-v1</code> listener. Protocol routes such as MCP and files are device-specific. <code>Trust::CustomPem</code> supplies the private relay CA and does not disable certificate verification. <code>require_hybrid: true</code> is strict direct-profile mode: only TLS 1.3 <code>X25519MLKEM768</code> is offered. The default <code>false</code> retains classical groups while AWS-LC prefers hybrid. This controls key exchange independently of ML-DSA-65 certificate public keys and chain signatures. The caller never retries an uncertain transport failure.</p>
-  ${code(`cargo run --locked -p tunnel-exit-node -- check-config examples/client.toml
+  <p>Check the HTTP exit node and CloudFront relay templates without connecting to a relay or Redis. Replace the example IDs, certificate paths and hostnames before serving traffic.</p>
+  ${code(`cargo run --locked -p tunnel-exit-node -- config check --config examples/http-proxy-client.toml
 cargo run --locked -p tunnel-relay -- check-serve-config \\
-  --config examples/m1-relay.toml`)}
+  --config examples/cloudfront-relay.toml`)}
   <p>For active-active service hosts, register the same service UUID separately on each exit node and use one <code>exit_node_group_id</code>. Grants remain exact per tenant, principal, exit node and service. A group is routing, not a wildcard permission.</p>
 
   <h2 id="node-exit">Node and Electron exit nodes</h2>
@@ -133,8 +126,8 @@ cargo run --locked -p tunnel-relay -- check-serve-config \\
   <p>The embedded listener intentionally does not serve <code>http-proxy-v1</code> on its shared listener. Use a dedicated standalone listener for that profile; grouped consumer calls are valid only there. <code>EmbeddedRelay.start</code> remains available from the wrapper, and <code>startRelay</code> is its compatibility factory. Install matching native relay tarballs until npm publication; they do not support Windows or musl Linux.</p>
 
   <h2 id="calling">Calling examples</h2>
-  <p>The Rust example above uses <code>tunnel-caller</code>. The same HTTPS contract can be checked with <code>curl</code>; the bearer token is read from standard input rather than placed in a command argument.</p>
-  ${code(curlExample)}
+  <p>To send a status request from Bash, use curl with OpenSSL 3.5 or newer for hybrid TLS 1.3. Replace the relay hostname and IDs before pasting this block. Enter the caller token at the hidden prompt. Curl reads it through standard input.</p>
+  ${code(statusCall)}
   <p>The token must satisfy issuer, audience, expiry, <code>http:invoke</code> and the exact Redis grant. Replace the first selector with <code>X-Exit-Node-Group-ID</code> for a group, never send both, and expect no redirect following or automatic replay after an ambiguous outcome.</p>
   <h3>Node HTTPS client</h3>
   <p>The dependency-free local SDK keeps the origin fixed, calls the token provider once, rejects reserved caller headers, bounds bodies and never follows redirects or retries:</p>

@@ -7,7 +7,8 @@
 
 use std::process::Command;
 
-const SUBCOMMANDS: [&str; 18] = [
+const SUBCOMMANDS: [&str; 19] = [
+    "demo-enrollment",
     "check-config",
     "check-serve-config",
     "serve",
@@ -56,6 +57,31 @@ fn help_on_every_subcommand_exits_zero_and_prints_the_help() {
     // After other arguments too, and without the subcommand's required ones.
     let output = relay(&["serve", "--config", "absent.toml", "--help"]);
     assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn renewal_help_lists_the_predecessor_and_successor_separately() {
+    let output = relay(&["add-credential", "--help"]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (_, fields) = stdout.split_once("[credential]").expect("renewal record");
+    let fields = fields.split('.').next().expect("record fields");
+    for name in [
+        "tenant",
+        "device",
+        "owner",
+        "previous_credential",
+        "id",
+        "certificate",
+        "overlap_until",
+    ] {
+        assert!(
+            fields
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word == name),
+            "missing {name} in renewal help: {fields}"
+        );
+    }
 }
 
 #[test]

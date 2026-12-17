@@ -92,18 +92,27 @@ Without routing headers, `/readyz` and `/livez` are relay health probes. With bo
 
 ## Safe curl request
 
-Read the token without putting it in a process argument. The heredoc supplies the authorization header on standard input
+Use Bash and curl with OpenSSL 3.5 or newer. Replace the relay hostname
+and catalog IDs before pasting this block. Enter the caller token at the
+hidden prompt. The command sends the header through standard input and
+requires hybrid TLS 1.3 to the relay.
 
-```sh
-read -r -s TOKEN
-printf '\n'
-curl 'https://relay.example.test:8443/status?detail=1' \
-  -H 'X-Exit-Node-ID: 33333333-3333-4333-8333-333333333333' \
-  -H 'X-Service-ID: 88888888-8888-4888-8888-888888888888' \
-  -H @- <<EOF
+```bash
+(
+  set +ax
+  set -euo pipefail
+  unset TOKEN
+  read -rs -p 'Short-lived caller token > ' TOKEN
+  printf '\n'
+  curl -q --proto '=https' --tlsv1.3 --curves X25519MLKEM768 \
+    --max-time 30 \
+    -H 'X-Exit-Node-ID: 33333333-3333-4333-8333-333333333333' \
+    -H 'X-Service-ID: 88888888-8888-4888-8888-888888888888' \
+    'https://relay.example.test:8443/status?detail=1' \
+    --header @- <<HEADERS
 Authorization: Bearer $TOKEN
-EOF
-unset TOKEN
+HEADERS
+)
 ```
 
 The token needs the configured tenant OIDC issuer and audience and the `http:invoke` scope. `/status?detail=1` reaches the fixed `https://api.example.com` origin. A non-success origin status streams back and a redirect is not followed.
@@ -139,18 +148,25 @@ above. Use `set-grant` separately for each user, device and service. A group
 never grants access. An existing direct-only service can stay in place while
 you register a new shared service on each client.
 
-Replace the direct client header in the curl example with the group header
+To address the group, replace the direct exit-node selector with
+`X-Exit-Node-Group-ID`. Keep the same service ID and the same TLS settings.
 
-```sh
-read -r -s TOKEN
-printf '\n'
-curl 'https://relay.example.test:8443/status?detail=1' \
-  -H 'X-Exit-Node-Group-ID: 77777777-7777-4777-8777-777777777777' \
-  -H 'X-Service-ID: 88888888-8888-4888-8888-888888888888' \
-  -H @- <<EOF
+```bash
+(
+  set +ax
+  set -euo pipefail
+  unset TOKEN
+  read -rs -p 'Short-lived caller token > ' TOKEN
+  printf '\n'
+  curl -q --proto '=https' --tlsv1.3 --curves X25519MLKEM768 \
+    --max-time 30 \
+    -H 'X-Exit-Node-Group-ID: 77777777-7777-4777-8777-777777777777' \
+    -H 'X-Service-ID: 88888888-8888-4888-8888-888888888888' \
+    'https://relay.example.test:8443/status?detail=1' \
+    --header @- <<HEADERS
 Authorization: Bearer $TOKEN
-EOF
-unset TOKEN
+HEADERS
+)
 ```
 
 Each ingress relay rotates through authorized, eligible devices in UUID order

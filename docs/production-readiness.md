@@ -11,6 +11,28 @@ The [hosted walkthrough](https://demo.agentuplink.dev/) uses synthetic data
 on one machine. Its availability cannot establish an outage or data-loss
 target for another installation.
 
+### Verified HTTP build
+
+For a small self-hosted installation, the [AWS runbook](aws-http-production.md#pin-one-verified-build)
+pins [`v0.1.0-main.49938343918.175afc946ca1`](https://github.com/andymac4182/agentuplink/releases/tag/v0.1.0-main.49938343918.175afc946ca1).
+This is a reproducible starting point for one relay and a few exits.
+Run the [traffic checks](aws-http-production.md#decide-whether-to-take-traffic)
+before admitting callers in your account. A successful build cannot verify
+your origin policy, identity provider, service grants, backups or alarms.
+
+The following checks finished on 17 December 2026 UTC.
+
+| Scope | Evidence |
+| --- | --- |
+| Source | [All 23 CI jobs](https://github.com/andymac4182/agentuplink/actions/runs/49938343918), [23 applicable native JavaScript jobs](https://github.com/andymac4182/agentuplink/actions/runs/49938343888), [packaging tests](https://github.com/andymac4182/agentuplink/actions/runs/49938343811) and [synthetic AWS fixtures](https://github.com/andymac4182/agentuplink/actions/runs/49938343860) passed. The [rotation run](https://github.com/andymac4182/agentuplink/actions/runs/49938343918/job/153919726553) carried 18,067 records through three default rotations. |
+| Downloads | [Five native builds and verifiers, attestations and publication](https://github.com/andymac4182/agentuplink/actions/runs/49946183229) passed. We independently checked archive and checksum attestations, file hashes and release metadata for both Linux and Mac architectures and the Windows exit-only ZIP. The Linux Arm archive passed all seven checks, 22 CLI probes and 12 negative controls again in a fresh container without networking. These attestations do not provide developer signing or macOS notarization. |
+| Containers | The [Intel/AMD](https://github.com/andymac4182/agentuplink/actions/runs/49948762218/job/153955827032) and [Arm](https://github.com/andymac4182/agentuplink/actions/runs/49948762218/job/153955827119) tests each ran the relay and two exits. All four [published platform digests](aws-http-production.md#pin-the-container-images) matched the tested image indexes. Each executable matched its attested native archive. We checked for SPDX and SLSA metadata and repeated the [isolated HTTP test](../deploy/docker/verify-http-proxy.md) on Arm. It covered anonymous refusal, direct and group selection, failover and retained revocation across both relay and Redis restarts. |
+| Optional Envoy | Using the packaged Apple Silicon binaries with the [local fixtures](../examples/envoy/README.md), both exits reached both Envoys and both virtual hosts. The Node SDK called the group. The relay kept caller and workload credentials separate. Requests still succeeded with one gateway offline and then with one exit offline. A failed authorization check and an unavailable authorization service each produced zero backend calls. |
+| Enrollment and recovery | The same packaged programs passed the [enrollment exercise](../deploy/aws/verify-enrollment.py), including scoped revocation. All 18 [recovery cases](recovery-cli.md#rehearse-a-release-before-admitting-traffic) passed against an isolated Redis primary. They covered restoring synthetic records, retaining revocations and refusing stale or replayed approvals. |
+
+The packaged exercises used isolated fixtures. The measurements below
+describe a separate AWS installation running an earlier pinned release.
+
 ### Hosted HTTP rehearsal on 16 December 2026 UTC
 
 The demo used the [verified Arm64 build at `b246d52d`](https://github.com/andymac4182/agentuplink/releases/tag/v0.1.0-main.49884541879.b246d52dee43)
@@ -25,6 +47,17 @@ with the guest instructions, selector and live monitor updates tracked in
 | Enrollment | Two new Secure Enclave identities joined a separate test group. On Ubuntu Arm the Bash installer ran without Python. That exit used a software key and stayed outside the group. The issued leaves lasted at most one hour. The test covered offline selection, resuming a member and revoking all three registrations. |
 | Restart and rotation | All 92 durable catalog records matched across a controlled restart using the current Redis AOF. Both exits rotated their data sockets with no receive timeouts observed. A separate local run exchanged 106,632 records across three default 300-second rotations. |
 | Failure and return | Each Envoy and then each exit was offline for 38 seconds in turn. The first rehearsal found a stale status indicator after an exit returned. With the independent monitors installed, 40 of 40 group reads and 25 of 26 direct reads succeeded. The single 503 was a direct call to the stopped exit. All four processes recovered and both cards reported ready. |
+
+On 17 December 2026 UTC, the [operator smoke check](http-production-check.md)
+reached the public relay on port 8443 using TLS 1.3 with
+`X25519MLKEM768`. The anonymous request returned 401. The authenticated
+group request and both direct requests returned 200. The Mac shortcut
+sent two more group requests, one per exit, and preserved the path and
+query. A separate [guest check](../deploy/aws/check-guest.py) on port 443
+confirmed both exit nodes, both Envoys and token exchange before signing
+out. The two exit certificates expire on 30 January 2027 and the public
+HTTPS certificates on 16 March 2027. Review or remove the
+demo on 16 January 2027. The stack has no automatic expiry.
 
 Other guests can make consecutive group calls land on the same exit.
 Select **Hosted A** and **Hosted B** individually to demonstrate both.
@@ -41,9 +74,19 @@ against the chosen release and actual deployment.
 
 ### Shared capacity
 
+The [121-minute soak](https://github.com/andymac4182/agentuplink/actions/runs/49924864258/job/153872916180)
+on `4f4f6fb4` kept one direct WebSocket session across 24 rotations.
+All 72,600 echo requests and 14,520 MCP calls succeeded. The backend
+recorded exactly one extra invocation for warmup. No MCP session leak
+or cleanup failure was reported. The p95 latencies were 5.05 ms for echo
+and 5.65 ms for MCP. The slowest echo took 502.49 ms. Relay resident
+memory averaged 27,250 KiB in the second quarter and 27,300 KiB in the
+last. The relay used at most 27 file descriptors in the samples.
+These measurements cover synthetic traffic on a single Linux runner.
+They do not measure the CloudFront, HTTP proxy, exit-group or Envoy paths.
+
 The [hosted load and fairness run](https://github.com/andymac4182/agentuplink/actions/runs/49924864258/job/153872917248)
-on `4f4f6fb4` exercised echo and MCP on a GitHub runner using synthetic
-traffic. It measured a different path from the AWS HTTP demo. The load
+on the same revision exercised echo and MCP separately. The load
 steps completed 1,011,373 requests and refused 17,613 before dispatch.
 The first refusals appeared at 96 concurrent echo workers and 64 MCP workers.
 

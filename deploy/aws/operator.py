@@ -70,11 +70,19 @@ def _group_command(domain, group, service):
     for value in (group, service):
         if not value or str(uuid.UUID(value)) != value:
             raise ValueError("Use the assigned group and HTTP service UUIDs")
-    return f"""echo 'Making two requests to the same hosted group. Compare the exit node names.'
+    # Homebrew curl is keg-only. The macOS system build can use LibreSSL.
+    return f"""export PATH="/opt/homebrew/opt/curl/bin:/usr/local/opt/curl/bin:$PATH"
+unset SSLKEYLOGFILE
+if ! curl -q --version | grep -Eq '^curl .* OpenSSL/(3[.]([5-9]|[1-9][0-9]+)|[4-9][.][0-9]+)[.]'; then
+  echo 'This shortcut needs curl with OpenSSL 3.5 or newer for hybrid TLS. Check the Homebrew curl installation.' >&2
+  exit 1
+fi
+echo 'Making two requests to the same hosted group. Compare the exit node names.'
 for attempt in 1 2; do
   python3 -I -B "$scripts/prepare.py" token --bundle "$PWD" --ttl 60 |
     sed 's/^/Authorization: Bearer /' |
     curl -q --fail --show-error --silent --proto '=https' --max-time 20 \\
+      --tlsv1.3 --tls-max 1.3 --curves X25519MLKEM768 \\
       -H @- -H 'X-Exit-Node-Group-ID: {group}' -H 'X-Service-ID: {service}' \\
       'https://{domain}:8443/status?detail=1'
 done

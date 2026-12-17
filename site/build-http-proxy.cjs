@@ -1,23 +1,13 @@
 // Build-time content for the HTTP proxy walkthrough. Each step describes
 // the active path in travel order. The browser only selects existing content.
 const repo = 'https://github.com/andymac4182/agentuplink/blob/main/';
-const device = '33333333-3333-4333-8333-333333333333';
+const { device, group, service, target, statusCall, groupCall } = require('./build-curl.cjs');
 const deviceB = '44444444-4444-4444-8444-444444444444';
-const group = '77777777-7777-4777-8777-777777777777';
-const service = '88888888-8888-4888-8888-888888888888';
 const client = 'examples/http-proxy-client.toml';
 const relay = 'examples/cloudfront-relay.toml';
 const catalog = 'examples/m6-catalog-proxy.toml';
 const aws = 'deploy/aws/http-proxy.yaml';
 const envoyExample = 'examples/envoy/README.md';
-const target = '/status?detail=1';
-const curl = `curl 'https://relay.example.test:8443${target}' \\
-  -H 'X-Exit-Node-ID: ${device}' \\
-  -H 'X-Service-ID: ${service}' \\
-  -H @- <<EOF
-Authorization: Bearer $TOKEN
-EOF`;
-
 const steps = [
   {
     phase: 'Connect', label: 'Viewer TLS', path: 'client edge',
@@ -212,8 +202,8 @@ function render() {
     </div>
   </div>
   <h2>Try the request on your relay</h2>
-  <p>This walkthrough runs entirely in your browser. The example below needs a running relay, an enrolled exit node and a token with <code>http:invoke</code>. Set <code>TOKEN</code> in your shell, replace the relay hostname and use your catalog IDs.</p>
-  <div class="hp-command"><button type="button" hidden>Copy curl</button><pre><code>${escape(curl)}</code></pre></div>
+  <p>This walkthrough runs entirely in your browser. The example below needs a running relay, an enrolled exit node and a token with <code>http:invoke</code>. Use Bash and curl with OpenSSL 3.5 or newer for hybrid TLS 1.3. Replace the relay hostname and catalog IDs before running the command. Enter the caller token at the hidden prompt.</p>
+  <div class="hp-command"><button type="button" hidden>Copy curl</button><pre><code>${escape(statusCall)}</code></pre></div>
   <p>The relay consumes the routing headers and its relay bearer. In the optional Envoy flow below, a distinct <code>X-Authorization</code> workload bearer is forwarded only when both records opt in. The exit node chooses the origin from its service configuration. With this example, the service receives <code>GET https://api.example.com${target}</code>. To use another service, register it, grant access and configure its export on the exit node.</p>
   <section id="envoy" class="hp-envoy" aria-labelledby="hp-envoy-title">
     <div class="hp-envoy-head">
@@ -371,7 +361,7 @@ forward_authorization = true</code></pre>
       <p>Give each exit node its own ID, mTLS key and certificate, and an exact per-exit-node Redis grant for <code>http:invoke</code>. Register the same service on both exit nodes. Add the following group ID to each <code>[service]</code> section.</p>
       <pre><code>exit_node_group_id = "${group}"</code></pre>
       <p>Each exit node opens its own two sockets to the relay. Its export maps the shared service ID to its own configured origin.</p>
-      <pre><code>${escape(curl.replace('X-Exit-Node-ID: ' + device, 'X-Exit-Node-Group-ID: ' + group))}</code></pre>
+      <pre><code>${escape(groupCall)}</code></pre>
       <p>See <a href="/docs/tenant-routing">tenant routing</a>, ${link('docs/http-proxy.md#active-active-client-groups', 'group registration and failure behavior')} and ${link('docs/device-certificate-lifecycle.md', 'how each key binds to one exit node')}.</p>
     </div>
     <dl class="hp-ha-outcomes" aria-label="Active-active outcomes without JavaScript">

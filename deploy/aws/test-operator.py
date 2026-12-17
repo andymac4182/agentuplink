@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,57 @@ sys.path.insert(0, str(ROOT))
 SPEC = importlib.util.spec_from_file_location("demo_operator", ROOT / "operator.py")
 demo = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(demo)
+
+
+class HostedGroup(unittest.TestCase):
+    def run_shortcut(self, backend):
+        group = "77777777-7777-4777-8777-777777777777"
+        service = "88888888-8888-4888-8888-888888888888"
+        # Test the generated body on the Mac's actual shell where available.
+        # Stub the issuer and HTTP client so this never needs a private bundle.
+        shell = shutil.which("zsh") or "/bin/bash"
+        checks = r"""
+set -euo pipefail
+scripts=.
+python3() {
+  echo 'issuer ran' >&2
+  echo synthetic
+}
+curl() {
+  if [[ "$*" == "-q --version" ]]; then
+    echo "curl 8.20.0 (test) libcurl/8.20.0 $backend"
+    return
+  fi
+  [[ "$1" == -q && "$*" == *"--proto =https"* && "$*" == *"--tlsv1.3"* ]]
+  [[ "$*" == *"--curves X25519MLKEM768"* && "$*" == *"-H @-"* ]]
+  [[ "$*" != *"synthetic"* && -z "${SSLKEYLOGFILE-}" ]]
+  [[ "$*" == *"X-Exit-Node-Group-ID: $group"* && "$*" == *"X-Service-ID: $service"* ]]
+  [[ "$*" == *"https://demo.example.test:8443/status?detail=1" ]]
+  IFS= read -r header
+  [[ "$header" == "Authorization: Bearer synthetic" ]]
+  echo 'request passed'
+}
+"""
+        command = demo._group_command("demo.example.test", group, service)
+        return subprocess.run([shell, "-f", "-c", checks + command],
+                              env={"PATH": "/usr/bin:/bin", "group": group, "service": service,
+                                   "backend": backend, "SSLKEYLOGFILE": "unexpected"},
+                              capture_output=True, text=True, timeout=5)
+
+    def test_hybrid_curl_sends_two_group_requests(self):
+        result = self.run_shortcut("OpenSSL/3.6.4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("request passed"), 2)
+        self.assertEqual(result.stderr.count("issuer ran"), 2)
+
+    def test_unsupported_tls_backend_never_issues_a_token(self):
+        for backend in ("LibreSSL/3.3.6", "OpenSSL/3.4.1"):
+            with self.subTest(backend=backend):
+                result = self.run_shortcut(backend)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("OpenSSL 3.5", result.stderr)
+                self.assertNotIn("issuer ran", result.stderr)
+                self.assertNotIn("request passed", result.stdout)
 
 
 class TerminalShortcuts(unittest.TestCase):

@@ -50,8 +50,9 @@ It verifies the portal API. Use a real browser to check the visual walkthrough.
   Sign out when done.
   The browser has at most ten minutes, bounded by the test token lifetime.
   On the prepared Mac, `agentuplink-call` performs the same pair
-  of requests with curl. It pipes the authorization header to curl and
-  keeps the bearer token out of the command line.
+  of group requests with curl. It requires hybrid TLS 1.3 on the caller
+  connection. It pipes the authorization header to curl and keeps the
+  bearer token out of the command line.
 - **Connect an exit node you own.** Open `/enroll` on the admin phone. On
   the prepared Mac, run `agentuplink-password` or double-click **Copy
   enrollment password.command** in Finder. Paste that password only into the
@@ -272,14 +273,16 @@ printed by the pairing step. To call the operator exit node, use the exit-node
 and service IDs in `$B/relay/records.toml`. Use the stack’s `ConsumerUrl`.
 The signing helper writes a five-minute, single-subject token to a pipe
 and refuses to print to a terminal. Keep shell tracing and curl verbosity
-off. This is an offline demo issuer. Use your own identity provider and
+off. Use curl linked to OpenSSL 3.5 or newer for the hybrid caller connection.
+This is an offline demo issuer. Use your own identity provider and
 lifecycle management for real users.
 
 ```sh
 RELAY=https://demo.example.com:8443
 python3 -B -P deploy/aws/prepare.py token --bundle "$B" |
   sed 's/^/Authorization: Bearer /' |
-  curl --silent --show-error --fail-with-body --max-time 20 \
+  curl -q --silent --show-error --fail-with-body --max-time 20 --proto '=https' \
+    --tlsv1.3 --tls-max 1.3 --curves X25519MLKEM768 \
     -H @- -H "X-Exit-Node-ID: $EXIT_NODE" -H "X-Service-ID: $SERVICE" \
     "$RELAY/status?detail=1"
 ```
@@ -372,14 +375,21 @@ with independent identities and status services. They share the EC2 failure
 domain. For a high-availability deployment, place them on separate hosts.
 
 On the operator Mac, install the Finder launchers and optional Terminal commands.
+Set `RELEASE_BIN` to the verified release's `bin` directory. Set `GROUP_ID`
+and `SERVICE_ID` to the two UUIDs from the group target above.
 
 ```sh
-python3 -B deploy/aws/operator.py --bundle "$B" --domain "$DEMO_DOMAIN" --terminal-shortcuts
+python3 -B deploy/aws/operator.py --bundle "$B" --domain "$DEMO_DOMAIN" \
+  --bin "${RELEASE_BIN:?set the verified bin directory}" \
+  --group "${GROUP_ID:?set the hosted group UUID}" \
+  --service "${SERVICE_ID:?set the shared status service UUID}" --terminal-shortcuts
 ```
 
-Use `--bin` to select a verified release's `bin` folder. To install
-`agentuplink-call` and `agentuplink-check`, also supply `--group` and `--service` with the
-two UUIDs from the group target in `host/replica/phone/tester.json`.
+Omitting both group options leaves out `agentuplink-call` and `agentuplink-check`.
+The curl shortcut looks for Homebrew curl on Apple Silicon and Intel first.
+It checks for OpenSSL 3.5 or newer before asking the demo issuer for a token.
+If the Mac has only the bundled LibreSSL build, use `agentuplink-check`
+for the guest portal or install a compatible curl for the direct caller.
 Omit `--terminal-shortcuts` for Finder only. If `~/.local/bin` is outside
 your shell's search path, run `~/.local/bin/agentuplink-approve` or use a
 quoted Finder path such as `"$B/Approve phone.command"`. Only approve an

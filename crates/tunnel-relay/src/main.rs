@@ -1222,10 +1222,11 @@ fn print_help() {
                                   in a provisioned namespace while the relay serves.\n\
          revoke-grant --config PATH --tenant UUID --user UUID --device UUID --service UUID [--dry-run]\n\
          revoke-device --config PATH --tenant UUID --device UUID [--dry-run]\n\
-         add-credential uses a [credential] record with tenant, device, owner,\n\
-                                  previous_credential, certificate and overlap_until;\n\
-                                  it verifies the new client certificate against\n\
-                                  the configured device CA before writing.\n\
+         add-credential requires a [credential] record with tenant, device, owner,\n\
+                                  previous_credential, id, certificate and overlap_until.\n\
+                                  Choose a fresh id for the successor and save it before\n\
+                                  submitting the record. The relay verifies the new\n\
+                                  certificate against the device CA before writing.\n\
          revoke-credential --config PATH --tenant UUID --device UUID --credential UUID [--dry-run]\n\
                                   Revoke a grant, a device (its credentials, grants and\n\
                                   live session) or one device credential.\n\

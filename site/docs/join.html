@@ -44,10 +44,20 @@ tunnel-exit-node doctor --config ~/agentuplink-device/client.toml</code></pre>
     <h2>5. Connect</h2>
     <pre><code>tunnel-exit-node connect --config ~/agentuplink-device/client.toml --json</code></pre>
     <p>It runs in the foreground and reports <code>"state":"ready"</code>, then <code>"phase":"active"</code>. The device uses the operator's configured outbound port, 9443 in this example. Default data rotation is every 300 seconds; network loss triggers reconnect with backoff. Ctrl-C requests an orderly stop. Exit 7 <code>OWNER_BUSY</code> can mean another connector or a retained owner lease; exit 3 <code>CREDENTIAL_ERROR</code> requires checking enrollment. Investigate exit 1 <code>PROTOCOL_ERROR</code> with the operator rather than blindly retrying. Older releases through <code>f9f7abf</code> could misclassify one missing-ACK timeout this way; current main treats that narrow case as retryable transport loss. Reconnect never proves an interrupted operation did not run.</p>
-    <h2>6. Call the echo</h2><p>From any machine with <code>relay-ca.pem</code> and a token. <code>read -rs</code> keeps the token out of history and off screen:</p>
-    <pre><code>read -rs TOKEN
-curl --cacert ~/agentuplink-device/relay-ca.pem \
-  -H "Authorization: Bearer $TOKEN" --data-binary hello \
-  https://RELAY_HOST/v1/devices/DEVICE_UUID/services/SERVICE_UUID/echo</code></pre>
+    <h2>6. Call the echo</h2><p>Use Bash and curl with OpenSSL 3.5 or newer for hybrid TLS 1.3. Check the relay hostname, CA path and IDs before pasting the whole block. Enter your token at the prompt. The token stays out of shell history and curl’s command line.</p>
+    <pre><code>(
+  set +ax
+  set -euo pipefail
+  unset TOKEN
+  read -rs -p 'Short-lived caller token &gt; ' TOKEN
+  printf '\n'
+  curl -q --proto '=https' --tlsv1.3 --curves X25519MLKEM768 \
+    --max-time 30 \
+    --cacert ~/agentuplink-device/relay-ca.pem --data-binary hello \
+    'https://RELAY_HOST/v1/devices/DEVICE_UUID/services/SERVICE_UUID/echo' \
+    --header @- &lt;&lt;HEADERS
+Authorization: Bearer $TOKEN
+HEADERS
+)</code></pre>
     <div class="table-scroll"><table><thead><tr><th>Answer</th><th>Meaning</th></tr></thead><tbody><tr><td>200, <code>my-devicehello</code></td><td>The tunnel works: the device canary followed by your payload.</td></tr><tr><td>503 <code>DEVICE_OFFLINE</code>, not dispatched</td><td>The device is not connected.</td></tr><tr><td>401</td><td>No token, or a token not accepted: expired, wrong issuer, audience or key, or an unknown user.</td></tr><tr><td>403</td><td>A valid token without <code>echo:invoke</code>. Relays built before this was split out, including the one serving <code>agentuplink-relay.fly.dev</code> on 2026-09-25, answer 401 instead.</td></tr><tr><td>404 <code>SERVICE_NOT_FOUND</code></td><td>Wrong service UUID, or no grant for your user.</td></tr><tr><td>503 <code>RESOURCE_EXHAUSTED</code>, not dispatched</td><td>Seen for about half a second at a data-socket rotation. The request did not run; repeat it.</td></tr><tr><td>503 <code>REVERSE_CHANNEL_INTERRUPTED</code>, unknown</td><td>The connection broke mid-request. Repeating an echo is harmless; check side-effecting services first.</td></tr><tr><td>curl error 60</td><td><code>--cacert</code> is missing or names the wrong CA.</td></tr></tbody></table></div>
-    <h2>When you are done</h2><p>Stop <code>connect</code> and ask the operator to revoke your device. A revoked device cannot be reactivated. Delete <code>~/agentuplink-device</code> to remove the private key.</p><section class="provenance"><h2>Source & review</h2><p>Reviewed against <code>5a96b6a9047b</code> on 2026-12-17. Based on <code>docs/join-relay.md</code>, <code>scripts/package_release.py</code>, <code>crates/tunnel-exit-node/src/main.rs</code>. Historical test evidence is not a new test run.</p></section></main></div><footer class="site-footer wrap"><p>Agent Uplink for desktops and servers.</p><nav aria-label="Footer"><a href="/docs/setup">Setup</a><a href="/docs/architecture">Architecture</a><a href="/docs/support">Support boundaries</a><a href="/">Agent Uplink home</a></nav></footer></body></html>
+    <h2>When you are done</h2><p>Stop <code>connect</code> and ask the operator to revoke your device. A revoked device cannot be reactivated. Delete <code>~/agentuplink-device</code> to remove the private key.</p><section class="provenance"><h2>Source & review</h2><p>Reviewed against <code>175afc946ca1</code> on 2026-12-17. Based on <code>docs/join-relay.md</code>, <code>scripts/package_release.py</code>, <code>crates/tunnel-exit-node/src/main.rs</code>. Historical test evidence is not a new test run.</p></section></main></div><footer class="site-footer wrap"><p>Agent Uplink for desktops and servers.</p><nav aria-label="Footer"><a href="/docs/setup">Setup</a><a href="/docs/architecture">Architecture</a><a href="/docs/support">Support boundaries</a><a href="/">Agent Uplink home</a></nav></footer></body></html>

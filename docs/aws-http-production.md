@@ -49,16 +49,23 @@ credentials separate from your installation.
 
 ## Pin one verified build
 
-Choose a [published build](https://github.com/andymac4182/agentuplink/releases)
-whose [CI](https://github.com/andymac4182/agentuplink/actions/workflows/ci.yml)
-and release checks succeeded. Current main archives are development builds.
-Record the full commit, originating CI run ID from the tag, OS, architecture
-and previous working version. Require the same version on the relay and exits
-for the first rollout.
+Use [`v0.1.0-main.49938343918.175afc946ca1`](https://github.com/andymac4182/agentuplink/releases/tag/v0.1.0-main.49938343918.175afc946ca1)
+to reproduce the [release checks](production-readiness.md#verified-http-build).
+Use the same version on the relay and exits for the first rollout. These
+are GitHub development prereleases. Record the commit, source CI run,
+platform, archive digest and previous working version. Check subsequent
+builds independently before changing the pin.
 
-On a matching native Linux host with GitHub CLI, Python and the source checkout,
-set `SHA` to the 40-character commit and `RUN` to that CI run ID before
-running the following in Bash. Use `x86_64-unknown-linux-gnu` for Intel/AMD hosts.
+```bash
+SHA=175afc946ca16b9b8bfaed2be54e649e5cd6ac75
+RUN=49938343918
+```
+
+### Verify the Linux archive
+
+On a matching native Linux host with GitHub CLI, Python and the source
+checkout, run this in the same Bash session as the two variables above.
+Use `x86_64-unknown-linux-gnu` for Intel/AMD hosts.
 
 ```bash
 set -euo pipefail
@@ -83,6 +90,29 @@ binaries. Verify provenance first. For containers, follow the
 [distroless image guide](../deploy/docker/README.md) and keep the exact
 image digests. Run the [two-exit image check](../deploy/docker/verify-http-proxy.md)
 on a separate test network. Check CloudFront independently in either case.
+
+### Pin the container images
+
+These are the [published](https://github.com/andymac4182/agentuplink/actions/runs/49948762218)
+**Linux platform digests** for the same build. Use the pair for your runner
+or host. The [two-exit check](../deploy/docker/verify-http-proxy.md) reads
+`RELAY` and `EXIT_NODE`. Set both in the same shell.
+
+```bash
+# Linux arm64 (AWS Graviton)
+RELAY=ghcr.io/andymac4182/agentuplink/tunnel-relay@sha256:c80dbaa667580b9fc5019126686b265fb16b94be63f567397a9704939bac2cf5
+EXIT_NODE=ghcr.io/andymac4182/agentuplink/tunnel-exit-node@sha256:99188766c9ae7769936e9df88e28d271b805ddde6de7f1e263f7ef52c1a4fbe7
+```
+
+```bash
+# Linux amd64 (Intel or AMD)
+RELAY=ghcr.io/andymac4182/agentuplink/tunnel-relay@sha256:f3557d53254d8b399a01a509efd885141faa39ae044c1f6eb78f9809111cd8d8
+EXIT_NODE=ghcr.io/andymac4182/agentuplink/tunnel-exit-node@sha256:c3f3bf342dd754473f2805981cf95e17f893efcce0a04ced45cef44f8ca0947e
+```
+
+For a new build, recheck the release and source tags, provenance and
+binary contents. Select the digest for your architecture. Do not reuse
+these pins with a different source commit.
 
 ## Prepare the relay and edge
 
@@ -153,6 +183,16 @@ Give the catalog operator the public leaf. See the
 renewal, overlap and revocation. Arrange issuer automation and test a
 real renewal before relying on short lifetimes. A 300-second data rotation
 does not renew a certificate.
+
+Use the [operator procedure](operator.md) while the predecessor is active.
+The replacement record needs both `previous_credential` and a fresh `id`,
+even on builds whose help omits the second field. Restart one exit at a
+time during the overlap. Check its direct route and its sibling before
+retiring the previous credential. The default catalog retains up to 1,024
+registrations per device, including expired and revoked keys. Continuous
+40-minute renewal would reach that limit in about 28 days. Plan controlled
+re-enrollment before that point. Invited demo exits receive a one-hour
+certificate and need a fresh invitation after expiry.
 
 The CloudFront exception uses P-256 viewer credentials with TLS 1.3 and
 `X25519MLKEM768`. The origin handshake has a separate policy. The
