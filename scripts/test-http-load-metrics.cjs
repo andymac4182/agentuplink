@@ -136,6 +136,8 @@ test('summarize reports fixed ranges, deltas and the actor lower bound', () => {
       assert.equal(result.counters.dispatches, 8);
       assert.equal(result.counters.failures.consumerWriteTimeouts, 1);
       assert.equal(result.actorBusyFractionLowerBound, 0.004);
+      assert.equal(result.counters.actorCommands, 5);
+      assert.equal(result.counters.actorBusyMicroseconds, 4000);
       assert.doesNotThrow(() => JSON.stringify(result));
     } finally {
       await close(server);

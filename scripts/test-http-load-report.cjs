@@ -92,6 +92,27 @@ test('escapes hostile values and omits unallowlisted report data', () => {
   assert.match(html, /Other recorded failure/)
 })
 
+test('derives shared actor costs only for a consistent local interval with successful calls', () => {
+  const counters = {actorCommands: 63, actorBusyMicroseconds: 18000}
+  const metrics = {durationMs: 1000, actorBusyFractionLowerBound: 0.018, counters}
+  const view = (overrides = {}, target = 'local') => render(report({
+    target,
+    steps: [step({metrics, attempted:18, failed:0, failures:[], errors:{}, ...overrides})],
+  }))
+  const local = view()
+  assert.match(local, /Actor commands per call/)
+  assert.match(local, /3\.5 commands/)
+  assert.match(local, /1,000 µs/)
+  for (const invalid of [
+    {ok:0, attempted:0}, {failed:1}, {attempted:19}, {metrics:{}},
+    {metrics:{commandsPerCall:90, actorTimePerCall:23}},
+    {metrics:{...metrics, durationMs:1}},
+    {metrics:{...metrics, actorBusyFractionLowerBound:0.1}},
+    {metrics:{...metrics, counters:{...counters, actorCommands:'bad'}}},
+  ]) assert.doesNotMatch(view(invalid), /Actor commands per call|Actor time per call/)
+  assert.doesNotMatch(view({}, 'laptop'), /Actor commands per call|Actor time per call/)
+})
+
 test('keeps only local metric keys and suppresses them for remote targets', () => {
   const local = render(report({
     steps: [step({ metrics: { sampleCount: 2, sampled: { streams: { max: 3 }, queueBytes: { max: 20 } }, counters: { consumerCapacityRefusals: 1 }, secret: 'x' } })],

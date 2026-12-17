@@ -223,6 +223,8 @@ function summarize(samples) {
   const busy = delta(samples, 'actorBusyMicroseconds');
   if (busy > durationUs) throw bad();
   const counters = {
+    actorCommands: delta(samples, 'actorCommands'),
+    actorBusyMicroseconds: busy,
     consumerCapacityRefusals: delta(samples, 'counters.consumerCapacityRefusals'),
     requestRefusalsByStage: mapDelta(samples, 'counters.requestRefusalsByStage', STAGES),
     dispatches: delta(samples, 'counters.dispatches'),

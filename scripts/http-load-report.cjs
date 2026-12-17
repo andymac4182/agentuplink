@@ -109,6 +109,8 @@ const FAILURE_LABELS = Object.freeze({
 const LOCAL_METRICS = Object.freeze({
   sampleCount: { label: 'Metric observations', unit: 'samples' },
   actorBusyFractionLowerBound: { label: 'Actor busy lower bound', unit: '%' },
+  commandsPerCall: { label: 'Actor commands per call', unit: 'commands', derived: true },
+  actorTimePerCall: { label: 'Actor time per call', unit: 'µs', derived: true },
   'sampled.streams.max': { label: 'Peak relay streams', unit: 'streams' },
   'sampled.queueBytes.max': { label: 'Peak relay queue', unit: 'B' },
   'sampled.replayBytes.max': { label: 'Peak replay buffer', unit: 'B' },
@@ -235,13 +237,25 @@ function safeFailureLabels(input) {
   return [...new Set(labels)]
 }
 
-function safeMetricEntries(input, target) {
+function safeMetricEntries(input, target, verifiedCalls) {
   if (target !== 'local' || !input || typeof input !== 'object' || Array.isArray(input)) return []
   const values = {}
   for (const path of Object.keys(LOCAL_METRICS)) {
+    if (LOCAL_METRICS[path].derived) continue
     const max = path === 'actorBusyFractionLowerBound' || path.endsWith('ready.min') || path.endsWith('.consumer')
       ? 1 : MAX_COUNT
     values[path] = finiteNumber(path.split('.').reduce((obj, key) => obj?.[key], input), 0, max)
+  }
+  // Derive ratios only from counters of the same successful measured
+  // interval. Historical reports do not contain these deltas.
+  const commands = count(input.counters?.actorCommands)
+  const busyUs = count(input.counters?.actorBusyMicroseconds)
+  const durationMs = count(input.durationMs, MAX_DURATION_MS)
+  if (verifiedCalls > 0 && commands > 0 && durationMs > 0 &&
+      busyUs !== null && busyUs <= durationMs * 1000 &&
+      values.actorBusyFractionLowerBound === busyUs / (durationMs * 1000)) {
+    values.commandsPerCall = commands / verifiedCalls
+    values.actorTimePerCall = busyUs / verifiedCalls
   }
   return Object.entries(values)
     .filter(([, value]) => value !== null)
@@ -458,7 +472,7 @@ function normalizeStep(input, target) {
     reused: count(input.reused),
     bytesPerSecond: finiteNumber(input.bytesPerSecond, 0, MAX_BYTES),
     intervals,
-    metrics: safeMetricEntries(input.metrics, target),
+    metrics: safeMetricEntries(input.metrics, target, failed === 0 && input.attempted === ok ? ok : null),
     failures,
   }
 }
@@ -765,7 +779,7 @@ function renderMetrics(steps, target) {
   })])
   const relay = keys.length
     ? `${table('Relay counters and sampled gauges',['Metric', ...headings],rows)}
-  <p class="muted">Gauge peaks come from start, end and one-second observations. Short events can fall between samples.</p>`
+  <p class="muted">Gauge peaks come from start, end and one-second observations. Short events can fall between samples. Actor time measures wall time in the shared command loop, including maintenance. Per-call averages include other commands over the same interval.</p>`
     : ''
   const cpu = steps.some(s => s.processes.relay.cpu !== null)
     ? `${table('CPU and resident memory', ['Process', ...headings],processRows)}

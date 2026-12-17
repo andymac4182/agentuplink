@@ -211,6 +211,14 @@ table includes warm-up and connection setup. It shows the final resident
 size and, for timed runs, the highest CPU and resident memory the sampler
 saw at roughly one-second intervals. Shorter spikes can fall between samples.
 
+For successful local steps the relay table also gives **Actor commands per
+call** and **Actor time per call**. The first counts work submitted to the
+shared command loop. The second measures wall time handling those commands,
+including maintenance. Both averages include background work during the
+measurement interval. Compare the same payload and concurrency across
+builds. A change can reduce time in the shared loop by moving work to
+another task. Check total process CPU and response time as well.
+
 To find out whether the caller is limiting throughput, repeat an identical
 local HTTP/2 workload with more caller threads.
 

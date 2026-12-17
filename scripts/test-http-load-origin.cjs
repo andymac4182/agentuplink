@@ -59,19 +59,17 @@ function request(port, options, body) {
 }
 
 function abortedUpload(port) {
-  return new Promise((resolve) => {
-    const client = http.request({
-      host: '127.0.0.1', port, method: 'POST', path: '/load/2/10?upload=4&download=5',
-      headers: { connection: 'close', 'content-length': '4' }, agent: false,
-    });
-    let done = false;
-    const finish = () => { if (!done) { done = true; resolve(); } };
-    client.once('error', finish);
-    client.once('close', finish);
-    client.once('socket', () => {
-      client.write(Buffer.alloc(1, 0x78));
-      const timer = setTimeout(() => client.destroy(), 20);
-      timer.unref();
+  return new Promise((resolve, reject) => {
+    // Half-close after one byte of a declared four-byte body. Wait for
+    // the origin to close its half before requesting the final counters.
+    const socket = net.createConnection({host:'127.0.0.1', port});
+    socket.once('error', reject);
+    socket.once('close', () => resolve());
+    socket.setTimeout(3000, () => socket.destroy(new Error('origin did not close the partial POST')));
+    socket.resume();
+    socket.once('connect', () => {
+      socket.end('POST /load/2/10?upload=4&download=5 HTTP/1.1\r\n' +
+        'Host: 127.0.0.1\r\nConnection: close\r\nContent-Length: 4\r\n\r\nx');
     });
   });
 }
