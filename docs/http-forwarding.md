@@ -164,6 +164,103 @@ Starting transport progress budgets: first HEAD within 10 seconds after OPENED, 
 
 Reserve bounded control capacity for cancellation, reset/error handling, drain acknowledgments, and terminal status. A credit-stalled BODY cannot prevent the owner from processing cancellation. Do not hold a shared mutex across socket, HTTP-body, or child-process I/O; supervise separate directional pumps with one exchange owner and explicit shared terminal state.
 
+### Large proxy uploads
+
+When the receiving relay owns the exit and the validated request declares
+more than 64 KiB, the HTTP proxy can send up to four already queued fragments
+in one tunnel DATA frame. It never waits to fill a batch. The decoder reads
+the same ordered byte stream, so a HEAD or END record may share a frame with
+BODY bytes. A FIN, RESET or fragment that would exceed the limit stays next
+in line. All included bytes remain charged until the carrier accepts the
+write or cancellation drops it. An urgent reset can still interrupt a blocked
+write.
+
+Peer validation, other protocols, smaller requests, requests without a
+declared length and the response path keep their original fragment order
+without combining writes.
+
+### HTTP windows on smaller relays
+
+An exit advertising `http-window-split-v1` in `HELLO` can split a
+response record across small writes. The relay picks the two directions
+independently when it sends `OPEN`. The exit sends responses using
+`initial_send_window` and receives requests using `initial_receive_window`.
+The owner uses the opposite directions. Neither side shrinks an existing
+grant when another stream opens, a socket rotates or a session recovers.
+
+* **Requests.** Initial credit is the smallest of 128 KiB, one sixteenth
+  of the relay's data limit and the exit's advertised ceiling. The data
+  limit excludes 128 KiB reserved for control. A 256 KiB session at
+  either end starts with 8 KiB. At the default 4 MiB relay and 8 MiB
+  exit it starts with 128 KiB.
+* **Responses.** Each starts with at most the request credit. The relay
+  sets aside at most three quarters of its data limit, capped at 2.5 MiB,
+  for response windows. It counts all active grants, even on empty streams.
+  The exit also limits outstanding replay locally. It leaves the smaller
+  of 256 KiB or half the bulk budget available for inbound traffic, then
+  divides the rest by three for replay, encoded frames and waiting writes.
+  This local response pool has the same 2.5 MiB ceiling.
+* **Under load.** At default sizes a new stream can get the full 128 KiB
+  for each of the first 13 simultaneous responses. The [budget calculation](../crates/tunnel-http-bridge/src/stream.rs)
+  leaves at least 16 KiB for each of the remaining slots. A new stream
+  gets up to its equal share of the pool, rounded down to a power of
+  two, subject to space already promised. A read restores only the
+  bytes it consumed. An ACK releases replay without increasing credit.
+
+An older exit needs credit for a whole 64 KiB response record. A lone
+request gets at least that much response credit, up to 128 KiB. While
+another reader is active, a new one gets 64 KiB. Before dispatch, the
+owner counts existing queue charges, the unused part of each live
+reader's window and the proposed grant against the same three-quarter,
+2.5 MiB limit. Buffered responses count once. Unacknowledged request
+bytes still count after cancellation. With a 256 KiB queue only one
+legacy response fits. At defaults a 128 KiB response and 38 more
+64 KiB grants can fit if no other bytes are charged.
+
+When a live reader can free room, a caller waits up to one second in
+total. Closing any reader wakes it. The owner rechecks the same session,
+grant, token lifetime and available room before sending an OPEN.
+If no reader can free space or the wait expires, the caller receives
+HTTP 429 `STREAM_LIMIT` before dispatch. Pressure that develops
+[after dispatch](m4-47-data-boundary.md) can still interrupt an
+individual stream. No POST is replayed.
+
+The relay advertises 1 MiB of [HTTP/2 connection credit](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.2)
+to callers. A single upload can use all of it by default. With a relay
+queue **below 1,152 KiB**, the data budget divided by 16 is less than
+one full record. A request may have to wait for the legacy slot above.
+The listener then limits each HTTP/2 upload to 128 KiB, leaving room
+for the active upload to finish. Eight paused streams can still fill
+the connection. The relay chooses the setting before it knows the exit,
+so it also applies to new exits on that listener. On a high-latency path
+this can [slow a single upload](production-readiness.md#caller-latency).
+On larger relays an upload waiting for a legacy slot can hold all
+the connection credit until admission or the one-second refusal.
+Limit concurrency while [upgrading older exits](production-readiness.md#mixed-versions).
+The caller sets its own windows for response bodies.
+
+Start the updated relay before the exits. An older owner ignores the
+[exit credit ceiling](protocol.md#flow-control-and-fairness). The updated
+exit still limits outgoing writes, but concurrent uploads can exhaust
+its space for incoming bytes. Keep the default exit queue for any
+[mixed-version testing](production-readiness.md#mixed-versions). For AWS,
+replace the [whole stopped bundle](aws-http-production.md#restart-and-rollback).
+
+Each request write from a local or peer relay fits the smallest of
+the window, 65,536 bytes and `floor((data_limit - 64) / 2)`. The last
+term accounts for replay and the 64-byte frame header. A response write
+fits both the local limit and 65,536 bytes. The exit charges replay and
+the encoded copy together before sequencing. A waiting write already
+counts against the session and moves to the carrier only when both
+copies fit. Splitting records preserves their original byte stream.
+
+A valid HTTP request that reaches an exit with no room even to retain
+the next chunk ends that exchange with `HTTP_STREAM_INTERRUPTED` and
+unknown execution. The exit still checks credit and duplicate identity,
+tracks sequence numbers through the terminal and preserves sibling
+streams. A changed duplicate or a credit violation remains a protocol
+error. Do not replay a POST automatically. See the [queue boundary tests](m4-47-data-boundary.md).
+
 ### Response-head bound and long-lived streams (M4-71)
 
 A long-lived SSE GET keeps its stream: an MCP standalone GET and an ACP connection-scoped stream are exchanges whose response never ends on its own. Before task row M4-71 the connector gave every `http-forward/1` exchange its single-request `limits.operation_timeout_ms` (30 s by default) as the actor's operation deadline and clamped the device bridge's absolute deadline to it, so such a stream was reset 30 s after its OPEN however live it was. The rule now (decided 2026-09-28 by the fix-m4-71 worker under the owner's delegation of trade-offs):
@@ -270,7 +367,7 @@ Gate 3 puts the gate-2 `forward`/`serve` behind the real path: consumer → publ
 - **Carriers and handoffs.** A carrier implements `CarrierWriter` (`data`, `finish`, `reset`) and `CarrierReader` (`next`, plus an out-of-band `reset_signal`). `pump_outbound`/`pump_inbound` move frames between the carrier and the gate-2 channel, which becomes a *handoff* of `HANDOFF_CAPACITY` = 65,536 bytes (one DATA frame); a pump holds at most one frame outside it. A RESET the bridge raises before its FIN preempts an outstanding DATA write (exhausted carrier credit never delays it); a RESET after FIN is written in order, so a completed direction is never truncated; a direction the bridge drops before FIN is reset (`HTTP_STREAM_INTERRUPTED`, `unknown`), never finished. Inbound, a pump waiting on handoff credit reads at most one further event ahead and watches the carrier's signal: a peer RESET before the peer's FIN resets the bridge at once; one after FIN only raises the bridge's signal while the ordered DATA, FIN and RESET are still delivered. Carrier readers are cancel-safe: an outstanding read survives a dropped `next` future.
 - **RESET reason registry.** `tunnel_protocol::reset_reason`: 4001 `AUTHORIZATION_EXPIRED`, 4002 `PROTOCOL`, 4003 `RECORD_LIMIT` (the three codes already in use), 4004 `ADAPTER_FAILURE`, 4005 `CANCELLED`, and 4006 `AUTHORIZATION_STALE` for a deadline or challenge-window lapse without a revocation verdict. A bridge failure maps `HTTP_CANCELLED` to 4005 and every other `HTTP_*` code to 4004. There is no private numeric extension; a receiver rejects an unregistered code on the peer hop.
 - **RESULT_STATUS.** A new control message `RESULT_STATUS {message_id, session_id, epoch, stream_id, operation_id, outcome, detail?}`. `outcome` is one of `succeeded`, `failed`, `cancelled`, `outcome_unknown`; `detail` is `{code, execution}`, each 1–64 bytes of `[A-Za-z0-9_]`, at most 512 serialized bytes; unknown fields are rejected. A connector that resets an HTTP stream sends `RESULT_STATUS` (`cancelled` for `HTTP_CANCELLED`, `outcome_unknown` for `unknown` execution, otherwise `failed`) on the control socket before it queues the RESET on the data socket. The owner correlates it by stream and operation identity and ignores it for a forgotten or non-HTTP stream. Because the two sockets are unordered, a reader that receives the RESET first waits at most 500 ms (local) for the status, then infers `{HTTP_CANCELLED or HTTP_STREAM_INTERRUPTED, unknown}` from the reason alone. The owner never sends `RESULT_STATUS` to a connector, and a connector rejects an unsolicited one as a protocol error.
-- **Service, grant and OPEN.** The catalog service type is `http-forward`; the grant operation and consumer token scope are `http:invoke`. Every path resolves the service through the shared resolver restricted to that type, so an echo service is never reachable through the HTTP route or the reverse. OPEN uses operation `http_forward` with 131,072-byte initial windows in both directions. A connector admits it only for an export configured with `type = "http-forward"` *and* an in-process handler registered through `tunnel_exit_node::connect_with_http_handlers`; otherwise it answers `OPERATION_DENIED`. The M1 profile never admits it.
+- **Service, grant and OPEN.** The catalog service type is `http-forward`; the grant operation and consumer token scope are `http:invoke`. Every path resolves the service through the shared resolver restricted to that type, so an echo service is never reachable through the HTTP route or the reverse. OPEN uses operation `http_forward` with [initial windows](#http-windows-on-smaller-relays) of up to 131,072 bytes in both directions. A connector admits it only for an export configured with `type = "http-forward"` *and* an in-process handler registered through `tunnel_exit_node::connect_with_http_handlers`; otherwise it answers `OPERATION_DENIED`. The M1 profile never admits it.
 - **Public route.** `ANY /v1/devices/{device}/services/{service}/http/{*path}` on the consumer listener. A relay serves it only when started with an `HttpForwardExport` (profile plus `BridgeConfig`); every production caller passes none, so it answers 404 until gate 5. Order: cluster readiness, relay-global admission, bearer verification for `http:invoke`, device and typed service resolution, grant check, per-owner-scope admission. Only then are `authorization` and `cookie` removed: the bearer was verified; a cookie is never an accepted credential in the token profile (docs/cluster.md defers browser sessions), so it is removed without being honored. Every other credential, forwarded-identity or `x-agent-tunnel-*` field is left for the codec to reject (400). The export path is the *undecoded* request target after `/http`, with the original query; `/http` itself is not routed. The exchange deadline is the smaller of the export deadline and the verified token's remaining lifetime.
 - **Peer hop.** A non-owner ingress opens the existing `POST /internal/v1/streams` exchange with `required_scope = http:invoke`; the raw bearer travels only in that authenticated envelope. The owner re-authenticates it, re-resolves the typed service and re-authorizes the grant before admitting the stream. Each `ConsumerChunk` body starts with a tag: `1` DATA (1–65,535 payload bytes), `2` FIN, `3` RESET (reason `u16` BE, `HTTP_*` code index, execution index; the reason must be registered and equal the code's mapping), `4` CREDIT (cumulative consumed encoded bytes and records, `u64` BE each). Each direction has its own window of `PEER_HOP_WINDOW_BYTES` = 196,608 encoded bytes (9 + payload per DATA record, within the 256 KiB per-stream peer budget) and `PEER_HOP_WINDOW_RECORDS` = 64 records. A sender writes DATA only within the window; the receiver reads continuously (so CREDIT and RESET are never stuck behind an unread body), counts a DATA record as consumed when it leaves its queue for the next hop, and closes the hop on a window violation. A writer still accepts RESET after its FIN, and finishes its HTTP/3 send only after its own and the peer's terminal.
 - **Owner relay.** The owner relays the peer hop and its actor stream through two handoffs and remains the only authority for tunnel sequences and credit. It does not re-parse `http-forward/1` records; the ingress and the device both validate against their profile (see below).

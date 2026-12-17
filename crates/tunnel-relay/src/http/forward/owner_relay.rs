@@ -158,6 +158,17 @@ impl<W: CarrierWriter> OwnerRequestWriter<W> {
         }
     }
 
+    async fn admit(&mut self, chunk: Bytes) -> Result<(), CarrierClosed> {
+        // Stage the small framing state instead of keeping a clone of the
+        // payload while the actor tries to take ownership of its allocation.
+        // A cancelled or refused write must leave the tracker untouched.
+        let mut next = self.tracker.clone();
+        next.observe(&chunk);
+        self.inner.data(chunk).await?;
+        self.tracker = next;
+        Ok(())
+    }
+
     async fn fail(&mut self, code: HttpErrorCode) {
         let execution = if self.tracker.snapshot().heads > 0 {
             Execution::Unknown
@@ -211,6 +222,12 @@ fn coalesced_body_payload_split(chunk: &[u8]) -> Option<usize> {
 
 #[allow(clippy::manual_async_fn)]
 impl<W: CarrierWriter> CarrierWriter for OwnerRequestWriter<W> {
+    fn hold_handoff_credit(&self) -> bool {
+        // Keep the original handoff charge through both validation and
+        // admission. Preserve the peer's chunk boundaries for validation.
+        self.inner.hold_handoff_credit()
+    }
+
     fn data(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
         async move {
             if let Err(error) = self.validate(&data) {
@@ -220,17 +237,12 @@ impl<W: CarrierWriter> CarrierWriter for OwnerRequestWriter<W> {
             let mut chunk = data;
             if let Some((prefix_len, point)) = self.hold_split(&chunk) {
                 let prefix = chunk.split_to(prefix_len);
-                let observed = prefix.clone();
-                self.inner.data(prefix).await?;
-                self.tracker.observe(&observed);
+                self.admit(prefix).await?;
                 if let Some(hold) = self.hold.clone() {
                     hold.hold_at(point).await;
                 }
             }
-            let observed = chunk.clone();
-            self.inner.data(chunk).await?;
-            self.tracker.observe(&observed);
-            Ok(())
+            self.admit(chunk).await
         }
     }
 
@@ -472,6 +484,89 @@ mod tests {
         let mut out = Vec::new();
         encode_request_head(&head, policy, &mut out).unwrap();
         out
+    }
+
+    struct RefusingWriter {
+        stall: bool,
+    }
+
+    impl CarrierWriter for RefusingWriter {
+        fn hold_handoff_credit(&self) -> bool {
+            true
+        }
+
+        async fn data(&mut self, data: Bytes) -> Result<(), CarrierClosed> {
+            assert!(
+                data.is_unique(),
+                "the validator must release the original allocation"
+            );
+            if self.stall {
+                std::future::pending::<()>().await;
+            }
+            Err(CarrierClosed)
+        }
+
+        async fn finish(&mut self) -> Result<(), CarrierClosed> {
+            unreachable!("admission has not succeeded")
+        }
+
+        async fn reset(&mut self, _: ResetDetail) {}
+    }
+
+    fn refusing_request(stall: bool) -> (OwnerRequestWriter<RefusingWriter>, Bytes) {
+        let (policy, _) = policies();
+        let head = Bytes::from(valid_head(&policy));
+        let writer = OwnerRequestWriter::new(
+            RefusingWriter { stall },
+            policy,
+            watch::channel(None).0,
+            None,
+            Arc::new(OwnerVerdict::default()),
+            None,
+            channel(1024).0,
+        );
+        (writer, head)
+    }
+
+    #[tokio::test]
+    async fn refused_or_cancelled_data_does_not_commit_a_head_to_the_tracker() {
+        for stall in [false, true] {
+            let (mut writer, head) = refusing_request(stall);
+            let before = writer.tracker.snapshot();
+            if stall {
+                assert!(futures_util::poll!(Box::pin(writer.data(head))).is_pending());
+            } else {
+                assert_eq!(writer.data(head).await, Err(CarrierClosed));
+            }
+            assert_eq!(writer.tracker.snapshot(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_owner_holds_handoff_permits_until_a_blocked_write_is_cancelled() {
+        use tunnel_http_bridge::{OutboundEnd, pump_outbound};
+
+        let (inner, head) = refusing_request(true);
+        let length = head.len();
+        let writer = super::super::FinObserved {
+            inner,
+            finished: watch::channel(false).0,
+        };
+        let (tx, rx, stats) = channel(length);
+        tx.send_data(head).await.unwrap();
+        let pump = pump_outbound(rx, writer);
+        tokio::pin!(pump);
+        assert!(futures_util::poll!(pump.as_mut()).is_pending());
+        assert_eq!(stats.queued(), length);
+        assert_eq!(tx.available_credit(), 0);
+        let detail = ResetDetail {
+            code: HttpErrorCode::Cancelled,
+            execution: Execution::Unknown,
+        };
+        assert!(tx.reset(detail));
+        assert_eq!(pump.await, OutboundEnd::Reset(detail));
+        assert_eq!(stats.queued(), 0);
+        assert_eq!(tx.available_credit(), length);
     }
 
     /// A head that the codec's JSON would carry from a compromised peer:

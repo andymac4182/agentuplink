@@ -87,6 +87,43 @@ class Plans(unittest.TestCase):
             with self.assertRaises(load.LoadError):
                 load.plan(parse("local", "--connection", mode, "--h2-window-kib", str(size)))
 
+    def test_caller_delay_is_bounded_independent_and_local_http2_only(self):
+        with load.delayed_port(1234, 0, 1) as port:
+            self.assertEqual(port, 1234)
+        for delay in (0, 50, 350):
+            args = parse("local", "--connection", "h2", "--caller-rtt-ms", str(delay),
+                         "--tunnel-rtt-ms", "100", "--delay-ms", "10")
+            load.plan(args)
+            self.assertEqual((args.caller_rtt_ms, args.tunnel_rtt_ms, args.delay_ms), (delay, 100, 10))
+        for target, mode, delay in [("aws", "h2", 50), ("laptop", "h2", 50), ("local", "h2", -1),
+                                    ("local", "h2", 351), ("local", "reuse", 50), ("local", "fresh", 50)]:
+            with self.subTest(target=target, mode=mode, delay=delay), self.assertRaises(load.LoadError):
+                load.plan(parse(target, "--connection", mode, "--caller-rtt-ms", str(delay)))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            load.parse_command(["capacity", "--caller-rtt-ms", "50"])
+
+    def test_relay_queue_override_is_local_and_bounded(self):
+        for size in (256, 4096, 65536):
+            args = parse("local", "--relay-queue-kib", str(size))
+            self.assertTrue(load.plan(args))
+            self.assertEqual(args.relay_queue_kib, size)
+        for target, size in [("local", 255), ("local", 65537), ("aws", 256), ("laptop", 256)]:
+            with self.assertRaises(load.LoadError):
+                load.plan(parse(target, "--relay-queue-kib", str(size)))
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            load.parse_command(["capacity", "--relay-queue-kib", "256"])
+
+    def test_exit_queue_override_is_independent_local_and_bounded(self):
+        for size in (256, 4096, 8192):
+            args = parse("local", "--exit-queue-kib", str(size), "--relay-queue-kib", "512")
+            self.assertTrue(load.plan(args))
+            self.assertEqual((args.exit_queue_kib, args.relay_queue_kib), (size, 512))
+        for target, size in [("local", 255), ("local", 8193), ("aws", 256), ("laptop", 256)]:
+            with self.assertRaises(load.LoadError):
+                load.plan(parse(target, "--exit-queue-kib", str(size)))
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            load.parse_command(["capacity", "--exit-queue-kib", "256"])
+
     def test_capacity_preset_is_local_only_and_cannot_silently_lower_the_target(self):
         for selector in ("a", "b", "group"):
             args = load.parse_command(["capacity", "--selector", selector, "--out", "output"])

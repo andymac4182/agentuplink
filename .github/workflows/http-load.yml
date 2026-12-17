@@ -57,6 +57,7 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal
           cargo build --locked --release --bins -p tunnel-relay -p tunnel-exit-node
       - name: Measure validated requests and reconcile origin receipts
+        if: ${{ inputs.suite != 'sockets' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -74,13 +75,26 @@ jobs:
             for mode in reuse h2; do
               run_load "$mode-small" --connection "$mode" --profiles small --steps 1,4,8,16,32,64 --requests 5000 --warmup 8
               run_load "$mode-payloads" --connection "$mode" --profiles medium,upload,download --steps 1,4,8,16 --requests 48
+              run_load "$mode-min-queue" --connection "$mode" --selector a --relay-queue-kib 256 \
+                --profiles medium,upload,download --steps 1,2,4 --requests 16
+              run_load "$mode-min-exit" --connection "$mode" --selector a --exit-queue-kib 256 \
+                --profiles medium,upload,download --steps 1,2,4 --requests 16
+              run_load "$mode-min-both" --connection "$mode" --selector a --relay-queue-kib 256 \
+                --exit-queue-kib 256 --profiles medium,upload,download --steps 1,2,4 --requests 16
             done
+            # A full group can hide a single exit losing its session. Check
+            # both shapes independently, with the same caller connections.
+            run_load busy-pin --connection h2 --selector a --profiles download \
+              --steps 48 --seconds 30 --generator-workers 3 --rate 2950 --warmup 64
+            run_load busy-group --connection h2 --selector group --profiles download \
+              --steps 64 --seconds 45 --generator-workers 3 --rate 2950 --warmup 64
             run_load fresh --connection fresh --profiles small --steps 1,8 --requests 128
           fi
           if [[ $SUITE == all || $SUITE == rotation ]]; then
             run_load rotation --profiles small --steps 16 --rate 250 --seconds 335 --require-rotation
           fi
           if [[ $SUITE == all || $SUITE == latency ]]; then
+            run_load delayed-caller --connection h2 --selector a --profiles upload --caller-rtt-ms 50 --steps 1,4 --requests 12
             run_load delayed-tunnel --profiles small,upload,download --tunnel-rtt-ms 200 --steps 1,4 --requests 4 --warmup 1
           fi
           # This is an explicit hardware-dependent target. The ordinary
@@ -94,19 +108,23 @@ jobs:
             done
           fi
           exit "$verdict"
+      - name: Show per-exit rates and receipt checks even when a target is missed
+        if: ${{ !cancelled() && (inputs.suite == 'capacity' || inputs.suite == 'all') }}
+        run: python3 -I -B scripts/http-load-summary.py "$RUNNER_TEMP/http-load" >> "$GITHUB_STEP_SUMMARY"
       - name: Compare transport capacity at a fixed aggregate in-flight limit
         if: ${{ !cancelled() && (inputs.suite == 'sockets' || inputs.suite == 'all') }}
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --locked -p tunnel-test-harness --example ws_capacity --example sha256_capacity
-          mkdir -p "$RUNNER_TEMP/http-load/sockets"
+          cargo test --locked -p tunnel-test-harness --example ws_capacity --example replay_fingerprint_capacity
+          cargo build --release --locked -p tunnel-test-harness \
+            --example ws_capacity --example sha256_capacity --example replay_fingerprint_capacity
+          python3 -I -B scripts/http-load-sockets.py --out "$RUNNER_TEMP/http-load/sockets" | tee -a "$GITHUB_STEP_SUMMARY"
           target/release/examples/sha256_capacity | tee "$RUNNER_TEMP/http-load/sockets/sha256.txt"
-          for trial in 1 2 3; do
-            echo "trial=$trial"
-            target/release/examples/ws_capacity --fingerprint
-            target/release/examples/ws_capacity
-          done | tee "$RUNNER_TEMP/http-load/sockets/transport.txt"
+          target/release/examples/replay_fingerprint_capacity \
+            > "$RUNNER_TEMP/http-load/sockets/fingerprints.csv" \
+            2> "$RUNNER_TEMP/fingerprint-summary.md" || { cat "$RUNNER_TEMP/fingerprint-summary.md" >&2; exit 1; }
+          cat "$RUNNER_TEMP/fingerprint-summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Keep only sanitized reports, including failed steps
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -116,6 +134,11 @@ jobs:
             ${{ runner.temp }}/http-load/*/report.json
             ${{ runner.temp }}/http-load/*/report.html
             ${{ runner.temp }}/http-load/sockets/transport.txt
+            ${{ runner.temp }}/http-load/sockets/depth.txt
+            ${{ runner.temp }}/http-load/sockets/workers.txt
+            ${{ runner.temp }}/http-load/sockets/summary.md
+            ${{ runner.temp }}/http-load/sockets/ws.sha256
             ${{ runner.temp }}/http-load/sockets/sha256.txt
+            ${{ runner.temp }}/http-load/sockets/fingerprints.csv
           retention-days: 14
           if-no-files-found: error

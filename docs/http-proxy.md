@@ -278,8 +278,11 @@ The relay and device do not replay an accepted request. A break or timeout can l
 The exit checks DNS and address policy on every request. After a complete
 HTTP/1.1 response it can reuse that socket for the same service, configured
 origin and approved peer IP and port. The relay adds an opaque
-`http_pool_scope` to the authorized HTTP `OPEN` metadata. It binds the
-tenant, principal, device, service, grant revision, session and epoch.
+`http_pool_scope` to the authorized HTTP `OPEN` metadata. This SHA-256
+digest binds the tenant, principal, exit node, service, grant revision,
+session and epoch. A different value keeps the two connections separate.
+The authenticated owner supplies this key. It grants no permissions and
+is independent of the per-frame fingerprints used for tunnel recovery.
 The exit consumes this value internally. It never sends it as an HTTP
 header. Each request still goes through normal authentication, grants,
 ownership and stream admission.

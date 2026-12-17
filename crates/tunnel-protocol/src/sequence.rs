@@ -195,25 +195,79 @@ impl SequenceRange {
     }
 }
 
-/// A frame waiting for an immutable recovery fence. When a queue cannot
-/// retain DATA, preserve its original length and duplicate fingerprint, but
-/// defer sequence, credit, ACK and delivery decisions until classification.
+/// An immutable frame in transit from a carrier reader or waiting for a
+/// recovery fence. When a queue cannot retain DATA, preserve its original
+/// length and duplicate fingerprint. Defer sequence, credit, ACK and
+/// delivery decisions until classification.
 /// The caller bounds the number of held frames even with no payload.
 pub struct HeldFrame {
     frame: Frame,
-    omitted: Option<FrameFingerprint>,
+    fingerprint: HeldFrameFingerprint,
+}
+
+/// Fingerprint lifecycle for a held frame.
+///
+/// Readers can hash large DATA frames before sending them to the actor.
+/// Only omission changes how DATA is accounted for on receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HeldFrameFingerprint {
+    Lazy,
+    Precomputed(FrameFingerprint),
+    Omitted(FrameFingerprint),
+}
+
+const PRECOMPUTE_FINGERPRINT_BYTES: usize = 16 * 1024;
+
+impl HeldFrameFingerprint {
+    fn resolve(self, frame: &Frame) -> FrameFingerprint {
+        match self {
+            Self::Lazy => FrameFingerprint::of(frame),
+            Self::Precomputed(fingerprint) | Self::Omitted(fingerprint) => fingerprint,
+        }
+    }
+
+    const fn is_omitted(self) -> bool {
+        matches!(self, Self::Omitted(_))
+    }
 }
 
 impl From<Frame> for HeldFrame {
     fn from(frame: Frame) -> Self {
         Self {
             frame,
-            omitted: None,
+            fingerprint: HeldFrameFingerprint::Lazy,
         }
     }
 }
 
+impl fmt::Debug for HeldFrame {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HeldFrame")
+            .field("kind", &self.frame.kind)
+            .field("payload_len", &self.frame.payload.len())
+            .finish()
+    }
+}
+
 impl HeldFrame {
+    /// Decode and validate one complete frame. Precompute the fingerprint for
+    /// a large DATA payload. The frame remains owned and immutable to callers
+    /// while it is held. Only [`Self::omit_data`] can release its payload.
+    pub fn decode(encoded: &[u8]) -> Result<Self, FrameError> {
+        // Frame::decode already validates the complete frame. Do not repeat
+        // that work here before preparing the immutable handoff.
+        let frame = Frame::decode(encoded)?;
+        let fingerprint = if frame.kind == FrameKind::Data
+            && frame.payload.len() >= PRECOMPUTE_FINGERPRINT_BYTES
+        {
+            HeldFrameFingerprint::Precomputed(FrameFingerprint::of(&frame))
+        } else {
+            HeldFrameFingerprint::Lazy
+        };
+        Ok(Self { frame, fingerprint })
+    }
+
     /// Carrier metadata and any retained payload. To apply the original
     /// frame always use [`StreamState::receive_held_frame`].
     #[must_use]
@@ -223,7 +277,7 @@ impl HeldFrame {
 
     #[must_use]
     pub fn data_omitted(&self) -> bool {
-        self.omitted.is_some()
+        self.fingerprint.is_omitted()
     }
 
     /// Release only DATA. Validate before stripping so the original framing
@@ -231,7 +285,8 @@ impl HeldFrame {
     pub fn omit_data(&mut self) -> Result<(), FrameError> {
         if self.frame.kind == FrameKind::Data && !self.data_omitted() {
             self.frame.validate()?;
-            self.omitted = Some(FrameFingerprint::of(&self.frame));
+            let fingerprint = self.fingerprint.resolve(&self.frame);
+            self.fingerprint = HeldFrameFingerprint::Omitted(fingerprint);
             self.frame.payload = Vec::new();
         }
         Ok(())
@@ -603,13 +658,13 @@ impl DirectionState {
     fn receive(
         &mut self,
         frame: Cow<'_, Frame>,
-        omitted: Option<FrameFingerprint>,
+        held: HeldFrameFingerprint,
     ) -> Result<(ReceiveDisposition, usize), SequenceError> {
         if matches!(frame.kind, FrameKind::Ack | FrameKind::WindowUpdate) {
             return Ok((ReceiveDisposition::Accepted, 0));
         }
-        let fingerprint = omitted.unwrap_or_else(|| FrameFingerprint::of(&frame));
-        let disposition = self.preflight_receive(&frame, &fingerprint, omitted.is_some())?;
+        let fingerprint = held.resolve(&frame);
+        let disposition = self.preflight_receive(&frame, &fingerprint, held.is_omitted())?;
         if disposition == ReceiveDisposition::Duplicate {
             return Ok((disposition, 0));
         }
@@ -618,7 +673,7 @@ impl DirectionState {
         // whose payload has already been dropped. Duplicate, framing, ACK,
         // terminal and credit checks all precede irreversible abandonment.
         self.received_bytes = self.checked_received_bytes(&fingerprint)?;
-        let discarded = if omitted.is_some() {
+        let discarded = if held.is_omitted() {
             self.abandon_data()
         } else {
             0
@@ -1226,7 +1281,7 @@ impl StreamState {
         direction: Direction,
         frame: &Frame,
     ) -> Result<ReceiveDisposition, SequenceError> {
-        self.receive_frame_inner(direction, Cow::Borrowed(frame), None)
+        self.receive_frame_inner(direction, Cow::Borrowed(frame), HeldFrameFingerprint::Lazy)
             .map(|(disposition, _)| disposition)
     }
 
@@ -1237,7 +1292,7 @@ impl StreamState {
         direction: Direction,
         frame: Frame,
     ) -> Result<ReceiveDisposition, SequenceError> {
-        self.receive_frame_inner(direction, Cow::Owned(frame), None)
+        self.receive_frame_inner(direction, Cow::Owned(frame), HeldFrameFingerprint::Lazy)
             .map(|(disposition, _)| disposition)
     }
 
@@ -1250,7 +1305,7 @@ impl StreamState {
         direction: Direction,
         held: &HeldFrame,
     ) -> Result<(ReceiveDisposition, usize), SequenceError> {
-        self.receive_frame_inner(direction, Cow::Borrowed(&held.frame), held.omitted)
+        self.receive_frame_inner(direction, Cow::Borrowed(&held.frame), held.fingerprint)
     }
 
     /// Consume a one-shot hold, including the original fingerprint and
@@ -1260,14 +1315,15 @@ impl StreamState {
         direction: Direction,
         held: HeldFrame,
     ) -> Result<(ReceiveDisposition, usize), SequenceError> {
-        self.receive_frame_inner(direction, Cow::Owned(held.frame), held.omitted)
+        let HeldFrame { frame, fingerprint } = held;
+        self.receive_frame_inner(direction, Cow::Owned(frame), fingerprint)
     }
 
     fn receive_frame_inner(
         &mut self,
         direction: Direction,
         frame: Cow<'_, Frame>,
-        omitted: Option<FrameFingerprint>,
+        held: HeldFrameFingerprint,
     ) -> Result<(ReceiveDisposition, usize), SequenceError> {
         frame.validate()?;
         self.check_stream(&frame)?;
@@ -1280,7 +1336,7 @@ impl StreamState {
         }
         let ack = frame.ack;
         let window = (frame.kind == FrameKind::WindowUpdate).then_some(frame.window);
-        let disposition = self.directions[direction.index()].receive(frame, omitted)?;
+        let disposition = self.directions[direction.index()].receive(frame, held)?;
         self.directions[opposite].apply_ack(ack)?;
         if let Some(window) = window {
             self.directions[opposite].apply_send_credit(window)?;
@@ -2179,6 +2235,133 @@ mod tests {
     }
 
     #[test]
+    fn prepare_validates_and_redacts_without_hashing_control_frames() {
+        let large = Frame::data(
+            EPOCH,
+            GENERATION,
+            7,
+            1,
+            0,
+            vec![0xa5; PRECOMPUTE_FINGERPRINT_BYTES],
+        );
+        let mut encoded = large.encode().unwrap();
+        let prepared = HeldFrame::decode(&encoded).expect("large DATA is valid");
+        assert_eq!(prepared.frame(), &large);
+        assert!(matches!(
+            prepared.fingerprint,
+            HeldFrameFingerprint::Precomputed(_)
+        ));
+        assert_eq!(
+            format!("{prepared:?}"),
+            "HeldFrame { kind: Data, payload_len: 16384 }"
+        );
+
+        let small = HeldFrame::decode(&data(1, 1).encode().unwrap()).expect("small DATA is valid");
+        assert!(matches!(small.fingerprint, HeldFrameFingerprint::Lazy));
+
+        let ack = HeldFrame::decode(&Frame::ack(EPOCH, GENERATION, 7, 0).encode().unwrap())
+            .expect("ACK is valid");
+        assert!(matches!(ack.fingerprint, HeldFrameFingerprint::Lazy));
+        assert_eq!(
+            format!("{ack:?}"),
+            "HeldFrame { kind: Ack, payload_len: 0 }"
+        );
+
+        // A zero sequence is invalid even on an otherwise complete DATA record.
+        encoded[36..44].fill(0);
+        assert!(matches!(
+            HeldFrame::decode(&encoded),
+            Err(FrameError::ZeroSequence {
+                kind: FrameKind::Data
+            })
+        ));
+    }
+
+    #[test]
+    fn precomputed_gap_preserves_order_duplicate_identity_and_credit() {
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let size = PRECOMPUTE_FINGERPRINT_BYTES;
+            let mut state = StreamState::new(7, (size + 1) as u64).unwrap();
+            let frame = Frame::data(EPOCH, GENERATION, 7, 2, 0, vec![0x51; size]);
+            let gap = HeldFrame::decode(&frame.encode().unwrap()).unwrap();
+            assert_eq!(
+                state.receive_held_frame(direction, &gap),
+                Ok((ReceiveDisposition::Buffered, 0))
+            );
+            assert_eq!(state.direction(direction).reorder_bytes(), size);
+            assert_eq!(
+                state.receive_owned_held_frame(direction, gap),
+                Ok((ReceiveDisposition::Duplicate, 0))
+            );
+            let mut changed = frame.clone();
+            changed.payload[size - 1] ^= 1;
+            let conflict = HeldFrame::decode(&changed.encode().unwrap()).unwrap();
+            assert_eq!(
+                state.receive_held_frame(direction, &conflict),
+                Err(SequenceError::DuplicateConflict { sequence: 2 })
+            );
+            assert_eq!(state.direction(direction).received_bytes(), size as u64);
+            state.receive_owned_frame(direction, data(1, 1)).unwrap();
+            assert_eq!(state.take_next_ready(direction), Some(data(1, 1)));
+            assert_eq!(state.take_next_ready(direction), Some(frame));
+            assert_eq!(state.direction(direction).reorder_bytes(), 0);
+            assert_eq!(state.direction(direction).ready_bytes(), 0);
+            assert_eq!(
+                state.receive_held_frame(direction, &conflict),
+                Err(SequenceError::DuplicateConflict { sequence: 2 })
+            );
+            assert_eq!(
+                state.receive_frame(direction, &data(3, 1)),
+                Err(SequenceError::CreditExceeded {
+                    limit: (size + 1) as u64,
+                    attempted: (size + 2) as u64,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_large_data_reuses_digest_for_retained_and_omitted_paths() {
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let payload = vec![0x5a; PRECOMPUTE_FINGERPRINT_BYTES];
+            let frame = Frame::data(EPOCH, GENERATION, 7, 1, 0, payload);
+            let encoded = frame.encode().unwrap();
+            let retained = HeldFrame::decode(&encoded).expect("valid DATA");
+            let retained_ptr = retained.frame().payload.as_ptr();
+            let mut state = StreamState::new(7, PRECOMPUTE_FINGERPRINT_BYTES as u64).unwrap();
+            assert_eq!(
+                state.receive_owned_held_frame(direction, retained),
+                Ok((ReceiveDisposition::Accepted, 0))
+            );
+            let ready = state.take_next_ready(direction).expect("DATA is retained");
+            assert_eq!(ready.payload.len(), PRECOMPUTE_FINGERPRINT_BYTES);
+            assert_eq!(ready.payload.as_ptr(), retained_ptr);
+
+            let mut omitted = HeldFrame::decode(&encoded).expect("valid DATA");
+            omitted.omit_data().expect("valid DATA can be omitted");
+            assert!(omitted.data_omitted());
+            assert_eq!(omitted.frame().payload.capacity(), 0);
+            let mut omitted_state =
+                StreamState::new(7, PRECOMPUTE_FINGERPRINT_BYTES as u64).unwrap();
+            assert_eq!(
+                omitted_state.receive_owned_held_frame(direction, omitted),
+                Ok((ReceiveDisposition::Accepted, 0))
+            );
+            assert_eq!(
+                omitted_state.direction(direction).received_bytes(),
+                PRECOMPUTE_FINGERPRINT_BYTES as u64
+            );
+            assert!(omitted_state.take_next_ready(direction).is_none());
+            let mut changed = frame;
+            changed.payload[0] ^= 1;
+            assert_eq!(
+                omitted_state.receive_frame(direction, &changed),
+                Err(SequenceError::DuplicateConflict { sequence: 1 })
+            );
+        }
+    }
+
+    #[test]
     fn omitted_data_does_not_apply_until_classified_and_still_checks_wire_identity() {
         let mut state = StreamState::with_limits(7, 5, SequenceLimits::new(8, 128, 8, 2)).unwrap();
         let direction = Direction::ConnectorToRelay;
@@ -2395,6 +2578,43 @@ mod tests {
             state.receive_frame(Direction::RelayToConnector, &data(1, 9)),
             Err(SequenceError::DuplicateConflict { sequence: 1 })
         ));
+    }
+
+    #[test]
+    fn evicting_a_fingerprint_only_ends_the_content_check() {
+        let retained = DirectionState::MAX_RETAINED_FINGERPRINTS;
+        assert_eq!(retained, 128);
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let mut state = StreamState::new(7, 129).unwrap();
+            for seq in 1..=128 {
+                state.receive_owned_frame(direction, data(seq, 1)).unwrap();
+                state.mark_delivered(direction, seq).unwrap();
+            }
+            // The first payload has been delivered and released. Its
+            // fingerprint still detects a different byte of the same length.
+            assert_eq!(state.direction(direction).ready_bytes(), 0);
+            assert_eq!(
+                state.receive_frame(direction, &data(1, 2)),
+                Err(SequenceError::DuplicateConflict { sequence: 1 })
+            );
+            state.receive_owned_frame(direction, data(129, 1)).unwrap();
+            state.mark_delivered(direction, 129).unwrap();
+            assert_eq!(state.direction(direction).fingerprints.len(), retained);
+            assert_eq!(
+                state.receive_frame(direction, &data(1, 2)),
+                Ok(ReceiveDisposition::Duplicate)
+            );
+            assert_eq!(
+                state.receive_frame(direction, &data(2, 2)),
+                Err(SequenceError::DuplicateConflict { sequence: 2 })
+            );
+            assert_eq!(
+                state.receive_frame(direction, &data(2, 1)),
+                Ok(ReceiveDisposition::Duplicate)
+            );
+            assert_eq!(state.direction(direction).received_bytes(), 129);
+            assert!(state.ready_iter(direction).next().is_none());
+        }
     }
 
     #[test]

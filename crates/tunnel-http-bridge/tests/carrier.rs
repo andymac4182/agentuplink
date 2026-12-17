@@ -63,6 +63,163 @@ const CANCELLED: ResetDetail = ResetDetail {
     execution: Execution::Unknown,
 };
 
+struct JoinedWriter<const LIMIT: usize> {
+    output: FrameSender,
+    entered: tokio::sync::mpsc::Sender<usize>,
+}
+
+impl<const LIMIT: usize> CarrierWriter for JoinedWriter<LIMIT> {
+    fn hold_handoff_credit(&self) -> bool {
+        true
+    }
+
+    fn ready_data_limit(&self) -> usize {
+        LIMIT
+    }
+
+    async fn data(&mut self, data: Bytes) -> Result<(), CarrierClosed> {
+        self.entered.try_send(data.len()).unwrap();
+        self.output.send_data(data).await.map_err(|_| CarrierClosed)
+    }
+
+    async fn finish(&mut self) -> Result<(), CarrierClosed> {
+        self.output.finish().map_err(|_| CarrierClosed)
+    }
+
+    async fn reset(&mut self, detail: ResetDetail) {
+        self.output.reset(detail);
+    }
+}
+
+#[tokio::test]
+async fn ready_writes_stop_before_oversize_and_preserve_fin_then_reset() {
+    let (tx, rx, stats) = channel(32);
+    for part in ["one", "two", "three", "four", "123456789", "end"] {
+        tx.send_data(Bytes::from_static(part.as_bytes()))
+            .await
+            .unwrap();
+    }
+    tx.finish().unwrap();
+    assert!(tx.reset(CANCELLED));
+    let (output, mut peer, _) = channel(32);
+    let (entered, _events) = tokio::sync::mpsc::channel(6);
+    let result = pump_outbound(rx, JoinedWriter::<8> { output, entered }).await;
+    assert_eq!(result, OutboundEnd::Reset(CANCELLED));
+    for part in ["onetwo", "three", "four", "123456789", "end"] {
+        assert_eq!(
+            peer.recv().await,
+            Some(Frame::Data(Bytes::from_static(part.as_bytes())))
+        );
+    }
+    assert_eq!(peer.recv().await, Some(Frame::Fin));
+    assert_eq!(peer.recv().await, Some(Frame::Reset(CANCELLED)));
+    assert_eq!(stats.queued(), 0);
+    assert_eq!(tx.available_credit(), 32);
+}
+
+#[tokio::test]
+async fn ready_writes_hold_all_charges_until_admission_or_reset() {
+    let (tx, rx, stats) = channel(10);
+    let (output, mut peer, _) = channel(8);
+    output
+        .send_data(Bytes::from_static(b"occupied"))
+        .await
+        .unwrap();
+    let (entered, mut events) = tokio::sync::mpsc::channel(2);
+    for part in ["ab", "cd", "ef", "gh", "ij"] {
+        tx.send_data(Bytes::from_static(part.as_bytes()))
+            .await
+            .unwrap();
+    }
+    let pump = tokio::spawn(pump_outbound(rx, JoinedWriter::<8> { output, entered }));
+    assert_eq!(events.recv().await, Some(8));
+    assert_eq!(stats.queued(), 10);
+    assert_eq!(tx.available_credit(), 0);
+    assert!(tx.reset(CANCELLED));
+    let result = tokio::time::timeout(Duration::from_secs(2), pump)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, OutboundEnd::Reset(CANCELLED));
+    assert_eq!(stats.queued(), 0);
+    assert_eq!(tx.available_credit(), 10);
+    assert_eq!(
+        peer.recv().await,
+        Some(Frame::Data(Bytes::from_static(b"occupied")))
+    );
+    assert_eq!(peer.recv().await, Some(Frame::Reset(CANCELLED)));
+}
+
+#[tokio::test]
+async fn ready_writes_never_wait_for_another_chunk_or_take_more_than_four() {
+    let (tx, rx, _) = channel(8);
+    let (output, mut peer, _) = channel(8);
+    let (entered, _events) = tokio::sync::mpsc::channel(4);
+    for byte in b"abcde" {
+        tx.send_data(Bytes::copy_from_slice(&[*byte]))
+            .await
+            .unwrap();
+    }
+    let pump = tokio::spawn(pump_outbound(rx, JoinedWriter::<8> { output, entered }));
+    for expected in ["abcd", "e"] {
+        let received = tokio::time::timeout(Duration::from_secs(2), peer.recv())
+            .await
+            .unwrap();
+        assert_eq!(
+            received,
+            Some(Frame::Data(Bytes::from_static(expected.as_bytes())))
+        );
+    }
+    tx.finish().unwrap();
+    drop(tx);
+    assert_eq!(pump.await.unwrap(), OutboundEnd::Finished);
+}
+
+#[tokio::test]
+async fn combining_ready_fragments_cannot_exceed_the_smaller_handoff() {
+    // Minimum queue with negotiated splitting, then the legacy window with
+    // room reserved for the wire header and the encoded copy of the DATA.
+    for capacity in [8192, (128 * 1024 - tunnel_protocol::HEADER_LEN) / 2] {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (tx, rx, stats) = channel(capacity);
+            let (output, mut peer, _) = channel(HANDOFF_CAPACITY);
+            let filler = Bytes::from(vec![0; HANDOFF_CAPACITY]);
+            output.send_data(filler.clone()).await.unwrap();
+            let (entered, mut events) = tokio::sync::mpsc::channel(2);
+            let mut expected = Vec::with_capacity(capacity);
+            for byte in [1, 2] {
+                let part = Bytes::from(vec![byte; capacity / 2]);
+                expected.extend_from_slice(&part);
+                tx.send_data(part).await.unwrap();
+            }
+            let sender = tokio::spawn(async move {
+                tx.send_data(Bytes::from_static(&[3; 32])).await.unwrap();
+                tx.finish().unwrap();
+            });
+            let pump = tokio::spawn(pump_outbound(
+                rx,
+                JoinedWriter::<HANDOFF_CAPACITY> { output, entered },
+            ));
+            assert_eq!(events.recv().await, Some(capacity));
+            assert_eq!(stats.queued(), capacity);
+            assert_eq!(peer.recv().await, Some(Frame::Data(filler)));
+            assert_eq!(peer.recv().await, Some(Frame::Data(Bytes::from(expected))));
+            assert_eq!(events.recv().await, Some(32));
+            assert_eq!(
+                peer.recv().await,
+                Some(Frame::Data(Bytes::from_static(&[3; 32])))
+            );
+            assert_eq!(peer.recv().await, Some(Frame::Fin));
+            sender.await.unwrap();
+            assert_eq!(pump.await.unwrap(), OutboundEnd::Finished);
+            assert_eq!(stats.high_water(), capacity);
+            assert_eq!(stats.queued(), 0);
+        })
+        .await
+        .expect("the tail should follow the first write as soon as its credit returns");
+    }
+}
+
 #[tokio::test]
 async fn bytes_cross_two_handoffs_and_a_carrier_in_order() {
     let (bridge_tx, bridge_rx, _) = channel(HANDOFF_CAPACITY);

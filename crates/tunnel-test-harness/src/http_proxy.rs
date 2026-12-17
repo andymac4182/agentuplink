@@ -45,7 +45,8 @@ const SCENARIO_TIMEOUT: Duration = Duration::from_secs(120);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKEND_BODY_LIMIT: usize = 2 * 1024 * 1024;
-const RESPONSE_BODY_LIMIT: usize = 2 * 1024 * 1024;
+const RESPONSE_BODY_LIMIT: usize = 4 * 1024 * 1024;
+const LARGE_TARGET: &str = "/large-round-trip";
 const PROXY_PROFILE: &str = "http-proxy-v1";
 const REQUEST_TARGET: &str = "/status?foo=bar&repeat=one&repeat=two";
 const REQUEST_BODY: &[u8] = b"http-proxy-request-body-8c3f2d91";
@@ -131,6 +132,12 @@ async fn run_scenario(harness: &RunningHarness) -> Result<()> {
             &origin_server,
             origin_pin,
             exports,
+            // With the minimum session budget a 64 KiB payload and its
+            // encoded copy exceed the data lane by one frame header.
+            tunnel_relay::RelayLimits {
+                max_queue_bytes: 256 * 1024,
+                ..Default::default()
+            },
         )
         .await?;
         let consumer_addr = relay.consumer_addr;
@@ -345,34 +352,58 @@ async fn exercise_proxy(
         HarnessError::InvalidInput("HTTP proxy fixture has no other tenant".to_owned())
     })?;
 
-    let response_a = request_once(
-        harness,
-        consumer_addr,
-        &authorized.name,
-        ProxyRequest {
-            selector: ProxySelector::Device(devices[0].id),
-            service_id: Some(services.a),
-            method: Method::POST,
-            target: REQUEST_TARGET,
-            body: REQUEST_BODY,
-            extra_headers: &[],
-        },
-    )
-    .await?;
-    require_status(&response_a, StatusCode::OK, "device A proxy response")?;
-    require_safe_response_headers(&response_a, "device A proxy response")?;
-    if response_a.body.as_slice() != RESPONSE_A {
-        return Err(HarnessError::Http(
-            "device A proxy response body was not fixed-upstream content".to_owned(),
-        ));
+    // Check the full default request limit with distinct 64 KiB blocks
+    // so that the backend can detect reordered blocks of the same length.
+    let mut large = vec![0; 1024 * 1024];
+    for (index, chunk) in (0_u8..).zip(large.chunks_mut(64 * 1024)) {
+        chunk.fill(index);
+        chunk[..REQUEST_BODY.len()].copy_from_slice(REQUEST_BODY);
     }
-    let observed_a = resources
-        .backend_a
-        .as_mut()
-        .ok_or_else(|| HarnessError::Process("backend A disappeared".to_owned()))?
-        .next()
+    for (target, body) in [
+        (REQUEST_TARGET, REQUEST_BODY),
+        (LARGE_TARGET, large.as_slice()),
+    ] {
+        let response_a = request_once(
+            harness,
+            consumer_addr,
+            &authorized.name,
+            ProxyRequest {
+                selector: ProxySelector::Device(devices[0].id),
+                service_id: Some(services.a),
+                method: Method::POST,
+                target,
+                body,
+                extra_headers: &[],
+            },
+        )
         .await?;
-    assert_observed(&observed_a, "proxy-a", "POST", REQUEST_TARGET, REQUEST_BODY)?;
+        require_status(&response_a, StatusCode::OK, "device A proxy response")?;
+        require_safe_response_headers(&response_a, "device A proxy response")?;
+        // Exercise both directions at the minimum session budget. Packet
+        // boundaries must not affect the bytes the caller receives.
+        let correct_body = if target == LARGE_TARGET {
+            response_a.body.len() == RESPONSE_BODY_LIMIT
+                && response_a
+                    .body
+                    .chunks(body.len())
+                    .all(|chunk| chunk == body)
+        } else {
+            response_a.body.as_slice() == RESPONSE_A
+        };
+        if !correct_body {
+            return Err(HarnessError::Http(
+                "device A proxy response body was not fixed-upstream content".to_owned(),
+            ));
+        }
+        let observed_a = resources
+            .backend_a
+            .as_mut()
+            .ok_or_else(|| HarnessError::Process("backend A disappeared".to_owned()))?
+            .next()
+            .await?;
+        assert_observed(&observed_a, "proxy-a", "POST", target, body)?;
+    }
+    drop(large);
 
     // Workload credential forwarding is a dual opt-in. The catalog capability
     // and this device's export both have to enable it. The backend sees only
@@ -1576,6 +1607,13 @@ async fn serve_backend_connection(
                     return Ok::<_, Infallible>(response);
                 }
             };
+            let (status, bytes) = match target.as_str() {
+                LARGE_TARGET if body.len() == 1024 * 1024 => {
+                    (StatusCode::OK, Bytes::from(body.repeat(4)))
+                }
+                "/redirect" => (StatusCode::FOUND, Bytes::from_static(REDIRECT_BODY)),
+                _ => (StatusCode::OK, Bytes::from_static(response_body)),
+            };
             let _ = observations
                 .send(ObservedRequest {
                     backend,
@@ -1587,12 +1625,7 @@ async fn serve_backend_connection(
                     forbidden_headers,
                 })
                 .await;
-            let (status, bytes) = if target == "/redirect" {
-                (StatusCode::FOUND, REDIRECT_BODY)
-            } else {
-                (StatusCode::OK, response_body)
-            };
-            let mut response = Response::new(Full::new(Bytes::from_static(bytes)));
+            let mut response = Response::new(Full::new(bytes));
             *response.status_mut() = status;
             response.headers_mut().insert(
                 header::CONTENT_TYPE,

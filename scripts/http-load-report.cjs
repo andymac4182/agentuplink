@@ -397,8 +397,13 @@ function safeProfile(input, ok) {
       PROFILE_CATEGORIES[key],
       ...Object.keys(roles).map(role => count(input.targets?.[role]?.stacks?.[kind]?.categories?.[key])),
     ])
-    const crypto = cryptoSamples(Object.keys(roles).map(role => input.targets?.[role]?.stacks?.[kind]))
-    return {kind, rows, crypto}
+    const stacks = Object.keys(roles).map(role => input.targets?.[role]?.stacks?.[kind])
+    const crypto = cryptoSamples(stacks)
+    const fingerprints = kind === 'wall' && crypto ? stacks.map(stack => {
+      const total = stack.cryptoGroups.sha256
+      return total > 0 ? count(stack.fingerprintSha256, total) : null
+    }) : null
+    return {kind, rows, crypto, fingerprints}
   }
   if (input.mode !== 'alloc-relay' && input.mode !== 'alloc-exit') return null
   const role = input.mode === 'alloc-relay' ? 'relay' : 'a'
@@ -416,11 +421,14 @@ function safeProfile(input, ok) {
   return {kind:'allocation', role:roles[role], rows}
 }
 
-function normalizeStep(input, target) {
+function normalizeStep(input, target, plan, index) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null
   const profile = enumValue(input.profile, PROFILE_LABELS)
   if (!profile) return null
   const elapsedMs = finiteNumber(input.elapsedMs, 0, MAX_DURATION_MS)
+  const stage = Array.isArray(plan) ? plan[index] : null
+  const plannedSeconds = stage?.phase === index && input.phase === index &&
+    stage.profile === profile && stage.requests === 0 ? count(stage.seconds, MAX_INTERVALS) : null
   const ok = count(input.ok)
   const failed = count(input.failed)
   const exits = safeExits(input.exits)
@@ -436,6 +444,7 @@ function normalizeStep(input, target) {
     downloadBytes: count(input.downloadBytes, MAX_BYTES),
     concurrency: count(input.concurrency, MAX_CONCURRENCY),
     elapsedMs,
+    plannedSeconds,
     attempted: count(input.attempted),
     ok,
     failed,
@@ -484,7 +493,7 @@ function normalizeReport(report) {
   const connection = enumValue(input.connection, CONNECTION_LABELS)
   const status = enumValue(input.status, STATUS_LABELS) || 'fail'
   const steps = Array.isArray(input.steps)
-    ? input.steps.slice(0, MAX_STEPS).map((step) => normalizeStep(step, target)).filter(Boolean)
+    ? input.steps.slice(0, MAX_STEPS).map((step, i) => normalizeStep(step, target, input.plan, i)).filter(Boolean)
     : []
   const minExitRps = finiteNumber(input.minExitRps, Number.MIN_VALUE, MAX_COUNT)
   const required = count(input.requestedSteps, 48)
@@ -511,9 +520,12 @@ function normalizeReport(report) {
     status: complete && target && selector && connection && input.schema === 1 ? status : 'fail',
     rate: count(input.plan?.[0]?.rate, 10_000),
     h2WindowKiB: connection === 'h2' ? count(input.h2WindowKiB, 8192) : null,
+    relayQueueKiB: target === 'local' && count(input.relayQueueKiB, 65536) >= 256 ? input.relayQueueKiB : null,
+    exitQueueKiB: target === 'local' && count(input.exitQueueKiB, 8192) >= 256 ? input.exitQueueKiB : null,
     generatorWorkers: count(input.generatorWorkers, 8),
     warmup: count(input.warmup, 256),
     delay: count(input.delayMs, 2000),
+    callerRtt: target === 'local' && connection === 'h2' ? count(input.callerRttMs, 350) : null,
     rtt: count(input.tunnelRttMs, 350),
     required,
     maxP95: finiteNumber(input.maxP95Ms),
@@ -650,13 +662,15 @@ function renderOverview(steps) {
 }
 
 // A completion bucket is absent when every outstanding call was still
-// waiting. Count those seconds as zero, and omit the final partial second.
+// waiting. Count those seconds as zero. For timed runs, stop at the end
+// of the planned measurement even when draining takes another full second.
 // Older reports without per-exit buckets cannot support this diagnostic.
 function renderExitSeconds(steps, expected, target) {
   if (target === null) return ''
   const rows = []
   for (const step of steps) {
-    const seconds = Math.floor(step.elapsedMs / 1000)
+    const elapsed = Math.floor(step.elapsedMs / 1000)
+    const seconds = step.plannedSeconds ? Math.min(elapsed, step.plannedSeconds) : elapsed
     if (seconds < 1 || seconds > MAX_INTERVALS || !step.intervals.length ||
         step.intervals.some(v => v.second === null || !v.exits || !hasExitCounts(v.exits)) ||
         intervalReceiptMismatch(step.intervals, step.exits, step.ok)) continue
@@ -673,7 +687,7 @@ function renderExitSeconds(steps, expected, target) {
   if (!rows.length) return ''
   return table('One-second dips by exit',
     ['Profile', 'Workers', 'Exit', 'Full seconds', 'Below target', 'Lowest count', 'First low'], rows)
-    + '<p class="muted">Each count includes valid replies completed in one full second. Time starts at zero. This diagnostic excludes the last partial second and does not change the full-step verdict.</p>'
+    + '<p class="muted">Time starts at zero. Counts include valid replies in full seconds only. Timed runs exclude the drain from this table. The rate verdict includes the drain.</p>'
 }
 
 function renderExitRates(steps, target, selector, minExitRps) {
@@ -745,9 +759,14 @@ function renderProfileSamples({diagnostic}) {
   const detail = diagnostic.crypto ? table('Inside TLS and cryptography', ['Sampled work','Relay','Exit A'],
     diagnostic.crypto.map(([name, r, e])=>[name,formatCount(r),formatCount(e)])) +
     '<p class="muted">These counts split the TLS and cryptography row above. A SHA-256 sample can come from a frame fingerprint or another caller. Zero samples cannot rule out brief work such as certificate verification.</p>' : ''
+  const callers = diagnostic.fingerprints?.some(n => n !== null)
+    ? table('Where SHA-256 ran', ['Subset of SHA-256 samples','Relay','Exit A'],
+      [['Under FrameFingerprint::of', ...diagnostic.fingerprints.map(formatCount)]]) +
+      '<p class="muted">The macOS call tree shows these samples inside the receiver’s duplicate check. Unavailable means no visible SHA-256 samples or no matching call tree. Other callers and inlined functions can be unresolved.</p>'
+    : ''
   return table(title, ['Category','Relay','Exit A'],rows.map(([name, r, e])=>[name,formatCount(r),formatCount(e)])) +
     (wall ? '<p class="muted">macOS samples include waiting threads. The table counts frequently observed top frames. See process CPU for time on cores.</p>' :
-      '<p class="muted">Linux perf sampled user-space instructions. Kernel time and off-CPU waits are outside this sample.</p>') + detail
+      '<p class="muted">Linux perf sampled user-space instructions. Kernel time and off-CPU waits are outside this sample.</p>') + detail + callers
 }
 
 function renderMetrics(steps, target) {
@@ -934,9 +953,12 @@ function renderReport(report) {
   const context = [TARGET_LABELS[r.target] ?? 'Unspecified target', SELECTOR_LABELS[r.selector], CONNECTION_LABELS[r.connection]]
   if (r.rate) context.push(`Up to ${formatCount(r.rate)} starts/s`)
   if (r.generatorWorkers > 1) context.push(`${formatCount(r.generatorWorkers)} caller threads sharing total concurrency`)
+  if (r.relayQueueKiB !== null) context.push(`Relay queue · ${formatCount(r.relayQueueKiB)} KiB per exit`)
+  if (r.exitQueueKiB !== null) context.push(`Exit queue · ${formatCount(r.exitQueueKiB)} KiB per exit`)
   if (r.h2WindowKiB !== null) {
     context.push(r.h2WindowKiB ? `Caller window · ${formatCount(r.h2WindowKiB)} KiB/stream` : 'Default Node receive windows')
   }
+  if (r.callerRtt) context.push(`${formatCount(r.callerRtt)} ms added caller RTT`)
   if (r.rtt) context.push(`${formatCount(r.rtt)} ms added tunnel RTT`)
   if (r.delay) context.push(`${formatCount(r.delay)} ms origin delay`)
   const limits = []

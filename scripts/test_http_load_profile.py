@@ -84,6 +84,39 @@ Binary Images:
         self.assertEqual(parsed["categories"]["runtime"], 2)
         self.assertNotIn("aws_lc", json.dumps(parsed))
 
+    def test_wall_sha_attribution_uses_exclusive_counts_and_respects_siblings(self):
+        for caller in ("tunnel_protocol::sequence::FrameFingerprint::of",
+                       "_R15tunnel_protocol8sequence16FrameFingerprint2of"):
+            sample = f"""Call graph:
+    20 Thread_unknown_private_path
+    + 13 {caller}  (in tunnel-relay) + 48
+    + ! 12 sha256_outer  (in tunnel-relay) + 3
+    + ! : 6 sha256_compress256  (in tunnel-relay) + 2
+    + ! : 1 memmove  (in libc)
+    + 7 another_caller  (in tunnel-relay)
+    + ! 7 sha256_compress256  (in tunnel-relay)
+Total number in stack (recursive counted multiple, when >=5):
+Sort by top of stack, same collapsed (when >= 5):
+        sha256_outer  (in tunnel-relay)        5
+        sha256_compress256  (in tunnel-relay)        13
+Binary Images:
+"""
+            result = PROFILE.parse_sample(sample)
+            self.assertEqual(result["cryptoGroups"]["sha256"], 18)
+            self.assertEqual(result["fingerprintSha256"], 11)
+            self.assertNotIn("private_path", json.dumps(result))
+            self.assertNotIn(caller, json.dumps(result))
+            for broken in (
+                sample[sample.index("Sort by top"):],
+                sample.replace(f"13 {caller}", f"10 {caller}"),
+                # Same overall count, wrong per-symbol counts.
+                sample.replace("5\n", "7\n").replace("13\n", "11\n"),
+                sample.replace("7 another_caller", "bad line"),
+            ):
+                self.assertNotIn("fingerprintSha256", PROFILE.parse_sample(broken))
+            other = PROFILE.parse_sample(sample.replace(caller, "another_caller"))
+            self.assertEqual(other["fingerprintSha256"], 0)
+
     def test_io_symbols_are_not_waits(self):
         parsed = PROFILE.parse_sample(
             "Sort by top:\n"

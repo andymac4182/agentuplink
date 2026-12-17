@@ -121,7 +121,10 @@ pub(crate) use http_stream::{
     FS_STREAM_OPERATION, HTTP_FORWARD_STREAM_OPERATION, HttpPeerReset, HttpRead,
     HttpStreamRegistration, StreamTeardownCause,
 };
-use http_stream::{HttpMaintenance, HttpStreamState, HttpWrite, StreamWriteReply};
+use http_stream::{
+    HttpAdmission, HttpMaintenance, HttpStreamState, HttpWrite, LegacyBlock, LegacyWait,
+    StreamWriteReply,
+};
 
 const AUTHORIZATION_LIFETIME: Duration = Duration::from_secs(5);
 /// Reason recorded when a device answers with a challenge whose frozen
@@ -2720,6 +2723,15 @@ pub(crate) struct CarrierKey {
 }
 
 impl CarrierKey {
+    /// Compare all physical identifiers without allocating copies for each
+    /// frame. The session lookup also checks the tenant and exit identity.
+    fn matches_context(&self, context: &CarrierContext) -> bool {
+        self.generation == context.generation
+            && self.session.epoch == context.epoch
+            && self.connection_id == context.connection_id
+            && self.session.session_id == context.session_id
+    }
+
     fn context(&self) -> CarrierContext {
         CarrierContext::new(
             self.session.session_id.clone(),
@@ -4010,7 +4022,7 @@ fn connector_open_refusal_code(code: &str, attempt_frozen: bool) -> &'static str
 /// The reply channel of one consumer stream admission.
 enum StreamAdmissionReply {
     Echo(oneshot::Sender<Result<ConsumerStreamRegistration, RelayError>>),
-    Http(oneshot::Sender<Result<HttpStreamRegistration, RelayError>>),
+    Http(oneshot::Sender<Result<HttpAdmission, RelayError>>),
     /// A filesystem 9P stream.
     ///
     /// It uses the same raw bidirectional machinery as `http-forward/1` — which
@@ -4048,7 +4060,8 @@ impl StreamAdmissionReply {
     fn is_closed(&self) -> bool {
         match self {
             Self::Echo(response) => response.is_closed(),
-            Self::Http(response) | Self::Fs { response, .. } => response.is_closed(),
+            Self::Http(response) => response.is_closed(),
+            Self::Fs { response, .. } => response.is_closed(),
         }
     }
 
@@ -4060,9 +4073,21 @@ impl StreamAdmissionReply {
         };
         match self {
             Self::Echo(response) => response.send(Err(error)).map_err(drop),
-            Self::Http(response) | Self::Fs { response, .. } => {
-                response.send(Err(error)).map_err(drop)
+            Self::Http(response) => response.send(Err(error)).map_err(drop),
+            Self::Fs { response, .. } => response.send(Err(error)).map_err(drop),
+        }
+    }
+
+    fn send_http(self, registration: HttpStreamRegistration) -> Option<HttpStreamRegistration> {
+        match self {
+            Self::Http(response) => {
+                match send_registration(response, Ok(HttpAdmission::Admitted(registration))) {
+                    Some(HttpAdmission::Admitted(returned)) => Some(returned),
+                    _ => None,
+                }
             }
+            Self::Fs { response, .. } => send_registration(response, Ok(registration)),
+            Self::Echo(_) => unreachable!("echo cannot return a raw stream"),
         }
     }
 }
@@ -4366,6 +4391,8 @@ struct DeviceSession {
     /// refuses an unknown control kind by ending its whole session, so the
     /// owner never sends it `PRINCIPAL_SESSIONS_END`.
     principal_sessions_end: bool,
+    /// HTTP OPEN credit policy for this session's queue and exit capabilities.
+    http_windows: http_stream::HttpWindows,
     /// E1-41/E1-51: the connector advertised `rotate-candidate-failed-v1` in
     /// HELLO and this owner listed it back in WELCOME, so the connector may
     /// send `ROTATE_CANDIDATE_FAILED`.  One arriving on any other session is
@@ -4420,6 +4447,18 @@ pub(crate) type CandidateAttachReadiness = Arc<dyn Fn() -> bool + Send + Sync>;
 /// ahead of it waits about `n / 8` such windows if every candidate fails.
 pub(crate) const MAX_SCHEDULED_ROTATIONS_PREPARING: usize = 8;
 
+/// Decode on the authenticated carrier's reader. Hashing a large DATA
+/// payload here shares work across exits without queueing another task.
+/// The frame and fingerprint travel together, even through recovery.
+/// Failures take the same ordered route to the actor as valid frames.
+fn prepare_carrier_data(bytes: impl AsRef<[u8]>) -> Result<HeldFrame, &'static str> {
+    let bytes = bytes.as_ref();
+    if bytes.len() > tunnel_protocol::frame::MAX_FRAME_LEN {
+        return Err("FRAME_LIMIT");
+    }
+    HeldFrame::decode(bytes).map_err(|_| "INVALID_FRAME")
+}
+
 enum Command {
     RegisterControl {
         identity: TlsIdentity,
@@ -4437,7 +4476,7 @@ enum Command {
     },
     InboundData {
         carrier: CarrierKey,
-        bytes: bytes::Bytes,
+        prepared: Result<HeldFrame, &'static str>,
     },
     DisconnectControl(SessionKey),
     DisconnectData(CarrierKey),
@@ -4559,7 +4598,8 @@ enum Command {
         grant: GrantSnapshot,
         consumer_expires_at: chrono::DateTime<Utc>,
         request_id: Option<String>,
-        response: oneshot::Sender<Result<HttpStreamRegistration, RelayError>>,
+        expected: Option<Box<SessionKey>>,
+        response: oneshot::Sender<Result<HttpAdmission, RelayError>>,
     },
     OpenFsStream {
         consumer: AuthenticatedConsumer,
@@ -5264,12 +5304,12 @@ impl RelayHandle {
     pub(crate) async fn inbound_data(
         &self,
         carrier: CarrierKey,
-        bytes: impl Into<bytes::Bytes>,
+        bytes: impl AsRef<[u8]>,
     ) -> Result<(), RelayError> {
         self.tx
             .send(Command::InboundData {
                 carrier,
-                bytes: bytes.into(),
+                prepared: prepare_carrier_data(bytes),
             })
             .await
             .map_err(|_| RelayError::Shutdown)
@@ -5399,27 +5439,51 @@ impl RelayHandle {
     /// request identity when the consumer arrived through another relay.
     pub(crate) async fn open_http_stream(
         &self,
-        consumer: AuthenticatedConsumer,
+        mut consumer: AuthenticatedConsumer,
         device_id: Uuid,
         service_id: Uuid,
-        grant: GrantSnapshot,
+        mut grant: GrantSnapshot,
         consumer_expires_at: chrono::DateTime<Utc>,
-        request_id: Option<String>,
+        mut request_id: Option<String>,
     ) -> Result<HttpStreamRegistration, RelayError> {
-        let (response, receiver) = oneshot::channel();
-        self.tx
-            .send(Command::OpenHttpStream {
-                consumer,
-                device_id,
-                service_id,
-                grant,
-                consumer_expires_at,
-                request_id,
-                response,
-            })
-            .await
-            .map_err(|_| RelayError::Shutdown)?;
-        self.reply(receiver).await.ok_or(RelayError::Shutdown)?
+        let mut expected = None;
+        let mut wait_deadline = None;
+        loop {
+            let (response, receiver) = oneshot::channel();
+            self.tx
+                .send(Command::OpenHttpStream {
+                    consumer,
+                    device_id,
+                    service_id,
+                    grant,
+                    consumer_expires_at,
+                    request_id,
+                    expected,
+                    response,
+                })
+                .await
+                .map_err(|_| RelayError::Shutdown)?;
+            let wait = match self.reply(receiver).await.ok_or(RelayError::Shutdown)?? {
+                HttpAdmission::Admitted(stream) => return Ok(stream),
+                HttpAdmission::Wait(wait) => *wait,
+            };
+            // No OPEN, stream ID or body has been dispatched. Wait off
+            // the actor with a single bound even if another caller takes
+            // the free slot. Recheck the same session and normal grants.
+            let deadline = *wait_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(1));
+            tokio::select! {
+                biased;
+                () = self.actor_completion.wait() => return Err(RelayError::Shutdown),
+                () = self.cancel.cancelled() => return Err(RelayError::Shutdown),
+                () = tokio::time::sleep_until(deadline) => return Err(RelayError::StreamLimit),
+                () = wait.reader_closed() => {}
+            }
+            expected = Some(Box::new(wait.session));
+            consumer = wait.consumer;
+            grant = wait.grant;
+            request_id = wait.request_id;
+        }
     }
 
     /// Admit one filesystem 9P logical stream.
@@ -6507,7 +6571,9 @@ impl RelayActor {
                 self.finish_catalog_ticket(&key, &attempt, result).await;
             }
             Command::InboundControl { key, message } => self.inbound_control(key, message).await,
-            Command::InboundData { carrier, bytes } => self.inbound_data(carrier, bytes).await,
+            Command::InboundData { carrier, prepared } => {
+                self.inbound_prepared_data(carrier, prepared).await
+            }
             Command::DisconnectControl(key) => self.disconnect_control(key).await,
             Command::DisconnectData(carrier) => self.disconnect_data(carrier).await,
             Command::DispatchEcho {
@@ -6627,8 +6693,13 @@ impl RelayActor {
                 grant,
                 consumer_expires_at,
                 request_id,
+                expected,
                 response,
             } => {
+                if expected.is_some_and(|key| self.session_for(&key).is_none()) {
+                    let _ = response.send(Err(RelayError::OwnerNotReady));
+                    return;
+                }
                 self.open_consumer_stream(
                     consumer,
                     device_id,
@@ -7552,6 +7623,7 @@ impl RelayActor {
                 lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                 closed: false,
                 principal_sessions_end: advertises_principal_sessions_end,
+                http_windows: http_stream::HttpWindows::negotiate(&queue_budget, &hello.features),
                 // Only the M2 WELCOME lists the feature back.
                 candidate_failure_reports: advertises_candidate_failure
                     && matches!(profile, RuntimeProfile::M2),
@@ -8207,7 +8279,7 @@ impl RelayActor {
         let queued_len = body.len();
         let digest = wire::permission_digest(&grant, &service_id.to_string());
         let service_name = service_id.to_string();
-        let open_message = wire::open(wire::OpenRequest {
+        let open = wire::open(wire::OpenRequest {
             session_id: &session.key.session_id,
             epoch: session.key.epoch,
             stream_id,
@@ -8220,18 +8292,15 @@ impl RelayActor {
             fs_capabilities: None,
             http_pool_scope: None,
         });
-        let forget = match &open_message {
-            ControlMessage::Open(open) => UnaryForgetIdentity {
-                open_message_id: open.message_id.clone(),
-                body_len: body.len() as u64,
-                initial_send_window: open.initial_send_window,
-                initial_receive_window: open.initial_receive_window,
-                peer_acked: 0,
-                response_sequence: 0,
-            },
-            _ => UnaryForgetIdentity::default(),
+        let forget = UnaryForgetIdentity {
+            open_message_id: open.message_id.clone(),
+            body_len: body.len() as u64,
+            initial_send_window: open.initial_send_window,
+            initial_receive_window: open.initial_receive_window,
+            peer_acked: 0,
+            response_sequence: 0,
         };
-        let open = match wire::encode_control_message(&open_message) {
+        let open = match wire::encode_control_message(&ControlMessage::Open(open)) {
             Ok(value) => value,
             Err(_) => {
                 let _ = response.send(EchoOutcome::Failure {
@@ -8475,11 +8544,18 @@ impl RelayActor {
                 fs_handshake,
             );
         }
-        let active_streams = session
+        let mut windows = session.http_windows;
+        let mut active_streams = 0;
+        for stream in session
             .streams
             .values()
             .filter(|stream| Self::occupies_connector_stream_slot(stream))
-            .count();
+        {
+            active_streams += 1;
+            if let Some(http) = &stream.http {
+                windows.reserve(http);
+            }
+        }
         let retained_stream_limit = self
             .options
             .limits
@@ -8489,6 +8565,23 @@ impl RelayActor {
             || session.streams.len() >= retained_stream_limit
         {
             let _ = response.send(Err(RelayError::StreamLimit));
+            return freeze_hold::Admission::Refused;
+        }
+        if http
+            && !fs
+            && let Some(block) = windows.legacy_block(session)
+            && let StreamAdmissionReply::Http(sender) = response
+        {
+            let _ = sender.send(match block {
+                LegacyBlock::Full => Err(RelayError::StreamLimit),
+                LegacyBlock::Wait(closed) => Ok(HttpAdmission::Wait(Box::new(LegacyWait {
+                    closed,
+                    session: session.key.clone(),
+                    consumer,
+                    grant,
+                    request_id,
+                }))),
+            });
             return freeze_hold::Admission::Refused;
         }
         let Some(stream_id) = allocate_stream_id(&mut session.next_stream_id) else {
@@ -8507,7 +8600,7 @@ impl RelayActor {
         };
         let http_pool_scope = (operation == HTTP_FORWARD_STREAM_OPERATION)
             .then(|| wire::http_pool_scope(&grant, &session.key.session_id, session.key.epoch));
-        let open_message = wire::open(wire::OpenRequest {
+        let mut open = wire::open(wire::OpenRequest {
             session_id: &session.key.session_id,
             epoch: session.key.epoch,
             stream_id,
@@ -8520,11 +8613,17 @@ impl RelayActor {
             fs_capabilities: fs_capabilities.as_deref(),
             http_pool_scope: http_pool_scope.as_deref(),
         });
-        let open_message_id = match &open_message {
-            ControlMessage::Open(open) => open.message_id.clone(),
-            _ => unreachable!("wire::open must return an OPEN control message"),
-        };
-        let open = match wire::encode_control_message(&open_message) {
+        if operation == HTTP_FORWARD_STREAM_OPERATION {
+            let (request, reply) = windows.for_open();
+            // OPEN states the exit's credits. The owner sends requests and
+            // receives responses, the opposite of the exit.
+            open.initial_send_window = reply as u64;
+            open.initial_receive_window = request as u64;
+        }
+        let open_message_id = open.message_id.clone();
+        let send_window = open.initial_receive_window;
+        let receive_window = open.initial_send_window;
+        let open = match wire::encode_control_message(&ControlMessage::Open(open)) {
             Ok(value) => value,
             Err(_) => {
                 let _ = response.send(Err(RelayError::Protocol(
@@ -8567,8 +8666,8 @@ impl RelayActor {
         );
         let sequence = match StreamState::with_credits_and_limits(
             stream_id,
-            wire::M2_INITIAL_WINDOW_BYTES as u64,
-            wire::M2_INITIAL_WINDOW_BYTES as u64,
+            send_window,
+            receive_window,
             limits,
         ) {
             Ok(sequence) => sequence,
@@ -8583,7 +8682,8 @@ impl RelayActor {
         let admission_deadline = Instant::now() + self.options.limits.operation_timeout;
         let registration_key = session.key.clone();
         let (http_state, http_watchers) = if http {
-            let (state, watchers) = HttpStreamState::new(Self::rotation_frozen(session));
+            let (state, watchers) =
+                HttpStreamState::new(Self::rotation_frozen(session), receive_window as usize);
             (Some(state), Some(watchers))
         } else {
             (None, None)
@@ -8639,22 +8739,23 @@ impl RelayActor {
         };
         match (response, http_watchers) {
             (
-                StreamAdmissionReply::Http(response) | StreamAdmissionReply::Fs { response, .. },
+                response @ (StreamAdmissionReply::Http(_) | StreamAdmissionReply::Fs { .. }),
                 Some(watchers),
             ) => {
                 // The HTTP ingress has no upgrade callback: it owns the
                 // registration from this reply onwards.
                 registration.claim_admission();
-                if let Some(returned) = send_registration(
-                    response,
-                    Ok(HttpStreamRegistration {
-                        base: registration,
-                        peer_reset: watchers.peer_reset,
-                        terminal: watchers.terminal,
-                        result_status: watchers.result_status,
-                        freeze: watchers.freeze,
-                    }),
-                ) {
+                if let Some(returned) = response.send_http(HttpStreamRegistration {
+                    base: registration,
+                    request_handoff_capacity: http_stream::request_handoff_capacity(
+                        &session.queue_budget,
+                    )
+                    .min(send_window as usize),
+                    peer_reset: watchers.peer_reset,
+                    terminal: watchers.terminal,
+                    result_status: watchers.result_status,
+                    freeze: watchers.freeze,
+                }) {
                     self.remove_echo_stream(
                         &returned.base.key,
                         returned.base.stream_id,
@@ -17077,42 +17178,44 @@ impl RelayActor {
         }
     }
 
+    #[cfg(test)]
     async fn inbound_data(&mut self, carrier: CarrierKey, bytes: impl AsRef<[u8]>) {
-        let bytes = bytes.as_ref();
-        let key = carrier.session.clone();
-        if bytes.len() > tunnel_protocol::frame::MAX_FRAME_LEN {
-            return self.protocol_failure(&key, "FRAME_LIMIT").await;
-        }
-        let frame = match wire::decode_frame(bytes) {
-            Ok(frame) => frame,
-            Err(_) => return self.protocol_failure(&key, "INVALID_FRAME").await,
-        };
-        let Some(session) = self.session_for(&key) else {
+        self.inbound_prepared_data(carrier, prepare_carrier_data(bytes))
+            .await;
+    }
+
+    async fn inbound_prepared_data(
+        &mut self,
+        carrier: CarrierKey,
+        prepared: Result<HeldFrame, &'static str>,
+    ) {
+        let Some(session) = self.session_for(&carrier.session) else {
             return;
         };
-        if frame.epoch != key.epoch
-            || frame.generation != carrier.generation
-            || frame.generation != session.generation
-                && session
-                    .active_carrier
-                    .as_ref()
-                    .is_some_and(|active| active.context.connection_id == carrier.connection_id)
-        {
-            return self.protocol_failure(&key, "STALE_DATA").await;
-        }
         let carrier_is_active = session
             .active_carrier
             .as_ref()
-            .is_some_and(|active| active.context == carrier.context());
+            .is_some_and(|active| carrier.matches_context(&active.context));
         let carrier_is_candidate = session
             .rotation
             .as_ref()
             .and_then(|rotation| rotation.candidate.as_ref())
-            .is_some_and(|candidate| candidate.context == carrier.context());
+            .is_some_and(|candidate| carrier.matches_context(&candidate.context));
         if !carrier_is_active && !carrier_is_candidate {
-            // Delayed bytes from a retired generation are ignored at the
-            // carrier boundary; they cannot reach stream state.
+            // A reader can finish before retirement but reach the actor
+            // afterwards. Its errors are just as stale as its valid frames.
             return;
+        }
+        let held = match prepared {
+            Ok(held) => held,
+            Err(reason) => return self.protocol_failure(&carrier.session, reason).await,
+        };
+        let frame = held.frame();
+        if frame.epoch != carrier.session.epoch
+            || frame.generation != carrier.generation
+            || (carrier_is_active && frame.generation != session.generation)
+        {
+            return self.protocol_failure(&carrier.session, "STALE_DATA").await;
         }
         // A finished unary echo still waiting for the ACK of the relay's FIN
         // stays known to that ACK even after a later stream's FORGET raised
@@ -17128,15 +17231,12 @@ impl RelayActor {
             // failure or affect a successor stream.
             return;
         }
-        if session.profile.supports_rotation()
-            && self
-                .session_for(&key)
-                .is_some_and(|session| session.streams.contains_key(&frame.stream_id))
-        {
-            self.inbound_m2_stream_data(carrier, frame, carrier_is_candidate)
+        if session.profile.supports_rotation() && session.streams.contains_key(&frame.stream_id) {
+            self.inbound_m2_held_frame(carrier, held, carrier_is_candidate)
                 .await;
             return;
         }
+        let key = carrier.session.clone();
         let stream_id = frame.stream_id;
         let max_response_bytes = self
             .options
@@ -17531,10 +17631,7 @@ impl RelayActor {
         matches!(kind, FrameKind::Data | FrameKind::Fin | FrameKind::Reset)
     }
 
-    /// Apply one connector-to-relay M2 frame to the pure stream state, parse
-    /// complete length-prefixed response records, and acknowledge receipt on
-    /// the same physical carrier.  This method never waits for a consumer or
-    /// socket writer; both response delivery and ACKs use bounded channels.
+    #[cfg(test)]
     async fn inbound_m2_stream_data(
         &mut self,
         carrier: CarrierKey,
@@ -17545,6 +17642,10 @@ impl RelayActor {
             .await;
     }
 
+    /// Apply one connector-to-relay M2 frame to the pure stream state, parse
+    /// complete length-prefixed response records, and acknowledge receipt on
+    /// the same physical carrier. Both response delivery and ACKs use bounded
+    /// channels and never wait for a consumer or socket writer.
     async fn inbound_m2_held_frame(
         &mut self,
         carrier: CarrierKey,
@@ -17819,9 +17920,7 @@ impl RelayActor {
                         // window; FIN half-closes only the response direction.
                         match ready_frame.kind {
                             FrameKind::Data => {
-                                if !http
-                                    .accept_data(ready_frame.payload, wire::M2_INITIAL_WINDOW_BYTES)
-                                {
+                                if !http.accept_data(ready_frame.payload) {
                                     invalid = true;
                                     break;
                                 }
@@ -22067,13 +22166,16 @@ impl Relay {
                 let mut device_socket_options = listener_options.device;
                 device_socket_options.listener.get_or_insert("device");
                 device_socket_options.stop_accepting = Some(stop_accepting.clone());
+                let request_window =
+                    http_stream::HttpWindows::caller_window(options.limits.max_queue_bytes);
                 let consumer_task = spawn_transport_listener(cancel.clone(), async move {
-                    tunnel_transport::serve_with_socket_options(
+                    tunnel_transport::serve_with_http2_window(
                         consumer_listener,
                         consumer_router,
                         consumer_tls,
                         consumer_cancel,
                         consumer_socket_options,
+                        request_window,
                     )
                     .await
                 });
@@ -23110,6 +23212,9 @@ mod stream_identity_tests {
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
             closed: false,
             principal_sessions_end: false,
+            http_windows: super::http_stream::HttpWindows::legacy(
+                crate::wire::M2_INITIAL_WINDOW_BYTES,
+            ),
             candidate_failure_reports: false,
         };
         let (command_tx, command_rx) = mpsc::channel(4);
@@ -25211,6 +25316,9 @@ mod stream_identity_tests {
                     lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                     closed: false,
                     principal_sessions_end: false,
+                    http_windows: super::http_stream::HttpWindows::legacy(
+                        crate::wire::M2_INITIAL_WINDOW_BYTES,
+                    ),
                     candidate_failure_reports: false,
                 },
                 control_rx,
@@ -26363,7 +26471,7 @@ mod stream_identity_tests {
                     .http
                     .as_mut()
                     .expect("an fs stream carries raw bidirectional state")
-                    .accept_data(BUFFERED.to_vec(), super::wire::M2_INITIAL_WINDOW_BYTES),
+                    .accept_data(BUFFERED.to_vec()),
                 "the window admits this much"
             );
             assert!(session.queue_budget.reserve_data(BUFFERED.len()));
@@ -26509,7 +26617,7 @@ mod stream_identity_tests {
                     .http
                     .as_mut()
                     .expect("an fs stream carries raw bidirectional state")
-                    .accept_data(REPLY.to_vec(), super::wire::M2_INITIAL_WINDOW_BYTES)
+                    .accept_data(REPLY.to_vec())
             );
             assert!(session.queue_budget.reserve_data(REPLY.len()));
             stream.budget_bytes = stream.budget_bytes.saturating_add(REPLY.len());
@@ -28583,11 +28691,12 @@ mod stream_identity_tests {
             stream_id,
             before.recv_contiguous + 1,
             emitted,
-            vec![2, 3, 4],
+            vec![0x51; 16 * 1024],
         );
-        actor
-            .inbound_m2_stream_data(carrier.clone(), incoming.clone(), true)
-            .await;
+        // Enter through the carrier reader so the held DATA already has
+        // its duplicate fingerprint before the payload is discarded.
+        let encoded = incoming.encode().unwrap();
+        actor.inbound_data(carrier.clone(), encoded.clone()).await;
         let session = &actor.sessions[&key.scope()];
         let recovery = session
             .rotation
@@ -28643,7 +28752,12 @@ mod stream_identity_tests {
             .direction(Direction::ConnectorToRelay);
         assert!(received.discarding_data());
         assert_eq!(received.recv_contiguous(), incoming.sequence);
-        assert_eq!(received.received_bytes(), before.received_bytes + 3);
+        assert_eq!(
+            received.received_bytes(),
+            before.received_bytes + incoming.payload.len() as u64
+        );
+        assert_eq!(received.ready_bytes(), 0);
+        assert_eq!(received.reorder_bytes(), 0);
         assert_eq!(received.receive_credit(), before.receive_credit);
         assert_eq!(
             registration.terminal_reason(),
@@ -28666,6 +28780,37 @@ mod stream_identity_tests {
         }
         assert!(acknowledged);
         assert_eq!(resets, 1);
+
+        let after = received.snapshot();
+        actor.inbound_data(carrier.clone(), encoded.clone()).await;
+        let stream = &actor.sessions[&key.scope()].streams[&stream_id];
+        assert_eq!(
+            stream
+                .sequence
+                .direction(Direction::ConnectorToRelay)
+                .snapshot(),
+            after,
+            "an identical replay cannot consume credit or deliver data"
+        );
+        while let Ok(DataOutbound::Binary(mut bytes)) = rx.try_recv() {
+            let frame = Frame::decode(bytes.as_slice()).unwrap();
+            bytes.release();
+            assert_eq!(frame.kind, FrameKind::Ack);
+            assert_eq!(frame.ack, incoming.sequence);
+        }
+
+        let mut changed = encoded;
+        *changed.last_mut().unwrap() ^= 1;
+        actor.inbound_data(carrier, changed).await;
+        assert!(!actor.sessions.contains_key(&key.scope()));
+        assert_eq!(
+            actor
+                .session_terminal_events
+                .back()
+                .map(|event| event.reason),
+            Some("INVALID_SEQUENCE"),
+            "a changed replay must still conflict with the omitted frame"
+        );
     }
 
     #[tokio::test]
@@ -29415,6 +29560,9 @@ mod stream_identity_tests {
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
             closed: false,
             principal_sessions_end: false,
+            http_windows: super::http_stream::HttpWindows::legacy(
+                crate::wire::M2_INITIAL_WINDOW_BYTES,
+            ),
             candidate_failure_reports: false,
         }
     }

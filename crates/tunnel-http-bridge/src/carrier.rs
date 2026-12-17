@@ -76,6 +76,13 @@ pub trait CarrierWriter: Send + 'static {
         false
     }
 
+    /// Maximum size of a write combining already queued DATA. Only byte
+    /// streams which hold handoff credit may opt in. A single original
+    /// chunk always passes unchanged even when larger than this limit.
+    fn ready_data_limit(&self) -> usize {
+        0
+    }
+
     /// Send DATA in order, resolving once the carrier accepted the whole
     /// chunk under its own credit.  The pump drops this future when the
     /// bridge resets before FIN; the writer must then still accept
@@ -200,7 +207,7 @@ pub async fn pump_outbound<W: CarrierWriter>(
             }
             Step::Frame(frame) => frame.unzip(),
         };
-        let credit = credit.filter(|_| writer.hold_handoff_credit());
+        let mut credit = credit.filter(|_| writer.hold_handoff_credit());
         match frame {
             None if fin_sent => return OutboundEnd::Finished,
             None => {
@@ -213,6 +220,13 @@ pub async fn pump_outbound<W: CarrierWriter>(
                 return OutboundEnd::Abandoned;
             }
             Some(Frame::Data(data)) => {
+                let limit = writer.ready_data_limit().min(HANDOFF_CAPACITY);
+                let data = match &mut credit {
+                    Some(head) if data.len() < limit => {
+                        from_bridge.join_ready_data(data, head, limit)
+                    }
+                    _ => data,
+                };
                 let write = {
                     let pending = writer.data(data);
                     tokio::pin!(pending);

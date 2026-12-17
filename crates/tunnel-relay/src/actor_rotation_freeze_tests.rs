@@ -2694,6 +2694,49 @@ async fn beyond_fence_frame_on_the_old_carrier_after_frozen_fails_closed() {
     );
 }
 
+fn carrier_errors(epoch: u64, generation: u64) -> [(&'static str, Vec<u8>); 4] {
+    let fin = |epoch, generation| {
+        Frame::fin(epoch, generation, STREAM_ID, 1, 0)
+            .encode()
+            .unwrap()
+    };
+    [
+        ("INVALID_FRAME", vec![1; 7]),
+        ("FRAME_LIMIT", vec![0; tunnel_protocol::MAX_FRAME_LEN + 1]),
+        ("STALE_DATA", fin(epoch + 1, generation)),
+        ("STALE_DATA", fin(epoch, generation + 1)),
+    ]
+}
+
+/// The replacement is still a live candidate while waiting for COMMITTED.
+/// Its framing and context errors must keep their original classification.
+#[tokio::test]
+async fn live_candidate_errors_before_commit_still_fence_the_session() {
+    let seed = FreezeFixture::new("candidate-errors", false);
+    let candidate = seed.candidate_carrier;
+    for (expected, bytes) in carrier_errors(candidate.session.epoch, candidate.generation) {
+        let mut fixture = FreezeFixture::new("candidate-errors", false);
+        fixture.quiesce();
+        assert!(fixture.complete_barrier().is_empty());
+        fixture.connector_frozen(0).await;
+        fixture.connector_drained().await;
+        assert_eq!(fixture.phase(), RotationPhase::Committing);
+        fixture
+            .actor
+            .inbound_data(fixture.candidate_carrier.clone(), bytes)
+            .await;
+        assert!(!fixture.actor.sessions.contains_key(&fixture.key.scope()));
+        assert_eq!(
+            fixture
+                .actor
+                .session_terminal_events
+                .back()
+                .map(|event| event.reason),
+            Some(expected)
+        );
+    }
+}
+
 /// EC-044 post-drain rejection after commit: delayed bytes on the retired
 /// generation are dropped at the carrier boundary and cannot reach stream
 /// state, acknowledge, or disturb the activated carrier.
@@ -2711,8 +2754,11 @@ async fn retired_carrier_frames_after_commit_are_dropped_without_touching_stream
     let old_generation = fixture.attempt.old_generation;
     let mut payload = 4_u32.to_be_bytes().to_vec();
     payload.extend_from_slice(b"late");
+    let mut large = (16_u32 * 1024).to_be_bytes().to_vec();
+    large.resize(4 + 16 * 1024, 0xa5);
     for late in [
         Frame::data(epoch, old_generation, STREAM_ID, 1, 0, payload),
+        Frame::data(epoch, old_generation, STREAM_ID, 1, 0, large),
         Frame::fin(epoch, old_generation, STREAM_ID, 1, 0),
         Frame::reset(epoch, old_generation, STREAM_ID, 1, 0, 4_002),
         Frame::window_update(epoch, old_generation, STREAM_ID, u64::MAX / 2),
@@ -2725,6 +2771,18 @@ async fn retired_carrier_frames_after_commit_are_dropped_without_touching_stream
             )
             .await;
         assert!(fixture.actor.sessions.contains_key(&fixture.key.scope()));
+    }
+    let events = fixture.actor.session_terminal_events.len();
+    for (reason, bytes) in carrier_errors(epoch, old_generation) {
+        fixture
+            .actor
+            .inbound_data(fixture.old_carrier.clone(), bytes)
+            .await;
+        assert!(
+            fixture.actor.sessions.contains_key(&fixture.key.scope()),
+            "{reason} from a retired carrier must not end the replacement session"
+        );
+        assert_eq!(fixture.actor.session_terminal_events.len(), events);
     }
     assert_eq!(
         fixture.retained_cursors(),
@@ -2907,7 +2965,8 @@ async fn in_flight_frames_before_frozen_within_the_fence_are_admitted() {
 /// Turn the fixture stream into an admitted `http-forward/1` stream.
 fn attach_http(fixture: &mut FreezeFixture) -> super::http_stream::HttpStreamWatchers {
     let frozen = super::RelayActor::rotation_frozen(fixture.session());
-    let (state, watchers) = super::HttpStreamState::new(frozen);
+    let (state, watchers) =
+        super::HttpStreamState::new(frozen, super::wire::M2_INITIAL_WINDOW_BYTES);
     fixture
         .actor
         .sessions
@@ -2948,7 +3007,7 @@ fn pump_for_fixture(
     let (tx, rx) = mpsc::channel(4);
     handle.tx = tx;
     handle.actor_completion = super::ActorCompletion::default();
-    let writer = crate::http::forward::ActorWriter::for_http_test(
+    let writer = crate::http::forward::ActorWriter::for_large_proxy_upload_test(
         handle,
         fixture.key.clone(),
         STREAM_ID,
@@ -3051,7 +3110,12 @@ async fn http_budget_wait_pump_retries_only_uncommitted_data_across_rotation() {
     let budget = fixture.session().queue_budget.clone();
     let held = budget.data_limit() - budget.used();
     assert!(budget.reserve_data(held));
-    bridge.send_data(vec![3; 128].into()).await.unwrap();
+    // Four ready fragments form one write. Losing the race for room must
+    // never let a fragment cross the old fence or consume a new sequence.
+    let original: Vec<u8> = (0..128).collect();
+    for part in original.chunks(32) {
+        bridge.send_data(part.to_vec().into()).await.unwrap();
+    }
     let pump = pump_outbound(rx, writer);
     tokio::pin!(pump);
     assert!(futures_util::poll!(pump.as_mut()).is_pending());
@@ -3082,10 +3146,15 @@ async fn http_budget_wait_pump_retries_only_uncommitted_data_across_rotation() {
     assert!(futures_util::poll!(pump.as_mut()).is_pending());
     assert_eq!(stats.queued(), 0);
     assert_eq!(fixture.stream().send_bytes, 128);
+    let candidate = drain_data(&mut fixture.candidate_rx);
     assert_eq!(
-        sequenced(&drain_data(&mut fixture.candidate_rx)),
+        sequenced(&candidate),
         vec![(FrameKind::Data, 1, fixture.attempt.new_generation)]
     );
+    assert!(candidate.iter().any(|item| matches!(
+        item,
+        Observed::Frame(frame) if frame.kind == FrameKind::Data && frame.payload == original
+    )));
     assert!(sequenced(&drain_data(&mut fixture.old_rx)).is_empty());
     assert!(commands.is_empty());
     bridge.finish().unwrap();
@@ -3296,7 +3365,7 @@ async fn http_freeze_is_republished_only_on_its_own_sessions_transition() {
 
     let inbound = super::Command::InboundData {
         carrier: fixture.old_carrier.clone(),
-        bytes: bytes::Bytes::new(),
+        prepared: super::prepare_carrier_data([]),
     };
     assert_eq!(
         inbound.http_maintenance_scope(),

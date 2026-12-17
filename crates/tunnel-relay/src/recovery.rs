@@ -1923,16 +1923,21 @@ mod tests {
 
         let started = Arc::new(tokio::sync::Notify::new());
         let task_started = Arc::clone(&started);
-        let completed = Arc::new(AtomicBool::new(false));
-        let task_completed = Arc::clone(&completed);
+        let (task_completed, completed) = tokio::sync::oneshot::channel();
         let (release_writer, wait_for_release) = std::sync::mpsc::sync_channel(0);
         let outer = tokio::spawn(async move {
             let task = tokio::task::spawn_blocking(move || {
                 task_started.notify_one();
                 wait_for_release.recv().expect("release detached writer");
-                let result = task_store.record(11).map_err(RecoveryWorkflowError::Fence);
-                task_completed.store(true, Ordering::Release);
-                result
+                task_store
+                    .record(11)
+                    .map_err(RecoveryWorkflowError::Fence)?;
+                // Recording the version does not release the sidecar lock.
+                // The test must observe the last handle being dropped before
+                // it tries to reopen the fence on the runtime thread.
+                drop(task_store);
+                let _ = task_completed.send(());
+                Ok(())
             });
             supervise_blocking_with_timeout(task, Duration::from_secs(1)).await
         });
@@ -1952,13 +1957,10 @@ mod tests {
         );
 
         release_writer.send(()).expect("release detached writer");
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !completed.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("detached writer completion");
+        tokio::time::timeout(Duration::from_secs(1), completed)
+            .await
+            .expect("detached writer completion")
+            .expect("detached writer persisted the version and dropped its handle");
         let reopened = RecoveryApprovalVersionStore::open(&path, identity())
             .expect("lock released after detached task finished");
         assert_eq!(

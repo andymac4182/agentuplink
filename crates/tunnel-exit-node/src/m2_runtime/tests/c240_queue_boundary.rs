@@ -241,7 +241,7 @@ async fn reject_without_mutation(fixture: &mut Fixture, frame: &Frame) {
         .actor
         .handle_event(ActorEvent::Data(CarrierEvent::Message {
             key: fixture.key.clone(),
-            message: Box::new(Message::Binary(frame.encode().unwrap().into())),
+            message: Box::new(Message::Binary(frame.encode().unwrap().into()).into()),
         }))
         .await
         .expect_err("bulk ceiling rejects the next payload byte");

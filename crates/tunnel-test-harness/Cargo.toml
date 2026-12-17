@@ -90,6 +90,9 @@ futures-util = { version = "0.3.34", features = ["sink", "std"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 [dev-dependencies]
+# Only used by the single-thread replay digest comparison.
+blake3 = "1.8.9"
+
 # E1-06: the embedded relay's router is called as a tower service, as its
 # host calls it for plain requests.
 tower = "0.5.3"

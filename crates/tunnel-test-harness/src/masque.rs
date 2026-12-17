@@ -157,11 +157,33 @@ struct Device {
 }
 
 impl Device {
-    async fn probe(&mut self) -> Result<()> {
+    async fn probe(&mut self, harness: &RunningHarness, stage: &'static str) -> Result<()> {
         let payload = format!("m2-record-{}", Uuid::new_v4());
-        self.stream
+        let Err(error) = self
+            .stream
             .round_trip(payload.as_bytes(), self.profile.canary.as_bytes())
             .await
+        else {
+            return Ok(());
+        };
+        // Both carriers use the same consumer WebSocket. Capture the failed
+        // leg before stopping either device. Never replay the failed record.
+        let status = self.handle.status_snapshot();
+        let relay = match timeout(Duration::from_secs(2), harness.production_snapshot()).await {
+            Ok(Ok(snapshot)) => m2::redacted_relay_snapshot(&snapshot),
+            _ => "unavailable".to_owned(),
+        };
+        Err(HarnessError::Process(format!(
+            "MASQUE {stage} probe failed: {error}; carrier={:?} phase={} session={:?} rotations={} sent={} received={} timeouts={} replay_frames={} relay={relay}",
+            self.handle.transport(),
+            status.phase,
+            status.session_id,
+            status.rotations_completed,
+            status.emitted_sequences,
+            status.received_sequences,
+            status.socket_receive_timeouts,
+            status.replay_frames,
+        )))
     }
 }
 
@@ -260,7 +282,7 @@ impl Setup<'_> {
                 );
             }
             for device in &mut devices {
-                device.probe().await?;
+                device.probe(self.harness, "initial").await?;
                 m2::verify_record_framing(&mut device.stream, device.profile.canary.as_bytes())
                     .await?;
             }
@@ -300,19 +322,27 @@ impl Setup<'_> {
                 self.wait_for_rotation(&mut devices).await?;
             }
             for device in &mut devices {
-                device.probe().await?;
+                device.probe(self.harness, "final").await?;
             }
             Ok::<(), HarnessError>(())
         }
         .await;
+        let mut cleanup = Ok(());
         for device in devices {
             drop(device.stream);
-            timeout(CLEANUP, device.handle.stop())
-                .await
-                .map_err(|_| HarnessError::Timeout("MASQUE client stop".into()))?
-                .map_err(|e| HarnessError::Process(format!("MASQUE stop failed: {e}")))?;
+            let stopped = match timeout(CLEANUP, device.handle.stop()).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(HarnessError::Process(format!(
+                    "MASQUE stop failed: {}",
+                    e.code()
+                ))),
+                Err(_) => Err(HarnessError::Timeout("MASQUE client stop".into())),
+            };
+            cleanup = cleanup.and(stopped);
         }
+        // Preserve the first probe failure even when cleanup also fails.
         result?;
+        cleanup?;
         timeout(CLEANUP, async {
             while !self
                 .harness
@@ -403,7 +433,15 @@ impl Setup<'_> {
             }
             if long {
                 for device in devices.iter_mut() {
-                    device.probe().await?;
+                    device
+                        .probe(self.harness, "rotation")
+                        .await
+                        .map_err(|error| {
+                            HarnessError::Process(format!(
+                                "records_per_device={records_per_device} elapsed_ms={} {error}",
+                                started.elapsed().as_millis(),
+                            ))
+                        })?;
                 }
                 records_per_device += 1;
                 sleep(Duration::from_millis(250)).await;

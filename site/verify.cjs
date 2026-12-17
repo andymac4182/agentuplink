@@ -420,32 +420,103 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         const profileCommands = page.locator('h3#profile ~ pre').first();
         assert.match(await profileCommands.innerText(), /capacity --selector a --generator-workers 3/);
         assert.match(await profileCommands.innerText(), /profile --mode cpu --payload download/);
-        const profiling = await page.locator('h3#profile ~ p').allInnerTexts();
+        const replayCost = page.locator('details#replay-cost');
+        const replayLink = replayCost.locator('a[href="' + repository +
+          'http-load.md#does-the-replay-hash-need-to-change-for-post-quantum-tls"]');
+        assert.equal(await replayLink.count(), 1);
+        assert(await replayLink.isHidden());
+        await replayCost.locator('summary').click();
+        assert(await replayLink.isVisible());
+        const profiling = await page.locator('h3#profile ~ p, #replay-cost p').allInnerTexts();
         for (const term of ['perf', 'sample', 'alloc-relay', 'alloc-exit', 'resident memory',
-          'Inside TLS and cryptography', 'SHA-256', 'duplicate frames', '32-byte fingerprint', 'mTLS handshakes']) {
+          'Inside TLS and cryptography', 'SHA-256', 'duplicate frames', '32-byte fingerprint', 'mTLS handshakes',
+          '128 contiguous frames', '4 KiB of hashes', 'Where SHA-256 ran', 'Actor commands per call', 'Actor time per call',
+          '35.3% of relay samples', '20.2% of exit samples', 'minimum 256 KiB relay queue',
+          'smaller windows', 'Start the updated relay first', 'interrupted POST']) {
           assert(profiling.some(text => text.includes(term)), term);
         }
         assert.equal(await page.locator('a[href="' + repository + 'http-load-ec2.md"]').count(), 1);
+        assert.equal(await page.locator('a[href="' + repository + 'production-readiness.md#mixed-versions"]').count(), 1);
         assert(await fits(page), 'Profiling instructions overflow at ' + width);
+        await replayCost.locator('summary').press('Enter');
+        assert(await replayLink.isHidden());
         const plan = page.locator('[data-traffic]');
         assert(await plan.isVisible());
         const traffic = key => plan.locator(`[data-${key}]`);
+        const results = page.locator('.load-results');
+        const measured = results.locator('[data-result]');
+        const original = await measured.allInnerTexts();
+        assert.equal(original.length, 4);
+        const source = await fs.readFile(path.join(__dirname, '..', 'docs', 'production-readiness.md'), 'utf8');
+        const paired = source.split('##### Does a faster SHA-256 implementation help HTTP?')[1].split('#####')[0];
+        const wins = paired.split('\n').find(row => row.startsWith('| 4 MiB reply |')).split('|').at(-2).trim();
+        assert.match(wins, /^\d+ of \d+$/);
+        assert(profiling.some(text => text.includes('BLAKE3') && text.includes('SHA-384') &&
+          text.includes('AWS-LC') && text.includes(wins + ' paired HTTP trials') && text.includes('RustCrypto')));
+        assert.equal(await replayCost.locator('a[href="' + repository +
+          'production-readiness.md#does-a-faster-sha-256-implementation-help-http"]').count(), 1);
+        const replay = source.split('##### Preparing replay fingerprints in the reader')[1].split('#####')[0];
+        const beforeAfter = ['Actor', 'Reader'].map(location => replay.split('\n')
+          .find(line => line.startsWith(`| 4 MiB reply | ${location} |`)).split('|').map(cell => cell.trim()));
+        for (const column of [5, 6]) {
+          const [before, after] = beforeAfter.map(cells => cells[column]);
+          assert.match(before, /^\d+\.\d+ ms$/);
+          assert.match(after, /^\d+\.\d+ ms$/);
+          assert(profiling.some(value => value.includes(`${before.split(' ')[0]} to ${after}`)));
+        }
+        assert.equal(await page.locator('a[href="' + repository +
+          'production-readiness.md#preparing-replay-fingerprints-in-the-reader"]').count(), 1);
+        const experiment = source.split('##### Isolated AWS host')[1].split('#####')[0];
+        for (const row of await measured.all()) {
+          const [label, rate, p95] = await row.locator('th, td').allInnerTexts();
+          assert(experiment.split('\n').some(line => line.startsWith(`| ${label} |`) &&
+            line.includes(`| ${rate} | ${rate} | ${p95} |`)), label);
+        }
         const trafficRequests = [];
         const onTrafficRequest = request => trafficRequests.push(request.resourceType());
         page.on('request', onTrafficRequest);
         assert.equal(await traffic('total').innerText(), '2,000 req/s');
         assert.match(await traffic('failover').innerText(), /2,000 req\/s/);
-        for (const [profile, up, down] of [
-          ['small', '0 bit/s', '2.05 Mbit/s'],
-          ['medium', '524.29 Mbit/s', '524.29 Mbit/s'],
-          ['upload', '8.39 Gbit/s', '2.05 Mbit/s'],
-          ['download', '0 bit/s', '33.55 Gbit/s'],
+        for (const [profile, up, down, flight, credit, relayHash, exitHash] of [
+          ['small', '0 bit/s', '2.05 Mbit/s', 'send 12.5 KiB in replies', '', '500 KiB/s'],
+          ['medium', '524.29 Mbit/s', '524.29 Mbit/s', 'receive 3.13 MiB and send 3.13 MiB', '2.5 MiB', '125 MiB/s', '62.5 MiB/s'],
+          ['upload', '8.39 Gbit/s', '2.05 Mbit/s', 'receive 50 MiB and send 12.5 KiB', '8 MiB', '500 KiB/s', '1,000 MiB/s'],
+          ['download', '0 bit/s', '33.55 Gbit/s', 'send 200 MiB in replies', '2.5 MiB', '8,000 MiB/s'],
         ]) {
           await traffic('profile').selectOption(profile);
           assert.equal(await traffic('up').innerText(), up);
           assert.equal(await traffic('down').innerText(), down);
+          assert((await traffic('flight').innerText()).includes(flight));
+          assert((await traffic('flight').innerText()).includes('50 requests in flight'));
+          assert.equal(await traffic('credit').isVisible(), Boolean(credit));
+          if (credit) assert((await traffic('credit').innerText()).includes(credit));
+          const replayText = await traffic('replay').innerText();
+          assert(replayText.includes(`relay would hash ${relayHash} of replies`));
+          assert.equal(replayText.includes('of uploads'), Boolean(exitHash));
+          if (exitHash) assert(replayText.includes(`Each exit would hash ${exitHash}`));
+          assert.equal(await results.locator('[aria-current=true]').getAttribute('data-result'), profile);
           assert(await fits(page), 'Bandwidth estimate overflow at ' + width);
         }
+        await traffic('rtt').fill('0');
+        assert(await traffic('invalid').isVisible());
+        await traffic('rtt').fill('2001');
+        assert(await traffic('estimate').isHidden());
+        await traffic('rtt').fill('5');
+        await traffic('rps').fill('125');
+        assert((await traffic('replay').innerText()).includes('1,000 MiB/s of replies'));
+        assert((await traffic('flight').innerText()).includes('send 2.5 MiB in replies'));
+        assert((await traffic('flight').innerText()).includes('1 request in flight'));
+        assert(await traffic('credit').isHidden());
+        await traffic('rps').fill('126');
+        assert(await traffic('credit').isVisible());
+        await traffic('profile').selectOption('small');
+        await traffic('rps').fill('1000');
+        await traffic('rtt').fill('64');
+        assert(await traffic('credit').isHidden());
+        await traffic('rtt').fill('65');
+        assert((await traffic('credit').innerText()).includes('64 active streams'));
+        await traffic('profile').selectOption('download');
+        await traffic('rtt').fill('50');
         await traffic('exits').fill('1');
         assert.match(await traffic('failover').innerText(), /no remaining route/);
         await traffic('exits').fill('4');
@@ -457,12 +528,18 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert(await traffic('estimate').isHidden());
         await traffic('exits').fill('32');
         await traffic('rps').fill('100000');
+        await traffic('rtt').fill('2000');
+        assert((await traffic('flight').innerText()).includes('send 781.25 GiB in replies'));
+        assert((await traffic('flight').innerText()).includes('200,000 requests in flight'));
         assert.equal(await traffic('total').innerText(), '3,200,000 req/s');
+        assert.deepEqual(await measured.allInnerTexts(), original);
+        await results.screenshot({ path: path.join(shots, 'agentuplink-results-' + width + '.png') });
         assert(await fits(page), 'Maximum traffic estimate overflow at ' + width);
         await traffic('rps').fill('');
         assert(await traffic('estimate').isHidden());
         await traffic('exits').fill('2');
         await traffic('rps').fill('1000');
+        await traffic('rtt').fill('50');
         await traffic('profile').selectOption('small');
         assert(await traffic('invalid').isHidden());
         page.off('request', onTrafficRequest);
@@ -522,6 +599,16 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       }
       assert.deepEqual(failures, []);
       await context.close();
+    }
+    if (!only || only === 'production') {
+      const { context, page, failures } = await open({ viewport: { width: 320, height: 900 }, javaScriptEnabled: false });
+      await page.goto(url('/docs/production'), { waitUntil: 'networkidle' });
+      assert(await page.locator('[data-traffic]').isHidden());
+      assert.equal(await page.locator('.load-results [data-result]:visible').count(), 4);
+      assert(await fits(page), 'AWS measurements without JavaScript overflow');
+      assert.deepEqual(failures, []);
+      await context.close();
+      console.log('PASS measured AWS rates remain visible without JavaScript at 320px');
     }
     if (only) return;
 
@@ -793,10 +880,16 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     for (const [width, height] of [[1440, 1000], [768, 1024], [390, 844], [320, 740]]) {
       for (const colorScheme of ['light', 'dark']) {
         const { context, page, failures } = await open({ viewport: { width, height }, colorScheme });
+        page.on('requestfailed', request => {
+          if (request.resourceType() === 'stylesheet') {
+            failures.push(`Stylesheet ${new URL(request.url()).pathname} failed at ${width}px (${colorScheme}): ${request.failure()?.errorText}`);
+          }
+        });
         await page.goto(url('/docs/architecture'), { waitUntil: 'networkidle' });
         const section = page.locator('#native-and-embedded');
         const diagram = section.locator('.dx-svg:visible');
-        assert.equal(await diagram.count(), 1);
+        assert.deepEqual(failures, []);
+        assert.equal(await diagram.count(), 1, `Expected one pairing diagram at ${width}px (${colorScheme})`);
         const smallest = await diagram.evaluate(svg => {
           const scale = svg.getBoundingClientRect().width / svg.viewBox.baseVal.width;
           return Math.min(...[...svg.querySelectorAll('text')].map(text => Number.parseFloat(getComputedStyle(text).fontSize) * scale));

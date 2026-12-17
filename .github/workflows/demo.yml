@@ -136,8 +136,11 @@ jobs:
           python3 -I -B scripts/test_http_production_check.py
           python3 -I -B scripts/test_m6_soak.py
           python3 -I -B scripts/test_http_load.py
+          python3 -I -B scripts/test_http_load_delay.py
           python3 -I -B scripts/test_http_load_receipts.py
           python3 -I -B scripts/test_http_load_profile.py
+          python3 -I -B scripts/test_http_load_summary.py
+          python3 -I -B scripts/test_http_load_sockets.py
           python3 -I -B deploy/aws/test-install-load-fixture.py
           node --test scripts/test-http-load*.cjs
           python3 -I -B deploy/monitoring/validate.py
@@ -241,7 +244,7 @@ jobs:
           node --check deploy/aws/phone/app.js
           node --check deploy/aws/phone/enroll.js
           node --test deploy/aws/test-phone.cjs deploy/aws/test-enrollment.cjs
-      - name: Check guest and enrollment screens in Chrome on loopback
+      - name: Check production capacity, guest and enrollment screens in Chrome on loopback
         run: |
           set -euo pipefail
           # Use the runner's Chrome. Verify the dependency before unpacking it.
@@ -254,6 +257,7 @@ jobs:
           mkdir "$temp/playwright-core"
           tar -xzf "$temp/playwright-core.tgz" -C "$temp/playwright-core" --strip-components=1
           export NODE_PATH="$temp"
+          SITE_ONLY=production node site/verify.cjs
           node deploy/aws/verify-phone.cjs
           node deploy/aws/verify-enrollment.cjs
       - name: Run lightweight script fixture checks

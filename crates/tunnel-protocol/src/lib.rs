@@ -9,6 +9,33 @@
 pub const CONTROL_SUBPROTOCOL: &str = "agent-tunnel.control.v1";
 /// Device data profile for mTLS WebSockets and MASQUE associations.
 pub const DATA_SUBPROTOCOL: &str = "agent-tunnel.data.v1";
+/// A HELLO capability. The exit can split an HTTP response record across
+/// DATA frames even when OPEN grants less than one full record of credit.
+pub const HTTP_WINDOW_SPLIT_FEATURE: &str = "http-window-split-v1";
+
+/// Optional HTTP credit ceilings in HELLO, ordered smallest first. A
+/// constrained exit can ask for less credit. No feature can raise the
+/// owner's own limit and old owners can ignore these identifiers.
+pub const HTTP_WINDOW_CAPS: [(&str, usize); 4] = [
+    ("http-window-max-8k-v1", 8 * 1024),
+    ("http-window-max-16k-v1", 16 * 1024),
+    ("http-window-max-32k-v1", 32 * 1024),
+    ("http-window-max-64k-v1", 64 * 1024),
+];
+
+/// The canonical 64 lowercase hex digits of a wire digest or proof nonce.
+/// Write straight into the final string without formatting each byte into
+/// a separate allocation.
+#[must_use]
+pub fn encode_hex_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
 
 pub mod control;
 pub mod control_journal;

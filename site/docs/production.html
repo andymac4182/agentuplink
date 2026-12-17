@@ -20,6 +20,7 @@
       <div class="traffic-controls">
         <label>Online exits<input data-exits type="number" min="1" max="32" value="2" required inputmode="numeric"></label>
         <label>Requests/s per exit<input data-rps type="number" min="1" max="100000" value="1000" required inputmode="numeric"></label>
+        <label>Tunnel round trip (ms)<input data-rtt type="number" min="1" max="2000" value="50" required inputmode="numeric"></label>
         <label>Payload per call<select data-profile>
           <option value="small">256 B reply</option>
           <option value="medium">64 KiB each way</option>
@@ -28,18 +29,37 @@
         </select></label>
       </div>
       <div aria-live="polite" aria-atomic="true">
-        <p data-invalid hidden>Enter 1 to 32 exits and 1 to 100,000 requests per second per exit. Use whole numbers.</p>
+        <p data-invalid hidden>Enter 1 to 32 exits, 1 to 100,000 requests per second per exit and a 1 to 2,000 ms round trip. Use whole numbers.</p>
         <div data-estimate>
           <dl>
             <div><dt>Relay total</dt><dd data-total></dd></div>
             <div><dt>To each exit</dt><dd data-up></dd></div>
             <div><dt>From each exit</dt><dd data-down></dd></div>
           </dl>
+          <p data-flight></p>
+          <p data-credit hidden></p>
+          <p data-replay></p>
           <p data-failover></p>
         </div>
       </div>
-      <p class="traffic-note">Estimates assume an even split and count HTTP bodies only. Allow room for headers, TLS, tunnel framing and retransmissions. This calculator runs in your browser and sends no traffic.</p>
+      <p class="traffic-note">Estimates assume an even split and count HTTP bodies only. Allow room for headers, TLS, tunnel framing and retransmissions. This calculator runs in your browser and sends no traffic. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#size-the-group-and-its-failover-path">See the calculation</a>.</p>
     </section>
+    <section class="load-results" aria-labelledby="aws-results">
+      <h3 id="aws-results">What two exits delivered on AWS</h3>
+      <p>The group averaged over 1,000 requests/s per exit for the two smaller payloads. <strong>Large uploads and downloads missed that target.</strong> The p95 column shows how quickly 95% of group requests finished.</p>
+      <table aria-labelledby="aws-results">
+        <thead><tr><th scope="col">Payload</th><th scope="col">Req/s per exit</th><th scope="col">Group p95</th></tr></thead>
+        <tbody>
+          <tr data-result="small"><th scope="row">256 B reply</th><td>1,468.59</td><td>3.58 ms</td></tr>
+          <tr data-result="medium"><th scope="row">64 KiB each way</th><td>1,314.94</td><td>5.24 ms</td></tr>
+          <tr data-result="upload"><th scope="row">1 MiB upload</th><td>419.95</td><td>17.01 ms</td></tr>
+          <tr data-result="download"><th scope="row">4 MiB reply</th><td>134.41</td><td>47.30 ms</td></tr>
+        </tbody>
+      </table>
+      <p>One 16-core Graviton host ran the caller, relay, Redis, both exits and both origins over loopback with build <code>3248f9e3</code>. Each size ran for 335 seconds with 12 requests in flight. Both tunnels rotated and every response matched an origin receipt.</p>
+      <p>CloudFront, Envoy and internet transit were outside this test. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#isolated-aws-host">Review the measurements</a>.</p>
+    </section>
+    <h3>Measure your deployment</h3>
     <p>Start with an isolated relay, Redis and two exit nodes. The same runner measures small replies, 64 KiB each way, 1 MiB uploads and 4 MiB downloads. It checks every returned byte and the exit that answered.</p>
     <pre><code>cargo build --release --locked --bins -p tunnel-relay -p tunnel-exit-node
 python3 -I -B scripts/http-load.py local --steps 1,4,8
@@ -50,16 +70,28 @@ python3 -I -B scripts/http-load.py capacity</code></pre>
     <p>Pin a run to one exit to separate tunnel speed from group balancing. Repeat with three caller threads to check whether the load generator is the limit. Each exit still has one control WebSocket and one data WebSocket. A replacement data socket overlaps briefly during rotation.</p>
     <pre><code>python3 -I -B scripts/http-load.py capacity --selector a
 python3 -I -B scripts/http-load.py capacity --selector a --generator-workers 3
-python3 -I -B scripts/http-load.py profile --mode cpu --payload download</code></pre>
+python3 -I -B scripts/http-load.py profile --mode cpu --payload download
+python3 -I -B scripts/http-load.py profile --mode cpu --payload upload</code></pre>
     <p>The profiler starts a separate local relay and exit nodes. Linux samples CPU with <code>perf</code>. On macOS, <code>sample</code> includes time spent waiting, so compare the stacks with the CPU and resident memory table under <strong>Optional local diagnostics</strong>. Use the unprofiled runs to judge throughput.</p>
     <p>Open <strong>Inside TLS and cryptography</strong> to see where samples landed. The relay decrypts tunnel traffic and encrypts the HTTPS response. Check the connection count before attributing time to mTLS handshakes.</p>
-    <p><strong>Why SHA-256?</strong> If an acknowledgement gets lost, the sender can replay a chunk during recovery. The receiver uses sequence numbers to ignore duplicate frames. It keeps a 32-byte fingerprint of each recent payload so it can reject a replay that changes the contents. This check runs on the relay for downloads and on the exit for uploads.</p>
+    <details class="replay-cost" id="replay-cost">
+      <summary>Why SHA-256 shows up on large transfers</summary>
+      <p>If the acknowledgement for frame 42 gets lost, the sender can replay it during recovery. The sequence number lets the receiver ignore duplicate frames. A 32-byte fingerprint lets it reject a different payload claiming to be frame 42. The relay does this work on downloads and the exit does it on uploads.</p>
+      <p>The fingerprint stays on the receiving machine. Switching hashes would leave the TLS key exchange and certificate signatures unchanged. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#does-the-replay-hash-need-to-change-for-post-quantum-tls">Read how SHA-256 fits with post-quantum TLS</a>.</p>
+      <p>The receiver hashes the first copy because it may have already forwarded and released those bytes when a duplicate arrives. It keeps fingerprints for the last 128 contiguous frames in each stream direction. At 64 KiB per frame, 8 MiB of payloads leave just 4 KiB of hashes plus bookkeeping. Older duplicates still get ignored while session state survives, but the receiver can no longer compare their contents. A transport acknowledgement cannot tell you whether an upstream POST succeeded.</p>
+      <p>In <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#cpu-samples-on-the-isolated-aws-host">separate CPU profiles on the same AWS host</a>, SHA-256 accounted for 35.3% of relay samples during 4 MiB replies and 20.2% of exit samples during 1 MiB uploads. The CPU samples cover established connections. They cannot tell you the cost of a new handshake.</p>
+      <p>The relay also hashes permissions and the identifiers used to share an upstream HTTP connection safely. Those inputs stay small as the body grows. On macOS, <strong>Where SHA-256 ran</strong> shows how many SHA-256 samples the profiler could trace to the frame fingerprint check. Compare the receiving process in the upload and download reports.</p>
+      <p>For DATA of 16 KiB or more, each tunnel reader computes the digest before the shared command loop checks the sequence. In <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#preparing-replay-fingerprints-in-the-reader">eight laptop trials</a>, this cut median time in that loop from 2.89 to 0.47 ms per 4 MiB reply. Relay CPU time per reply only fell from 12.87 to 12.15 ms. Compare <strong>Actor commands per call</strong> and <strong>Actor time per call</strong> with total CPU and response latency.</p>
+      <p>Would a different hash help? On the same Mac, BLAKE3 and SHA-384 were slower per 64 KiB frame. AWS-LC computed SHA-256 faster, but it improved download throughput in only 1 of 8 <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#does-a-faster-sha-256-implementation-help-http">paired HTTP trials</a>. We kept RustCrypto SHA-256 for replay checks.</p>
+    </details>
     <p>On macOS, replace <code>cpu</code> with <code>alloc-relay</code> or <code>alloc-exit</code> to measure bytes allocated per successful call. That total includes memory freed during the run. Timed runs also report the highest resident memory observed at roughly one-second intervals.</p>
+    <p>Each HTTP stream gets a limit on how much data it can send before the receiver frees space. With the default 4 MiB relay queue and 8 MiB exit queue, a request starts with 128 KiB. The relay gives new responses smaller windows as more streams open. With the minimum 256 KiB relay queue, each direction starts at up to 8 KiB. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-forwarding.md#http-windows-on-smaller-relays">Check how credit works</a>.</p>
+    <p>Start the updated relay first, then connect exits on the same build. An older relay can <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#mixed-versions">interrupt concurrent uploads to an exit with a small queue</a>. Check with the destination before repeating an interrupted POST.</p>
     <div class="guide-links">
       <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md">Run the load tests <span>Check prerequisites, compare HTTP/1.1 with HTTP/2 and set latency limits.</span></a>
       <a href="https://github.com/andymac4182/agentuplink/blob/main/deploy/aws/README.md#operator-load-tests">Compare AWS and laptop routes <span>The demo operator can run the same payloads through CloudFront. Guest browsers only send status requests.</span></a>
       <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load-ec2.md">Test on an isolated EC2 host <span>Keep high rates off the live demo. Review costs, validate the instance and verify cleanup.</span></a>
-      <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#does-another-websocket-help">Compare WebSocket counts <span>Measure one, two and four data sockets in a separate transport benchmark.</span></a>
+      <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#does-another-websocket-help">Compare WebSocket counts <span>Measure one, two, four or eight data sockets in a separate transport benchmark.</span></a>
     </div>
     <h2 id="checks">Before you route traffic</h2>
     <p>Check each item after you have evidence. This list stays in this tab and clears on reload. It never contacts your relay or asks for a credential.</p>

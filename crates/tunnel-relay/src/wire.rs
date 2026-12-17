@@ -206,10 +206,7 @@ pub(crate) fn owner_fence(
 pub fn owner_id(owner: &OwnerToken) -> String {
     use sha2::{Digest, Sha256};
     let canonical = serde_json::to_vec(owner).expect("OwnerToken is serializable");
-    Sha256::digest(canonical)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    tunnel_protocol::encode_hex_32(Sha256::digest(canonical).as_ref())
 }
 
 pub fn data_ready(
@@ -251,7 +248,7 @@ pub(crate) struct OpenRequest<'a> {
     pub(crate) http_pool_scope: Option<&'a str>,
 }
 
-pub(crate) fn open(request: OpenRequest<'_>) -> ControlMessage {
+pub(crate) fn open(request: OpenRequest<'_>) -> Open {
     let (initial_send_window, initial_receive_window) = match request.operation {
         "echo_stream"
         | crate::actor::HTTP_FORWARD_STREAM_OPERATION
@@ -289,7 +286,7 @@ pub(crate) fn open(request: OpenRequest<'_>) -> ControlMessage {
         open.metadata
             .insert("http_pool_scope".into(), scope.to_owned());
     }
-    ControlMessage::Open(open)
+    open
 }
 
 #[cfg(test)]
@@ -301,7 +298,7 @@ mod tests {
     use chrono::Utc;
     use tunnel_catalog::{GrantSnapshot, PermissionSet};
     use tunnel_protocol::{
-        ControlMessage, Frame,
+        Frame,
         sequence::{Direction, StreamState},
     };
     use uuid::Uuid;
@@ -350,7 +347,7 @@ mod tests {
     }
 
     fn open_with_scope(operation: &str, pool_scope: Option<&str>) -> tunnel_protocol::Open {
-        let ControlMessage::Open(open) = open(OpenRequest {
+        open(OpenRequest {
             session_id: "session",
             epoch: 1,
             stream_id: 1,
@@ -362,10 +359,7 @@ mod tests {
             operation,
             fs_capabilities: None,
             http_pool_scope: pool_scope,
-        }) else {
-            panic!("wire::open must return an OPEN control message");
-        };
-        open
+        })
     }
 
     fn open_for(operation: &'static str) -> tunnel_protocol::Open {
@@ -384,6 +378,19 @@ mod tests {
             valid_until: Utc::now(),
             read_started_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn permission_and_pool_digests_preserve_the_wire_encoding() {
+        let grant = pool_grant();
+        assert_eq!(
+            super::permission_digest(&grant, "service"),
+            "3746dabbff071bdc00125bad3e189d325a29402737814de5f6f61c433cebc8e5"
+        );
+        assert_eq!(
+            http_pool_scope(&grant, "session", 7),
+            "88a56e0695e0cf0f58493758ec82a3835ff222a0bc4bcceb7ad1720ffa6f1cf6"
+        );
     }
 
     #[test]
@@ -781,10 +788,6 @@ pub(crate) fn fin_frame(
     Frame::fin(epoch, generation, stream_id, sequence, 0).encode()
 }
 
-pub fn decode_frame(bytes: &[u8]) -> Result<Frame, FrameError> {
-    Frame::decode(bytes)
-}
-
 pub fn permission_digest(grant: &tunnel_catalog::GrantSnapshot, service_id: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
@@ -795,11 +798,7 @@ pub fn permission_digest(grant: &tunnel_catalog::GrantSnapshot, service_id: &str
         digest.update(operation.as_bytes());
         digest.update([0]);
     }
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    tunnel_protocol::encode_hex_32(digest.finalize().as_ref())
 }
 
 /// Build the opaque identity an exit may use for HTTP origin connection
@@ -825,11 +824,7 @@ pub(crate) fn http_pool_scope(
     digest.update((session_id.len() as u64).to_be_bytes());
     digest.update(session_id.as_bytes());
     digest.update(epoch.to_be_bytes());
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    tunnel_protocol::encode_hex_32(digest.finalize().as_ref())
 }
 
 #[derive(Debug)]

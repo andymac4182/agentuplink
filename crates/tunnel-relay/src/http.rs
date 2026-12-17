@@ -4595,7 +4595,7 @@ async fn handle_peer_device_data(
                         );
                         break;
                     }
-                    handle.inbound_data(carrier.clone(), record.body().to_vec()).await.map_err(|_| PeerRuntimeError::Closed)?;
+                    handle.inbound_data(carrier.clone(), record.body()).await.map_err(|_| PeerRuntimeError::Closed)?;
                 }
                 item = outbound.recv() => {
                     match item {

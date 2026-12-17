@@ -74,10 +74,17 @@ function abortedUpload(port) {
   });
 }
 
-function startCli(port, label, uploadBytes, downloadBytes, delayMs) {
+function startCli(t, port, label, uploadBytes, downloadBytes, delayMs) {
   const child = spawn(process.execPath, [SCRIPT, String(port), label, String(uploadBytes), String(downloadBytes), String(delayMs)], {
     cwd: path.join(__dirname, '..'),
     stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const closed = new Promise((resolve) => child.once('close', resolve));
+  // An assertion or startup failure must not leave an origin waiting on
+  // stdin and keep the entire test worker alive.
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await closed;
   });
   let stdout = '';
   let stderr = '';
@@ -106,9 +113,11 @@ function startCli(port, label, uploadBytes, downloadBytes, delayMs) {
     stderr += chunk;
   });
   child.once('error', readyReject);
-  const timeout = setTimeout(() => readyReject(new Error('origin did not become ready')), 3000);
+  closed.then(() => readyReject(new Error('origin exited before readiness')));
+  const timeout = setTimeout(() => readyReject(new Error('origin did not become ready')), 10000);
   timeout.unref();
-  return ready.then(() => ({ child, getOutput: () => ({ stdout, stderr }) }));
+  return ready.finally(() => clearTimeout(timeout))
+    .then(() => ({ child, getOutput: () => ({ stdout, stderr }) }));
 }
 
 function stopCli(running, input = 'finish\n') {
@@ -144,9 +153,13 @@ function listen(server) {
   });
 }
 
-test('CLI status and fixed GET profile are exact and aggregate only', async () => {
+test('CLI reports early exit without waiting for the readiness deadline', async (t) => {
+  await assert.rejects(startCli(t, 0, 'a', 0, 4, 0), /origin exited before readiness/);
+});
+
+test('CLI status and fixed GET profile are exact and aggregate only', async (t) => {
   const port = await freePort();
-  const running = await startCli(port, 'a', 0, 4, 0);
+  const running = await startCli(t, port, 'a', 0, 4, 0);
 
   const status = await request(port, { path: '/status?detail=1' });
   assert.equal(status.statusCode, 200);
@@ -175,9 +188,9 @@ test('CLI status and fixed GET profile are exact and aggregate only', async () =
   assert.equal(stopped.stderr, '');
 });
 
-test('CLI fixed POST profile verifies bounded upload and rejects wrong fill', async () => {
+test('CLI fixed POST profile verifies bounded upload and rejects wrong fill', async (t) => {
   const port = await freePort();
-  const running = await startCli(port, 'b', 4, 5, 0);
+  const running = await startCli(t, port, 'b', 4, 5, 0);
   const valid = await request(port, {
     method: 'POST',
     path: '/load/2/7?upload=4&download=5',
@@ -251,9 +264,9 @@ test('shared factory supports guest probes, four profiles, and an eight-request 
   assert.equal(summary.phases['4'].duplicates, 0);
 });
 
-test('CLI EOF performs bounded cleanup and prints one aggregate line', async () => {
+test('CLI EOF performs bounded cleanup and prints one aggregate line', async (t) => {
   const port = await freePort();
-  const running = await startCli(port, 'a', 0, 0, 0);
+  const running = await startCli(t, port, 'a', 0, 0, 0);
   const stopped = await stopCli(running, '');
   assert.equal(stopped.code, 0);
   assert.equal(stopped.signal, null);

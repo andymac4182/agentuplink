@@ -19,6 +19,62 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 use crate::status::ResetDetail;
 
+/// Budget for an immutable HTTP response window at OPEN. The owner
+/// advertises the grant. The exit independently bounds its replay, even
+/// with an older owner that gives every response full request credit.
+///
+/// Build a fresh budget from the active grants before each admission.
+/// Both endpoints admit at most 64 streams. Physical byte checks still
+/// include other services and terminal streams awaiting cleanup.
+#[derive(Clone, Copy, Debug)]
+pub struct ResponseBudget {
+    pool: usize,
+    floor: usize,
+    remaining: usize,
+    active: usize,
+}
+
+impl ResponseBudget {
+    /// Ceiling shared by split-window and whole-record HTTP exits.
+    pub const MAX_POOL_BYTES: usize = 2_560 * 1024;
+
+    /// Leave a minimum grant available for every possible slot. Charge
+    /// that minimum even for a smaller request, so replacing that stream
+    /// later cannot spend room already promised to another one.
+    #[must_use]
+    pub fn new(pool: usize) -> Self {
+        const SLOTS: usize = 64;
+        // The default exit may retain replay, an encoded copy and one
+        // waiting write. Leave additional space for inbound requests.
+        let pool = pool.min(Self::MAX_POOL_BYTES);
+        let floor = 1_usize << (pool / (2 * SLOTS)).max(1).ilog2();
+        Self {
+            pool,
+            floor,
+            remaining: pool.saturating_sub(SLOTS * floor),
+            active: 0,
+        }
+    }
+
+    /// Account for a still-active limit, even when its buffer is empty.
+    pub fn reserve(&mut self, window: usize) {
+        self.active = self.active.saturating_add(1);
+        self.remaining = self
+            .remaining
+            .saturating_sub(window.saturating_sub(self.floor));
+    }
+
+    /// Cap new grants at a fair share as streams turn over. Round down to
+    /// powers of two so a full record splits into equal-sized writes.
+    #[must_use]
+    pub fn grant(self, requested: usize) -> usize {
+        let available = self.remaining + self.floor;
+        let fair = self.pool / self.active.saturating_add(1);
+        let share = fair.min(available).max(self.floor);
+        requested.min(1_usize << share.ilog2())
+    }
+}
+
 /// One ordered item of the stream.  `Debug` prints DATA lengths only.
 #[derive(Clone, Eq, PartialEq)]
 pub enum Frame {
@@ -83,7 +139,7 @@ pub(crate) struct Envelope {
     frame: Option<Frame>,
     len: usize,
     stats: Arc<QueueStats>,
-    _credit: Option<OwnedSemaphorePermit>,
+    credit: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for Envelope {
@@ -156,7 +212,7 @@ impl FrameSender {
                 frame: Some(Frame::Data(chunk)),
                 len: take,
                 stats: Arc::clone(&self.stats),
-                _credit: Some(credit),
+                credit: Some(credit),
             };
             // Every queued DATA holds at least one byte permit, and the
             // channel has `capacity + 2` slots.  The fast path therefore
@@ -209,7 +265,7 @@ impl FrameSender {
             frame: Some(Frame::Data(data)),
             len,
             stats: Arc::clone(&self.stats),
-            _credit: Some(credit),
+            credit: Some(credit),
         };
         match self.tx.try_send(envelope) {
             Ok(()) => Ok(None),
@@ -318,7 +374,7 @@ impl FrameSender {
             frame: Some(frame),
             len: 0,
             stats: Arc::clone(&self.stats),
-            _credit: None,
+            credit: None,
         }
     }
 }
@@ -347,6 +403,9 @@ impl Receiving {
 /// The receiving half.
 pub struct FrameReceiver {
     rx: mpsc::Receiver<Envelope>,
+    // A terminal or a chunk which would exceed a carrier's batch limit.
+    // It still owns its queue charge and is always returned before rx.
+    pending: Option<Envelope>,
     signal: watch::Receiver<Option<SignaledReset>>,
     phase: Receiving,
 }
@@ -365,12 +424,59 @@ impl FrameReceiver {
         match self.phase {
             Receiving::Reset => None,
             Receiving::Open => {
-                let mut envelope = self.rx.recv().await?;
+                let mut envelope = match self.pending.take() {
+                    Some(pending) => pending,
+                    None => self.rx.recv().await?,
+                };
                 let frame = envelope.frame.take()?;
                 self.phase = self.phase.after(&frame);
                 Some((frame, envelope))
             }
         }
+    }
+
+    /// Join at most four already queued chunks, without polling the source
+    /// or waiting for more data. The first envelope keeps every byte charged
+    /// while its writer waits, including on reset and cancellation.
+    pub(crate) fn join_ready_data(
+        &mut self,
+        first: Bytes,
+        head: &mut Envelope,
+        limit: usize,
+    ) -> Bytes {
+        let Some(credit) = head.credit.as_mut() else {
+            return first;
+        };
+        let mut tail = [Bytes::new(), Bytes::new(), Bytes::new()];
+        for chunk in &mut tail {
+            if head.len >= limit {
+                break;
+            }
+            let Ok(mut next) = self.rx.try_recv() else {
+                break;
+            };
+            if next.len == 0 || next.len > limit - head.len {
+                self.pending = Some(next);
+                break;
+            }
+            // Only DATA carries a nonzero byte charge and all envelopes
+            // in this channel use the same semaphore and stats.
+            let Some(Frame::Data(data)) = next.frame.take() else {
+                unreachable!("only DATA has nonzero length")
+            };
+            credit.merge(next.credit.take().expect("charged DATA has a permit"));
+            head.len += std::mem::take(&mut next.len);
+            *chunk = data;
+        }
+        if first.len() == head.len {
+            return first;
+        }
+        let mut joined = Vec::from(first);
+        joined.reserve_exact(head.len - joined.len());
+        for chunk in tail {
+            joined.extend_from_slice(&chunk);
+        }
+        Bytes::from(joined)
     }
 
     /// Terminal discard after a local failure: consume in-flight peer frames
@@ -481,6 +587,7 @@ pub fn channel(capacity_bytes: usize) -> (FrameSender, FrameReceiver, Arc<QueueS
     };
     let receiver = FrameReceiver {
         rx,
+        pending: None,
         signal: signal_rx,
         phase: Receiving::Open,
     };
@@ -492,6 +599,33 @@ mod tests {
     use super::*;
     use crate::status::Execution;
     use tunnel_http_forward::HttpErrorCode;
+
+    #[test]
+    fn response_windows_leave_room_for_all_slots_even_during_churn() {
+        for pool in [32_768, 98_305, 512_000, 2_560 * 1024, 64 * 1024 * 1024] {
+            let mut grants = Vec::new();
+            for index in 0..1_024 {
+                if grants.len() == 64 || (!grants.is_empty() && index % 7 == 0) {
+                    grants.swap_remove((index * 17) % grants.len());
+                }
+                let reserved: usize = grants.iter().sum();
+                let requested = [123, 8_192, 65_536, 131_072][index % 4];
+                let mut budget = ResponseBudget::new(pool);
+                for grant in &grants {
+                    budget.reserve(*grant);
+                }
+                let window = budget.grant(requested);
+                assert!((1..=requested).contains(&window));
+                grants.push(window);
+                assert!(reserved + window <= pool.min(2_560 * 1024));
+            }
+        }
+        // An older exchange can already occupy more than today's share.
+        let mut budget = ResponseBudget::new(32_768);
+        budget.reserve(usize::MAX);
+        assert_eq!(budget.grant(65_536), 256);
+        assert_eq!(ResponseBudget::new(0).grant(0), 0);
+    }
 
     fn reset() -> Frame {
         Frame::Reset(ResetDetail {

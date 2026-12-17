@@ -761,21 +761,14 @@ pub(crate) fn attachment_binding_digest(
     digest.update(connection_id.as_bytes());
     digest.update([0]);
     digest.update(purpose.as_bytes());
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    tunnel_protocol::encode_hex_32(digest.finalize().as_ref())
 }
 
 /// Compute the catalog locator digest for an opaque attachment ticket.  Only
 /// the digest is retained for routing/diagnostics; callers must still present
 /// the opaque value to the catalog's atomic consume operation.
 pub(crate) fn attachment_ticket_digest(ticket: &str) -> String {
-    Sha256::digest(ticket.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    tunnel_protocol::encode_hex_32(Sha256::digest(ticket.as_bytes()).as_ref())
 }
 
 pub(crate) fn attachment_locator_matches(ticket: &str, locator_digest: &str) -> bool {

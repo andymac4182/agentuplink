@@ -91,7 +91,11 @@ Unanswered requests, incorrect payloads, session changes, duplicate
 receipts and failed postflight checks also fail the run. Inspect the
 **One-second dips by exit** in the HTML report to see slow periods.
 It counts full seconds below the target, including intervals without
-a completion, and gives the lowest count and when it occurred.
+a completion, and gives the lowest count and when it occurred. The
+diagnostic covers the scheduled interval for a timed run. If it takes
+another two seconds to finish requests, those completions and both
+seconds count toward the average only. With a fixed number of calls or a
+legacy report without a timed plan, it uses each full elapsed second.
 A passing average does not guarantee a minimum in every second.
 
 The test uses the real authenticated direct tunnel on the test machine.
@@ -117,6 +121,47 @@ throughput in each direction on that exit's tunnel.
 Multiply the body size in bytes by eight and by the request rate to get
 bits per second. Allow additional bandwidth for headers, TLS, tunnel
 framing and retransmissions. The relay also carries the caller connection.
+
+### Account for tunnel latency
+
+The calculator multiplies the body rate in each direction by the
+relay-to-exit round trip in seconds. This is the
+[bandwidth-delay product](https://www.rfc-editor.org/rfc/rfc6349.html#section-3.3.1)
+for the requested payload rate. It estimates how many bytes a sustained
+flow has to move during one round trip, before adding protocol overhead.
+Enter the tunnel latency, including the edge when using CloudFront.
+The caller connection and the origin have their own delays.
+
+At 1,000 calls/s and 50 ms per round trip, each exit has to move
+50 calls' worth of bodies per round trip. Even an instant response
+needs a trip to the exit and back. Multiply the rate by the round trip
+in seconds and round up to estimate the minimum concurrent requests.
+At 65 ms the same rate needs at least 65 concurrent calls, above the
+64 active streams allowed per exit. Real service time, other operations
+and additional credit exchanges consume more capacity.
+
+| Payload | Toward the exit | Back to the relay |
+| --- | ---: | ---: |
+| 256 B reply | 0 | 12.5 KiB |
+| 64 KiB each way | 3.125 MiB | 3.125 MiB |
+| 1 MiB upload | 50 MiB | 12.5 KiB |
+| 4 MiB reply | 0 | 200 MiB |
+
+For comparison, the default [HTTP stream windows](http-forwarding.md#http-windows-on-smaller-relays)
+allow at most 2.5 MiB of response credit across an exit. Even 64 requests
+with 128 KiB each allow at most 8 MiB of request credit before accounting
+for the actual queue and replay limits. At 50 ms the 4 MiB example calls
+for 80 times the response credit. A second socket sharing that budget
+cannot remove the wait for credit. Additional credit would also require
+room for replay, encoded data and queued writes at both ends.
+
+Treat the comparison as a sizing check. Actual throughput depends on
+active streams, CPU, receiver progress and link capacity. A small volume
+does not guarantee that the service can process the requested call rate.
+Use the [independent delay tests](#separate-caller-delay-from-tunnel-delay)
+and measure the real path before setting an operating limit.
+
+### Check the remaining exits
 
 Two exits at 1,000 requests/s each serve 2,000 requests/s in total.
 If one goes offline and demand is unchanged, the remaining exit needs
@@ -157,6 +202,25 @@ agentuplink-load local --profiles medium,upload,download \
 # Compare a single exit with the group by repeating this run with --selector group
 agentuplink-load local --profiles small --selector a --steps 1,8,32 --requests 512
 
+# Check short and large transfers at the minimum relay queue
+agentuplink-load local --connection h2 --selector a --relay-queue-kib 256 \
+  --profiles medium,upload,download --steps 1,2,4 --requests 16
+
+# Put the limit on the receiving exit instead
+agentuplink-load local --connection h2 --selector a --exit-queue-kib 256 \
+  --profiles medium,upload,download --steps 1,2,4 --requests 16
+
+# Constrain both ends across a real data-socket replacement, about 11 minutes
+agentuplink-load local --connection h2 --selector group --relay-queue-kib 256 \
+  --exit-queue-kib 256 --profiles upload,download --steps 4 --seconds 320 \
+  --rate 12 --warmup 2 --require-rotation
+
+# Check a busy exit and the group for session loss on large replies
+agentuplink-load local --connection h2 --selector a --profiles download \
+  --steps 48 --seconds 30 --generator-workers 3 --rate 2950 --warmup 64
+agentuplink-load local --connection h2 --selector group --profiles download \
+  --steps 64 --seconds 45 --generator-workers 3 --rate 2950 --warmup 64
+
 # Separate service delay from tunnel delay on otherwise identical fixtures
 agentuplink-load local --profiles small,download --steps 1,4 --requests 4 --delay-ms 100
 agentuplink-load local --profiles small,download --steps 1,4 --requests 4 --tunnel-rtt-ms 100
@@ -170,6 +234,23 @@ calls over HTTP/2. These modes change the caller connection only. Warm-ups
 use the same connection policy as the measured calls. Use `--warmup 0` to
 include cold starts. The driver never follows redirects or retries an
 interrupted request.
+
+`--relay-queue-kib` sets the per-exit session budget on the temporary local
+relay only. It accepts 256 to 65,536 KiB. Leave it out to use the binary's
+default of 4,096 KiB. The report records an override as `relayQueueKiB`.
+`--exit-queue-kib` independently sets the budget on each temporary exit,
+from 256 to 8,192 KiB. The exit default is 8,192 KiB. The report records
+an override as `exitQueueKiB`. Set both options to constrain both ends.
+They change [tunnel credit](http-forwarding.md#http-windows-on-smaller-relays).
+The separate `--h2-window-kib` adjusts the HTTP/2 caller's response window.
+For uploads, the relay advertises 1 MiB per HTTP/2 connection. One stream
+can use 1 MiB by default, or 128 KiB when the relay queue is below
+1,152 KiB. Compare one and three `--generator-workers` with the same
+number of requests in flight to measure the effect of sharing credit.
+The fixed capacity check always uses both queue defaults.
+The [small-queue rotation check](production-readiness.md#small-queue-rotation)
+uses a modest rate to check that byte accounting, receipts and session
+continuity survive a socket change. The rate is a ceiling on new starts.
 
 The HTTP/2 caller advertises 5 MiB per stream. Its connection window is
 the stream window times concurrency, capped at 16 MiB. The generator
@@ -201,6 +282,27 @@ connections seen by the local origin during the measured phase. A
 connection first used during warm-up can serve many measured calls
 without adding to this count. Use `--origin-close` to disable reuse at
 the synthetic service and measure the cost of a new TCP socket per call.
+
+### Separate caller delay from tunnel delay
+
+Use the same exit, workload and concurrency while moving the delay
+from the caller connection to the tunnel. Compare with a third run
+without either flag. These local commands use the installed Mac shortcut.
+
+```bash
+agentuplink-load local --connection h2 --selector a --profiles upload \
+  --steps 1,4 --requests 12 --caller-rtt-ms 50
+agentuplink-load local --connection h2 --selector a --profiles upload \
+  --steps 1,4 --requests 12 --tunnel-rtt-ms 50
+```
+
+Each option adds half its delay in each direction, up to 350 ms round
+trip. The fixture forwards encrypted bytes on loopback. It leaves TLS
+endpoints, probes and metrics intact. The caller option applies only to
+local HTTP/2. The report shows added caller RTT (`callerRttMs`), tunnel
+RTT (`tunnelRttMs`) and time spent at the origin (`delayMs`) separately.
+These simulate delay without modeling packet loss or link bandwidth.
+The fixed capacity check excludes all three delays.
 
 ## Locate CPU and allocation costs
 
@@ -298,8 +400,47 @@ response for the HTTPS caller. It also computes a SHA-256 fingerprint of
 each received DATA payload. The receiver keeps a bounded set of these
 fingerprints to check duplicates without keeping entire delivered bodies.
 For an upload the exit receives the tunnel DATA and does that check.
-See [frame fingerprints](../crates/tunnel-protocol/src/sequence.rs)
-and [TLS 1.3 record protection](https://www.rfc-editor.org/rfc/rfc8446.html#section-5.2).
+The last 128 contiguous frames in each stream direction retain their
+fingerprints. The receiver also keeps fingerprints for buffered gaps.
+Once a frame ages out, its sequence number still prevents a second
+delivery. Its old bytes are no longer available for comparison.
+This guarantee lasts only while session state survives. A transport
+acknowledgement cannot certify that an upstream POST ran successfully.
+
+Why hash the first copy? By the time a duplicate arrives, the receiver
+may already have forwarded and released the original bytes. With
+[64 KiB maximum payloads](../crates/tunnel-protocol/src/frame.rs),
+128 full frames carry 8 MiB. Their SHA-256 values take 4 KiB, plus
+bookkeeping for the frames. This saves memory at the cost of reading every
+payload even when there are no duplicates. For 1,000 replies/s of 4 MiB
+each, the relay has to fingerprint at least 4,000 MiB/s for each exit.
+The sender never needs to include this digest on the wire. Its separate
+replay buffer retains unacknowledged data for retransmission.
+
+Use the timing of each operation to interpret the profile. Only the
+first row below reads the entire HTTP body.
+
+| When | What Agent Uplink hashes | Why |
+| --- | --- | --- |
+| Receiving tunnel DATA | [Each frame's payload](../crates/tunnel-protocol/src/sequence.rs) | Detect a changed replay after releasing the original bytes. |
+| Opening an HTTP stream | [Service permissions and connection scope](../crates/tunnel-relay/src/wire.rs) | Identify the grant and keep [origin connection reuse](http-proxy.md#origin-connection-reuse) within the same tenant, caller, exit, service, grant revision and session. |
+| Processing a control message | [The canonical message](../crates/tunnel-protocol/src/control_journal.rs) | Reject a recent message ID reused with different contents. |
+| Attaching a socket | [The one-use ticket](../crates/tunnel-catalog/src/cluster.rs) | Locate its record in Redis. The exit must still present the ticket. |
+| Checking an identity | [The certificate's public key information](../crates/tunnel-identity/src/tls.rs) | Compare the presented key to the approved pin. |
+| Rotating or recovering a socket | [Stream fences and closure records](../crates/tunnel-protocol/src/rotation_control.rs) | Check that both sides refer to the same handover state. |
+
+The frame fingerprint is local bookkeeping. [TLS 1.3 record
+protection](https://www.rfc-editor.org/rfc/rfc8446.html#section-5.2)
+authenticates and encrypts bytes on the connection. Checksums in the
+test report identify the binaries and scripts used for that run.
+
+On macOS, **Where SHA-256 ran** counts the subset of reported SHA-256
+samples with a visible `FrameFingerprint::of` caller. The profiler
+compares the call tree with the top-of-stack count for each SHA-256
+symbol and counts nested functions only once. It omits the attribution
+when these counts disagree. Inlining can hide the caller. An unavailable
+value means there was no usable breakdown for that process. The Linux
+profile records the executing function without its call tree.
 
 Compare `profile --mode cpu --payload download` with
 `profile --mode cpu --payload upload`. When SHA-256 follows the receiver
@@ -327,20 +468,105 @@ from a reused buffer. This isolates hashing and excludes TLS, network
 and scheduling costs. A 4 MiB download at 1,000 requests/s requires the
 receiver to fingerprint 4,000 MiB/s of new payload per exit.
 
+For a broader comparison, hash one frame at a time from a rotating
+16 MiB input. Use the following command to print medians and save every
+trial as CSV.
+
+```bash
+cargo run --locked --release -p tunnel-test-harness \
+  --example replay_fingerprint_capacity > fingerprints.csv
+```
+
+The example checks known answers before timing SHA-256 and SHA-384
+with RustCrypto and AWS-LC, and BLAKE3 with its Rust crate. It measures
+256 B, 8 KiB, 16 KiB and 64 KiB frames. A trial hashes 32 MiB for
+256 B frames and 64 MiB for the others. After warm-up each implementation
+runs ten times, occupying each position twice. Compare the same size on
+the same machine. Hardware acceleration differs between processors.
+The example changes no relay setting. Confirm any speedup with the
+[HTTP capacity test](#check-1000-successful-requests-per-second-per-exit).
+On the M1 Pro, AWS-LC hashed 64 KiB frames 12% faster. The
+[paired HTTP comparison](production-readiness.md#does-a-faster-sha-256-implementation-help-http)
+found a modest reduction in relay CPU per reply and no throughput gain.
+
+### Does the replay hash need to change for post-quantum TLS?
+
+Keep SHA-256 for this check. A retransmission has to match a particular
+frame the receiver already accepted. The receiver compares the sequence,
+metadata, length and local digest while it still has the fingerprint.
+It never sends or signs that digest. Changing it would leave both the
+TLS key exchange and certificate signatures unchanged.
+
+There is a separate policy question if a deployment requires a minimum
+**collision resistance** for every hash, including cases where someone
+can choose both inputs. [NIST's comparison categories](https://csrc.nist.gov/projects/post-quantum-cryptography/post-quantum-cryptography-standardization/evaluation-criteria/security-%28evaluation-criteria%29)
+use SHA-256 collisions as the Category 2 reference and SHA-384 collisions
+as the Category 4 reference. [FIPS 204, Table 1](https://nvlpubs.nist.gov/nistpubs/fips/NIST.FIPS.204.pdf#page=25)
+places ML-DSA-65 in Category 3. Deployments requiring Category 3 or
+higher for every collision check would need to review each use in the
+table above. A full SHA-384 replay digest would increase the 128-entry
+digest storage from 4 to 6 KiB per direction. See the [separate AWS
+compatibility notes](aws-pqc-compatibility.md) for actual handshake limits.
+
+### Compare where the receiver hashes DATA
+
+Use two directories of release binaries, each containing `tunnel-relay`
+and `tunnel-exit-node`. The following compares an earlier build with
+one that fingerprints large frames in the carrier reader. Both check
+every DATA frame. The two exits share a relay. Keep the machine free
+of other heavy work and use the same load generator for both builds.
+
+```bash
+trial=0
+for build in earlier reader reader earlier reader earlier earlier reader; do
+  trial=$((trial + 1))
+  profiles=download,upload
+  if (( trial % 2 == 0 )); then
+    profiles=upload,download
+  fi
+  python3 -I -B scripts/http-load.py local --bin-dir "./$build" \
+    --connection h2 --profiles "$profiles" --steps 12 --seconds 18 \
+    --selector group --rate 2950 --warmup 64 --generator-workers 3 \
+    --out "./compare-$trial-$build" || exit 1
+done
+```
+
+Check `binarySha256` in the JSON and match completed calls to origin
+receipts. Compare the median rate and p95 latency for each size with
+the relay's **Actor time per call** and process CPU. Use the longer
+[capacity test](#check-1000-successful-requests-per-second-per-exit)
+to check throughput during rotation.
+
+For a second set of four pairs, reverse the build order at each step
+and keep the payload order unchanged. Continue numbering from trial
+eight to preserve the earlier reports. For each adjacent pair and size,
+divide the candidate's result by the baseline result and subtract one.
+Report the median of the eight changes. For CPU time per call, divide
+the receiver's average cores in use by completed requests per second.
+Use the relay for downloads and sum both exits for group uploads.
+
 ## Does another WebSocket help?
 
 Measure transport capacity independently of the HTTP service. Run this on
-one machine with other heavy work stopped. Repeat each command several
-times and compare medians for each direction.
+one machine with other heavy work stopped. Use a new output directory.
+The comparison runs three trials in shuffled order by default. It checks
+the binary digest before and after the run and writes medians and ranges
+to `summary.md`.
 
 ```bash
 cargo build --locked --release -p tunnel-test-harness --example ws_capacity
+python3 -I -B scripts/http-load-sockets.py --out ./socket-results
+```
+
+For a shorter comparison, run the two original cases directly.
+
+```bash
 target/release/examples/ws_capacity --fingerprint
 target/release/examples/ws_capacity
 ```
 
-Each case transfers 512 MiB through one, two or four loopback data sockets.
-The aggregate cap stays at four 64 KiB frames. Every socket uses direct
+Each case transfers 512 MiB. The default series uses one, two and four
+loopback data sockets with a shared cap of four 64 KiB frames. Every socket uses direct
 ML-DSA-65 mTLS with hybrid TLS 1.3. The HTTP response travels from the
 WebSocket client to the relay, so downloads use masked frames. Timing
 starts after the handshakes. Each receiver decodes and checks every frame.
@@ -351,7 +577,7 @@ one and vary the initial read buffer. The example accepts 4, 8, 16, 32,
 64 and 128 KiB. It sets the same read size on both peers. The message
 limit, payload size, write behavior and shared in-flight cap stay fixed.
 Without `--read-kib` the example uses one maximum encoded frame as the
-read buffer. Without `--sockets` it runs all three socket counts.
+read buffer. Without `--sockets` it runs the three default socket counts.
 
 ```bash
 for kib in 16 4 128 8 64 32; do
@@ -359,11 +585,47 @@ for kib in 16 4 128 8 64 32; do
 done
 ```
 
-If adding a second socket improves throughput here, compare the result
-with the pinned and group HTTP tests. This experiment omits the relay
-actor, catalog, application service, sequence credit, replay and rotation.
-It cannot establish HTTP requests/s. Multiple generator threads also do
-not add exit sockets.
+To tell whether the in-flight allowance limits throughput, hold it
+constant across socket counts, then repeat the comparison with more
+credit. The eight-socket case is opt-in. The example accepts 1, 2, 4,
+8, 16 or 32 frames **in total**. One permit covers one full 64 KiB
+payload until the receiver has checked the frame and optional digest.
+This bound excludes TLS buffers and encoded copies. It does not change
+the relay's queue setting or the number of sockets a real exit opens.
+
+```bash
+for frames in 4 16; do
+  for sockets in 1 2 4 8; do
+    target/release/examples/ws_capacity --fingerprint \
+      --in-flight-frames "$frames" --sockets "$sockets"
+  done
+done
+```
+
+The original `inline` mode checks each frame in its socket reader. This
+gives each socket its own CPU path for decoding and SHA-256. The relay
+uses its reader for large DATA and a [shared task](../crates/tunnel-relay/src/actor.rs)
+to apply all sequence, credit and replay decisions.
+Use `--verification shared` to send the WebSocket bytes to one verifier.
+Compare it with `--verification per-socket`, which uses the same handoff
+with a separate verifier for each socket. Both cases keep the payload
+charged until the verifier has checked the sequence, metadata, every byte
+and, with `--fingerprint`, its digest. The control without the digest
+still uses mTLS and validates the entire payload.
+
+```bash
+for mode in shared per-socket; do
+  target/release/examples/ws_capacity --sockets 4 --in-flight-frames 16 \
+    --verification "$mode" --fingerprint
+done
+```
+
+If the second socket helps only with independent verifiers, investigate
+receiver CPU before adding connections. Compare these results with the
+pinned and group HTTP tests. The benchmark omits the real relay actor,
+catalog, application service, sequence credit, replay and rotation.
+It cannot establish HTTP requests/s. Multiple caller threads also leave
+the number of exit sockets unchanged.
 
 An exit still maintains one control and one data WebSocket. During rotation
 it can briefly open a replacement data socket. Any future multi-socket
@@ -371,6 +633,27 @@ protocol needs explicit negotiation, authentication of every socket, one
 ordered path per stream, shared memory limits and per-stream fences that
 survive a path failure. A transport acknowledgement alone cannot justify
 retrying an operation with an unknown result.
+
+### Compare one exit and a group at the same load
+
+Use the HTTP path to see how much the existing active-active setup helps.
+Keep the caller, concurrency and payloads identical. Alternate the pinned
+and group runs so one route does not always get the first trial.
+
+```bash
+for route in a group group b b group group a; do
+  agentuplink-load local --selector "$route" --connection h2 \
+    --profiles upload,download --generator-workers 3 --steps 12 \
+    --seconds 20 --rate 2950 --warmup 64
+done
+```
+
+Compare median **total** throughput, p95, relay CPU and actor time per
+call. Check the individual exit rates separately. Each group member has
+its own identity, tunnel, queue budget and exit process. The group shares
+one relay. This test measures extra exits on one host. It cannot isolate
+the effect of adding a second data socket to a single exit. Use the longer
+capacity preset for the rotation and per-exit rate requirements.
 
 ## Test a rotation and set a regression threshold
 
@@ -485,13 +768,47 @@ ones. The HTML opens offline and has no external dependencies.
 
 Open [HTTP load test](https://github.com/andymac4182/agentuplink/actions/workflows/http-load.yml)
 and choose **Run workflow**. Select `throughput`, `rotation`, `latency`,
-`capacity`, `sockets` or `all`. The capacity suite runs both pinned checks and the
+`capacity`, `sockets` or `all`. The latency suite saves separate
+`delayed-caller` and `delayed-tunnel` reports. The capacity suite runs both pinned checks and the
 group rotation test. A runner that misses the target fails the job and keeps
 its reports. Compare the CPU allocation before extrapolating to another host.
-The optional generator count applies to the capacity suite. The `sockets`
-suite saves the digest comparison in `sha256.txt` and three pairs of
-the transport experiment in `transport.txt`.
-This builds release binaries on an isolated GitHub runner. The artifact
+The `throughput` and `all` suites check a 256 KiB queue on the relay,
+the exit and both together over HTTP/1.1 and HTTP/2. Look for `min-queue`,
+`min-exit` and `min-both` in the reports. They also check 4 MiB replies at 48 workers
+on exit A and 64 workers on the group. See `busy-pin` and `busy-group`
+for session continuity and origin receipts under pressure. These two
+diagnostic runs use three caller threads. The optional generator count
+applies to the capacity suite. The `sockets` suite saves the reused-buffer
+comparison in `sha256.txt`, the five-implementation results in
+`fingerprints.csv` and three pairs of the transport experiment in
+`transport.txt`. See `depth.txt` for the
+eight-socket results and the larger shared allowance. `workers.txt` compares
+the two queued verification modes with the same 1 MiB limit. The workflow
+shows all three comparisons in its job summary. The artifact includes
+`summary.md` and the binary digest in `ws.sha256`.
+
+The job summary for `capacity` and `all` shows both per-exit rates,
+verified calls, the lowest full second and p95 for each payload.
+**Below rate** means the validated calls missed the average rate floor.
+A missing measurement, interrupted POST or receipt mismatch is a separate
+failure. Download the artifact and reproduce the table locally by pointing
+the helper at the directory containing `capacity-a`, `capacity-b` and
+`capacity-group`.
+
+```bash
+python3 -I -B scripts/http-load-summary.py ./http-load
+```
+
+The summary returns 0 for a pass, 1 for a rate miss and 2 for incomplete
+or inconsistent evidence. The three runs must share binaries, scripts,
+host, runtime and caller thread count. Each includes the final completions
+in its average. The lowest full second excludes the drain interval.
+The generators emit a bucket only when a call finishes. After reconciling
+every completion with origin receipts, the summary counts any planned
+second without a bucket as zero. A stall can show up here even if the
+average meets the target.
+
+The workflow builds release binaries on an isolated GitHub runner. The artifact
 contains the selected reports only. Normal [demo CI](../.github/workflows/demo.yml) also
 runs shorter checks against both HTTP versions and a pinned exit.
 [The older soak harness](../scripts/m6-soak.py) tests echo and MCP separately.

@@ -1,0 +1,113 @@
+'use strict';
+
+// The fixture branch is loaded as a preload in the coordinator child and in
+// every worker thread. It patches only the in-memory test process; no
+// listener, socket, TLS key or external service is used.
+if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
+  const {EventEmitter} = require('node:events');
+  const http2 = require('node:http2');
+  const metrics = require(require('node:path').join(__dirname, 'http-load-metrics.cjs'));
+  const responseDelayMs = 600;
+
+  http2.connect = () => {
+    const connection = new EventEmitter();
+    connection.alpnProtocol = 'h2';
+    connection.closed = false;
+    connection.destroyed = false;
+    connection.setLocalWindowSize = () => {};
+    connection.destroy = () => {
+      if (connection.destroyed) return;
+      connection.destroyed = true;
+      connection.closed = true;
+      queueMicrotask(() => connection.emit('close'));
+    };
+    queueMicrotask(() => connection.emit('connect'));
+    connection.request = headers => {
+      const request = new EventEmitter();
+      request.destroyed = false;
+      request.closed = false;
+      request.destroy = () => {
+        if (request.destroyed) return;
+        request.destroyed = true;
+        request.closed = true;
+        queueMicrotask(() => request.emit('close'));
+      };
+      request.end = () => {
+        const match = /^\/load\/(\d+)\/(\d+)\?/.exec(headers[':path']);
+        if (!match) throw Error('fixture path');
+        const phase = match[1];
+        const index = Number(match[2]);
+        setTimeout(() => {
+          if (request.destroyed) return;
+          request.complete = true;
+          request.rstCode = 0;
+          request.emit('response', {':status':200});
+          const label = index % 2 ? 'b' : 'a';
+          request.emit('data', Buffer.from(`${label}:${phase}:${index}\n`));
+          request.emit('data', Buffer.alloc(256, 0x7a));
+          request.emit('end');
+        }, responseDelayMs);
+      };
+      return request;
+    };
+    return connection;
+  };
+
+  let sampleAt = Date.now();
+  metrics.sample = async () => ({at:++sampleAt});
+  metrics.summarize = () => ({sampled:{ready:{min:1}, deviceSessions:{min:2}}});
+} else {
+  const assert = require('node:assert/strict');
+  const {execFileSync} = require('node:child_process');
+  const {test} = require('node:test');
+  const path = require('node:path');
+
+  const config = {
+    target:'local', selector:'group',
+    service:'11111111-1111-4111-8111-111111111111',
+    id:'22222222-2222-4222-8222-222222222222', bearer:'parallel-fixture-token',
+    ca:'-----BEGIN CERTIFICATE-----', port:11223, metricsPort:11224, phase:0,
+    profile:'small', connection:'h2', concurrency:4, generatorWorkers:2,
+    warmup:2, requests:0, seconds:3, rate:4, h2WindowKiB:0,
+  };
+
+  test('parallel coordinator shares rate/concurrency and drains merged receipts', () => {
+    const script = path.join(__dirname, 'http-load.cjs');
+    const result = JSON.parse(execFileSync(process.execPath, ['--require', __filename, script], {
+      env: {HTTP_LOAD_PARALLEL_FIXTURE: '1'},
+      input: JSON.stringify(config),
+      encoding: 'utf8',
+      timeout: 15_000,
+      maxBuffer: 512 * 1024,
+    }));
+
+    // rate * seconds is the shared measured-call ceiling, excluding the two
+    // warm-ups. A worker-local allocator would overshoot this under two
+    // workers; the coordinator must produce exactly this bounded ledger.
+    assert.equal(result.generatorWorkers, 2);
+    assert.equal(result.attempted, 12);
+    assert.equal(result.ok, 12);
+    assert.equal(result.failed, 0);
+    assert.ok(result.peakInFlight <= config.concurrency);
+    assert.ok(result.peakInFlight >= 2);
+    assert.equal(result.reused, result.ok);
+
+    assert.deepEqual(result.warmupExits, {a:1, b:1, l:0});
+    assert.deepEqual(result.exits, {a:6, b:6, l:0});
+    assert.equal(result.intervals.reduce((sum, item) => sum + item.ok, 0), result.ok);
+    assert.equal(result.intervals.reduce((sum, item) => sum + item.failed, 0), result.failed);
+    for (const key of ['a', 'b', 'l']) {
+      assert.equal(result.intervals.reduce((sum, item) => sum + item.exits[key], 0), result.exits[key]);
+    }
+    const seconds = result.intervals.map(item => item.second);
+    assert.deepEqual(seconds, [...new Set(seconds)].sort((a, b) => a - b));
+    for (const item of result.intervals) {
+      assert.equal(item.exits.a + item.exits.b + item.exits.l, item.ok);
+    }
+
+    // The final slot is paced at 2.75 s and the fixture drains each request
+    // for 600 ms, so the common denominator must include the final completion.
+    assert.ok(result.elapsedMs > config.seconds * 1000);
+    assert.deepEqual(result.failures, []);
+  });
+}

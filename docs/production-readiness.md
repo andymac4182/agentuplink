@@ -167,6 +167,71 @@ exit used 0.71 and the generator used 1.09. Peak sampled resident memory
 was 40 MiB at the relay, 43 MiB at A and 44.5 MiB at B. Sampling about
 once per second can miss brief peaks.
 
+The next release-mode run on this machine used Node 26.15.0,
+the relay beginning `37caa5914b80` and exit beginning `d248d0bb18fe`.
+This pair includes [bounded upload batching](http-forwarding.md#large-proxy-uploads).
+The runtime and build both changed, so this is a separate capacity
+measurement. The matched [pressure test](#upload-pressure-on-the-laptop)
+uses the same caller version on both builds.
+
+| Payload | Pinned A req/s | Pinned B req/s | Group A req/s | Group B req/s | Group p95 | Valid group calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply | 1,703.47 | 1,662.75 | 1,058.52 | 1,058.51 | 9.24 ms | 709,214 |
+| 64 KiB each way | 1,593.25 | 1,679.27 | 726.14 | 726.14 | 14.04 ms | 486,523 |
+| 1 MiB upload | 688.28 | 637.52 | 281.57 | 281.56 | 33.34 ms | 188,667 |
+| 4 MiB reply | 185.59 | 199.46 | 96.13 | 96.13 | 109.31 ms | 64,414 |
+
+All 501,030 pinned calls and 1,448,818 group calls matched the origins.
+Each exit completed one data-socket rotation per group step. Both passed
+the small profile on average, but each dipped below 1,000 completions in
+140 of 335 full seconds. The larger group workloads all missed the target.
+During the 4 MiB group run, the relay averaged 2.59 cores. Its shared
+command loop handled about 203 commands per call and spent about 2.9 ms
+per call processing them, including background work.
+
+In a [matched comparison](http-load.md#compare-one-exit-and-a-group-at-the-same-load)
+on the same laptop, one pinned exit and the two-member group each ran
+four 20 s trials per size. Each trial used 12 requests in flight total,
+three HTTP/2 caller threads and one relay. All 130,074 calls matched
+their origin receipts.
+
+| Payload | One exit, total req/s | Two exits, total req/s |
+| --- | ---: | ---: |
+| 1 MiB upload | 674 (595–753) | 640 (423–695) |
+| 4 MiB reply | 169 (159–198) | 176 (146–210) |
+
+The table shows medians and ranges. Run-to-run variation exceeded the
+differences between the medians. Adding an exit on this host did not
+give a consistent speedup. Each exit had a distinct identity and data
+socket. Sharing one exit across several sockets remains a separate
+protocol question.
+
+##### Laptop with negotiated windows and reader fingerprints
+
+We repeated the full capacity check with relay `60f8f2517b16`, exit
+`162ae241fddc` and Node 26.15.0. These builds include the
+[pressure fixes](#large-replies-under-pressure) and compute fingerprints
+for large DATA frames in the tunnel reader. All 467,746 pinned and
+1,673,431 group calls matched the two origins. Both exits rotated once
+per group workload. **Seven of the twelve rate checks failed.**
+
+| Payload | Pinned A req/s | Pinned B req/s | Group A req/s | Group B req/s | Group p95 | Valid group calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply | 1,575.68 | 1,680.16 | 1,220.93 | 1,220.93 | 5.96 ms | 818,032 |
+| 64 KiB each way | 1,634.72 | 1,532.65 | 868.25 | 868.25 | 10.13 ms | 581,738 |
+| 1 MiB upload | 533.10 | 546.54 | 322.57 | 322.57 | 26.99 ms | 216,134 |
+| 4 MiB reply | 147.68 | 144.28 | 85.85 | 85.85 | 91.97 ms | 57,527 |
+
+Each group member fell below 1,000 completions in 53 of 335 full
+seconds on small replies, 252 on the bidirectional workload and every
+second on large bodies. On the 4 MiB group run the relay averaged 2.24
+cores. The shared command loop handled about 204 commands and spent
+0.62 ms per call. Peak sampled resident memory reached 36.7 MiB at
+the relay, 47.1 MiB at A and 45.3 MiB at B. The laptop was shared,
+including a repository evidence check during part of the B download
+test. Use the [alternating trials](#preparing-replay-fingerprints-in-the-reader)
+to compare fingerprint placement.
+
 ##### Linux CI
 
 The [four-core x86-64 run](https://github.com/andymac4182/agentuplink/actions/runs/49986105350)
@@ -202,6 +267,146 @@ unknown outcomes. Average per-exit throughput decreased from 211 to
 204 requests/s across the three steps. The tested binary hashes begin
 with `d1fffb7d2e2c` and `5ea2e10c51eb`. Both tests used Node 26.15.0.
 
+Repeating the 45 s steps with the [large upload change](http-forwarding.md#large-proxy-uploads)
+and the same generator settings gave 103,325 successful POSTs. All
+receipts matched. Neither origin reported a rejection or interrupted
+body. The two exits split each step within one request. All three
+steps still missed 1,000 requests/s per exit.
+
+| Concurrent requests | Earlier req/s per exit | Revised req/s per exit | Earlier p95 | Revised p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 36 | 211 | 380 | 169 ms | 84 ms |
+| 48 | 208 | 380 | 222 ms | 117 ms |
+| 64 | 204 | 386 | 295 ms | 150 ms |
+
+We repeated the three steps after moving large frame fingerprints to
+the reader and changing how the two ends share [HTTP credit](http-forwarding.md#http-windows-on-smaller-relays).
+All 90,008 uploads matched the origins, with no interrupted bodies or
+unknown POST outcomes. The exits averaged 336, 328 and 335 requests/s
+each. At 64 in flight p95 was 180 ms, up from 106 ms at 36. More
+concurrent uploads increased waiting time without raising throughput
+on this host. These runs took place at different times and cannot
+isolate the effect of an individual change.
+
+##### Large replies under pressure
+
+With 64 simultaneous 4 MiB downloads across two exits, the earlier
+laptop pair (`992b607dafbb`, `aed25d28aac3`) lost 148 of 2,335 calls.
+The caller saw 87 HTTP/2 internal errors, 17 interrupted responses
+and 44 offline errors. Session and origin checks failed. A separate
+single-exit reproduction showed the exit exceeding its bulk queue
+limit when the next request arrived. Replay, waiting writes and
+encoded replies were competing for the same space.
+
+The [new window rules](http-forwarding.md#http-windows-on-smaller-relays)
+hold space for incoming requests and account for the encoded reply
+and replay copy together. An intermediate pair (`3a00272d349b`,
+`e42682b0a4f9`) delivered all 8,177 group calls at 64 in flight and
+all 3,672 calls pinned to A at 48 in flight. Those tests checked
+delivery and session continuity. Group throughput was about 90.5/s
+per exit, below the 1,000/s requirement.
+
+The reader build (`60f8f2517b16`, `162ae241fddc`) then delivered all
+8,766 group replies at 64 in flight and all 3,602 pinned replies at
+48 in flight. With the older relay `37caa5914b80` and the updated
+exit, the pinned test delivered all 4,563 replies. These 30–45 s
+tests verify delivery under pressure. On the matched builds we also
+kept 24 requests in flight on A for 320 s. Both exits rotated once.
+All 50,989 replies came from A and matched its origin, averaging
+159.30 replies/s with 187 ms p95 latency.
+
+In three further 45 s trials, the matched pair delivered all 27,312
+group replies. Each exit averaged 99, 103 and 101 replies/s at 36,
+48 and 64 in flight. Group p95 rose from 393 to 437 to 611 ms.
+Time spent in the relay's shared command loop accounted for 11.5% to
+13.1% of the measurement interval. Increasing concurrency alone did
+little for throughput. This workload still missed the target at every
+step.
+
+##### Caller latency
+
+The laptop [added 50 ms round trip](http-load.md#separate-caller-delay-from-tunnel-delay)
+between the HTTP/2 caller and relay, with no added tunnel or service
+delay. Each of four alternating trials used two warm-ups and 12 measured
+1 MiB uploads per concurrency level, pinned to exit A. The connection
+window stayed at 1 MiB. All 96 measured uploads matched their receipts.
+
+| Per-stream window | One in flight, req/s | Four in flight, total req/s | One in flight, p95 |
+| --- | ---: | ---: | ---: |
+| 128 KiB on every relay (experiment) | 1.96–1.97 | 8.14–8.16 | 546–562 ms |
+| 1 MiB on the default relay | 9.01–9.02 | 14.70–15.50 | 112 ms |
+
+A separate original-window control completed another 24 uploads at
+9.41 and 15.85/s. The smaller setting is now limited to relay queues
+below 1,152 KiB, where an upload can wait for a legacy exit. Repeating
+the 50 ms test on a 256 KiB relay gave 1.91 and 7.50/s. All 24 uploads
+completed. This last run also had less tunnel credit.
+
+##### Mixed versions
+
+The relay and exit builds with [independent HTTP windows](http-forwarding.md#http-windows-on-smaller-relays)
+have digest prefixes `267b84050d35` and `08a97d407c29`. On the M1 Pro
+they passed 864 calls with a 256 KiB budget at the relay, at the exit
+or at both ends. Tests used HTTP/2 and reused HTTP/1.1 connections,
+one, two or four requests in flight and three payload sizes from 64 KiB
+to 4 MiB. All receipts matched.
+
+Separate compatibility tests passed 1,200 calls including a constrained
+relay paired with an older exit. In a four-run comparison at default
+queue sizes, all 266,697 calls succeeded with either 128 KiB or 1 MiB of
+HTTP/2 credit per upload. Run-to-run variability was too high to claim a
+throughput benefit. The smaller window let an active upload finish while
+a second waited for a slot on the constrained relay.
+
+With the **newer relay and an older exit**, a burst of 48 downloads
+originally caused a session loss. The relay now [accounts for outstanding
+response grants](http-forwarding.md#http-windows-on-smaller-relays)
+before dispatch. On a single older exit the test pair `437df72e4caf`
+and `d248d0bb18fe` passed all 576 four-MiB downloads with 16, 32 and
+48 concurrent requests over HTTP/2 and HTTP/1.1.
+
+Uploads can still wait for a legacy slot while holding HTTP/2 connection
+credit. Three caller connections completed all 11,757 one-MiB POSTs at
+16 and 32 concurrent calls in separate 10 s trials. At 48 and 64, the
+relay refused 32 of 1,928 and 182 of 732 calls before dispatch. Both
+steps failed. The origins recorded every successful request, with no
+aborted bodies. There were no unknown outcomes and the post-test
+probes succeeded. Keep traffic drained until both ends are upgraded.
+
+With the **older relay and a 256 KiB updated exit**, four of 16 one-MiB
+POSTs were interrupted at concurrency two. The origin recorded 12 receipts
+and four interrupted bodies. Both sessions survived and answered the
+post-test checks. The caller recorded four unknown outcomes and retried
+none of them. The older relay ignores the exit's credit limit. Follow the
+[matched deployment procedure](aws-http-production.md#restart-and-rollback).
+
+##### Small-queue rotation
+
+The [minimum queue check](http-load.md#compare-small-and-large-requests)
+used 256 KiB per exit on the M1 Pro. The HTTP/2 caller ran four workers
+with a limit of 12 starts/s for 320 seconds per direction. The first run
+limited the relay only (digests `992b607dafbb` and `aed25d28aac3`).
+The second used the [updated builds](#mixed-versions) with both ends
+limited to 256 KiB and an [8 KiB initial request window](http-forwarding.md#http-windows-on-smaller-relays).
+
+| Minimum queue | Payload | Exit A receipts | Exit B receipts | Total verified | Data rotations |
+| --- | --- | ---: | ---: | ---: | --- |
+| Relay | 1 MiB upload | 1,919 | 1,920 | 3,839 | One per exit |
+| Relay | 4 MiB reply | 1,893 | 1,892 | 3,785 | One per exit |
+| Both | 1 MiB upload | 1,913 | 1,914 | 3,827 | One per exit |
+| Both | 4 MiB reply | 1,887 | 1,887 | 3,774 | One per exit |
+
+All replies matched their expected contents. Neither origin aborted or
+rejected a body. There were no unknown POST outcomes. This checks
+progress across rotation at low load. The capacity runs use 4 MiB
+relay queues and 8 MiB exit queues.
+
+We repeated the two minimum-queue checks with reader-prepared
+fingerprints on relay `60f8f2517b16` and exit `162ae241fddc`. Both
+exits rotated once per size. Each completed 1,918 uploads. Exit A
+returned 1,917 large replies and exit B returned 1,916. All 7,669 calls
+matched the origins, with no aborted bodies or unknown POST outcomes.
+
 ##### Allocation and transport diagnostics
 
 The [allocation diagnostic](http-load.md#locate-cpu-and-allocation-costs)
@@ -209,7 +414,8 @@ on the M1 Pro counted new allocations across 16 validated calls per
 process and size, four at a time. It included setup and memory freed
 during the test. Both builds used the same measurement scripts and
 Node 26.15.0. The earlier pair had SHA-256 prefixes `04c32b216f69` and
-`d8bd89750be0`. The newer pair is the one in the laptop table.
+`d8bd89750be0`. The newer pair had prefixes `eb381d854461` and
+`6342169c84bb`.
 
 | Payload | Relay MiB per call, earlier → newer | Exit MiB per call, earlier → newer |
 | --- | ---: | ---: |
@@ -218,12 +424,171 @@ Node 26.15.0. The earlier pair had SHA-256 prefixes `04c32b216f69` and
 | 1 MiB upload | 12.87 → 7.28 | 8.49 → 5.39 |
 | 4 MiB reply | 32.55 → 18.93 | 29.21 → 16.85 |
 
+The next matched comparison kept the upload pressure fix in both
+builds. The second one formats the SHA-256 digests without per-byte
+strings and [joins ready fragments](http-forwarding.md#large-proxy-uploads)
+on large proxy uploads. The earlier relay and exit were
+`d1fffb7d2e2c` and `5ea2e10c51eb`. The revised ones were
+`37caa5914b80` and `d248d0bb18fe`. Each cell shows the mean per
+validated request before and after these changes.
+
+| Payload | Relay allocations | Exit allocations | Relay MiB | Exit MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 256 B reply | 1,292 → 1,087 | 887 → 875 | 0.251 → 0.251 | 0.099 → 0.100 |
+| 64 KiB each way | 1,495 → 1,286 | 1,288 → 1,279 | 0.997 → 1.014 | 0.721 → 0.724 |
+| 1 MiB upload | 3,534 → 2,518 | 4,869 → 2,833 | 7.145 → 7.324 | 5.411 → 4.013 |
+| 4 MiB reply | 3,918 → 3,710 | 6,592 → 6,522 | 18.843 → 19.018 | 16.840 → 16.850 |
+
+The larger upload batches reduced the number of writes and allocations
+while adding some copying at the relay. The total bytes allocated per
+upload across relay and exit fell by about 10%. These short allocation
+traces include setup costs and do not measure peak resident memory.
+
+Separate [call-tree captures](http-load.md#what-does-cryptography-cost)
+on the same revised binaries checked which functions called SHA-256.
+For 4 MiB replies the receiver's `FrameFingerprint::of` appeared above
+all 396 visible SHA-256 samples at the relay. For 1 MiB uploads it
+appeared above all 109 at the exit. With 64 KiB in each direction the
+counts were 22 at the relay and 16 at the exit. The 256 B run had no
+reported SHA-256 samples. These are macOS wall-stack counts of frequently
+observed functions. Use the [separate Linux CPU samples](#cpu-samples-on-the-isolated-aws-host)
+to assess CPU cost.
+
 In a separate [digest comparison](http-load.md#what-does-cryptography-cost)
 on this Mac, the median of seven one-thread trials on a reused 64 KiB
 buffer was 2,036 MiB/s for `sha2` and 2,282 MiB/s for `aws-lc-rs`.
 Both matched known SHA-256 vectors and produced identical digests. These
 numbers measure hashing alone. Even the higher rate falls short of
 fingerprinting 4,000 MiB/s on a single thread.
+
+##### Allocations with reader fingerprints
+
+The next two builds used the same allocation checks, with 16 calls
+per process and payload. The earlier pair (`437df72e4caf`,
+`228a3029d662`) computed the digest in the actor. The later pair
+(`60f8f2517b16`, `162ae241fddc`) includes the reader handoff and
+queue changes. Each entry shows the mean per verified call, earlier
+then later. These traces measure allocations, including memory
+released during a call. They cannot isolate the cost of hashing.
+
+| Payload | Relay allocations | Exit allocations | Relay MiB | Exit MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 256 B reply | 1,081 → 1,056 | 766 → 838 | 0.251 → 0.250 | 0.093 → 0.098 |
+| 64 KiB each way | 1,265 → 1,220 | 1,164 → 1,309 | 0.976 → 0.908 | 0.720 → 0.649 |
+| 1 MiB upload | 2,275 → 2,067 | 1,783 → 1,832 | 7.180 → 7.146 | 3.610 → 2.564 |
+| 4 MiB reply | 3,712 → 3,367 | 6,113 → 5,831 | 18.983 → 13.558 | 16.830 → 16.808 |
+
+Exit allocation counts increased on the first three profiles. The
+largest reduction in bytes occurred at the receiver of each large body.
+Four separate macOS stack captures on the later pair matched 48,148
+requests to origin receipts. For 4 MiB replies the relay traced 255
+of 256 visible SHA-256 samples to the fingerprint check. For 1 MiB
+uploads the exit traced 70 of 70. These are sampled stacks, including
+time waiting. They are separate from the uninstrumented capacity runs.
+
+##### Comparing replay hashes
+
+On the M1 Pro, we also [hashed a rotating 16 MiB input](http-load.md#what-does-cryptography-cost)
+in release mode with Rust 1.100.1. Each cell shows median MiB/s on
+one thread across ten trials. The executable's SHA-256 starts with
+`eb2370c53b84`. We checked known answers and recalculated the medians
+from all 200 timing records. These rates exclude TLS and HTTP.
+
+| Frame | SHA-256 RustCrypto | SHA-256 AWS-LC | BLAKE3 | SHA-384 RustCrypto | SHA-384 AWS-LC |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 256 B | 1,696 | 1,662 | 780 | 923 | 841 |
+| 8 KiB | 2,006 | 2,218 | 1,634 | 1,305 | 1,294 |
+| 16 KiB | 2,010 | 2,267 | 1,684 | 1,337 | 1,326 |
+| 64 KiB | 2,038 | 2,284 | 1,688 | 1,352 | 1,334 |
+
+At 64 KiB, AWS-LC processed about 12% more bytes per second than
+RustCrypto with identical SHA-256 output. For 64 full frames in a 4 MiB
+reply, the difference comes to about 0.21 ms of hashing. BLAKE3 and
+SHA-384 cost more on this CPU. The [choice of a local replay digest](http-load.md#does-the-replay-hash-need-to-change-for-post-quantum-tls)
+is separate from the certificate and key exchange negotiated by TLS.
+
+##### Does a faster SHA-256 implementation help HTTP?
+
+We compared the current RustCrypto implementation with an AWS-LC
+experiment for the local replay fingerprint. Both produced the same
+32-byte SHA-256 result. The M1 Pro ran eight pairs of trials with the
+two exits, 12 requests in flight and three HTTP/2 caller threads.
+Each build ran each workload for 18 s per pair after 64 warm-up calls.
+We varied build and payload order. All 57,775 downloads and 186,859
+uploads matched their origins. The relay and exit digests start with
+`60f8f2517b16` and `162ae241fddc` for RustCrypto, `e0f82d6accf1` and
+`aa0c70c465c5` for the experiment.
+
+Each cell shows the median change **within a pair** when using AWS-LC.
+CPU covers the whole receiving process for downloads and the two
+receiving exits together for uploads. The rate covers the group.
+
+| Payload | Receiver CPU per call | Group requests/s | p95 latency | Pairs with higher throughput |
+| --- | ---: | ---: | ---: | ---: |
+| 4 MiB reply | −2.1% | −5.4% | +5.2% | 1 of 8 |
+| 1 MiB upload | −0.3% | −1.5% | +5.1% | 2 of 8 |
+
+The relay saved a median 0.25 ms of CPU per 4 MiB reply. This did
+not produce a consistent improvement in HTTP throughput or latency.
+Rates varied even on the same build. The experiment leaves the
+RustCrypto replay implementation in place. Repeat both tests on the
+target CPU before choosing a different implementation.
+
+##### Preparing replay fingerprints in the reader
+
+The [paired comparison](http-load.md#compare-where-the-receiver-hashes-data)
+on the M1 Pro alternated two release builds. In the first, the actor
+decoded frames and computed SHA-256. In the second, each carrier reader
+decoded the frame and computed the same digest for DATA of 16 KiB or
+more. The actor retained the [replay decision](protocol.md#delivery-guarantees-and-side-effects).
+The earlier relay and exit hashes start with `437df72e4caf` and
+`228a3029d662`. The revised ones start with `5d7999ba8fb9` and
+`f0f76340eed6`.
+
+Every build and size had four 18-second trials with 12 concurrent
+requests across two exits and three HTTP/2 caller threads. All 123,230
+calls matched the origins. Each cell gives a median across trials.
+The rates are for the **whole group**. The relay actor time measures
+elapsed time inside the command loop, including maintenance. Process
+CPU time includes the carrier readers and other tasks.
+
+| Payload | Digest location for large frames | Group req/s (range) | p95 | Relay actor time per call | Relay CPU time per call |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 4 MiB reply | Actor | 190 (170–212) | 83.9 ms | 2.89 ms | 12.87 ms |
+| 4 MiB reply | Reader | 211 (208–215) | 70.5 ms | 0.47 ms | 12.15 ms |
+| 1 MiB upload | Actor | 642 (449–681) | 27.3 ms | 0.37 ms | 3.52 ms |
+| 1 MiB upload | Reader | 693 (681–747) | 23.3 ms | 0.36 ms | 3.59 ms |
+
+The shared relay loop spent 84% less time per large reply. Total CPU
+per reply changed much less. The exit does the fingerprint work during
+uploads. Rates varied enough for the two builds' ranges to overlap.
+These short runs do not establish sustained throughput across rotation.
+
+##### Small requests during a large transfer
+
+Does less time in the relay loop help another exit? In eight more trials
+on the same laptop, exit B served 256 B replies for 12 s at up to 100
+requests/s, with four requests in flight. We measured B with A idle
+and while A served 4 MiB replies for 18 s with 12 requests in flight.
+Each exit had a separate origin and pinned HTTP/2 callers. Both used
+one relay. We alternated the order of the builds and the idle check.
+
+All 40,911 calls matched their origins. In each trial A completed at
+least 1,431 large requests during B's load test. B averaged 99.5–100
+requests/s under load. The table shows the median of four trials per
+build, with the range for B's loaded p95 in parentheses.
+
+| Digest location | B p95, A idle | B p95, A busy | B p99, A busy | A large replies/s |
+| --- | ---: | ---: | ---: | ---: |
+| Actor | 3.63 ms | 9.95 ms (8.12–15.58) | 13.14 ms | 158 |
+| Reader | 4.30 ms | 9.33 ms (7.94–15.42) | 11.72 ms | 144 |
+
+The small calls slowed in every trial. The loaded latency ranges
+overlap and A served different rates across trials. This test shows
+contention on a shared host. It cannot isolate the relay's contribution
+or establish an improvement in latency for B.
+
+##### Data sockets and receiver work
 
 The [WebSocket comparison](http-load.md#does-another-websocket-help)
 held the total in-flight allowance at 256 KiB across one, two or four
@@ -233,6 +598,49 @@ reached 744, 1,232 and 1,718 MiB/s. A second socket merits a full HTTP
 trial. Even four fell short of the 4,000 MiB/s download goal in this
 transport test. The shipping tunnel still uses one control and one
 data socket per exit with a temporary replacement during rotation.
+
+##### Does the receiver change the socket result?
+
+A [second laptop comparison](http-load.md#does-another-websocket-help)
+varied the total outstanding bytes and the task doing the verification.
+Each row shows median download MiB/s across seven trials per socket
+count. Trial order was shuffled. Every transfer used direct mTLS and
+checked 512 MiB byte for byte. The executable digest began with
+`70469bdfdcd0`. The complete run verified 448 transfers including
+uploads and controls, or 224 GiB.
+
+| Receiver | Total allowance | Payload SHA-256 | 1 socket | 2 sockets | 4 sockets | 8 sockets |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Inline in each reader | 256 KiB | Yes | 602 | 992 | 1,267 | 1,394 |
+| Inline in each reader | 1 MiB | Yes | 680 | 1,257 | 1,922 | 2,561 |
+| One shared verifier | 1 MiB | Yes | 1,269 | 1,601 | 1,455 | 1,454 |
+| One verifier per socket | 1 MiB | Yes | 1,375 | 1,669 | 2,087 | 2,131 |
+| One shared verifier | 1 MiB | No | 1,598 | 2,193 | 2,493 | 2,667 |
+
+The relay applies sequence and credit decisions in one actor. With a shared verifier
+the second socket improved median download throughput by 26%. Four
+and eight sockets gave no further improvement. On uploads the shared
+verifier reached 1,320, 1,569, 1,491 and 1,305 MiB/s respectively.
+The two queued layouts used the same handoff. At four sockets, separate
+verifiers achieved 1,925–2,979 MiB/s on downloads, compared with
+719–1,554 MiB/s for one shared verifier.
+
+This supports testing two data sockets with a shared budget before
+considering more. The benchmark leaves out HTTP, replay and rotation.
+Even the control without payload hashing fell short of 4,000 MiB/s
+on the median of every configuration. Production keeps the replay
+check and the original socket count.
+
+##### Linux transport measurements
+
+On a [four-core Linux runner](https://github.com/andymac4182/agentuplink/actions/runs/50003832967)
+at `334be135`, both SHA-256 implementations processed about 1,797 MiB/s
+per thread with 64 KiB buffers. With fingerprints enabled, one, two and
+four data sockets carried 876, 1,178 and 2,025 MiB/s of download data
+respectively (median of three trials). These transport measurements omit
+the HTTP service and relay routing. The full HTTP run matched 1,540,959
+requests to origin receipts across the pinned and group tests and missed
+the throughput requirement.
 
 #### Echo and MCP
 

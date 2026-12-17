@@ -85,6 +85,28 @@ pub const CONNECTION_LIMIT_BODY: &str = concat!(
 /// completes.
 pub const DEFAULT_MAX_HTTP2_STREAMS: u32 = 100;
 
+const H2_CONNECTION_WINDOW: u32 = 1024 * 1024;
+
+/// Initial HTTP/2 receive credit per request. Both choices keep total
+/// connection credit at 1 MiB. This does not affect response windows.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Http2RequestWindow {
+    /// Allow a single upload to use the full connection on long paths.
+    #[default]
+    Full,
+    /// Limit a paused upload to 128 KiB so another request can make progress.
+    Shared,
+}
+
+impl Http2RequestWindow {
+    fn bytes(self) -> u32 {
+        match self {
+            Self::Full => H2_CONNECTION_WINDOW,
+            Self::Shared => H2_CONNECTION_WINDOW / 8,
+        }
+    }
+}
+
 /// Maximum HTTP header-list bytes accepted by HTTP/2.
 pub const DEFAULT_MAX_HTTP2_HEADER_LIST_BYTES: u32 = 32 * 1024;
 
@@ -530,13 +552,35 @@ pub async fn serve_with_socket_options(
     cancel: CancellationToken,
     socket_options: AcceptedSocketOptions,
 ) -> Result<(), TransportError> {
-    serve_with_listener_options(
+    serve_with_http2_window(
+        listener,
+        router,
+        config,
+        cancel,
+        socket_options,
+        Http2RequestWindow::Full,
+    )
+    .await
+}
+
+/// Like [`serve_with_socket_options`], with an explicit per-request HTTP/2
+/// receive window for listeners that may pause a body before dispatch.
+pub async fn serve_with_http2_window(
+    listener: TcpListener,
+    router: Router,
+    config: Arc<rustls::ServerConfig>,
+    cancel: CancellationToken,
+    socket_options: AcceptedSocketOptions,
+    request_window: Http2RequestWindow,
+) -> Result<(), TransportError> {
+    serve_with_listener_options_and_mode(
         listener,
         router,
         config,
         cancel,
         socket_options,
         ListenerTimeouts::default(),
+        ListenerRouteMode::Direct(None, request_window),
     )
     .await
 }
@@ -565,7 +609,7 @@ pub async fn serve_with_authenticated_h2(
         cancel,
         socket_options,
         ListenerTimeouts::default(),
-        ListenerRouteMode::Direct(h2),
+        ListenerRouteMode::Direct(h2, Http2RequestWindow::Full),
     )
     .await
 }
@@ -625,14 +669,14 @@ pub async fn serve_with_listener_options(
         cancel,
         socket_options,
         timeouts,
-        ListenerRouteMode::Direct(None),
+        ListenerRouteMode::Direct(None, Http2RequestWindow::Full),
     )
     .await
 }
 
 #[derive(Clone)]
 enum ListenerRouteMode {
-    Direct(Option<AuthenticatedH2>),
+    Direct(Option<AuthenticatedH2>, Http2RequestWindow),
     PinnedOrigin(Arc<[SpkiSha256]>),
 }
 
@@ -1276,7 +1320,7 @@ async fn serve_connection(
             )
             .await
         }
-        ListenerRouteMode::Direct(h2) => {
+        ListenerRouteMode::Direct(h2, request_window) => {
             let identity = verified_identity(&tls_stream)?;
             if tls_stream
                 .get_ref()
@@ -1302,7 +1346,7 @@ async fn serve_connection(
             serve_authenticated_io(
                 tls_stream,
                 router,
-                HttpPeer::Direct(identity),
+                HttpPeer::Direct(identity, request_window),
                 cancel,
                 timeouts,
                 turnover,
@@ -1385,7 +1429,7 @@ where
     serve_authenticated_io(
         io,
         router,
-        HttpPeer::Direct(identity),
+        HttpPeer::Direct(identity, Http2RequestWindow::Full),
         cancel,
         timeouts,
         None,
@@ -1397,7 +1441,7 @@ where
 // A pinned intermediary authenticates the origin hop only. Its identity
 // must never be installed as a device identity on a pooled connection.
 enum HttpPeer {
-    Direct(Option<TlsIdentity>),
+    Direct(Option<TlsIdentity>, Http2RequestWindow),
     PinnedOrigin(VerifiedOrigin),
 }
 
@@ -1414,10 +1458,16 @@ where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let io = TokioIo::new(io);
-    let (router, http1_only) = match peer {
-        HttpPeer::Direct(Some(identity)) => (router.layer(Extension(identity)), false),
-        HttpPeer::Direct(None) => (router, false),
-        HttpPeer::PinnedOrigin(origin) => (router.layer(Extension(origin)), true),
+    let (router, http1_only, request_window) = match peer {
+        HttpPeer::Direct(Some(identity), window) => {
+            (router.layer(Extension(identity)), false, window)
+        }
+        HttpPeer::Direct(None, window) => (router, false, window),
+        HttpPeer::PinnedOrigin(origin) => (
+            router.layer(Extension(origin)),
+            true,
+            Http2RequestWindow::Full,
+        ),
     };
     let router = if options.single_request {
         router.layer(axum::middleware::map_response(close_unless_upgraded))
@@ -1448,6 +1498,8 @@ where
     builder
         .http2()
         .timer(TokioTimer::new())
+        .initial_stream_window_size(request_window.bytes())
+        .initial_connection_window_size(H2_CONNECTION_WINDOW)
         .max_concurrent_streams(DEFAULT_MAX_HTTP2_STREAMS)
         .max_header_list_size(DEFAULT_MAX_HTTP2_HEADER_LIST_BYTES);
     if options.single_request || http1_only {
@@ -1847,6 +1899,138 @@ mod tests {
     use super::*;
 
     const TEST_SEND_BUFFER_BYTES: u32 = 16 * 1024;
+
+    #[tokio::test]
+    async fn http2_request_windows_keep_the_same_connection_credit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const MIB: u32 = 1024 * 1024;
+        for (window, expected) in [
+            (Http2RequestWindow::default(), MIB),
+            (Http2RequestWindow::Shared, MIB / 8),
+        ] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let task = tokio::spawn(serve_authenticated_io(
+                server,
+                Router::new(),
+                HttpPeer::Direct(None, window),
+                CancellationToken::new(),
+                ListenerTimeouts::default(),
+                None,
+                ServeIoOptions::default(),
+            ));
+            // Read the server's actual HTTP/2 settings and connection
+            // WINDOW_UPDATE after the client preface and empty SETTINGS.
+            client
+                .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+                .await
+                .unwrap();
+            let (mut stream, mut connection) = (None, None);
+            timeout(Duration::from_secs(5), async {
+                for _ in 0..3 {
+                    let mut header = [0; 9];
+                    client.read_exact(&mut header).await.unwrap();
+                    let size = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+                    assert!(size <= 1024);
+                    assert_eq!(&header[5..], &[0; 4]);
+                    let mut body = vec![0; size as usize];
+                    client.read_exact(&mut body).await.unwrap();
+                    match header[3] {
+                        4 => {
+                            let (settings, trailing) = body.as_chunks::<6>();
+                            assert!(trailing.is_empty());
+                            for setting in settings {
+                                if setting[..2] == [0, 4] {
+                                    stream =
+                                        Some(u32::from_be_bytes(setting[2..].try_into().unwrap()));
+                                }
+                            }
+                        }
+                        8 => {
+                            let increment = u32::from_be_bytes(body.try_into().unwrap());
+                            connection = Some(65_535 + increment);
+                        }
+                        other => panic!("unexpected HTTP/2 frame type {other}"),
+                    }
+                    if connection.is_some() && stream.is_some() {
+                        return;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!((stream, connection), (Some(expected), Some(MIB)));
+            drop(client);
+            let _ = task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paused_http2_upload_leaves_connection_credit_for_another_stream()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use axum::{body::Body, routing::post};
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        const MIB: usize = 1024 * 1024;
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let cancel = CancellationToken::new();
+        let started = CancellationToken::new();
+        let release = CancellationToken::new();
+        let pause = {
+            let started = started.clone();
+            let release = release.clone();
+            move |body: Body| async move {
+                started.cancel();
+                release.cancelled().await;
+                body.collect().await.unwrap().to_bytes().len().to_string()
+            }
+        };
+        let app = Router::new().route("/paused", post(pause)).route(
+            "/active",
+            post(|body: Bytes| async move { body.len().to_string() }),
+        );
+        let task = tokio::spawn(serve_authenticated_io(
+            server,
+            app,
+            HttpPeer::Direct(None, Http2RequestWindow::Shared),
+            cancel.clone(),
+            ListenerTimeouts::default(),
+            None,
+            ServeIoOptions::default(),
+        ));
+        let (mut sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+                .await?;
+        let driver = tokio::spawn(connection);
+        let upload = |path: &str, len| {
+            http::Request::post(format!("https://relay.test/{path}"))
+                .body(Full::new(Bytes::from(vec![9; len])))
+        };
+        let bound = Duration::from_secs(5);
+        let paused = sender.send_request(upload("paused", 2 * MIB)?);
+        timeout(bound, started.cancelled()).await?;
+        let active = sender.send_request(upload("active", MIB)?);
+        let response = timeout(bound, active).await??;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.into_body().collect().await?.to_bytes(),
+            MIB.to_string()
+        );
+        release.cancel();
+        let response = timeout(bound, paused).await??;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.into_body().collect().await?.to_bytes(),
+            (2 * MIB).to_string()
+        );
+        drop(sender);
+        cancel.cancel();
+        timeout(bound, task).await???;
+        timeout(bound, driver).await???;
+        Ok(())
+    }
 
     /// The served-connection phases: every legal transition, and every
     /// event a phase has no transition for is refused.

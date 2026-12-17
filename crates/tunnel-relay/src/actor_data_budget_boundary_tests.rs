@@ -33,7 +33,9 @@ use super::{
 };
 
 const STREAM_COUNT: usize = 33;
-const SLOW_STREAMS: usize = 31;
+const SLOW_STREAMS: usize = 10;
+const TARGET: u64 = SLOW_STREAMS as u64 + 1;
+const SIBLING: u64 = TARGET + 1;
 const WINDOW: usize = wire::M2_INITIAL_WINDOW_BYTES;
 const EPOCH: u64 = 1;
 const GENERATION: u64 = 1;
@@ -50,6 +52,10 @@ struct HttpFixture {
 
 impl HttpFixture {
     async fn new(stream_count: usize) -> Self {
+        Self::with_features(stream_count, &[]).await
+    }
+
+    async fn with_features(stream_count: usize, features: &[String]) -> Self {
         let now = Utc::now();
         let tenant_id = Uuid::from_u128(0x4_4701);
         let device_id = Uuid::from_u128(0x4_4702);
@@ -171,6 +177,8 @@ impl HttpFixture {
             .get_mut(&key.scope())
             .expect("fixture session");
         session.profile = RuntimeProfile::M2;
+        session.http_windows =
+            super::http_stream::HttpWindows::negotiate(&session.queue_budget, features);
         session.generation = GENERATION;
         session.connection_id = carrier.connection_id.clone();
         session.active_carrier = Some(DataCarrier {
@@ -192,13 +200,62 @@ impl HttpFixture {
             let stream_id = registration.base.stream_id;
             assert_eq!(stream_id, index as u64 + 1);
             fixture.registrations.push(registration);
-            fixture
-                .connectors
-                .push(StreamState::new(stream_id, WINDOW as u64).expect("connector state"));
             fixture.send_request(stream_id).await;
             assert_eq!(fixture.session_budget().0, 0, "request ACK releases replay");
         }
         fixture
+    }
+
+    /// At the default limits, an HTTP-only response burst no longer
+    /// overcommits the whole lane. Real unacknowledged uploads share that
+    /// lane. Hold 21 of their windows in replay before filling the ten
+    /// slow readers. The target and sibling retain their full windows.
+    async fn with_upload_replay() -> Self {
+        let mut fixture = Self::with_features(
+            SIBLING as usize,
+            &[tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned()],
+        )
+        .await;
+        let request = pending_upload(WINDOW);
+        for index in SIBLING as usize..STREAM_COUNT {
+            let registration = fixture.admit_http(index).await;
+            let id = registration.base.stream_id;
+            let op = registration.base.operation_id.clone();
+            fixture.registrations.push(registration);
+            for chunk in request.chunks(tunnel_protocol::MAX_PAYLOAD_LEN) {
+                let (tx, rx) = oneshot::channel();
+                fixture.actor.write_echo_stream(
+                    fixture.key.clone(),
+                    id,
+                    op.clone(),
+                    chunk.to_vec(),
+                    tx,
+                );
+                assert!(
+                    tokio::time::timeout(StdDuration::from_secs(2), rx)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .is_ok()
+                );
+                let frames = fixture.drain_data();
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].kind, FrameKind::Data);
+                assert_eq!(frames[0].stream_id, id);
+                // The real sender retained this payload until its ACK.
+                // Receipt here only verifies the peer's credit and order.
+                fixture.connectors[index]
+                    .receive_frame(Direction::RelayToConnector, &frames[0])
+                    .expect("valid upload DATA");
+            }
+        }
+        fixture
+    }
+
+    async fn retire_uploads(&mut self) {
+        for id in SIBLING + 1..=STREAM_COUNT as u64 {
+            self.reset_and_forget(id, 1).await;
+        }
     }
 
     fn grant(&self, now: chrono::DateTime<Utc>) -> GrantSnapshot {
@@ -218,51 +275,117 @@ impl HttpFixture {
         }
     }
 
-    async fn admit_http(&mut self, index: usize) -> HttpStreamRegistration {
+    fn use_legacy_queue(&mut self, bytes: usize) {
+        let session = self.actor.sessions.get_mut(&self.key.scope()).unwrap();
+        session.queue_budget = super::QueueBudget::new(bytes);
+        session.http_windows =
+            super::http_stream::HttpWindows::negotiate(&session.queue_budget, &[]);
+    }
+
+    /// Start a second request with a minimal queue and a connector
+    /// that cannot split a full HTTP record. Nothing has reached the
+    /// connector for this second request when the helper returns.
+    async fn waiting_legacy_open(
+        &mut self,
+    ) -> (
+        super::RelayHandle,
+        tokio::task::JoinHandle<Result<HttpStreamRegistration, super::RelayError>>,
+    ) {
+        self.use_legacy_queue(256 * 1024);
+        let first = self.admit_http(0).await;
+        self.registrations.push(first);
+        let mut options = self.actor.options.clone();
+        options.shutdown = tokio_util::sync::CancellationToken::new();
+        let mut handle = super::RelayHandle::spawn(options, self.actor.catalog.clone());
+        let _ = handle.shutdown().await;
+        handle.tx = self.actor.command_tx.clone();
+        handle.cancel = tokio_util::sync::CancellationToken::new();
+        handle.actor_completion = super::ActorCompletion::default();
+        let requester = handle.clone();
+        let grant = self.grant(Utc::now());
+        let consumer = AuthenticatedConsumer {
+            tenant_id: grant.tenant_id,
+            principal_id: grant.principal_id,
+        };
+        let waiting = tokio::spawn(async move {
+            requester
+                .open_http_stream(
+                    consumer,
+                    grant.device_id,
+                    grant.service_id,
+                    grant,
+                    Utc::now() + Duration::seconds(30),
+                    Some("second".to_owned()),
+                )
+                .await
+        });
+        let command = self.actor.rx.recv().await.unwrap();
+        self.actor.handle(command).await;
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        assert!(self.control_rx.is_empty());
+        assert_eq!(self.actor.sessions[&self.key.scope()].streams.len(), 1);
+        (handle, waiting)
+    }
+
+    async fn start_http(
+        &mut self,
+        index: usize,
+    ) -> Result<super::HttpAdmission, super::RelayError> {
         let now = Utc::now();
+        let grant = self.grant(now);
         let consumer = AuthenticatedConsumer {
             tenant_id: self.key.tenant_id,
-            principal_id: self
-                .actor
-                .sessions
-                .get(&self.key.scope())
-                .expect("session")
-                .identity
-                .owner_user_id,
+            principal_id: grant.principal_id,
         };
-        let service_id = Uuid::from_u128(0x4_4704);
         let (open_tx, open_rx) = oneshot::channel();
         self.actor.open_consumer_stream(
             consumer,
             self.key.device_id,
-            service_id,
-            self.grant(now),
+            grant.service_id,
+            grant,
             now + Duration::seconds(30),
             Some(format!("m4-47-request-{index}")),
             StreamAdmissionReply::Http(open_tx),
         );
-        let registration = tokio::time::timeout(StdDuration::from_secs(1), open_rx)
+        tokio::time::timeout(StdDuration::from_secs(1), open_rx)
             .await
             .expect("HTTP admission reply timeout")
             .expect("HTTP admission reply")
-            .expect("HTTP stream admitted");
+    }
+
+    async fn admit_http(&mut self, index: usize) -> HttpStreamRegistration {
+        let now = Utc::now();
+        let service_id = self.grant(now).service_id;
+        let admission = self.start_http(index).await.expect("HTTP stream admitted");
+        let super::HttpAdmission::Admitted(registration) = admission else {
+            panic!("fixture stream should have an immediate admission");
+        };
         let open = self.recv_control().await;
-        let open_message_id = match open {
-            ControlMessage::Open(open) => open.message_id,
+        let open = match open {
+            ControlMessage::Open(open) => open,
             other => panic!("expected OPEN, got {other:?}"),
         };
+        self.connectors.push(
+            StreamState::with_credits(
+                open.stream_id,
+                open.initial_send_window,
+                open.initial_receive_window,
+            )
+            .expect("connector state"),
+        );
         self.actor
             .inbound_control(
                 self.key.clone(),
                 ControlMessage::Opened(Opened::new(
                     format!("m4-47-opened-{index}"),
-                    open_message_id,
+                    open.message_id,
                     self.key.session_id.clone(),
                     self.key.epoch,
                     registration.base.stream_id,
                     registration.base.operation_id.clone(),
-                    WINDOW as u64,
-                    WINDOW as u64,
+                    open.initial_receive_window,
+                    open.initial_send_window,
                 )),
             )
             .await;
@@ -533,12 +656,20 @@ impl HttpFixture {
         let (used, data_limit) = self.session_budget();
         assert_eq!(
             used, data_limit,
-            "31 unread response windows fill data lane"
+            "unread responses and retained request replay fill the exact data lane"
         );
         let charged: usize = (1..=SLOW_STREAMS as u64)
+            .chain(SIBLING + 1..=STREAM_COUNT as u64)
             .map(|stream_id| self.stream(stream_id).budget_bytes)
             .sum();
         assert_eq!(charged, data_limit);
+        for id in SIBLING + 1..=STREAM_COUNT as u64 {
+            let stream = self.stream(id);
+            let send = stream.sequence.direction(Direction::RelayToConnector);
+            assert_eq!(send.peer_acked(), 0);
+            assert_eq!(send.replay_bytes(), WINDOW);
+            assert_eq!(stream.budget_bytes, WINDOW);
+        }
         for stream_id in 1..=SLOW_STREAMS as u64 {
             let stream = self.stream(stream_id);
             let http = stream.http.as_ref().expect("HTTP state");
@@ -601,6 +732,33 @@ fn request_bytes() -> Vec<u8> {
     bytes
 }
 
+fn pending_upload(size: usize) -> Vec<u8> {
+    let mut policy = RequestPolicy::new(1 << 20).unwrap();
+    policy.allow_route(Method::Post, "/m4-47").unwrap();
+    policy.allow_http_version(HttpVersion::Http11);
+    let mut request = Vec::new();
+    let head = RequestHead {
+        method: Method::Post,
+        path: "/m4-47".into(),
+        query: String::new(),
+        http_version: HttpVersion::Http11,
+        headers: vec![],
+        body_length: Some(size as u64),
+    };
+    encode_request_head(&head, &policy, &mut request).unwrap();
+    let room = size - request.len();
+    let records = room.div_ceil(tunnel_http_forward::MAX_RECORD_LEN);
+    let body_len = room - records * tunnel_http_forward::RECORD_HEADER_LEN;
+    encode_body(&vec![0x5a; body_len], &mut request);
+    assert_eq!(request.len(), size);
+    let mut input = request.as_slice();
+    let mut reader = RequestReader::new(policy);
+    while !input.is_empty() {
+        reader.read(&mut input).expect("valid unfinished upload");
+    }
+    request
+}
+
 fn response_bytes() -> Vec<u8> {
     let policy = ResponsePolicy::new(4 * 1024 * 1024).expect("response policy");
     let head = ResponseHead {
@@ -648,13 +806,348 @@ fn response_bytes() -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn prepared_http_data_checks_a_full_replay_after_the_reader_consumes_it() {
+    let mut fixture =
+        HttpFixture::with_features(1, &[tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned()])
+            .await;
+    let payload = &response_bytes()[..tunnel_protocol::MAX_PAYLOAD_LEN];
+    let frames = fixture.response_data(1, 1, payload).await;
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].kind, FrameKind::Ack);
+    assert_eq!(fixture.read_chunk(1).await, payload);
+    assert_eq!(fixture.session_budget().0, 0);
+
+    // Prepare two independent reader commands before the actor processes
+    // either. The last byte changes after the first command owns its copy.
+    let mut bytes = Frame::data(EPOCH, GENERATION, 1, 1, 2, payload.to_vec())
+        .encode()
+        .unwrap();
+    let matching = super::prepare_carrier_data(&bytes);
+    *bytes.last_mut().unwrap() ^= 1;
+    let conflicting = super::prepare_carrier_data(bytes);
+    fixture
+        .actor
+        .handle(super::Command::InboundData {
+            carrier: fixture.carrier.clone(),
+            prepared: matching,
+        })
+        .await;
+    assert!(
+        fixture
+            .drain_data()
+            .iter()
+            .all(|frame| frame.kind == FrameKind::Ack)
+    );
+    assert_eq!(fixture.stream(1).http.as_ref().unwrap().buffered(), 0);
+    assert_eq!(fixture.session_budget().0, 0);
+    fixture
+        .actor
+        .handle(super::Command::InboundData {
+            carrier: fixture.carrier.clone(),
+            prepared: conflicting,
+        })
+        .await;
+    assert!(!fixture.actor.sessions.contains_key(&fixture.key.scope()));
+    assert_eq!(
+        fixture
+            .actor
+            .session_terminal_events
+            .back()
+            .map(|event| event.reason),
+        Some("INVALID_SEQUENCE")
+    );
+}
+
+#[tokio::test]
+async fn legacy_response_charges_only_the_received_payload_at_the_minimum_queue() {
+    let mut fixture = HttpFixture::new(0).await;
+    fixture.use_legacy_queue(256 * 1024);
+    let first = fixture.admit_http(0).await;
+    fixture.registrations.push(first);
+    fixture.send_request(1).await;
+    let chunk = &response_bytes()[..tunnel_http_forward::MAX_RECORD_LEN];
+    let frames = fixture.response_data(1, 1, chunk).await;
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].kind, FrameKind::Ack);
+    assert_eq!(fixture.session_budget(), (chunk.len(), 128 * 1024));
+    assert_eq!(fixture.read_chunk(1).await, chunk);
+    assert_eq!(fixture.session_budget().0, 0);
+}
+
+#[tokio::test]
+async fn legacy_admission_counts_a_buffered_response_only_once() {
+    let mut fixture = HttpFixture::new(0).await;
+    fixture.use_legacy_queue(384 * 1024);
+    // Three full records fit in three quarters of this 256 KiB data lane.
+    // Fill each window before admitting the next reader.
+    let response = response_bytes();
+    for index in 0..3 {
+        let registration = fixture.admit_http(index).await;
+        let id = registration.base.stream_id;
+        fixture.registrations.push(registration);
+        fixture.send_request(id).await;
+        let frames = fixture.response_data(id, 1, &response[..WINDOW / 2]).await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].kind, FrameKind::Ack);
+    }
+    assert_eq!(fixture.session_budget(), (192 * 1024, 256 * 1024));
+    assert!(matches!(
+        fixture.start_http(3).await,
+        Ok(super::HttpAdmission::Wait(_))
+    ));
+    assert!(fixture.control_rx.is_empty());
+}
+
+#[tokio::test]
+async fn legacy_admission_counts_unacknowledged_replay_until_the_ack() {
+    let mut fixture = HttpFixture::new(0).await;
+    fixture.use_legacy_queue(256 * 1024);
+
+    let request = pending_upload(7 * 1024);
+    // Five cancelled requests leave more than 32 KiB of replay on the
+    // 128 KiB data lane. No response readers remain to wake a waiter.
+    for index in 0..5 {
+        let registration = fixture.admit_http(index).await;
+        let id = registration.base.stream_id;
+        let op = registration.base.operation_id.clone();
+        fixture.registrations.push(registration);
+        let (tx, rx) = oneshot::channel();
+        fixture
+            .actor
+            .write_echo_stream(fixture.key.clone(), id, op.clone(), request.clone(), tx);
+        assert!(
+            tokio::time::timeout(StdDuration::from_secs(2), rx)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+        assert!(
+            fixture
+                .actor
+                .reset_http_stream(&fixture.key, id, &op, reset_reason::CANCELLED)
+                .accepted
+        );
+        fixture.actor.close_echo_stream(&fixture.key, id, &op);
+        let frames = fixture.drain_data();
+        assert_eq!(
+            frames.iter().map(|f| f.kind).collect::<Vec<_>>(),
+            [FrameKind::Data, FrameKind::Reset]
+        );
+        assert!(fixture.stream(id).closed.is_cancelled());
+        assert!(fixture.stream(id).budget_bytes >= request.len());
+    }
+    assert!(fixture.session_budget().0 > 32 * 1024);
+    assert!(matches!(
+        fixture.start_http(5).await,
+        Err(super::RelayError::StreamLimit)
+    ));
+    assert!(fixture.control_rx.is_empty());
+    fixture.inbound(Frame::ack(EPOCH, GENERATION, 1, 2)).await;
+    assert!(fixture.session_budget().0 < 32 * 1024);
+    let next = fixture.admit_http(5).await;
+    assert_eq!(next.base.stream_id, 6);
+}
+
+#[tokio::test]
+async fn legacy_reserves_active_grants_before_any_responses_arrive() {
+    let pool = tunnel_http_bridge::stream::ResponseBudget::MAX_POOL_BYTES;
+    let record = tunnel_http_forward::MAX_RECORD_LEN;
+    let slots = 1 + (pool - WINDOW) / record;
+    let mut fixture = HttpFixture::new(slots).await;
+    assert_eq!(fixture.session_budget().0, 0);
+    assert!(matches!(
+        fixture.start_http(slots).await,
+        Ok(super::HttpAdmission::Wait(_))
+    ));
+    assert!(fixture.control_rx.is_empty());
+    let response = response_bytes();
+    for id in 1..=slots as u64 {
+        let grant = if id == 1 { WINDOW } else { record };
+        for (i, part) in response[..grant].chunks(record).enumerate() {
+            assert_eq!(fixture.response_data(id, i as u64 + 1, part).await.len(), 1);
+        }
+    }
+    assert_eq!(fixture.session_budget().0, pool);
+    assert!(matches!(
+        fixture.start_http(slots).await,
+        Ok(super::HttpAdmission::Wait(_))
+    ));
+    assert!(fixture.control_rx.is_empty());
+    fixture.reset_and_forget(1, 3).await;
+    let next = fixture.admit_http(slots).await;
+    assert_eq!(next.base.stream_id, slots as u64 + 1);
+}
+
+#[tokio::test]
+async fn legacy_wait_can_progress_while_the_other_readers_stay_open() {
+    for closing in 1..=3 {
+        let mut fixture = HttpFixture::new(0).await;
+        fixture.use_legacy_queue(384 * 1024);
+        for index in 0..3 {
+            let registration = fixture.admit_http(index).await;
+            let id = registration.base.stream_id;
+            fixture.registrations.push(registration);
+            fixture.send_request(id).await;
+        }
+        let Ok(super::HttpAdmission::Wait(wait)) = fixture.start_http(3).await else {
+            panic!("three live grants should exhaust the response pool");
+        };
+        assert!(fixture.control_rx.is_empty());
+        let mut wake = std::pin::pin!(wait.reader_closed());
+        assert!(futures_util::poll!(&mut wake).is_pending());
+        fixture.reset_and_forget(closing, 1).await;
+        assert!(futures_util::poll!(&mut wake).is_ready());
+        assert_eq!(fixture.admit_http(3).await.base.stream_id, 4);
+        for id in (1..=3).filter(|id| *id != closing) {
+            assert!(!fixture.stream(id).closed.is_cancelled());
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_http_window_wait_finishes_before_a_single_new_open() {
+    let mut fixture = HttpFixture::new(0).await;
+    let (_handle, waiting) = fixture.waiting_legacy_open().await;
+    fixture.registrations[0].base.closed.cancel();
+    let command = tokio::time::timeout(StdDuration::from_secs(1), fixture.actor.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.actor.handle(command).await;
+    let second = waiting.await.unwrap().unwrap();
+    assert_eq!(second.base.stream_id, 2);
+    let ControlMessage::Open(open) = fixture.recv_control().await else {
+        panic!("expected OPEN");
+    };
+    assert_eq!(open.initial_receive_window, 8192);
+    assert_eq!(open.initial_send_window, 65_536);
+    assert!(fixture.control_rx.is_empty());
+}
+
+#[tokio::test]
+async fn legacy_http_window_wait_cannot_cross_sessions_or_outlive_shutdown() {
+    for shutdown in [true, false] {
+        let mut fixture = HttpFixture::new(0).await;
+        let (handle, waiting) = fixture.waiting_legacy_open().await;
+        if shutdown {
+            handle.cancel.cancel();
+            assert!(matches!(
+                waiting.await.unwrap(),
+                Err(super::RelayError::Shutdown)
+            ));
+        } else {
+            fixture
+                .actor
+                .sessions
+                .get_mut(&fixture.key.scope())
+                .unwrap()
+                .key
+                .epoch += 1;
+            fixture.registrations[0].base.closed.cancel();
+            let command = tokio::time::timeout(StdDuration::from_secs(1), fixture.actor.rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            fixture.actor.handle(command).await;
+            assert!(matches!(
+                waiting.await.unwrap(),
+                Err(super::RelayError::OwnerNotReady)
+            ));
+        }
+        assert!(fixture.control_rx.is_empty());
+        assert_eq!(
+            fixture.actor.sessions[&fixture.key.scope()].streams.len(),
+            1
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_http_window_wait_times_out_without_dispatch() {
+    let mut fixture = HttpFixture::new(0).await;
+    let (_handle, waiting) = fixture.waiting_legacy_open().await;
+    tokio::time::advance(StdDuration::from_secs(1)).await;
+    assert!(matches!(
+        waiting.await.unwrap(),
+        Err(super::RelayError::StreamLimit)
+    ));
+    assert!(fixture.control_rx.is_empty());
+    assert_eq!(
+        fixture.actor.sessions[&fixture.key.scope()].streams.len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn split_http_windows_keep_request_credit_and_bound_all_unread_responses() {
+    let mut fixture =
+        HttpFixture::with_features(64, &[tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned()])
+            .await;
+    let response = response_bytes();
+    let mut reserved = 0;
+    let direction = Direction::ConnectorToRelay;
+    for id in 1..=64 {
+        let connector = &fixture.connectors[id as usize - 1];
+        let window = connector.direction(direction).send_credit() as usize;
+        assert_eq!(
+            connector
+                .direction(Direction::RelayToConnector)
+                .receive_credit(),
+            WINDOW as u64
+        );
+        let owner = &fixture.stream(id).sequence;
+        assert_eq!(owner.direction(direction).receive_credit(), window as u64);
+        assert_eq!(
+            owner.direction(Direction::RelayToConnector).send_credit(),
+            WINDOW as u64
+        );
+        if id == 1 {
+            assert_eq!(window, WINDOW);
+        } else if id == 64 {
+            assert!(window < WINDOW);
+        }
+        for (index, chunk) in response[..window].chunks(WINDOW / 2).enumerate() {
+            let frames = fixture.response_data(id, index as u64 + 1, chunk).await;
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].kind, FrameKind::Ack);
+        }
+        reserved += window;
+    }
+    assert!(reserved <= 2_560 * 1024);
+    assert_eq!(fixture.session_budget().0, reserved);
+    let last = fixture
+        .stream(64)
+        .sequence
+        .direction(direction)
+        .receive_credit();
+    assert_eq!(fixture.read_chunk(64).await, response[..last as usize]);
+    assert_eq!(
+        fixture
+            .stream(64)
+            .sequence
+            .direction(direction)
+            .receive_credit(),
+        last * 2
+    );
+    assert_eq!(
+        fixture
+            .stream(1)
+            .sequence
+            .direction(direction)
+            .receive_credit(),
+        WINDOW as u64
+    );
+}
+
+#[tokio::test]
 async fn m4_47_exact_saturation_scopes_overload_and_forgets_only_target() {
-    let mut fixture = HttpFixture::new(STREAM_COUNT).await;
+    let mut fixture = HttpFixture::with_upload_replay().await;
     let response = response_bytes();
     let first = &response[..WINDOW / 2];
     let second = &response[WINDOW / 2..];
-    let sibling = 33;
-    let target = 32;
+    let sibling = SIBLING;
+    let target = TARGET;
 
     assert_eq!(fixture.response_data(sibling, 1, first).await.len(), 1);
     assert_eq!(fixture.read_chunk(sibling).await.len(), WINDOW / 2);
@@ -744,6 +1237,7 @@ async fn m4_47_exact_saturation_scopes_overload_and_forgets_only_target() {
         fixture.reset_and_forget(stream_id, 3).await;
     }
     fixture.reset_and_forget(sibling, 3).await;
+    fixture.retire_uploads().await;
     assert_eq!(
         fixture.session_budget().0,
         0,
@@ -753,12 +1247,12 @@ async fn m4_47_exact_saturation_scopes_overload_and_forgets_only_target() {
 
 #[tokio::test]
 async fn m4_47_consumer_read_makes_room_for_target_and_sibling() {
-    let mut fixture = HttpFixture::new(STREAM_COUNT).await;
+    let mut fixture = HttpFixture::with_upload_replay().await;
     let response = response_bytes();
     let first = &response[..WINDOW / 2];
     let second = &response[WINDOW / 2..];
-    let sibling = 33;
-    let target = 32;
+    let sibling = SIBLING;
+    let target = TARGET;
 
     assert_eq!(fixture.response_data(sibling, 1, first).await.len(), 1);
     assert_eq!(fixture.read_chunk(sibling).await.len(), WINDOW / 2);
@@ -811,6 +1305,7 @@ async fn m4_47_consumer_read_makes_room_for_target_and_sibling() {
     }
     fixture.reset_and_forget(target, 2).await;
     fixture.reset_and_forget(sibling, 3).await;
+    fixture.retire_uploads().await;
     assert_eq!(
         fixture.session_budget().0,
         0,

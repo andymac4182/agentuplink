@@ -549,7 +549,8 @@ async fn start_relay(
     origin_server: &crate::CertificateMaterial,
     origin_pin: SpkiSha256,
 ) -> Result<RunningRelay> {
-    start_relay_with_http_forward(harness, origin_server, origin_pin, None).await
+    start_relay_with_http_forward(harness, origin_server, origin_pin, None, Default::default())
+        .await
 }
 
 async fn start_relay_with_http_forward(
@@ -557,6 +558,7 @@ async fn start_relay_with_http_forward(
     origin_server: &crate::CertificateMaterial,
     origin_pin: SpkiSha256,
     http_forward: Option<tunnel_relay::HttpForwardExports>,
+    limits: tunnel_relay::RelayLimits,
 ) -> Result<RunningRelay> {
     let consumer_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -590,6 +592,7 @@ async fn start_relay_with_http_forward(
     let catalog: SharedCatalog = Arc::new(catalog);
     let mut options = RelayOptions::new(harness.production_oidc_verifier()?);
     options.rotation = harness.rotation_config();
+    options.limits = limits;
     let relay = Relay::start_with_listener_options(
         options,
         catalog,
@@ -772,8 +775,16 @@ pub(crate) async fn start_synthetic_relay_with_http_forward(
     origin_server: &crate::CertificateMaterial,
     origin_pin: SpkiSha256,
     http_forward: tunnel_relay::HttpForwardExports,
+    limits: tunnel_relay::RelayLimits,
 ) -> Result<RunningRelay> {
-    start_relay_with_http_forward(harness, origin_server, origin_pin, Some(http_forward)).await
+    start_relay_with_http_forward(
+        harness,
+        origin_server,
+        origin_pin,
+        Some(http_forward),
+        limits,
+    )
+    .await
 }
 
 async fn start_proxy(

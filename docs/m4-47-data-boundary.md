@@ -3,16 +3,23 @@
 ## Current regression
 
 The [current fixture](../crates/tunnel-relay/src/actor_data_budget_boundary_tests.rs)
-admits 33 HTTP streams through the configured relay actor. At the ordinary
-data ceiling, a response that fits its stream's credit can still exceed
-the session budget. The relay validates the frame, retains its sequence
-and fingerprint, acknowledges the bytes and terminates that one stream
-with an adapter failure. It does not increase the abandoned stream's
-receive credit. The cancellation uses reserved capacity. Acknowledgement
-does not establish an application outcome.
+admits 33 HTTP streams through the relay actor with split-window support.
+The relay now [limits simultaneous response grants](http-forwarding.md#http-windows-on-smaller-relays).
+To fill the data lane the fixture combines unread responses with actual
+request replay. Ten consumers each leave 128 KiB unread. On streams
+13 through 33 the connector has received 128 KiB of a valid POST per
+stream and has yet to acknowledge it. Those 31 charges account for
+4,063,232 bytes. The 128 KiB control reserve remains available.
+
+At that boundary a response within its stream's advertised credit can
+still exceed the session budget. The relay validates the frame, retains
+its sequence and fingerprint, acknowledges the bytes and terminates that
+one stream with an adapter failure. It does not increase the abandoned
+stream's receive credit. The cancellation uses reserved capacity.
+Acknowledgement does not establish an application outcome.
 
 The local run on 2026-12-17 passed all four cases with the current toolchain.
-The 32nd stream received the scoped RESET after its request FIN. The 33rd
+The 11th stream received the scoped RESET after its request FIN. The 12th
 stream delivered its second chunk after an actual consumer read made room.
 The test checked STREAM_FORGET and zero remaining charges. Malformed and
 over-credit input still terminated the session. A separate rotation test
@@ -28,6 +35,13 @@ still retains. The earlier implementation incorrectly returned
 `ReorderBufferFull` for a discarded payload. Losing the candidate releases
 both classified and unclassified holds. The previous carrier and immutable
 drain fences remain authoritative until activation.
+
+The post-READY recovery test passes an encoded 16 KiB DATA frame into
+the reader with the data queue full. It checks that activation accounts
+for the original length, acknowledges the frame and resets the affected
+stream once. No payload reaches the application. Replaying identical
+bytes consumes no more credit. Changing the final byte of that replay
+fails the sequence check even after the receiver has discarded the body.
 
 The consumer tests exercise two observable outcomes. An interrupted HTTP
 call after dispatch reports unknown execution in both HTTP profiles.

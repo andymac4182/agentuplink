@@ -307,6 +307,10 @@ interrupted request with the application before considering any retry.
 Drain callers, stop the exits and let the relay shut down cleanly. Keep a
 copy of the previous binaries, configuration, grants, revocation record and
 encrypted backup. Upgrades use a complete stopped bundle replacement.
+Start the updated relay first, then connect matching exits. Confirm one
+pinned call to each exit and one group call before reopening admission.
+An [older relay can overrun a small exit queue](production-readiness.md#mixed-versions)
+during simultaneous uploads.
 There is no supported in-place downgrade. If a rollout fails, keep admission
 closed and reconcile the **current** catalog, credentials and revocations
 before proceeding with a compatible recovery. Check config and readiness,

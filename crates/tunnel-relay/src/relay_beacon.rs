@@ -401,6 +401,7 @@ impl DepartureBarrier {
         self.released.send_replace(true);
     }
 
+    #[cfg(debug_assertions)]
     async fn hold(&self) {
         if !self.armed.swap(false, Ordering::AcqRel) {
             return;

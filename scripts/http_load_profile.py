@@ -82,6 +82,7 @@ PERF_REPORT_TIMEOUT = 10.0
 
 _SIZE_RE = re.compile(rb"\[size=([0-9]{1,20})\]")
 _SAMPLE_ROW_RE = re.compile(r"^\s*(.*?)\s+\(in [^)]*\)\s+([0-9]+)\s*$")
+_SAMPLE_TREE_ROW = re.compile(r"^([ |!:;*+.\-#]*)([0-9]{1,19})\s+(.+)$")
 _PERF_SYMBOL_RE = re.compile(r"\[[.kgu]\]\s+")
 
 # Keep blocking stacks out of CPU totals while retaining a fixed vocabulary.
@@ -313,12 +314,67 @@ def _parse_sample_row(line: str) -> tuple[str, int] | None:
     return match.group(1), count
 
 
+def _fingerprint_samples(text: str, sha_tops: dict[str, int]) -> int | None:
+    """Count visible SHA-256 tops under FrameFingerprint::of on macOS.
+
+    The tree uses inclusive counts. Subtract immediate children to count
+    each top once, even when two or more digest functions are nested.
+    Keep the detail only if every reported SHA symbol reconciles with the
+    collapsed section. A missing or unrecognizable tree is inconclusive.
+    """
+    if not sha_tops or "Call graph:" not in text:
+        return None
+    graph = text.partition("Call graph:")[2].partition("Total number in stack")[0]
+    graph = graph.partition("Sort by top")[0]
+    remaining = sha_tops.copy()
+    hits = 0
+    # Each row carries indentation, inclusive time left, fingerprint
+    # ancestry and the matching SHA symbol, if any. No symbols are exported.
+    stack: list[tuple[int, int, bool, str | None]] = []
+    for index, line in enumerate(graph.splitlines()):
+        if index >= MAX_REPORT_LINES:
+            return None
+        if not line.strip():
+            continue
+        match = _SAMPLE_TREE_ROW.match(line)
+        if not match:
+            return None
+        prefix, count, label = match.groups()
+        depth, samples = len(prefix), int(count)
+        if samples > MAX_COUNTER:
+            return None
+        while stack and stack[-1][0] >= depth:
+            stack.pop()
+        under_fingerprint = False
+        if stack:
+            level, left, under_fingerprint, parent = stack[-1]
+            if samples > left or len(stack) >= 512:
+                return None
+            stack[-1] = (level, left - samples, under_fingerprint, parent)
+            if parent is not None:
+                remaining[parent] += samples
+                if under_fingerprint:
+                    hits -= samples
+        symbol = label.partition(" (in ")[0].rstrip()
+        if ("tunnel_protocol" in symbol and "sequence" in symbol
+                and re.search(r"FrameFingerprint(?:::of\b|2of(?:$|17h))", symbol)):
+            under_fingerprint = True
+        sha = symbol if symbol in remaining else None
+        if sha is not None:
+            remaining[sha] -= samples
+            if under_fingerprint:
+                hits += samples
+        stack.append((depth, samples, under_fingerprint, sha))
+    return hits if not any(remaining.values()) and 0 <= hits <= sum(sha_tops.values()) else None
+
+
 def parse_sample(text: str) -> dict[str, Any]:
     """Parse macOS sample's ``Sort by top`` wall-stack section."""
     if not isinstance(text, str) or len(text.encode("utf-8", "replace")) > MAX_REPORT_BYTES:
         raise ValueError("sample report is too large")
     counts = _zero_counts()
     crypto = dict.fromkeys(CRYPTO_GROUPS, 0)
+    sha_tops: dict[str, int] = {}
     in_top_section = False
     rows = 0
     for line in text.splitlines():
@@ -336,8 +392,16 @@ def parse_sample(text: str) -> dict[str, Any]:
         rows += 1
         if rows > MAX_REPORT_LINES:
             raise ValueError("sample report has too many rows")
+        before = crypto["sha256"]
         _add_sample(counts, crypto, symbol, count)
-    return {"kind": "wall", "samples": sum(counts.values()), "categories": counts, "cryptoGroups": crypto}
+        if crypto["sha256"] > before:
+            sha_tops[symbol] = sha_tops.get(symbol, 0) + count
+    report = {"kind": "wall", "samples": sum(counts.values()), "categories": counts, "cryptoGroups": crypto}
+    if sum(sha_tops.values()) == crypto["sha256"]:
+        hits = _fingerprint_samples(text, sha_tops)
+        if hits is not None:
+            report["fingerprintSha256"] = hits
+    return report
 
 
 def _perf_row(line: str) -> tuple[str, int] | None:

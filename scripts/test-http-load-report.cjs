@@ -145,6 +145,33 @@ test('shows unavailable numeric measurements instead of inventing values', () =>
   assert.doesNotMatch(html, /NaN|Infinity/)
 })
 
+test('caller, tunnel and origin delays stay distinct in local HTTP/2 reports', () => {
+  const base = {connection:'h2', callerRttMs:50, tunnelRttMs:100, delayMs:10}
+  const html = render(report(base))
+  assert.match(html, /50 ms added caller RTT/)
+  assert.match(html, /100 ms added tunnel RTT/)
+  assert.match(html, /10 ms origin delay/)
+  for (const override of [{target:'aws'}, {target:'laptop'}, {connection:'reuse'}, {callerRttMs:0},
+    {callerRttMs:'50'}, {callerRttMs:351}, {callerRttMs:1.5}]) {
+    assert.doesNotMatch(render(report({...base, ...override})), /added caller RTT/)
+  }
+})
+
+test('queue overrides are bounded and apply only to the disposable stack', () => {
+  assert.match(render(report({relayQueueKiB:256})), /Relay queue · 256 KiB per exit/)
+  assert.match(render(report({relayQueueKiB:65536})), /Relay queue · 65,536 KiB per exit/)
+  for (const relayQueueKiB of [null, 255, 256.5, 65537, '512']) {
+    assert.doesNotMatch(render(report({relayQueueKiB})), /Relay queue ·/)
+  }
+  assert.doesNotMatch(render(report({target:'aws', relayQueueKiB:256})), /Relay queue ·/)
+  assert.match(render(report({exitQueueKiB:256})), /Exit queue · 256 KiB per exit/)
+  assert.match(render(report({exitQueueKiB:8192})), /Exit queue · 8,192 KiB per exit/)
+  for (const exitQueueKiB of [null, 255, 256.5, 8193, '512']) {
+    assert.doesNotMatch(render(report({exitQueueKiB})), /Exit queue ·/)
+  }
+  assert.doesNotMatch(render(report({target:'laptop', exitQueueKiB:256})), /Exit queue ·/)
+})
+
 test('a partial run or invalid step cannot display a passing report', () => {
   const good = step({ attempted:18, ok:18, failed:0, exits:{a:9,b:9,l:0}, errors:{}, failures:[] })
   const full = report({ connection:'h2', h2WindowKiB:5120, requestedSteps:1, steps:[good] })
@@ -192,6 +219,16 @@ test('profiles distinguish cumulative allocations, CPU time and wall samples wit
   assert.match(details, /SHA-256[\s\S]*1,015/)
   assert.match(details, /AES, GCM and GHASH[\s\S]*197/)
   assert.doesNotMatch(renderOne(cpu), /Inside TLS and cryptography/)
+  const wall = {categories:{crypto:1212}, cryptoGroups:groups, fingerprintSha256:1007}
+  const trace = {...cpu, targets:{relay:{stacks:{wall}}, a:{stacks:{wall:{...wall,fingerprintSha256:0}}}}}
+  assert.match(renderOne(trace), /Where SHA-256 ran[\s\S]*FrameFingerprint::of[\s\S]*1,007/)
+  stacks.cpu.fingerprintSha256 = 1007
+  assert.doesNotMatch(renderOne({...cpu, platform:'linux'}), /Where SHA-256 ran/)
+  for (const invalid of [1016, -1, 1.2, injected, null]) {
+    const copy = {...wall, fingerprintSha256:invalid}
+    const target = {stacks:{wall:copy}}
+    assert.doesNotMatch(renderOne({...cpu, targets:{relay:target,a:target}}), /Where SHA-256 ran|UNTRUSTED_SYMBOL/)
+  }
   for (const bad of [{...groups, sha256:1016},{...groups, record:-1},{...groups,[injected]:0}]) {
     stacks.cpu.cryptoGroups = bad
     assert.doesNotMatch(renderOne({...cpu, platform:'linux'}), /Inside TLS and cryptography|UNTRUSTED_SYMBOL/)
@@ -294,6 +331,27 @@ test('counts empty seconds in the per-exit diagnostic and excludes partial secon
   assert.match(html, /Exit A<\/td><td>3<\/td><td>1<\/td><td>0<\/td><td>1 s<\/td>/)
   assert.match(html, /1,250 req\/s · Pass/)
   assert.doesNotMatch(html, /per-exit target was not met/)
+})
+
+test('a long drain only affects average rates, with legacy and fixed-count reports retaining full seconds', () => {
+  const base = {
+    minExitRps: 1000,
+    selector: 'a',
+    steps: [step({
+      phase: 0, elapsedMs: 3200, ok: 3000, attempted: 3000, failed: 0, errors: {}, failures: [],
+      exits: { a: 3000, b: 0, l: 0 },
+      intervals: [1450, 1300, 200, 50].map((n, second) => ({
+        second, ok: n, failed: 0, p95Ms: 1, exits: { a: n, b: 0, l: 0 },
+      })),
+    })],
+  }
+  const timed = { phase: 0, profile: 'small', requests: 0, seconds: 2 }
+  const html = render(report({ ...base, plan: [timed] }))
+  assert.match(html, /Exit A<\/td><td>2<\/td><td>0<\/td><td>1,300<\/td><td>1 s<\/td>/)
+  assert.match(html, /per-exit target was not met/)
+  for (const plan of [undefined, [{ ...timed, seconds: 0, requests: 3000 }], [{ ...timed, phase: 1 }]]) {
+    assert.match(render(report({ ...base, plan })), /Exit A<\/td><td>3<\/td><td>1<\/td><td>200<\/td><td>2 s<\/td>/)
+  }
 })
 
 test('surfaces uncertain POSTs and rejects receipt mismatches without echoing input', () => {

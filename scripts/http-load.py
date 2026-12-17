@@ -73,9 +73,14 @@ def cli():
                    help="split total concurrency across 1 to 8 caller threads (timed local HTTP/2 only)")
     p.add_argument("--h2-window-kib", type=int,
                    help="HTTP/2 caller receive credit per stream, 64 to 8192 KiB (default 5120), 0 for Node defaults")
+    p.add_argument("--relay-queue-kib", type=int,
+                   help="queue budget per exit session on the temporary local relay, 256 to 65536 KiB")
+    p.add_argument("--exit-queue-kib", type=int,
+                   help="queue budget on each temporary local exit, 256 to 8192 KiB")
     p.add_argument("--origin-close", action="store_true", help="have the local HTTP origin initiate TCP close")
     p.add_argument("--selector", choices=["group", "a", "b"], help="local only, default group")
     p.add_argument("--delay-ms", type=int, default=0, help="local origin delay, 0 to 2000")
+    p.add_argument("--caller-rtt-ms", type=int, default=0, help="add 0 to 350 ms round-trip to local HTTP/2 callers")
     p.add_argument("--tunnel-rtt-ms", type=int, default=0, help="add 0 to 350 ms round-trip to local exit sockets")
     p.add_argument("--min-rps", type=float, help="fail any step below this goodput")
     p.add_argument("--min-exit-rps", type=float,
@@ -130,6 +135,10 @@ def parse_command(argv):
 
 def plan(args):
     local = args.target == "local"
+    require(args.relay_queue_kib is None or local and 256 <= args.relay_queue_kib <= 65536,
+            "Use --relay-queue-kib only on a local stack, with 256 to 65536 KiB.")
+    require(args.exit_queue_kib is None or local and 256 <= args.exit_queue_kib <= 8192,
+            "Use --exit-queue-kib only on a local stack, with 256 to 8192 KiB.")
     require(args.h2_window_kib is None or args.connection == "h2" and
             (args.h2_window_kib == 0 or 64 <= args.h2_window_kib <= 8192),
             "Use --h2-window-kib with --connection h2. Set 64 to 8192 KiB or 0 for Node defaults.")
@@ -154,6 +163,8 @@ def plan(args):
         require(args.requests is None or args.requests <= args.rate * 600,
                 "At this rate, specify at most 600 seconds of requests per step.")
     require(0 <= args.delay_ms <= (2000 if local else 0), "Delay is local only, up to 2000 ms.")
+    require(0 <= args.caller_rtt_ms <= (350 if local and args.connection == "h2" else 0),
+            "Caller delay requires local --connection h2, up to 350 ms.")
     require(0 <= args.tunnel_rtt_ms <= (350 if local else 0), "Tunnel delay is local only, up to 350 ms.")
     require(local or args.selector is None, "Exit pinning is for the local stack.")
     require(local or args.bin_dir is None, "Custom binaries are for local mode.")
@@ -215,23 +226,22 @@ async def delayed_direction(reader, writer, one_way):
 
 
 @contextmanager
-def delayed_tunnel(layout, rtt_ms):
-    """A loopback delay between this fixture's TLS endpoints, with no TLS termination."""
+def delayed_port(destination, rtt_ms, maximum):
+    """Delay both directions between loopback endpoints without terminating TLS."""
     if not rtt_ms:
-        yield
+        yield destination
         return
     active = 0
 
     async def connect(reader, writer):
         nonlocal active
-        # Two local exits, each with two steady sockets plus one during rotation.
-        if active >= 6:
+        if active >= maximum:
             writer.close()
             return
         active += 1
         outbound = None
         try:
-            back, outbound = await asyncio.open_connection("127.0.0.1", layout.device_port)
+            back, outbound = await asyncio.open_connection("127.0.0.1", destination)
             async with asyncio.TaskGroup() as directions:
                 directions.create_task(delayed_direction(reader, outbound, rtt_ms / 2000))
                 directions.create_task(delayed_direction(back, writer, rtt_ms / 2000))
@@ -250,19 +260,29 @@ def delayed_tunnel(layout, rtt_ms):
     stop = Event()
     with socket.socket() as sock, ThreadPoolExecutor(max_workers=1) as worker:
         sock.bind(("127.0.0.1", 0))
-        sock.listen(6)
+        sock.listen(maximum)
         port = sock.getsockname()[1]
+        future = worker.submit(asyncio.run, serve(sock, stop))
+        try:
+            yield port
+        finally:
+            stop.set()
+            future.result(timeout=5)
+
+
+@contextmanager
+def delayed_tunnel(layout, rtt_ms):
+    # Two local exits, each with two steady sockets plus one during rotation.
+    with delayed_port(layout.device_port, rtt_ms, 6) as port:
+        if not rtt_ms:
+            yield
+            return
         for path in (layout.client_a_config, layout.client_b_config):
             source = path.read_text()
             old = f"wss://127.0.0.1:{layout.device_port}/v1/tunnel/control"
             require(source.count(old) == 1, "Unexpected local tunnel configuration.")
             demo.prepare._write(path, source.replace(old, f"wss://127.0.0.1:{port}/v1/tunnel/control"))
-        future = worker.submit(asyncio.run, serve(sock, stop))
-        try:
-            yield
-        finally:
-            stop.set()
-            future.result(timeout=5)
+        yield
 
 
 class Origin:
@@ -714,6 +734,8 @@ def process_usage(before, after, samples=()):
 
 def local(args, stages, report):
     binary_dir = (args.bin_dir or ROOT / "target/release").resolve()
+    if args.caller_rtt_ms:
+        report["callerRttMs"] = args.caller_rtt_ms
     for name in ("tunnel-relay", "tunnel-exit-node"):
         require((binary_dir / name).is_file() and os.access(binary_dir / name, os.X_OK),
                 f"Build {name} with cargo build --release --locked or specify --bin-dir.")
@@ -721,6 +743,15 @@ def local(args, stages, report):
     for profile in args.profiles.split(","):
         with tempfile.TemporaryDirectory(prefix="au-http-load-", dir="/tmp") as temp:
             layout = demo._build_layout(Path(temp), bin_dir=binary_dir, consumer_algorithm=demo.prepare.ML_DSA_65)
+            if args.relay_queue_kib is not None:
+                config = layout.root / "relay/relay.toml"
+                demo.prepare._write(config, f"max_queue_bytes = {args.relay_queue_kib * 1024}\n" + config.read_text())
+                report["relayQueueKiB"] = args.relay_queue_kib
+            if args.exit_queue_kib is not None:
+                for config in (layout.client_a_config, layout.client_b_config):
+                    demo.prepare._write(config, f"limits.max_queue_bytes = {args.exit_queue_kib * 1024}\n" +
+                                        config.read_text())
+                report["exitQueueKiB"] = args.exit_queue_kib
             with delayed_tunnel(layout, args.tunnel_rtt_ms):
                 if not local_profile(args, stages, report, profile, layout):
                     break
@@ -779,8 +810,11 @@ def local_profile(args, stages, report, profile, layout):
                 if observer:
                     observer.start(stack)
                 processes = process_snapshot(stack)
-                with sample_processes(stack, stage.get("seconds", 0) > 0) as samples:
-                    step = measure(args, stage, config, token)
+                # One HTTP/2 connection per caller thread. Keep probes and
+                # metrics direct, and close all delayed links between stages.
+                with delayed_port(layout.consumer_port, args.caller_rtt_ms, args.generator_workers) as port:
+                    with sample_processes(stack, stage.get("seconds", 0) > 0) as samples:
+                        step = measure(args, stage, dict(config, port=port), token)
                 report["steps"].append(step)
                 current.append(step)
                 try:

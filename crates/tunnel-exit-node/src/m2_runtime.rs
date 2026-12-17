@@ -41,15 +41,15 @@ use tunnel_protocol::rotation_control::{
     combined_closure_digest,
 };
 use tunnel_protocol::sequence::{
-    DirectionSnapshot, RecoveryPlan, SequenceLimits, StreamSnapshot, StreamState,
+    DirectionSnapshot, HeldFrame, RecoveryPlan, SequenceLimits, StreamSnapshot, StreamState,
 };
 use tunnel_protocol::{
     AuthorizationChallenge, AuthorizationConfirmed, AuthorizationInvalidated, Cancel,
-    ControlMessage, DataReady, Direction, Frame, FrameKind, Hello, MAX_CONTROL_MESSAGE_BYTES,
-    MAX_FRAME_LEN, MAX_PAYLOAD_LEN, Open, Opened, OwnerFence, OwnerFenceState, Ping, Pong,
-    Rejected, RotateAbort, RotateAborted, RotateCandidateFailed, RotateCommit, RotateCommitted,
-    RotateComplete, RotateDrained, RotateFrozen, RotatePrepare, RotateQuiesce, RotateRequest,
-    RotateRetire, RotateRetired, decode_control,
+    ControlMessage, DataReady, Direction, Frame, FrameError, FrameKind, Hello,
+    MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, Open, Opened, OwnerFence,
+    OwnerFenceState, Ping, Pong, Rejected, RotateAbort, RotateAborted, RotateCandidateFailed,
+    RotateCommit, RotateCommitted, RotateComplete, RotateDrained, RotateFrozen, RotatePrepare,
+    RotateQuiesce, RotateRequest, RotateRetire, RotateRetired, decode_control,
 };
 use url::Url;
 
@@ -457,6 +457,20 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
     // M3-16: this connector handles `PRINCIPAL_SESSIONS_END`; a relay sends
     // it only to connectors that say so.
     features.push("principal-sessions-end-v1".to_owned());
+    // Only owners that know this capability can issue an HTTP OPEN with
+    // less than a complete record of initial credit.
+    features.push(tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned());
+    // A small exit can have far less space than its owner. Reserve
+    // room for concurrent request bytes, replay and queued replies.
+    let window = config.limits.max_queue_bytes / 32;
+    if window < 128 * 1024
+        && let Some((feature, _)) = tunnel_protocol::HTTP_WINDOW_CAPS
+            .iter()
+            .rev()
+            .find(|(_, limit)| *limit <= window)
+    {
+        features.push((*feature).to_owned());
+    }
     // E1-41/E1-51: this connector can report a lost rotation candidate.  It
     // does so only on a session whose WELCOME lists the feature back.
     features.push(tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE.to_owned());
@@ -719,6 +733,34 @@ struct QueuedCarrierFrame {
     budget: Arc<QueueBudget>,
 }
 
+/// Decode and hash large DATA before the bounded actor handoff. Preserve
+/// errors in order so the actor checks the carrier and rotation fence first.
+enum CarrierMessage {
+    Binary(Result<HeldFrame, FrameError>),
+    Keepalive,
+    Text,
+    Close,
+}
+
+impl From<Message> for CarrierMessage {
+    fn from(message: Message) -> Self {
+        match message {
+            Message::Binary(bytes) => Self::Binary(HeldFrame::decode(&bytes)),
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Self::Keepalive,
+            Message::Text(_) => Self::Text,
+            Message::Close(_) => Self::Close,
+        }
+    }
+}
+
+impl std::fmt::Debug for CarrierMessage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CarrierMessage")
+            .finish_non_exhaustive()
+    }
+}
+
 impl std::fmt::Debug for QueuedCarrierFrame {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -738,7 +780,7 @@ impl Drop for QueuedCarrierFrame {
 enum CarrierEvent {
     Message {
         key: CarrierKey,
-        message: Box<Message>,
+        message: Box<CarrierMessage>,
     },
     ReaderClosed {
         key: CarrierKey,
@@ -2495,7 +2537,7 @@ async fn carrier_reader_loop(
                     &events,
                     ActorEvent::Data(CarrierEvent::Message {
                         key: key.clone(),
-                        message: Box::new(message),
+                        message: Box::new(message.into()),
                     }),
                     &cancellation,
                 )
@@ -5186,6 +5228,7 @@ impl M2Actor {
                 open.stream_id,
                 &open.service_id,
                 http_export,
+                initial_credit,
                 receive_credit,
                 open.metadata.get("http_pool_scope").map(String::as_str),
             ));
@@ -7098,7 +7141,7 @@ impl M2Actor {
     async fn handle_carrier_message(
         &mut self,
         key: CarrierKey,
-        message: Message,
+        message: impl Into<CarrierMessage>,
     ) -> Result<(), ClientError> {
         let is_active = self.active.key == key;
         let is_candidate = self
@@ -7110,8 +7153,8 @@ impl M2Actor {
             // let an old generation mutate stream state.
             return Ok(());
         }
-        match message {
-            Message::Binary(bytes) => {
+        match message.into() {
+            CarrierMessage::Binary(prepared) => {
                 let recovery_candidate = is_candidate
                     && self.rotation.phase() == RotationPhase::Recovering
                     && self.recovery.is_some();
@@ -7123,30 +7166,39 @@ impl M2Actor {
                         "candidate emitted payload before ROTATE_COMMIT".to_owned(),
                     ));
                 }
-                let frame = Frame::decode(&bytes)
-                    .map_err(|error| ClientError::Protocol(error.to_string()))?;
-                if frame.epoch != self.session.epoch || frame.generation != key.generation {
+                let held = prepared.map_err(|error| ClientError::Protocol(error.to_string()))?;
+                if held.frame().epoch != self.session.epoch
+                    || held.frame().generation != key.generation
+                {
                     return Err(ClientError::Protocol(
                         "data frame context does not match physical carrier".to_owned(),
                     ));
                 }
-                self.handle_frame(key, frame).await
+                self.handle_frame(key, held).await
             }
             // The WebSocket layer has already queued the Pong ("Who answers
             // the relay's WebSocket Ping", above).  Nothing is sent from here.
-            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Ok(()),
-            Message::Text(_) => Err(ClientError::Protocol(
+            CarrierMessage::Keepalive => Ok(()),
+            CarrierMessage::Text => Err(ClientError::Protocol(
                 "text message on data socket".to_owned(),
             )),
-            Message::Close(_) => {
+            CarrierMessage::Close => {
                 self.remember_recovery_trigger(RecoveryTriggerClass::ReaderClosed, &key);
                 self.mark_carrier_closed(&key, false, true).await
             }
         }
     }
 
-    async fn handle_frame(&mut self, key: CarrierKey, frame: Frame) -> Result<(), ClientError> {
+    async fn handle_frame(
+        &mut self,
+        key: CarrierKey,
+        frame: impl Into<HeldFrame>,
+    ) -> Result<(), ClientError> {
+        let mut held = frame.into();
+        let frame = held.frame();
         let stream_id = frame.stream_id;
+        let frame_kind = frame.kind;
+        let payload_bytes = frame.payload.len();
         // Once terminal cursor evidence has started STREAM_FORGET cleanup,
         // late duplicate frames must not create fresh ACK/WINDOW debt or
         // application output behind the physical drain barriers.
@@ -7159,19 +7211,44 @@ impl M2Actor {
         {
             return Ok(());
         }
-        let frame_kind = frame.kind;
         let acknowledge_frame = should_ack_incoming_frame(frame_kind);
-        let payload_bytes = frame.payload.len();
-        if payload_bytes > 0 {
-            self.ensure_bulk_retained_capacity(payload_bytes)?;
-        }
-        let Some(stream) = self.streams.get_mut(&stream_id) else {
+        // The two-byte RESET reason can use the critical reserve even if
+        // a different stream has filled the data lane.
+        let refused = payload_bytes > 0
+            && self
+                .ensure_retained_capacity_with_reserve(
+                    payload_bytes,
+                    frame_kind != FrameKind::Reset,
+                )
+                .is_err();
+        let Some(mut stream) = self.streams.get_mut(&stream_id) else {
             return self.send_raw_reset(&key, stream_id, M2_RESET_PROTOCOL, 0);
         };
-        let disposition = stream
+        let direction = Direction::RelayToConnector;
+        if refused {
+            if frame_kind != FrameKind::Data
+                || stream.operation != HTTP_FORWARD_OPERATION
+                || !stream.is_http()
+            {
+                return Err(ClientError::QueueLimit);
+            }
+            // Even under pressure validate the original wire length and
+            // duplicate identity before deciding whether to reset a stream.
+            held.omit_data()
+                .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        }
+        let dropping = refused && stream.sequence.direction(direction).discarding_data();
+        let (disposition, _) = stream
             .sequence
-            .receive_owned_frame(Direction::RelayToConnector, frame)
+            .receive_owned_held_frame(direction, held)
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        if refused && !dropping && disposition != tunnel_protocol::ReceiveDisposition::Duplicate {
+            self.http_overload(stream_id).await?;
+            let Some(current) = self.streams.get_mut(&stream_id) else {
+                return Ok(());
+            };
+            stream = current;
+        }
         let received_cursor = stream
             .sequence
             .direction(Direction::RelayToConnector)
@@ -8196,7 +8273,6 @@ impl M2Actor {
             output.kind,
             FrameKind::Ack | FrameKind::WindowUpdate | FrameKind::Fin | FrameKind::Reset
         );
-        self.ensure_retained_capacity_with_reserve(output.payload.len(), !critical)?;
         let (generation, key) = {
             let key = self.active.key.clone();
             (key.generation, key)
@@ -8233,8 +8309,7 @@ impl M2Actor {
                 .recv_contiguous();
             (sequence, ack)
         };
-        // All state and retained-capacity checks that can refuse the output
-        // without a carrier reservation have passed.  Transfer DATA into the
+        // All sequence checks have passed. Transfer DATA into the
         // frame so replay owns the original allocation; encode and admission
         // errors below put it back before returning to the caller, which may
         // retain the output for a later retry.
@@ -8268,10 +8343,19 @@ impl M2Actor {
             }
         };
         let admitted = (|| {
+            // Replay keeps the original payload while the carrier owns an
+            // encoded copy. Testing the two lengths independently can spend
+            // the same remaining space twice and starve the next request.
+            let charge = frame
+                .payload
+                .len()
+                .saturating_mul(2)
+                .saturating_add(tunnel_protocol::HEADER_LEN);
+            self.ensure_retained_capacity_with_reserve(charge, !critical)?;
             let encoded = frame
                 .encode()
                 .map_err(|error| ClientError::Protocol(error.to_string()))?;
-            self.ensure_retained_capacity_with_reserve(encoded.len(), !critical)?;
+            debug_assert_eq!(charge, frame.payload.len() + encoded.len());
             let (permit, budget) = self.reserve_carrier_frame(&key, encoded.len(), !critical)?;
             Ok((encoded, permit, budget))
         })();
@@ -12242,7 +12326,7 @@ mod tests {
             test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
         let ping = |payload: Vec<u8>| CarrierEvent::Message {
             key: key.clone(),
-            message: Box::new(Message::Ping(payload.into())),
+            message: Box::new(Message::Ping(payload.into()).into()),
         };
         actor
             .handle_carrier_event(ping(vec![1]))
@@ -12278,6 +12362,77 @@ mod tests {
             queued += 1;
         }
         assert_eq!(queued, M2_CARRIER_QUEUE_FRAMES - M2_CARRIER_RESERVED_FRAMES);
+    }
+
+    #[tokio::test]
+    async fn prepared_binary_event_reaches_sequence_state_without_actor_decode() {
+        let (mut actor, key, _receiver, _control_receiver) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut stream = test_stream();
+        let len = tunnel_protocol::MAX_PAYLOAD_LEN;
+        stream.sequence = StreamState::new(1, len as u64).unwrap();
+        actor.streams.insert(1, stream);
+        let frame = Frame::data(
+            actor.session.epoch,
+            key.generation,
+            1,
+            1,
+            0,
+            vec![0xa5; len],
+        );
+        let message = Message::Binary(frame.encode().unwrap().into());
+        actor
+            .handle_carrier_event(CarrierEvent::Message {
+                key,
+                message: Box::new(message.into()),
+            })
+            .await
+            .expect("prepared frame should be admitted");
+        let stream = actor
+            .streams
+            .get(&1)
+            .expect("prepared frame stream should remain retained");
+        assert_eq!(
+            stream
+                .sequence
+                .direction(Direction::RelayToConnector)
+                .recv_contiguous(),
+            1
+        );
+        assert!(matches!(
+            stream.pending.front(),
+            Some(BufferedInput::Data(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn prepared_binary_error_keeps_carrier_and_rotation_checks_first() {
+        let (mut actor, key, _receiver, _control_receiver) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let stale_key = CarrierKey::new(key.generation, "stale");
+        let malformed = |key| CarrierEvent::Message {
+            key,
+            message: Box::new(Message::Binary(Default::default()).into()),
+        };
+        actor
+            .handle_carrier_event(malformed(stale_key))
+            .await
+            .expect("stale malformed data must remain ignored");
+        let (_, candidate, _candidate_receiver) =
+            c274_prepare_rotation(&mut actor, "prepared").await;
+        actor
+            .handle_carrier_message(candidate.clone(), Message::Ping(Default::default()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            actor.handle_carrier_event(malformed(candidate)).await,
+            Err(ClientError::Protocol(reason)) if reason == "candidate emitted payload before ROTATE_COMMIT"
+        ));
+        let expected = Frame::decode(&[]).unwrap_err().to_string();
+        assert!(matches!(
+            actor.handle_carrier_event(malformed(key)).await,
+            Err(ClientError::Protocol(reason)) if reason == expected
+        ));
     }
 
     /// A relay FIN can arrive after the connector has already reset a stream
@@ -13013,7 +13168,42 @@ mod tests {
     }
 
     #[test]
-    fn m2_hello_advertises_owner_fencing_opt_in() {
+    fn m2_hello_requests_bounded_http_credits_on_small_exits() {
+        for (queue_kib, ceiling_kib) in [
+            (256, 8),
+            (511, 8),
+            (512, 16),
+            (1024, 32),
+            (2048, 64),
+            (4095, 64),
+            (4096, 128),
+            (8192, 128),
+        ] {
+            let mut config = RuntimeConfig::default();
+            config.limits.max_queue_bytes = queue_kib * 1024;
+            let ControlMessage::Hello(hello) = m2_hello(&config) else {
+                panic!("expected HELLO");
+            };
+            let limits: Vec<_> = tunnel_protocol::HTTP_WINDOW_CAPS
+                .into_iter()
+                .filter_map(|(name, limit)| {
+                    hello
+                        .features
+                        .iter()
+                        .any(|value| value == name)
+                        .then_some(limit)
+                })
+                .collect();
+            if ceiling_kib == 128 {
+                assert!(limits.is_empty());
+            } else {
+                assert_eq!(limits, [ceiling_kib * 1024]);
+            }
+        }
+    }
+
+    #[test]
+    fn m2_hello_advertises_owner_fencing_and_http_window_splitting() {
         let ControlMessage::Hello(hello) = m2_hello(&RuntimeConfig::default()) else {
             panic!("M2 hello must be HELLO");
         };
@@ -13022,6 +13212,12 @@ mod tests {
                 .features
                 .iter()
                 .any(|feature| feature == OWNER_FENCING_FEATURE)
+        );
+        assert!(
+            hello
+                .features
+                .iter()
+                .any(|feature| feature == tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE)
         );
     }
 

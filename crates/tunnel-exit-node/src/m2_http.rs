@@ -156,6 +156,9 @@ pub(super) struct DeviceHttpState {
     /// is retried (task row M6-C303).
     held_status: Option<Message>,
     parked_high_water: usize,
+    /// A local replay ceiling for HTTP replies. Filesystem streams use
+    /// the sequence limits directly.
+    response_limit: Option<usize>,
     receive_window: u64,
     /// This connector's writer freeze, observed by the bridge's clocks.
     freeze: PauseController,
@@ -270,6 +273,7 @@ impl DeviceHttpState {
             held_reset: None,
             held_status: None,
             parked_high_water: 0,
+            response_limit: None,
             receive_window,
             freeze,
             request_tracker: RecordTracker::new(),
@@ -505,6 +509,22 @@ impl M2Actor {
             .is_some_and(|stream| stream.http_exchange_settled(fin_deferred))
     }
 
+    /// Keep a local bound even when an older relay advertises large,
+    /// symmetric windows. This only limits the writer. The sequence layer
+    /// retains the exact OPEN credits through rotation and recovery.
+    fn response_limit(&self, send_window: u64) -> usize {
+        let max = self.config.limits.max_queue_bytes;
+        let bulk = max.saturating_sub(critical_reserved_bytes(max));
+        let headroom = (bulk / 2).min(M2_CARRIER_RESERVED_BYTES);
+        let mut budget = tunnel_http_bridge::stream::ResponseBudget::new((bulk - headroom) / 3);
+        for stream in self.streams.values().filter(|stream| !stream.terminal()) {
+            if let Some(limit) = stream.http.as_ref().and_then(|http| http.response_limit) {
+                budget.reserve(limit);
+            }
+        }
+        budget.grant(usize::try_from(send_window).unwrap_or(usize::MAX))
+    }
+
     /// Build the HTTP state for an admitted stream and start its exchange
     /// task.  The handler is only invoked after a validated request head,
     /// which can only arrive after the stream's authorization is confirmed.
@@ -513,12 +533,18 @@ impl M2Actor {
         stream_id: u64,
         service_id: &str,
         export: HttpExport,
+        send_window: u64,
         receive_window: u64,
         pool_scope: Option<&str>,
     ) -> DeviceHttpState {
         let (notifier, signal) = reset_signal_pair();
         let (request_tx, request_rx, request_handoff) = channel(HANDOFF_CAPACITY);
-        let (response_tx, response_rx, response_handoff) = channel(HANDOFF_CAPACITY);
+        // The actor sequences a whole handoff at a time. A larger handoff
+        // would wait for credit that only consuming this very write can
+        // release. The channel splits records without changing their bytes.
+        let response_limit = self.response_limit(send_window);
+        let response_capacity = response_limit.min(HANDOFF_CAPACITY);
+        let (response_tx, response_rx, response_handoff) = channel(response_capacity);
         let sink = self.http_requests.clone();
         let reader = DeviceReader {
             sink: sink.clone(),
@@ -581,7 +607,9 @@ impl M2Actor {
                 })
                 .await;
         });
-        DeviceHttpState::new(notifier, receive_window, freeze, Some(task))
+        let mut state = DeviceHttpState::new(notifier, receive_window, freeze, Some(task));
+        state.response_limit = Some(response_limit);
+        state
     }
 
     /// Build the state for an admitted filesystem stream and start its 9P
@@ -899,7 +927,13 @@ impl M2Actor {
             sent_bytes: direction.sent_bytes(),
             send_credit: direction.send_credit(),
             replay_bytes: direction.replay_bytes(),
-            max_replay_bytes: limits.max_replay_bytes,
+            max_replay_bytes: stream
+                .http
+                .as_ref()
+                .and_then(|http| http.response_limit)
+                .map_or(limits.max_replay_bytes, |limit| {
+                    limit.min(limits.max_replay_bytes)
+                }),
             replay_frames: direction.replay_len(),
             max_replay_frames: limits.max_replay_frames,
             retained_capacity: self
@@ -950,6 +984,18 @@ impl M2Actor {
         } else {
             data
         };
+        // Parking also retains bytes. Temporary credit or carrier pressure
+        // can wait, but a write without room even to park must release this
+        // exchange instead of taking capacity from the next request.
+        if self.ensure_bulk_retained_capacity(data.len()).is_err()
+            && self
+                .streams
+                .get(&stream_id)
+                .is_some_and(|stream| stream.operation == HTTP_FORWARD_OPERATION)
+        {
+            let _ = reply.send(false);
+            return self.http_overload(stream_id).await;
+        }
         match self
             .streams
             .get_mut(&stream_id)
@@ -1283,6 +1329,36 @@ impl M2Actor {
                 Err(error)
             }
         }
+    }
+
+    /// The handler may already have run. Cancel the exchange, keep
+    /// sequencing later frames and never grant fresh credit for discarded
+    /// DATA. Delivery and authorization end only for this stream.
+    pub(super) async fn http_overload(&mut self, stream_id: u64) -> Result<(), ClientError> {
+        if let Some(stream) = self.streams.get_mut(&stream_id)
+            && !stream
+                .sequence
+                .direction(Direction::RelayToConnector)
+                .discarding_data()
+        {
+            // The exit totals retained bytes directly from the sequence
+            // state, so there is no separate counter to release here.
+            let _ = stream
+                .sequence
+                .abandon_receive_data(Direction::RelayToConnector);
+        }
+        let detail = tunnel_http_bridge::ResetDetail {
+            code: tunnel_http_bridge::HttpErrorCode::StreamInterrupted,
+            execution: tunnel_http_bridge::Execution::Unknown,
+        };
+        self.http_reset(
+            stream_id,
+            tunnel_http_bridge::reset_reason_for(detail),
+            tunnel_http_bridge::result_outcome(detail),
+            detail.code.as_str(),
+            detail.execution.as_str(),
+        )
+        .await
     }
 
     async fn http_reset(
@@ -2604,7 +2680,8 @@ mod tests {
     /// Task row M6-C277: a parked write is already charged to the session
     /// budget, so its retry must not charge it a second time.  With a bulk
     /// budget of 3,600 bytes a parked 2,000-byte write counted twice never
-    /// fits, although the same write arriving fresh would.
+    /// fits. It can enter the pending queue immediately. Sequencing must
+    /// wait for enough space for replay and the encoded frame together.
     #[tokio::test]
     async fn m6_c277_a_parked_write_is_not_charged_twice_at_its_retry() {
         let (mut actor, _key, mut receiver, _control) =
@@ -2633,11 +2710,24 @@ mod tests {
             .sequence
             .apply_window_update(Direction::ConnectorToRelay, 65_536)
             .expect("credit");
+        assert!(actor.http_write_fits(1, data.len(), true));
+        assert!(!actor.http_write_fits(1, data.len(), false));
         actor.retry_http_parked(1).await.expect("the retry runs");
         assert!(
             matches!(write_rx.try_recv(), Ok(true)),
             "the parked write fits the budget it is already charged to"
         );
+        assert_eq!(actor.aggregate_retained_bytes(), 2_000);
+        assert_eq!(actor.pending_output_bytes, 2_000);
+        assert!(receiver.try_recv().is_err());
+        actor.config.limits.max_queue_bytes = 5_417; // 4,063 data bytes
+        actor.flush_pending_outputs().await.unwrap();
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(actor.pending_output_bytes, 2_000);
+        actor.config.limits.max_queue_bytes += 1;
+        actor.flush_pending_outputs().await.unwrap();
+        assert_eq!(actor.pending_output_bytes, 0);
+        assert_eq!(actor.aggregate_retained_bytes(), 4_064);
         let Ok(CarrierCommand::Frame(frame)) = receiver.try_recv() else {
             panic!("the write is on the carrier");
         };
@@ -2646,6 +2736,175 @@ mod tests {
             (frame.kind, frame.sequence, frame.payload),
             (FrameKind::Data, 1, data)
         );
+    }
+
+    #[tokio::test]
+    async fn valid_request_pressure_resets_only_its_exchange_and_keeps_duplicate_checks() {
+        let (mut actor, key, mut carrier, mut control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.config.limits.max_queue_bytes = 1024; // 768 bulk bytes
+        actor.streams.insert(1, http_stream(Some(state().0)));
+        let mut sibling = http_stream(Some(state().0));
+        sibling.sequence = StreamState::new(2, 1024).unwrap();
+        actor.streams.insert(2, sibling);
+        let data = |seq, byte, len| Frame::data(1, 1, 1, seq, 0, vec![byte; len]);
+        let direction = Direction::RelayToConnector;
+        actor
+            .handle_frame(key.clone(), data(1, 1, 600))
+            .await
+            .unwrap();
+        // The duplicate would exceed the bulk limit if charged again.
+        actor
+            .handle_frame(key.clone(), data(1, 1, 600))
+            .await
+            .unwrap();
+        assert_eq!(actor.aggregate_retained_bytes(), 600);
+        assert!(actor.streams[&1].auth.confirmed());
+        assert!(reset_frames(&mut carrier).is_empty());
+        // A genuine gap above the limit discards the unread prefix and
+        // the new DATA, retaining the identity and original byte length.
+        actor
+            .handle_frame(key.clone(), data(3, 3, 200))
+            .await
+            .unwrap();
+        let receive = actor.streams[&1].sequence.direction(direction);
+        assert!(receive.discarding_data());
+        assert_eq!(receive.reorder_bytes(), 0);
+        assert_eq!(receive.received_bytes(), 800);
+        assert!(actor.streams[&1].auth.invalidated());
+        assert_eq!(actor.streams[&1].http.as_ref().unwrap().retained_bytes(), 0);
+        assert_eq!(
+            reset_frames(&mut carrier),
+            vec![(1, reset_reason::ADAPTER_FAILURE.to_be_bytes().to_vec())]
+        );
+        let messages = drain_spill(&mut actor, &mut control);
+        let [ControlMessage::ResultStatus(status)] = messages.as_slice() else {
+            panic!("expected one bounded status");
+        };
+        assert_eq!(status.stream_id, 1);
+        assert_eq!(status.outcome, "outcome_unknown");
+        let detail = status.detail.as_ref().unwrap();
+        assert_eq!(detail.code, "HTTP_STREAM_INTERRUPTED");
+        assert_eq!(detail.execution, "unknown");
+        actor
+            .handle_frame(key.clone(), data(3, 3, 200))
+            .await
+            .unwrap();
+        assert!(matches!(
+            actor.handle_frame(key.clone(), data(3, 4, 200)).await,
+            Err(ClientError::Protocol(_))
+        ));
+        actor
+            .handle_frame(key.clone(), data(2, 2, 96))
+            .await
+            .unwrap();
+        actor
+            .handle_frame(key.clone(), Frame::fin(1, 1, 1, 4, 1))
+            .await
+            .unwrap();
+        let receive = actor.streams[&1].sequence.direction(direction);
+        assert_eq!(receive.received_bytes(), 896);
+        assert_eq!(receive.receive_credit(), 1024);
+        assert_eq!(receive.recv_contiguous(), 4);
+        assert_eq!(receive.delivered_contiguous(), 4);
+        assert!(reset_frames(&mut carrier).is_empty());
+        assert!(drain_spill(&mut actor, &mut control).is_empty());
+        actor
+            .handle_frame(key, Frame::data(1, 1, 2, 1, 0, vec![7; 128]))
+            .await
+            .unwrap();
+        let sibling = &actor.streams[&2];
+        assert!(sibling.auth.confirmed());
+        assert_eq!(sibling.http.as_ref().unwrap().retained_bytes(), 128);
+    }
+
+    #[tokio::test]
+    async fn pressure_cannot_hide_invalid_credit_or_a_conflicting_duplicate() {
+        let (mut actor, key, mut carrier, mut control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.config.limits.max_queue_bytes = 1024;
+        actor.streams.insert(1, http_stream(Some(state().0)));
+        actor
+            .handle_frame(key.clone(), Frame::data(1, 1, 1, 1, 0, vec![1; 600]))
+            .await
+            .unwrap();
+        for (seq, len) in [(1, 600), (2, 425)] {
+            assert!(matches!(
+                actor
+                    .handle_frame(key.clone(), Frame::data(1, 1, 1, seq, 0, vec![2; len]))
+                    .await,
+                Err(ClientError::Protocol(_))
+            ));
+        }
+        assert!(actor.streams[&1].auth.confirmed());
+        assert!(drain_spill(&mut actor, &mut control).is_empty());
+        assert!(reset_frames(&mut carrier).is_empty());
+        assert_eq!(actor.aggregate_retained_bytes(), 600);
+        // The reply cannot fit even as a parked write. Preserve the
+        // control reserve for its single RESET and release the request.
+        let (tx, rx) = oneshot::channel();
+        actor.http_write(1, vec![5; 180], tx).await.unwrap();
+        assert!(!rx.await.unwrap());
+        assert_eq!(reset_frames(&mut carrier).len(), 1);
+        assert_eq!(drain_spill(&mut actor, &mut control).len(), 1);
+        assert!(actor.aggregate_retained_bytes() < 768);
+        assert!(actor.streams[&1].auth.invalidated());
+    }
+
+    #[tokio::test]
+    async fn response_limit_protects_the_exit_even_with_legacy_open_credit() {
+        for max in [256 * 1024, 8 * 1024 * 1024] {
+            let (mut actor, ..) =
+                super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+            actor.config.limits.max_queue_bytes = max;
+            let mut sum = 0;
+            for id in 1..=64 {
+                let limit = actor.response_limit(131_072);
+                assert!((1..=131_072).contains(&limit));
+                if max == 8 * 1024 * 1024 && id <= 12 {
+                    assert_eq!(limit, 131_072);
+                }
+                let mut http = state().0;
+                http.response_limit = Some(limit);
+                actor.streams.insert(id, http_stream(Some(http)));
+                sum += limit;
+            }
+            let bulk = max - critical_reserved_bytes(max);
+            assert!(sum * 3 + (bulk / 2).min(M2_CARRIER_RESERVED_BYTES) <= bulk);
+            assert!(actor.response_limit(20) <= 20);
+            actor.streams.clear();
+            assert_eq!(actor.response_limit(8_192), 8_192);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_local_response_limit_waits_for_ack_without_changing_wire_credit() {
+        let (mut actor, _key, mut receiver, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut http = state().0;
+        http.response_limit = Some(256);
+        actor.streams.insert(1, http_stream(Some(http)));
+        let (tx, rx) = oneshot::channel();
+        actor.http_write(1, vec![1; 256], tx).await.unwrap();
+        assert!(rx.await.unwrap());
+        assert!(matches!(receiver.try_recv(), Ok(CarrierCommand::Frame(_))));
+        let (tx, mut rx) = oneshot::channel();
+        actor.http_write(1, vec![2; 256], tx).await.unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let direction = Direction::ConnectorToRelay;
+        let sequence = &mut actor.streams.get_mut(&1).unwrap().sequence;
+        assert_eq!(sequence.direction(direction).send_credit(), 1_024);
+        assert_eq!(sequence.direction(direction).last_emitted(), 1);
+        sequence.apply_ack(direction, 1).unwrap();
+        actor.retry_http_parked(1).await.unwrap();
+        assert!(rx.try_recv().unwrap());
+        let sent = actor.streams[&1].sequence.direction(direction);
+        assert_eq!(sent.last_emitted(), 2);
+        assert_eq!(sent.replay_bytes(), 256);
+        assert_eq!(sent.send_credit(), 1_024);
     }
 
     #[test]

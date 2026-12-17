@@ -2926,7 +2926,8 @@ async fn wait_data_frame(
                 DataOutbound::Binary(bytes) => {
                     let (bytes, mut charge) = bytes.into_parts();
                     charge.release();
-                    let frame = wire::decode_frame(&bytes).expect("carrier frame decodes");
+                    let frame =
+                        tunnel_protocol::Frame::decode(&bytes).expect("carrier frame decodes");
                     if frame.stream_id == stream_id && frame.kind == kind {
                         break;
                     }

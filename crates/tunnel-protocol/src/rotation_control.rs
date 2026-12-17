@@ -230,8 +230,7 @@ impl FenceSnapshot {
     pub fn digest(&self) -> Result<String, ControlError> {
         self.validate()?;
         let bytes = serde_json::to_vec(self).map_err(ControlError::Json)?;
-        let digest = Sha256::digest(bytes);
-        Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+        Ok(sha256_hex(&bytes))
     }
 
     pub(crate) fn validate(&self) -> Result<(), ControlError> {
@@ -908,10 +907,7 @@ pub fn combined_closure_digest(
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::encode_hex_32(Sha256::digest(bytes).as_ref())
 }
 
 /// ROTATE_REQUEST asks the owner to enter the same serialized rotation

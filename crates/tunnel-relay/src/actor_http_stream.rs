@@ -135,6 +135,8 @@ pub(crate) struct HttpFreezeCapture {
 /// Per-stream HTTP state on the owner.
 pub(crate) struct HttpStreamState {
     chunks: VecDeque<Vec<u8>>,
+    /// Fixed by OPEN. Credit advances by the bytes the reader consumes.
+    receive_window: usize,
     buffered: usize,
     buffered_high_water: usize,
     parked_high_water: usize,
@@ -230,6 +232,136 @@ pub(crate) const STREAM_ROTATION_OBSERVATIONS: usize = 4;
 /// its single in-flight chunk and cannot drain any more bridge credit.
 pub(super) const MAX_WRITE_CHARGE: usize =
     tunnel_protocol::MAX_PAYLOAD_LEN + tunnel_protocol::MAX_FRAME_LEN;
+
+pub(super) enum LegacyBlock {
+    Wait(Vec<CancellationToken>),
+    Full,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum HttpWindows {
+    /// Older exits need enough send credit for one whole HTTP record.
+    Legacy { request: usize, response: usize },
+    Split {
+        request: usize,
+        response_pool: tunnel_http_bridge::stream::ResponseBudget,
+    },
+}
+
+impl HttpWindows {
+    pub(super) fn legacy(request: usize) -> Self {
+        Self::Legacy {
+            request,
+            response: request.max(tunnel_http_forward::MAX_RECORD_LEN),
+        }
+    }
+
+    fn request_limit(budget: &QueueBudget) -> usize {
+        (budget.data_limit() / 16).min(wire::M2_INITIAL_WINDOW_BYTES)
+    }
+
+    fn needs_whole_record_headroom(request: usize) -> bool {
+        request < tunnel_http_forward::MAX_RECORD_LEN
+    }
+
+    /// HTTP/2 settings are advertised before the caller selects an exit.
+    /// Reserve connection credit for siblings only on relays small enough
+    /// that a whole response record exceeds the request window.
+    pub(super) fn caller_window(max_queue_bytes: usize) -> tunnel_transport::Http2RequestWindow {
+        let budget = QueueBudget::new(max_queue_bytes);
+        if Self::needs_whole_record_headroom(Self::request_limit(&budget)) {
+            tunnel_transport::Http2RequestWindow::Shared
+        } else {
+            tunnel_transport::Http2RequestWindow::Full
+        }
+    }
+
+    pub(super) fn negotiate(budget: &QueueBudget, features: &[String]) -> Self {
+        let request = Self::request_limit(budget);
+        if !features
+            .iter()
+            .any(|f| f == tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE)
+        {
+            return Self::legacy(request);
+        }
+        let request = tunnel_protocol::HTTP_WINDOW_CAPS
+            .iter()
+            .find(|(feature, _)| features.iter().any(|f| f == feature))
+            .map_or(request, |(_, limit)| request.min(*limit));
+        // Keep at least a quarter of the data lane for request writes
+        // and their replay, even when every reader stops at once.
+        Self::Split {
+            request,
+            response_pool: tunnel_http_bridge::stream::ResponseBudget::new(
+                budget.data_limit() / 4 * 3,
+            ),
+        }
+    }
+
+    pub(super) fn reserve(&mut self, http: &HttpStreamState) {
+        match self {
+            // A single transfer can use the full window. Once a reader
+            // is active, only promise one whole record to each newcomer.
+            Self::Legacy { response, .. } => *response = tunnel_http_forward::MAX_RECORD_LEN,
+            Self::Split { response_pool, .. } => response_pool.reserve(http.receive_window),
+        }
+    }
+
+    /// Legacy exits cannot split a response record. Reserve active grants
+    /// even before any response arrives. Unacknowledged replay still counts
+    /// when its reader has already closed.
+    pub(super) fn legacy_block(self, session: &DeviceSession) -> Option<LegacyBlock> {
+        let Self::Legacy { response, .. } = self else {
+            return None;
+        };
+        let budget = &session.queue_budget;
+        let pool = (budget.data_limit() / 4 * 3)
+            .min(tunnel_http_bridge::stream::ResponseBudget::MAX_POOL_BYTES);
+        let mut remaining = pool.saturating_sub(budget.used());
+        let readers = session.streams.values().filter_map(|stream| {
+            let http = stream.http.as_ref()?;
+            (!stream.closed.is_cancelled()).then_some((http, &stream.closed))
+        });
+        for (http, _) in readers.clone() {
+            // Buffered response bytes already appear in the queue charge.
+            remaining = remaining.saturating_sub(http.receive_window.saturating_sub(http.buffered));
+        }
+        if remaining >= response {
+            return None;
+        }
+        // Only collect tokens on a blocked legacy admission. Picking one
+        // arbitrary stream can strand uploads behind a long-lived reader.
+        let live: Vec<_> = readers.map(|(_, closed)| closed.clone()).collect();
+        Some(if live.is_empty() {
+            LegacyBlock::Full
+        } else {
+            LegacyBlock::Wait(live)
+        })
+    }
+
+    /// Return (request, response) only for the new OPEN. Active streams
+    /// keep the same grant for their lifetime, including across rotation.
+    pub(super) fn for_open(self) -> (usize, usize) {
+        match self {
+            Self::Legacy { request, response } => (request, response),
+            Self::Split {
+                request,
+                response_pool,
+            } => (request, response_pool.grant(request)),
+        }
+    }
+}
+
+/// The largest HTTP chunk that fits an empty data lane. At the minimum
+/// configured capacity the header would put a full-sized record 64 bytes
+/// over budget. Split the byte stream before the actor can see such a write.
+pub(super) fn request_handoff_capacity(budget: &QueueBudget) -> usize {
+    let payload = budget
+        .data_limit()
+        .saturating_sub(tunnel_protocol::HEADER_LEN)
+        / 2;
+    payload.min(tunnel_http_bridge::HANDOFF_CAPACITY)
+}
 
 pub(super) fn temporarily_full(budget: &QueueBudget, len: usize, charged: usize) -> bool {
     debug_assert!(len <= tunnel_protocol::MAX_PAYLOAD_LEN);
@@ -364,12 +496,41 @@ pub(crate) struct HttpStreamWatchers {
 /// The registration an HTTP ingress task receives.
 pub(crate) struct HttpStreamRegistration {
     pub(crate) base: ConsumerStreamRegistration,
+    pub(crate) request_handoff_capacity: usize,
     pub(crate) peer_reset: watch::Receiver<Option<HttpPeerReset>>,
     /// Why the owner actor tore this stream down, when it is a cause an
     /// ingress may accurately report.
     pub(crate) terminal: watch::Receiver<Option<StreamTeardownCause>>,
     pub(crate) result_status: watch::Receiver<Option<ResultDetail>>,
     pub(crate) freeze: PauseSignal,
+}
+
+/// Only a pre-dispatch decision can return a wait. The caller still
+/// owns the bounded ingress slot and the untouched request body.
+pub(super) enum HttpAdmission {
+    Admitted(HttpStreamRegistration),
+    Wait(Box<LegacyWait>),
+}
+
+pub(super) struct LegacyWait {
+    pub(super) closed: Vec<CancellationToken>,
+    pub(super) session: SessionKey,
+    pub(super) consumer: AuthenticatedConsumer,
+    pub(super) grant: GrantSnapshot,
+    pub(super) request_id: Option<String>,
+}
+
+impl LegacyWait {
+    pub(super) async fn reader_closed(&self) {
+        use futures_util::StreamExt as _;
+
+        let mut waiting = self
+            .closed
+            .iter()
+            .map(CancellationToken::cancelled)
+            .collect::<futures_util::stream::FuturesUnordered<_>>();
+        waiting.next().await;
+    }
 }
 
 /// What `reset_http_stream` did.
@@ -530,7 +691,7 @@ pub(super) fn enqueue_http_chunk(
 }
 
 impl HttpStreamState {
-    pub(crate) fn new(frozen: bool) -> (Self, HttpStreamWatchers) {
+    pub(crate) fn new(frozen: bool, receive_window: usize) -> (Self, HttpStreamWatchers) {
         let (reset_tx, reset_rx) = watch::channel(None);
         let (terminal_tx, terminal_rx) = watch::channel(None);
         let (status_tx, status_rx) = watch::channel(None);
@@ -539,6 +700,7 @@ impl HttpStreamState {
         (
             Self {
                 chunks: VecDeque::new(),
+                receive_window,
                 buffered: 0,
                 buffered_high_water: 0,
                 parked_high_water: 0,
@@ -673,14 +835,14 @@ impl HttpStreamState {
     /// Accept one ordered connector DATA payload.  Returns `false` when it
     /// would exceed the advertised window, which the sequence state already
     /// forbids, so a violation is a protocol error.
-    pub(crate) fn accept_data(&mut self, payload: Vec<u8>, window: usize) -> bool {
+    pub(crate) fn accept_data(&mut self, payload: Vec<u8>) -> bool {
         if payload.is_empty() {
             return true;
         }
         let Some(buffered) = self.buffered.checked_add(payload.len()) else {
             return false;
         };
-        if buffered > window {
+        if buffered > self.receive_window {
             return false;
         }
         self.response_tracker.observe(&payload);
@@ -1523,7 +1685,7 @@ impl RelayActor {
             operation_id: stream.operation_id.clone(),
             request_id: stream.request_id.clone(),
             receive_buffer_high_water: http.buffered_high_water,
-            receive_window: wire::M2_INITIAL_WINDOW_BYTES,
+            receive_window: http.receive_window,
             parked_bytes_high_water: http.parked_high_water,
             replay_bytes_high_water: http.replay_high_water,
             sent_bytes: sent.sent_bytes,
@@ -1604,7 +1766,155 @@ mod tests {
     const WINDOW: usize = 131_072;
 
     fn state() -> (HttpStreamState, HttpStreamWatchers) {
-        HttpStreamState::new(false)
+        HttpStreamState::new(false, WINDOW)
+    }
+
+    #[test]
+    fn caller_window_is_shared_only_when_requests_are_smaller_than_a_legacy_record() {
+        use tunnel_transport::Http2RequestWindow::{Full, Shared};
+        let boundary = super::RESERVED_CONTROL_BYTES + 16 * tunnel_http_forward::MAX_RECORD_LEN;
+        assert_eq!(boundary, 1152 * 1024);
+        for (limit, expected) in [
+            (256 * 1024, Shared),
+            (boundary - 1, Shared),
+            (boundary, Full),
+            (4 * 1024 * 1024, Full),
+            (64 * 1024 * 1024, Full),
+        ] {
+            assert_eq!(HttpWindows::caller_window(limit), expected);
+        }
+    }
+
+    #[test]
+    fn split_http_windows_only_tighten_for_known_exit_caps() {
+        let split = tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned();
+        let mut features = vec![split, "http-window-max-8k-v10".to_owned()];
+        let normal = QueueBudget::new(4 * 1024 * 1024);
+        let small = QueueBudget::new(256 * 1024);
+        assert_eq!(
+            HttpWindows::negotiate(&normal, &features).for_open(),
+            (WINDOW, WINDOW)
+        );
+        for (name, cap) in tunnel_protocol::HTTP_WINDOW_CAPS.into_iter().rev() {
+            features.push(name.to_owned());
+            assert_eq!(
+                HttpWindows::negotiate(&normal, &features).for_open(),
+                (cap, cap)
+            );
+            assert_eq!(
+                HttpWindows::negotiate(&small, &features).for_open(),
+                (8192, 8192)
+            );
+        }
+        assert_eq!(
+            HttpWindows::negotiate(&normal, &features[1..]).for_open(),
+            (WINDOW, WINDOW)
+        );
+    }
+
+    #[test]
+    fn small_http_windows_require_exit_support_and_keep_bidirectional_headroom() {
+        let capable = [tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned()];
+        let legacy = ["http-window-split-v10".to_owned()];
+        for (ceiling, expected, fallback) in [
+            (256, 8, 64),
+            (640, 32, 64),
+            (1152, 64, 64),
+            (2176, 128, 128),
+            (4096, 128, 128),
+        ] {
+            let budget = QueueBudget::new(ceiling * 1024);
+            let mut policy = HttpWindows::negotiate(&budget, &capable);
+            for _ in 0..3 {
+                policy.reserve(&HttpStreamState::new(false, expected * 1024).0);
+            }
+            let (window, response) = policy.for_open();
+            assert_eq!(window, response);
+            assert_eq!(window, expected * 1024);
+            assert_eq!(
+                HttpWindows::negotiate(&budget, &legacy).for_open(),
+                (expected * 1024, fallback * 1024)
+            );
+            assert_eq!(
+                HttpWindows::negotiate(&budget, &[]).for_open(),
+                (expected * 1024, fallback * 1024)
+            );
+            for _ in 0..4 {
+                assert!(budget.reserve_data(window)); // unread response
+                assert!(budget.reserve_data(window)); // outstanding replay
+                assert!(budget.reserve_data(window + tunnel_protocol::HEADER_LEN));
+                assert!(budget.reserve_control(tunnel_protocol::HEADER_LEN));
+            }
+            assert!(budget.reserve_control(budget.control_reserved()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_whole_http_record_fits_across_handoffs_at_the_minimum_session_budget() {
+        let maximum = tunnel_http_bridge::HANDOFF_CAPACITY;
+        for extra in [0, 1, 63, 64, 65, 4096] {
+            let budget = QueueBudget::new(256 * 1024 + extra);
+            let capacity = request_handoff_capacity(&budget);
+            assert_eq!(capacity, (maximum - 32 + extra / 2).min(maximum));
+            let (tx, mut rx, _) = tunnel_http_bridge::channel(capacity);
+            let sent = tokio::spawn(async move {
+                tx.send_data(vec![7; maximum].into()).await.unwrap();
+                tx.finish().unwrap();
+            });
+            let mut received = 0;
+            while let Some(tunnel_http_bridge::Frame::Data(chunk)) = rx.recv().await {
+                let charge = chunk.len() * 2 + tunnel_protocol::HEADER_LEN;
+                assert!(budget.reserve_data(charge));
+                assert!(budget.reserve_control(budget.control_reserved()));
+                budget.release(charge + budget.control_reserved());
+                received += chunk.len();
+            }
+            sent.await.unwrap();
+            assert_eq!(received, maximum);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn split_http_windows_limit_concurrent_responses_without_throttling_requests() {
+        let features = [tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned()];
+        for extra in [0, 1, 63, 4_095] {
+            for kib in [256, 512, 640, 1152, 2176, 3072, 4096, 8192, 65_532] {
+                let budget = QueueBudget::new(kib * 1024 + extra);
+                let mut policy = HttpWindows::negotiate(&budget, &features);
+                let mut sum = 0;
+                let mut previous = WINDOW;
+                let (request, _) = policy.for_open();
+                for active in 0..64 {
+                    let (send, receive) = policy.for_open();
+                    assert_eq!(send, request);
+                    assert!(receive > 0 && receive <= send && receive <= previous);
+                    if kib >= 4096 {
+                        assert_eq!(send, WINDOW);
+                        if active < 12 {
+                            assert_eq!(receive, WINDOW);
+                        }
+                        assert!(receive >= 16 * 1024);
+                    }
+                    policy.reserve(&HttpStreamState::new(false, receive).0);
+                    previous = receive;
+                    sum += receive;
+                }
+                assert!(sum * 4 <= 3 * budget.data_limit());
+                assert!(sum <= 2_560 * 1024);
+            }
+        }
+    }
+
+    #[test]
+    fn reads_cannot_grow_a_smaller_response_window() {
+        let (mut http, _watchers) = HttpStreamState::new(false, 8_192);
+        for _ in 0..3 {
+            assert!(http.accept_data(vec![1; 8_192]));
+            assert!(!http.accept_data(vec![2]));
+            assert!(matches!(http.next_read(false), ReadStep::Chunk(data) if data.len() == 8_192));
+        }
+        assert_eq!(http.buffered_high_water, 8_192);
     }
 
     /// M3-22: one rotation records one observation per HTTP stream the
@@ -1662,11 +1972,11 @@ mod tests {
     #[test]
     fn received_data_is_bounded_by_the_window_and_owes_credit_only_when_read() {
         let (mut http, _) = state();
-        assert!(http.accept_data(vec![1; 100_000], WINDOW));
-        assert!(http.accept_data(vec![2; 31_072], WINDOW));
+        assert!(http.accept_data(vec![1; 100_000]));
+        assert!(http.accept_data(vec![2; 31_072]));
         // One byte above the advertised window is a protocol violation and
         // is not buffered.
-        assert!(!http.accept_data(vec![3; 1], WINDOW));
+        assert!(!http.accept_data(vec![3; 1]));
         assert_eq!(http.buffered(), WINDOW);
         assert_eq!(http.credit_owed(), 0, "receipt never releases credit");
         let ReadStep::Chunk(chunk) = http.next_read(false) else {
@@ -1690,7 +2000,7 @@ mod tests {
         let (mut http, _) = state();
         let (reader, mut parked) = oneshot::channel();
         http.park_reader(reader);
-        assert!(http.accept_data(b"abc".to_vec(), WINDOW));
+        assert!(http.accept_data(b"abc".to_vec()));
         assert_eq!(parked.try_recv(), Ok(HttpRead::Data(Vec::new())), "woken");
         http.accept_fin();
         assert!(!http.completed(), "the owner has not finished its side");
@@ -1707,7 +2017,7 @@ mod tests {
     #[test]
     fn reset_after_fin_is_published_with_its_order_and_discards_unread_bytes() {
         let (mut http, watchers) = state();
-        assert!(http.accept_data(vec![9; 500], WINDOW));
+        assert!(http.accept_data(vec![9; 500]));
         http.accept_fin();
         assert_eq!(http.accept_reset(reset_reason::CANCELLED), 500);
         assert_eq!(
@@ -1744,7 +2054,7 @@ mod tests {
             Ok(HttpRead::Reset(reset_reason::ADAPTER_FAILURE))
         );
         let (mut http, _) = state();
-        assert!(http.accept_data(vec![1; 10], WINDOW));
+        assert!(http.accept_data(vec![1; 10]));
         let (reader, mut reader_rx) = oneshot::channel();
         http.park_reader(reader);
         // Terminal discard: release returns the charge of unread bytes.
@@ -1780,7 +2090,7 @@ mod tests {
 
     #[test]
     fn freeze_publication_and_capture_record_the_exact_position() {
-        let (mut http, watchers) = HttpStreamState::new(false);
+        let (mut http, watchers) = HttpStreamState::new(false, WINDOW);
         let mut request = Vec::new();
         let head = tunnel_http_forward::RecordHeader::new(RecordKind::RequestHead, 2)
             .expect("head")
@@ -1790,7 +2100,7 @@ mod tests {
         encode_body(&[5; 40], &mut request);
         // Sequenced: HEAD plus the BODY header and 10 payload bytes.
         http.observe_sequenced(&request[..10 + 8 + 10]);
-        assert!(http.accept_data(END_RECORD[..3].to_vec(), WINDOW));
+        assert!(http.accept_data(END_RECORD[..3].to_vec()));
         http.publish_freeze(true);
         assert!(watchers.freeze.is_paused());
         http.capture_freeze(30, Some(Terminal::Reset(reset_reason::CANCELLED)), 7);

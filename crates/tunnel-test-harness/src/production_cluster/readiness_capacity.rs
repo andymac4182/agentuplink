@@ -1492,9 +1492,7 @@ async fn assert_capacity_probe(
                 "peer-capacity refresh returned a generic timeout instead of typed capacity".into(),
             ))
         }
-        Err(_) => Err(HarnessError::Process(
-            "peer-capacity refresh returned an unexpected bounded transport result".into(),
-        )),
+        Err(error) => Err(peer_admission_harness_error("route refresh", error)),
         Ok(()) => {
             let after_pool = match timeout(
                 CAPACITY_DIAGNOSTIC_TIMEOUT,
@@ -1683,6 +1681,13 @@ fn peer_admission_harness_error(stage: &str, error: PeerRuntimeError) -> Harness
         }
         PeerRuntimeError::Transport(PeerTransportError::Capacity) => "transport_capacity",
         PeerRuntimeError::Transport(PeerTransportError::Timeout) => "transport_timeout",
+        PeerRuntimeError::Transport(PeerTransportError::PinsUnavailable) => "pins_unavailable",
+        PeerRuntimeError::Transport(PeerTransportError::Authentication(_)) => "peer_authentication",
+        PeerRuntimeError::Transport(PeerTransportError::H3(_)) => "http3",
+        PeerRuntimeError::Transport(PeerTransportError::Quic(_)) => "quic",
+        PeerRuntimeError::Transport(PeerTransportError::GoAway) => "goaway",
+        PeerRuntimeError::Transport(PeerTransportError::LocalIdentityRetired) => "identity_retired",
+        PeerRuntimeError::Transport(PeerTransportError::Cancelled) => "cancelled",
         PeerRuntimeError::Transport(_) => "transport",
         PeerRuntimeError::Routing(_) => "routing",
         PeerRuntimeError::Membership(_) => "membership",
@@ -2310,8 +2315,34 @@ async fn cleanup_resources(
 
 #[cfg(test)]
 mod c17_validator_tests {
-    use super::{PeerCapacityEvidence, validate_peer_capacity_evidence};
+    use super::{
+        HarnessError, PeerCapacityEvidence, PeerRuntimeError, PeerTransportError,
+        peer_admission_harness_error, validate_peer_capacity_evidence,
+    };
     use crate::acceptance_test_support::assert_rejected;
+
+    #[test]
+    fn refresh_diagnostics_distinguish_trust_from_transport_and_omit_free_text() {
+        for (error, category) in [
+            (PeerTransportError::PinsUnavailable, "pins_unavailable"),
+            (
+                PeerTransportError::Authentication("example".into()),
+                "peer_authentication",
+            ),
+            (PeerTransportError::H3("example".into()), "http3"),
+            (PeerTransportError::Quic("example".into()), "quic"),
+            (PeerTransportError::GoAway, "goaway"),
+            (PeerTransportError::LocalIdentityRetired, "identity_retired"),
+            (PeerTransportError::Cancelled, "cancelled"),
+        ] {
+            let error =
+                peer_admission_harness_error("route refresh", PeerRuntimeError::Transport(error));
+            assert!(matches!(
+                error,
+                HarnessError::Http(message) if message == format!("peer-capacity route refresh failed: {category}")
+            ));
+        }
+    }
 
     fn valid_evidence() -> PeerCapacityEvidence {
         PeerCapacityEvidence {

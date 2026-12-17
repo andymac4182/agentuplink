@@ -297,6 +297,26 @@ impl HttpForwardExports {
 // ---------------------------------------------------------------------------
 // Owner actor carriers.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActorWriteMode {
+    /// M6-C190: preserve the filesystem session's own close code on refusal.
+    Filesystem,
+    Http,
+    LargeProxyUpload,
+}
+
+impl ActorWriteMode {
+    fn for_request(proxy: bool, declared: Option<u64>) -> Self {
+        // Small and open-ended requests keep their existing write boundaries.
+        // A size hint here never changes the bridge's body checks or limits.
+        if proxy && declared.is_some_and(|len| len > HANDOFF_CAPACITY as u64) {
+            Self::LargeProxyUpload
+        } else {
+            Self::Http
+        }
+    }
+}
+
 /// Writes DATA/FIN/RESET to the owner actor's logical stream.
 pub(crate) struct ActorWriter {
     handle: RelayHandle,
@@ -308,12 +328,12 @@ pub(crate) struct ActorWriter {
     /// decided by the device's own RESET reason (`AUTHORIZATION_EXPIRED` is
     /// 1008) or the grant timer, and a relay RESET would end its reader with
     /// no code first.
-    reset_on_refusal: bool,
+    mode: ActorWriteMode,
 }
 
 #[cfg(test)]
 impl ActorWriter {
-    pub(crate) fn for_http_test(
+    pub(crate) fn for_large_proxy_upload_test(
         handle: RelayHandle,
         key: SessionKey,
         stream_id: u64,
@@ -324,14 +344,24 @@ impl ActorWriter {
             key,
             stream_id,
             operation_id,
-            reset_on_refusal: true,
+            mode: ActorWriteMode::LargeProxyUpload,
         }
     }
 }
 
 impl CarrierWriter for ActorWriter {
     fn hold_handoff_credit(&self) -> bool {
-        self.reset_on_refusal
+        self.mode != ActorWriteMode::Filesystem
+    }
+
+    fn ready_data_limit(&self) -> usize {
+        // The handoff semaphore further limits the total to what the
+        // session can admit, including both payload and encoded frame.
+        if self.mode == ActorWriteMode::LargeProxyUpload {
+            HANDOFF_CAPACITY
+        } else {
+            0
+        }
     }
 
     async fn data(&mut self, data: Bytes) -> Result<(), CarrierClosed> {
@@ -341,7 +371,7 @@ impl CarrierWriter for ActorWriter {
         let key = self.key.clone();
         let stream_id = self.stream_id;
         let operation_id = self.operation_id.clone();
-        let reset_on_refusal = self.reset_on_refusal;
+        let reset_on_refusal = self.mode != ActorWriteMode::Filesystem;
         let body = tunnel_http_bridge::carrier::into_payload(data);
         let result = if reset_on_refusal {
             handle
@@ -579,7 +609,7 @@ pub(crate) fn actor_carriers(
     handle: &RelayHandle,
     registration: HttpStreamRegistration,
 ) -> (ActorWriter, ActorReader, JoinHandle<()>, PauseSignal) {
-    carriers(handle, registration, true)
+    carriers(handle, registration, ActorWriteMode::Http)
 }
 
 /// [`actor_carriers`] for a filesystem session: a refused write ends the
@@ -589,16 +619,17 @@ pub(crate) fn actor_carriers_without_refusal_reset(
     handle: &RelayHandle,
     registration: HttpStreamRegistration,
 ) -> (ActorWriter, ActorReader, JoinHandle<()>, PauseSignal) {
-    carriers(handle, registration, false)
+    carriers(handle, registration, ActorWriteMode::Filesystem)
 }
 
 fn carriers(
     handle: &RelayHandle,
     registration: HttpStreamRegistration,
-    reset_on_refusal: bool,
+    mode: ActorWriteMode,
 ) -> (ActorWriter, ActorReader, JoinHandle<()>, PauseSignal) {
     let HttpStreamRegistration {
         base,
+        request_handoff_capacity: _,
         peer_reset,
         // http-forward states its own terminal reasons through RESET and
         // RESULT_STATUS; it has no close code to derive from a teardown cause.
@@ -626,7 +657,7 @@ fn carriers(
             key: base.key.clone(),
             stream_id: base.stream_id,
             operation_id: base.operation_id.clone(),
-            reset_on_refusal,
+            mode,
         },
         ActorReader {
             handle: handle.clone(),
@@ -2555,14 +2586,23 @@ async fn http_forward_route_inner(
     // A head the bridge would refuse is refused here, before any owner
     // route, peer stream or tunnel stream exists: a malformed or forbidden
     // head must not amplify into peer→owner→device admission work.
-    if let Err(error) = tunnel_http_bridge::normalize::request_head(&parts, &export.profile.request)
-    {
-        state
-            .handle
-            .http_forward_diagnostics()
-            .record_ingress_rejection();
-        return ingress_head_rejection(error, &parts.headers, &export.profile.request.headers);
-    }
+    let write_mode =
+        match tunnel_http_bridge::normalize::request_head(&parts, &export.profile.request) {
+            Ok(normalized) => {
+                ActorWriteMode::for_request(is_http_proxy, normalized.head.body_length)
+            }
+            Err(error) => {
+                state
+                    .handle
+                    .http_forward_diagnostics()
+                    .record_ingress_rejection();
+                return ingress_head_rejection(
+                    error,
+                    &parts.headers,
+                    &export.profile.request.headers,
+                );
+            }
+        };
     let request = http::Request::from_parts(parts, body);
 
     // The exchange never outlives the consumer's verified token.
@@ -2600,11 +2640,11 @@ async fn http_forward_route_inner(
         None => None,
     };
 
-    let (to_device_tx, to_device_rx, request_handoff) = channel(HANDOFF_CAPACITY);
     let (from_device_tx, from_device_rx, response_handoff) = channel(HANDOFF_CAPACITY);
 
     match route {
         Some((peer, route @ OwnerRoute::Remote { .. })) => {
+            let (to_device_tx, to_device_rx, request_handoff) = channel(HANDOFF_CAPACITY);
             let request_id = Uuid::new_v4().to_string();
             let fault = PeerFaultObserver::new(
                 PeerFaultRole::Ingress,
@@ -2763,7 +2803,10 @@ async fn http_forward_route_inner(
                     .handle
                     .echo_cleanup_guard(key.clone(), stream_id, operation_id.clone(), None);
             let open_refusal = registration.base.open_refusal_handle();
-            let (writer, reader, signal_task, freeze) = actor_carriers(&state.handle, registration);
+            let (to_device_tx, to_device_rx, request_handoff) =
+                channel(registration.request_handoff_capacity);
+            let (writer, reader, signal_task, freeze) =
+                carriers(&state.handle, registration, write_mode);
             let outbound = tokio::spawn(pump_outbound(to_device_rx, writer));
             let inbound = tokio::spawn(pump_inbound(reader, from_device_tx));
             let (exchange, head) = begin_paused(
@@ -3006,6 +3049,10 @@ struct FinObserved<W> {
 }
 
 impl<W: CarrierWriter> CarrierWriter for FinObserved<W> {
+    fn hold_handoff_credit(&self) -> bool {
+        self.inner.hold_handoff_credit()
+    }
+
     fn data(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
         self.inner.data(data)
     }
@@ -3193,12 +3240,12 @@ pub(crate) async fn handle_peer_http_stream(
         PEER_HOP_WINDOW_BYTES,
         hop.live_pair(),
     );
+    let (up_tx, up_rx, up_stats) = channel(registration.request_handoff_capacity);
     let (actor_writer, actor_reader, signal_task, freeze) = actor_carriers(&handle, registration);
     // The ingress's progress clocks pause for exactly this owner's freeze.
     let pause_task = tokio::spawn(hop_writer.pauser().relay(freeze));
     let (up_finished_tx, up_finished) = watch::channel(false);
     let (down_finished_tx, down_finished) = watch::channel(false);
-    let (up_tx, up_rx, up_stats) = channel(HANDOFF_CAPACITY);
     let (down_tx, down_rx, down_stats) = channel(HANDOFF_CAPACITY);
     let verdict = Arc::new(OwnerVerdict::default());
     let (method_tx, method_rx) = watch::channel(None);
@@ -3314,6 +3361,25 @@ mod tests {
     use super::*;
     use tunnel_cluster::peer_frame::StreamBudget;
 
+    #[test]
+    fn only_declared_proxy_uploads_larger_than_the_handoff_join_ready_writes() {
+        let full = HANDOFF_CAPACITY as u64;
+        for length in [None, Some(0), Some(full - 1), Some(full)] {
+            assert_eq!(
+                ActorWriteMode::for_request(true, length),
+                ActorWriteMode::Http
+            );
+        }
+        assert_eq!(
+            ActorWriteMode::for_request(false, Some(full + 1)),
+            ActorWriteMode::Http
+        );
+        assert_eq!(
+            ActorWriteMode::for_request(true, Some(full + 1)),
+            ActorWriteMode::LargeProxyUpload
+        );
+    }
+
     /// M6-C210: a local `http-forward/1` stream whose OPEN the connector
     /// refused `GOAWAY` during a rotation freeze is answered the retryable
     /// `503 ROTATION_FREEZE`/`not_dispatched` with its retry hint, not the
@@ -3392,7 +3458,7 @@ mod tests {
             },
             stream_id: 7,
             operation_id: "m6c190-operation".to_owned(),
-            reset_on_refusal: true,
+            mode: ActorWriteMode::Http,
         };
         let (to_writer, from_bridge, _) = channel(HANDOFF_CAPACITY);
         let pump = tokio::spawn(pump_outbound(from_bridge, writer));
@@ -3446,7 +3512,7 @@ mod tests {
             },
             stream_id: 9,
             operation_id: "m6c190-fs-operation".to_owned(),
-            reset_on_refusal: false,
+            mode: ActorWriteMode::Filesystem,
         };
         let mut writer = registration_writer;
         assert!(

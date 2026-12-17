@@ -552,6 +552,11 @@ python3 -I -B deploy/aws/test-replica.py
 python3 -I -B deploy/aws/test-operator.py
 python3 -I -B deploy/aws/test-install-load-fixture.py
 python3 -I -B scripts/test_http_load.py
+python3 -I -B scripts/test_http_load_delay.py
+python3 -I -B scripts/test_http_load_receipts.py
+python3 -I -B scripts/test_http_load_profile.py
+python3 -I -B scripts/test_http_load_summary.py
+python3 -I -B scripts/test_http_load_sockets.py
 node --test scripts/test-http-load*.cjs
 python3 -I -B deploy/aws/test-gateway-runtime.py
 python3 -I -B deploy/aws/test-live-status.py

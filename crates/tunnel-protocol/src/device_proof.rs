@@ -123,7 +123,7 @@ impl DeviceProofChallenge {
     pub fn new(message_id: impl Into<String>, nonce: &[u8; DEVICE_PROOF_NONCE_BYTES]) -> Self {
         Self {
             message_id: message_id.into(),
-            nonce: encode_hex(nonce),
+            nonce: crate::encode_hex_32(nonce),
         }
     }
 
@@ -420,16 +420,6 @@ const fn hex_value(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         _ => None,
     }
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    output
 }
 
 fn validate_id(field: &'static str, value: &str) -> Result<(), DeviceProofError> {
