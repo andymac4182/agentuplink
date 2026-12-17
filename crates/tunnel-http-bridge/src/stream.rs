@@ -79,7 +79,7 @@ impl QueueStats {
     }
 }
 
-struct Envelope {
+pub(crate) struct Envelope {
     frame: Option<Frame>,
     len: usize,
     stats: Arc<QueueStats>,
@@ -355,14 +355,20 @@ impl FrameReceiver {
     /// The next ordered frame.  `None` means the sender is gone without FIN
     /// or RESET (a carrier failure), or a RESET was already returned.
     pub async fn recv(&mut self) -> Option<Frame> {
+        self.recv_credited().await.map(|(frame, _)| frame)
+    }
+
+    /// A pump that can wait before carrier admission keeps this envelope
+    /// alive until admission or cancellation. Its permits and queue stats
+    /// then include the chunk even while the pump owns the allocation.
+    pub(crate) async fn recv_credited(&mut self) -> Option<(Frame, Envelope)> {
         match self.phase {
             Receiving::Reset => None,
             Receiving::Open => {
                 let mut envelope = self.rx.recv().await?;
                 let frame = envelope.frame.take()?;
-                drop(envelope);
                 self.phase = self.phase.after(&frame);
-                Some(frame)
+                Some((frame, envelope))
             }
         }
     }

@@ -6,6 +6,7 @@ const {setTimeout: delay} = require('node:timers/promises');
 
 const SHARED = new Set(['0:256', '65536:65536', '1048576:256', '0:4194304']);
 const NAMES = {a:'aws-demo', b:'aws-demo-replica', l:'local-demo'};
+const MAX_COUNTER = 1_000_000;
 const SENSITIVE = new Set(['authorization', 'proxy-authorization', 'cookie', 'set-cookie',
   'x-authorization', 'x-service-id', 'x-destination-host', 'x-destination-scheme']);
 const TRAFFIC = /^\/load\/(0|[1-9]\d?)\/(0|[1-9]\d{0,5})\?upload=(0|[1-9]\d{0,6})&download=(0|[1-9]\d{0,6})$/;
@@ -21,12 +22,16 @@ function validFraming(headers, size) {
 
 async function validBody(request, expected) {
   let read = 0;
-  for await (const chunk of request) {
-    if (read + chunk.length > expected.length) return false;
-    if (!chunk.equals(expected.subarray(read, read + chunk.length))) return false;
-    read += chunk.length;
+  try {
+    for await (const chunk of request) {
+      if (read + chunk.length > expected.length) return 'rejected';
+      if (!chunk.equals(expected.subarray(read, read + chunk.length))) return 'rejected';
+      read += chunk.length;
+    }
+  } catch {
+    return 'aborted';
   }
-  return read === expected.length;
+  return read === expected.length ? 'accepted' : (request.aborted || !request.complete ? 'aborted' : 'rejected');
 }
 
 function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false}) {
@@ -41,7 +46,18 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
   const download = Buffer.alloc(shared ? 4194304 : downloadBytes, 0x7a);
   const phases = {}, receipts = {};
   const seenSockets = new WeakSet();
+  // `invalid` remains the legacy 400 counter; rejected also includes bounded
+  // capacity refusals, while aborted is reserved for interrupted request bodies.
+  const counters = {aborted:0, rejected:0};
   let invalid = 0, active = 0, stopping = false;
+
+  function increment(name) {
+    if (counters[name] < MAX_COUNTER) ++counters[name];
+  }
+
+  function incrementInvalid() {
+    if (invalid < MAX_COUNTER) ++invalid;
+  }
 
   function mark(phase, index, socket) {
     const counts = phases[phase] ??= {received:0, unique:0, duplicates:0, connections:0};
@@ -60,8 +76,14 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
 
   async function handle(req, res) {
     function reject(status = 400) {
-      if (status === 400) ++invalid;
+      increment('rejected');
+      if (status === 400) incrementInvalid();
       res.writeHead(status, {'content-length':0, connection:'close'}).end();
+    }
+    function abort() {
+      increment('aborted');
+      incrementInvalid();
+      res.destroy();
     }
     if (stopping || Object.keys(req.headers).some(key => SENSITIVE.has(key) || key.startsWith('x-exit-node-'))) {
       return reject();
@@ -84,7 +106,11 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
 
     ++active;
     res.once('close', () => --active);
-    if (up && !await validBody(req, upload.subarray(0,up))) return reject();
+    if (up) {
+      const body = await validBody(req, upload.subarray(0,up));
+      if (body === 'aborted') return abort();
+      if (body !== 'accepted') return reject();
+    }
     mark(phase, index, req.socket);
     if (delayMs) await delay(delayMs);
     if (res.destroyed) return;
@@ -95,11 +121,15 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
   }
 
   const server = http.createServer({maxHeaderSize:8192, headersTimeout:5000, requestTimeout:5000},
-    (req, res) => handle(req, res).catch(() => { ++invalid; res.destroy(); }));
+    (req, res) => handle(req, res).catch(() => {
+      incrementInvalid();
+      increment(req.aborted || !req.complete ? 'aborted' : 'rejected');
+      res.destroy();
+    }));
   server.maxConnections = shared ? 32 : 256;
   server.setTimeout(15000, socket => socket.destroy());
   server.on('clientError', (_, socket) => socket.destroy());
-  const summary = () => ({invalid, phases});
+  const summary = () => ({invalid, ...counters, phases});
   server.shutdown = async () => {
     stopping = true;
     const timeout = setTimeout(() => server.closeAllConnections(), 5000);

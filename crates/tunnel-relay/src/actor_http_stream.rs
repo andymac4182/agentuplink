@@ -225,6 +225,131 @@ impl HttpStreamTrace {
 /// M3-22: rotation observations retained per HTTP stream.
 pub(crate) const STREAM_ROTATION_OBSERVATIONS: usize = 4;
 
+/// Each accepted chunk needs both a retained payload and an encoded frame.
+/// Only the owner actor charges the session. Until both fit, the pump owns
+/// its single in-flight chunk and cannot drain any more bridge credit.
+pub(super) const MAX_WRITE_CHARGE: usize =
+    tunnel_protocol::MAX_PAYLOAD_LEN + tunnel_protocol::MAX_FRAME_LEN;
+
+pub(super) fn temporarily_full(budget: &QueueBudget, len: usize, charged: usize) -> bool {
+    debug_assert!(len <= tunnel_protocol::MAX_PAYLOAD_LEN);
+    let needed = len * 2 + tunnel_protocol::HEADER_LEN;
+    // An impossible write must still get a hard refusal.
+    len != 0
+        && needed <= budget.data_limit()
+        && needed
+            > budget
+                .data_limit()
+                .saturating_sub(budget.used().saturating_sub(charged))
+}
+
+type EchoReply = oneshot::Sender<Result<Vec<u8>, EchoOutcome>>;
+
+pub(super) enum StreamWriteReply {
+    Echo(EchoReply),
+    Http(oneshot::Sender<Result<HttpWrite, EchoOutcome>>),
+}
+
+impl From<EchoReply> for StreamWriteReply {
+    fn from(reply: EchoReply) -> Self {
+        Self::Echo(reply)
+    }
+}
+
+impl StreamWriteReply {
+    pub(super) fn send(self, result: Result<Vec<u8>, EchoOutcome>) -> Result<(), ()> {
+        match self {
+            Self::Echo(reply) => reply.send(result).map_err(drop),
+            Self::Http(reply) => reply
+                .send(result.map(|_| HttpWrite::Accepted))
+                .map_err(drop),
+        }
+    }
+}
+
+pub(super) enum HttpWrite {
+    Accepted,
+    Waiting(Box<WaitingWrite>),
+}
+
+impl HttpWrite {
+    pub(super) fn wait(
+        key: SessionKey,
+        operation_id: String,
+        body: Vec<u8>,
+        budget: QueueBudget,
+        closed: CancellationToken,
+    ) -> Result<Self, EchoOutcome> {
+        // The bridge still holds the original byte permits and queue
+        // charge. Cap that subset of the existing handoffs across the
+        // device too, including on smaller configured sessions.
+        let bytes = body.len();
+        let limit = budget.data_limit().min(4 * 1024 * 1024);
+        if budget
+            .usage
+            .waiting_http_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes).filter(|next| *next <= limit)
+            })
+            .is_err()
+        {
+            budget.pressure().record_data_refusal();
+            return Err(EchoOutcome::Failure {
+                code: "RESOURCE_EXHAUSTED",
+                execution: "not_dispatched",
+            });
+        }
+        Ok(Self::Waiting(Box::new(WaitingWrite {
+            key,
+            operation_id,
+            body,
+            charge: WaitCharge { budget, bytes },
+            closed,
+        })))
+    }
+}
+
+struct WaitCharge {
+    budget: QueueBudget,
+    bytes: usize,
+}
+
+impl Drop for WaitCharge {
+    fn drop(&mut self) {
+        self.budget
+            .usage
+            .waiting_http_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+pub(super) struct WaitingWrite {
+    pub(super) key: SessionKey,
+    pub(super) operation_id: String,
+    pub(super) body: Vec<u8>,
+    charge: WaitCharge,
+    closed: CancellationToken,
+}
+
+impl WaitingWrite {
+    pub(super) async fn writable(&self) -> bool {
+        let budget = &self.charge.budget;
+        loop {
+            // Register first to catch a release between checking and waiting.
+            let room = budget.usage.room.notified();
+            tokio::pin!(room);
+            room.as_mut().enable();
+            if !temporarily_full(budget, self.body.len(), 0) {
+                return !self.closed.is_cancelled();
+            }
+            tokio::select! {
+                () = self.closed.cancelled() => return false,
+                () = room => {}
+            }
+        }
+    }
+}
+
 /// The watchers an HTTP ingress task receives with its registration.
 pub(crate) struct HttpStreamWatchers {
     pub(crate) peer_reset: watch::Receiver<Option<HttpPeerReset>>,

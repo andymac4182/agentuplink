@@ -417,6 +417,16 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert.equal(await page.locator('a[href$="/deploy/aws/README.md#operator-load-tests"]').count(), 1);
         assert((await page.locator('h2#load ~ pre').first().innerText()).includes('scripts/http-load.py local'));
         assert((await page.locator('h2#load ~ pre').first().innerText()).includes('scripts/http-load.py capacity'));
+        const profileCommands = page.locator('h3#profile ~ pre').first();
+        assert.match(await profileCommands.innerText(), /capacity --selector a --generator-workers 3/);
+        assert.match(await profileCommands.innerText(), /profile --mode cpu --payload download/);
+        const profiling = await page.locator('h3#profile ~ p').allInnerTexts();
+        for (const term of ['perf', 'sample', 'alloc-relay', 'alloc-exit', 'resident memory',
+          'Inside TLS and cryptography', 'SHA-256', 'duplicate frames', '32-byte fingerprint', 'mTLS handshakes']) {
+          assert(profiling.some(text => text.includes(term)), term);
+        }
+        assert.equal(await page.locator('a[href="' + repository + 'http-load-ec2.md"]').count(), 1);
+        assert(await fits(page), 'Profiling instructions overflow at ' + width);
         const plan = page.locator('[data-traffic]');
         assert(await plan.isVisible());
         const traffic = key => plan.locator(`[data-${key}]`);
@@ -461,13 +471,14 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         for (const [link, label] of [
           ['aws-http-production.md#pin-one-verified-build', 'Pin a release'],
           ['production-readiness.md#small-aws-http-deployment', 'Review the test results'],
+          ['http-load.md#does-another-websocket-help', 'Compare WebSocket counts'],
         ]) {
           const anchor = page.locator(`a[href="${repository}${link}"]`);
           assert((await anchor.innerText()).includes(label));
           const [file, slug] = link.split('#');
           const guide = await fs.readFile(path.join(__dirname, '..', 'docs', file), 'utf8');
           const headings = guide.split('\n').filter(s => s.startsWith('## '));
-          assert(headings.some(s => s.slice(3).toLowerCase().replaceAll(' ', '-') === slug), link);
+          assert(headings.some(s => s.slice(3).toLowerCase().replaceAll('?', '').replaceAll(' ', '-') === slug), link);
         }
         const report = page.locator('[data-rollout] output');
         const progress = page.locator('[data-rollout] progress');

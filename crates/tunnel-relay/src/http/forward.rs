@@ -311,63 +311,90 @@ pub(crate) struct ActorWriter {
     reset_on_refusal: bool,
 }
 
+#[cfg(test)]
+impl ActorWriter {
+    pub(crate) fn for_http_test(
+        handle: RelayHandle,
+        key: SessionKey,
+        stream_id: u64,
+        operation_id: String,
+    ) -> Self {
+        Self {
+            handle,
+            key,
+            stream_id,
+            operation_id,
+            reset_on_refusal: true,
+        }
+    }
+}
+
 impl CarrierWriter for ActorWriter {
-    fn data(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
-        let handle = self.handle.clone();
+    fn hold_handoff_credit(&self) -> bool {
+        self.reset_on_refusal
+    }
+
+    async fn data(&mut self, data: Bytes) -> Result<(), CarrierClosed> {
+        // The registration creates one non-cloneable writer. Borrow it
+        // until admission finishes so a later chunk cannot overtake a wait.
+        let handle = &self.handle;
         let key = self.key.clone();
         let stream_id = self.stream_id;
         let operation_id = self.operation_id.clone();
         let reset_on_refusal = self.reset_on_refusal;
-        async move {
-            match handle
-                .write_http_stream(
-                    key.clone(),
-                    stream_id,
-                    operation_id.clone(),
-                    tunnel_http_bridge::carrier::into_payload(data),
-                )
+        let body = tunnel_http_bridge::carrier::into_payload(data);
+        let result = if reset_on_refusal {
+            handle
+                .write_http_stream(key.clone(), stream_id, operation_id.clone(), body)
                 .await
-            {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    // M6-C190: a closed code only, never the outcome's
-                    // bytes.
-                    let code = match error {
-                        crate::actor::EchoOutcome::Failure { code, .. } => code,
-                        crate::actor::EchoOutcome::Success(_) => "UNEXPECTED_SUCCESS",
-                    };
-                    if crate::http_forward_diagnostics::exchange_log_enabled() {
-                        tracing::warn!(
-                            target: "tunnel_relay::http_forward_exchange",
-                            stream_id,
-                            code,
-                            phase = "http_forward_actor_write_refused",
-                        );
-                    }
-                    if !reset_on_refusal {
-                        return Err(CarrierClosed);
-                    }
-                    // M6-C190: a refused chunk leaves the device holding a
-                    // truncated request it would otherwise wait out for its
-                    // 10 s record budget or 30 s operation deadline.  Reset
-                    // the stream so the device stops at once and the
-                    // consumer is answered now, as an explicit interrupted
-                    // exchange whose execution stays `unknown` once any of
-                    // the request may have reached the device.  Nothing is
-                    // retried.
-                    let _ = handle
-                        .reset_http_stream(
-                            key,
-                            stream_id,
-                            operation_id,
-                            reset_reason_for(ResetDetail {
-                                code: HttpErrorCode::StreamInterrupted,
-                                execution: Execution::Unknown,
-                            }),
-                        )
-                        .await;
-                    Err(CarrierClosed)
+        } else {
+            // The filesystem carrier retains its own refusal and close
+            // handling. It shares the raw DATA codec with HTTP.
+            handle
+                .write_echo_stream(key.clone(), stream_id, operation_id.clone(), body)
+                .await
+                .map(drop)
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // M6-C190: a closed code only, never the outcome's
+                // bytes.
+                let code = match error {
+                    crate::actor::EchoOutcome::Failure { code, .. } => code,
+                    crate::actor::EchoOutcome::Success(_) => "UNEXPECTED_SUCCESS",
+                };
+                if crate::http_forward_diagnostics::exchange_log_enabled() {
+                    tracing::warn!(
+                        target: "tunnel_relay::http_forward_exchange",
+                        stream_id,
+                        code,
+                        phase = "http_forward_actor_write_refused",
+                    );
                 }
+                if !reset_on_refusal {
+                    return Err(CarrierClosed);
+                }
+                // M6-C190: a refused chunk leaves the device holding a
+                // truncated request it would otherwise wait out for its
+                // 10 s record budget or 30 s operation deadline.  Reset
+                // the stream so the device stops at once and the
+                // consumer is answered now, as an explicit interrupted
+                // exchange whose execution stays `unknown` once any of
+                // the request may have reached the device.  Nothing is
+                // retried.
+                let _ = handle
+                    .reset_http_stream(
+                        key,
+                        stream_id,
+                        operation_id,
+                        reset_reason_for(ResetDetail {
+                            code: HttpErrorCode::StreamInterrupted,
+                            execution: Execution::Unknown,
+                        }),
+                    )
+                    .await;
+                Err(CarrierClosed)
             }
         }
     }

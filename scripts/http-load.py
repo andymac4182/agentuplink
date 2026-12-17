@@ -272,6 +272,9 @@ class Origin:
              *(["--close"] if close else [])],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True))
         self.finished = False
+        self.last_aggregate = {"invalid": 0, "aborted": 0, "rejected": 0}
+        self.counter_fields_available = None
+        self.last_delta = None
         try:
             require(read_ready(self.child.process), "Could not start synthetic origin.")
         except BaseException:
@@ -289,8 +292,10 @@ class Origin:
             summary = json.loads(line.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             raise LoadError("Origin receipt response was invalid.") from None
-        require(isinstance(summary, dict) and type(summary.get("invalid")) is int and
-                0 <= summary["invalid"] <= 1_000_000 and
+        require(isinstance(summary, dict) and
+                all(type(summary.get(key, 0)) is int and 0 <= summary.get(key, 0) <= 1_000_000
+                    for key in ("aborted", "rejected")) and
+                type(summary.get("invalid")) is int and 0 <= summary["invalid"] <= 1_000_000 and
                 isinstance(summary.get("phases"), dict) and len(summary["phases"]) <= 128,
                 "Origin receipt response was invalid.")
         for phase, entry in summary["phases"].items():
@@ -303,6 +308,19 @@ class Origin:
                     "Origin receipt response was invalid.")
         return summary
 
+    def _aggregate_delta(self, summary):
+        fields_available = all(key in summary for key in ("aborted", "rejected"))
+        previous_available = getattr(self, "counter_fields_available", None)
+        require(not (previous_available is True and not fields_available),
+                "Origin receipt counters disappeared.")
+        current = {key: summary.get(key, 0) for key in ("invalid", "aborted", "rejected")}
+        previous = getattr(self, "last_aggregate", {key: 0 for key in current})
+        require(all(current[key] >= previous[key] for key in current),
+                "Origin receipt counters regressed.")
+        delta = (None if not fields_available or previous_available is False else
+                 {key: current[key] - previous[key] for key in current})
+        return current, delta, fields_available
+
     def _command(self, command):
         require(not self.finished and command in (b"snapshot\n", b"finish\n"),
                 "Origin receipt command was invalid.")
@@ -312,6 +330,7 @@ class Origin:
         process.stdin.write(command)
         process.stdin.flush()
         summary = self._read_summary()
+        aggregate, delta, fields_available = self._aggregate_delta(summary)
         if command == b"finish\n":
             try:
                 process.wait(timeout=10)
@@ -319,6 +338,9 @@ class Origin:
                 raise LoadError("Origin receipt process did not finish.") from None
             require(process.returncode == 0, "Origin receipt process failed.")
             self.finished = True
+        self.last_aggregate = aggregate
+        self.counter_fields_available = fields_available
+        self.last_delta = delta
         return summary
 
     def snapshot(self):
@@ -384,13 +406,36 @@ def check_sessions(step, before, after, require_rotation):
         step["failures"].append("ROTATION_MISSING")
 
 
-def reconcile(steps, origins, warmup):
-    """Count at the upstream boundary independently of caller results."""
+def reconcile(steps, origins, warmup, deltas=None):
+    """Count at the upstream boundary; deltas keep aggregate diagnostics step-local."""
     require(set(origins) == {"a", "b"}, "Both synthetic origins must report receipts.")
     phases = {str(step["phase"] + offset) for step in steps for offset in (0, 50)}
     for data in origins.values():
-        require(data["invalid"] == 0 and set(data["phases"]) <= phases,
-                "An origin saw invalid input or unexpected traffic.")
+        require(type(data.get("invalid")) is int and 0 <= data["invalid"] <= 1_000_000 and
+                set(data["phases"]) <= phases, "An origin saw invalid input or unexpected traffic.")
+    if deltas is not None:
+        require(set(deltas) == {"a", "b"}, "Both synthetic origin counter deltas are required.")
+        for delta in deltas.values():
+            require(isinstance(delta, dict) and
+                    all(type(delta.get(key, 0)) is int and 0 <= delta.get(key, 0) <= 1_000_000
+                        for key in ("invalid", "aborted", "rejected")),
+                    "Synthetic origin counter deltas were invalid.")
+        target = steps[-1]
+        for counter, field in (("aborted", "originAborted"),
+                               ("rejected", "originRejected")):
+            increment = {name: deltas[name].get(counter, 0) for name in ("a", "b")}
+            previous = target.get(field)
+            if previous is None:
+                target[field] = increment
+            else:
+                require(isinstance(previous, dict) and set(previous) == {"a", "b"} and
+                        all(type(previous[name]) is int and 0 <= previous[name] <= 1_000_000
+                            for name in ("a", "b")),
+                        "Existing origin diagnostics were invalid.")
+                totals = {name: previous[name] + increment[name] for name in ("a", "b")}
+                require(all(value <= 1_000_000 for value in totals.values()),
+                        "Origin diagnostics exceeded their bound.")
+                target[field] = totals
     for step in steps:
         counts = {}
         warmup_counts = {}
@@ -413,6 +458,13 @@ def reconcile(steps, origins, warmup):
         warmup_mismatch = warmed != warmup or (expected is not None and expected != {**warmup_counts, "l": 0})
         if warmup_mismatch or any(counts[key] != step["exits"][key] for key in counts):
             mark(step, "RECEIPT_MISMATCH")
+    invalid = (any(deltas[name].get("invalid", 0) or deltas[name].get("aborted", 0)
+                   or deltas[name].get("rejected", 0)
+                   for name in ("a", "b")) if deltas is not None
+               else any(data.get("invalid", 0) or data.get("aborted", 0) or data.get("rejected", 0)
+                        for data in origins.values()))
+    if invalid:
+        mark(steps[-1], "RECEIPT_RECONCILIATION_FAILED")
 
 
 THRESHOLD_ONLY_FAILURES = frozenset({
@@ -693,16 +745,20 @@ def local_profile(args, stages, report, profile, layout):
         step = current[-1]
         unavailable = "RECEIPT_FINALIZATION_UNAVAILABLE" if final else "RECEIPT_SNAPSHOT_UNAVAILABLE"
         receipts = {}
+        deltas = {}
         # Always collect the other side, even if one origin disappeared.
         for name in ("a", "b"):
             try:
                 origin = stack.status[name]
                 receipts[name] = origin.finish() if final else origin.snapshot()
+                if getattr(origin, "last_delta", None) is not None:
+                    deltas[name] = origin.last_delta
             except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError, LoadError):
                 mark(step, unavailable)
         if len(receipts) == 2:
             try:
-                reconcile(current, receipts, args.warmup)
+                reconcile(current, receipts, args.warmup,
+                          deltas if len(deltas) == 2 else None)
             except (TypeError, KeyError, ValueError, LoadError):
                 mark(step, "RECEIPT_RECONCILIATION_FAILED")
 

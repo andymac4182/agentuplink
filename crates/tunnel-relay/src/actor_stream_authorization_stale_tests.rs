@@ -159,7 +159,9 @@ async fn check(case: Case, expected_reason: Option<u16>, expected_close: Option<
             .streams
             .get_mut(&stream_id)
             .unwrap();
-        stream.pending_records.push_back((Vec::new(), pending_tx));
+        stream
+            .pending_records
+            .push_back((Vec::new(), pending_tx.into()));
         stream.response_records.push_back(dispatched_tx);
     }
     actor.finish_stream_challenge(

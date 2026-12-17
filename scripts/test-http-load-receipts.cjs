@@ -45,9 +45,11 @@ test('snapshot and finish are exact bounded receipt commands', async () => {
   try {
     assert.deepEqual(await lines.next(), {value: 'ready', done: false});
     child.stdin.write('snapshot\n');
-    assert.deepEqual(JSON.parse((await lines.next()).value), {invalid: 0, phases: {}});
+    assert.deepEqual(JSON.parse((await lines.next()).value),
+      {invalid: 0, aborted: 0, rejected: 0, phases: {}});
     child.stdin.end('finish\n');
-    assert.deepEqual(JSON.parse((await lines.next()).value), {invalid: 0, phases: {}});
+    assert.deepEqual(JSON.parse((await lines.next()).value),
+      {invalid: 0, aborted: 0, rejected: 0, phases: {}});
     assert.equal((await once(child, 'close'))[0], 0);
   } finally {
     await close(child);

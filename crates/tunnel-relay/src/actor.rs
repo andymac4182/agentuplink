@@ -121,7 +121,7 @@ pub(crate) use http_stream::{
     FS_STREAM_OPERATION, HTTP_FORWARD_STREAM_OPERATION, HttpPeerReset, HttpRead,
     HttpStreamRegistration, StreamTeardownCause,
 };
-use http_stream::{HttpMaintenance, HttpStreamState};
+use http_stream::{HttpMaintenance, HttpStreamState, HttpWrite, StreamWriteReply};
 
 const AUTHORIZATION_LIFETIME: Duration = Duration::from_secs(5);
 /// Reason recorded when a device answers with a challenge whose frozen
@@ -2974,10 +2974,17 @@ pub(crate) const RESERVED_CONTROL_BYTES: usize =
 /// the same counter.
 #[derive(Clone, Debug)]
 pub(crate) struct QueueBudget {
-    used: Arc<AtomicUsize>,
+    usage: Arc<QueueUsage>,
     limit: usize,
     control_reserved: usize,
     pressure: Arc<QueuePressure>,
+}
+
+#[derive(Debug, Default)]
+struct QueueUsage {
+    bytes: AtomicUsize,
+    waiting_http_bytes: AtomicUsize,
+    room: Notify,
 }
 
 impl QueueBudget {
@@ -2987,7 +2994,7 @@ impl QueueBudget {
 
     fn with_control_reserve(limit: usize, control_reserved: usize) -> Self {
         Self {
-            used: Arc::new(AtomicUsize::new(0)),
+            usage: Arc::default(),
             limit,
             control_reserved: control_reserved.min(limit),
             pressure: Arc::new(QueuePressure::default()),
@@ -2998,7 +3005,8 @@ impl QueueBudget {
         if bytes > ceiling {
             return None;
         }
-        self.used
+        self.usage
+            .bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|next| *next <= ceiling)
             })
@@ -3035,11 +3043,21 @@ impl QueueBudget {
     }
 
     pub(crate) fn release(&self, bytes: usize) {
-        self.used.fetch_sub(bytes, Ordering::AcqRel);
+        let previous = self.usage.bytes.fetch_sub(bytes, Ordering::AcqRel);
+        // A raw write needs at most one retained payload and one encoded
+        // frame. Outside this range there cannot be a blocked HTTP writer.
+        if bytes != 0
+            && previous
+                > self
+                    .data_limit()
+                    .saturating_sub(http_stream::MAX_WRITE_CHARGE)
+        {
+            self.usage.room.notify_waiters();
+        }
     }
 
     fn used(&self) -> usize {
-        self.used.load(Ordering::Acquire)
+        self.usage.bytes.load(Ordering::Acquire)
     }
 
     fn limit(&self) -> usize {
@@ -4049,7 +4067,7 @@ impl StreamAdmissionReply {
     }
 }
 
-type PendingConsumerRecord = (Vec<u8>, oneshot::Sender<Result<Vec<u8>, EchoOutcome>>);
+type PendingConsumerRecord = (Vec<u8>, StreamWriteReply);
 
 /// The actor's side of one session's data rotation and retained recovery.
 ///
@@ -4524,7 +4542,7 @@ enum Command {
         stream_id: u64,
         operation_id: String,
         body: Vec<u8>,
-        response: oneshot::Sender<Result<Vec<u8>, EchoOutcome>>,
+        response: StreamWriteReply,
     },
     CloseEchoStream {
         key: SessionKey,
@@ -5343,7 +5361,7 @@ impl RelayHandle {
                 stream_id,
                 operation_id,
                 body,
-                response,
+                response: response.into(),
             })
             .await
             .map_err(|_| EchoOutcome::Failure {
@@ -5444,19 +5462,55 @@ impl RelayHandle {
         self.reply(receiver).await.ok_or(RelayError::Shutdown)?
     }
 
-    /// Send one raw DATA chunk on an HTTP stream.  Resolves once the chunk is
-    /// sequenced toward the device; it waits (parked in the actor, charged to
-    /// the session budget) while send credit is exhausted.
+    /// The pump owns at most one unaccepted DATA chunk. Only the owner actor
+    /// can return it for lack of space, before any sequence or replay change.
+    /// Losing a reply after dispatch is always an unknown outcome.
     pub(crate) async fn write_http_stream(
         &self,
         key: SessionKey,
         stream_id: u64,
         operation_id: String,
-        body: Vec<u8>,
+        mut body: Vec<u8>,
     ) -> Result<(), EchoOutcome> {
-        self.write_echo_stream(key, stream_id, operation_id, body)
-            .await
-            .map(drop)
+        let mut key = key;
+        let mut operation_id = operation_id;
+        loop {
+            let (response, receiver) = oneshot::channel();
+            self.tx
+                .send(Command::WriteEchoStream {
+                    key,
+                    stream_id,
+                    operation_id,
+                    body,
+                    response: StreamWriteReply::Http(response),
+                })
+                .await
+                .map_err(|_| EchoOutcome::Failure {
+                    code: "REVERSE_CHANNEL_UNAVAILABLE",
+                    execution: "not_dispatched",
+                })?;
+            let interrupted = || EchoOutcome::Failure {
+                code: "REVERSE_CHANNEL_INTERRUPTED",
+                execution: "unknown",
+            };
+            match self.reply(receiver).await.ok_or_else(interrupted)?? {
+                HttpWrite::Accepted => return Ok(()),
+                HttpWrite::Waiting(wait) => {
+                    tokio::select! {
+                        biased;
+                        () = self.actor_completion.wait() => return Err(interrupted()),
+                        ready = wait.writable() => if !ready {
+                            return Err(interrupted());
+                        },
+                    }
+                    // Go through the same stream, grant, freeze and credit
+                    // checks again. A wake never conveys a reservation.
+                    key = wait.key;
+                    operation_id = wait.operation_id;
+                    body = wait.body;
+                }
+            }
+        }
     }
 
     /// Submit one ordered HTTP stream read and return its reply receiver.
@@ -9713,9 +9767,9 @@ impl RelayActor {
         stream_id: u64,
         operation_id: String,
         body: Vec<u8>,
-        response: oneshot::Sender<Result<Vec<u8>, EchoOutcome>>,
+        response: impl Into<StreamWriteReply>,
     ) {
-        self.write_echo_stream_inner(key, stream_id, operation_id, body, response, false);
+        self.write_echo_stream_inner(key, stream_id, operation_id, body, response.into(), false);
     }
 
     fn write_echo_stream_inner(
@@ -9724,7 +9778,7 @@ impl RelayActor {
         stream_id: u64,
         operation_id: String,
         body: Vec<u8>,
-        response: oneshot::Sender<Result<Vec<u8>, EchoOutcome>>,
+        response: StreamWriteReply,
         from_pending_credit: bool,
     ) {
         if body.len() > wire::MAX_BODY_BYTES {
@@ -9794,12 +9848,35 @@ impl RelayActor {
         // An HTTP stream carries raw record bytes: no length prefix, and a
         // write completes when its chunk is sequenced.
         let raw = stream.http.is_some();
+        if !raw && matches!(response, StreamWriteReply::Http(_)) {
+            let _ = response.send(Err(EchoOutcome::Failure {
+                code: "STREAM_NOT_FOUND",
+                execution: "not_dispatched",
+            }));
+            return;
+        }
         if stream.grant.valid_until <= now || stream.consumer_expires_at <= now {
             stream.authorization_failure_code = Some("AUTHORIZATION_EXPIRED");
             let _ = response.send(Err(EchoOutcome::Failure {
                 code: "AUTHORIZATION_EXPIRED",
                 execution: "not_dispatched",
             }));
+            return;
+        }
+        if !from_pending_credit
+            && raw
+            && stream.pending_records.is_empty()
+            && data_tx.as_ref().is_none_or(|tx| !tx.is_closed())
+            && http_stream::temporarily_full(&queue_budget, body.len(), 0)
+            && let StreamWriteReply::Http(reply) = response
+        {
+            let _ = reply.send(HttpWrite::wait(
+                key,
+                operation_id,
+                body,
+                queue_budget,
+                stream.closed.clone(),
+            ));
             return;
         }
         if writer_frozen {
@@ -10007,6 +10084,9 @@ impl RelayActor {
             return;
         }
 
+        let StreamWriteReply::Echo(response) = response else {
+            return;
+        };
         let mut record = Vec::with_capacity(record_len);
         record.extend_from_slice(&record_len_u32.to_be_bytes());
         record.extend_from_slice(&body);
@@ -10141,7 +10221,6 @@ impl RelayActor {
     /// later consumer write can never overtake a blocked maximum record.
     fn retry_pending_echo_records(&mut self, key: &SessionKey, stream_id: u64) {
         loop {
-            let mut writer_room = 0usize;
             let Some((body_len, record_fits_credit, operation_id, needs_writer)) = self
                 .session_for(key)
                 .and_then(|session| {
@@ -10151,10 +10230,10 @@ impl RelayActor {
                     if Self::rotation_frozen(session) {
                         return None;
                     }
-                    writer_room = session.data_tx()?.capacity();
-                    session.streams.get(&stream_id)
+                    Some((session, session.streams.get(&stream_id)?))
                 })
-                .and_then(|stream| {
+                .and_then(|(session, stream)| {
+                    let writer = session.data_tx()?;
                     if stream.pending_records.is_empty()
                         || stream.terminal
                         || stream.authorization_in_flight
@@ -10164,7 +10243,7 @@ impl RelayActor {
                     {
                         return None;
                     }
-                    let (body, _) = stream.pending_records.front()?;
+                    let (body, response) = stream.pending_records.front()?;
                     let raw = stream.http.is_some();
                     let record_len = body.len().checked_add(if raw { 0 } else { 4 })?;
                     let direction = stream.sequence.direction(Direction::RelayToConnector);
@@ -10173,9 +10252,19 @@ impl RelayActor {
                     // checked before the record is popped, so a retry against
                     // a still-full writer costs one comparison instead of a
                     // copy of the stream's sequence state and an encode.
+                    // A parked body is already charged. Keep it in place
+                    // until its encoding would also fit. Never return a
+                    // parked record to the pump or let a FIN pass it.
                     let needs_writer = raw
-                        && writer_room
-                            < record_len.div_ceil(tunnel_protocol::MAX_PAYLOAD_LEN).max(1);
+                        && (writer.capacity()
+                            < record_len.div_ceil(tunnel_protocol::MAX_PAYLOAD_LEN).max(1)
+                            || (matches!(response, StreamWriteReply::Http(_))
+                                && !writer.is_closed()
+                                && http_stream::temporarily_full(
+                                    &session.queue_budget,
+                                    record_len,
+                                    body.len(),
+                                )));
                     let record_len = u64::try_from(record_len).ok()?;
                     Some((
                         body.len(),

@@ -109,6 +109,51 @@ Binary Images:
         self.assertEqual(parsed["categories"]["runtime"], 2)
         self.assertNotIn("aws_lc_encrypt", json.dumps(parsed))
 
+    def test_perf_parser_handles_wide_columns_and_empty_symbols(self):
+        # A long demangled symbol can widen every row in a perf report.
+        padding = " " * 65_536
+        report = (
+            f"  60.0%  3  [.] sha256_compress256{padding}\n"
+            f"  40.0%  2  [u] tokio::runtime::worker{padding}(clone){padding}\n"
+            f"   0.0% 99  [k] {padding}\n"
+        )
+        parsed = PROFILE.parse_perf_report(report)
+        self.assertEqual(parsed["samples"], 5)
+        self.assertEqual(parsed["cryptoGroups"]["sha256"], 3)
+        self.assertEqual(parsed["categories"]["runtime"], 2)
+        self.assertNotIn("clone", json.dumps(parsed))
+
+    def test_crypto_counts_reconcile_and_omit_symbols_on_both_platforms(self):
+        symbols = [
+            ("sha2::sha256::aarch64_sha2::compress", "sha256"),
+            ("aes_v8_ctr32_encrypt_blocks", "aesGcm"),
+            ("aws_lc_rs::aead::chacha20_poly1305", "chachaPoly"),
+            ("aws_lc_sys::HMAC_sha256", "otherDigest"),
+            ("KEM_ml_kem_768_init", "postQuantum"),
+            ("rustls::crypto::x25519", "publicKey"),
+            ("rustls::client::handshake", "handshake"),
+            ("<rustls::record_layer::RecordLayer>::decrypt_incoming", "record"),
+            ("rustls::conn::Connection", "tlsLibrary"),
+            ("aws_lc_sys::synthetic_private_name", "provider"),
+            ("__tls_get_addr", None),
+        ]
+        perf = "".join(f"  1.00% {i} [.] {s}\n" for i, (s, _) in enumerate(symbols, 1))
+        sample = "Sort by top:\n" + "".join(f" {s} (in synthetic) {i}\n" for i, (s, _) in enumerate(symbols, 1))
+        for parsed in (PROFILE.parse_perf_report(perf), PROFILE.parse_sample(sample)):
+            groups = parsed["cryptoGroups"]
+            self.assertEqual(set(groups), set(PROFILE.CRYPTO_GROUPS))
+            self.assertEqual(groups, {k: i for i, (_, k) in enumerate(symbols, 1) if k})
+            self.assertEqual(sum(groups.values()), parsed["categories"]["crypto"])
+            self.assertEqual(parsed["categories"]["runtime"], 11)
+            self.assertEqual(parsed["samples"], 66)
+            self.assertNotIn("synthetic_private_name", json.dumps(parsed))
+
+    def test_crypto_breakdown_cannot_exceed_saturated_total(self):
+        parsed = PROFILE.parse_perf_report(
+            f" 50.0% {PROFILE.MAX_COUNTER} [.] aes_v8_encrypt\n 50.0% 12 [.] sha256\n")
+        self.assertEqual(parsed["cryptoGroups"]["aesGcm"], PROFILE.MAX_COUNTER)
+        self.assertEqual(sum(parsed["cryptoGroups"].values()), parsed["categories"]["crypto"])
+
     def test_allocation_delta_has_fixed_categories_and_per_request_values(self):
         before = {"counts": {"tunnel": 2}, "bytes": {"tunnel": 20}}
         after = {"counts": {"tunnel": 5, "crypto": 1}, "bytes": {"tunnel": 50, "crypto": 7}}

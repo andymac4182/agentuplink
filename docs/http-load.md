@@ -206,8 +206,10 @@ the synthetic service and measure the cost of a new TCP socket per call.
 
 Start with an ordinary timed run. Open the local diagnostics under the
 payload in the HTML report. CPU time is measured for the generator,
-relay, exits, Redis and origins. One full core reads 100%. Resident memory
-is a snapshot at the end of each step.
+relay, exits, Redis and origins. One full core reads 100%. The local process
+table includes warm-up and connection setup. It shows the final resident
+size and, for timed runs, the highest CPU and resident memory the sampler
+saw at roughly one-second intervals. Shorter spikes can fall between samples.
 
 To find out whether the caller is limiting throughput, repeat an identical
 local HTTP/2 workload with more caller threads.
@@ -215,7 +217,7 @@ local HTTP/2 workload with more caller threads.
 ```bash
 for workers in 1 3; do
   agentuplink-load local --connection h2 --steps 12 --seconds 30 \
-    --profiles small,upload,download --generator-workers "$workers"
+    --profiles small,medium,upload,download --generator-workers "$workers"
 done
 ```
 
@@ -223,10 +225,26 @@ Both runs allow **12 requests in flight total**. Each caller thread uses
 its own HTTP/2 session. They share the start time, deadline, rate cap,
 warm-up count and receipt IDs. The parallel report merges latency
 histograms using Node’s native counters and shows the highest event loop
-p99 across threads. The one-second summaries retain two significant digits. The option accepts 1–8 threads up to the smallest
+p99 across threads. The one-second summaries retain two significant digits.
+The option accepts 1–8 threads up to the smallest
 concurrency step. Multiple threads require a timed local HTTP/2 run or the
 `capacity` preset. Changing this count leaves the exit WebSocket count
 unchanged.
+
+Next, keep the caller threads fixed and change the number of requests
+in flight. This short diagnostic runs below the first scheduled rotation.
+
+```bash
+agentuplink-load local --profiles medium,upload,download --steps 12,24,36,48 \
+  --seconds 15 --connection h2 --selector group --rate 2950 --warmup 64 \
+  --generator-workers 3 --min-exit-rps 1000
+```
+
+Compare the per-exit rates and p95 at each step. A rate that stays flat
+while latency rises means more concurrency is adding delay. Check CPU,
+writer pressure, flow control and origin timing before increasing any
+queue. The short run cannot establish capacity through rotation. Keep the
+full `capacity` run as the acceptance check.
 
 Use the following separate runs to investigate one component. On a
 checkout, replace `agentuplink-load` with `python3 -I -B scripts/http-load.py`.
@@ -261,6 +279,46 @@ The reports contain numeric totals grouped by subsystem. Treat attribution
 as approximate because optimized builds inline functions. Profiling adds
 overhead. Use uninstrumented runs for the per-exit throughput decision.
 
+### What does cryptography cost?
+
+Expand **Optional local diagnostics** and read **Inside TLS and cryptography**.
+Each column splits the corresponding total in the samples table. A count
+of zero means no samples landed there. Earlier reports have no breakdown.
+
+For a download, the relay decrypts the tunnel records and encrypts the
+response for the HTTPS caller. It also computes a SHA-256 fingerprint of
+each received DATA payload. The receiver keeps a bounded set of these
+fingerprints to check duplicates without keeping entire delivered bodies.
+For an upload the exit receives the tunnel DATA and does that check.
+See [frame fingerprints](../crates/tunnel-protocol/src/sequence.rs)
+and [TLS 1.3 record protection](https://www.rfc-editor.org/rfc/rfc8446.html#section-5.2).
+
+Compare `profile --mode cpu --payload download` with
+`profile --mode cpu --payload upload`. When SHA-256 follows the receiver
+and grows with body size, investigate the duplicate checks. The same hash
+also has other callers. A sampled function name alone cannot identify the
+caller. AES/GCM or ChaCha samples point to bulk encryption or authentication.
+Handshake and certificate work occurs when connections are established.
+Check new connections and tunnel rotations before blaming certificate cost.
+The CPU profile samples only the two selected processes. Its window can
+miss a brief handshake. The JSON field `cryptoGroups` contains fixed
+categories and integer counts, with no function names, paths or addresses.
+
+For a separate measurement of the digest alone, run the following on
+the target CPU.
+
+```bash
+cargo run --locked --release -p tunnel-test-harness --example sha256_capacity
+```
+
+This compares the workspace's `sha2` and `aws-lc-rs` implementations of
+the same SHA-256 algorithm. It checks known answers and identical digests
+on synthetic 16 and 64 KiB buffers, alternates the order over seven runs
+and reports MiB/s per thread. Each run hashes 64 MiB per implementation
+from a reused buffer. This isolates hashing and excludes TLS, network
+and scheduling costs. A 4 MiB download at 1,000 requests/s requires the
+receiver to fingerprint 4,000 MiB/s of new payload per exit.
+
 ## Does another WebSocket help?
 
 Measure transport capacity independently of the HTTP service. Run this on
@@ -279,6 +337,19 @@ ML-DSA-65 mTLS with hybrid TLS 1.3. The HTTP response travels from the
 WebSocket client to the relay, so downloads use masked frames. Timing
 starts after the handshakes. Each receiver decodes and checks every frame.
 `--fingerprint` adds a SHA-256 pass like the duplicate check.
+
+To isolate the cost of reading one WebSocket, hold the socket count at
+one and vary the initial read buffer. The example accepts 4, 8, 16, 32,
+64 and 128 KiB. It sets the same read size on both peers. The message
+limit, payload size, write behavior and shared in-flight cap stay fixed.
+Without `--read-kib` the example uses one maximum encoded frame as the
+read buffer. Without `--sockets` it runs all three socket counts.
+
+```bash
+for kib in 16 4 128 8 64 32; do
+  target/release/examples/ws_capacity --fingerprint --sockets 1 --read-kib "$kib"
+done
+```
 
 If adding a second socket improves throughput here, compare the result
 with the pinned and group HTTP tests. This experiment omits the relay
@@ -388,6 +459,15 @@ pre-dispatch refusal, including resets and timeouts. A request can reach
 the origin even if its response is lost. An uncertain warm-up POST has
 the separate failure `WARMUP_POST_UNKNOWN`. No POST is retried.
 
+Local reports preserve the number of fully validated requests at each
+origin even if another upload stopped early. `originAborted` counts
+incomplete requests observed by the origin and `originRejected` counts
+rejections. These counters cover the interval between snapshots, including
+warm-up and any late events when the origin closes. A nonzero count fails
+the check. A request can fail before the origin sees it, so these totals
+can differ from the caller's failure count. Missing counters in older
+reports mean the measurement was unavailable.
+
 Exit code 0 means every planned step and enabled check passed. A failed
 check or incomplete measurement returns 1. Invalid arguments and report
 setup errors return 2. Keep the JSON from failed runs as well as successful
@@ -401,7 +481,8 @@ and choose **Run workflow**. Select `throughput`, `rotation`, `latency`,
 group rotation test. A runner that misses the target fails the job and keeps
 its reports. Compare the CPU allocation before extrapolating to another host.
 The optional generator count applies to the capacity suite. The `sockets`
-suite runs three pairs of the transport experiment and saves `transport.txt`.
+suite saves the digest comparison in `sha256.txt` and three pairs of
+the transport experiment in `transport.txt`.
 This builds release binaries on an isolated GitHub runner. The artifact
 contains the selected reports only. Normal [demo CI](../.github/workflows/demo.yml) also
 runs shorter checks against both HTTP versions and a pinned exit.

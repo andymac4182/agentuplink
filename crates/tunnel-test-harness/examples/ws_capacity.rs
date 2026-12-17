@@ -45,6 +45,67 @@ const SOCKET_COUNTS: [usize; 3] = [1, 2, 4];
 const TOTAL_FRAMES: usize = 8192;
 const IN_FLIGHT_FRAMES: usize = 4;
 const PAYLOAD_BYTES: usize = TOTAL_FRAMES * MAX_PAYLOAD_LEN;
+const USAGE: &str =
+    "usage: ws_capacity [--fingerprint] [--read-kib 4|8|16|32|64|128] [--sockets 1|2|4]";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Options {
+    fingerprint: bool,
+    read_buffer_size: usize,
+    sockets: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ParseError {
+    Help,
+    Usage,
+}
+
+fn choice(
+    value: Option<impl AsRef<str>>,
+    allowed: &[usize],
+) -> std::result::Result<usize, ParseError> {
+    value
+        .and_then(|s| s.as_ref().parse().ok())
+        .filter(|n| allowed.contains(n))
+        .ok_or(ParseError::Usage)
+}
+
+fn parse_args(
+    args: impl IntoIterator<Item = impl AsRef<str>>,
+) -> std::result::Result<Options, ParseError> {
+    let mut fingerprint = false;
+    let mut read_buffer_size = None;
+    let mut sockets = None;
+    let mut args = args.into_iter();
+
+    while let Some(argument) = args.next() {
+        match argument.as_ref() {
+            "--fingerprint" if !fingerprint => fingerprint = true,
+            "--help"
+                if !fingerprint
+                    && read_buffer_size.is_none()
+                    && sockets.is_none()
+                    && args.next().is_none() =>
+            {
+                return Err(ParseError::Help);
+            }
+            "--read-kib" if read_buffer_size.is_none() => {
+                read_buffer_size = Some(choice(args.next(), &[4, 8, 16, 32, 64, 128])? * 1024);
+            }
+            "--sockets" if sockets.is_none() => {
+                sockets = Some(choice(args.next(), &SOCKET_COUNTS)?);
+            }
+            _ => return Err(ParseError::Usage),
+        }
+    }
+
+    Ok(Options {
+        fingerprint,
+        read_buffer_size: read_buffer_size.unwrap_or(MAX_FRAME_LEN),
+        sockets,
+    })
+}
 
 fn tls_configs() -> Result<(TlsAcceptor, TlsConnector)> {
     let pki = FixturePki::new()?;
@@ -87,9 +148,9 @@ fn select_data_protocol(
     Ok(response)
 }
 
-fn ws_config() -> WebSocketConfig {
+fn ws_config(read_buffer_size: usize) -> WebSocketConfig {
     WebSocketConfig::default()
-        .read_buffer_size(MAX_FRAME_LEN)
+        .read_buffer_size(read_buffer_size)
         .write_buffer_size(0)
         .max_write_buffer_size(2 * MAX_FRAME_LEN)
         .max_message_size(Some(MAX_FRAME_LEN))
@@ -97,7 +158,10 @@ fn ws_config() -> WebSocketConfig {
         .accept_unmasked_frames(false)
 }
 
-async fn socket_pair(tls: &(TlsAcceptor, TlsConnector)) -> Result<(Socket, Socket)> {
+async fn socket_pair(
+    tls: &(TlsAcceptor, TlsConnector),
+    read_buffer_size: usize,
+) -> Result<(Socket, Socket)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
     let client = async {
@@ -108,10 +172,13 @@ async fn socket_pair(tls: &(TlsAcceptor, TlsConnector)) -> Result<(Socket, Socke
         request
             .headers_mut()
             .insert(SEC_WEBSOCKET_PROTOCOL, DATA_SUBPROTOCOL.parse()?);
-        let (socket, response) =
-            client_async_with_config(request, TlsStream::Client(stream), Some(ws_config()))
-                .await
-                .map_err(|_| "client upgrade failed")?;
+        let (socket, response) = client_async_with_config(
+            request,
+            TlsStream::Client(stream),
+            Some(ws_config(read_buffer_size)),
+        )
+        .await
+        .map_err(|_| "client upgrade failed")?;
         if response
             .headers()
             .get(SEC_WEBSOCKET_PROTOCOL)
@@ -130,7 +197,7 @@ async fn socket_pair(tls: &(TlsAcceptor, TlsConnector)) -> Result<(Socket, Socke
             accept_hdr_async_with_config(
                 TlsStream::Server(stream),
                 select_data_protocol,
-                Some(ws_config()),
+                Some(ws_config(read_buffer_size)),
             )
             .await
             .map_err(|_| "server upgrade failed")?,
@@ -194,10 +261,11 @@ async fn measure(
     sockets: usize,
     download: bool,
     fingerprint: bool,
+    read_buffer_size: usize,
 ) -> Result<Duration> {
     let mut pairs = Vec::with_capacity(sockets);
     for i in 0..sockets {
-        let (server, client) = socket_pair(tls).await?;
+        let (server, client) = socket_pair(tls, read_buffer_size).await?;
         // The exit opens the WebSocket. Its frames towards the relay
         // (HTTP response bodies) are masked. Requests go the other way.
         let (sender, receiver) = if download {
@@ -235,33 +303,45 @@ async fn measure(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let fingerprint = match env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => false,
-        [flag] if flag == "--fingerprint" => true,
-        [flag] if flag == "--help" => {
-            println!("usage: ws_capacity [--fingerprint]");
+    let options = match parse_args(env::args().skip(1)) {
+        Ok(options) => options,
+        Err(ParseError::Help) => {
+            println!("{USAGE}");
             return Ok(());
         }
-        _ => return Err("usage: ws_capacity [--fingerprint]".into()),
+        Err(ParseError::Usage) => return Err(USAGE.into()),
     };
+    let socket_counts = options
+        .sockets
+        .as_ref()
+        .map_or(&SOCKET_COUNTS[..], std::slice::from_ref);
     let tls = tls_configs()?;
     println!(
-        "loopback_only=true mtls=ml-dsa-65+hybrid13 frame_bytes={} in_flight_bytes={} fingerprint={fingerprint}",
+        "loopback_only=true mtls=ml-dsa-65+hybrid13 frame_bytes={} in_flight_bytes={} fingerprint={} read_buffer_bytes={}",
         MAX_PAYLOAD_LEN,
-        IN_FLIGHT_FRAMES * MAX_PAYLOAD_LEN
+        IN_FLIGHT_FRAMES * MAX_PAYLOAD_LEN,
+        options.fingerprint,
+        options.read_buffer_size,
     );
     for download in [false, true] {
         let direction = if download { "download" } else { "upload" };
-        for sockets in SOCKET_COUNTS {
+        for &sockets in socket_counts {
             let elapsed = timeout(
                 Duration::from_secs(60),
-                measure(&tls, sockets, download, fingerprint),
+                measure(
+                    &tls,
+                    sockets,
+                    download,
+                    options.fingerprint,
+                    options.read_buffer_size,
+                ),
             )
             .await??;
             let rate = PAYLOAD_BYTES as f64 / elapsed.as_secs_f64() / 1048576.;
             println!(
-                "direction={direction} sockets={sockets} payload_bytes={PAYLOAD_BYTES} frames={TOTAL_FRAMES} elapsed_ms={} payload_mib_per_s={rate:.2} fingerprint={fingerprint}",
-                elapsed.as_millis()
+                "direction={direction} sockets={sockets} payload_bytes={PAYLOAD_BYTES} frames={TOTAL_FRAMES} elapsed_ms={} payload_mib_per_s={rate:.2} fingerprint={}",
+                elapsed.as_millis(),
+                options.fingerprint
             );
         }
     }
@@ -271,6 +351,48 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_defaults_keep_existing_workload() {
+        assert_eq!(
+            parse_args(std::iter::empty::<&str>()),
+            Ok(Options {
+                fingerprint: false,
+                read_buffer_size: MAX_FRAME_LEN,
+                sockets: None,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_composable_options_and_reject_duplicates() {
+        assert_eq!(
+            parse_args(["--fingerprint", "--read-kib", "64", "--sockets", "2"]),
+            Ok(Options {
+                fingerprint: true,
+                read_buffer_size: 64 * 1024,
+                sockets: Some(2),
+            })
+        );
+        for args in [
+            &["--sockets", "2", "--sockets", "4"][..],
+            &["--read-kib", "8", "--read-kib", "16"],
+            &["--fingerprint", "--fingerprint"],
+            &["--help", "--help"],
+            &["--read-kib", "3"],
+            &["--read-kib"],
+            &["--sockets", "3"],
+            &["--unknown"],
+        ] {
+            assert_eq!(parse_args(args), Err(ParseError::Usage), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn help_is_supported() {
+        assert_eq!(parse_args(["--help"]), Err(ParseError::Help));
+    }
+
     #[test]
     fn equal_total_work_and_unique_streams() {
         for sockets in SOCKET_COUNTS {

@@ -99,8 +99,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --locked -p tunnel-test-harness --example ws_capacity
+          cargo build --release --locked -p tunnel-test-harness --example ws_capacity --example sha256_capacity
           mkdir -p "$RUNNER_TEMP/http-load/sockets"
+          target/release/examples/sha256_capacity | tee "$RUNNER_TEMP/http-load/sockets/sha256.txt"
           for trial in 1 2 3; do
             echo "trial=$trial"
             target/release/examples/ws_capacity --fingerprint
@@ -115,5 +116,6 @@ jobs:
             ${{ runner.temp }}/http-load/*/report.json
             ${{ runner.temp }}/http-load/*/report.html
             ${{ runner.temp }}/http-load/sockets/transport.txt
+            ${{ runner.temp }}/http-load/sockets/sha256.txt
           retention-days: 14
           if-no-files-found: error

@@ -79,28 +79,160 @@ against the chosen release and actual deployment.
 #### HTTP proxy measurements
 
 The target is **1,000 successful requests/s per exit for every payload
-size**. The local baseline on 17 December 2026 UTC missed that target.
-These separate HTTP/2 trials used one 10-core Apple M1 Pro with 16 GiB of
-RAM. The generator, TLS Redis, relay, two direct mTLS WebSocket exits and
-two loopback origins shared that machine with other verification work.
-The release builds had SHA-256 prefixes `04c32b216f69` (relay) and
-`d8bd89750be0` (exit node). Neither CloudFront nor Envoy was in this path.
+size**. The [capacity check](http-load.md#check-1000-successful-requests-per-second-per-exit)
+failed on 17 December 2026 UTC. Use the individual rates when sizing a
+deployment. The 4 MiB target alone needs 33.55 Gbit/s per exit for the
+response bodies, before accounting for headers and encryption.
 
-| Synthetic profile | Duration | Workers | Valid replies | Exit A req/s | Exit B req/s | Overall p95 |
+The caller, TLS Redis, relay, two direct mTLS WebSocket exits and two
+HTTP origins ran on the same machine in each test. The caller used three
+HTTP/2 connections. Each group step lasted 335 seconds with 12 requests
+in flight and a limit of 2,950 starts/s. The separate pinned runs lasted
+60 seconds per exit and size, with 16 requests in flight and up to 1,800
+starts/s. Each step had 64 warm-up calls. Rates include time to drain
+outstanding requests. CloudFront, Envoy and the public network are outside
+these measurements.
+
+##### Isolated AWS host
+
+The [disposable test](http-load-ec2.md) used a 16-core Graviton
+`c8g.4xlarge` in Northern Virginia, the attested Linux Arm release for
+`3248f9e3` and Node 26.15.0. All 2,236,421 group calls and 521,757
+pinned calls matched their origin receipts. Each exit rotated once
+per group step. Both exits exceeded the target on average for 256 B and
+64 KiB. Each fell below 1,000 responses in one of 335 full seconds at
+each of those sizes. Both missed the target in every full second for
+1 MiB uploads and 4 MiB replies.
+
+| Payload | Pinned A req/s | Pinned B req/s | Group A req/s | Group B req/s | Group p95 | Valid group calls |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 256 B read | 335 s | 12 | 728,835 | 1,087.80 | 1,087.80 | 7.76 ms |
-| 64 KiB each way | 30 s | 16 | 39,195 | 652.71 | 652.74 | 20.59 ms |
-| 1 MiB upload | 30 s | 16 | 8,639 | 143.59 | 143.63 | 84.67 ms |
-| 4 MiB download | 30 s | 16 | 3,924 | 65.22 | 65.22 | 211.33 ms |
+| 256 B reply | 1,799.91 | 1,799.91 | 1,468.59 | 1,468.59 | 3.58 ms | 983,962 |
+| 64 KiB each way | 1,799.89 | 1,799.92 | 1,314.94 | 1,314.94 | 5.24 ms | 881,020 |
+| 1 MiB upload | 483.62 | 485.92 | 419.95 | 419.95 | 17.01 ms | 281,375 |
+| 4 MiB reply | 262.57 | 263.42 | 134.41 | 134.41 | 47.30 ms | 90,064 |
 
-Every reply matched its origin receipt. Both exits rotated once during
-the small-response trial. Each fell below 1,000 completions in 94 of
-335 full seconds. Separate 60-second small-response tests routed solely
-to A and then solely to B measured 1,583.90 and 1,617.16 requests/s.
-These are diagnostic samples. The [capacity check](http-load.md#check-1000-successful-requests-per-second-per-exit)
-now runs **each** group workload for 335 seconds with rotation and
-fails on any individual miss. Run it on the proposed deployment hardware
-before committing to that traffic level.
+For 4 MiB group replies the relay used 3.65 CPU cores, the exits together
+used 2.85 and the caller used 1.58. Sampled peak RSS was 48.9 MiB for the relay,
+38.3 MiB for exit A and 38.8 MiB for B. The relay actor spent at least 94%
+of elapsed time handling commands, including time spent waiting within
+a command. The same counter was 45% on uploads. Every size used a new
+stack. These results describe a single host with loopback networking.
+
+##### CPU samples on the isolated AWS host
+
+Four separate 12 s HTTP/2 diagnostics pinned exit A at 12 concurrent
+requests. Linux `perf` sampled user-space CPU at 99 Hz for six seconds
+during each step. The binaries matched the AWS capacity run. The profiler
+used the updated [symbol classifier](../scripts/http_load_profile.py).
+All 108,789 calls reused the caller connection and matched origin receipts.
+The SHA-256 and AES/GCM columns are subsets of the adjacent process total.
+
+| Payload | Calls | Relay samples | SHA-256 | AES/GCM | Exit samples | SHA-256 | AES/GCM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply | 62,801 | 1,780 | 4 | 42 | 984 | 0 | 25 |
+| 64 KiB each way | 37,101 | 1,473 | 70 | 117 | 989 | 86 | 44 |
+| 1 MiB upload | 6,131 | 993 | 1 | 117 | 1,044 | 211 | 75 |
+| 4 MiB reply | 2,756 | 1,038 | 366 | 200 | 599 | 0 | 85 |
+
+SHA-256 accounted for 35.3% of the relay samples on large replies and
+20.2% of exit samples on large uploads. This follows the receiver's
+[replay check](protocol.md#delivery-guarantees-and-side-effects).
+An earlier capture on the same host gave 31.8% and 18.9% respectively.
+Optimized symbols can be shared or inlined, so these figures cannot
+identify the caller of every digest. No sample was classified as
+post-quantum work. This short, warmed test cannot estimate the cost of
+enrollment, establishing a new tunnel or rotating a certificate.
+
+##### Laptop
+
+The 10-core Apple M1 Pro with 16 GiB of RAM also ran integration checks.
+This release-mode build preceded the final decoder refactor in
+`3248f9e3`. Its SHA-256 prefixes were `eb381d854461` for the relay and
+`6342169c84bb` for the exit. The caller used Node 26.0.0.
+
+| Payload | Pinned A req/s | Pinned B req/s | Group A req/s | Group B req/s | Group p95 | Valid group calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply | 1,687.26 | 1,663.21 | 1,100.94 | 1,100.95 | 8.38 ms | 737,668 |
+| 64 KiB each way | 1,564.67 | 1,712.86 | 764.96 | 764.95 | 13.90 ms | 512,526 |
+| 1 MiB upload | 470.97 | 446.26 | 223.47 | 223.47 | 44.67 ms | 149,730 |
+| 4 MiB reply | 197.51 | 204.78 | 84.51 | 84.51 | 108.67 ms | 56,627 |
+
+Every one of the 1,456,551 group calls and 476,901 pinned calls matched
+its origin receipt. Each exit rotated once per group step and stayed in
+the same session. The small group test passed on average. A and B fell
+below 1,000 completions in 135 and 136 of the 335 full seconds.
+
+In the 4 MiB group run the relay used 2.37 CPU cores on average. Each
+exit used 0.71 and the generator used 1.09. Peak sampled resident memory
+was 40 MiB at the relay, 43 MiB at A and 44.5 MiB at B. Sampling about
+once per second can miss brief peaks.
+
+##### Linux CI
+
+The [four-core x86-64 run](https://github.com/andymac4182/agentuplink/actions/runs/49986105350)
+used `3248f9e3` and Node 26.13.1. The small pinned calls reached the
+target on average. Every group step missed it. All 624,745 group and
+295,143 pinned requests succeeded and matched the origins. Both exits
+rotated once per group step. Throughput was the only failed check.
+
+| Payload | Pinned A req/s | Pinned B req/s | Group A req/s | Group B req/s | Group p95 | Valid group calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply | 1,324.57 | 1,335.23 | 457.53 | 457.52 | 15.58 ms | 306,548 |
+| 64 KiB each way | 854.92 | 878.92 | 340.46 | 340.45 | 21.31 ms | 228,114 |
+| 1 MiB upload | 189.54 | 188.49 | 95.39 | 95.38 | 78.02 ms | 63,916 |
+| 4 MiB reply | 72.97 | 73.15 | 39.04 | 39.04 | 169.60 ms | 26,167 |
+
+During 4 MiB group downloads the relay averaged 1.63 CPU cores, the
+exits together used 1.06 and the caller used 0.72. They shared four
+cores with the origins, Redis and the runner.
+
+##### Upload pressure on the laptop
+
+In a separate 30 s test of the laptop pair above, 26 of 10,387 one-MiB
+POSTs had an unknown outcome at 64 concurrent requests. The synthetic
+origins counted 25 interrupted bodies and no rejected bodies. The caller
+did not retry. An exit could run out of temporary queue space for the
+retained payload and its encoded copy.
+
+The revised relay keeps the existing bridge permits while waiting for
+space to admit a chunk. It rechecks the stream before assigning a sequence
+number. In three 45 s trials with 36, 48 and 64 in flight, all 56,218
+requests matched their receipts. There were no interrupted bodies or
+unknown outcomes. Average per-exit throughput decreased from 211 to
+204 requests/s across the three steps. The tested binary hashes begin
+with `d1fffb7d2e2c` and `5ea2e10c51eb`. Both tests used Node 26.15.0.
+
+##### Allocation and transport diagnostics
+
+The [allocation diagnostic](http-load.md#locate-cpu-and-allocation-costs)
+on the M1 Pro counted new allocations across 16 validated calls per
+process and size, four at a time. It included setup and memory freed
+during the test. Both builds used the same measurement scripts and
+Node 26.15.0. The earlier pair had SHA-256 prefixes `04c32b216f69` and
+`d8bd89750be0`. The newer pair is the one in the laptop table.
+
+| Payload | Relay MiB per call, earlier → newer | Exit MiB per call, earlier → newer |
+| --- | ---: | ---: |
+| 256 B reply | 0.259 → 0.253 | 0.106 → 0.099 |
+| 64 KiB each way | 1.46 → 0.99 | 1.08 → 0.73 |
+| 1 MiB upload | 12.87 → 7.28 | 8.49 → 5.39 |
+| 4 MiB reply | 32.55 → 18.93 | 29.21 → 16.85 |
+
+In a separate [digest comparison](http-load.md#what-does-cryptography-cost)
+on this Mac, the median of seven one-thread trials on a reused 64 KiB
+buffer was 2,036 MiB/s for `sha2` and 2,282 MiB/s for `aws-lc-rs`.
+Both matched known SHA-256 vectors and produced identical digests. These
+numbers measure hashing alone. Even the higher rate falls short of
+fingerprinting 4,000 MiB/s on a single thread.
+
+The [WebSocket comparison](http-load.md#does-another-websocket-help)
+held the total in-flight allowance at 256 KiB across one, two or four
+data sockets. With SHA-256 enabled, median download speeds were 679,
+1,248 and 1,720 MiB/s across seven trials per configuration. Uploads
+reached 744, 1,232 and 1,718 MiB/s. A second socket merits a full HTTP
+trial. Even four fell short of the 4,000 MiB/s download goal in this
+transport test. The shipping tunnel still uses one control and one
+data socket per exit with a temporary replacement during rotation.
 
 #### Echo and MCP
 

@@ -162,6 +162,19 @@ test('profiles distinguish cumulative allocations, CPU time and wall samples wit
   assert.match(linux, /User-space CPU samples/)
   assert.match(linux, /1,212/)
   assert.doesNotMatch(linux, /3,456/)
+  assert.doesNotMatch(linux, /Inside TLS and cryptography/)
+  const groups = {sha256:1015, aesGcm:197, chachaPoly:0, otherDigest:0, postQuantum:0, publicKey:0,
+    handshake:0, record:0, tlsLibrary:0, provider:0}
+  stacks.cpu.cryptoGroups = groups
+  const details = renderOne({...cpu, platform:'linux'})
+  assert.match(details, /Inside TLS and cryptography/)
+  assert.match(details, /SHA-256[\s\S]*1,015/)
+  assert.match(details, /AES, GCM and GHASH[\s\S]*197/)
+  assert.doesNotMatch(renderOne(cpu), /Inside TLS and cryptography/)
+  for (const bad of [{...groups, sha256:1016},{...groups, record:-1},{...groups,[injected]:0}]) {
+    stacks.cpu.cryptoGroups = bad
+    assert.doesNotMatch(renderOne({...cpu, platform:'linux'}), /Inside TLS and cryptography|UNTRUSTED_SYMBOL/)
+  }
   assert.doesNotMatch(renderOne({...cpu, status:'partial'}), /Wall-clock stack samples/)
 })
 
@@ -290,4 +303,54 @@ test('surfaces uncertain POSTs and rejects receipt mismatches without echoing in
   assert.match(html, /Uncertain POST outcomes are conservatively counted as failures/)
   assert.match(html, /Unavailable|Exit A/)
   assert.doesNotMatch(html, /token-leak|<script>/)
+})
+
+test('shows bounded local origin evidence, including failed-step receipt diagnostics', () => {
+  const html = render(report({
+    steps: [step({
+      metrics: {},
+      originReceipts: { a: 18, b: 17 },
+      originConnections: 3,
+      originAborted: { a: 2, b: 1 },
+      originRejected: { a: 4, b: 5 },
+      failures: ['RECEIPT_RECONCILIATION_FAILED'],
+    })],
+  }))
+  assert.match(html, /Optional local diagnostics/)
+  assert.match(html, /Synthetic origin evidence/)
+  assert.match(html, /Validated receipts · Origin A/)
+  assert.match(html, /Aborted bodies · Origin B/)
+  assert.match(html, /Rejected requests · Origin A/)
+  assert.match(html, />18</)
+  assert.match(html, />5</)
+  assert.match(html, /receipt reconciliation failed/)
+  assert.match(html, /exclude warm-ups/)
+})
+
+test('keeps missing or hostile origin diagnostics unavailable and suppresses them remotely', () => {
+  const missing = render(report({ steps: [step({ metrics: {} })] }))
+  assert.match(missing, /Synthetic origin evidence/)
+  assert.match(missing, /Validated receipts · Origin A.*Unavailable/)
+  assert.match(missing, /Aborted bodies · Origin B.*Unavailable/)
+
+  const hostile = render(report({ steps: [step({
+    metrics: {},
+    originReceipts: { a: '<script>origin-secret</script>', b: 1_000_001 },
+    originConnections: 1e20,
+    originAborted: { a: {}, b: -1 },
+    originRejected: { a: 0, b: 'not-a-count' },
+  })] }))
+  assert.doesNotMatch(hostile, /origin-secret|<script>|1,000,001|100000000000000000000/)
+  assert.match(hostile, /Unavailable/)
+
+  const remote = render(report({
+    target: 'aws',
+    steps: [step({
+      originReceipts: { a: 18, b: 17 },
+      originConnections: 3,
+      originAborted: { a: 2, b: 1 },
+      originRejected: { a: 4, b: 5 },
+    })],
+  }))
+  assert.doesNotMatch(remote, /Synthetic origin evidence|Validated receipts · Origin A|Aborted bodies/)
 })

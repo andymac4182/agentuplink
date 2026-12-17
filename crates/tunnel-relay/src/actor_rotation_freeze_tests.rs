@@ -2920,6 +2920,368 @@ fn attach_http(fixture: &mut FreezeFixture) -> super::http_stream::HttpStreamWat
     watchers
 }
 
+fn submit_http(
+    fixture: &mut FreezeFixture,
+    body: Vec<u8>,
+) -> oneshot::Receiver<Result<super::HttpWrite, EchoOutcome>> {
+    let (response, rx) = oneshot::channel();
+    fixture.actor.write_echo_stream(
+        fixture.key.clone(),
+        STREAM_ID,
+        OPERATION_ID.to_owned(),
+        body,
+        super::StreamWriteReply::Http(response),
+    );
+    rx
+}
+
+fn pump_for_fixture(
+    fixture: &FreezeFixture,
+) -> (
+    crate::http::forward::ActorWriter,
+    mpsc::Receiver<super::Command>,
+) {
+    let mut handle = super::RelayHandle::spawn(
+        fixture.actor.options.clone(),
+        std::sync::Arc::new(tunnel_catalog::MemoryCatalog::new()),
+    );
+    let (tx, rx) = mpsc::channel(4);
+    handle.tx = tx;
+    handle.actor_completion = super::ActorCompletion::default();
+    let writer = crate::http::forward::ActorWriter::for_http_test(
+        handle,
+        fixture.key.clone(),
+        STREAM_ID,
+        OPERATION_ID.to_owned(),
+    );
+    (writer, rx)
+}
+
+#[tokio::test]
+async fn http_budget_wait_pump_keeps_handoff_credit_and_can_still_reset() {
+    use tunnel_http_bridge::{
+        Execution, HttpErrorCode, OutboundEnd, ResetDetail, channel, pump_outbound,
+    };
+    for close_stream in [false, true] {
+        let mut fixture = FreezeFixture::new("http-pump-cancel", false);
+        let _watchers = attach_http(&mut fixture);
+        let (writer, mut commands) = pump_for_fixture(&fixture);
+        let (bridge, rx, stats) = channel(128);
+        let budget = fixture.session().queue_budget.clone();
+        let held = budget.data_limit() - budget.used();
+        assert!(budget.reserve_data(held));
+        let wait_bytes = || {
+            budget
+                .usage
+                .waiting_http_bytes
+                .load(super::Ordering::Acquire)
+        };
+        bridge.send_data(vec![1; 128].into()).await.unwrap();
+        let pump = pump_outbound(rx, writer);
+        tokio::pin!(pump);
+        assert!(futures_util::poll!(pump.as_mut()).is_pending());
+        fixture.actor.handle(commands.try_recv().unwrap()).await;
+        assert!(futures_util::poll!(pump.as_mut()).is_pending());
+        assert_eq!(fixture.relay_last_emitted(), 0);
+        assert_eq!(wait_bytes(), 128);
+        assert_eq!(stats.queued(), 128);
+        assert_eq!(bridge.available_credit(), 0);
+        assert!(futures_util::poll!(Box::pin(bridge.send_data(vec![2; 1].into()))).is_pending());
+        let reset = ResetDetail {
+            code: HttpErrorCode::Cancelled,
+            execution: Execution::Unknown,
+        };
+        let expected = if close_stream {
+            fixture.stream().closed.cancel();
+            OutboundEnd::CarrierClosed
+        } else {
+            assert!(bridge.reset(reset));
+            OutboundEnd::Reset(reset)
+        };
+        assert!(futures_util::poll!(pump.as_mut()).is_pending());
+        assert_eq!(wait_bytes(), 0);
+        let command = commands.try_recv().unwrap();
+        assert!(matches!(command, super::Command::ResetHttpStream { .. }));
+        fixture.actor.handle(command).await;
+        assert_eq!(pump.await, expected);
+        assert!(commands.is_empty());
+        assert_eq!(stats.queued(), 0);
+        assert_eq!(bridge.available_credit(), 128);
+        assert_eq!(fixture.stream().send_bytes, 0);
+        assert!(fixture.stream().pending_records.is_empty());
+        // A full data lane defers the ordered RESET. Explicit cancellation
+        // also sends one immediate CANCEL. A carrier failure stays unknown.
+        assert_eq!(fixture.relay_last_emitted(), 0);
+        assert!(fixture.old_rx.is_empty());
+        let control = fixture.drain_control();
+        if close_stream {
+            assert!(control.is_empty());
+            assert_eq!(
+                fixture.stream().pending_terminal,
+                Some(Terminal::Reset(
+                    tunnel_protocol::reset_reason::ADAPTER_FAILURE
+                ))
+            );
+        } else {
+            assert!(matches!(control.as_slice(),
+                [ControlMessage::Cancel(cancel)] if cancel.stream_id == STREAM_ID));
+            assert_eq!(
+                fixture.stream().pending_terminal,
+                Some(Terminal::Reset(tunnel_protocol::reset_reason::CANCELLED))
+            );
+        }
+        budget.release(held);
+        fixture.actor.retry_failed_terminals(&fixture.key);
+        fixture.actor.retry_failed_terminals(&fixture.key);
+        assert!(fixture.drain_control().is_empty());
+        assert_eq!(
+            sequenced(&drain_data(&mut fixture.old_rx)),
+            vec![(FrameKind::Reset, 1, fixture.attempt.old_generation)],
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_budget_wait_pump_retries_only_uncommitted_data_across_rotation() {
+    use tunnel_http_bridge::{OutboundEnd, channel, pump_outbound};
+    let mut fixture = FreezeFixture::new("http-pump-rotate", false);
+    let _watchers = attach_http(&mut fixture);
+    let (writer, mut commands) = pump_for_fixture(&fixture);
+    let (bridge, rx, stats) = channel(128);
+    let budget = fixture.session().queue_budget.clone();
+    let held = budget.data_limit() - budget.used();
+    assert!(budget.reserve_data(held));
+    bridge.send_data(vec![3; 128].into()).await.unwrap();
+    let pump = pump_outbound(rx, writer);
+    tokio::pin!(pump);
+    assert!(futures_util::poll!(pump.as_mut()).is_pending());
+    fixture.actor.handle(commands.try_recv().unwrap()).await;
+    assert!(futures_util::poll!(pump.as_mut()).is_pending());
+    budget.release(held);
+    assert!(futures_util::poll!(pump.as_mut()).is_pending());
+    // Another stream consumes the space between wake and actor admission.
+    assert!(budget.reserve_data(held));
+    fixture.actor.handle(commands.try_recv().unwrap()).await;
+    assert!(futures_util::poll!(pump.as_mut()).is_pending());
+    assert_eq!(stats.queued(), 128);
+    assert!(commands.is_empty());
+    assert_eq!(fixture.relay_last_emitted(), 0);
+    fixture.quiesce();
+    assert!(fixture.complete_barrier().is_empty());
+    assert_eq!(fixture.relay_fence().entries[0].last_emitted, 0);
+    budget.release(held);
+    assert!(futures_util::poll!(pump.as_mut()).is_pending());
+    fixture.actor.handle(commands.try_recv().unwrap()).await;
+    assert_eq!(fixture.stream().pending_record_bytes, 128);
+    fixture.connector_frozen(0).await;
+    fixture.connector_drained().await;
+    assert!(sequenced(&drain_data(&mut fixture.old_rx)).is_empty());
+    assert_eq!(fixture.relay_last_emitted(), 0);
+    assert!(futures_util::poll!(pump.as_mut()).is_pending());
+    fixture.connector_committed().await;
+    assert!(futures_util::poll!(pump.as_mut()).is_pending());
+    assert_eq!(stats.queued(), 0);
+    assert_eq!(fixture.stream().send_bytes, 128);
+    assert_eq!(
+        sequenced(&drain_data(&mut fixture.candidate_rx)),
+        vec![(FrameKind::Data, 1, fixture.attempt.new_generation)]
+    );
+    assert!(sequenced(&drain_data(&mut fixture.old_rx)).is_empty());
+    assert!(commands.is_empty());
+    bridge.finish().unwrap();
+    drop(bridge);
+    assert!(futures_util::poll!(pump.as_mut()).is_pending());
+    fixture.actor.handle(commands.try_recv().unwrap()).await;
+    assert_eq!(pump.await, OutboundEnd::Finished);
+    assert_eq!(
+        sequenced(&drain_data(&mut fixture.candidate_rx)),
+        vec![(FrameKind::Fin, 2, fixture.attempt.new_generation)]
+    );
+}
+
+#[tokio::test]
+async fn http_budget_wait_preserves_payload_sequence_and_control_headroom() {
+    let mut fixture = FreezeFixture::new("http-budget-pressure", false);
+    let _watchers = attach_http(&mut fixture);
+    let budget = fixture.session().queue_budget.clone();
+    let initial = budget.used();
+    let held = budget.data_limit() - initial;
+    assert!(budget.reserve_data(held));
+    let body = vec![9; wire::MAX_BODY_BYTES];
+    let ptr = body.as_ptr();
+    let needed = body.len() * 2 + tunnel_protocol::HEADER_LEN;
+    let before = fixture.stream().sequence.snapshot();
+    let Ok(Ok(super::HttpWrite::Waiting(wait))) = submit_http(&mut fixture, body).try_recv() else {
+        panic!("expected a pre-commit wait")
+    };
+    assert_eq!(wait.body.as_ptr(), ptr);
+    assert_eq!(wait.key, fixture.key);
+    assert_eq!(wait.operation_id, OPERATION_ID);
+    assert!(fixture.stream().pending_records.is_empty());
+    assert_eq!(fixture.stream().sequence.snapshot(), before);
+    assert!(fixture.old_rx.is_empty());
+    assert_eq!(budget.used(), budget.data_limit());
+    {
+        let writable = wait.writable();
+        tokio::pin!(writable);
+        assert!(futures_util::poll!(writable.as_mut()).is_pending());
+        assert!(budget.reserve_control(budget.control_reserved()));
+        budget.release(budget.control_reserved() + needed - 1);
+        assert!(futures_util::poll!(writable.as_mut()).is_pending());
+        budget.release(1);
+        assert!(writable.await);
+    }
+    // Another exchange may win the race for room. Retrying admission
+    // returns the identical unsequenced allocation again.
+    assert!(budget.reserve_data(needed));
+    let Ok(Ok(super::HttpWrite::Waiting(wait))) = submit_http(&mut fixture, wait.body).try_recv()
+    else {
+        panic!("room is never promised by a wake")
+    };
+    assert_eq!(wait.body.as_ptr(), ptr);
+    assert_eq!(fixture.stream().sequence.snapshot(), before);
+    budget.release(held);
+    assert!(wait.writable().await, "release before first poll");
+    assert!(matches!(
+        submit_http(&mut fixture, wait.body).try_recv(),
+        Ok(Ok(super::HttpWrite::Accepted))
+    ));
+    assert_eq!(budget.used(), initial + needed);
+    let frames = drain_data(&mut fixture.old_rx);
+    let [Observed::Frame(frame)] = frames.as_slice() else {
+        panic!("expected exactly one frame")
+    };
+    assert_eq!(frame.sequence, 1);
+    assert_eq!(frame.payload, vec![9; wire::MAX_BODY_BYTES]);
+    assert_eq!(budget.used(), initial + wire::MAX_BODY_BYTES);
+}
+
+#[tokio::test]
+async fn http_budget_wait_is_bounded_and_cancelled_with_the_stream() {
+    use std::sync::atomic::Ordering;
+    let mut fixture = FreezeFixture::new("http-budget-closed", false);
+    let _watchers = attach_http(&mut fixture);
+    let budget = fixture.session().queue_budget.clone();
+    let held = budget.data_limit() - budget.used();
+    assert!(budget.reserve_data(held));
+    let waiting = || budget.usage.waiting_http_bytes.load(Ordering::Acquire);
+    let Ok(Ok(super::HttpWrite::Waiting(wait))) =
+        submit_http(&mut fixture, vec![1; 256]).try_recv()
+    else {
+        panic!("temporary pressure should be recoverable")
+    };
+    assert_eq!(waiting(), 256);
+    // A cancelled bridge can also drop its reply before reading it.
+    drop(submit_http(&mut fixture, vec![1; 512]));
+    assert_eq!(waiting(), 256);
+    {
+        let writable = wait.writable();
+        tokio::pin!(writable);
+        assert!(futures_util::poll!(writable.as_mut()).is_pending());
+        fixture.stream().closed.cancel();
+        assert!(!writable.await);
+    }
+    drop(wait);
+    assert_eq!(waiting(), 0);
+    assert_eq!(fixture.relay_last_emitted(), 0);
+    assert!(fixture.old_rx.is_empty());
+    budget.release(held);
+    let small = super::QueueBudget::with_control_reserve(1024, 128);
+    assert!(!super::http_stream::temporarily_full(&small, 512, 0));
+    let acquire = || {
+        super::HttpWrite::wait(
+            fixture.key.clone(),
+            OPERATION_ID.to_owned(),
+            vec![2; 400],
+            small.clone(),
+            CancellationToken::new(),
+        )
+    };
+    let first = acquire().unwrap();
+    let _second = acquire().unwrap();
+    assert!(matches!(
+        acquire(),
+        Err(EchoOutcome::Failure {
+            code: "RESOURCE_EXHAUSTED",
+            ..
+        })
+    ));
+    drop(first);
+    assert!(acquire().is_ok());
+}
+
+#[tokio::test]
+async fn http_budget_wait_rechecks_expiry_before_dispatch() {
+    let mut fixture = FreezeFixture::new("http-budget-expiry", false);
+    let _watchers = attach_http(&mut fixture);
+    let budget = fixture.session().queue_budget.clone();
+    let held = budget.data_limit() - budget.used();
+    assert!(budget.reserve_data(held));
+    let Ok(Ok(super::HttpWrite::Waiting(wait))) = submit_http(&mut fixture, vec![1; 64]).try_recv()
+    else {
+        panic!("expected pressure before expiry")
+    };
+    fixture
+        .actor
+        .session_mut(&fixture.key)
+        .unwrap()
+        .streams
+        .get_mut(&STREAM_ID)
+        .unwrap()
+        .consumer_expires_at = Utc::now() - Duration::seconds(1);
+    budget.release(held);
+    assert!(wait.writable().await);
+    assert!(matches!(
+        submit_http(&mut fixture, wait.body).try_recv(),
+        Ok(Err(EchoOutcome::Failure {
+            code: "AUTHORIZATION_EXPIRED",
+            execution: "not_dispatched"
+        }))
+    ));
+    assert_eq!(fixture.relay_last_emitted(), 0);
+    assert!(fixture.old_rx.is_empty());
+}
+
+#[tokio::test]
+async fn http_budget_wait_keeps_a_parked_head_charged_ahead_of_fin() {
+    let mut fixture = FreezeFixture::new("http-budget-fifo", false);
+    let _watchers = attach_http(&mut fixture);
+    let key = fixture.key.clone();
+    let budget = fixture.session().queue_budget.clone();
+    let tx = fixture.session().data_tx().unwrap().clone();
+    while tx.try_send(DataOutbound::Close).is_ok() {}
+    let mut rx = submit_http(&mut fixture, vec![2; 128]);
+    assert!(
+        fixture
+            .actor
+            .finish_http_stream(&key, STREAM_ID, OPERATION_ID)
+    );
+    let _ = drain_data(&mut fixture.old_rx);
+    let held = budget.data_limit() - budget.used();
+    assert!(budget.reserve_data(held));
+    fixture.actor.retry_writer_held_http();
+    assert!(matches!(
+        rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert_eq!(fixture.stream().pending_record_bytes, 128);
+    assert_eq!(fixture.stream().pending_terminal, Some(Terminal::Fin));
+    assert_eq!(budget.used(), budget.data_limit());
+    assert!(fixture.old_rx.is_empty());
+    budget.release(held);
+    fixture.actor.retry_writer_held_http();
+    assert!(matches!(rx.try_recv(), Ok(Ok(super::HttpWrite::Accepted))));
+    let generation = fixture.attempt.old_generation;
+    assert_eq!(
+        sequenced(&drain_data(&mut fixture.old_rx)),
+        vec![
+            (FrameKind::Data, 1, generation),
+            (FrameKind::Fin, 2, generation),
+        ]
+    );
+    assert!(fixture.actor.http_maintenance.writer_held.is_empty());
+}
+
 /// Gate-4 review item 1: the post-command HTTP maintenance must not visit
 /// every device's streams for every command.  Per-frame commands name their
 /// session, and a session's streams are visited only when its writer-freeze

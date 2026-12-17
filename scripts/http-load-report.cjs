@@ -134,6 +134,7 @@ const MAX_BYTES = 1_000_000_000_000_000
 const MAX_DURATION_MS = 86_400_000
 const MAX_LATENCY_MS = 86_400_000
 const MAX_CONCURRENCY = 1_000_000
+const MAX_ORIGIN_COUNT = 1_000_000
 
 function escapeHtml(value) {
   return String(value)
@@ -289,6 +290,11 @@ function safeExits(input) {
   return Object.fromEntries(EXIT_KEYS.map((key) => [key, count(source[key])]))
 }
 
+function safeOriginPair(input) {
+  const source = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
+  return Object.fromEntries(['a', 'b'].map((key) => [key, count(source[key], MAX_ORIGIN_COUNT)]))
+}
+
 function derivedExitRate(exitCount, elapsedMs) {
   if (exitCount === null || elapsedMs === null || elapsedMs <= 0) return null
   const value = exitCount * 1000 / elapsedMs
@@ -343,9 +349,30 @@ function expectedExitKeys(target, selector) {
 }
 
 const PROFILE_CATEGORIES = Object.freeze({
-  io:'Socket I/O', crypto:'Cryptography', memory:'Memory operations', http:'HTTP',
+  io:'Socket I/O', crypto:'TLS and cryptography', memory:'Memory operations', http:'HTTP',
   tunnel:'Tunnel', redis:'Redis', runtime:'Runtime', wait:'Waiting', other:'Other',
 })
+
+const CRYPTO_GROUPS = Object.freeze({
+  sha256:'SHA-256', aesGcm:'AES, GCM and GHASH', chachaPoly:'ChaCha and Poly1305',
+  otherDigest:'Other digests, HMAC and key derivation', postQuantum:'ML-KEM and ML-DSA',
+  publicKey:'Classical public keys', handshake:'Handshake and certificate handling',
+  record:'Record processing and AEAD', tlsLibrary:'Other rustls work', provider:'Other crypto library work',
+})
+
+// Only show details when they reconcile with both totals. Old reports
+// contain no such measurements, so an absent breakdown cannot imply zero.
+function cryptoSamples(stacks) {
+  const keys = Object.keys(CRYPTO_GROUPS)
+  for (const stack of stacks) {
+    const groups = stack?.cryptoGroups
+    if (!groups || Array.isArray(groups) || typeof groups !== 'object' ||
+        Object.keys(groups).length !== keys.length) return null
+    const values = keys.map(key => count(groups[key]))
+    if (values.includes(null) || values.reduce((a,b) => a+b,0) !== count(stack.categories?.crypto)) return null
+  }
+  return keys.map(key => [CRYPTO_GROUPS[key], ...stacks.map(stack => stack.cryptoGroups[key])])
+}
 
 function safeProfile(input, ok) {
   if (input?.schema !== 1 || input.status !== 'ok' || !ok) return null
@@ -356,7 +383,8 @@ function safeProfile(input, ok) {
       PROFILE_CATEGORIES[key],
       ...Object.keys(roles).map(role => count(input.targets?.[role]?.stacks?.[kind]?.categories?.[key])),
     ])
-    return {kind, rows}
+    const crypto = cryptoSamples(Object.keys(roles).map(role => input.targets?.[role]?.stacks?.[kind]))
+    return {kind, rows, crypto}
   }
   if (input.mode !== 'alloc-relay' && input.mode !== 'alloc-exit') return null
   const role = input.mode === 'alloc-relay' ? 'relay' : 'a'
@@ -407,7 +435,10 @@ function normalizeStep(input, target) {
     generatorCpuMs: finiteNumber(input.generatorCpuMs),
     generatorPeakRssKiB: count(input.generatorPeakRssKiB),
     diagnostic: target === 'local' ? safeProfile(input.diagnostics, ok) : null,
-    originConnections: count(input.originConnections),
+    originReceipts: safeOriginPair(input.originReceipts),
+    originConnections: count(input.originConnections, MAX_ORIGIN_COUNT * 2),
+    originAborted: safeOriginPair(input.originAborted),
+    originRejected: safeOriginPair(input.originRejected),
     rotations: safeExits(input.rotations),
     processes: Object.fromEntries(['relay','exitA','exitB','redis','originA','originB'].map(name => [name, {
       cpu: finiteNumber(input.processes?.[name]?.cpuPercent, 0, 100000),
@@ -697,15 +728,29 @@ function renderProfileSamples({diagnostic}) {
   }
   const wall = kind === 'wall'
   const title = wall ? 'Wall-clock stack samples' : 'User-space CPU samples'
+  const detail = diagnostic.crypto ? table('Inside TLS and cryptography', ['Sampled work','Relay','Exit A'],
+    diagnostic.crypto.map(([name, r, e])=>[name,formatCount(r),formatCount(e)])) +
+    '<p class="muted">These counts split the TLS and cryptography row above. A SHA-256 sample can come from a frame fingerprint or another caller. Zero samples cannot rule out brief work such as certificate verification.</p>' : ''
   return table(title, ['Category','Relay','Exit A'],rows.map(([name, r, e])=>[name,formatCount(r),formatCount(e)])) +
     (wall ? '<p class="muted">macOS samples include waiting threads. The table counts frequently observed top frames. See process CPU for time on cores.</p>' :
-      '<p class="muted">Linux perf sampled user-space instructions. Kernel time and off-CPU waits are outside this sample.</p>')
+      '<p class="muted">Linux perf sampled user-space instructions. Kernel time and off-CPU waits are outside this sample.</p>') + detail
 }
 
 function renderMetrics(steps, target) {
   if (target !== 'local') return ''
+  const headings = steps.map(s => `${formatCount(s.concurrency)} workers`)
+  const originRows = [
+    ['Validated receipts · Origin A', ...steps.map(s => formatCount(s.originReceipts.a))],
+    ['Validated receipts · Origin B', ...steps.map(s => formatCount(s.originReceipts.b))],
+    ['New origin TCP', ...steps.map(s => formatCount(s.originConnections))],
+    ['Aborted bodies · Origin A', ...steps.map(s => formatCount(s.originAborted.a))],
+    ['Aborted bodies · Origin B', ...steps.map(s => formatCount(s.originAborted.b))],
+    ['Rejected requests · Origin A', ...steps.map(s => formatCount(s.originRejected.a))],
+    ['Rejected requests · Origin B', ...steps.map(s => formatCount(s.originRejected.b))],
+  ]
+  const origin = `${table('Synthetic origin evidence', ['Signal', ...headings], originRows)}
+  <p class="muted">Validated receipts are full measured requests and exclude warm-ups. Aborted bodies and rejected requests are bounded counter deltas since the previous origin snapshot, so they can include warm-up and finalization traffic. Unavailable means the field was absent or invalid, not zero.</p>`
   const keys = [...new Set(steps.flatMap(s => s.metrics.map(m => m.key)))]
-  if (!keys.length) return ''
   const rows = keys.map(key => [LOCAL_METRICS[key].label, ...steps.map(s => {
     const metric = s.metrics.find(item => item.key === key)
     return metric ? `${formatNumber(metric.value,2)} ${metric.unit}` : 'Unavailable'
@@ -718,13 +763,15 @@ function renderMetrics(steps, target) {
     if (peakCpu === null || peakRss === null) return summary
     return `${summary} · Peak ${formatNumber(peakCpu,1)}% · ${formatBytesPlain(peakRss * 1024)}`
   })])
-  const headings = steps.map(s => `${formatCount(s.concurrency)} workers`)
+  const relay = keys.length
+    ? `${table('Relay counters and sampled gauges',['Metric', ...headings],rows)}
+  <p class="muted">Gauge peaks come from start, end and one-second observations. Short events can fall between samples.</p>`
+    : ''
   const cpu = steps.some(s => s.processes.relay.cpu !== null)
     ? `${table('CPU and resident memory', ['Process', ...headings],processRows)}
     <p class="muted">One full core is 100%. Average CPU includes warm-up and setup. Memory is the resident size at the end of each step. Timed runs also show the highest CPU and resident memory observed at roughly one-second intervals. Short spikes can fall between samples.</p>` : ''
   return `<details><summary>Optional local diagnostics</summary>
-  ${table('Relay counters and sampled gauges',['Metric', ...headings],rows)}
-  <p class="muted">Gauge peaks come from start, end and one-second observations. Short events can fall between samples.</p>${cpu}</details>`
+  ${origin}${relay}${cpu}</details>`
 }
 
 function renderTimeline(s) {

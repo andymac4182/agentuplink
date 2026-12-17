@@ -41,6 +41,12 @@ CATEGORIES = (
     "other",
 )
 STACK_KINDS = ("cpu", "wall")
+# Split the crypto total without attributing a shared hash to a specific
+# caller. Only these labels and counts may leave the profiling process.
+CRYPTO_GROUPS = (
+    "sha256", "aesGcm", "chachaPoly", "otherDigest", "postQuantum",
+    "publicKey", "handshake", "record", "tlsLibrary", "provider",
+)
 ERRORS = frozenset(
     {
         "already_started",
@@ -76,7 +82,7 @@ PERF_REPORT_TIMEOUT = 10.0
 
 _SIZE_RE = re.compile(rb"\[size=([0-9]{1,20})\]")
 _SAMPLE_ROW_RE = re.compile(r"^\s*(.*?)\s+\(in [^)]*\)\s+([0-9]+)\s*$")
-_PERF_SYMBOL_RE = re.compile(r"\[(?:\.|k|g|u)\]\s+(.+?)\s*$")
+_PERF_SYMBOL_RE = re.compile(r"\[[.kgu]\]\s+")
 
 # Keep blocking stacks out of CPU totals while retaining a fixed vocabulary.
 _WAIT_RE = re.compile(
@@ -98,7 +104,17 @@ _CATEGORY_TERMS = {
         "rustls",
         "sha2",
         "sha256",
-        "tls",
+        "aes_gcm",
+        "aes_v8",
+        "aesni",
+        "ghash",
+        "poly1305",
+        "ml_kem",
+        "mlkem",
+        "ml_dsa",
+        "mldsa",
+        "ed25519",
+        "x25519",
     ),
     "http": ("axum", "h2", "http", "hyper", "tungstenite", "websocket"),
     "tunnel": ("carrier", "frame", "stream", "tunnel"),
@@ -159,15 +175,51 @@ def classify_symbol(symbol: str) -> str:
         return "wait"
     if _IO_RE.search(lowered):
         return "io"
+    # Thread-local storage helpers also use the abbreviation TLS.
+    if "__tls_get_addr" in lowered or "thread_local" in lowered:
+        return "runtime"
     for category, terms in _CATEGORY_TERMS.items():
         if any(
             (re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", lowered) is not None)
-            if term in {"h2", "http", "tls"}
+            if term in {"h2", "http"}
             else term in lowered
             for term in terms
         ):
             return category
     return "other"
+
+
+def crypto_group(symbol: str) -> str:
+    """Classify one crypto sample by the most specific visible symbol."""
+    name = symbol.lower()
+    if any(term in name for term in ("mlkem", "ml_kem", "mldsa", "ml_dsa", "kyber", "dilithium")):
+        return "postQuantum"
+    if any(term in name for term in ("ed25519", "x25519", "ecdsa", "ecdh", "p256", "rsa_", "curve25519")):
+        return "publicKey"
+    if any(term in name for term in ("hkdf", "hmac", "sha512", "sha384", "keccak", "sha3", "digest")):
+        return "otherDigest"
+    if any(term in name for term in ("sha256", "sha_256", "compress256", "aarch64_sha2")):
+        return "sha256"
+    if any(term in name for term in ("aes", "gcm", "ghash")):
+        return "aesGcm"
+    if "chacha" in name or "poly1305" in name:
+        return "chachaPoly"
+    if any(term in name for term in ("handshake", "certificate", "certverify", "cert_verify", "key_exchange")):
+        return "handshake"
+    if any(term in name for term in ("record_layer", "deframer", "fragmenter", "aead", "encrypt", "decrypt")):
+        return "record"
+    if "rustls" in name:
+        return "tlsLibrary"
+    return "provider"
+
+
+def _add_sample(counts: dict[str, int], crypto: dict[str, int], symbol: str, count: int) -> None:
+    category = classify_symbol(symbol)
+    if category == "crypto":
+        # The detail total must equal the category total even at saturation.
+        count = min(count, MAX_COUNTER - counts["crypto"])
+        _bounded_add(crypto, crypto_group(symbol), count)
+    _bounded_add(counts, category, count)
 
 
 class _AllocationSnapshot:
@@ -266,6 +318,7 @@ def parse_sample(text: str) -> dict[str, Any]:
     if not isinstance(text, str) or len(text.encode("utf-8", "replace")) > MAX_REPORT_BYTES:
         raise ValueError("sample report is too large")
     counts = _zero_counts()
+    crypto = dict.fromkeys(CRYPTO_GROUPS, 0)
     in_top_section = False
     rows = 0
     for line in text.splitlines():
@@ -283,8 +336,8 @@ def parse_sample(text: str) -> dict[str, Any]:
         rows += 1
         if rows > MAX_REPORT_LINES:
             raise ValueError("sample report has too many rows")
-        _bounded_add(counts, classify_symbol(symbol), count)
-    return {"kind": "wall", "samples": sum(counts.values()), "categories": counts}
+        _add_sample(counts, crypto, symbol, count)
+    return {"kind": "wall", "samples": sum(counts.values()), "categories": counts, "cryptoGroups": crypto}
 
 
 def _perf_row(line: str) -> tuple[str, int] | None:
@@ -292,6 +345,12 @@ def _perf_row(line: str) -> tuple[str, int] | None:
         return None
     match = _PERF_SYMBOL_RE.search(line)
     if match is None:
+        return None
+    # perf pads its columns to the longest demangled symbol. Matching the
+    # entire padded tail with a lazy group can spend longer than the capture
+    # itself backtracking over whitespace. Trim it in one pass instead.
+    symbol = line[match.end():].rstrip()
+    if not symbol:
         return None
     before = line[: match.start()].split()
     numbers: list[int] = []
@@ -305,7 +364,7 @@ def _perf_row(line: str) -> tuple[str, int] | None:
     count = numbers[-1] if numbers else 1
     if count < 0 or count > MAX_COUNTER:
         return None
-    return match.group(1), count
+    return symbol, count
 
 
 def parse_perf_report(text: str) -> dict[str, Any]:
@@ -313,6 +372,7 @@ def parse_perf_report(text: str) -> dict[str, Any]:
     if not isinstance(text, str) or len(text.encode("utf-8", "replace")) > MAX_REPORT_BYTES:
         raise ValueError("perf report is too large")
     counts = _zero_counts()
+    crypto = dict.fromkeys(CRYPTO_GROUPS, 0)
     rows = 0
     for line in text.splitlines():
         parsed = _perf_row(line)
@@ -322,8 +382,8 @@ def parse_perf_report(text: str) -> dict[str, Any]:
         rows += 1
         if rows > MAX_REPORT_LINES:
             raise ValueError("perf report has too many rows")
-        _bounded_add(counts, classify_symbol(symbol), count)
-    return {"kind": "cpu", "samples": sum(counts.values()), "categories": counts}
+        _add_sample(counts, crypto, symbol, count)
+    return {"kind": "cpu", "samples": sum(counts.values()), "categories": counts, "cryptoGroups": crypto}
 
 
 def _stack_pair(kind: str, report: dict[str, Any] | None) -> dict[str, Any]:

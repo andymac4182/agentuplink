@@ -69,6 +69,13 @@ pub fn into_payload(data: Bytes) -> Vec<u8> {
 
 /// The sending half of a real carrier.
 pub trait CarrierWriter: Send + 'static {
+    /// Keep DATA charged to its original handoff until this carrier accepts
+    /// it. An owner that may return an unaccepted chunk under pressure uses
+    /// this to avoid opening space for another body while the first waits.
+    fn hold_handoff_credit(&self) -> bool {
+        false
+    }
+
     /// Send DATA in order, resolving once the carrier accepted the whole
     /// chunk under its own credit.  The pump drops this future when the
     /// bridge resets before FIN; the writer must then still accept
@@ -156,7 +163,7 @@ pub enum OutboundEnd {
 }
 
 enum Step {
-    Frame(Option<Frame>),
+    Frame(Option<(Frame, crate::stream::Envelope)>),
     ResetBeforeFin(ResetDetail),
 }
 
@@ -178,21 +185,22 @@ pub async fn pump_outbound<W: CarrierWriter>(
     let mut fin_sent = false;
     loop {
         let step = if fin_sent {
-            Step::Frame(from_bridge.recv().await)
+            Step::Frame(from_bridge.recv_credited().await)
         } else {
             tokio::select! {
                 biased;
                 detail = signal.wait_before_fin() => Step::ResetBeforeFin(detail),
-                frame = from_bridge.recv() => Step::Frame(frame),
+                frame = from_bridge.recv_credited() => Step::Frame(frame),
             }
         };
-        let frame = match step {
+        let (frame, credit) = match step {
             Step::ResetBeforeFin(detail) => {
                 writer.reset(detail).await;
                 return OutboundEnd::Reset(detail);
             }
-            Step::Frame(frame) => frame,
+            Step::Frame(frame) => frame.unzip(),
         };
+        let credit = credit.filter(|_| writer.hold_handoff_credit());
         match frame {
             None if fin_sent => return OutboundEnd::Finished,
             None => {
@@ -214,6 +222,7 @@ pub async fn pump_outbound<W: CarrierWriter>(
                         result = &mut pending => Write::Done(result),
                     }
                 };
+                drop(credit);
                 match write {
                     Write::Done(Ok(())) => {}
                     Write::Done(Err(CarrierClosed)) => return OutboundEnd::CarrierClosed,

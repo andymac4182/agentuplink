@@ -86,9 +86,25 @@ class ReceiptProtocol(unittest.TestCase):
         origin.last_summary = None
         with patch.object(load.select, "select", return_value=([process.stdout], [], [])):
             self.assertEqual(origin.snapshot(), {"invalid": 0, "phases": {}})
+            self.assertIsNone(origin.last_delta)
             self.assertEqual(origin.finish(), {"invalid": 0, "phases": {}})
         self.assertEqual(process.stdin.writes, [b"snapshot\n", b"finish\n"])
         self.assertTrue(process.waited)
+
+    def test_origin_counter_deltas_do_not_repeat_lifetime_totals(self):
+        lines = [
+            b'{"invalid":1,"aborted":1,"rejected":2,"phases":{}}\n',
+            b'{"invalid":1,"aborted":1,"rejected":2,"phases":{}}\n',
+        ]
+        process = FakeProcess(lines)
+        origin = load.Origin.__new__(load.Origin)
+        origin.child = SimpleNamespace(process=process)
+        origin.finished = False
+        with patch.object(load.select, "select", return_value=([process.stdout], [], [])):
+            origin.snapshot()
+            self.assertEqual(origin.last_delta, {"invalid": 1, "aborted": 1, "rejected": 2})
+            origin.finish()
+        self.assertEqual(origin.last_delta, {"invalid": 0, "aborted": 0, "rejected": 0})
 
     def test_reconciliation_does_not_duplicate_fixed_failures(self):
         duplicate = {
@@ -103,6 +119,8 @@ class ReceiptProtocol(unittest.TestCase):
         load.reconcile([item], origins, 2)
         load.reconcile([item], origins, 2)
         self.assertEqual(item["failures"], ["DUPLICATE_RECEIPT", "RECEIPT_MISMATCH"])
+        self.assertNotIn("originAborted", item)
+        self.assertNotIn("originRejected", item)
 
     def test_reconciliation_checks_per_exit_warmup_receipts(self):
         item = step()
@@ -119,6 +137,92 @@ class ReceiptProtocol(unittest.TestCase):
         }
         load.reconcile([item], origins, 2)
         self.assertNotIn("RECEIPT_MISMATCH", item["failures"])
+
+    def test_invalid_summary_keeps_receipts_and_adds_per_origin_diagnostics(self):
+        item = step()
+        origins = {
+            "a": {"invalid": 1, "phases": {
+                "0": {"received": 1, "unique": 1, "duplicates": 0, "connections": 1},
+                "50": {"received": 2, "unique": 2, "duplicates": 0, "connections": 1},
+            }},
+            "b": {"invalid": 0, "phases": {
+                "0": {"received": 0, "unique": 0, "duplicates": 0, "connections": 0},
+                "50": {"received": 0, "unique": 0, "duplicates": 0, "connections": 0},
+            }},
+        }
+        deltas = {
+            "a": {"invalid": 1, "aborted": 1, "rejected": 2},
+            "b": {"invalid": 0, "aborted": 0, "rejected": 0},
+        }
+        load.reconcile([item], origins, 2, deltas)
+        self.assertEqual(item["originReceipts"], {"a": 1, "b": 0})
+        self.assertEqual(item["originConnections"], 1)
+        self.assertEqual(item["originAborted"], {"a": 1, "b": 0})
+        self.assertEqual(item["originRejected"], {"a": 2, "b": 0})
+        self.assertIn("RECEIPT_RECONCILIATION_FAILED", item["failures"])
+
+    def test_repeated_reconciliation_applies_counter_delta_only_to_current_step(self):
+        first = step()
+        origins = {
+            "a": {"invalid": 0, "phases": {
+                "0": {"received": 1, "unique": 1, "duplicates": 0, "connections": 1},
+                "50": {"received": 2, "unique": 2, "duplicates": 0, "connections": 1},
+            }},
+            "b": {"invalid": 0, "phases": {
+                "0": {"received": 0, "unique": 0, "duplicates": 0, "connections": 0},
+                "50": {"received": 0, "unique": 0, "duplicates": 0, "connections": 0},
+            }},
+        }
+        load.reconcile([first], origins, 2,
+                       {"a": {"invalid": 0, "aborted": 1, "rejected": 0},
+                        "b": {"invalid": 0, "aborted": 0, "rejected": 0}})
+        second = step(phase=1)
+        origins["a"]["phases"].update({
+            "1": {"received": 1, "unique": 1, "duplicates": 0, "connections": 1},
+            "51": {"received": 2, "unique": 2, "duplicates": 0, "connections": 1},
+        })
+        origins["b"]["phases"].update({
+            "1": {"received": 0, "unique": 0, "duplicates": 0, "connections": 0},
+            "51": {"received": 0, "unique": 0, "duplicates": 0, "connections": 0},
+        })
+        load.reconcile([first, second], origins, 2,
+                       {"a": {"invalid": 0, "aborted": 0, "rejected": 0},
+                        "b": {"invalid": 0, "aborted": 0, "rejected": 0}})
+        self.assertEqual(first["originAborted"], {"a": 1, "b": 0})
+        self.assertEqual(second["originAborted"], {"a": 0, "b": 0})
+
+    def test_same_step_deltas_accumulate_and_zero_final_delta_preserves_totals(self):
+        item = step()
+        origins = {label: {"invalid": 0, "phases": {
+            "0": {"received": 1 if label == "a" else 0, "unique": 1 if label == "a" else 0,
+                   "duplicates": 0, "connections": 1 if label == "a" else 0},
+            "50": {"received": 2 if label == "a" else 0, "unique": 2 if label == "a" else 0,
+                    "duplicates": 0, "connections": 1 if label == "a" else 0},
+        }} for label in "ab"}
+        zero = {"invalid": 0, "aborted": 0, "rejected": 0}
+        load.reconcile([item], origins, 2,
+                       {"a": {"invalid": 0, "aborted": 1, "rejected": 1}, "b": zero})
+        load.reconcile([item], origins, 2,
+                       {"a": {"invalid": 0, "aborted": 2, "rejected": 1}, "b": zero})
+        self.assertEqual(item["originAborted"], {"a": 3, "b": 0})
+        self.assertEqual(item["originRejected"], {"a": 2, "b": 0})
+        load.reconcile([item], origins, 2, {"a": zero, "b": zero})
+        self.assertEqual(item["originAborted"], {"a": 3, "b": 0})
+        self.assertEqual(item["originRejected"], {"a": 2, "b": 0})
+
+    def test_rejection_including_capacity_refusal_fails_without_invalid_or_abort(self):
+        item = step()
+        origins = {label: {"invalid": 0, "phases": {
+            "0": {"received": 1 if label == "a" else 0, "unique": 1 if label == "a" else 0,
+                   "duplicates": 0, "connections": 1 if label == "a" else 0},
+            "50": {"received": 2 if label == "a" else 0, "unique": 2 if label == "a" else 0,
+                    "duplicates": 0, "connections": 1 if label == "a" else 0},
+        }} for label in "ab"}
+        # The origin counts a 429 as rejected while preserving legacy invalid=0.
+        load.reconcile([item], origins, 2,
+                       {"a": {"invalid": 0, "aborted": 0, "rejected": 1},
+                        "b": {"invalid": 0, "aborted": 0, "rejected": 0}})
+        self.assertIn("RECEIPT_RECONCILIATION_FAILED", item["failures"])
 
 
 class LocalProfileStops(unittest.TestCase):

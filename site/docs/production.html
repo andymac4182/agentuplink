@@ -45,10 +45,21 @@
 python3 -I -B scripts/http-load.py local --steps 1,4,8
 python3 -I -B scripts/http-load.py capacity</code></pre>
     <p>The capacity check requires <strong>1,000 successful requests per second on each exit</strong> for each of the four sizes. Each size runs for 335 seconds and both tunnels must rotate. Allow about 23 minutes plus setup. A fast small response cannot offset a slower 4 MiB download. Measure on the hardware and network you intend to use.</p>
-    <p>Open the HTML report and check the lowest per-exit average. The one-second breakdown shows how often each exit dipped below target during the run, including rotation. Compare first byte and body time as concurrency rises. For slow downloads, compare caller HTTP/2 receive windows before changing the tunnel.</p>
+    <p>Open the HTML report and check the lowest per-exit average. The one-second breakdown shows when each exit dipped below target, including during rotation. Compare time to first byte with body transfer time as concurrency rises.</p>
+    <h3 id="profile">Find the bottleneck</h3>
+    <p>Pin a run to one exit to separate tunnel speed from group balancing. Repeat with three caller threads to check whether the load generator is the limit. Each exit still has one control WebSocket and one data WebSocket. A replacement data socket overlaps briefly during rotation.</p>
+    <pre><code>python3 -I -B scripts/http-load.py capacity --selector a
+python3 -I -B scripts/http-load.py capacity --selector a --generator-workers 3
+python3 -I -B scripts/http-load.py profile --mode cpu --payload download</code></pre>
+    <p>The profiler starts a separate local relay and exit nodes. Linux samples CPU with <code>perf</code>. On macOS, <code>sample</code> includes time spent waiting, so compare the stacks with the CPU and resident memory table under <strong>Optional local diagnostics</strong>. Use the unprofiled runs to judge throughput.</p>
+    <p>Open <strong>Inside TLS and cryptography</strong> to see where samples landed. The relay decrypts tunnel traffic and encrypts the HTTPS response. Check the connection count before attributing time to mTLS handshakes.</p>
+    <p><strong>Why SHA-256?</strong> If an acknowledgement gets lost, the sender can replay a chunk during recovery. The receiver uses sequence numbers to ignore duplicate frames. It keeps a 32-byte fingerprint of each recent payload so it can reject a replay that changes the contents. This check runs on the relay for downloads and on the exit for uploads.</p>
+    <p>On macOS, replace <code>cpu</code> with <code>alloc-relay</code> or <code>alloc-exit</code> to measure bytes allocated per successful call. That total includes memory freed during the run. Timed runs also report the highest resident memory observed at roughly one-second intervals.</p>
     <div class="guide-links">
       <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md">Run the load tests <span>Check prerequisites, compare HTTP/1.1 with HTTP/2 and set latency limits.</span></a>
       <a href="https://github.com/andymac4182/agentuplink/blob/main/deploy/aws/README.md#operator-load-tests">Compare AWS and laptop routes <span>The demo operator can run the same payloads through CloudFront. Guest browsers only send status requests.</span></a>
+      <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load-ec2.md">Test on an isolated EC2 host <span>Keep high rates off the live demo. Review costs, validate the instance and verify cleanup.</span></a>
+      <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#does-another-websocket-help">Compare WebSocket counts <span>Measure one, two and four data sockets in a separate transport benchmark.</span></a>
     </div>
     <h2 id="checks">Before you route traffic</h2>
     <p>Check each item after you have evidence. This list stays in this tab and clears on reload. It never contacts your relay or asks for a credential.</p>

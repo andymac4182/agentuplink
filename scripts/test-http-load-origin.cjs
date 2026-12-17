@@ -58,6 +58,24 @@ function request(port, options, body) {
   });
 }
 
+function abortedUpload(port) {
+  return new Promise((resolve) => {
+    const client = http.request({
+      host: '127.0.0.1', port, method: 'POST', path: '/load/2/10?upload=4&download=5',
+      headers: { connection: 'close', 'content-length': '4' }, agent: false,
+    });
+    let done = false;
+    const finish = () => { if (!done) { done = true; resolve(); } };
+    client.once('error', finish);
+    client.once('close', finish);
+    client.once('socket', () => {
+      client.write(Buffer.alloc(1, 0x78));
+      const timer = setTimeout(() => client.destroy(), 20);
+      timer.unref();
+    });
+  });
+}
+
 function startCli(port, label, uploadBytes, downloadBytes, delayMs) {
   const child = spawn(process.execPath, [SCRIPT, String(port), label, String(uploadBytes), String(downloadBytes), String(delayMs)], {
     cwd: path.join(__dirname, '..'),
@@ -152,6 +170,8 @@ test('CLI status and fixed GET profile are exact and aggregate only', async () =
   assert.equal(stopped.code, 0);
   assert.equal(stopped.signal, null);
   assert.equal(stopped.summary.invalid, 2);
+  assert.equal(stopped.summary.aborted, 0);
+  assert.equal(stopped.summary.rejected, 2);
   assert.deepEqual(stopped.summary.phases['0'], { received: 2, unique: 1, duplicates: 1, connections: 2 });
   assert.doesNotMatch(stopped.stdout, /fixture-header-marker/);
   assert.equal(stopped.stderr, '');
@@ -180,9 +200,12 @@ test('CLI fixed POST profile verifies bounded upload and rejects wrong fill', as
     headers: { 'content-length': '4' },
   }, Buffer.alloc(4, 0x79));
   assert.equal(wrongFill.statusCode, 400);
+  await abortedUpload(port);
   const stopped = await stopCli(running);
   assert.equal(stopped.code, 0);
-  assert.equal(stopped.summary.invalid, 1);
+  assert.equal(stopped.summary.invalid, 2);
+  assert.equal(stopped.summary.aborted, 1);
+  assert.equal(stopped.summary.rejected, 1);
   assert.deepEqual(stopped.summary.phases['2'], { received: 2, unique: 2, duplicates: 0, connections: 2 });
 });
 
@@ -222,6 +245,8 @@ test('shared factory supports guest probes, four profiles, and an eight-request 
   const summary = await origin.server.shutdown();
   assert.equal(origin.server.listening, false);
   assert.equal(summary.invalid, 1);
+  assert.equal(summary.aborted, 0);
+  assert.equal(summary.rejected, 2);
   assert.equal(summary.phases['3'].received, 4);
   assert.equal(summary.phases['4'].received, 8);
   assert.equal(summary.phases['4'].unique, 0);
