@@ -48,13 +48,16 @@ const DEFAULT_IN_FLIGHT_FRAMES: usize = 4;
 const PAYLOAD_BYTES: usize = TOTAL_FRAMES * MAX_PAYLOAD_LEN;
 const USAGE: &str = "usage: ws_capacity [--fingerprint] [--read-kib 4|8|16|32|64|128] \
     [--sockets 1|2|4|8] [--in-flight-frames 1|2|4|8|16|32] \
-    [--verification inline|shared|per-socket]";
+    [--verification inline|shared|per-socket|ordered-1|ordered-2|ordered-4]";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Verification {
     Inline,
     Shared,
     PerSocket,
+    Ordered1,
+    Ordered2,
+    Ordered4,
 }
 
 impl Verification {
@@ -63,6 +66,18 @@ impl Verification {
             Self::Inline => "inline",
             Self::Shared => "shared",
             Self::PerSocket => "per-socket",
+            Self::Ordered1 => "ordered-1",
+            Self::Ordered2 => "ordered-2",
+            Self::Ordered4 => "ordered-4",
+        }
+    }
+
+    fn ordered_workers(self) -> Option<usize> {
+        match self {
+            Self::Ordered1 => Some(1),
+            Self::Ordered2 => Some(2),
+            Self::Ordered4 => Some(4),
+            _ => None,
         }
     }
 }
@@ -139,6 +154,9 @@ fn parse_args(
                     "inline" => Verification::Inline,
                     "shared" => Verification::Shared,
                     "per-socket" => Verification::PerSocket,
+                    "ordered-1" => Verification::Ordered1,
+                    "ordered-2" => Verification::Ordered2,
+                    "ordered-4" => Verification::Ordered4,
                     _ => return Err(ParseError::Usage),
                 });
             }
@@ -146,13 +164,17 @@ fn parse_args(
         }
     }
 
-    Ok(Options {
+    let options = Options {
         fingerprint,
         read_buffer_size: read_buffer_size.unwrap_or(MAX_FRAME_LEN),
         sockets,
         in_flight_frames: in_flight_frames.unwrap_or(DEFAULT_IN_FLIGHT_FRAMES),
         verification: verification.unwrap_or(Verification::Inline),
-    })
+    };
+    if options.verification.ordered_workers().is_some() && options.sockets != Some(1) {
+        return Err(ParseError::Usage);
+    }
+    Ok(options)
 }
 
 fn tls_configs() -> Result<(TlsAcceptor, TlsConnector)> {
@@ -288,7 +310,7 @@ impl Expected {
         Self { frame, digest }
     }
 
-    fn check(&mut self, encoded: &[u8], credit: &Semaphore) -> Result<()> {
+    fn verify(&self, encoded: &[u8]) -> Result<()> {
         let frame = Frame::decode(encoded)?;
         if frame != self.frame {
             return Err("incorrect payload or metadata".into());
@@ -299,6 +321,11 @@ impl Expected {
                 return Err("payload fingerprint mismatch".into());
             }
         }
+        Ok(())
+    }
+
+    fn check(&mut self, encoded: &[u8], credit: &Semaphore) -> Result<()> {
+        self.verify(encoded)?;
         self.frame.sequence += 1;
         credit.add_permits(1);
         Ok(())
@@ -308,6 +335,7 @@ impl Expected {
 enum Destination {
     Inline(Expected),
     Worker(mpsc::Sender<(usize, Bytes)>, usize),
+    Ordered(Vec<mpsc::Sender<Bytes>>),
 }
 
 struct Worker {
@@ -343,13 +371,110 @@ impl Worker {
     }
 }
 
+// Divide a single socket's messages by **arrival position**, independent
+// of any metadata in the message. Each verifier owns a fixed subsequence
+// and checks the complete frame against its own expected sequence.
+struct OrderedWorker {
+    input: mpsc::Receiver<Bytes>,
+    expected: Expected,
+    complete: mpsc::Sender<u64>,
+}
+
+impl OrderedWorker {
+    async fn run(mut self, stride: usize) -> Result<()> {
+        while let Some(encoded) = self.input.recv().await {
+            self.expected.verify(&encoded)?;
+            let sequence = self.expected.frame.sequence;
+            self.complete
+                .send(sequence)
+                .await
+                .map_err(|_| "collector closed")?;
+            self.expected.frame.sequence += stride as u64;
+        }
+        Ok(())
+    }
+}
+
+// Each channel is FIFO. Only accept the next physical position and only
+// then release the global sender permit. A slow or failed verifier cannot
+// be skipped by a later one. No payload is copied into the result queues.
+async fn collect_ordered(
+    mut results: Vec<mpsc::Receiver<u64>>,
+    count: usize,
+    credit: Arc<Semaphore>,
+) -> Result<()> {
+    let width = results.len();
+    for i in 0..count {
+        if results[i % width].recv().await != Some(i as u64 + 1) {
+            return Err("missing or incorrect verification result".into());
+        }
+        credit.add_permits(1);
+    }
+    Ok(())
+}
+
+struct Ordered {
+    workers: Vec<OrderedWorker>,
+    results: Vec<mpsc::Receiver<u64>>,
+}
+
+impl Ordered {
+    fn prepare(stream: Expected, width: usize, capacity: usize) -> (Destination, Self) {
+        let mut readers = Vec::with_capacity(width);
+        let mut workers = Vec::with_capacity(width);
+        let mut results = Vec::with_capacity(width);
+        let per_worker = capacity.div_ceil(width);
+        for i in 0..width {
+            let (sender, input) = mpsc::channel(per_worker);
+            let (complete, receiver) = mpsc::channel(per_worker);
+            let mut frame = stream.frame.clone();
+            frame.sequence = i as u64 + 1;
+            let expected = Expected {
+                frame,
+                digest: stream.digest,
+            };
+            readers.push(sender);
+            workers.push(OrderedWorker {
+                input,
+                expected,
+                complete,
+            });
+            results.push(receiver);
+        }
+        (Destination::Ordered(readers), Self { workers, results })
+    }
+
+    fn start(self, tasks: &mut JoinSet<Result<()>>, count: usize, credit: Arc<Semaphore>) {
+        let width = self.workers.len();
+        for worker in self.workers {
+            tasks.spawn(worker.run(width));
+        }
+        tasks.spawn(collect_ordered(self.results, count, credit));
+    }
+}
+
+struct VerificationTasks {
+    readers: Vec<Destination>,
+    workers: Vec<Worker>,
+    ordered: Option<Ordered>,
+}
+
 fn verification_tasks(
     streams: Vec<Expected>,
     mode: Verification,
     capacity: usize,
-) -> (Vec<Destination>, Vec<Worker>) {
+) -> Result<VerificationTasks> {
+    let mut ordered = None;
     let mut readers = Vec::with_capacity(streams.len());
     let workers = match mode {
+        Verification::Ordered1 | Verification::Ordered2 | Verification::Ordered4 => {
+            let width = mode.ordered_workers().ok_or("expected ordered workers")?;
+            let [stream] = <[_; 1]>::try_from(streams).map_err(|_| "expected one socket")?;
+            let (reader, pool) = Ordered::prepare(stream, width, capacity);
+            readers.push(reader);
+            ordered = Some(pool);
+            Vec::new()
+        }
         Verification::Inline => {
             readers.extend(streams.into_iter().map(Destination::Inline));
             Vec::new()
@@ -360,7 +485,11 @@ fn verification_tasks(
             .map(|stream| Worker::new(vec![stream], &mut readers, capacity))
             .collect(),
     };
-    (readers, workers)
+    Ok(VerificationTasks {
+        readers,
+        workers,
+        ordered,
+    })
 }
 
 async fn receive_frames(
@@ -369,11 +498,15 @@ async fn receive_frames(
     count: usize,
     credit: Arc<Semaphore>,
 ) -> Result<()> {
-    for _ in 0..count {
+    for position in 0..count {
         let Some(Message::Binary(encoded)) = receiver.next().await.transpose()? else {
             return Err("expected a binary frame".into());
         };
         match &mut destination {
+            Destination::Ordered(lanes) => lanes[position % lanes.len()]
+                .send(encoded)
+                .await
+                .map_err(|_| "verification task closed")?,
             Destination::Inline(expected) => expected.check(&encoded, &credit)?,
             Destination::Worker(tx, index) => tx
                 .send((*index, encoded))
@@ -405,14 +538,20 @@ async fn measure(
         streams.push(Expected::new(frame.clone(), options.fingerprint));
         pairs.push((sender, receiver, frame));
     }
-    let (readers, workers) =
-        verification_tasks(streams, options.verification, options.in_flight_frames);
+    let VerificationTasks {
+        readers,
+        workers,
+        ordered,
+    } = verification_tasks(streams, options.verification, options.in_flight_frames)?;
     let mut tasks = JoinSet::new();
     let count = TOTAL_FRAMES / sockets;
     // All senders spend from one allowance. Only a receiver that has
     // checked the complete frame returns a permit.
     let credit = Arc::new(Semaphore::new(options.in_flight_frames));
     let start = Instant::now();
+    if let Some(pool) = ordered {
+        pool.start(&mut tasks, count, credit.clone());
+    }
     for worker in workers {
         tasks.spawn(worker.run(count, credit.clone()));
     }
@@ -421,7 +560,10 @@ async fn measure(
         tasks.spawn(send_frames(sender, frame, count, credit.clone()));
     }
     while let Some(result) = tasks.join_next().await {
-        result??;
+        if let Err(error) = result.map_err(Into::into).and_then(|value| value) {
+            tasks.shutdown().await;
+            return Err(error);
+        }
     }
     let elapsed = start.elapsed();
     if credit.available_permits() != options.in_flight_frames {
@@ -568,7 +710,12 @@ mod tests {
     async fn queueing_does_not_release_credit_or_merge_stream_cursors() {
         for (mode, tasks) in [(Verification::Shared, 1), (Verification::PerSocket, 2)] {
             let streams = (0..2).map(|i| Expected::new(fixture(i), true)).collect();
-            let (destinations, workers) = verification_tasks(streams, mode, 4);
+            let VerificationTasks {
+                readers: destinations,
+                workers,
+                ordered,
+            } = verification_tasks(streams, mode, 4).unwrap();
+            assert!(ordered.is_none());
             assert_eq!(workers.len(), tasks);
             assert_eq!(destinations.len(), 2);
             let credit = Arc::new(Semaphore::new(0));
@@ -613,5 +760,91 @@ mod tests {
                 .is_err()
         );
         assert_eq!(credit.available_permits(), 0);
+    }
+    #[test]
+    fn ordered_modes_require_an_explicit_single_socket() {
+        for (label, mode) in [
+            ("ordered-1", Verification::Ordered1),
+            ("ordered-2", Verification::Ordered2),
+            ("ordered-4", Verification::Ordered4),
+        ] {
+            assert_eq!(
+                parse_args(["--sockets", "1", "--verification", label]),
+                Ok(Options {
+                    fingerprint: false,
+                    read_buffer_size: MAX_FRAME_LEN,
+                    sockets: Some(1),
+                    in_flight_frames: DEFAULT_IN_FLIGHT_FRAMES,
+                    verification: mode,
+                })
+            );
+        }
+        for args in [
+            &["--verification", "ordered-1"][..],
+            &["--sockets", "2", "--verification", "ordered-2"],
+            &["--sockets", "4", "--verification", "ordered-4"],
+            &["--sockets", "1", "--verification", "ordered-3"],
+        ] {
+            assert_eq!(parse_args(args), Err(ParseError::Usage), "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ordered_credit_waits_for_earlier_results_and_rejects_gaps() {
+        let credit = Arc::new(Semaphore::new(0));
+        let (odd, first) = mpsc::channel(2);
+        let (even, second) = mpsc::channel(2);
+        even.send(2).await.unwrap();
+        let task = collect_ordered(vec![first, second], 4, credit.clone());
+        tokio::pin!(task);
+        assert!(futures_util::poll!(&mut task).is_pending());
+        assert_eq!(credit.available_permits(), 0);
+        odd.send(1).await.unwrap();
+        assert!(futures_util::poll!(&mut task).is_pending());
+        assert_eq!(credit.available_permits(), 2);
+        even.send(4).await.unwrap();
+        odd.send(5).await.unwrap();
+        assert!(task.await.is_err());
+        assert_eq!(credit.available_permits(), 2);
+    }
+    #[tokio::test]
+    async fn ordered_workers_reject_incomplete_and_invalid_input() {
+        for bad in ["missing", "sequence", "payload", "hash", "none"] {
+            let credit = Arc::new(Semaphore::new(0));
+            let mut tasks = JoinSet::new();
+            let mut expected = Expected::new(fixture(0), true);
+            if bad == "hash" {
+                expected.digest = Some([0; 32]);
+            }
+            let (reader, pool) = Ordered::prepare(expected, 2, 4);
+            let Destination::Ordered(lanes) = reader else {
+                panic!("expected ordered workers")
+            };
+            for i in 0..4 {
+                if i == 0 && bad == "missing" {
+                    break;
+                }
+                let mut frame = fixture(0);
+                frame.sequence = i as u64 + 1;
+                if i == 0 && bad == "sequence" {
+                    frame.sequence += 2;
+                }
+                if i == 0 && bad == "payload" {
+                    frame.payload[0] ^= 1;
+                }
+                lanes[i % 2]
+                    .send(frame.encode().unwrap().into())
+                    .await
+                    .unwrap();
+            }
+            drop(lanes);
+            pool.start(&mut tasks, 4, credit.clone());
+            let mut failed = false;
+            while let Some(work) = tasks.join_next().await {
+                failed |= work.unwrap().is_err();
+            }
+            assert_eq!(failed, bad != "none");
+            assert_eq!(credit.available_permits(), if failed { 0 } else { 4 });
+        }
     }
 }

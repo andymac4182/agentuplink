@@ -1,4 +1,5 @@
 """Validate transport benchmark reports without opening sockets."""
+import hashlib
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import tempfile
@@ -24,6 +25,50 @@ def fixture(case):
 
 
 class Verification(unittest.TestCase):
+    def test_single_socket_run_only_writes_its_own_checked_measurements(self):
+        with tempfile.TemporaryDirectory() as root:
+            exe = Path(root) / "ws_capacity"
+            exe.write_bytes(b"example")
+            out = Path(root) / "ordered"
+
+            def simulate(command, **_):
+                self.assertEqual(command[0], str(exe))
+                self.assertEqual(command[command.index("--sockets") + 1], "1")
+                mode = command[command.index("--verification") + 1]
+                frames = int(command[command.index("--in-flight-frames") + 1])
+                return "\n".join(fixture((mode, frames, 1, "--fingerprint" in command))) + "\n"
+
+            with patch.object(sockets, "PROGRAM", exe), patch.object(sockets.subprocess, "check_output", simulate):
+                summary = sockets.measure(out, 3, ordered=True)
+            self.assertEqual({item.name for item in out.iterdir()}, {"ws.sha256", "ordered.txt", "summary.md"})
+            self.assertEqual((out / "ws.sha256").read_text().strip(), hashlib.sha256(exe.read_bytes()).hexdigest())
+            self.assertEqual((out / "ordered.txt").read_text().count("direction="), 120)
+            self.assertEqual((out / "summary.md").read_text(encoding="utf-8"), summary)
+
+    def test_ordered_comparison_holds_socket_count_and_credit_fixed(self):
+        seen = set()
+
+        def run(trial, name, case):
+            self.assertEqual(name, "ordered")
+            self.assertEqual(case[2], 1)
+            self.assertNotIn((trial, case), seen)
+            seen.add((trial, case))
+            return sockets.parse_case(fixture(case), case)
+
+        markdown = sockets.comparison(3, run, ordered=True)
+        self.assertEqual(len(seen), 60)
+        self.assertEqual({case[0] for _, case in seen},
+                         {"inline", "shared", "ordered-1", "ordered-2", "ordered-4"})
+        self.assertEqual({case[1] for _, case in seen}, {4, 16})
+        self.assertEqual(markdown.count("512 (512–512)"), 40)
+        self.assertNotIn("2 sockets", markdown)
+        case = ("ordered-4", 16, 1, True)
+        for other in [("ordered-2", 16, 1, True), ("ordered-4", 16, 2, True)]:
+            with self.assertRaises(ValueError):
+                sockets.parse_case(fixture(other), case)
+        with self.assertRaises(ValueError):
+            sockets.comparison(3, lambda *_: {"download": 20}, ordered=True)
+
     def test_all_combinations_are_complete_with_both_directions(self):
         seen = set()
 

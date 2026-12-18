@@ -74,6 +74,23 @@ Run the installer as root. Do not install application credentials or a
 GitHub token. Check downloaded files against the preverified digests
 before using them.
 
+Before the CPU diagnostic, run the following check as the unprivileged
+test user. A working `perf --version` alone does not establish that
+sampling is available.
+
+```bash
+perf stat -e cpu-clock:u -- sleep 0.1
+```
+
+On the 64-core Ubuntu host the kernel-specific executable was
+`/usr/lib/linux-tools/$(uname -r)/perf`. A directory in that path was
+a symbolic link, so a recursive file search missed it. An administrator
+provisioned a root-owned copy executable only by root and the dedicated
+test group, with `CAP_PERFMON` for this disposable fixture. The test
+user ran the check again with that directory first on its path.
+Keep the system-wide policy unchanged. If profiling is unavailable,
+record the missing samples and run the independent capacity checks.
+
 From the checked source directory as the test user, with the two verified
 executables in `$HOME/bin`, build a private OpenSSL and smoke-test the
 fixture. The library path below applies to the test process tree only.
@@ -117,9 +134,12 @@ for size in small medium upload download; do
   python3 -I -B scripts/http-load.py profile --mode cpu-path --payload "$size" \
     --bin-dir "$HOME/bin" --out "$HOME/cpu-$size"
 done
+python3 -I -B scripts/http-load-summary.py "$HOME" --cpu-path
 ```
 
-Check for all seven roles in each report. A failed profiler leaves its
+The summary command also works on the four collected reports in
+`cpu-small`, `cpu-medium`, `cpu-upload` and `cpu-download` on the operator's
+machine. Check for all seven roles in each report. A failed profiler leaves its
 diagnostic incomplete even when all receipts match. Use the
 [timed request stages](http-load.md#follow-a-call-from-the-generator-to-the-origin-and-back)
 to investigate delays on machines without perf. Include the same

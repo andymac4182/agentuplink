@@ -31,6 +31,37 @@ function checklist() {
   }).join('');
 }
 
+// Twenty-second group diagnostics. The long capacity runs below have
+// profiling disabled. verify.cjs checks each series against the run log.
+const timings = [
+  ['small', '256 B reply', [1.446, 0.002, 0.000, 0.191, 0.053, 1.693], [1.155, 0.665, 0.293, 0.129, 0.046, 2.289]],
+  ['medium', '64 KiB each way', [1.585, 0.158, 0.001, 0.222, 0.233, 2.198], [1.581, 1.156, 0.290, 0.260, 0.135, 3.422]],
+  ['upload', '1 MiB upload', [2.083, 8.527, 0.001, 0.550, 0.143, 11.304], [4.387, 4.242, 0.312, 1.179, 0.622, 10.743]],
+  ['download', '4 MiB reply', [2.699, 0.011, 0.002, 0.927, 38.409, 42.048], [12.621, 9.729, 0.352, 4.641, 0.842, 28.185]],
+];
+
+function timeSeries(heading, labels, values) {
+  const total = values.at(-1);
+  const rows = labels.map((name, i) => {
+    const time = values[i] === 0 ? '&lt;0.001' : values[i].toFixed(3);
+    return `<div style="--share:${(100 * values[i] / total).toFixed(3)}%"><dt>${name}</dt><dd>${time} ms</dd></div>`;
+  });
+  return `<div><p>${heading} <strong>${total.toFixed(3)} ms</strong></p><dl>${rows.join('')}</dl></div>`;
+}
+
+function requestBreakdown() {
+  const stages = ['Start to origin', 'Upload and check', 'Origin work', 'Return headers', 'Reply and check'];
+  const processes = ['Relay', 'Both exits', 'Redis', 'Caller', 'Both origins'];
+  return timings.map(([id, label, elapsed, cpu]) => `
+    <figure data-breakdown="${id}">
+      <figcaption>${label} · Mean per verified request</figcaption>
+      <div class="time-series">
+        ${timeSeries('Elapsed', stages, elapsed)}
+        ${timeSeries('CPU time', processes, cpu)}
+      </div>
+    </figure>`).join('');
+}
+
 function render() {
   return `<p class="lede">Start with one relay, a durable Redis primary and two exit nodes. This small AWS setup suits services that can pause during a relay restart. Run the checks against the build and account that will carry your traffic.</p>
     <div class="guide-links"><a href="/docs/http-proxy#phone">Here for the live demo? <span>Try two hosted exit nodes from your phone. Your host approves the browser.</span></a><a href="/docs/architecture">Trace a request <span>Follow the two sockets, grant checks and token exchange in a simulation.</span></a></div>
@@ -47,6 +78,7 @@ function render() {
       <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/aws-http-production.md#pin-one-verified-build">Pin a release <span>Find the source commit, CI run and verification commands for Linux.</span></a>
       <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#small-aws-http-deployment">Review the test results <span>See what ran on AWS, what ran in isolation and what to check in your account.</span></a>
     </div>
+    <p>Before upgrading, check the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/redis-tls.md">catalog permissions</a>. Relays that reuse Redis scripts need both <code>EVAL</code> and <code>EVALSHA</code>. Each call still checks current grants and ownership.</p>
     <aside class="note">The shared demo uses synthetic identities on one host. Use your own issuer, keys, durable catalog, monitoring and recovery procedure for production.</aside>
     <h2 id="load">Plan and measure traffic</h2>
     <section class="traffic-plan" data-traffic hidden aria-labelledby="traffic-title">
@@ -80,18 +112,23 @@ function render() {
     </section>
     <section class="load-results" aria-labelledby="aws-results">
       <h3 id="aws-results">What two exits delivered on AWS</h3>
-      <p>The group averaged over 1,000 requests/s per exit for the two smaller payloads. <strong>Large uploads and downloads missed that target.</strong> The p95 column shows how quickly 95% of group requests finished.</p>
+      <p>Both exits averaged over 1,000 requests/s for the two smaller payloads. <strong>Large uploads and downloads missed that target.</strong> The table shows the slower exit and the time in which 95% of group requests finished.<span data-select-hint hidden> Select a payload to see the time breakdown below.</span></p>
       <table aria-labelledby="aws-results">
         <thead><tr><th scope="col">Payload</th><th scope="col">Req/s per exit</th><th scope="col">Group p95</th></tr></thead>
         <tbody>
-          <tr data-result="small"><th scope="row">256 B reply</th><td>1,468.59</td><td>3.58 ms</td></tr>
-          <tr data-result="medium"><th scope="row">64 KiB each way</th><td>1,314.94</td><td>5.24 ms</td></tr>
-          <tr data-result="upload"><th scope="row">1 MiB upload</th><td>419.95</td><td>17.01 ms</td></tr>
-          <tr data-result="download"><th scope="row">4 MiB reply</th><td>134.41</td><td>47.30 ms</td></tr>
+          <tr data-result="small"><th scope="row">256 B reply</th><td>1,471.84</td><td>1.95 ms</td></tr>
+          <tr data-result="medium"><th scope="row">64 KiB each way</th><td>1,471.46</td><td>2.46 ms</td></tr>
+          <tr data-result="upload"><th scope="row">1 MiB upload</th><td>521.78</td><td>13.41 ms</td></tr>
+          <tr data-result="download"><th scope="row">4 MiB reply</th><td>146.91</td><td>42.53 ms</td></tr>
         </tbody>
       </table>
-      <p>One 16-core Graviton host ran the caller, relay, Redis, both exits and both origins over loopback with build <code>3248f9e3</code>. Each size ran for 335 seconds with 12 requests in flight. Both tunnels rotated and every response matched an origin receipt.</p>
+      <p>One 64-core Graviton host ran the caller, relay, Redis, both exits and both origins over loopback with build <code>de3baddd</code>. Each size ran for 335 seconds with 12 requests in flight. Both tunnels rotated and all 2,420,061 responses matched origin receipts.</p>
+      <p>The averages hide a brief slowdown. In the second when both exits rotated, small replies fell to 742 per exit and the 64 KiB workload fell to 740. Both returned above target the next second.</p>
       <p>CloudFront, Envoy and internet transit were outside this test. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#isolated-aws-host">Review the measurements</a>.</p>
+      <h3>Where a request spent time</h3>
+      <p>We profiled the same two exits in separate 20-second runs. Elapsed time follows the request from the caller to the origin and back. CPU time adds work across seven processes, some running in parallel. Each bar shows a share of its column total.</p>
+      <div class="load-breakdown" aria-live="polite">${requestBreakdown()}</div>
+      <p>These <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#end-to-end-cpu-and-timing-on-64-cores">AWS profiles</a> cover 144,522 requests over direct mTLS. The measurements stay fixed when you change the estimated rate, exit count or round trip.</p>
     </section>
     <h3>Measure your deployment</h3>
     <p>Start with an isolated relay, Redis and two exit nodes. The same runner measures small replies, 64 KiB each way, 1 MiB uploads and 4 MiB downloads. It checks every returned byte and the exit that answered.</p>
@@ -106,7 +143,12 @@ python3 -I -B scripts/http-load.py capacity</code></pre>
 python3 -I -B scripts/http-load.py capacity --selector a --generator-workers 3
 python3 -I -B scripts/http-load.py profile --mode cpu --payload download
 python3 -I -B scripts/http-load.py profile --mode cpu --payload upload
-python3 -I -B scripts/http-load.py profile --mode cpu-path --payload download</code></pre>
+profiles=$(mktemp -d)
+for size in small medium upload download; do
+  python3 -I -B scripts/http-load.py profile --mode cpu-path --payload "$size" \\
+    --out "$profiles/cpu-$size" || break
+done
+python3 -I -B scripts/http-load-summary.py "$profiles" --cpu-path</code></pre>
     <p>Use <code>cpu-path</code> to sample all seven processes together. The report shows how long the caller waited for the origin, how long the upload took and how much time passed after response headers arrived. Check the relay stages and Redis work to narrow down a slow first byte.</p>
     <p>For a lighter <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#follow-a-call-from-the-generator-to-the-origin-and-back">request timing test</a>, compare the group with a single exit. Add <code>--redis-rtt-ms 2</code> to simulate two extra milliseconds per round trip to the catalog. The tests use local TLS connections and synthetic data.</p>
     <pre><code>python3 -I -B scripts/http-load.py local --selector group --connection h2 --profiles small,download --steps 1,12 --requests 64 --path-timing
@@ -118,7 +160,7 @@ python3 -I -B scripts/http-load.py local --selector a --connection h2 --profiles
       <p id="replay-cost">If the acknowledgement for frame 42 gets lost, the sender can replay it during recovery. The sequence number lets the receiver ignore duplicate frames. A 32-byte fingerprint lets it reject a different payload claiming to be frame 42. The relay does this work on downloads and the exit does it on uploads.</p>
       <p>SHA-256 is suitable for this local comparison on a post-quantum tunnel. The fingerprint stays on the receiver. Changing it would leave the TLS key exchange and certificate signatures unchanged. If your policy requires NIST Category 3 or higher for every collision check, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#does-the-replay-hash-need-to-change-for-post-quantum-tls">review how NIST classifies SHA-256 and SHA-384</a>.</p>
       <p>The receiver hashes the first copy because it may have already forwarded and released those bytes when a duplicate arrives. It keeps fingerprints for the last 128 contiguous frames in each stream direction. At 64 KiB per frame, 8 MiB of payloads leave just 4 KiB of hashes plus bookkeeping. Older duplicates still get ignored while session state survives, but the receiver can no longer compare their contents. A transport acknowledgement cannot tell you whether an upstream POST succeeded.</p>
-      <p>In <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#cpu-samples-on-the-isolated-aws-host">separate CPU profiles on the same AWS host</a>, SHA-256 accounted for 35.3% of relay samples during 4 MiB replies and 20.2% of exit samples during 1 MiB uploads. The CPU samples cover established connections. They cannot tell you the cost of a new handshake.</p>
+      <p>On the 64-core AWS host, SHA-256 accounted for 33.6% of relay samples during 4 MiB replies and 30.0% of exit samples during 1 MiB uploads. AES/GCM used 20.1% of relay samples on those replies. The user-space CPU samples cover established connections. They cannot tell you the cost of a new handshake.</p>
       <p>The relay also hashes permissions and the identifiers used to share an upstream HTTP connection safely. Those inputs stay small as the body grows. On macOS, <strong>Where SHA-256 ran</strong> shows how many SHA-256 samples the profiler could trace to the frame fingerprint check. Compare the receiving process in the upload and download reports.</p>
       <p>For DATA of 16 KiB or more, each tunnel reader computes the digest before the shared command loop checks the sequence. In <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#preparing-replay-fingerprints-in-the-reader">eight laptop trials</a>, this cut median time in that loop from 2.89 to 0.47 ms per 4 MiB reply. Relay CPU time per reply only fell from 12.87 to 12.15 ms. Compare <strong>Actor commands per call</strong> and <strong>Actor time per call</strong> with total CPU and response latency.</p>
       <p>Would a different hash help? On the same Mac, BLAKE3 and SHA-384 were slower per 64 KiB frame. AWS-LC computed SHA-256 faster, but it improved download throughput in only 1 of 8 <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#does-a-faster-sha-256-implementation-help-http">paired HTTP trials</a>. We kept RustCrypto SHA-256 for replay checks.</p>

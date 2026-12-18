@@ -141,6 +141,8 @@ jobs:
           cargo build --release --locked -p tunnel-test-harness \
             --example ws_capacity --example sha256_capacity --example replay_fingerprint_capacity
           python3 -I -B scripts/http-load-sockets.py --out "$RUNNER_TEMP/http-load/sockets" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I -B scripts/http-load-sockets.py --ordered --out "$RUNNER_TEMP/http-load/ordered" | tee -a "$GITHUB_STEP_SUMMARY"
+          cmp "$RUNNER_TEMP/http-load/sockets/ws.sha256" "$RUNNER_TEMP/http-load/ordered/ws.sha256"
           target/release/examples/sha256_capacity | tee "$RUNNER_TEMP/http-load/sockets/sha256.txt"
           summary="$RUNNER_TEMP/fingerprint-summary.md"
           target/release/examples/replay_fingerprint_capacity \
@@ -161,6 +163,9 @@ jobs:
             ${{ runner.temp }}/http-load/sockets/workers.txt
             ${{ runner.temp }}/http-load/sockets/summary.md
             ${{ runner.temp }}/http-load/sockets/ws.sha256
+            ${{ runner.temp }}/http-load/ordered/ordered.txt
+            ${{ runner.temp }}/http-load/ordered/summary.md
+            ${{ runner.temp }}/http-load/ordered/ws.sha256
             ${{ runner.temp }}/http-load/sockets/sha256.txt
             ${{ runner.temp }}/http-load/sockets/fingerprints.csv
             ${{ runner.temp }}/http-load/sockets/fingerprint-summary.md

@@ -156,6 +156,14 @@ for 80 times the response credit. A second socket sharing that budget
 cannot remove the wait for credit. Additional credit would also require
 room for replay, encoded data and queued writes at both ends.
 
+The [planner](https://agentuplink.dev/docs/production#load) shows the
+rate represented by one credit allowance per round trip when a payload
+exceeds it. Divide the allowance by the bytes per body and by the round
+trip in seconds. For example, 2.5 MiB divided by 4 MiB and by 0.05 s
+gives 12.5 replies/s per exit. At 30 ms, it gives 20.83. The actual
+amount available depends on the active streams and their individual
+limits. See [the measured window comparison](production-readiness.md#credit-on-a-delayed-tunnel).
+
 Treat the comparison as a sizing check. Actual throughput depends on
 active streams, CPU, receiver progress and link capacity. A small volume
 does not guarantee that the service can process the requested call rate.
@@ -444,16 +452,31 @@ The override applies to **each** Rust process started by the command.
 Record the setting with the reports and repeat in reverse order.
 [Laptop results](production-readiness.md#rust-worker-counts-on-a-shared-laptop)
 varied considerably even with identical settings.
+On the [64-core host](production-readiness.md#concurrency-on-64-cores)
+the large payloads saw little benefit from increasing concurrency from
+24 to 48. Check the tail latency before adding more workers.
 
 For the complete group path, sample the caller, relay, Redis, both exits
 and both origins during the same 20-second run. This uses three HTTP/2
 generator workers and 12 calls in flight across both exits.
 
 ```bash
+profiles=$(mktemp -d)
 for size in small medium upload download; do
-  python3 -I -B scripts/http-load.py profile --mode cpu-path --payload "$size"
+  python3 -I -B scripts/http-load.py profile --mode cpu-path --payload "$size" \
+    --out "$profiles/cpu-$size" || break
 done
+python3 -I -B scripts/http-load-summary.py "$profiles" --cpu-path
 ```
+
+The last command works offline. It reconciles each profile with both
+origins and prints three tables with elapsed time by stage, CPU time by
+process and sampled SHA-256 and AES/GCM work. It exits with status 2 if
+the four reports are missing, inconsistent or from different builds.
+Linux samples show active user-space work. macOS samples include waits.
+See the [64-core comparison](production-readiness.md#end-to-end-cpu-and-timing-on-64-cores)
+and [laptop comparison](production-readiness.md#cpu-across-the-seven-processes).
+Run the separate capacity check to test the throughput target and rotation.
 
 Process CPU per validated request includes startup and warm-up that fell
 inside the sample. For shared processes the report estimates core demand
@@ -757,6 +780,25 @@ for mode in shared per-socket; do
 done
 ```
 
+To test parallel verification on **one** WebSocket, run a separate
+comparison on the same release build.
+
+```bash
+python3 -I -B scripts/http-load-sockets.py --ordered --trials 7 --out ./ordered-results
+```
+
+The runner shuffles five settings with 256 KiB or 1 MiB in flight. It
+checks each transfer with and without the extra SHA-256 pass. Each trial
+verifies 20 GiB across the two directions. The inline and shared modes
+are the controls. In `ordered-1`, `ordered-2` and `ordered-4`, a single
+reader assigns frames in arrival order to a fixed set of workers. Each
+worker checks the exact sequence it expects. A collector releases sender
+credit only for a contiguous sequence of verified results. A missing or
+invalid frame stops the test. Compare one worker with the shared control
+to see the cost of the collector, then compare two and four workers
+against one. These modes require explicit `--sockets 1` when running
+`ws_capacity` directly.
+
 If the second socket helps only with independent verifiers, investigate
 receiver CPU before adding connections. Compare these results with the
 pinned and group HTTP tests. The benchmark omits the real relay actor,
@@ -878,7 +920,8 @@ The separate p95s for TLS, first byte and body cannot be added to reconstruct
 an end-to-end percentile.
 
 The JSON records runtime versions and SHA-256 digests of the six test
-scripts on the caller. The installed scripts can differ from those in a
+scripts on the caller. Profile runs also pin `http_load_profile.py`.
+The installed scripts can differ from those in a
 newer checkout. Reinstall the shortcut before comparing them. Local
 SHA-256 digests also identify the executables. Each local origin keeps a
 bounded request ledger and reports its independent counts. Local metrics
@@ -931,9 +974,10 @@ comparison in `sha256.txt`, the five-implementation results in
 `fingerprints.csv`, their medians in `fingerprint-summary.md` and three pairs of the transport experiment in
 `transport.txt`. See `depth.txt` for the
 eight-socket results and the larger shared allowance. `workers.txt` compares
-the two queued verification modes with the same 1 MiB limit. The workflow
-shows all three comparisons in its job summary. The artifact includes
-`summary.md` and the binary digest in `ws.sha256`.
+the two queued verification modes with the same 1 MiB limit. The separate
+`ordered/ordered.txt` contains the single-socket worker runs. Each directory
+includes a `summary.md` and a `ws.sha256`. The workflow checks both suites
+used the same binary and prints the measurements in its job summary.
 
 The job summary for `capacity` and `all` shows both per-exit rates,
 verified calls, the lowest full second and p95 for each payload.

@@ -133,6 +133,10 @@ these pins with a different source commit.
    relay and trust its issuing CA independently of the exit-node CA.
    Set `profiles = ["http-proxy-v1"]` under `[http_forward]`. Leave MASQUE and embedded termination disabled.
 4. Configure one authoritative, durable [TLS Redis primary](redis-tls.md).
+   Before upgrading to a relay with [catalog script reuse](production-readiness.md#catalog-work-on-the-http-path),
+   check that its Redis user can run both `EVAL` and `EVALSHA` and the
+   commands inside the scripts. The relay checks the current grant and
+   owner on every request. An ACL refusal stops admission.
    For a self-managed primary require client authentication, loopback or a
    private subnet, a dedicated ACL, `noeviction`, `appendonly yes`,
    `appendfsync always` and `no-appendfsync-on-rewrite no`. Monitor free disk

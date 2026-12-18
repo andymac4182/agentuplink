@@ -12,11 +12,17 @@ import subprocess
 
 
 SOCKETS = (1, 2, 4, 8)
+SINGLE_SOCKET_MODES = ("inline", "shared", "ordered-1", "ordered-2", "ordered-4")
 DIRECTIONS = ("upload", "download")
 PROGRAM = Path(__file__).resolve().parents[1] / "target/release/examples/ws_capacity"
 
 
-def cases():
+def cases(*, ordered=False):
+    if ordered:
+        # Hold the wire and total credit fixed. Only the verifier changes.
+        for mode, frames, digest in itertools.product(SINGLE_SOCKET_MODES, (4, 16), (True, False)):
+            yield "ordered", (mode, frames, 1, digest)
+        return
     # Keep the original comparison separate so existing reports stay comparable.
     for mode, frames in (("inline", 4), ("inline", 16), ("shared", 16), ("per-socket", 16)):
         for digest, n in itertools.product((True, False), SOCKETS):
@@ -53,31 +59,33 @@ def parse_case(lines, case):
     return results
 
 
-def comparison(trials, run):
-    rng = random.Random(45261)
+def comparison(trials, run, *, ordered=False):
+    rng = random.Random(31322 if ordered else 45261)
     observations = defaultdict(list)
     for trial in range(1, trials + 1):
-        order = list(cases())
+        order = list(cases(ordered=ordered))
         rng.shuffle(order)
         for name, case in order:
             for direction, rate in run(trial, name, case).items():
                 observations[(direction,) + case].append(rate)
 
+    counts = (1,) if ordered else SOCKETS
+    columns = ["1 socket" if n == 1 else f"{n} sockets" for n in counts]
     lines = [
-        "## WebSocket transport on loopback",
+        "## Ordered verification on one WebSocket" if ordered else "## WebSocket transport on loopback",
         "",
         f"Median MiB/s (range) across {trials} trials of 512 MiB per direction. "
         "The allowance is shared across all sockets. All trials use mTLS and check every byte. "
         "SHA adds the receiver's payload hash. These measurements exclude HTTP and routing.",
         "",
-        "| Direction | Verification | Allowance | SHA-256 | 1 socket | 2 sockets | 4 sockets | 8 sockets |",
-        "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |",
+        "| Direction | Verification | Allowance | SHA-256 | " + " | ".join(columns) + " |",
+        "| --- | --- | ---: | --- |" + " ---: |" * len(columns),
     ]
-    groups = dict.fromkeys((m, f, d) for _, (m, f, _, d) in cases())
+    groups = dict.fromkeys((m, f, d) for _, (m, f, _, d) in cases(ordered=ordered))
     for direction in DIRECTIONS:
         for mode, frames, digest in groups:
             row = [direction, mode, f"{frames * 64} KiB", "yes" if digest else "no"]
-            for n in SOCKETS:
+            for n in counts:
                 values = observations[direction, mode, frames, n, digest]
                 require(len(values) == trials)
                 row.append(f"{median(values):,.0f} ({min(values):,.0f}–{max(values):,.0f})")
@@ -85,13 +93,13 @@ def comparison(trials, run):
     return "\n".join(lines) + "\n"
 
 
-def measure(directory, trials):
+def measure(directory, trials, *, ordered=False):
     pin = hashlib.sha256(PROGRAM.read_bytes()).hexdigest()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     (directory / "ws.sha256").write_text(pin + "\n")
     with ExitStack() as stack:
-        files = {name: stack.enter_context((directory / f"{name}.txt").open("x"))
-                 for name in ("transport", "depth", "workers")}
+        names = dict.fromkeys(name for name, _ in cases(ordered=ordered))
+        files = {name: stack.enter_context((directory / f"{name}.txt").open("x")) for name in names}
         current = {}
 
         def run(trial, name, case):
@@ -108,7 +116,7 @@ def measure(directory, trials):
             print(output, file=files[name], end="", flush=True)
             return rates
 
-        summary = comparison(trials, run)
+        summary = comparison(trials, run, ordered=ordered)
     require(hashlib.sha256(PROGRAM.read_bytes()).hexdigest() == pin)
     (directory / "summary.md").write_text(summary, encoding="utf-8")
     return summary
@@ -118,5 +126,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new output directory")
     parser.add_argument("--trials", type=int, choices=(3, 5, 7, 9), default=3)
+    parser.add_argument("--ordered", action="store_true",
+                        help="compare inline, shared and ordered verification on one data WebSocket")
     args = parser.parse_args()
-    print(measure(args.out, args.trials), end="")
+    print(measure(args.out, args.trials, ordered=args.ordered), end="")

@@ -174,5 +174,96 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(markdown.count("Missing or inconsistent"), 3)
 
 
+def cpu_fixture(profile, platform):
+    report = fixture("group")
+    index = list(capacity.PAYLOADS).index(profile)
+    plan, step = report["plan"][index], report["steps"][index]
+    report.update(plan=[plan], steps=[step], requestedSteps=1, minExitRps=None,
+                  observer="cpu-path", pathTiming=True, requireRotation=False)
+    for name in ("http-load-metrics.cjs", "http-load-report.cjs", "http-load-demo.cjs", "http_load_profile.py"):
+        report["scriptSha256"][name] = "f" * 64
+    report["host"]["os"] = "Darwin" if platform == "darwin" else "Linux"
+    plan.update(seconds=20, phase=0)
+    step.update(phase=0, intervals=step["intervals"][:20], elapsedMs=20_000, generatorCpuMs=4000,
+                rotations=dict(a=0, b=0), originReceipts=dict(a=20000, b=20000), attempted=40000, ok=40000,
+                exits=dict(a=20000, b=20000, l=0), redisScripts=dict(calls=440000, microseconds=140000),
+                processes={k: {"cpuMs": 10000} for k in ("relay", "exitA", "exitB", "redis", "originA", "originB")},
+                metrics={"optional": {"localProxy": {"heads": 40000}}}, pathTiming={"count": 40000})
+    for name, value in zip(("toOrigin", "upload", "origin", "toHeaders", "receive", "total"), (2, 1, 0, 1, 3, 7)):
+        step["pathTiming"][name + "Ms"] = {"mean": value}
+    kind = "wall" if platform == "darwin" else "cpu"
+    targets = {}
+    for role in ("caller", "relay", "a", "b", "redis", "originA", "originB"):
+        stack = dict(kind=kind, samples=10, categories={"crypto": 5, "other": 5},
+                     cryptoGroups={"sha256": 2, "aesGcm": 3})
+        targets[role] = {"stacks": {kind: stack}}
+    step["diagnostics"] = dict(schema=1, mode="cpu-path", status="ok", errors=[], ok=40000,
+                               platform=platform, targets=targets)
+    return report
+
+
+class CpuPathTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for name in capacity.PAYLOADS:
+            self.save(cpu_fixture(name, "linux"))
+
+    def save(self, report):
+        path = self.root / ("cpu-" + report["plan"][0]["profile"])
+        path.mkdir(exist_ok=True)
+        (path / "report.json").write_text(json.dumps(report))
+
+    def test_process_sums_and_samples_remain_distinct_from_capacity(self):
+        output, code = capacity.profile_summary(self.root)
+        self.assertEqual(code, 0)
+        self.assertIn("Linux user-space CPU samples", output)
+        self.assertIn("| 64 KiB each way | 2.000 | 1.000 | 0.000 | 1.000 | 3.000 | 7.000 |", output)
+        self.assertIn("| 1 MiB upload | 0.250 | 0.500 | 0.250 | 0.100 | 0.500 | 1.600 | 3.20 |", output)
+        self.assertIn("| 4 MiB reply | 40,000 | 10 | 2 | 3 | 20 | 4 | 6 |", output)
+        self.assertNotIn("Passed", output)
+        self.assertEqual(capacity.summary(self.root)[1], 2)
+
+    def test_mac_and_linux_samples_are_never_pooled(self):
+        for index, name in enumerate(capacity.PAYLOADS):
+            self.save(cpu_fixture(name, "darwin"))
+            output, code = capacity.profile_summary(self.root)
+            self.assertEqual(code, 0 if index == 3 else 2)
+        self.assertIn("macOS wall-clock samples, including waits", output)
+        self.assertNotIn("Linux", output)
+
+    def test_missing_or_inconsistent_evidence_never_prints_input(self):
+        (self.root / "cpu-small" / "report.json").unlink()
+        self.assertEqual(capacity.profile_summary(self.root)[1], 2)
+        for change in (
+            lambda r, s, d: r["binarySha256"].update({"tunnel-relay": "d" * 64}),
+            lambda r, s, d: r["scriptSha256"].pop("http_load_profile.py"),
+            lambda r, s, d: r.update(scriptSha256=[]),
+            lambda r, s, d: r.update(generatorWorkers=4),
+            lambda r, s, d: r.update(observer=None),
+            lambda r, s, d: s.update(unknownPosts=1),
+            lambda r, s, d: s["originReceipts"].update(a=19999),
+            lambda r, s, d: s["pathTiming"].update(count=39999),
+            lambda r, s, d: s["pathTiming"]["originMs"].update(mean=0.01),
+            lambda r, s, d: s["metrics"]["optional"]["localProxy"].update(heads=40001),
+            lambda r, s, d: s["processes"]["relay"].update(cpuMs=float("nan")),
+            lambda r, s, d: s.update(generatorCpuMs=True),
+            lambda r, s, d: d.update(errors=["private-error"]),
+            lambda r, s, d: d["targets"].pop("originB"),
+            lambda r, s, d: d["targets"]["b"]["stacks"]["cpu"].update(samples=12),
+            lambda r, s, d: d["targets"]["relay"]["stacks"]["cpu"]["cryptoGroups"].update(sha256=-1),
+        ):
+            with self.subTest(line=change.__code__.co_firstlineno):
+                report = cpu_fixture("small", "linux")
+                step = report["steps"][0]
+                change(report, step, step["diagnostics"])
+                self.save(report)
+                output, code = capacity.profile_summary(self.root)
+                self.assertEqual(code, 2)
+                self.assertNotIn("private-error", output)
+                self.assertNotIn("|", output)
+
+
 if __name__ == "__main__":
     unittest.main()

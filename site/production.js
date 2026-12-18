@@ -9,6 +9,20 @@
   const rtt = find('rtt');
   const profile = find('profile');
   const measured = document.querySelectorAll('.load-results [data-result]');
+  const breakdowns = document.querySelectorAll('.load-results [data-breakdown]');
+  const hint = document.querySelector('[data-select-hint]');
+  if (hint) hint.hidden = false;
+  for (const row of measured) {
+    const label = row.querySelector('th');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label.textContent;
+    button.addEventListener('click', () => {
+      profile.value = row.dataset.result;
+      estimate();
+    });
+    label.replaceChildren(button);
+  }
   // Body bytes in the same directions as PROFILES in scripts/http-load.py.
   const sizes = {
     small: [0, 256],
@@ -33,9 +47,12 @@
   }
   function estimate() {
     for (const row of measured) {
-      if (row.dataset.result === profile.value) row.setAttribute('aria-current', 'true');
+      const selected = row.dataset.result === profile.value;
+      row.querySelector('button').setAttribute('aria-pressed', String(selected));
+      if (selected) row.setAttribute('aria-current', 'true');
       else row.removeAttribute('aria-current');
     }
+    for (const series of breakdowns) series.hidden = series.dataset.breakdown !== profile.value;
     const valid = exits.validity.valid && rate.validity.valid && rtt.validity.valid;
     find('invalid').hidden = valid;
     find('estimate').hidden = !valid;
@@ -58,12 +75,22 @@
     // Compare body demand with the upper bounds across all active HTTP
     // streams. Credit is shared, and smaller queues can lower these limits.
     const credit = find('credit');
-    const replyLimited = reply * calls > 2560 * 1024;
-    const requestLimited = request * calls > 64 * 128 * 1024;
+    const responseCredit = 2560 * 1024;
+    const requestCredit = 64 * 128 * 1024;
+    function creditRate(bytes, body) {
+      // One allowance per round trip. Never multiply a single exit's
+      // budget by the number of peers, caller connections or sockets.
+      return number.format(bytes * 1000 / (ms * body));
+    }
     const limits = [];
     if (concurrent > 64) limits.push('The target exceeds the limit of 64 active streams per exit.');
-    if (replyLimited) limits.push('Replies would exceed the 2.5 MiB of response credit shared by streams on one exit.');
-    else if (requestLimited) limits.push('Uploads would exceed 8 MiB of request credit, even with all 64 streams using 128 KiB each.');
+    if (reply * calls > responseCredit) {
+      limits.push('Replies would exceed the 2.5 MiB of response credit shared by streams on one exit.',
+        `Moving that many bytes per round trip corresponds to about ${creditRate(responseCredit, reply)} replies/s per exit before overhead.`);
+    } else if (request * calls > requestCredit) {
+      limits.push('Uploads would exceed 8 MiB of request credit, even with all 64 streams using 128 KiB each.',
+        `Moving that many bytes per round trip corresponds to about ${creditRate(requestCredit, request)} uploads/s per exit before overhead.`);
+    }
     credit.hidden = !limits.length;
     credit.textContent = limits.join(' ');
     // Count bodies once at the receiving end, before framing and retries.

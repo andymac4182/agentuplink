@@ -420,7 +420,8 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         const profileCommands = page.locator('h3#profile ~ pre').first();
         assert.match(await profileCommands.innerText(), /capacity --selector a --generator-workers 3/);
         assert.match(await profileCommands.innerText(), /profile --mode cpu --payload download/);
-        assert.match(await profileCommands.innerText(), /profile --mode cpu-path --payload download/);
+        assert.match(await profileCommands.innerText(), /profile --mode cpu-path --payload "\$size"/);
+        assert.match(await profileCommands.innerText(), /http-load-summary\.py "\$profiles" --cpu-path/);
         const pathCommands = await page.locator('h3#profile ~ pre').nth(1).innerText();
         for (const route of ['group', 'a']) {
           assert(pathCommands.split('\n').some(line =>
@@ -441,7 +442,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         for (const term of ['perf', 'sample', 'alloc-relay', 'alloc-exit', 'resident memory',
           'Inside TLS and cryptography', 'SHA-256', 'duplicate frames', '32-byte fingerprint', 'mTLS handshakes',
           '128 contiguous frames', '4 KiB of hashes', 'Where SHA-256 ran', 'Actor commands per call', 'Actor time per call',
-          '35.3% of relay samples', '20.2% of exit samples', 'minimum 256 KiB relay queue',
+          'minimum 256 KiB relay queue',
           'smaller windows', 'Start the updated relay first', 'interrupted POST']) {
           assert(profiling.some(text => text.includes(term)), term);
         }
@@ -449,6 +450,19 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert.equal(await page.locator('a[href="' + repository + 'production-readiness.md#mixed-versions"]').count(), 1);
         assert(await fits(page), 'Profiling instructions overflow at ' + width);
         const source = await fs.readFile(path.join(__dirname, '..', 'docs', 'production-readiness.md'), 'utf8');
+        const profiles = source.split('##### End-to-end CPU and timing on 64 cores')[1].split('#####')[0];
+        const sampleRows = profiles.split('| Payload | Calls |')[1].split('\n')
+          .filter(line => /^\| \d/.test(line))
+          .map(line => line.split('|').slice(1, -1).map(value => value.trim()));
+        assert.equal(sampleRows.length, 4);
+        const count = value => Number(value.replaceAll(',', ''));
+        for (const [label, numerator, denominator, process] of [
+          ['4 MiB reply', 3, 2, 'relay'], ['1 MiB upload', 6, 5, 'exit'], ['4 MiB reply', 4, 2, 'relay'],
+        ]) {
+          const cells = sampleRows.find(row => row[0] === label);
+          const percentage = (100 * count(cells[numerator]) / count(cells[denominator])).toFixed(1);
+          assert(profiling.some(text => text.includes(percentage + '% of ' + process + ' samples')));
+        }
         const paired = source.split('##### Does a faster SHA-256 implementation help HTTP?')[1].split('#####')[0];
         const wins = paired.split('\n').find(row => row.startsWith('| 4 MiB reply |')).split('|').at(-2).trim();
         assert.match(wins, /^\d+ of \d+$/);
@@ -490,20 +504,65 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert(await plan.isVisible());
         const traffic = key => plan.locator(`[data-${key}]`);
         const results = page.locator('.load-results');
+        assert(await results.locator('[data-select-hint]').isVisible());
         const measured = results.locator('[data-result]');
         const original = await measured.allInnerTexts();
         assert.equal(original.length, 4);
+        const profileCount = sampleRows.reduce((sum, row) => sum + count(row[1]), 0);
+        assert((await results.innerText()).includes(profileCount.toLocaleString('en-US') + ' requests'));
+        const selectedProfile = results.locator('[data-breakdown]:visible');
+        for (const row of await measured.all()) {
+          const id = await row.getAttribute('data-result');
+          const select = row.getByRole('button');
+          const label = await select.innerText();
+          await select.press('Enter');
+          assert.equal(await select.getAttribute('aria-pressed'), 'true');
+          assert.equal(await traffic('profile').inputValue(), id);
+          assert.equal(await selectedProfile.getAttribute('data-breakdown'), id);
+          assert((await selectedProfile.innerText()).includes(label));
+          const profileData = profiles.split('\n').filter(line => line.startsWith(`| ${label} |`));
+          assert.equal(profileData.length, 3, label);
+          const columns = selectedProfile.locator('.time-series > div');
+          for (const index of [0, 1]) {
+            const col = columns.nth(index);
+            const values = profileData[index].split('|').slice(2, 8).map(cell => cell.trim());
+            const total = values.pop();
+            assert.equal(await col.locator('strong').innerText(), total + ' ms');
+            assert.deepEqual(await col.locator('dd').allInnerTexts(), values.map(time =>
+              (time === '0.000' ? '<0.001' : time) + ' ms'));
+            const bars = await col.locator('dl > div').evaluateAll(rows =>
+              rows.map(el => parseFloat(getComputedStyle(el).getPropertyValue('--share'))));
+            assert.deepEqual(bars, values.map(value => Number((100 * Number(value) / Number(total)).toFixed(3))));
+          }
+          assert(await fits(page), 'Request breakdown overflow at ' + width);
+        }
+        await traffic('profile').selectOption('small');
         const experiment = source.split('##### Isolated AWS host')[1].split('#####')[0];
+        const capacityRows = experiment.split('| Valid group calls |')[1].split('\n\n')[0]
+          .split('\n').filter(line => /^\| \d/.test(line));
+        assert.equal(capacityRows.length, 4);
+        const responses = capacityRows.reduce((total, row) => total + count(row.split('|').at(-2).trim()), 0);
+        assert((await results.innerText()).includes(responses.toLocaleString('en-US') + ' responses'));
         for (const row of await measured.all()) {
           const [label, rate, p95] = await row.locator('th, td').allInnerTexts();
-          assert(experiment.split('\n').some(line => line.startsWith(`| ${label} |`) &&
-            line.includes(`| ${rate} | ${rate} | ${p95} |`)), label);
+          const matches = capacityRows.filter(line => line.startsWith(`| ${label} |`));
+          assert.equal(matches.length, 1, label);
+          const [, , , a, b, latency] = matches[0].split('|').slice(1, -1).map(cell => cell.trim());
+          const slower = Math.min(...[a, b].map(value => Number(value.replaceAll(',', ''))));
+          assert(Number.isFinite(slower) && slower > 0, label);
+          assert.equal(rate, slower.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2}), label);
+          assert.equal(p95, latency, label);
         }
         const trafficRequests = [];
         const onTrafficRequest = request => trafficRequests.push(request.resourceType());
         page.on('request', onTrafficRequest);
         assert.equal(await traffic('total').innerText(), '2,000 req/s');
         assert.match(await traffic('failover').innerText(), /2,000 req\/s/);
+        const perRoundTrip = {
+          medium: '800 replies/s per exit',
+          upload: '160 uploads/s per exit',
+          download: '12.5 replies/s per exit',
+        };
         for (const [profile, up, down, flight, credit, relayHash, exitHash] of [
           ['small', '0 bit/s', '2.05 Mbit/s', 'send 12.5 KiB in replies', '', '500 KiB/s'],
           ['medium', '524.29 Mbit/s', '524.29 Mbit/s', 'receive 3.13 MiB and send 3.13 MiB', '2.5 MiB', '125 MiB/s', '62.5 MiB/s'],
@@ -516,12 +575,17 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
           assert((await traffic('flight').innerText()).includes(flight));
           assert((await traffic('flight').innerText()).includes('50 requests in flight'));
           assert.equal(await traffic('credit').isVisible(), Boolean(credit));
-          if (credit) assert((await traffic('credit').innerText()).includes(credit));
+          if (credit) {
+            const message = await traffic('credit').innerText();
+            assert(message.includes(credit));
+            assert(message.includes(perRoundTrip[profile]), profile);
+          }
           const replayText = await traffic('replay').innerText();
           assert(replayText.includes(`relay would hash ${relayHash} of replies`));
           assert.equal(replayText.includes('of uploads'), Boolean(exitHash));
           if (exitHash) assert(replayText.includes(`Each exit would hash ${exitHash}`));
           assert.equal(await results.locator('[aria-current=true]').getAttribute('data-result'), profile);
+          assert.equal(await selectedProfile.getAttribute('data-breakdown'), profile);
           assert(await fits(page), 'Bandwidth estimate overflow at ' + width);
         }
         await traffic('rtt').fill('0');
@@ -536,6 +600,13 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert(await traffic('credit').isHidden());
         await traffic('rps').fill('126');
         assert(await traffic('credit').isVisible());
+        assert((await traffic('credit').innerText()).includes('125 replies/s per exit'));
+        await traffic('profile').selectOption('upload');
+        await traffic('rtt').fill('50');
+        await traffic('rps').fill('160');
+        assert(await traffic('credit').isHidden());
+        await traffic('rps').fill('161');
+        assert((await traffic('credit').innerText()).includes('160 uploads/s per exit'));
         await traffic('profile').selectOption('small');
         await traffic('rps').fill('1000');
         await traffic('rtt').fill('64');
@@ -543,12 +614,15 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         await traffic('rtt').fill('65');
         assert((await traffic('credit').innerText()).includes('64 active streams'));
         await traffic('profile').selectOption('download');
+        await traffic('rtt').fill('30');
+        assert((await traffic('credit').innerText()).includes('20.83 replies/s per exit'));
         await traffic('rtt').fill('50');
         await traffic('exits').fill('1');
         assert.match(await traffic('failover').innerText(), /no remaining route/);
         await traffic('exits').fill('4');
         await traffic('rps').fill('2000');
         assert.equal(await traffic('total').innerText(), '8,000 req/s');
+        assert((await traffic('credit').innerText()).includes('12.5 replies/s per exit'));
         assert.match(await traffic('failover').innerText(), /2,667 req\/s/);
         await traffic('exits').fill('33');
         assert(await traffic('invalid').isVisible());
@@ -557,6 +631,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         await traffic('rps').fill('100000');
         await traffic('rtt').fill('2000');
         assert((await traffic('flight').innerText()).includes('send 781.25 GiB in replies'));
+        assert((await traffic('credit').innerText()).includes('0.31 replies/s per exit'));
         assert((await traffic('flight').innerText()).includes('200,000 requests in flight'));
         assert.equal(await traffic('total').innerText(), '3,200,000 req/s');
         assert.deepEqual(await measured.allInnerTexts(), original);
@@ -641,6 +716,8 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       assert(await page.locator('.replay-cost p').first().isVisible(), 'Shared link opens the explanation without JavaScript');
       assert(await page.locator('[data-traffic]').isHidden());
       assert.equal(await page.locator('.load-results [data-result]:visible').count(), 4);
+      assert.equal(await page.locator('.load-results [data-breakdown]:visible').count(), 4);
+      assert(await page.locator('[data-select-hint]').isHidden());
       assert(await fits(page), 'AWS measurements without JavaScript overflow');
       assert.deepEqual(failures, []);
       await context.close();
