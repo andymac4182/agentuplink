@@ -9351,7 +9351,7 @@ impl M2Actor {
         };
         if self.rotation.phase() != RotationPhase::Aborting {
             self.rotation
-                .abort(&abort.attempt, self.now_ms(), reason)
+                .receive_owner_abort(&abort.attempt, self.now_ms(), reason)
                 .map_err(|error| ClientError::Protocol(format!("abort rejected: {error}")))?;
         }
         self.phase_ids.peer_abort = Some(abort.message_id.clone());
@@ -22918,6 +22918,79 @@ mod tests {
             .observe_rotation_message(&message, scope)
             .expect("the owner's FROZEN is journaled");
         frozen
+    }
+
+    /// A drain proof can cross the owner's ABORT on the control connection.
+    /// Having both proofs does not grant the connector a commit decision.
+    #[tokio::test]
+    async fn owner_abort_crossing_the_last_drain_keeps_the_old_generation() {
+        let (mut actor, attempt, _old, mut control, _candidate) = m6c195_draining_actor(vec![]);
+        let old = actor.active.key.clone();
+        let frozen = m6c195_owner_frozen(&mut actor, &attempt, vec![]);
+        actor.handle_rotate_frozen(frozen).expect("owner fence");
+        let digest = actor
+            .local_fence
+            .as_ref()
+            .expect("local fence")
+            .digest()
+            .expect("digest");
+        actor
+            .handle_control(ControlMessage::RotateDrained(RotateDrained {
+                message_id: "owner-drained".to_owned(),
+                reply_to: "connector-frozen".to_owned(),
+                attempt: attempt.clone(),
+                proof: tunnel_protocol::rotation_control::DrainProof::new(
+                    "snapshot",
+                    digest,
+                    Direction::ConnectorToRelay,
+                    vec![],
+                ),
+            }))
+            .await
+            .expect("owner's proof");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Committing);
+        assert!(
+            drain_control_messages(&mut control)
+                .iter()
+                .any(|message| matches!(message, ControlMessage::RotateDrained(_)))
+        );
+
+        actor
+            .handle_control(ControlMessage::RotateAbort(RotateAbort {
+                message_id: "owner-abort".to_owned(),
+                reply_to: String::new(),
+                attempt: attempt.clone(),
+                reason: "candidate lost".to_owned(),
+                remaining_ms: 5_000,
+            }))
+            .await
+            .expect("owner can still abort before COMMIT");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Aborting);
+        assert_eq!(actor.admission, Admission::Frozen);
+        assert_eq!(actor.active.key, old);
+        assert!(actor.candidate.is_none());
+        let reply = drain_control_messages(&mut control)
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateAborted(reply) => Some(reply),
+                _ => None,
+            })
+            .expect("connector confirms its candidate closed");
+        assert_eq!(reply.reply_to, "owner-abort");
+        assert_eq!(reply.closed_connection_id, attempt.new_connection_id);
+        actor
+            .handle_control(ControlMessage::RotateAborted(RotateAborted {
+                message_id: "owner-aborted".to_owned(),
+                reply_to: reply.message_id,
+                closed_connection_id: attempt.new_connection_id.clone(),
+                attempt,
+                reason: reply.reason,
+            }))
+            .await
+            .expect("only the owner's final closure resumes old writes");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        assert_eq!(actor.admission, Admission::Open);
+        assert_eq!(actor.active.key, old);
     }
 
     #[tokio::test]

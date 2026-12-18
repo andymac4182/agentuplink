@@ -198,6 +198,11 @@ pub enum RotationPhase {
     Closed,
 }
 
+enum AbortSource {
+    Local,
+    OwnerDecision,
+}
+
 /// Which endpoint supplied a closure acknowledgement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RotationSide {
@@ -1306,15 +1311,39 @@ impl RotationState {
         now_ms: RotationTime,
         reason: RecoveryReason,
     ) -> Result<(), RotationError> {
+        self.start_abort(identity, now_ms, reason, AbortSource::Local)
+    }
+
+    /// Apply a matching ROTATE_ABORT from the owner on the ordered control
+    /// connection. Both proofs can be present here while the connector's last
+    /// proof is still in flight. Only the owner decides whether to commit.
+    /// A timeout, a socket close or an uncertain decision is never this event.
+    pub fn receive_owner_abort(
+        &mut self,
+        identity: &RotationAttemptIdentity,
+        now_ms: RotationTime,
+        reason: RecoveryReason,
+    ) -> Result<(), RotationError> {
+        self.start_abort(identity, now_ms, reason, AbortSource::OwnerDecision)
+    }
+
+    fn start_abort(
+        &mut self,
+        identity: &RotationAttemptIdentity,
+        now_ms: RotationTime,
+        reason: RecoveryReason,
+        source: AbortSource,
+    ) -> Result<(), RotationError> {
         self.observe_time(now_ms)?;
-        if self.phase != RotationPhase::Preparing
-            && self.phase != RotationPhase::Quiescing
-            && self.phase != RotationPhase::Draining
-        {
-            return Err(RotationError::InvalidPhase {
-                expected: RotationPhase::Draining,
-                actual: self.phase,
-            });
+        match (self.phase, source) {
+            (RotationPhase::Preparing | RotationPhase::Quiescing | RotationPhase::Draining, _)
+            | (RotationPhase::Committing, AbortSource::OwnerDecision) => {}
+            _ => {
+                return Err(RotationError::InvalidPhase {
+                    expected: RotationPhase::Draining,
+                    actual: self.phase,
+                });
+            }
         }
         self.ensure_attempt(identity, self.phase)?;
         self.check_deadline(now_ms)?;
@@ -2701,6 +2730,64 @@ mod tests {
             Err(RotationError::IncompleteClosureEvidence)
         ));
         assert_eq!(rejected.phase(), RotationPhase::Retiring);
+    }
+
+    #[test]
+    fn owner_abort_after_drain_requires_a_current_undecided_attempt() {
+        let identity = attempt(4);
+        let reason = RecoveryReason::CandidateTransportLost;
+        let mut machine = state();
+        drain_to_committing(&mut machine, &identity);
+
+        // The local transport event alone cannot authorize an abort.
+        assert!(matches!(
+            machine.abort(&identity, 7, reason),
+            Err(RotationError::InvalidPhase { .. })
+        ));
+        let mut stale = identity.clone();
+        stale.rotation_id = "stale".to_owned();
+        assert!(matches!(
+            machine.receive_owner_abort(&stale, 8, reason),
+            Err(RotationError::AttemptMismatch)
+        ));
+        assert_eq!(machine.phase(), RotationPhase::Committing);
+        machine
+            .receive_owner_abort(&identity, 9, reason)
+            .expect("the owner's decision crosses the last proof");
+        assert_eq!(machine.phase(), RotationPhase::Aborting);
+        assert!(machine.commit(&identity, 10).is_err());
+        for side in [RotationSide::Connector, RotationSide::Owner] {
+            assert_eq!(machine.phase(), RotationPhase::Aborting);
+            machine
+                .aborted(&identity, side, ClosureEvidence::closed("data-4"), 11)
+                .expect("candidate closure");
+        }
+        assert_eq!(machine.phase(), RotationPhase::Active);
+        assert_eq!(machine.active_generation(), 3);
+        assert_eq!(machine.generation_high_watermark(), 4);
+    }
+
+    #[test]
+    fn owner_abort_after_drain_cannot_roll_back_commit_or_extend_the_deadline() {
+        let identity = attempt(4);
+        let reason = RecoveryReason::CandidateTransportLost;
+        let mut machine = state();
+        drain_to_committing(&mut machine, &identity);
+        machine.commit(&identity, 7).expect("commit sent");
+        assert!(matches!(
+            machine.receive_owner_abort(&identity, 8, reason),
+            Err(RotationError::CommitCannotRollback)
+        ));
+        machine.committed(&identity, 9).expect("commit still valid");
+        assert!(machine.receive_owner_abort(&identity, 10, reason).is_err());
+        assert_eq!(machine.phase(), RotationPhase::Retiring);
+        let mut expired = state();
+        drain_to_committing(&mut expired, &identity);
+        assert!(matches!(
+            expired.receive_owner_abort(&identity, 30, reason),
+            Err(RotationError::DeadlineExpired { .. })
+        ));
+        assert_eq!(expired.phase(), RotationPhase::Recovering);
     }
 
     #[test]

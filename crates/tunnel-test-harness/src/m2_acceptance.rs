@@ -1169,13 +1169,17 @@ async fn annotate_m2_failure(
     };
     let connector_outcome = match timeout(Duration::from_secs(5), handle.stop()).await {
         Ok(Ok(())) => "stopped cleanly".to_owned(),
-        Ok(Err(error)) => format!("terminal error: {error}"),
+        Ok(Err(error)) => format!("{} ({error})", error.code()),
         Err(_) => "stop timed out".to_owned(),
     };
+    // The payload scanner keeps only the first 400 characters per line.
+    // Keep the terminal cause visible even if the failed probe also has a
+    // cleanup error. Do not extend the scanner's diagnostic budget.
     HarnessError::Process(format!(
-        "M2 {stage} failed: {error}; client_status={}; readiness={}; connector_outcome={connector_outcome}; relay_snapshot={relay_snapshot}",
-        redacted_client_status(&client_status),
+        "M2 {stage} failed: phase={}; connector_outcome={connector_outcome}; readiness={}; {error}; client_status={}; relay_snapshot={relay_snapshot}",
+        client_status.phase,
         redacted_readiness(&readiness),
+        redacted_client_status(&client_status),
     ))
 }
 
@@ -2637,6 +2641,13 @@ async fn run_candidate_abort_gate(context: CandidateAbortGate<'_>) -> Result<Str
             )));
         }
 
+        tracing::debug!(
+            target: "tunnel_test_harness::m2",
+            stage = "candidate_abort_close",
+            client_phase = %client.phase,
+            relay_phase = %relay.phase,
+            generation = candidate.generation,
+        );
         proxy
             .close(candidate.proxy_id)
             .await

@@ -1304,6 +1304,17 @@ FREEZE_HOLD_TEST = [
     "freeze",
 ]
 HOLD = "actor::rotation_freeze_tests::freeze_hold_tests::"
+COMMIT_FLUSH = "        self.flush_frozen_writes(key);\n"
+# Both mutations must keep the credit retry on the replacement carrier.
+COMMIT_CREDIT = (
+    "        // Give held frames their usual priority. A full writer leaves the\n"
+    "        // absolute limit and any outstanding read debt for the next tick.\n"
+    "        self.redrive_owed_http_credit(key);\n"
+)
+COMMIT_ADMIT = (
+    "        // Then admit the OPENs held across the freeze, in arrival order.\n"
+    "        self.service_held_scope(&key.scope(), tokio::time::Instant::now());\n"
+)
 FREEZE_HOLD_CASES: list[Case] = [
     Case(
         # The whole decision.  Without the attempt-freeze condition every
@@ -1499,14 +1510,7 @@ FREEZE_HOLD_CASES: list[Case] = [
     ),
     Case(
         "a commit flushes the frozen writes before it admits the held requests",
-        [
-            (
-                ACTOR,
-                "        self.flush_frozen_writes(key);\n"
-                "        // Then admit the OPENs held across the freeze, in arrival order.\n",
-                "        // Then admit the OPENs held across the freeze, in arrival order.\n",
-            )
-        ],
+        [(ACTOR, COMMIT_FLUSH + COMMIT_CREDIT, COMMIT_CREDIT)],
         frozenset({HOLD + "an_open_during_a_freeze_is_admitted_after_commit"}),
     ),
     Case(
@@ -1517,12 +1521,8 @@ FREEZE_HOLD_CASES: list[Case] = [
         [
             (
                 ACTOR,
-                "        self.flush_frozen_writes(key);\n"
-                "        // Then admit the OPENs held across the freeze, in arrival order.\n"
-                "        self.service_held_scope(&key.scope(), tokio::time::Instant::now());\n",
-                "        // Then admit the OPENs held across the freeze, in arrival order.\n"
-                "        self.service_held_scope(&key.scope(), tokio::time::Instant::now());\n"
-                "        self.flush_frozen_writes(key);\n",
+                COMMIT_FLUSH + COMMIT_CREDIT + COMMIT_ADMIT,
+                COMMIT_ADMIT + COMMIT_FLUSH + COMMIT_CREDIT,
             )
         ],
         frozenset({HOLD + "an_open_during_a_freeze_is_admitted_after_commit"}),
