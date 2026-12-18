@@ -131,6 +131,7 @@ class SummaryTests(unittest.TestCase):
             ("intervals", []), ("rotations", {"a": 1, "b": 0}), ("exitRps", {"a": 999, "b": 1000}),
             ("latencyMs", {"p95": "not-a-public-label"}), ("attempted", 0),
             ("phase", 0), ("generatorWorkers", 2), ("peakInFlight", 13),
+            ("pathTiming", {}), ("redisScripts", {}), ("diagnostics", {}),
             ("warmupExits", dict(a=32, b=32, l=1)), ("exits", dict(a=335000, b=335000, l=0, extra=1)),
         ]:
             with self.subTest(field=field):
@@ -146,7 +147,7 @@ class SummaryTests(unittest.TestCase):
                 self.assertEqual(markdown.count("| Passed |"), 11)
 
     def test_queue_and_delay_overrides_are_not_a_fixed_capacity_run(self):
-        for key in ("relayQueueKiB", "exitQueueKiB", "callerRttMs"):
+        for key in ("relayQueueKiB", "exitQueueKiB", "callerRttMs", "redisRttMs", "pathTiming", "redisScripts", "diagnostics"):
             report = fixture("group")
             report[key] = 256
             self.save(report)

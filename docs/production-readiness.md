@@ -93,6 +93,163 @@ starts/s. Each step had 64 warm-up calls. Rates include time to drain
 outstanding requests. CloudFront, Envoy and the public network are outside
 these measurements.
 
+##### Catalog work on the HTTP path
+
+Two optimizations reduce the cost of a group request. The first sends
+[Redis script identifiers](redis-tls.md) for four frequent reads. Check
+that the catalog user has both `EVAL` and `EVALSHA` before upgrading.
+The second checks up to two members concurrently. Each check still
+requires a grant before inspecting that member's availability. A failed
+read stops selection. The relay considers results in UUID order, takes
+one round-robin turn, then rechecks the selected service before opening
+the stream. It keeps no cached authorization or ownership decision.
+
+We measured these changes separately on a 10-core M1 Pro with Node
+26.15.1, two direct mTLS exits and local TLS Redis. Each comparison used
+four pairs of fresh stacks in alternating order. Percentages below are
+medians of changes within each pair.
+
+* **Script reuse.** At 12 concurrent requests, three HTTP/2 workers and
+  16 seconds per size, 465,106 measured calls matched origin receipts.
+  The slower exit improved by 5.8% for 256 B replies and 6.3% for 64 KiB
+  each way. Redis CPU per call fell by 7.0% and 8.8% respectively.
+* **Member selection.** With no added latency, two sets of trials gave
+  mixed throughput results. With [2 ms of simulated catalog round trip](http-load.md#separate-caller-delay-from-tunnel-delay),
+  all four pairs improved at both concurrency levels. One HTTP/2 worker
+  sent 128 measured calls for a 256 B reply after eight warm-ups per
+  step. All 2,048 measured calls matched origin receipts.
+
+| Requests in flight | Sequential selection | Paired selection | Group throughput change | p95 latency change |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 14.82 ms | 8.96 ms | +20.2% | −17.5% |
+| 12 | 13.94 ms | 8.46 ms | +18.1% | −10.2% |
+
+Selection times are the median of each run's mean. The local delay
+fixture also incurs scheduling overhead. These short experiments measure
+the effects of individual changes. Use the longer rotation runs to size
+a deployment and test with the actual catalog network.
+
+##### Where a request waits
+
+The [same-host timings](http-load.md#follow-a-call-from-the-generator-to-the-origin-and-back)
+on a 10-core M1 Pro used relay `49415c446f90`, exit `0640a2fb7809`
+and Node 26.15.1. The group completed 79,673 requests and the caller
+pinned to exit A completed 100,628. Each matched the origin's receipt,
+response body, timestamps and relay head count. Each size used three
+HTTP/2 workers, 12 in flight, 64 warm-ups and 20 measured seconds.
+The host was 87–100% busy, including other applications. These are
+diagnostics on a shared laptop, separate from capacity checks.
+
+| Group payload | Start to origin | Read upload | Origin work | Reply ready to headers | Headers to verified end | Total mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply | 4.893 ms | 0.007 ms | 0.001 ms | 0.527 ms | 0.133 ms | 5.562 ms |
+| 64 KiB each way | 6.519 ms | 0.336 ms | 0.002 ms | 0.898 ms | 0.396 ms | 8.151 ms |
+| 1 MiB upload | 12.568 ms | 11.026 ms | 0.004 ms | 1.399 ms | 0.309 ms | 25.306 ms |
+| 4 MiB reply | 9.458 ms | 0.021 ms | 0.004 ms | 3.842 ms | 77.791 ms | 91.117 ms |
+
+The relay measures overlapping intervals. For a 256 B reply it spent
+0.522 ms on caller identity, 1.466 ms selecting a member and 0.825 ms
+on grant checks. Selection took 0.003 ms when the caller pinned A.
+Redis executed about 11 scripts per group call and six per pinned call,
+including background work. For the small group request, all script
+execution together averaged 0.195 ms. That time excludes network and
+scheduling delays.
+
+For 4 MiB replies, 85% of mean time came after the caller received
+headers. The origin served synthetic data, so its own work before
+replying took only microseconds. Inspect the response path, including
+tunnel credit, TLS, HTTP/2 delivery and caller validation, before
+optimizing service discovery for this payload.
+
+##### Changing concurrency and round-trip time
+
+We repeated the two large group transfers with 12 and 24 requests
+in flight. Three caller workers used the same binaries and measured
+each step for 20 seconds. The host was 93–98% busy. All 30,675 requests
+matched the origins. The samples below count the slower exit and
+show the peak observed depth of the relay's 128-entry actor queue.
+
+| Payload | In flight | Slower exit req/s | Group p95 | Commands per call | Peak queue |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 MiB upload | 12 | 268.93 | 34.34 ms | 82 | 26 |
+| 1 MiB upload | 24 | 297.88 | 65.34 ms | 88 | 70 |
+| 4 MiB reply | 12 | 107.68 | 66.50 ms | 205 | 20 |
+| 4 MiB reply | 24 | 91.48 | 185.47 ms | 204 | 34 |
+
+Under heavier pressure, 3,883 downloads pinned to A with 48 in flight
+and 7,253 group downloads with 64 in flight all passed. At 64 the
+slower exit served 80.25/s, p95 was 747 ms and the actor processed
+332 commands per call. The sessions survived. These short runs do
+not justify increasing the common concurrency setting.
+
+We also added [30 ms of round-trip delay](http-load.md#separate-caller-delay-from-tunnel-delay)
+to one link at a time. Each step used four concurrent calls, four
+warm-ups and 24 measured requests. All 192 calls matched. Values
+are means and include the delay fixture's scheduling cost.
+
+| Payload | Delay on caller link | Delay on tunnel | After headers with tunnel delay |
+| --- | ---: | ---: | ---: |
+| 256 B reply | 39.44 ms | 70.13 ms | 0.17 ms |
+| 64 KiB each way | 46.06 ms | 75.98 ms | 6.02 ms |
+| 1 MiB upload | 159.79 ms | 417.90 ms | 0.15 ms |
+| 4 MiB reply | 141.25 ms | 1,300.60 ms | 1,229.16 ms |
+
+With 30 ms on the tunnel the exit needs **120 MiB of responses in
+flight** for 1,000 replies/s at 4 MiB each. The 2.5 MiB per-exit
+credit ceiling is 48 times smaller. At four requests in flight across
+the group each exit usually has even less credit available. Adding
+another socket that shares this allowance cannot cover the difference.
+
+##### Credit on a delayed tunnel
+
+With the same 30 ms added to the tunnel, we changed only the configured
+exit queue. This changes the [advertised credit ceiling](http-forwarding.md#http-windows-on-smaller-relays)
+and local replay budget together. At four requests in flight across the
+group, we measured 12 calls after four warm-ups per size, then reversed
+the order of both queue sizes and payloads. All 144 calls matched.
+Values are the medians of each pair of mean request times.
+
+| Exit queue | Credit per stream | 1 MiB upload | 4 MiB reply |
+| --- | ---: | ---: | ---: |
+| 1 MiB | 32 KiB | 2,670 ms | 4,871 ms |
+| 2 MiB | 64 KiB | 913 ms | 2,523 ms |
+| 8 MiB | 128 KiB | 461 ms | 1,309 ms |
+
+For the largest reply, doubling credit nearly halved the duration twice.
+At 32 KiB the host was only 28% busy on average during the downloads.
+This is a case where adding CPU alone leaves the flow-control limit
+in place. The default exit queue is 8 MiB.
+
+##### CPU across the seven processes
+
+The [CPU profile](http-load.md#locate-cpu-and-allocation-costs) repeated
+the four group tests with macOS stack sampling on the same build.
+All 69,847 measured calls matched body, receipt and timing checks. The
+table divides process CPU time by validated group calls. The exit and
+origin columns each sum both processes. Process measurements include
+some setup and warm-up. The caller measures timed work. Rounding can
+affect totals.
+
+| Payload | Relay | Exits | Redis | Caller | Origins | Total CPU per call |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply | 1.109 ms | 0.698 ms | 0.331 ms | 0.209 ms | 0.095 ms | 2.441 ms |
+| 64 KiB each way | 1.397 ms | 1.061 ms | 0.345 ms | 0.342 ms | 0.187 ms | 3.332 ms |
+| 1 MiB upload | 3.802 ms | 3.709 ms | 0.536 ms | 1.339 ms | 0.899 ms | 10.286 ms |
+| 4 MiB reply | 13.765 ms | 8.320 ms | 0.673 ms | 5.484 ms | 1.299 ms | 29.542 ms |
+
+At the measured cost, 2,000 group requests/s would consume about
+20.6 cores for uploads and 59.1 for downloads. This is a work estimate
+for this host. It assumes constant per-call cost and perfect parallelism.
+A single data connection, bounded credit and the caller can limit
+throughput even with free cores.
+
+macOS samples include sleeping threads. On 4 MiB replies all 229 visible
+relay SHA-256 samples were in replay fingerprint work. A further 253
+relay samples were in AES/GCM. On uploads all 60 visible SHA-256 samples
+on the exits were in replay work. A stack count is useful for locating
+a function. Use the process table for CPU time and Linux user-space
+sampling for shares of active execution.
+
 ##### Isolated AWS host
 
 The [disposable test](http-load-ec2.md) used a 16-core Graviton
@@ -500,6 +657,51 @@ exits rotated once per size. Each completed 1,918 uploads. Exit A
 returned 1,917 large replies and exit B returned 1,916. All 7,669 calls
 matched the origins, with no aborted bodies or unknown POST outcomes.
 
+##### Sharing a small exit queue
+
+With a 256 KiB exit queue, a 4 MiB reply can spend most of its time
+waiting for credit. Some new streams used to get as little as 256 B of
+replay space while others held 8 KiB. The exit now [shares the spare
+space](http-forwarding.md#http-windows-on-smaller-relays) among active
+exchanges when granting a new limit. It leaves existing grants intact.
+This reduces the time the slowest readers wait, at a cost to median
+latency and, under high concurrency, throughput.
+
+We pinned exit A on the M1 Pro, limited only the exit queue and compared
+two pairs of runs in opposite orders. Each step sent four warm-ups and
+192 measured 4 MiB downloads. All 3,072 calls matched the origin. Values
+below are medians of the two runs for each build. Rebuilding the shared
+bridge changed both binary digests. The earlier pair was `4310cc0f857a`
+and `162ae241fddc`. The updated pair was `49415c446f90` and
+`0640a2fb7809`.
+
+| Concurrent requests | Earlier → updated req/s | Earlier → updated p50 | Earlier → updated p95 |
+| ---: | ---: | ---: | ---: |
+| 1 | 15.2 → 14.5 | 59 → 57 ms | 116 → 145 ms |
+| 2 | 23.6 → 24.8 | 71 → 74 ms | 137 → 133 ms |
+| 4 | 22.6 → 22.8 | 93 → 160 ms | 1,161 → 193 ms |
+| 8 | 18.2 → 13.6 | 223 → 460 ms | 1,771 → 883 ms |
+
+At eight in flight the updated p95 ranged from 444 to 1,322 ms. A
+second comparison of 2,688 calls also tried increasing grants when all
+other streams already had a fair share. That variant took 1,010 ms at
+p95 versus 933 ms for the simpler rule and 2,167 ms for the earlier
+build at eight in flight. Host load varied. Keep the default queue sizes
+for large transfers. These tests measure the cost of operating at the
+minimum.
+
+We also held the relay binary fixed at `49415c446f90` while alternating
+the two exit builds. All 1,792 downloads matched. At four in flight the
+median p95 fell from 1,301 to 237 ms and throughput rose from 19.5 to
+20.2 requests/s. At eight, p95 fell from 2,720 to 777 ms at 12.8 and
+12.9 requests/s. The faster half of the transfers still took longer on
+the new exit, with p50 rising from 319 to 526 ms at eight in flight.
+
+With **both** queues at 256 KiB, the updated build also completed the
+320-second group check at 12 starts/s per size. All 3,838 uploads and
+3,837 large replies matched origin receipts. Each exit rotated once
+per size, with no aborted bodies or unknown POST outcomes.
+
 ##### Allocation and transport diagnostics
 
 The [allocation diagnostic](http-load.md#locate-cpu-and-allocation-costs)
@@ -578,6 +780,29 @@ requests to origin receipts. For 4 MiB replies the relay traced 255
 of 256 visible SHA-256 samples to the fingerprint check. For 1 MiB
 uploads the exit traced 70 of 70. These are sampled stacks, including
 time waiting. They are separate from the uninstrumented capacity runs.
+
+##### Allocations across the HTTP path
+
+We repeated the allocation diagnostic on the M1 Pro with Node 26.15.1.
+The earlier relay and exit were `60f8f2517b16` and `162ae241fddc`.
+The updated pair was `49415c446f90` and `0640a2fb7809`. Each cell
+shows the median of three per-call averages, earlier → updated. Each
+capture traced one process during 16 requests pinned to exit A with
+four in flight. All 768 requests matched the origin. Totals include
+setup and short-lived allocations, so they do not measure peak RSS.
+
+| Payload | Relay allocations | Exit allocations | Relay KiB | Exit KiB |
+| --- | ---: | ---: | ---: | ---: |
+| 256 B reply | 1,094 → 1,046 | 886 → 918 | 267 → 228 | 102 → 105 |
+| 64 KiB each way | 1,214 → 1,204 | 1,281 → 1,243 | 947 → 901 | 666 → 660 |
+| 1 MiB upload | 2,108 → 2,032 | 1,921 → 2,139 | 7,333 → 7,272 | 2,692 → 2,771 |
+| 4 MiB reply | 3,380 → 3,340 | 6,579 → 5,136 | 13,941 → 13,776 | 17,275 → 17,164 |
+
+The exit made 22% fewer allocations on the large reply. The combined
+volume fell by less than 1%, to 30.2 MiB per 4 MiB reply. Of that, the
+tracer attributed about 12.1 MiB to cryptographic stacks and 8.3 MiB
+to tunnel code. These categories include buffers. They do not indicate
+how much CPU the digest took. The exit made more allocations on uploads.
 
 ##### Comparing replay hashes
 
@@ -720,6 +945,34 @@ The small calls slowed in every trial. The loaded latency ranges
 overlap and A served different rates across trials. This test shows
 contention on a shared host. It cannot isolate the relay's contribution
 or establish an improvement in latency for B.
+
+##### Scheduling one WebSocket
+
+We compared two changes to the relay on the M1 Pro. One checked the
+outgoing queue for a second ready message immediately after a send.
+The other delivered an eligible HTTP response read directly to a waiting
+consumer. It still required DATA validation, sequencing and feedback.
+Neither change is enabled in the release.
+
+The relay variants used the same exit binary and one data socket per
+exit. We ran all six orders of the three builds. Each step used three
+HTTP/2 caller workers, 12 concurrent requests and 20 measured seconds
+per size. All 226,150 requests matched origin receipts. These are
+median changes within each pair relative to the unmodified scheduler.
+CPU includes the caller, relay, Redis, both exits and both origins.
+
+| Experiment | Payload | Slower exit req/s | Group p95 | CPU per call |
+| --- | --- | ---: | ---: | ---: |
+| Check for a second message | 1 MiB upload | +8.2% | −15.2% | −5.5% |
+| Check for a second message | 4 MiB reply | −5.6% | +16.7% | −3.9% |
+| Complete a waiting read | 1 MiB upload | −0.9% | −1.4% | +1.2% |
+| Complete a waiting read | 4 MiB reply | −17.3% | +32.8% | +0.4% |
+
+Other work on the laptop varied during the tests. Checking for a second
+message improved uploads in five of six comparisons but large replies
+in only three. Serving the waiting read directly saved less than 1% of
+relay actor commands. Neither result supports changing the scheduler
+for all four workloads.
 
 ##### Data sockets and receiver work
 

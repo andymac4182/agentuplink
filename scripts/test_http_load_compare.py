@@ -157,6 +157,9 @@ class CompareTests(unittest.TestCase):
             (("steps", 0, "processes", "relay", "cpuPercent"), 0),
             (("steps", 1, "processes", "exitB", "cpuPercent"), float("nan")),
             (("plan", 0, "rate"), 100), (("steps", 1, "rps"), 1),
+            (("pathTiming",), True), (("steps", 1, "pathTiming"), {}), (("steps", 1, "diagnostics"), {}),
+            (("redisScripts",), {}), (("steps", 1, "redisScripts"), {}), (("diagnostics",), {}),
+            (("redisRttMs",), 1),
         ):
             with self.subTest(keys=keys):
                 data = json.loads(good)

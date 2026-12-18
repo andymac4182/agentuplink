@@ -17,6 +17,7 @@ import re
 import select
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -80,8 +81,11 @@ def cli():
     p.add_argument("--origin-close", action="store_true", help="have the local HTTP origin initiate TCP close")
     p.add_argument("--selector", choices=["group", "a", "b"], help="local only, default group")
     p.add_argument("--delay-ms", type=int, default=0, help="local origin delay, 0 to 2000")
+    p.add_argument("--path-timing", action="store_true",
+                   help="break down each successful call using same-host synthetic origin timings (local only)")
     p.add_argument("--caller-rtt-ms", type=int, default=0, help="add 0 to 350 ms round-trip to local HTTP/2 callers")
     p.add_argument("--tunnel-rtt-ms", type=int, default=0, help="add 0 to 350 ms round-trip to local exit sockets")
+    p.add_argument("--redis-rtt-ms", type=int, default=0, help="add 0 to 20 ms round-trip to local relay catalog calls")
     p.add_argument("--min-rps", type=float, help="fail any step below this goodput")
     p.add_argument("--min-exit-rps", type=float,
                    help="minimum successful requests/s on each selected exit over the entire step")
@@ -100,15 +104,20 @@ def parse_command(argv):
     if argv and argv[0] == "profile":
         profile = argparse.ArgumentParser(prog=f"{parser.prog} profile", allow_abbrev=False,
             description="Instrument new loopback processes only. Timings include profiling overhead.")
-        profile.add_argument("--mode", choices=["cpu", "alloc-relay", "alloc-exit"], required=True)
+        profile.add_argument("--mode", choices=["cpu", "cpu-path", "alloc-relay", "alloc-exit"], required=True,
+                             help="cpu samples the relay and exit A. cpu-path profiles all seven group processes.")
         profile.add_argument("--payload", choices=list(PROFILES), required=True)
         profile.add_argument("--bin-dir", type=Path)
         profile.add_argument("--out", type=Path)
         options = profile.parse_args(argv[1:])
-        workload = (["--steps", "12", "--seconds", "12", "--warmup", "16"] if options.mode == "cpu"
-                    else ["--steps", "4", "--requests", "16", "--warmup", "0"])
-        args = parser.parse_args(["local", "--selector", "a", "--connection", "h2",
-                                  "--profiles", options.payload, *workload])
+        if options.mode == "cpu-path":
+            workload = ["--selector", "group", "--steps", "12", "--seconds", "20", "--warmup", "64",
+                        "--generator-workers", "3", "--rate", "2950", "--path-timing"]
+        elif options.mode == "cpu":
+            workload = ["--selector", "a", "--steps", "12", "--seconds", "12", "--warmup", "16"]
+        else:
+            workload = ["--selector", "a", "--steps", "4", "--requests", "16", "--warmup", "0"]
+        args = parser.parse_args(["local", "--connection", "h2", "--profiles", options.payload, *workload])
         args.observer, args.bin_dir, args.out = options.mode, options.bin_dir, options.out
         return args
     if not argv or argv[0] != "capacity":
@@ -135,6 +144,7 @@ def parse_command(argv):
 
 def plan(args):
     local = args.target == "local"
+    require(local or not args.path_timing, "Path timing requires the same-host local fixture.")
     require(args.relay_queue_kib is None or local and 256 <= args.relay_queue_kib <= 65536,
             "Use --relay-queue-kib only on a local stack, with 256 to 65536 KiB.")
     require(args.exit_queue_kib is None or local and 256 <= args.exit_queue_kib <= 8192,
@@ -166,6 +176,7 @@ def plan(args):
     require(0 <= args.caller_rtt_ms <= (350 if local and args.connection == "h2" else 0),
             "Caller delay requires local --connection h2, up to 350 ms.")
     require(0 <= args.tunnel_rtt_ms <= (350 if local else 0), "Tunnel delay is local only, up to 350 ms.")
+    require(0 <= args.redis_rtt_ms <= (20 if local else 0), "Redis delay is local only, up to 20 ms.")
     require(local or args.selector is None, "Exit pinning is for the local stack.")
     require(local or args.bin_dir is None, "Custom binaries are for local mode.")
     require(not local or args.bundle is None, "Local mode creates a fresh, temporary bundle.")
@@ -285,11 +296,30 @@ def delayed_tunnel(layout, rtt_ms):
         yield
 
 
+@contextmanager
+def delayed_catalog(layout, rtt_ms):
+    """Delay the relay's TLS connections only. Keep probes and INFO direct."""
+    if not rtt_ms:
+        yield
+        return
+    path = layout.root / "relay/relay.toml"
+    source = path.read_text()
+    old = f'redis_url = "rediss://127.0.0.1:{layout.redis_port}/0"'
+    require(source.splitlines().count(old) == 1 and source.count(old) == 1,
+            "Unexpected local catalog configuration.")
+    # One primary, four authorization and two maintenance connections.
+    # Reserve bounded headroom for startup and reconnects.
+    with delayed_port(layout.redis_port, rtt_ms, 16) as port:
+        replacement = f'redis_url = "rediss://127.0.0.1:{port}/0"'
+        demo.prepare._write(path, source.replace(old, replacement), 0o600)
+        yield
+
+
 class Origin:
-    def __init__(self, port, name, upload, download, delay, close):
+    def __init__(self, port, name, upload, download, delay, close, path_timing=False):
         self.child = demo.Child("load origin", subprocess.Popen(
             ["node", str(HERE / "http-load-origin.cjs"), str(port), name, str(upload), str(download), str(delay),
-             *(["--close"] if close else [])],
+             *(["--close"] if close else []), *(["--path-timing"] if path_timing else [])],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True))
         self.finished = False
         self.last_aggregate = {"invalid": 0, "aborted": 0, "rejected": 0}
@@ -374,12 +404,13 @@ class Origin:
 
 
 class LoadStack(demo.LocalDemo):
-    def __init__(self, layout, profile, delay, close=False, observer=None):
+    def __init__(self, layout, profile, delay, close=False, observer=None, path_timing=False):
         super().__init__(layout)
         self.observer = observer
         self.sizes = PROFILES[profile][:2]
         self.delay = delay
         self.close = close
+        self.path_timing = path_timing
         self.metrics = demo._free_port({layout.consumer_port, layout.device_port, layout.redis_port,
                                        layout.status_a_port, layout.status_b_port})
         config = layout.root / "relay/relay.toml"
@@ -390,7 +421,7 @@ class LoadStack(demo.LocalDemo):
 
     def _start_status(self):
         for name, port in (("a", self.layout.status_a_port), ("b", self.layout.status_b_port)):
-            self.status[name] = Origin(port, name, *self.sizes, self.delay, self.close)
+            self.status[name] = Origin(port, name, *self.sizes, self.delay, self.close, self.path_timing)
 
     def snapshots(self):
         return {"a": session_snapshot(self.layout.client_binary, self.layout.client_a_config),
@@ -589,16 +620,47 @@ def h2_window(args):
     return 5120 if args.h2_window_kib is None else args.h2_window_kib
 
 
-def measure(args, stage, config, token):
+def measure(args, stage, config, token, caller_observer=None):
     request = {**stage, **config, "target": args.target, "connection": args.connection,
                "generatorWorkers": args.generator_workers, "h2WindowKiB": h2_window(args), "bearer": token.decode("ascii")}
-    result = subprocess.run(["node", str(HERE / "http-load.cjs")], input=json.dumps(request).encode(),
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=750 + args.warmup, check=False)
-    require(result.returncode == 0 and 0 < len(result.stdout) <= 512 * 1024,
+    with subprocess.Popen(["node", str(HERE / "http-load.cjs")], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        try:
+            if caller_observer:
+                caller_observer.start_caller(process)
+            output, _ = process.communicate(input=json.dumps(request).encode(), timeout=750 + args.warmup)
+        except BaseException:
+            process.kill()
+            raise
+    require(process.returncode == 0 and 0 < len(output) <= 512 * 1024,
             "Load step failed before a complete result. Check the synthetic origin, relay, TLS and metrics.")
-    step = json.loads(result.stdout)
+    step = json.loads(output)
     check_result(args, stage, step)
     return step
+
+
+def check_path_timing(timing, ok):
+    """Accept only the synthetic aggregate. No per-request clocks belong in a report."""
+    stages = ("toOriginMs", "uploadMs", "originMs", "toHeadersMs", "receiveMs")
+    fields = ("mean", "p50", "p95", "p99", "max")
+    error = "Invalid or incomplete local path timings."
+    require(isinstance(timing, dict) and set(timing) == {"count", *stages, "totalMs"}
+            and type(timing["count"]) is int and timing["count"] == ok, error)
+    for name in (*stages, "totalMs"):
+        stats = timing[name]
+        require(isinstance(stats, dict) and set(stats) == set(fields), error)
+        if not ok:
+            require(all(value is None for value in stats.values()), error)
+            continue
+        # The histogram reports the upper edge of a microsecond bucket,
+        # which can extend just past the 60 s bound on individual samples.
+        require(all(type(value) in (int, float) and 0 <= value <= 60_033 and math.isfinite(value)
+                    for value in stats.values()), error)
+        require(stats["mean"] <= min(60_000, stats["max"]) and
+                stats["p50"] <= stats["p95"] <= stats["p99"] <= stats["max"], error)
+    if ok:
+        # Each of the five stages and the total is rounded to 0.001 ms.
+        require(abs(sum(timing[k]["mean"] for k in stages) - timing["totalMs"]["mean"]) <= 0.003001, error)
 
 
 def check_result(args, stage, step):
@@ -639,6 +701,9 @@ def check_result(args, stage, step):
             and (step["elapsedMs"] >= stage["seconds"] * 1000 or "INCOMPLETE_RUN" in step["failures"])
             and (step["ok"] or "REQUEST_ERRORS" in step["failures"])
             and sum(step["errors"].values()) == step["failed"], "Inconsistent load result.")
+    require(("pathTiming" in step) == args.path_timing, "Unexpected or missing local path timings.")
+    if args.path_timing:
+        check_path_timing(step["pathTiming"], step["ok"])
     if args.min_rps is not None and step["ok"] * 1000 < args.min_rps * step["elapsedMs"]:
         step["failures"].append("BELOW_MIN_RPS")
     # Compare independent receipt counts over the *same* time, including
@@ -715,7 +780,9 @@ def process_usage(before, after, samples=()):
     elapsed = after[0] - before[0]
     if elapsed <= 0:
         return {}
-    usage = {name: dict(cpuPercent=round((cpu - before[1][name][0]) * 100 / elapsed, 2), endRssKiB=rss)
+    usage = {name: dict(cpuPercent=round((cpu - before[1][name][0]) * 100 / elapsed, 2),
+                        cpuMs=round((cpu - before[1][name][0]) * 1000, 3),
+                        sampleElapsedMs=round(elapsed * 1000, 3), endRssKiB=rss)
              for name, (cpu, rss) in after[1].items() if name in before[1] and cpu >= before[1][name][0]}
     for name, summary in usage.items():
         window = [(t, values[name]) for t, values in (before, *samples, after) if name in values]
@@ -732,10 +799,52 @@ def process_usage(before, after, samples=()):
     return usage
 
 
+def redis_scripts(layout):
+    """Read only aggregate script counters on the local fixture's private Redis."""
+    directory = layout.root / "relay/redis"
+    context = ssl.create_default_context(cafile=str(directory / "redis-ca.pem"))
+    context.load_cert_chain(str(directory / "redis-client-cert.pem"), str(directory / "redis-client-key.pem"))
+    with socket.create_connection(("127.0.0.1", layout.redis_port), timeout=2) as conn:
+        with context.wrap_socket(conn, server_hostname="127.0.0.1") as tls, tls.makefile("rb") as reader:
+            tls.sendall(b"*2\r\n$4\r\nINFO\r\n$12\r\ncommandstats\r\n")
+            return parse_script_counts(reader)
+
+
+def parse_script_counts(reader):
+    error = "Missing or malformed Redis script counters."
+    header = reader.readline(16)
+    require(re.fullmatch(rb"\$[0-9]{1,5}\r\n", header), error)
+    length = int(header[1:])
+    require(0 < length <= 65536, error)
+    payload = reader.read(length + 2)
+    require(len(payload) == length + 2 and payload.endswith(b"\r\n"), error)
+    seen = set()
+    calls = micros = 0
+    for line in payload[:-2].split(b"\r\n"):
+        name, _, fields = line.partition(b":")
+        if name not in (b"cmdstat_eval", b"cmdstat_evalsha", b"cmdstat_eval_ro", b"cmdstat_evalsha_ro"):
+            continue
+        pair = re.match(rb"calls=([0-9]{1,16}),usec=([0-9]{1,16})(?:,|$)", fields)
+        require(pair and name not in seen, error)
+        seen.add(name)
+        calls += int(pair[1])
+        micros += int(pair[2])
+    require(seen and calls < 2**53 and micros < 2**53, error)
+    return calls, micros
+
+
+def script_delta(before, after):
+    calls, micros = after[0] - before[0], after[1] - before[1]
+    require(calls > 0 and micros >= 0, "Inconsistent Redis script counters.")
+    return dict(calls=calls, microseconds=micros)
+
+
 def local(args, stages, report):
     binary_dir = (args.bin_dir or ROOT / "target/release").resolve()
     if args.caller_rtt_ms:
         report["callerRttMs"] = args.caller_rtt_ms
+    if args.redis_rtt_ms:
+        report["redisRttMs"] = args.redis_rtt_ms
     for name in ("tunnel-relay", "tunnel-exit-node"):
         require((binary_dir / name).is_file() and os.access(binary_dir / name, os.X_OK),
                 f"Build {name} with cargo build --release --locked or specify --bin-dir.")
@@ -752,7 +861,7 @@ def local(args, stages, report):
                     demo.prepare._write(config, f"limits.max_queue_bytes = {args.exit_queue_kib * 1024}\n" +
                                         config.read_text())
                 report["exitQueueKiB"] = args.exit_queue_kib
-            with delayed_tunnel(layout, args.tunnel_rtt_ms):
+            with delayed_tunnel(layout, args.tunnel_rtt_ms), delayed_catalog(layout, args.redis_rtt_ms):
                 if not local_profile(args, stages, report, profile, layout):
                     break
 
@@ -763,11 +872,13 @@ def local_profile(args, stages, report, profile, layout):
         sys.path.insert(0, str(HERE))
         from http_load_profile import Profile
         observer = Profile(args.observer, layout.root)
-    stack = LoadStack(layout, profile, args.delay_ms, args.origin_close, observer)
+    stack = LoadStack(layout, profile, args.delay_ms, args.origin_close, observer, args.path_timing)
     selector = report["selector"]
     config = dict(port=layout.consumer_port, metricsPort=stack.metrics, ca=layout.consumer_ca.read_text(),
                   id={"group":layout.group_id, "a":layout.client_a_id, "b":layout.client_b_id}[selector],
                   selector=selector, service=layout.service_id)
+    if args.path_timing:
+        report["pathTiming"] = config["pathTiming"] = True
     current = []
 
     def collect_receipts(*, final=False):
@@ -809,18 +920,27 @@ def local_profile(args, stages, report, profile, layout):
                     raise
                 if observer:
                     observer.start(stack)
+                # Keep Redis queries outside the measured traffic. This
+                # window includes warm-up and background authority work.
+                scripts_before = redis_scripts(layout) if args.path_timing else None
                 processes = process_snapshot(stack)
                 # One HTTP/2 connection per caller thread. Keep probes and
                 # metrics direct, and close all delayed links between stages.
                 with delayed_port(layout.consumer_port, args.caller_rtt_ms, args.generator_workers) as port:
                     with sample_processes(stack, stage.get("seconds", 0) > 0) as samples:
-                        step = measure(args, stage, dict(config, port=port), token)
+                        step = measure(args, stage, dict(config, port=port), token,
+                                       observer if args.observer == "cpu-path" else None)
                 report["steps"].append(step)
                 current.append(step)
                 try:
                     step["processes"] = process_usage(processes, process_snapshot(stack), samples)
                 except Exception:
                     mark(step, "HEALTH_SNAPSHOT_UNAVAILABLE")
+                if scripts_before is not None:
+                    try:
+                        step["redisScripts"] = script_delta(scripts_before, redis_scripts(layout))
+                    except (LoadError, OSError, ValueError):
+                        mark(step, "REDIS_COUNTERS_UNAVAILABLE")
                 if observer:
                     step["diagnostics"] = observer.finish(step["ok"])
                     if step["diagnostics"]["status"] != "ok":
@@ -1035,7 +1155,7 @@ def main(argv=None):
         runtime = prerequisites(args.target)
         scripts = source_digests()
         if args.observer:
-            require(sys.platform == "darwin" or (args.observer == "cpu" and sys.platform.startswith("linux")),
+            require(sys.platform == "darwin" or (args.observer in ("cpu", "cpu-path") and sys.platform.startswith("linux")),
                     "Use macOS for allocation histories, or macOS or Linux for CPU profiles.")
             scripts["http_load_profile.py"] = fingerprint(HERE / "http_load_profile.py")
         path = args.out or Path("target/http-load") / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")

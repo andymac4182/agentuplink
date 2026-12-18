@@ -241,7 +241,7 @@ class LocalProfileStops(unittest.TestCase):
             snapshots=lambda: {"a": ("a", 1, 0), "b": ("b", 1, 0)},
         )
         self.args = SimpleNamespace(
-            target="local", warmup=2, delay_ms=0, caller_rtt_ms=0, origin_close=False,
+            target="local", warmup=2, delay_ms=0, caller_rtt_ms=0, origin_close=False, path_timing=False,
             selector="group", require_rotation=False, connection="reuse", observer=None, generator_workers=1,
         )
         self.report = {"selector": "group", "steps": []}

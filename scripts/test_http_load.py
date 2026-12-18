@@ -1,10 +1,11 @@
 """HTTP load driver contracts. These tests use no operator bundle or network."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from importlib.util import module_from_spec, spec_from_file_location
 import io
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -29,18 +30,73 @@ def result():
 
 class Plans(unittest.TestCase):
     def test_profile_can_only_target_new_local_processes(self):
-        for mode in ("cpu", "alloc-relay", "alloc-exit"):
+        for mode in ("cpu", "cpu-path", "alloc-relay", "alloc-exit"):
             argv = ["profile", "--mode", mode, "--payload", "download"]
             args = load.parse_command(argv)
-            self.assertEqual((args.target, args.observer, args.selector), ("local", mode, "a"))
+            self.assertEqual((args.target, args.observer, args.selector),
+                             ("local", mode, "group" if mode == "cpu-path" else "a"))
+            self.assertEqual(args.path_timing, mode == "cpu-path")
             stage, = load.plan(args)
             self.assertEqual(stage["profile"], "download")
-            self.assertEqual(stage["requests"], 0 if mode == "cpu" else 16)
-            if mode != "cpu":
+            self.assertEqual(stage["requests"], 0 if mode.startswith("cpu") else 16)
+            if mode == "cpu-path":
+                self.assertEqual((stage["seconds"], stage["concurrency"], args.generator_workers), (20, 12, 3))
+            if mode.startswith("alloc"):
                 self.assertEqual(stage["warmup"], 0)
             for extra in ("--pid 1", "--bundle .", "--selector group", "--seconds 600", "--requests 1024"):
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     load.parse_command([*argv, *extra.split()])
+
+    def test_path_clock_is_same_host_and_excluded_from_capacity(self):
+        for target in ("aws", "laptop"):
+            with self.assertRaises(load.LoadError):
+                load.plan(parse(target, "--path-timing"))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            load.parse_command(["capacity", "--path-timing"])
+        self.assertFalse(load.parse_command(["capacity"]).path_timing)
+
+    def test_redis_script_work_is_bounded_and_excludes_nested_commands(self):
+        def reply(payload):
+            return io.BytesIO(b"$%d\r\n" % len(payload) + payload + b"\r\n")
+        line = b"cmdstat_eval:calls=4,usec=21,usec_per_call=5.25\r\n"
+        before = load.parse_script_counts(reply(line))
+        after = load.parse_script_counts(reply(
+            line + b"cmdstat_evalsha:calls=5,usec=25\r\ncmdstat_hget:calls=22,usec=32\r\n"))
+        self.assertEqual(before, (4, 21))
+        self.assertEqual(load.script_delta(before, after), dict(calls=5, microseconds=25))
+        for invalid in (reply(b""), reply(line * 2), io.BytesIO(b"$65537\r\n"), io.BytesIO(b"$22\r\nbad"),
+                        reply(b"cmdstat_eval:calls=-1,usec=4\r\n"), reply(b"cmdstat_info:calls=1,usec=1\r\n")):
+            with self.assertRaises(load.LoadError):
+                load.parse_script_counts(invalid)
+        for reset in (before, (3, 23), (5, 20)):
+            with self.assertRaises(load.LoadError):
+                load.script_delta(before, reset)
+
+    def test_path_timings_cover_all_and_only_measured_successes(self):
+        args = parse("local", "--steps", "1", "--profiles", "small", "--requests", "2", "--path-timing")
+        stage, = load.plan(args)
+        def timing(value):
+            return dict.fromkeys(("mean", "p50", "p95", "p99", "max"), value)
+
+        path = dict(count=2, toOriginMs=timing(1), uploadMs=timing(0), originMs=timing(2),
+                    toHeadersMs=timing(3), receiveMs=timing(4), totalMs=timing(10))
+        load.check_result(args, stage, dict(result(), pathTiming=path))
+        for bad in [None, {}, dict(path, count=True), dict(path, count=4), dict(path, timestamp=1),
+                    dict(path, toOriginMs=None), dict(path, toOriginMs=timing(True)), dict(path, totalMs=timing(11)),
+                    dict(path, totalMs=timing(float("nan"))), dict(path, toOriginMs=timing(float("inf"))),
+                    dict(path, uploadMs=timing(-1)), dict(path, receiveMs=timing(60001)),
+                    dict(path, originMs=dict(timing(2), raw=2)), dict(path, receiveMs=dict(timing(4), p50=5))]:
+            with self.subTest(timing=bad), self.assertRaises(load.LoadError):
+                load.check_result(args, stage, dict(result(), pathTiming=bad))
+        with self.assertRaises(load.LoadError):
+            load.check_result(args, stage, result())
+        args.path_timing = False
+        with self.assertRaises(load.LoadError):
+            load.check_result(args, stage, dict(result(), pathTiming=path))
+        empty = {name:timing(None) for name in path if name != "count"}
+        load.check_path_timing(dict(empty, count=0), 0)
+        with self.assertRaises(load.LoadError):
+            load.check_path_timing(dict(empty, count=0, totalMs=timing(0)), 0)
 
     def test_worker_threads_split_the_same_local_h2_budget(self):
         mode = ["local", "--connection", "h2", "--seconds", "3", "--steps", "4,16",
@@ -101,6 +157,35 @@ class Plans(unittest.TestCase):
                 load.plan(parse(target, "--connection", mode, "--caller-rtt-ms", str(delay)))
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             load.parse_command(["capacity", "--caller-rtt-ms", "50"])
+
+    def test_catalog_delay_only_changes_the_private_relay_tls_url(self):
+        for delay in (0, 1, 20):
+            args = parse("local", "--redis-rtt-ms", str(delay))
+            self.assertTrue(load.plan(args))
+            self.assertEqual((args.redis_rtt_ms, args.caller_rtt_ms, args.tunnel_rtt_ms), (delay, 0, 0))
+        for target, delay in (("aws", 1), ("laptop", 1), ("local", 21), ("local", -1)):
+            with self.subTest(target=target, delay=delay), self.assertRaises(load.LoadError):
+                load.plan(parse(target, "--redis-rtt-ms", str(delay)))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            load.parse_command(["capacity", "--redis-rtt-ms", "1"])
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = SimpleNamespace(root=Path(tmp), redis_port=7890)
+            config = fixture.root / "relay/relay.toml"
+            with patch.object(load, "delayed_port", return_value=nullcontext(4321)) as proxy:
+                with load.delayed_catalog(fixture, 0):
+                    self.assertFalse(config.exists())
+                original = 'redis_url = "rediss://127.0.0.1:7890/0"\nother = 7890\n'
+                for invalid in (original * 2, original.replace("rediss:", "redis:"), "# " + original):
+                    load.demo.prepare._write(config, invalid)
+                    with self.assertRaises(load.LoadError), load.delayed_catalog(fixture, 5):
+                        self.fail("invalid catalog URL")
+                    self.assertEqual(config.read_text(), invalid)
+                proxy.assert_not_called()
+                load.demo.prepare._write(config, original)
+                with load.delayed_catalog(fixture, 5):
+                    self.assertEqual(config.read_text(), original.replace(":7890/", ":4321/"))
+                    self.assertEqual(fixture.redis_port, 7890)
+                proxy.assert_called_once_with(7890, 5, 16)
 
     def test_relay_queue_override_is_local_and_bounded(self):
         for size in (256, 4096, 65536):
@@ -320,10 +405,12 @@ class Plans(unittest.TestCase):
     def test_resource_deltas_ignore_missing_or_reset_processes(self):
         before = (10, {"relay": (10, 500), "redis": (6, 400)})
         after = (12, {"relay": (13, 600), "redis": (1, 300), "exitA": (2, 500)})
-        self.assertEqual(load.process_usage(before, after), {"relay": {"cpuPercent": 150.0, "endRssKiB": 600}})
+        self.assertEqual(load.process_usage(before, after),
+                         {"relay": dict(cpuPercent=150.0, cpuMs=3000, sampleElapsedMs=2000, endRssKiB=600)})
         samples = [(11, {"relay": (12, 1200)}), (11.95, {"relay": (12.5, 700)})]
         usage = load.process_usage(before, after, samples)
-        self.assertEqual(usage["relay"], dict(cpuPercent=150, endRssKiB=600, peakSampledRssKiB=1200,
+        self.assertEqual(usage["relay"], dict(cpuPercent=150, cpuMs=3000, sampleElapsedMs=2000,
+                                              endRssKiB=600, peakSampledRssKiB=1200,
                                               peakSampledCpuPercent=200, observations=4))
 
 

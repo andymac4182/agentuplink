@@ -48,6 +48,16 @@ def stack(relay_pid=101, a_pid=202, b_pid=303):
     )
 
 
+def full_stack():
+    fixture = stack()
+    fixture.redis = SimpleNamespace(process=ChildProcess(404))
+    fixture.status = {
+        "a": SimpleNamespace(child=SimpleNamespace(process=ChildProcess(505))),
+        "b": SimpleNamespace(child=SimpleNamespace(process=ChildProcess(606))),
+    }
+    return fixture
+
+
 class PureParsers(unittest.TestCase):
     def test_malloc_history_is_aggregated_and_does_not_expose_symbols(self):
         parsed = PROFILE.parse_malloc_history(
@@ -367,6 +377,93 @@ class ProfileContracts(unittest.TestCase):
         self.assertIn("target_not_live", result["errors"])
         self.assertNotIn("1", json.dumps(result["targets"]))
         json.dumps(result, allow_nan=False)
+
+    def test_linux_cpu_path_covers_all_owned_targets_and_caller(self):
+        commands = []
+        record_pids = []
+        report = b"  100.00%       4  fixture [.] tokio_runtime\n"
+
+        def fake_popen(command, **kwargs):
+            commands.append((command, kwargs))
+            if command[:2] == ["perf", "record"]:
+                record_pids.append(command[command.index("-p") + 1])
+                return ChildProcess(9000 + len(record_pids))
+            return ChildProcess(9100 + len(commands), report)
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(PROFILE.sys, "platform", "linux"), \
+                patch.object(PROFILE, "CPU_PATH_STAGGER", 0), \
+                patch.object(PROFILE.subprocess, "Popen", side_effect=fake_popen):
+            profile = PROFILE.Profile("cpu-path", Path(temp))
+            profile.start(full_stack())
+            profile.start_caller(ChildProcess(707))
+            result = profile.finish(12)
+            profile.close()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(set(result["targets"]), set(PROFILE.CPU_PATH_ROLES))
+        self.assertEqual(len(record_pids), len(PROFILE.CPU_PATH_ROLES))
+        self.assertEqual(set(record_pids), {"101", "202", "303", "404", "505", "606", "707"})
+        self.assertTrue(all(entry["stacks"]["cpu"]["samples"] == 4
+                            for entry in result["targets"].values()))
+        self.assertNotIn("707", json.dumps(result))
+        self.assertNotIn("pid", json.dumps(result))
+        json.dumps(result, allow_nan=False)
+
+    def test_cpu_path_does_not_launch_if_any_target_is_dead(self):
+        item = full_stack()
+        item.redis.process.returncode = 1
+        caller = ChildProcess(707)
+        with tempfile.TemporaryDirectory() as temp, patch.object(PROFILE.sys, "platform", "linux"), \
+                patch.object(PROFILE, "CPU_PATH_STAGGER", 0), \
+                patch.object(PROFILE.subprocess, "Popen") as popen:
+            profile = PROFILE.Profile("cpu-path", Path(temp))
+            profile.start(item)
+            profile.start_caller(caller)
+            result = profile.finish(1)
+        popen.assert_not_called()
+        self.assertEqual(result["status"], "error")
+        self.assertIn("target_not_live", result["errors"])
+        self.assertNotIn("707", json.dumps(result))
+        self.assertIsNone(caller.poll())
+
+    def test_cpu_path_profiler_failure_is_partial_and_reaps(self):
+        commands = []
+        report = b"  100.00%       2  fixture [.] tokio_runtime\n"
+
+        def fake_popen(command, **kwargs):
+            commands.append(command)
+            if command[:2] == ["perf", "record"] and command[command.index("-p") + 1] == "303":
+                raise OSError("synthetic profiler failure")
+            if command[:2] == ["perf", "record"]:
+                return ChildProcess(9000 + len(commands))
+            return ChildProcess(9100 + len(commands), report)
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(PROFILE.sys, "platform", "linux"), \
+                patch.object(PROFILE, "CPU_PATH_STAGGER", 0), \
+                patch.object(PROFILE.subprocess, "Popen", side_effect=fake_popen):
+            profile = PROFILE.Profile("cpu-path", Path(temp))
+            profile.start(full_stack())
+            profile.start_caller(ChildProcess(707))
+            result = profile.finish(1)
+            profile.close()
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("profiler_start_failed", result["errors"])
+        self.assertEqual(set(result["targets"]), set(PROFILE.CPU_PATH_ROLES))
+        self.assertEqual(result["targets"]["b"]["stacks"]["cpu"]["samples"], 0)
+        self.assertTrue(all(process.returncode == 0 for process, _kind, _path in profile._profiler_processes.values()))
+
+    def test_cpu_path_close_cancels_delayed_capture_and_removes_scratch(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(PROFILE.sys, "platform", "linux"), \
+                patch.object(PROFILE, "CPU_PATH_STAGGER", 0.5), \
+                patch.object(PROFILE.subprocess, "Popen") as popen:
+            root = Path(temp) / "work"
+            profile = PROFILE.Profile("cpu-path", root)
+            profile.start(full_stack())
+            caller = ChildProcess(707)
+            profile.start_caller(caller)
+            profile.close()
+        popen.assert_not_called()
+        self.assertFalse(root.exists())
+        self.assertIsNone(caller.poll())
 
 
 if __name__ == "__main__":

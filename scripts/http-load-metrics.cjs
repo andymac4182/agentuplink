@@ -10,6 +10,9 @@ const STAGES = ['bearer', 'token', 'algorithm', 'kid', 'claims', 'identity', 've
 const PHASES = ['active', 'preparing', 'quiescing', 'draining', 'committing', 'retiring', 'aborting', 'recovering', 'closed'];
 const OUTCOMES = ['commit', 'abort', 'recovery', 'session_loss'];
 const REASONS = ['after_bound', 'hold_full', 'revocation'];
+const LOCAL_STAGES = ['identity', 'selection', 'grant', 'admission', 'open', 'head'];
+const LOCAL_HEADS = 'tunnel_relay_http_proxy_local_heads_total';
+const LOCAL_TIMES = 'tunnel_relay_http_proxy_local_stage_microseconds_total';
 const SERIES = [
   ['tunnel_relay_queue_bytes', 'queueBytes', 'g', null, null, 'queueBytes'],
   ['tunnel_relay_replay_bytes', 'replayBytes', 'g', null, null, 'replayBytes'],
@@ -103,6 +106,17 @@ function parse(text) {
     if (line.includes('\r')) throw bad();
     if (!line.trim() || line.startsWith('#')) continue;
     const sample = parseLine(line);
+    // Historical relay builds predate this pair of metrics. Once any
+    // member appears, the entire fixed set must be present exactly once.
+    if (sample.name === LOCAL_HEADS || sample.name === LOCAL_TIMES) {
+      const heads = sample.name === LOCAL_HEADS;
+      exactLabels(sample.labels, heads ? {} : {stage:LOCAL_STAGES});
+      const local = metrics.localProxy ??= {};
+      const key = heads ? 'heads' : sample.labels.stage;
+      if (own(local, key)) throw bad();
+      local[key] = integer(sample.value);
+      continue;
+    }
     const rows = BY_METRIC.get(sample.name);
     if (!rows) { integer(sample.value, true); continue; }
     for (const row of rows) exactLabels(sample.labels, row.labels || {});
@@ -133,6 +147,7 @@ function parse(text) {
     } else if (get(metrics, row.path) === undefined) throw bad();
   }
   if (metrics.actorQueueDepth > metrics.actorQueueCapacity) throw bad();
+  if (metrics.localProxy) validateLocalProxy(metrics.localProxy);
   return metrics;
 }
 function body(chunks, length) { try { return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, length)); } catch { throw bad(); } }
@@ -180,6 +195,11 @@ async function sample(port) {
 }
 
 function safe(value, signed = false) { if (!Number.isSafeInteger(value) || (!signed && value < 0)) throw bad(); return value; }
+function validateLocalProxy(proxy) {
+  if (!plain(proxy) || Object.keys(proxy).length !== LOCAL_STAGES.length + 1) throw bad();
+  safe(proxy.heads);
+  for (const stage of LOCAL_STAGES) safe(proxy[stage]);
+}
 function validate(metrics) {
   if (!plain(metrics)) throw bad();
   for (const row of REQUIRED) {
@@ -209,9 +229,16 @@ function ranges(samples, path, peak = true) {
 function mapDelta(samples, path, keys) { return Object.fromEntries(keys.map((key) => [key, delta(samples, path, key)])); }
 function summarize(samples) {
   if (!Array.isArray(samples) || samples.length < 2) throw bad();
+  const local = samples[0]?.metrics?.localProxy !== undefined;
   for (let i = 0; i < samples.length; i += 1) {
     if (!plain(samples[i]) || !Number.isSafeInteger(samples[i].at) || (i && samples[i].at <= samples[i - 1].at)) throw bad();
     validate(samples[i].metrics);
+    const proxy = samples[i].metrics.localProxy;
+    if ((proxy !== undefined) !== local) throw bad();
+    if (local) {
+      validateLocalProxy(proxy);
+      if (i && ['heads', ...LOCAL_STAGES].some(key => proxy[key] < samples[i - 1].metrics.localProxy[key])) throw bad();
+    }
   }
   const durationMs = samples.at(-1).at - samples[0].at;
   const durationUs = durationMs * 1_000;
@@ -252,7 +279,14 @@ function summarize(samples) {
   const sampled = {};
   for (const row of SERIES.filter((item) => item.range && item.range !== 'pressure')) sampled[row.range] = ranges(samples, row.path, !row.noPeak);
   sampled.pressurePeak = Object.fromEntries(LISTENERS.map((key) => [key, ranges(samples, `pressure.${key}`, false).max]));
-  return { sampleCount: samples.length, durationMs, sampled, actorBusyFractionLowerBound: busy / durationUs, counters, optional: {} };
+  const optional = {};
+  if (local) {
+    optional.localProxy = {
+      heads: delta(samples, 'localProxy', 'heads'),
+      stageMicroseconds: mapDelta(samples, 'localProxy', LOCAL_STAGES),
+    };
+  }
+  return { sampleCount: samples.length, durationMs, sampled, actorBusyFractionLowerBound: busy / durationUs, counters, optional };
 }
 
 module.exports = { sample, summarize };

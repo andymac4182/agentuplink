@@ -19,6 +19,20 @@ use crate::peer_transport_diagnostics::cells::{
     reads_refused, records_dropped,
 };
 
+/// The fixed stage vocabulary for successful same-relay HTTP proxy admissions.
+///
+/// These labels are part of the private metrics contract.  Keep them as a
+/// closed array so neither request data nor a new unbounded label can enter a
+/// scrape accidentally.
+pub(crate) const HTTP_PROXY_LOCAL_STAGES: [&str; 6] = [
+    "identity",
+    "selection",
+    "grant",
+    "admission",
+    "open",
+    "head",
+];
+
 /// M6-C190 review: set to `1` to log each failed `http-forward/1` exchange
 /// and each owner HTTP stream released without both FINs as a payload-free
 /// `warn` line (`scripts/m6-soak.py` sets it).  Off by default: a routine
@@ -819,6 +833,8 @@ struct Shared {
     principal_sessions_end_sent: AtomicU64,
     principal_sessions_end_failed: AtomicU64,
     principal_sessions_end_unsupported: AtomicU64,
+    http_proxy_local_heads: AtomicU64,
+    http_proxy_local_stage_microseconds: [AtomicU64; HTTP_PROXY_LOCAL_STAGES.len()],
     hop_aggregate_send_high_water: AtomicU64,
     hop_aggregate_receive_high_water: AtomicU64,
     /// Published live hops, one cell each, and the count ever registered.
@@ -838,6 +854,9 @@ impl Default for Shared {
             principal_sessions_end_sent: AtomicU64::new(0),
             principal_sessions_end_failed: AtomicU64::new(0),
             principal_sessions_end_unsupported: AtomicU64::new(0),
+            http_proxy_local_heads: AtomicU64::new(0),
+            http_proxy_local_stage_microseconds: [const { AtomicU64::new(0) };
+                HTTP_PROXY_LOCAL_STAGES.len()],
             hop_aggregate_send_high_water: AtomicU64::new(0),
             hop_aggregate_receive_high_water: AtomicU64::new(0),
             hops: Pool::new(MAX_LIVE_HOP_CELLS),
@@ -960,6 +979,14 @@ pub struct HttpForwardDiagnostics {
     inner: Arc<Shared>,
 }
 
+/// Private counters are independent of the retained diagnostic ledgers.
+/// A refused ledger read must never make the counters look like they reset.
+#[derive(Debug, Default)]
+pub(crate) struct LocalProxyTotals {
+    pub heads: u64,
+    pub stage_microseconds: [u64; HTTP_PROXY_LOCAL_STAGES.len()],
+}
+
 impl HttpForwardDiagnostics {
     pub fn record_owner_stream(&self, record: HttpOwnerStreamRecord) {
         self.inner
@@ -995,6 +1022,37 @@ impl HttpForwardDiagnostics {
 
     pub fn record_ingress_rejection(&self) {
         bump(&self.inner.ingress_rejected_before_admission);
+    }
+
+    /// Only completed local proxy heads contribute. Each counter is
+    /// monotonic. A concurrent scrape can see part of an update, so the
+    /// load driver also takes readings before admission and after drain.
+    pub(crate) fn record_http_proxy_local_head(
+        &self,
+        stage_microseconds: [u64; HTTP_PROXY_LOCAL_STAGES.len()],
+    ) {
+        for (total, duration) in self
+            .inner
+            .http_proxy_local_stage_microseconds
+            .iter()
+            .zip(stage_microseconds)
+        {
+            let _ = total.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_add(duration))
+            });
+        }
+        bump(&self.inner.http_proxy_local_heads);
+    }
+
+    pub(crate) fn local_proxy_totals(&self) -> LocalProxyTotals {
+        LocalProxyTotals {
+            heads: read(&self.inner.http_proxy_local_heads),
+            stage_microseconds: self
+                .inner
+                .http_proxy_local_stage_microseconds
+                .each_ref()
+                .map(read),
+        }
     }
 
     /// Publish one open peer hop's live pair on the snapshot.

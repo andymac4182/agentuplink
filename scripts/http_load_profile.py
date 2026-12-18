@@ -3,7 +3,7 @@
 
 The load driver owns the fixture processes.  This module deliberately does not
 start a fixture, inspect a configuration, or read an environment value.  It
-only accepts the two process handles that the local fixture already owns and
+only accepts process handles that the local fixture already owns and
 uses their live PIDs when invoking a profiler.
 
 The report is intentionally an aggregate.  Profiler output can contain paths,
@@ -23,9 +23,10 @@ import threading
 from typing import Any, Iterable
 
 
-MODES = frozenset({"alloc-relay", "alloc-exit", "cpu"})
-ROLES = ("relay", "a", "b")
+MODES = frozenset({"alloc-relay", "alloc-exit", "cpu", "cpu-path"})
+ROLES = ("relay", "a", "b", "redis", "originA", "originB", "caller")
 CPU_ROLES = ("relay", "a")
+CPU_PATH_ROLES = ("relay", "a", "b", "redis", "originA", "originB", "caller")
 ALLOC_ROLES = {"alloc-relay": "relay", "alloc-exit": "a"}
 
 # Deliberately small public vocabulary.  Symbol names are never JSON keys.
@@ -51,6 +52,7 @@ ERRORS = frozenset(
     {
         "already_started",
         "allocation_incomplete",
+        "caller_not_started",
         "invalid_ok",
         "malloc_history_failed",
         "malloc_history_timeout",
@@ -79,6 +81,11 @@ MALLOC_HISTORY_TIMEOUT = 65.0
 SAMPLE_TIMEOUT = 15.0
 PERF_RECORD_TIMEOUT = 15.0
 PERF_REPORT_TIMEOUT = 10.0
+# Keep fixture startup out of the path profile while allowing the caller
+# process to run.  This is deliberately a timer rather than a foreground
+# sleep in start_caller().
+CPU_PATH_STAGGER = 2.0
+CPU_PATH_START_TIMEOUT = CPU_PATH_STAGGER + 2.0
 
 _SIZE_RE = re.compile(rb"\[size=([0-9]{1,20})\]")
 _SAMPLE_ROW_RE = re.compile(r"^\s*(.*?)\s+\(in [^)]*\)\s+([0-9]+)\s*$")
@@ -526,6 +533,14 @@ def _process_for(stack: Any, role: str) -> Any | None:
             child = stack.relay
         elif role == "a":
             child = stack.clients["a"]
+        elif role == "b":
+            child = stack.clients["b"]
+        elif role == "redis":
+            child = stack.redis
+        elif role == "originA":
+            child = stack.status["a"].child
+        elif role == "originB":
+            child = stack.status["b"].child
         else:
             return None
         process = child.process
@@ -533,7 +548,7 @@ def _process_for(stack: Any, role: str) -> Any | None:
         if type(pid) is not int or pid <= 0 or process.poll() is not None:
             return None
         return process
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except (AttributeError, KeyError, OSError, ProcessLookupError, TypeError, ValueError):
         return None
 
 
@@ -590,6 +605,10 @@ class Profile:
         self._alloc_after: dict[str, dict[str, Any]] = {}
         self._profiler_processes: dict[str, tuple[Any, str, Path]] = {}
         self._cpu_reports: dict[str, dict[str, Any]] = {}
+        self._caller_registered = False
+        self._capture_timer: threading.Timer | None = None
+        self._capture_ready = threading.Event()
+        self._capture_cancelled = False
         self._result: dict[str, Any] | None = None
 
     def _record_error(self, code: str) -> None:
@@ -634,14 +653,15 @@ class Profile:
             "MallocStackLoggingDirectory": str(scratch),
         }
 
-    def _live_targets(self, stack: Any, roles: tuple[str, ...]) -> None:
+    def _live_targets(self, stack: Any, roles: tuple[str, ...], *, save_pids: bool = True) -> None:
         for role in roles:
             process = _process_for(stack, role)
             if process is None:
                 self._record_error("target_not_live")
                 continue
             self._processes[role] = process
-            self._pids[role] = process.pid
+            if save_pids:
+                self._pids[role] = process.pid
 
     def start(self, stack: Any) -> None:
         """Start collection without changing the owned fixture processes."""
@@ -653,11 +673,19 @@ class Profile:
         self._started = True
         if self._ensure_scratch() is None:
             return None
-        roles = CPU_ROLES if self.mode == "cpu" else (ALLOC_ROLES[self.mode],)
-        self._live_targets(stack, roles)
+        if self.mode == "cpu-path":
+            # The caller is launched after this method.  Save only the
+            # already-owned handles here; PIDs are resolved and revalidated
+            # together in start_caller() immediately before profiler launch.
+            self._live_targets(stack, CPU_PATH_ROLES[:-1], save_pids=False)
+        else:
+            roles = CPU_ROLES if self.mode == "cpu" else (ALLOC_ROLES[self.mode],)
+            self._live_targets(stack, roles)
         if self._platform == "other":
             self._unsupported = True
             self._record_error("unsupported_platform")
+            return None
+        if self.mode == "cpu-path":
             return None
         if self.mode in ALLOC_ROLES:
             if self._platform != "darwin":
@@ -677,6 +705,98 @@ class Profile:
             if pid is not None:
                 self._start_cpu(role, pid)
         return None
+
+    @staticmethod
+    def _live_pid(process: Any) -> int | None:
+        try:
+            pid = process.pid
+            if type(pid) is not int or pid <= 0 or process.poll() is not None:
+                return None
+            return pid
+        except (AttributeError, OSError, ProcessLookupError, TypeError, ValueError):
+            return None
+
+    def start_caller(self, caller: Any) -> None:
+        """Register the just-launched caller and schedule a path capture.
+
+        ``start()`` runs before the local generator exists.  The delayed
+        callback waits only for the bounded startup stagger, then validates
+        every fixture handle and PID before starting any profiler.  This keeps
+        a dead child from turning a reused PID into a capture of an unrelated
+        process and does not hold up the caller's communicate() call.
+        """
+        if self.mode != "cpu-path":
+            raise ProfileError("caller target is only supported for cpu-path")
+        if self._closed:
+            raise ProfileError("profile is closed")
+        if not self._started:
+            raise ProfileError("profile has not started")
+        if self._caller_registered:
+            self._record_error("already_started")
+            return None
+        self._caller_registered = True
+        pid = self._live_pid(caller)
+        if pid is None:
+            self._record_error("target_not_live")
+            self._capture_ready.set()
+            return None
+        self._processes["caller"] = caller
+        if self._unsupported:
+            self._capture_ready.set()
+            return None
+        timer = threading.Timer(CPU_PATH_STAGGER, self._start_cpu_path)
+        timer.daemon = True
+        self._capture_timer = timer
+        timer.start()
+        return None
+
+    def _start_cpu_path(self) -> None:
+        """Check the whole fixture, then check each target again at launch."""
+        try:
+            if self._capture_cancelled or self._closed:
+                return
+            roles = CPU_PATH_ROLES
+            # Do not launch even one profiler until every expected target was
+            # found live.  Each process is then checked again immediately
+            # before its own profiler is started below.
+            if any(role not in self._processes for role in roles):
+                self._record_error("target_not_live")
+                return
+            pids: dict[str, int] = {}
+            for role in roles:
+                pid = self._live_pid(self._processes[role])
+                if pid is None:
+                    self._record_error("target_not_live")
+                    return
+                pids[role] = pid
+            for role in roles:
+                if self._capture_cancelled:
+                    return
+                pid = self._live_pid(self._processes[role])
+                if pid is None or pid != pids[role]:
+                    self._record_error("target_not_live")
+                    continue
+                self._pids[role] = pid
+                self._start_cpu(role, pid)
+        except (AttributeError, OSError, ProcessLookupError, TypeError, ValueError):
+            self._record_error("profiler_failed")
+        finally:
+            self._capture_ready.set()
+
+    def _await_cpu_path_start(self) -> None:
+        if self.mode != "cpu-path":
+            return
+        if not self._caller_registered:
+            self._record_error("caller_not_started")
+            self._capture_ready.set()
+            return
+        if not self._capture_ready.wait(timeout=CPU_PATH_START_TIMEOUT):
+            self._record_error("profiler_timeout")
+            self._capture_cancelled = True
+            timer = self._capture_timer
+            if timer is not None:
+                timer.cancel()
+                timer.join()
 
     def _malloc_snapshot(self, pid: int, before: dict[str, Any] | None = None) -> dict[str, Any] | None:
         try:
@@ -975,10 +1095,14 @@ class Profile:
             return "not_started"
         if self._unsupported:
             return "unsupported"
-        measured = set(self._cpu_reports) if self.mode == "cpu" else {
-            role for role in self._alloc_before if role in self._alloc_after
-        }
-        expected = set(CPU_ROLES if self.mode == "cpu" else (ALLOC_ROLES[self.mode],))
+        if self.mode in ("cpu", "cpu-path"):
+            measured = set(self._cpu_reports)
+            expected = set(CPU_ROLES if self.mode == "cpu" else CPU_PATH_ROLES)
+        else:
+            measured = {
+                role for role in self._alloc_before if role in self._alloc_after
+            }
+            expected = {ALLOC_ROLES[self.mode]}
         if not measured:
             return "error"
         if self._errors or measured != expected:
@@ -989,12 +1113,13 @@ class Profile:
         if not valid_ok:
             self._record_error("invalid_ok")
         targets: dict[str, Any] = {}
-        roles = CPU_ROLES if self.mode == "cpu" else (ALLOC_ROLES[self.mode],)
+        roles = (CPU_ROLES if self.mode == "cpu" else CPU_PATH_ROLES
+                 if self.mode == "cpu-path" else (ALLOC_ROLES[self.mode],))
         for role in roles:
             if role not in self._pids:
                 continue
             entry: dict[str, Any] = {}
-            if self.mode == "cpu":
+            if self.mode in ("cpu", "cpu-path"):
                 default_kind = "wall" if self._platform == "darwin" else "cpu"
                 report = self._cpu_reports.get(role)
                 entry["stacks"] = _stack_pair(report["kind"] if report else default_kind, report)
@@ -1031,6 +1156,11 @@ class Profile:
         if self._closed:
             return None
         self._closed = True
+        self._capture_cancelled = True
+        timer = self._capture_timer
+        if timer is not None:
+            timer.cancel()
+            timer.join()
         for process, _kind, _output in self._profiler_processes.values():
             _stop_reap(process)
         self._cleanup()
@@ -1042,7 +1172,10 @@ class Profile:
             return dict(self._result)
         safe_ok, valid_ok = _safe_ok(ok)
         if self._started:
-            if self.mode == "cpu":
+            if self.mode == "cpu-path":
+                self._await_cpu_path_start()
+                self._finish_cpu()
+            elif self.mode == "cpu":
                 self._finish_cpu()
             else:
                 self._finish_alloc()
@@ -1053,6 +1186,7 @@ class Profile:
 
 __all__ = [
     "CATEGORIES",
+    "CPU_PATH_ROLES",
     "MODES",
     "Profile",
     "ProfileError",

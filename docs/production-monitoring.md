@@ -236,6 +236,25 @@ never add those identifiers to a relabeling rule. Use the aggregate
 `device_sessions`, `device_sockets`, `application_dispatches_total`, peer
 faults, refusal and write-timeout series, plus payload-free logs.
 
+For calls to exits owned by this relay, use the following query to see
+mean milliseconds per stage over five minutes. It omits idle targets.
+
+```promql
+rate(tunnel_relay_http_proxy_local_stage_microseconds_total[5m])
+  / ignoring(stage) group_left
+    (rate(tunnel_relay_http_proxy_local_heads_total[5m]) > 0)
+  / 1000
+```
+
+The six `stage` values are `identity` (caller authentication), `selection`
+(including group membership and presence), `grant` (exact service checks),
+`admission` (preparation and owner lookup), `open` (stream registration)
+and `head` (waiting for response headers). A long `head` can include
+an upload and time in Envoy or the origin. Only exchanges with an origin
+response head count, including application errors. Check refusals and
+timeouts separately. To measure a download after headers, use the
+[local caller and origin timing test](http-load.md#follow-a-call-from-the-generator-to-the-origin-and-back).
+
 For CloudFront device WebSockets, the relay metrics show the authenticated
 device listener, sessions and sockets. They do not prove that a viewer
 certificate was accepted at the edge, that the origin mTLS certificate and

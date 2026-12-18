@@ -189,6 +189,34 @@ struct Candidates {
 }
 
 impl Candidates {
+    /// Inspect at most two members on the calling task. Preserve sorted
+    /// member and error order regardless of completion order. A missing
+    /// grant and an offline authorized exit have distinct caller outcomes.
+    async fn inspect<F>(
+        members: &[Uuid],
+        check: impl Fn(Uuid) -> F,
+    ) -> Result<Option<Self>, Response>
+    where
+        F: Future<Output = Result<Option<HttpGroupAvailability>, Response>>,
+    {
+        let mut authorized = None::<Self>;
+        let mut observe = |device, status| {
+            if let Some(status) = status {
+                authorized.get_or_insert_default().observe(device, status);
+            }
+        };
+        let (pairs, tail) = members.as_chunks::<2>();
+        for &[a, b] in pairs {
+            let (first, second) = tokio::join!(biased; check(a), check(b));
+            observe(a, first?);
+            observe(b, second?);
+        }
+        if let &[last] = tail {
+            observe(last, check(last).await?);
+        }
+        Ok(authorized)
+    }
+
     fn observe(&mut self, device: Uuid, state: HttpGroupAvailability) {
         match state {
             HttpGroupAvailability::Ready => self.ready.push(device),
@@ -233,9 +261,7 @@ async fn select(
         return Err(failure_outcome("RESOURCE_EXHAUSTED", "not_dispatched"));
     }
 
-    let mut authorized = false;
-    let mut candidates = Candidates::default();
-    for device in members {
+    let inspect = |device| async move {
         // List visibility alone is not a grant to invoke HTTP. Check before
         // consulting presence, then repeat the ordinary exact service check
         // on the selected device before any stream can be opened.
@@ -245,7 +271,7 @@ async fn select(
             .await
             .map_err(catalog_error)?
         else {
-            continue;
+            return Ok(None);
         };
         if grant.tenant_id != scope.tenant
             || grant.principal_id != scope.principal
@@ -254,19 +280,18 @@ async fn select(
             || !grant.permissions.allows(crate::HTTP_FORWARD_OPERATION)
             || grant.valid_until <= Utc::now()
         {
-            continue;
+            return Ok(None);
         }
-        authorized = true;
-        candidates.observe(device, availability(state, scope, device).await?);
-    }
-    if !authorized {
+        availability(state, scope, device).await.map(Some)
+    };
+    let Some(candidates) = Candidates::inspect(&members, inspect).await? else {
         return Err(error_response(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
             "not found",
             "not_dispatched",
         ));
-    }
+    };
     let ready = candidates.preferred();
     if ready.is_empty() {
         return Err(failure_outcome("DEVICE_OFFLINE", "not_dispatched"));
@@ -316,6 +341,62 @@ mod tests {
             service: id(4),
             workload: false,
         }
+    }
+
+    #[tokio::test]
+    async fn candidate_checks_overlap_in_pairs_and_keep_selection_order() {
+        use HttpGroupAvailability::Ready;
+        let finished = &std::cell::Cell::new(0_u32);
+        let members = [id(1), id(2), id(3), id(4), id(5)];
+        let inspect = Candidates::inspect(&members, |device| async move {
+            match device.as_u128() {
+                1 => {
+                    tokio::task::yield_now().await;
+                    // The second lookup has returned. The next pair must
+                    // still be waiting for the first lookup to settle.
+                    assert_eq!(finished.get(), 1);
+                }
+                2 => assert_eq!(finished.get(), 0),
+                3 | 4 => assert!((2..=3).contains(&finished.get())),
+                5 => assert_eq!(finished.get(), 4),
+                _ => unreachable!(),
+            }
+            finished.set(finished.get() + 1);
+            Ok((device != id(4)).then_some(Ready))
+        });
+        let chosen = inspect
+            .await
+            .expect("reads")
+            .expect("authorized")
+            .preferred();
+        assert_eq!(chosen, vec![id(1), id(2), id(3), id(5)]);
+        assert_eq!(finished.get(), 5);
+    }
+
+    #[tokio::test]
+    async fn candidate_errors_prevent_a_partial_selection() {
+        let pair = [id(1), id(2)];
+        for failed in pair {
+            let result = Candidates::inspect(&pair, |device| async move {
+                if device == failed {
+                    Err(unavailable())
+                } else {
+                    Ok(Some(HttpGroupAvailability::Ready))
+                }
+            })
+            .await;
+            assert!(result.is_err());
+        }
+        let denied = Candidates::inspect(&pair, |_| async { Ok(None) })
+            .await
+            .unwrap();
+        assert!(denied.is_none());
+        let offline = Candidates::inspect(&pair, |_| async {
+            Ok(Some(HttpGroupAvailability::Offline))
+        })
+        .await
+        .unwrap();
+        assert!(offline.expect("authorized").preferred().is_empty());
     }
 
     #[test]

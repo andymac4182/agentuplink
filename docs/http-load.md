@@ -302,8 +302,73 @@ trip. The fixture forwards encrypted bytes on loopback. It leaves TLS
 endpoints, probes and metrics intact. The caller option applies only to
 local HTTP/2. The report shows added caller RTT (`callerRttMs`), tunnel
 RTT (`tunnelRttMs`) and time spent at the origin (`delayMs`) separately.
-These simulate delay without modeling packet loss or link bandwidth.
-The fixed capacity check excludes all three delays.
+
+Use `--redis-rtt-ms` to simulate a separate Redis host. Compare the
+same workload with and without the added round trip. Try both a group
+and a pinned exit to see the cost of selecting a member.
+
+```bash
+for delay in 0 2; do
+  python3 -I -B scripts/http-load.py local --selector group --connection h2 \
+    --profiles small --steps 1,12 --requests 128 --path-timing --redis-rtt-ms "$delay"
+done
+```
+
+The relay's TLS connections to the disposable Redis instance take the
+delayed path. Probes and script-counter reads remain direct. The report
+shows the configured delay (`redisRttMs`, up to 20 ms). Schedulers and
+the forwarding process can add time, especially on a busy laptop. These
+options simulate delay without modeling packet loss, bandwidth limits
+or managed Valkey. The fixed capacity check excludes all four delays.
+
+## Follow a call from the generator to the origin and back
+
+Run this on one isolated machine. Use the same binaries, thread count and
+concurrency for both routes. A pinned exit still checks the caller and
+service grant. The group also checks the eligible members and selects one.
+
+```bash
+for route in group a; do
+  python3 -I -B scripts/http-load.py local --selector "$route" --connection h2 \
+    --profiles small,medium,upload,download --steps 12 --generator-workers 3 \
+    --seconds 20 --rate 2950 --warmup 64 --path-timing
+done
+```
+
+Find **Validated request path timing** under each payload in `report.html`. The
+caller and synthetic origins use the same host's monotonic clock. The
+origin returns three timestamps in a test-only ETag. The caller rejects
+missing, duplicated or out-of-order timestamps, verifies the receipt and
+every body byte, then records five successive intervals.
+
+| Interval | Where to look if it dominates |
+| --- | --- |
+| Caller start to origin handler entry | Caller scheduling, authentication, exit selection and stream setup |
+| Entry to verified request body | Upload flow control, the exit and origin validation |
+| Verified body to reply ready | Service work, including `--delay-ms` |
+| Ready to response headers at the caller | Response setup and tunnel and caller latency |
+| Headers to validated completion | Response flow control, TLS, body transfer and caller validation |
+
+The means partition total duration. Percentiles for individual stages
+can come from different requests and cannot be added. The report merges
+worker histograms, excludes warm-up and omits individual timestamps.
+The ETag requires a local test origin. Do not enable timing on public
+targets, compare clocks across hosts or use these results as a capacity pass.
+
+The relay also counts **local response heads** and cumulative microseconds
+for six stages on its private metrics listener. These run from caller
+authentication through selection, service checks, owner lookup, stream
+registration and receipt of origin headers. This view overlaps the caller
+intervals. A local application error can produce a response head. A head
+alone cannot establish successful body delivery. The report only divides
+the counters when their measured count matches the validated requests.
+Remote owners and refusals before an origin head are outside these counters.
+
+In timing mode the driver reads the disposable Redis process's
+`INFO commandstats` around the step. Script counts and execution time
+include warm-up and background activity. They exclude client queueing and
+network time. Compare them with the relay's selection and grant times to
+distinguish work inside Redis from time waiting for replies.
 
 ## Locate CPU and allocation costs
 
@@ -313,6 +378,11 @@ relay, exits, Redis and origins. One full core reads 100%. The local process
 table includes warm-up and connection setup. It shows the final resident
 size and, for timed runs, the highest CPU and resident memory the sampler
 saw at roughly one-second intervals. Shorter spikes can fall between samples.
+The separate **Whole host** reading uses the change in total busy and idle
+CPU time around the step, including warm-up. Here 100% means every core
+was busy. It includes other applications without collecting their names.
+If unrelated work distorts a comparison, keep the results and repeat the
+same paired runs on a quiet host.
 
 For successful local steps the relay table also gives **Actor commands per
 call** and **Actor time per call**. The first counts work submitted to the
@@ -375,6 +445,24 @@ Record the setting with the reports and repeat in reverse order.
 [Laptop results](production-readiness.md#rust-worker-counts-on-a-shared-laptop)
 varied considerably even with identical settings.
 
+For the complete group path, sample the caller, relay, Redis, both exits
+and both origins during the same 20-second run. This uses three HTTP/2
+generator workers and 12 calls in flight across both exits.
+
+```bash
+for size in small medium upload download; do
+  python3 -I -B scripts/http-load.py profile --mode cpu-path --payload "$size"
+done
+```
+
+Process CPU per validated request includes startup and warm-up that fell
+inside the sample. For shared processes the report estimates core demand
+at 2,000 calls/s in a group and 1,000 calls/s when pinned. Each active exit
+and its origin use their own receipt counts and a target of 1,000 calls/s.
+This linear estimate assumes the cost of each call stays constant. A
+single busy reader, a saturated link or limited credit can set the ceiling
+even with free cores.
+
 Use the following separate runs to investigate one component. On a
 checkout, replace `agentuplink-load` with `python3 -I -B scripts/http-load.py`.
 
@@ -384,14 +472,14 @@ agentuplink-load profile --mode alloc-relay --payload download
 agentuplink-load profile --mode alloc-exit --payload upload
 ```
 
-Each invocation starts a private loopback stack and pins requests to
-exit A. Only newly launched child processes are eligible. Choose
+These three modes pin requests to exit A. All four modes start a private
+loopback stack. Only newly launched child processes are eligible. Choose
 `small`, `medium`, `upload` or `download`. The commands have no endpoint
 or PID option. They cannot profile the AWS guest site or an existing
 installation. Run them on a dedicated test machine.
 
 * On macOS, `sample` collects five seconds of wall-clock stacks from the
-  relay and exit A. Its frequently observed top frames include waits.
+  selected processes. Its frequently observed top frames include waits.
   Use the process CPU counters to distinguish waiting from work.
 * On Linux, `perf` samples user-space CPU for those processes. The host
   must permit process-scoped profiling. The tool leaves kernel settings
@@ -824,7 +912,9 @@ ones. The HTML opens offline and has no external dependencies.
 
 Open [HTTP load test](https://github.com/andymac4182/agentuplink/actions/workflows/http-load.yml)
 and choose **Run workflow**. Select `throughput`, `rotation`, `latency`,
-`capacity`, `sockets` or `all`. The [`replay` experiment](#compare-sha-256-and-blake3-over-http)
+`path`, `capacity`, `sockets` or `all`. The `path` suite saves local
+timing reports for the group and exit A without requiring `perf` access.
+The [`replay` experiment](#compare-sha-256-and-blake3-over-http)
 runs only when explicitly selected. Its archive includes the two build
 identities, 16 paired reports and `comparison.md`. The latency suite saves separate
 `delayed-caller` and `delayed-tunnel` reports. The capacity suite runs both pinned checks and the

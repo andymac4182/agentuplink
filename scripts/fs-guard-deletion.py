@@ -2785,6 +2785,7 @@ GATE6_E2E_CASES: list[tuple[str, list[Edit]]] = [
             (
                 HARNESS_E2E,
                 "            evidence.unknown_requests == UNKNOWN_WRITES\n"
+                "                && evidence.unknown_replies_dropped == UNKNOWN_WRITES\n"
                 "                && evidence.unknown_classified_unknown == UNKNOWN_WRITES,",
                 "            true,",
             )
@@ -2808,6 +2809,11 @@ GATE6_E2E_CASES: list[tuple[str, list[Edit]]] = [
                 "            evidence.unknown_host_matches_ledger\n"
                 "                && evidence.unknown_host_pattern_matches\n"
                 "                && evidence.ledger_identity_holds\n"
+                "                && evidence.unknown_host_bytes == (UNKNOWN_WRITES * UNKNOWN_CHUNK_BYTES) as u64\n"
+                "                && ledger.bytes_written == evidence.unknown_host_bytes\n"
+                "                // The create and every write produced a real reply. Only\n"
+                "                // the create reached the consumer before it disconnected.\n"
+                "                && ledger.mutations_applied == (UNKNOWN_WRITES + 1) as u64\n"
                 "                && ledger.mutations_dispatched >= ledger.mutations_applied,",
                 "            true,",
             )

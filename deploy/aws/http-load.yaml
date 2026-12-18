@@ -15,6 +15,11 @@ Parameters:
   PublicSubnetId:
     Type: AWS::EC2::Subnet::Id
     Description: Existing subnet in this VPC with auto-assigned public IPv4 and an internet gateway for outbound HTTPS.
+  InstanceType:
+    Type: String
+    Description: Choose the approved Graviton size for this isolated test. The larger host costs more.
+    Default: c8g.4xlarge
+    AllowedValues: [c8g.4xlarge, c8g.16xlarge]
   ImageId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id
@@ -88,13 +93,14 @@ Resources:
     Type: AWS::EC2::Instance
     Metadata:
       com.aws.cloudformation.Context:
-        why: Compare four workloads on one isolated 16-core machine with identical loopback paths.
+        why: Compare four workloads on one isolated Graviton machine with identical loopback paths.
         must:
           - Use only synthetic fixtures. No public benchmark service, SSH key or shared state.
+          - Check cost and vCPU quota before choosing the 64-core host.
           - Check shutdown on boot and delete the stack within the approved testing window.
     Properties:
       ImageId: !Ref ImageId
-      InstanceType: c8g.4xlarge
+      InstanceType: !Ref InstanceType
       EbsOptimized: true # Keep the build volume on the dedicated EBS path.
       Monitoring: false # The short benchmark collects process metrics locally.
       IamInstanceProfile: !Ref HostProfile

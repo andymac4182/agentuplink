@@ -186,14 +186,17 @@ in-flight response.
   online member, an authorized caller receives HTTP 503 before dispatch.
 - With no visible authorized member, the relay returns HTTP 404. Mixed or
   duplicate selectors are rejected. Direct calls never fall over to a sibling.
-- The relay checks at most 32 visible members per request. Larger groups are
-  refused before dispatch. An authority failure or timeout also fails closed.
-  Each relay keeps up to 1,024 independent round-robin positions. A restart
+- The relay checks up to 32 visible members per request, two at a time.
+  It checks the service grant before looking up each member's availability.
+  The order in which replies arrive cannot change the round-robin order.
+  A failed lookup or timeout stops dispatch, even if a sibling is ready.
+  The relay also refuses larger groups before dispatch.
+- Each relay keeps up to 1,024 independent round-robin positions. A restart
   or eviction resets the position. Sessions, grants and bearer tokens are
   never cached in that table.
 
-Redis remains the authoritative tenant catalog. A group only describes the
-eligible service members; it never grants access. The grant is still attached
+[Redis](redis-tls.md) remains the authoritative tenant catalog. Group
+membership alone never grants access. The grant is still attached
 to one tenant user, one device and one service, and is checked again after a
 group member is selected. If that member belongs to another relay owner, the
 local relay uses the verified owner/peer route and repeats the service and

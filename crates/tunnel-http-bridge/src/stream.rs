@@ -35,6 +35,8 @@ pub struct ResponseBudget {
 }
 
 impl ResponseBudget {
+    const SLOTS: usize = 64;
+
     /// Ceiling shared by split-window and whole-record HTTP exits.
     pub const MAX_POOL_BYTES: usize = 2_560 * 1024;
 
@@ -43,15 +45,14 @@ impl ResponseBudget {
     /// later cannot spend room already promised to another one.
     #[must_use]
     pub fn new(pool: usize) -> Self {
-        const SLOTS: usize = 64;
         // The default exit may retain replay, an encoded copy and one
         // waiting write. Leave additional space for inbound requests.
         let pool = pool.min(Self::MAX_POOL_BYTES);
-        let floor = 1_usize << (pool / (2 * SLOTS)).max(1).ilog2();
+        let floor = 1_usize << (pool / (2 * Self::SLOTS)).max(1).ilog2();
         Self {
             pool,
             floor,
-            remaining: pool.saturating_sub(SLOTS * floor),
+            remaining: Self::extra(pool, floor),
             active: 0,
         }
     }
@@ -68,8 +69,28 @@ impl ResponseBudget {
     /// powers of two so a full record splits into equal-sized writes.
     #[must_use]
     pub fn grant(self, requested: usize) -> usize {
-        let available = self.remaining + self.floor;
         let fair = self.pool / self.active.saturating_add(1);
+        self.capped(requested, fair)
+    }
+
+    /// The exit can locally limit response replay below the credit in OPEN.
+    /// Share only the bytes above the 64 reserved floors. Counting the
+    /// floors of idle slots again here lets a few renewing streams take
+    /// almost all the spare room on a small exit. Existing limits never
+    /// shrink, even when a sibling opens or the data socket rotates.
+    #[must_use]
+    pub fn local_replay_limit(self, negotiated: usize) -> usize {
+        let extra = Self::extra(self.pool, self.floor);
+        let fair = self.floor + extra / self.active.saturating_add(1);
+        self.capped(negotiated, fair)
+    }
+
+    fn extra(pool: usize, floor: usize) -> usize {
+        pool.saturating_sub(Self::SLOTS * floor)
+    }
+
+    fn capped(self, requested: usize, fair: usize) -> usize {
+        let available = self.remaining + self.floor;
         let share = fair.min(available).max(self.floor);
         requested.min(1_usize << share.ilog2())
     }
@@ -602,29 +623,74 @@ mod tests {
 
     #[test]
     fn response_windows_leave_room_for_all_slots_even_during_churn() {
-        for pool in [32_768, 98_305, 512_000, 2_560 * 1024, 64 * 1024 * 1024] {
-            let mut grants = Vec::new();
-            for index in 0..1_024 {
-                if grants.len() == 64 || (!grants.is_empty() && index % 7 == 0) {
-                    grants.swap_remove((index * 17) % grants.len());
+        for calculate in [ResponseBudget::grant, ResponseBudget::local_replay_limit] {
+            for pool in [32_768, 98_305, 512_000, 2_560 * 1024, 64 * 1024 * 1024] {
+                let mut grants = Vec::new();
+                for index in 0..1_024 {
+                    if grants.len() == 64 || (!grants.is_empty() && index % 7 == 0) {
+                        grants.swap_remove((index * 17) % grants.len());
+                    }
+                    let reserved: usize = grants.iter().sum();
+                    let requested = [123, 8_192, 65_536, 131_072][index % 4];
+                    let mut budget = ResponseBudget::new(pool);
+                    for grant in &grants {
+                        budget.reserve(*grant);
+                    }
+                    let window = calculate(budget, requested);
+                    assert!(window <= budget.grant(requested));
+                    assert!((1..=requested).contains(&window));
+                    grants.push(window);
+                    assert!(reserved + window <= pool.min(2_560 * 1024));
                 }
-                let reserved: usize = grants.iter().sum();
-                let requested = [123, 8_192, 65_536, 131_072][index % 4];
-                let mut budget = ResponseBudget::new(pool);
-                for grant in &grants {
-                    budget.reserve(*grant);
-                }
-                let window = budget.grant(requested);
-                assert!((1..=requested).contains(&window));
-                grants.push(window);
-                assert!(reserved + window <= pool.min(2_560 * 1024));
             }
         }
         // An older exchange can already occupy more than today's share.
         let mut budget = ResponseBudget::new(32_768);
         budget.reserve(usize::MAX);
         assert_eq!(budget.grant(65_536), 256);
+        assert_eq!(budget.local_replay_limit(65_536), 256);
         assert_eq!(ResponseBudget::new(0).grant(0), 0);
+        assert_eq!(ResponseBudget::new(0).local_replay_limit(0), 0);
+    }
+
+    #[test]
+    fn small_pool_gives_renewing_streams_a_share_of_unreserved_bytes() {
+        // A minimum-sized exit has a 32 KiB local response pool. Each of
+        // 64 possible slots owns 256 B, so 16 KiB can be shared. The first
+        // two grants remain the full negotiated 8 KiB.
+        fn next(active: &[usize]) -> usize {
+            let mut budget = ResponseBudget::new(32 * 1024);
+            for &limit in active {
+                budget.reserve(limit);
+            }
+            budget.local_replay_limit(8 * 1024)
+        }
+        assert_eq!(next(&[]), 8_192);
+        assert_eq!(next(&[8_192]), 8_192);
+        assert_eq!(next(&[8_192, 8_192]), 512);
+        assert_eq!(next(&[8_192, 8_192, 512]), 512);
+
+        // The oldest large grant has finished. Leave room for new
+        // streams after the two smaller grants finish as well.
+        assert_eq!(next(&[8_192, 512, 512]), 4_096);
+        assert_eq!(next(&[4_096, 4_096, 512]), 4_096);
+        assert_eq!(next(&[4_096; 3]), 4_096);
+        assert_eq!(next(&[2_048; 7]), 2_048);
+        assert_eq!(next(&[512; 63]), 512);
+    }
+
+    #[test]
+    fn default_pool_preserves_the_initial_response_windows() {
+        let mut budget = ResponseBudget::new(ResponseBudget::MAX_POOL_BYTES);
+        for expected in
+            [128 * 1024; 13]
+                .into_iter()
+                .chain([64 * 1024, 32 * 1024, 32 * 1024, 16 * 1024])
+        {
+            let window = budget.local_replay_limit(128 * 1024);
+            assert_eq!(window, expected);
+            budget.reserve(window);
+        }
     }
 
     fn reset() -> Frame {

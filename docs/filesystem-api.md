@@ -625,15 +625,15 @@ It pins these choices, each of which this document did not previously settle:
   change, and only then releases the upgrade, which is refused `409
   CAPABILITIES_CHANGED`. Every wait in this gate is on a signal that arrives,
   under a bound; none is a sleep chosen to be long enough.
-* **The `unknown` outcome is made a fact rather than a race, and `writeStream`
-  could not have done it.** `writeStream` awaits each `Rwrite` before sending
-  the next, so at most one write is ever outstanding and a close would land in a
-  window that is a coin toss. The case therefore uses the exported
-  `ConsumerSession`: `sendRaw` encodes and sends inside its promise executor, so
-  issuing twenty-four writes without awaiting puts all of them on the transport,
-  and the session is closed in the **same synchronous turn**, before the event
-  loop can deliver one reply. Every one is then a dispatched mutation with no
-  reply, which is `unknown` by construction.
+* **The SDK loses every write reply.** The driver uses the exported
+  `ConsumerSession` to issue 24 writes and closes that session in the
+  **same synchronous turn**, before JavaScript can deliver any reply.
+  A [test transport](../packages/client/e2e/lost-write-replies.ts) keeps
+  the WebSocket open just long enough to count and discard each full
+  `Rwrite` by tag. A missing, duplicate, short or invalid reply fails the
+  check. The socket closes under the request deadline. This separates
+  reply loss from a TCP reset that can interrupt an unfinished provider.
+  The ordinary SDK and the relay have no test hooks for this case.
 * **The device's ledger is read as a delta between known boundaries.** One
   consumer session is one device exchange, and the driver holds at three points,
   so the harness waits for the exchange count to reach a number it knows rather
@@ -644,9 +644,10 @@ It pins these choices, each of which this document did not previously settle:
 * **The client's view and the device's ledger disagree twice, and both times the
   client is right not to claim.** In the `unknown` case the client reports
   `unknown` for twenty-four writes and acknowledges nothing, while the device
-  reports two mutations dispatched, two applied, two **acknowledged** and 32,768
-  bytes written: one write reached the host and its reply reached the carrier,
-  and no field on the wire could have said so. In the read-only case the client
+  reports the create and all 24 writes applied. The harness independently
+  checks the ledger against all 786,432 bytes on the host. A carrier
+  acknowledgment cannot tell the client whether a mutation succeeded.
+  In the read-only case the client
   reports `failed` for three mutating opcodes — the wire's floor, and the
   strongest thing an `Rlerror` licenses — while the device dispatched nothing,
   applied nothing and wrote nothing. Both are measured and recorded rather than

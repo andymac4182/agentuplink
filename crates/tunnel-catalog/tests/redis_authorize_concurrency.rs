@@ -2,8 +2,8 @@
 //!
 //! The test uses a unique fixture namespace and requires an operator supplied
 //! TUNNEL_CATALOG_REDIS_URL. The loopback proxy is deliberately bounded and
-//! RESP-aware: it holds one selected EVAL response, not an arbitrary sleep or
-//! an unbounded byte stream.
+//! RESP-aware. After a successful warm-up it holds one EVALSHA response
+//! while unrelated catalog reads proceed on independent lanes.
 
 use std::{
     collections::BTreeSet,
@@ -64,7 +64,7 @@ impl ProxyControl {
         timeout(Duration::from_secs(5), self.eval_seen.notified())
             .await
             .map(|_| ())
-            .map_err(|_| "proxy did not observe EVAL")
+            .map_err(|_| "proxy did not observe EVALSHA")
     }
 
     fn release_eval(&self) {
@@ -191,7 +191,8 @@ async fn proxy_connection(mut client: TcpStream, upstream: String, control: Prox
             Ok(Ok(response)) => response,
             Ok(Err(_)) | Err(_) => return,
         };
-        if command.as_deref() == Some("EVAL") && control.hold_eval.swap(false, Ordering::AcqRel) {
+        if command.as_deref() == Some("EVALSHA") && control.hold_eval.swap(false, Ordering::AcqRel)
+        {
             control.eval_seen.notify_one();
             let _ = timeout(PROXY_IO_DEADLINE, control.release_eval.notified()).await;
         }
@@ -615,7 +616,7 @@ async fn run_authorization_lane_scenario(
             owner_read.abort();
             let cleanup = timeout(Duration::from_secs(3), owner_read).await;
             let mut diagnostic =
-                "base connection owner read did not complete while the first EVAL reply was held"
+                "base connection owner read did not complete while the first EVALSHA reply was held"
                     .to_owned();
             match cleanup {
                 Ok(Ok(_)) => {}
@@ -641,7 +642,7 @@ async fn run_authorization_lane_scenario(
             second.abort();
             let cleanup = timeout(Duration::from_secs(3), second).await;
             let mut diagnostic =
-                "unrelated authorization did not complete while the first EVAL reply was held"
+                "unrelated authorization did not complete while the first EVALSHA reply was held"
                     .to_owned();
             match cleanup {
                 Ok(Ok(_)) => {}

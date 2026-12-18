@@ -212,6 +212,7 @@ pub(crate) struct MetricsInput<'a> {
     /// `None` on a relay without membership.
     pub(crate) membership: Option<crate::MembershipReadiness>,
     pub(crate) snapshot: &'a RelaySnapshot,
+    pub(crate) local_proxy: crate::http_forward_diagnostics::LocalProxyTotals,
     pub(crate) consumer_refusals: BTreeMap<(&'static str, &'static str), u64>,
     /// The single relay actor's load (M6-C182, M6-C183).
     pub(crate) actor_load: crate::actor::ActorLoadSnapshot,
@@ -758,6 +759,28 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         snapshot.http_writer_reparks,
     );
 
+    counter(
+        &mut out,
+        "tunnel_relay_http_proxy_local_heads_total",
+        "HTTP proxy response heads received from an exit owned by this relay.",
+        input.local_proxy.heads,
+    );
+    out.family(
+        "tunnel_relay_http_proxy_local_stage_microseconds_total",
+        "counter",
+        "Cumulative microseconds by stage for local HTTP proxy response heads.",
+    );
+    for (stage, total) in crate::http_forward_diagnostics::HTTP_PROXY_LOCAL_STAGES
+        .into_iter()
+        .zip(input.local_proxy.stage_microseconds)
+    {
+        out.sample(
+            "tunnel_relay_http_proxy_local_stage_microseconds_total",
+            &[("stage", stage)],
+            total,
+        );
+    }
+
     render_rotation_freeze_hold(&mut out, &snapshot.rotation_freeze_hold);
 
     out.family(
@@ -878,6 +901,7 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
             .map(|fence| fence.diagnostics()),
         membership,
         snapshot: &snapshot,
+        local_proxy: state.handle.http_forward_diagnostics().local_proxy_totals(),
         consumer_refusals: consumer_refusals(),
         actor_load: state.handle.actor_load(),
         listeners: tunnel_transport::listener_fairness(),

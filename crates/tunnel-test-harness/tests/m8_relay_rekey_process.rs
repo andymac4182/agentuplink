@@ -129,20 +129,66 @@ struct OwnerEvidence {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PeerProbeOutcome {
     Accepted,
-    Rejected(String),
+    SpkiMismatch,
+    Inconclusive { stage: &'static str, code: String },
 }
 
 impl PeerProbeOutcome {
     fn accepted(&self) -> bool {
         matches!(self, Self::Accepted)
     }
+
+    fn transport(stage: &'static str, error: &tunnel_transport::PeerTransportError) -> Self {
+        Self::Inconclusive {
+            stage,
+            code: classify(error),
+        }
+    }
+
+    /// A closed connection cannot prove which of the two approved keys
+    /// was presented. Only an authenticated SPKI comparison can do that.
+    fn mismatched(&self) -> bool {
+        matches!(self, Self::SpkiMismatch)
+    }
 }
 
 fn probe_code(outcome: &PeerProbeOutcome) -> String {
     match outcome {
         PeerProbeOutcome::Accepted => "accepted".to_owned(),
-        PeerProbeOutcome::Rejected(code) => code.clone(),
+        PeerProbeOutcome::SpkiMismatch => "spki_mismatch".to_owned(),
+        PeerProbeOutcome::Inconclusive { stage, code } => format!("{stage}_{code}"),
     }
+}
+
+#[test]
+fn transport_or_health_failures_prove_neither_key() {
+    let closed = tunnel_transport::PeerTransportError::Quic("private detail".to_owned());
+    let connect = PeerProbeOutcome::transport("connect", &closed);
+    assert_eq!(probe_code(&connect), "connect_quic_closed");
+    let aborted =
+        tunnel_transport::PeerTransportError::Quic("aborted by peer: private detail".to_owned());
+    assert_eq!(classify(&aborted), "quic_peer_abort");
+    let refused = tunnel_transport::PeerTransportError::Quic(
+        "aborted by peer: the server refused to accept a new connection".to_owned(),
+    );
+    assert_eq!(classify(&refused), "quic_refused");
+    for result in [
+        connect,
+        PeerProbeOutcome::transport("connect", &refused),
+        PeerProbeOutcome::transport("open", &closed),
+        PeerProbeOutcome::transport("finish", &tunnel_transport::PeerTransportError::Timeout),
+        PeerProbeOutcome::Inconclusive {
+            stage: "health",
+            code: "status_503".to_owned(),
+        },
+    ] {
+        assert!(!result.accepted());
+        assert!(!result.mismatched());
+    }
+    assert!(PeerProbeOutcome::SpkiMismatch.mismatched());
+    assert!(!PeerProbeOutcome::SpkiMismatch.accepted());
+    assert!(!PeerProbeOutcome::Accepted.mismatched());
+    assert!(PeerProbeOutcome::Accepted.accepted());
 }
 
 #[derive(Debug, Clone)]
@@ -196,20 +242,22 @@ impl RekeyEvidence {
         {
             bail!("the device session did not survive the rotation on its original generation");
         }
-        if !self.old_presented_initially.accepted() || self.new_presented_initially.accepted() {
+        if !self.old_presented_initially.accepted() || !self.new_presented_initially.mismatched() {
             bail!("relay B did not start by presenting only the configured certificate");
         }
-        if !self.mismatched_refused || self.new_presented_after_refusal.accepted() {
+        if !self.mismatched_refused || !self.new_presented_after_refusal.mismatched() {
             bail!("a SIGHUP with a mismatched successor key was not refused cleanly");
         }
         if !self.staged_logged {
             bail!("SIGHUP did not stage the configured successor");
         }
-        if self.new_presented_while_staged.accepted() || !self.old_presented_while_staged.accepted()
+        if !self.new_presented_while_staged.mismatched()
+            || !self.old_presented_while_staged.accepted()
         {
             bail!("relay B served a staged successor before any record approved it");
         }
-        if !self.new_presented_after_switch.accepted() || self.old_presented_after_switch.accepted()
+        if !self.new_presented_after_switch.accepted()
+            || !self.old_presented_after_switch.mismatched()
         {
             bail!("relay B did not switch new handshakes to the approved successor");
         }
@@ -217,7 +265,7 @@ impl RekeyEvidence {
             bail!("relay B did not log its switch and the predecessor's retirement");
         }
         if !self.new_presented_after_retirement.accepted()
-            || self.old_presented_after_retirement.accepted()
+            || !self.old_presented_after_retirement.mismatched()
         {
             bail!("the retired predecessor was still presented, or the successor was not");
         }
@@ -788,24 +836,6 @@ impl RekeyFixture {
         })
     }
 
-    async fn wait_b_presents(&self, pin: SpkiSha256, phase: &str, deadline: Instant) -> Result<()> {
-        let end = (Instant::now() + TRANSITION_DEADLINE).min(deadline);
-        loop {
-            let outcome = self.b_presents(pin, phase).await?;
-            if outcome.accepted() {
-                return Ok(());
-            }
-            if Instant::now() >= end {
-                bail!(
-                    "{phase}: relay B did not present the expected identity before the bounded deadline (last={}); {}",
-                    probe_code(&outcome),
-                    self.slot_diagnostic("relay-b")?
-                );
-            }
-            sleep(POLL_INTERVAL).await;
-        }
-    }
-
     /// The warnings and rotation lines a relay logged, last twenty, for a
     /// failure message.  Payload-free: the relay logs identifiers only.
     fn notable(&self, label: &str) -> String {
@@ -1071,13 +1101,19 @@ impl RekeyFixture {
         // ---- phase 2: the publisher approves both; B switches -------------
         self.refresh_a().await?;
         self.publish_b(2, &[&self.old_key, &self.new_key]).await?;
-        self.wait_b_presents(self.new_spki, "switch", deadline)
-            .await?;
+        // Polling with new QUIC connections throughout the convergence
+        // hold can consume the listener's bounded connection slots. Wait
+        // for the committed switch to this specific key, then prove both
+        // pins independently with fresh handshakes. Neither is retried.
+        self.wait_b_logged(
+            &["peer identity switched", &self.new_spki.to_hex()],
+            "switch log",
+            deadline,
+        )
+        .await?;
+        let switch_logged = true;
         let new_presented_after_switch = self.b_presents(self.new_spki, "switched-new").await?;
         let old_presented_after_switch = self.b_presents(self.old_spki, "switched-old").await?;
-        self.wait_b_logged(&["peer identity switched"], "switch log", deadline)
-            .await?;
-        let switch_logged = true;
         self.echo_via_a_until("rekey-overlap", deadline).await?;
         let canary_during_overlap = true;
 
@@ -1252,7 +1288,7 @@ fn sign_record(
 }
 
 // ---------------------------------------------------------------------------
-// Harness peer client: present one certificate to relay A's private listener
+// Present relay A's client certificate and check relay B's serving key.
 // ---------------------------------------------------------------------------
 
 async fn probe_relay_peer(
@@ -1283,12 +1319,12 @@ async fn probe_relay_peer(
             {
                 Ok(connection) => connection,
                 Err(error) => {
-                    return Ok::<_, HarnessError>(PeerProbeOutcome::Rejected(classify(&error)));
+                    return Ok::<_, HarnessError>(PeerProbeOutcome::transport("connect", &error));
                 }
             };
             if connection.peer_identity().spki_sha256() != expected_spki {
                 let _ = connection.shutdown().await;
-                return Ok(PeerProbeOutcome::Rejected("spki_mismatch".to_owned()));
+                return Ok(PeerProbeOutcome::SpkiMismatch);
             }
             let request = Request::builder()
                 .method("GET")
@@ -1297,14 +1333,14 @@ async fn probe_relay_peer(
                 .map_err(|error| HarnessError::Http(format!("peer health request: {error}")))?;
             let mut stream = match connection.open(request).await {
                 Ok(stream) => stream,
-                Err(error) => return Ok(PeerProbeOutcome::Rejected(classify(&error))),
+                Err(error) => return Ok(PeerProbeOutcome::transport("open", &error)),
             };
             if let Err(error) = stream.finish().await {
-                return Ok(PeerProbeOutcome::Rejected(classify(&error)));
+                return Ok(PeerProbeOutcome::transport("finish", &error));
             }
             let status = match stream.recv_response().await {
                 Ok(response) => response.status(),
-                Err(error) => return Ok(PeerProbeOutcome::Rejected(classify(&error))),
+                Err(error) => return Ok(PeerProbeOutcome::transport("head", &error)),
             };
             // The peer health route has an empty response body, but observing its
             // end-of-body is still part of a clean HTTP/3 stream teardown.  A
@@ -1316,14 +1352,19 @@ async fn probe_relay_peer(
             if status.is_success() {
                 Ok(PeerProbeOutcome::Accepted)
             } else {
-                Ok(PeerProbeOutcome::Rejected(format!(
-                    "status_{}",
-                    status.as_u16()
-                )))
+                Ok(PeerProbeOutcome::Inconclusive {
+                    stage: "health",
+                    code: format!("status_{}", status.as_u16()),
+                })
             }
         })
         .await
-        .unwrap_or(Ok(PeerProbeOutcome::Rejected("timeout".to_owned())))?;
+        .unwrap_or_else(|_| {
+            Ok(PeerProbeOutcome::Inconclusive {
+                stage: "probe",
+                code: "timeout".to_owned(),
+            })
+        })?;
     endpoint.close(quinn::VarInt::from_u32(0), b"probe done");
     client
         .shutdown()
@@ -1346,6 +1387,18 @@ fn classify(error: &tunnel_transport::PeerTransportError) -> String {
     use tunnel_transport::PeerTransportError as E;
     match error {
         E::Authentication(_) => "authentication".to_owned(),
+        // PeerTransportError retains Quinn's display text. Only use
+        // fixed diagnostic labels. Never include the peer's reason.
+        E::Quic(message) if message == "reset by peer" => "quic_reset".to_owned(),
+        E::Quic(message) if message == "timed out" => "quic_timeout".to_owned(),
+        E::Quic(message)
+            if message
+                .starts_with("aborted by peer: the server refused to accept a new connection") =>
+        {
+            "quic_refused".to_owned()
+        }
+        E::Quic(message) if message.starts_with("aborted by peer:") => "quic_peer_abort".to_owned(),
+        E::Quic(message) if message.starts_with("closed by peer:") => "quic_peer_close".to_owned(),
         E::Quic(_) => "quic_closed".to_owned(),
         E::H3(_) => "h3_closed".to_owned(),
         E::Timeout => "timeout".to_owned(),

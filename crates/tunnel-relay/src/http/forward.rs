@@ -41,6 +41,7 @@
 use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::time::Instant;
 
 use bytes::Bytes;
 use tokio::sync::{Notify, watch};
@@ -1815,6 +1816,18 @@ fn outcome_label(outcome: Outcome) -> &'static str {
     }
 }
 
+/// Measure the next interval only for an HTTP proxy request. Keep every
+/// interval on the task until a local origin response head is available.
+fn proxy_stage_us(start: &mut Option<Instant>) -> u64 {
+    let Some(previous) = start else {
+        return 0;
+    };
+    let now = Instant::now();
+    let duration = now.saturating_duration_since(*previous);
+    *previous = now;
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
 /// The raw path after `/v1/devices/{device}/services/{service}/http`, taken
 /// from the undecoded request target so the codec sees exactly what the
 /// consumer sent.
@@ -2336,6 +2349,7 @@ async fn http_forward_route_inner(
     request: Request,
     target: PublicForwardTarget,
 ) -> Response {
+    let mut stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
@@ -2396,6 +2410,7 @@ async fn http_forward_route_inner(
             return response;
         }
     };
+    let identity_us = proxy_stage_us(&mut stage_start);
     let bearer_token = forwarded_bearer_token(headers).to_owned();
     let workload = if proxy_only {
         let Ok(workload) = validate_proxy_credentials(headers) else {
@@ -2449,6 +2464,7 @@ async fn http_forward_route_inner(
             )
         }
     };
+    let selection_us = proxy_stage_us(&mut stage_start);
     let (service_id, mut grant, capabilities) = match service_and_grant_of_type(
         &state,
         &validated.consumer,
@@ -2504,6 +2520,7 @@ async fn http_forward_route_inner(
             "not_dispatched",
         );
     };
+    let grant_us = proxy_stage_us(&mut stage_start);
     let Some(scope_permit) = state
         .scoped_admission
         .try_acquire(OwnerScope::new(grant.tenant_id, device_id))
@@ -2639,6 +2656,7 @@ async fn http_forward_route_inner(
         },
         None => None,
     };
+    let admission_us = proxy_stage_us(&mut stage_start);
 
     let (from_device_tx, from_device_rx, response_handoff) = channel(HANDOFF_CAPACITY);
 
@@ -2787,6 +2805,7 @@ async fn http_forward_route_inner(
                     );
                 }
             };
+            let open_us = proxy_stage_us(&mut stage_start);
             if let Some((consumer, tenant_id)) = watch {
                 state.handle.watch_principal_sessions(
                     registration.base.key.clone(),
@@ -2866,6 +2885,21 @@ async fn http_forward_route_inner(
             let _ = body_stats_tx.send(response.body().stats());
             if let Some(refused) = refused_open_response(open_refusal.get().copied()) {
                 return refused;
+            }
+            // A bridge failure has a GatewayError extension. Count only
+            // completed origin heads, including application error statuses.
+            if is_http_proxy && response.extensions().get::<GatewayError>().is_none() {
+                state
+                    .handle
+                    .http_forward_diagnostics()
+                    .record_http_proxy_local_head([
+                        identity_us,
+                        selection_us,
+                        grant_us,
+                        admission_us,
+                        open_us,
+                        proxy_stage_us(&mut stage_start),
+                    ]);
             }
             response.map(axum::body::Body::new)
         }

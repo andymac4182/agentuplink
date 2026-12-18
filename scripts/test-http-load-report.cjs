@@ -145,11 +145,15 @@ test('shows unavailable numeric measurements instead of inventing values', () =>
   assert.doesNotMatch(html, /NaN|Infinity/)
 })
 
-test('caller, tunnel and origin delays stay distinct in local HTTP/2 reports', () => {
-  const base = {connection:'h2', callerRttMs:50, tunnelRttMs:100, delayMs:10}
+test('caller, Redis, tunnel and origin delays stay distinct in local HTTP/2 reports', () => {
+  const base = {connection:'h2', callerRttMs:50, redisRttMs:2, tunnelRttMs:100, delayMs:10}
   const html = render(report(base))
   assert.match(html, /50 ms added caller RTT/)
   assert.match(html, /100 ms added tunnel RTT/)
+  assert.match(html, /2 ms added Redis RTT/)
+  for (const override of [{target:'aws'}, {target:'laptop'}, {redisRttMs:21}, {redisRttMs:0}, {redisRttMs:'2'}]) {
+    assert.doesNotMatch(render(report({...base, ...override})), /added Redis RTT/)
+  }
   assert.match(html, /10 ms origin delay/)
   for (const override of [{target:'aws'}, {target:'laptop'}, {connection:'reuse'}, {callerRttMs:0},
     {callerRttMs:'50'}, {callerRttMs:351}, {callerRttMs:1.5}]) {
@@ -185,7 +189,11 @@ test('a partial run or invalid step cannot display a passing report', () => {
 })
 test('timed local runs show measured memory and CPU peaks separately from averages', () => {
   const relay = {cpuPercent:87, endRssKiB:1024, peakSampledCpuPercent:213.5, peakSampledRssKiB:5120}
-  const html = render(report({steps:[step({processes:{relay}})]}))
+  const html = render(report({steps:[step({processes:{relay}, hostBusyPercent:89.5})]}))
+  assert.match(html, /Whole host[\s\S]*CPU busy[\s\S]*89\.5%/)
+  for (const value of [undefined, -1, 101, '<script>']) {
+    assert.doesNotMatch(render(report({steps:[step({hostBusyPercent:value})]})), /Whole host/)
+  }
   assert.match(html, /Peak 213\.5% · 5(?:\.0+)? MiB/)
   assert.match(html, /one-second intervals/)
   assert.doesNotMatch(render(report({steps:[step()]})), /Peak 213/)
@@ -234,6 +242,20 @@ test('profiles distinguish cumulative allocations, CPU time and wall samples wit
     assert.doesNotMatch(renderOne({...cpu, platform:'linux'}), /Inside TLS and cryptography|UNTRUSTED_SYMBOL/)
   }
   assert.doesNotMatch(renderOne({...cpu, status:'partial'}), /Wall-clock stack samples/)
+})
+
+test('renders all fixed CPU-path roles without copying profiler labels', () => {
+  const categories = {wait: 2, crypto: 3, http: 4, io: 5, tunnel: 6, redis: 7, runtime: 8, memory: 9, other: 10}
+  const targets = Object.fromEntries(['relay', 'a', 'b', 'redis', 'originA', 'originB', 'caller']
+    .map(role => [role, {stacks: {cpu: {categories}}}]))
+  const html = render(report({steps: [measuredStep({
+    diagnostics: {schema: 1, status: 'ok', mode: 'cpu-path', platform: 'linux',
+      targets, symbols: '<script>profiler-secret</script>'},
+  })]}))
+  for (const label of ['Relay', 'Exit A', 'Exit B', 'Redis', 'Origin A', 'Origin B', 'Caller / generator']) {
+    assert.match(html, new RegExp(label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  }
+  assert.doesNotMatch(html, /profiler-secret|<script>/)
 })
 
 test('shows an isolated spike after five minutes and exposes the rotation evidence', () => {
@@ -432,4 +454,216 @@ test('keeps missing or hostile origin diagnostics unavailable and suppresses the
     })],
   }))
   assert.doesNotMatch(remote, /Synthetic origin evidence|Validated receipts · Origin A|Aborted bodies/)
+})
+
+function measuredStep(overrides = {}) {
+  return step({
+    elapsedMs: 1000,
+    attempted: 200,
+    ok: 200,
+    failed: 0,
+    rps: 200,
+    exits: {a: 100, b: 100, l: 0},
+    originReceipts: {a: 100, b: 100},
+    originAborted: {a: 0, b: 0},
+    originRejected: {a: 0, b: 0},
+    errors: {},
+    intervals: [],
+    failures: [],
+    processes: {
+      relay: {cpuMs: 400, cpuPercent: 99, sampleElapsedMs: 10_000},
+      redis: {cpuMs: 200},
+      exitA: {cpuMs: 100},
+      exitB: {cpuMs: 100},
+      originA: {cpuMs: 50},
+      originB: {cpuMs: 50},
+    },
+    generatorCpuMs: 100,
+    ...overrides,
+  })
+}
+
+test('renders validated path timing with fixed stages, mean shares and all requested distributions', () => {
+  const stats = (mean, p50, p95, p99, max) => ({mean, p50, p95, p99, max})
+  const html = render(report({
+    warmup: 64,
+    pathTiming: true,
+    steps: [measuredStep({
+      pathTiming: {
+        count: 200,
+        toOriginMs: stats(10, 8, 20, 25, 30),
+        uploadMs: stats(20, 18, 30, 35, 40),
+        originMs: stats(30, 25, 45, 50, 60),
+        toHeadersMs: stats(15, 12, 22, 28, 35),
+        receiveMs: stats(25, 20, 40, 48, 55),
+        totalMs: stats(100, 90, 150, 180, 220),
+      },
+    })],
+  }))
+  assert.match(html, /Validated request path timing/)
+  assert.match(html, /Caller start → origin handler begins/)
+  assert.match(html, /Origin handler begins → full request body verified/)
+  assert.match(html, /Full request body verified → reply ready/)
+  assert.match(html, /Reply ready → caller response headers/)
+  assert.match(html, /Caller response headers → caller validated/)
+  assert.match(html, /Caller start → caller validated \(overall\)/)
+  assert.match(html, /10 ms/) // mean for the first leg
+  assert.match(html, /10%/) // first-leg contribution share
+  assert.match(html, /p50/) // exactly the three named percentile columns are rendered
+  assert.match(html, /p95/)
+  assert.match(html, /p99/)
+  assert.match(html, /220 ms/) // maximum is shown as a maximum, not a percentile
+  assert.match(html, /Measured 200 verified requests after warm-up/)
+  assert.match(html, /verifies every response byte and receipt/)
+  assert.match(html, /No payloads are rendered/)
+  assert.doesNotMatch(html, /p90|p75/)
+})
+
+test('accounts CPU per validated request and scales shared work once for a two-exit group', () => {
+  const html = render(report({
+    selector: 'group',
+    steps: [measuredStep({
+      processes: {
+        // cpuMs wins over the conflicting legacy percentage and sample window.
+        relay: {cpuMs: 400, cpuPercent: 1, sampleElapsedMs: 1000},
+        redis: {cpuMs: 200},
+        exitA: {cpuMs: 100},
+        exitB: {cpuMs: 100},
+        originA: {cpuMs: 50},
+        originB: {cpuMs: 50},
+      },
+      generatorCpuMs: 100,
+    })],
+  }))
+  assert.match(html, /CPU time per validated request/)
+  assert.match(html, /Caller \/ generator/)
+  assert.match(html, /Relay<\/th><td>2 ms \/ validated request<\/td>/)
+  assert.match(html, /Redis<\/th><td>1 ms \/ validated request<\/td>/)
+  assert.match(html, /Exit A<\/th><td>1 ms \/ validated request<\/td>/)
+  assert.match(html, /Origin A<\/th><td>0\.5 ms \/ validated request<\/td>/)
+  assert.match(html, /Estimated CPU cores at 1,000 validated requests\/s per selected exit/)
+  // Shared relay CPU is 2 ms/call × 2,000 calls/s = 4 cores, not 2 cores
+  // (which would incorrectly treat the group as one selected exit).
+  assert.match(html, /Relay<\/th><td>4 cores<\/td>/)
+  assert.match(html, /Redis<\/th><td>2 cores<\/td>/)
+  assert.match(html, /Exit A<\/th><td>1 core<\/td>/)
+  assert.match(html, /Origin A<\/th><td>0\.5 cores<\/td>/)
+  assert.match(html, /core figure extrapolates the observed CPU cost/)
+})
+
+test('local stages use matching measured heads while Redis counters include warm-up', () => {
+  const proxy = {heads:200, stageMicroseconds:{
+    identity:80000, selection:250000, grant:120000, admission:30000, open:80000, head:990000,
+  }}
+  function fixture(target, localProxy, overrides) {
+    return render(report({target, warmup:20, steps:[measuredStep({
+      metrics:{optional:{localProxy}},
+      warmupExits:{a:10,b:10,l:0},
+      redisScripts:{calls:2420,microseconds:41800},
+      ...overrides,
+    })]}))
+  }
+  const html = fixture('local', proxy)
+  assert.match(html, /Mean time inside the owning relay/)
+  assert.match(html, /Target and exit selection<\/th><td>1\.25 ms/)
+  assert.match(html, /Script calls<\/th><td>11<\/td>/)
+  assert.match(html, /Script execution<\/th><td>190 µs/)
+  for (const bad of [{...proxy, heads:201}, {...proxy, stageMicroseconds:{...proxy.stageMicroseconds, head:'unsafe-label'}}]) {
+    assert.doesNotMatch(fixture('local', bad), /Mean time inside the owning relay|unsafe-label/)
+  }
+  const cost = /Mean time inside the owning relay|Redis work per call/
+  assert.doesNotMatch(fixture('local', proxy, {failed:1, attempted:201}), cost)
+  assert.doesNotMatch(fixture('aws', proxy), cost)
+  assert.doesNotMatch(fixture('local', proxy, {warmupExits:null}), /Redis work per call/)
+})
+
+test('uses bounded legacy CPU-percent fields only when explicit cpuMs is absent', () => {
+  const html = render(report({
+    selector: 'a',
+    steps: [measuredStep({
+      exits: {a: 200, b: 0, l: 0},
+      originReceipts: {a: 200, b: 0},
+      processes: {
+        relay: {cpuPercent: 20, sampleElapsedMs: 500},
+        exitA: {cpuPercent: 10, sampleElapsedMs: 500},
+        originA: {cpuPercent: 5, sampleElapsedMs: 500},
+      },
+      generatorCpuMs: undefined,
+      // The old shape had a caller-style process entry, not generatorCpuMs.
+      caller: undefined,
+    })],
+  }))
+  assert.match(html, /Relay<\/th><td>0\.5 ms \/ validated request<\/td>/)
+  assert.match(html, /Exit A<\/th><td>0\.25 ms \/ validated request<\/td>/)
+  assert.match(html, /Origin A<\/th><td>0\.125 ms \/ validated request<\/td>/)
+  assert.match(html, /0\.5 cores<\/td>/)
+})
+
+test('omits CPU estimates for failing steps and never treats unavailable counters as zero', () => {
+  const html = render(report({
+    steps: [step({
+      processes: {relay: {cpuMs: 0, cpuPercent: 0, endRssKiB: 1}},
+      generatorCpuMs: 0,
+    })],
+  }))
+  assert.doesNotMatch(html, /CPU time per validated request|Estimated CPU cores at 1,000/)
+
+  const incomplete = render(report({
+    steps: [measuredStep({
+      failed: 1,
+      attempted: 201,
+      failures: ['REQUEST_ERRORS'],
+      processes: {relay: {cpuMs: 500}},
+    })],
+  }))
+  assert.doesNotMatch(incomplete, /CPU time per validated request|Estimated CPU cores at 1,000/)
+})
+
+test('rejects hostile or malformed path timing and process counters without echoing them', () => {
+  const hostile = '<script>payload-secret</script>'
+  const valid = {mean: 1, p50: 1, p95: 1, p99: 1, max: 1}
+  const html = render(report({
+    endpoint: hostile,
+    steps: [measuredStep({
+      pathTiming: {
+        count: '200',
+        toOriginMs: {...valid, label: hostile},
+        uploadMs: valid,
+        originMs: valid,
+        toHeadersMs: valid,
+        receiveMs: valid,
+        totalMs: valid,
+      },
+      processes: {
+        relay: {cpuMs: hostile, cpuPercent: hostile, sampleElapsedMs: hostile},
+        exitA: {cpuMs: -1},
+      },
+      generatorCpuMs: hostile,
+    })],
+  }))
+  assert.doesNotMatch(html, /Validated request path timing|CPU time per validated request|payload-secret|<script>/)
+
+  const badShape = render(report({
+    steps: [measuredStep({
+      pathTiming: {
+        count: 200,
+        toOriginMs: {...valid, p95: 'bad'},
+        uploadMs: valid,
+        originMs: valid,
+        toHeadersMs: valid,
+        receiveMs: valid,
+        totalMs: valid,
+      },
+    })],
+  }))
+  assert.doesNotMatch(badShape, /Validated request path timing/)
+
+  const remote = render(report({
+    target: 'aws',
+    steps: [measuredStep({pathTiming: {
+      count: 200, toOriginMs: valid, uploadMs: valid, originMs: valid,
+      toHeadersMs: valid, receiveMs: valid, totalMs: valid,
+    }})],
+  }))
+  assert.doesNotMatch(remote, /Validated request path timing|Unmodified data check/)
 })

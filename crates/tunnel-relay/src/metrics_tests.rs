@@ -129,6 +129,10 @@ fn rendered() -> String {
             crate::MembershipUnreadyReason::CatalogUnavailable,
         )),
         snapshot: &snapshot,
+        local_proxy: crate::http_forward_diagnostics::LocalProxyTotals {
+            heads: 2,
+            stage_microseconds: [11, 22, 33, 44, 55, 66],
+        },
         consumer_refusals: BTreeMap::from([
             (("echo", "identity"), 6),
             (("echo", "grant"), 1),
@@ -237,6 +241,13 @@ fn m6c24_a_scrape_reports_the_aggregates() {
         "tunnel_relay_consumer_write_timeouts_total 2",
         "tunnel_relay_http_writer_parks_total 11",
         "tunnel_relay_http_writer_reparks_total 12",
+        "tunnel_relay_http_proxy_local_heads_total 2",
+        "tunnel_relay_http_proxy_local_stage_microseconds_total{stage=\"identity\"} 11",
+        "tunnel_relay_http_proxy_local_stage_microseconds_total{stage=\"selection\"} 22",
+        "tunnel_relay_http_proxy_local_stage_microseconds_total{stage=\"grant\"} 33",
+        "tunnel_relay_http_proxy_local_stage_microseconds_total{stage=\"admission\"} 44",
+        "tunnel_relay_http_proxy_local_stage_microseconds_total{stage=\"open\"} 55",
+        "tunnel_relay_http_proxy_local_stage_microseconds_total{stage=\"head\"} 66",
         "tunnel_relay_consumer_refusals_total{route=\"echo\",stage=\"identity\"} 6",
         "tunnel_relay_consumer_refusals_total{route=\"echo\",stage=\"grant\"} 1",
         "tunnel_relay_consumer_refusals_total{route=\"stream\",stage=\"rotation_freeze\"} 8",
@@ -339,6 +350,10 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
         node_fence: None,
         membership: None,
         snapshot: &snapshot,
+        local_proxy: crate::http_forward_diagnostics::LocalProxyTotals {
+            heads: 2,
+            stage_microseconds: [11, 22, 33, 44, 55, 66],
+        },
         consumer_refusals: BTreeMap::new(),
         actor_load: crate::actor::ActorLoadSnapshot {
             commands: 0,
@@ -450,6 +465,56 @@ fn m6c24_every_line_is_a_comment_or_a_well_formed_sample() {
 fn m6c24_an_unknown_grant_route_is_other() {
     assert_eq!(route_label("echo"), "echo");
     assert_eq!(route_label("m6c24-canary-service-type"), "other");
+}
+
+#[test]
+fn http_proxy_local_stage_vocabulary_is_fixed_and_scrapeable() {
+    assert_eq!(
+        crate::http_forward_diagnostics::HTTP_PROXY_LOCAL_STAGES,
+        [
+            "identity",
+            "selection",
+            "grant",
+            "admission",
+            "open",
+            "head"
+        ]
+    );
+    let text = rendered();
+    let stages = text
+        .lines()
+        .filter(|line| {
+            line.starts_with("tunnel_relay_http_proxy_local_stage_microseconds_total{stage=")
+        })
+        .count();
+    assert!(text.contains("# TYPE tunnel_relay_http_proxy_local_stage_microseconds_total counter"));
+    for stage in crate::http_forward_diagnostics::HTTP_PROXY_LOCAL_STAGES {
+        assert!(
+            text.lines().any(|line| {
+                line.starts_with(&format!(
+                    "tunnel_relay_http_proxy_local_stage_microseconds_total{{stage=\"{stage}\"}}"
+                ))
+            }),
+            "missing stage {stage}:\n{text}"
+        );
+    }
+    assert_eq!(
+        stages,
+        crate::http_forward_diagnostics::HTTP_PROXY_LOCAL_STAGES.len()
+    );
+}
+
+#[test]
+fn local_proxy_timings_are_per_relay_and_never_wrap() {
+    let first = crate::http_forward_diagnostics::HttpForwardDiagnostics::default();
+    let second = crate::http_forward_diagnostics::HttpForwardDiagnostics::default();
+    first.record_http_proxy_local_head([1, 2, 3, 4, 5, 6]);
+    first.record_http_proxy_local_head([10, 20, 30, 40, 50, u64::MAX]);
+    let totals = first.local_proxy_totals();
+    assert_eq!(totals.heads, 2);
+    assert_eq!(totals.stage_microseconds, [11, 22, 33, 44, 55, u64::MAX]);
+    assert_eq!(second.local_proxy_totals().heads, 0);
+    assert_eq!(second.local_proxy_totals().stage_microseconds, [0; 6]);
 }
 
 /// A router that answers `GET /metrics` with a fixed body, for the listener

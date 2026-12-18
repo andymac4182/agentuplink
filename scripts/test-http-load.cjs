@@ -179,6 +179,11 @@ function data(req, res, parts) {
 }
 
 test('verifies split receipts, every response byte and both group members, excluding warm-up', async t => {
+  const readings = [0, 8];
+  t.mock.method(require('node:os'), 'cpus', () => {
+    const delta = readings.shift();
+    return [{times:{idle:10 + delta, user:50 + 2 * delta, nice:0, sys:delta, irq:0}}];
+  });
   const calls = fixture(t,(req,res,opt,n) => {
     const phase = n === 1 ? '50' : '0';
     const index = n === 1 ? '0' : String(n-2);
@@ -186,6 +191,7 @@ test('verifies split receipts, every response byte and both group members, exclu
   });
   const step = await runStep({...local, warmup:1});
   assert.equal(calls.length,3);
+  assert.equal(step.hostBusyPercent, 75);
   assert.equal(calls[0].options.path,'/load/50/0?upload=0&download=256');
   assert.equal(calls[1].options.headers['x-exit-node-group-id'],local.id);
   assert.equal(calls[1].options.headers['x-service-id'],local.service);
@@ -205,6 +211,7 @@ test('verifies split receipts, every response byte and both group members, exclu
 });
 
 test('1 MiB POST on the shared demo is never replayed after an uncertain outcome', async t => {
+  t.mock.method(require('node:os'), 'cpus', () => assert.fail('no host sampling on shared targets'));
   const calls = fixture(t,(req,res) => {
     res.statusCode = 502;
     data(req,res,['sensitive message']);

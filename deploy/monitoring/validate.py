@@ -39,6 +39,7 @@ METRIC_LABELS: dict[str, frozenset[str]] = {
     "tunnel_relay_listener_fairness_recycled_total": frozenset({"listener"}),
     "tunnel_relay_sessions_by_rotation_phase": frozenset({"phase"}),
     "tunnel_relay_consumer_refusals_total": frozenset({"route", "stage"}),
+    "tunnel_relay_http_proxy_local_stage_microseconds_total": frozenset({"stage"}),
     "tunnel_relay_rotation_freeze_hold_released_total": frozenset({"outcome"}),
     "tunnel_relay_rotation_freeze_hold_refused_total": frozenset({"reason"}),
     "tunnel_relay_peer_faults_total": frozenset({"stage"}),

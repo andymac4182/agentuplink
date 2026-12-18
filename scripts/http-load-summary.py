@@ -33,6 +33,7 @@ def milliseconds(value):
 
 def verify_measurement(selected, profile, plan, step, workers, *, phase, seconds, concurrency, rate, rotation):
     """Reconcile one timed HTTP step with the expected plan and both origins."""
+    check(all(key not in step for key in ("pathTiming", "redisScripts", "diagnostics")))
     _, upload, download = PAYLOADS[profile]
     check(plan["profile"] == step["profile"] == profile and plan["seconds"] == seconds)
     check(count(plan["phase"]) == count(step["phase"]) == phase)
@@ -117,7 +118,8 @@ def read_measurements(path, selector, *, floor, rotation, steps):
     check(report["schema"] == 1 and report["target"] == "local" and report["selector"] == selector)
     check(report["connection"] == "h2" and report["minExitRps"] == floor)
     check(report["h2WindowKiB"] == 5120 and 1 <= count(report["generatorWorkers"]) <= 8)
-    check(all(key not in report for key in ("relayQueueKiB", "exitQueueKiB", "callerRttMs")))
+    check(all(key not in report for key in ("relayQueueKiB", "exitQueueKiB", "callerRttMs", "redisRttMs",
+                                              "pathTiming", "redisScripts", "diagnostics")))
     for field, required in (
         ("binarySha256", {"tunnel-relay", "tunnel-exit-node"}),
         ("scriptSha256", {"http-load.py", "http-load.cjs", "http-load-origin.cjs"}),

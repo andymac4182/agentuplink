@@ -175,6 +175,39 @@ test('sample refuses non-200, malformed and over-sized bodies', async () => {
   }
 });
 
+test('local proxy stages are optional as a set and monotonic across the measurement', async () => {
+  const keys = ['identity', 'selection', 'grant', 'admission', 'open', 'head'];
+  const heads = 'tunnel_relay_http_proxy_local_heads_total 10\n';
+  const times = keys.map((key, i) =>
+    'tunnel_relay_http_proxy_local_stage_microseconds_total{stage="' + key + '"} ' + (i + 5) + '\n').join('');
+  let suffix = heads + times;
+  const server = await listen((_request, response) => response.end(SERIES + suffix));
+  try {
+    const {port} = server.address();
+    const first = await sample(port);
+    const next = structuredClone(first);
+    next.at += 1000;
+    next.metrics.localProxy.heads += 4;
+    for (const stage of keys) next.metrics.localProxy[stage] += 16;
+    assert.deepEqual(summarize([first, next]).optional.localProxy, {
+      heads:4, stageMicroseconds:Object.fromEntries(keys.map(k => [k, 16])),
+    });
+    const partial = structuredClone(next);
+    delete partial.metrics.localProxy;
+    assert.throws(() => summarize([first, partial]));
+    const reset = structuredClone(next);
+    reset.at -= 500;
+    reset.metrics.localProxy.selection = 0;
+    assert.throws(() => summarize([first, reset, next]));
+    for (suffix of [heads, times, heads + times + heads, heads + times + times,
+      heads + times.replace('identity', 'caller-id'), heads + times.replace(' 5\n', ' -1\n')]) {
+      await assert.rejects(sample(port), /invalid relay metrics evidence/);
+    }
+  } finally {
+    await close(server);
+  }
+});
+
 test('counter resets and busy fractions above one reject', async () => {
   const server = await listen((_request, response) => {
     response.writeHead(200);

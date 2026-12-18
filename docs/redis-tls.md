@@ -75,8 +75,23 @@ redis_namespace = "production"
 
 Require no eviction. A new Redis run ID fences admission. Follow
 [recovery and restart checks](operator.md#4-service-installation-upgrade-backup-and-recovery) before resuming traffic.
-The relay must have the commands and scripting permissions needed by the
-catalog. The selected-device lookup requires `SISMEMBER` on the tenant
+The relay's catalog ACL needs both `EVAL` and
+[`EVALSHA`](https://valkey.io/commands/evalsha/) in addition to the
+commands used inside the scripts. Check existing custom ACLs before
+upgrading. Amazon lists both in its
+[ElastiCache command reference](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/SupportedCommands.html).
+Keep the operator's separate membership writer on its own permissions.
+
+The relay asks Redis to execute four fixed reads by script identifier.
+They resolve the caller, list devices, check a grant and read the owner.
+The server evaluates current state on every call. No authorization result
+is cached. A [script cache miss](https://redis.io/docs/latest/develop/programmability/eval-intro/)
+(`NOSCRIPT`) sends the same source once with `EVAL` on the same
+connection, with the same run fence and remaining deadline. This needs
+no `SCRIPT LOAD` or `SCRIPT FLUSH` permission. A denied command or
+timeout fails the read. Writes keep their existing execution rules.
+
+The selected-device lookup requires `SISMEMBER` on the tenant
 index and `HMGET` for catalog fields inside the Lua script. Test the chosen
 engine, ACL and parameter group before production. Run a direct request and
 a group request, revoke one grant, then confirm the revoked member receives

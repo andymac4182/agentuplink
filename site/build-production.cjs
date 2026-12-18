@@ -105,7 +105,12 @@ python3 -I -B scripts/http-load.py capacity</code></pre>
     <pre><code>python3 -I -B scripts/http-load.py capacity --selector a
 python3 -I -B scripts/http-load.py capacity --selector a --generator-workers 3
 python3 -I -B scripts/http-load.py profile --mode cpu --payload download
-python3 -I -B scripts/http-load.py profile --mode cpu --payload upload</code></pre>
+python3 -I -B scripts/http-load.py profile --mode cpu --payload upload
+python3 -I -B scripts/http-load.py profile --mode cpu-path --payload download</code></pre>
+    <p>Use <code>cpu-path</code> to sample all seven processes together. The report shows how long the caller waited for the origin, how long the upload took and how much time passed after response headers arrived. Check the relay stages and Redis work to narrow down a slow first byte.</p>
+    <p>For a lighter <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#follow-a-call-from-the-generator-to-the-origin-and-back">request timing test</a>, compare the group with a single exit. Add <code>--redis-rtt-ms 2</code> to simulate two extra milliseconds per round trip to the catalog. The tests use local TLS connections and synthetic data.</p>
+    <pre><code>python3 -I -B scripts/http-load.py local --selector group --connection h2 --profiles small,download --steps 1,12 --requests 64 --path-timing
+python3 -I -B scripts/http-load.py local --selector a --connection h2 --profiles small,download --steps 1,12 --requests 64 --path-timing</code></pre>
     <p>The profiler starts a separate local relay and exit nodes. Linux samples CPU with <code>perf</code>. On macOS, <code>sample</code> includes time spent waiting, so compare the stacks with the CPU and resident memory table under <strong>Optional local diagnostics</strong>. Use the unprofiled runs to judge throughput.</p>
     <p>Open <strong>Inside TLS and cryptography</strong> to see where samples landed. The relay decrypts tunnel traffic and encrypts the HTTPS response. Check the connection count before attributing time to mTLS handshakes.</p>
     <details class="replay-cost">

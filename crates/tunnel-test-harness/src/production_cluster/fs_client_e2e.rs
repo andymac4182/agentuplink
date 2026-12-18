@@ -312,6 +312,8 @@ pub struct FsClientE2eEvidence {
     // (i) an outcome the client classifies `unknown`, beside the device's own
     // ledger.
     pub unknown_requests: usize,
+    /// Complete, tag-matched Rwrites discarded at the test transport.
+    pub unknown_replies_dropped: usize,
     pub unknown_classified_unknown: usize,
     pub unknown_any_retryable: bool,
     pub unknown_client_acknowledged_bytes: u64,
@@ -596,6 +598,7 @@ pub fn validate_fs_client_e2e_evidence(evidence: &FsClientE2eEvidence) -> Result
         (
             "every dispatched unanswered mutation is unknown",
             evidence.unknown_requests == UNKNOWN_WRITES
+                && evidence.unknown_replies_dropped == UNKNOWN_WRITES
                 && evidence.unknown_classified_unknown == UNKNOWN_WRITES,
         ),
         (
@@ -626,6 +629,11 @@ pub fn validate_fs_client_e2e_evidence(evidence: &FsClientE2eEvidence) -> Result
             evidence.unknown_host_matches_ledger
                 && evidence.unknown_host_pattern_matches
                 && evidence.ledger_identity_holds
+                && evidence.unknown_host_bytes == (UNKNOWN_WRITES * UNKNOWN_CHUNK_BYTES) as u64
+                && ledger.bytes_written == evidence.unknown_host_bytes
+                // The create and every write produced a real reply. Only
+                // the create reached the consumer before it disconnected.
+                && ledger.mutations_applied == (UNKNOWN_WRITES + 1) as u64
                 && ledger.mutations_dispatched >= ledger.mutations_applied,
         ),
         (
@@ -944,6 +952,12 @@ async fn run(
             }
         }
 
+        // stop() joins the local connector tasks. The previous relay still
+        // has to process the disconnect and release its claim in Redis.
+        // Observe that release before our single successor connection.
+        cluster
+            .wait_for_no_owner(device.tenant_id, device.id)
+            .await?;
         let handoff_relay = cluster.relay("relay-b")?;
         let handoff_device_addr = handoff_relay
             .running
@@ -1123,6 +1137,7 @@ struct DriverReport {
     read_only_device_outcomes: Vec<String>,
     read_only_any_retryable: bool,
     unknown_requests: usize,
+    unknown_replies_dropped: usize,
     unknown_classified_unknown: usize,
     unknown_any_retryable: bool,
     unknown_client_acknowledged_bytes: u64,
@@ -1575,6 +1590,7 @@ fn absorb(report: &DriverReport, evidence: &mut FsClientE2eEvidence) {
     evidence.read_only_device_outcomes = report.read_only_device_outcomes.clone();
     evidence.read_only_any_retryable = report.read_only_any_retryable;
     evidence.unknown_requests = report.unknown_requests;
+    evidence.unknown_replies_dropped = report.unknown_replies_dropped;
     evidence.unknown_classified_unknown = report.unknown_classified_unknown;
     evidence.unknown_any_retryable = report.unknown_any_retryable;
     evidence.unknown_client_acknowledged_bytes = report.unknown_client_acknowledged_bytes;
@@ -1983,7 +1999,7 @@ mod tests {
             read_only_any_retryable: false,
             read_only_host_unchanged: true,
             // Two exchanges have completed: the `unknown` case, which applied
-            // one write, and the read-write case, whose `Tlcreate` and seven
+            // all 24 writes, and the read-write case, whose `Tlcreate` and seven
             // `Twrite`s are eight mutations of which seven carried bytes. The
             // numbers are consistent with each other deliberately -- a fixture
             // that was not would let a rule about their difference pass on
@@ -1991,13 +2007,13 @@ mod tests {
             read_only_ledger_before: DeviceLedger {
                 exchanges: 2,
                 mutations_refused: 0,
-                mutations_dispatched: 10,
-                mutations_applied: 10,
-                mutations_acknowledged: 8,
+                mutations_dispatched: (UNKNOWN_WRITES + 9) as u64,
+                mutations_applied: (UNKNOWN_WRITES + 9) as u64,
+                mutations_acknowledged: (UNKNOWN_WRITES + 9) as u64,
                 mutation_failed: 0,
                 mutation_partial: 0,
-                mutation_unknown: 2,
-                bytes_written: 393_216 + UNKNOWN_CHUNK_BYTES as u64,
+                mutation_unknown: 0,
+                bytes_written: 393_216 + (UNKNOWN_WRITES * UNKNOWN_CHUNK_BYTES) as u64,
             },
             // The read-only exchange refuses three mutating opcodes and a
             // writable open, and moves nothing: the refusals never reach the
@@ -2006,18 +2022,19 @@ mod tests {
             read_only_ledger_after: DeviceLedger {
                 exchanges: 3,
                 mutations_refused: 0,
-                mutations_dispatched: 10,
-                mutations_applied: 10,
-                mutations_acknowledged: 8,
+                mutations_dispatched: (UNKNOWN_WRITES + 9) as u64,
+                mutations_applied: (UNKNOWN_WRITES + 9) as u64,
+                mutations_acknowledged: (UNKNOWN_WRITES + 9) as u64,
                 mutation_failed: 0,
                 mutation_partial: 0,
-                mutation_unknown: 2,
-                bytes_written: 393_216 + UNKNOWN_CHUNK_BYTES as u64,
+                mutation_unknown: 0,
+                bytes_written: 393_216 + (UNKNOWN_WRITES * UNKNOWN_CHUNK_BYTES) as u64,
             },
             read_only_device_refused: 0,
             read_only_device_applied_anything: false,
             read_only_client_reported_failed: 3,
             unknown_requests: UNKNOWN_WRITES,
+            unknown_replies_dropped: UNKNOWN_WRITES,
             unknown_classified_unknown: UNKNOWN_WRITES,
             unknown_any_retryable: false,
             unknown_client_acknowledged_bytes: 0,
@@ -2026,19 +2043,19 @@ mod tests {
             ledger_after: DeviceLedger {
                 exchanges: 1,
                 mutations_refused: 0,
-                mutations_dispatched: 5,
-                mutations_applied: 4,
-                mutations_acknowledged: 0,
+                mutations_dispatched: (UNKNOWN_WRITES + 1) as u64,
+                mutations_applied: (UNKNOWN_WRITES + 1) as u64,
+                mutations_acknowledged: (UNKNOWN_WRITES + 1) as u64,
                 mutation_failed: 0,
                 mutation_partial: 0,
-                mutation_unknown: 4,
-                bytes_written: 3 * UNKNOWN_CHUNK_BYTES as u64,
+                mutation_unknown: 0,
+                bytes_written: (UNKNOWN_WRITES * UNKNOWN_CHUNK_BYTES) as u64,
             },
             ledger_identity_holds: true,
-            unknown_host_bytes: 3 * UNKNOWN_CHUNK_BYTES as u64,
+            unknown_host_bytes: (UNKNOWN_WRITES * UNKNOWN_CHUNK_BYTES) as u64,
             unknown_host_pattern_matches: true,
             unknown_host_matches_ledger: true,
-            device_applied_beyond_client_knowledge: 3 * UNKNOWN_CHUNK_BYTES as u64,
+            device_applied_beyond_client_knowledge: (UNKNOWN_WRITES * UNKNOWN_CHUNK_BYTES) as u64,
             adapter_name: "mastra".into(),
             adapter_read_matches: true,
             adapter_write_bytes: ADAPTER_WRITE_BYTES as u64,
@@ -2253,6 +2270,16 @@ mod tests {
             }),
             ("fewer writes than the case issued", |e| {
                 e.unknown_requests = 1;
+            }),
+            ("a reply did not reach the loss boundary", |e| {
+                e.unknown_replies_dropped -= 1;
+            }),
+            ("host and ledger agree on a short write", |e| {
+                e.ledger_after.bytes_written -= 1;
+                e.unknown_host_bytes -= 1;
+            }),
+            ("a missing ledger write", |e| {
+                e.ledger_after.mutations_applied -= 1;
             }),
             ("an ambiguous mutation reported retryable", |e| {
                 e.unknown_any_retryable = true;

@@ -12,6 +12,7 @@ on:
           - throughput
           - rotation
           - latency
+          - path
           - capacity
           - sockets
           - replay
@@ -73,7 +74,7 @@ jobs:
         run: |
           set -euo pipefail
           export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          case "$SUITE" in all|throughput|rotation|latency|capacity) ;; *) exit 2 ;; esac
+          case "$SUITE" in all|throughput|rotation|latency|path|capacity) ;; *) exit 2 ;; esac
           verdict=0
           run_load() {
             local label=$1
@@ -107,6 +108,15 @@ jobs:
           if [[ $SUITE == all || $SUITE == latency ]]; then
             run_load delayed-caller --connection h2 --selector a --profiles upload --caller-rtt-ms 50 --steps 1,4 --requests 12
             run_load delayed-tunnel --profiles small,upload,download --tunnel-rtt-ms 200 --steps 1,4 --requests 4 --warmup 1
+          fi
+          if [[ $SUITE == all || $SUITE == path ]]; then
+            # Keep the diagnostics separate from capacity and avoid requiring
+            # perf privileges on the hosted runner.
+            for mode in group a; do
+              run_load "path-$mode" --connection h2 --selector "$mode" --path-timing \
+                --profiles small,medium,upload,download --steps 12 --generator-workers 3 \
+                --seconds 20 --rate 2950 --warmup 64
+            done
           fi
           # This is an explicit hardware-dependent target. The ordinary
           # diagnostics must still run to completion on a smaller runner.

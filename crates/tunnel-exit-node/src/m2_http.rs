@@ -522,7 +522,7 @@ impl M2Actor {
                 budget.reserve(limit);
             }
         }
-        budget.grant(usize::try_from(send_window).unwrap_or(usize::MAX))
+        budget.local_replay_limit(usize::try_from(send_window).unwrap_or(usize::MAX))
     }
 
     /// Build the HTTP state for an admitted stream and start its exchange
@@ -2875,6 +2875,25 @@ mod tests {
             actor.streams.clear();
             assert_eq!(actor.response_limit(8_192), 8_192);
         }
+    }
+
+    #[tokio::test]
+    async fn minimum_exit_redistributes_replay_only_on_new_exchanges() {
+        let (mut actor, ..) = super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.config.limits.max_queue_bytes = 256 * 1024;
+        // The first stream has retired. Two small grants remain,
+        // alongside one 8 KiB response. Only a new grant can be resized.
+        for (id, limit) in [(1, 8_192), (2, 512), (3, 512)] {
+            let mut http = state().0;
+            http.response_limit = Some(limit);
+            actor.streams.insert(id, http_stream(Some(http)));
+        }
+        assert_eq!(actor.response_limit(8_192), 4_096);
+        assert_eq!(actor.response_limit(2_048), 2_048);
+        assert_eq!(
+            actor.streams[&1].http.as_ref().unwrap().response_limit,
+            Some(8_192)
+        );
     }
 
     #[tokio::test]

@@ -420,6 +420,12 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         const profileCommands = page.locator('h3#profile ~ pre').first();
         assert.match(await profileCommands.innerText(), /capacity --selector a --generator-workers 3/);
         assert.match(await profileCommands.innerText(), /profile --mode cpu --payload download/);
+        assert.match(await profileCommands.innerText(), /profile --mode cpu-path --payload download/);
+        const pathCommands = await page.locator('h3#profile ~ pre').nth(1).innerText();
+        for (const route of ['group', 'a']) {
+          assert(pathCommands.split('\n').some(line =>
+            line.includes(`--selector ${route} `) && line.endsWith('--path-timing')));
+        }
         const replayCost = page.locator('details.replay-cost');
         const replayLink = replayCost.locator('a[href="' + repository +
           'http-load.md#does-the-replay-hash-need-to-change-for-post-quantum-tls"]');

@@ -200,12 +200,28 @@ grant when another stream opens, a socket rotates or a session recovers.
   of 256 KiB or half the bulk budget available for inbound traffic, then
   divides the rest by three for replay, encoded frames and waiting writes.
   This local response pool has the same 2.5 MiB ceiling.
+* **Exit replay.** The exit reserves a minimum for each of 64 possible
+  streams. When a new exchange starts, the exit divides the bytes above
+  those minimums among active responses, including the new one. The new
+  limit includes one minimum plus that share, capped by unclaimed space
+  and the credit in `OPEN`. The relay's wire credit remains unchanged.
+  This prevents the first streams to finish from repeatedly taking most
+  of a small pool while their siblings wait for acknowledgements.
 * **Under load.** At default sizes a new stream can get the full 128 KiB
   for each of the first 13 simultaneous responses. The [budget calculation](../crates/tunnel-http-bridge/src/stream.rs)
   leaves at least 16 KiB for each of the remaining slots. A new stream
   gets up to its equal share of the pool, rounded down to a power of
   two, subject to space already promised. A read restores only the
   bytes it consumed. An ACK releases replay without increasing credit.
+
+For example, a 256 KiB exit queue leaves 32 KiB for response replay,
+with a 256 B minimum per slot and 16 KiB to share. With 8 KiB of
+negotiated credit, the first four concurrent responses can have local
+limits of 8 KiB, 8 KiB, 512 B and 512 B. When one of the large responses
+finishes, its replacement gets 4 KiB. As the original responses finish,
+four concurrent replacements can each use 4 KiB. Existing streams keep
+their limits until they finish. Use the [queue checks](http-load.md#compare-small-and-large-requests)
+to measure both throughput and slow requests when reducing memory.
 
 An older exit needs credit for a whole 64 KiB response record. A lone
 request gets at least that much response credit, up to 128 KiB. While

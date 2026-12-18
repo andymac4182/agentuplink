@@ -53,6 +53,7 @@ import {
 } from '../src/index.ts';
 import { GRANT_REVISION_HEADER, SUBPROTOCOL } from '../src/descriptor.ts';
 import { MESSAGE_TYPES } from '../src/ninep/constants.ts';
+import { LostWriteReplies } from './lost-write-replies.ts';
 import { TunnelMastraFilesystem, type MastraErrorClasses } from '../src/adapters/mastra.ts';
 
 /* ------------------------------------------------------------------ *
@@ -190,6 +191,7 @@ interface Report {
   readOnlyAnyRetryable: boolean;
   // (i) an outcome this client classifies `unknown`.
   unknownRequests: number;
+  unknownRepliesDropped: number;
   unknownClassifiedUnknown: number;
   unknownAnyRetryable: boolean;
   unknownClientAcknowledgedBytes: number;
@@ -253,6 +255,7 @@ function blankReport(): Report {
     readOnlyDeviceOutcomes: [],
     readOnlyAnyRetryable: false,
     unknownRequests: 0,
+    unknownRepliesDropped: 0,
     unknownClassifiedUnknown: 0,
     unknownAnyRetryable: false,
     unknownClientAcknowledgedBytes: 0,
@@ -428,7 +431,7 @@ class FrameCounts {
  * `ConsumerSession`, `attachSession` — so nothing here is a reimplementation of
  * the client; it is the client with one more reference held.
  */
-async function connectRaw(endpoint: string, plan: Plan): Promise<RawClient> {
+async function connectRaw(endpoint: string, plan: Plan, loss?: LostWriteReplies): Promise<RawClient> {
   const descriptor = await fetchDescriptor({ endpoint, token: token(plan) });
   const frames = new FrameCounts();
   let session: ConsumerSession | undefined;
@@ -445,22 +448,28 @@ async function connectRaw(endpoint: string, plan: Plan): Promise<RawClient> {
     handlers: {
       onMessage: (bytes) => {
         frames.noteReceived(bytes);
+        if (loss?.discard(bytes)) return;
         session?.onMessage(bytes);
       },
-      onClose: (info) => session?.onClose(info),
+      onClose: (info) => {
+        loss?.disconnected();
+        session?.onClose(info);
+      },
     },
   });
   // An explicit delegate rather than a spread: `isOpen` is a getter, and
   // copying it would freeze the value the session reads.
   const transport: BinaryTransport = {
     get isOpen() {
-      return socket.isOpen;
+      return socket.isOpen && !loss?.closing;
     },
     send(bytes) {
       frames.noteSent(bytes);
+      loss?.observe(bytes);
       socket.send(bytes);
     },
     close(code, reason) {
+      if (loss?.deferClose(() => socket.close(code, reason))) return;
       socket.close(code, reason);
     },
   };
@@ -788,8 +797,8 @@ async function readOnlyBody(plan: Plan, report: Report): Promise<void> {
  *
  * It uses the exported session directly rather than `writeStream`, which awaits
  * each `Rwrite` before sending the next and therefore never has more than one
- * write outstanding. Everything under it is the same product code
- * `connectFilesystem` runs.
+ * write outstanding. The test transport loses replies after the synchronous
+ * session close and observes their tags before closing the real socket.
  */
 async function unknownCase(
   plan: Plan,
@@ -803,7 +812,8 @@ async function unknownCase(
 }
 
 async function unknownBody(plan: Plan, report: Report): Promise<void> {
-  const { remote, session: live } = await connectRaw(plan.endpoints.unknown, plan);
+  const loss = new LostWriteReplies();
+  const { remote, session: live, descriptor } = await connectRaw(plan.endpoints.unknown, plan, loss);
   try {
     // Create the file through the ordinary primitives, and await those: the
     // case is about writes with no reply, not about a create with none.
@@ -859,13 +869,18 @@ async function unknownBody(plan: Plan, report: Report): Promise<void> {
     // have been read, so every one of them is dispatched and unanswered.
     live.close();
     await Promise.all(pending);
+    report.unknownRepliesDropped = await loss.drain(descriptor.limits.requestTimeoutSeconds * 1000);
     report.unknownRequests = outcomes.length;
     report.unknownClassifiedUnknown = outcomes.filter((outcome) => outcome === 'unknown').length;
     report.unknownAnyRetryable = retryable;
     report.unknownClientAcknowledgedBytes = acknowledged;
     report.unknownCloseCodes = [...closeCodes].sort((left, right) => left - right);
   } finally {
-    await remote.close();
+    try {
+      await remote.close();
+    } finally {
+      loss.release();
+    }
   }
 }
 

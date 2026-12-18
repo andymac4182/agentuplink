@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -62,7 +62,7 @@ pub const MAX_REDIS_NAMESPACE_BYTES: usize = 96;
 pub const REDIS_OPERATION_TIMEOUT: Duration = Duration::from_secs(2);
 /// Placeholder for the Redis run id in a script's arguments.  The lane that
 /// runs the script replaces it with the run its connection was verified
-/// against (see `AuthorityLane::query_eval`), so a script's run fence never
+/// against (see `AuthorityLane::query_eval` and `query_evalsha`), so a script's run fence never
 /// carries a run the catalog has since moved away from (M6-C65).  It starts
 /// with a control character and carries a per-process random suffix, and
 /// `query_eval` refuses any other argument that starts with that character,
@@ -75,6 +75,33 @@ fn bound_run_id() -> &'static str {
 
 /// The first character of [`bound_run_id`].
 const BOUND_RUN_MARKER: char = '\u{1}';
+
+/// The Redis script identifier and its only valid fallback source. Neither
+/// caches a query result. The redis-rs invocation helper would need SCRIPT
+/// LOAD permission on a cache miss, so the lane issues the commands itself.
+struct CachedReadOnlyScript {
+    source: &'static str,
+    hash: String,
+}
+
+impl CachedReadOnlyScript {
+    fn new(source: &'static str) -> Self {
+        Self {
+            source,
+            hash: redis::Script::new(source).get_hash().to_owned(),
+        }
+    }
+}
+
+static RESOLVE_CONSUMER_SCRIPT: LazyLock<CachedReadOnlyScript> =
+    LazyLock::new(|| CachedReadOnlyScript::new(SCRIPT_RESOLVE_CONSUMER));
+static AUTHORIZE_SCRIPT: LazyLock<CachedReadOnlyScript> =
+    LazyLock::new(|| CachedReadOnlyScript::new(SCRIPT_AUTHORIZE));
+static LIST_DEVICES_SCRIPT: LazyLock<CachedReadOnlyScript> =
+    LazyLock::new(|| CachedReadOnlyScript::new(SCRIPT_LIST_DEVICES));
+static CURRENT_OWNER_SCRIPT: LazyLock<CachedReadOnlyScript> =
+    LazyLock::new(|| CachedReadOnlyScript::new(SCRIPT_CURRENT_OWNER));
+
 /// The budget for opening one authority connection: DNS resolution, TCP
 /// connect, the TLS handshake and redis-rs's setup exchange (`AUTH`,
 /// `CLIENT SETINFO`).  It is separate from the two-second per-command
@@ -2123,8 +2150,9 @@ impl RedisCatalog {
             requested_device.map_or_else(String::new, |id| id.to_string()),
         ];
         let reply: Vec<String> = self
-            .eval(
-                SCRIPT_LIST_DEVICES,
+            .connection
+            .query_evalsha(
+                &LIST_DEVICES_SCRIPT,
                 &[
                     self.tenant_key(principal.tenant_id),
                     self.membership_key(principal.tenant_id, principal.principal_id),
@@ -2211,8 +2239,9 @@ impl Catalog for RedisCatalog {
             return Ok(None);
         }
         let reply: Vec<String> = self
-            .eval(
-                SCRIPT_RESOLVE_CONSUMER,
+            .connection
+            .query_evalsha(
+                &RESOLVE_CONSUMER_SCRIPT,
                 &[self.identity_key(issuer, subject)],
                 &[
                     self.prefix.clone(),
@@ -2250,10 +2279,9 @@ impl Catalog for RedisCatalog {
         let at_us = datetime_micros(at)?;
         let lane = self.authorization_next.fetch_add(1, Ordering::Relaxed)
             % self.authorization_connections.len();
-        let reply: Vec<String> = self
-            .eval_on(
-                &self.authorization_connections[lane],
-                SCRIPT_AUTHORIZE,
+        let reply: Vec<String> = self.authorization_connections[lane]
+            .query_evalsha(
+                &AUTHORIZE_SCRIPT,
                 &[
                     self.grant_key(
                         principal.tenant_id,
@@ -2636,8 +2664,9 @@ impl Catalog for RedisCatalog {
     ) -> Result<Option<OwnerClaim>, CatalogError> {
         let incarnation = self.configured_incarnation()?;
         let reply: Vec<String> = self
-            .eval(
-                SCRIPT_CURRENT_OWNER,
+            .connection
+            .query_evalsha(
+                &CURRENT_OWNER_SCRIPT,
                 &[
                     self.owner_key(incarnation, tenant_id, device_id),
                     self.device_key(tenant_id, device_id),
@@ -5089,6 +5118,35 @@ mod tests {
             tls.get_connection_info().tcp_settings().nodelay(),
             "TLS catalog lanes must set TCP_NODELAY"
         );
+    }
+
+    #[test]
+    fn cached_read_scripts_keep_fixed_hashes_and_have_no_mutating_calls() {
+        let scripts = [
+            (
+                &*super::RESOLVE_CONSUMER_SCRIPT,
+                super::SCRIPT_RESOLVE_CONSUMER,
+            ),
+            (&*super::AUTHORIZE_SCRIPT, super::SCRIPT_AUTHORIZE),
+            (&*super::LIST_DEVICES_SCRIPT, super::SCRIPT_LIST_DEVICES),
+            (&*super::CURRENT_OWNER_SCRIPT, super::SCRIPT_CURRENT_OWNER),
+        ];
+        for (cached, source) in scripts {
+            assert_eq!(cached.source, source);
+            assert_eq!(cached.hash, redis::Script::new(source).get_hash());
+            // These literal calls are audited as reads. A new operation or
+            // dynamic invocation needs review before it can use this path.
+            for call in source.split("redis.").skip(1) {
+                let command = call.strip_prefix("call('").and_then(|s| s.split_once('\''));
+                assert!(matches!(
+                    command,
+                    Some((
+                        "GET" | "HGET" | "HMGET" | "SMEMBERS" | "SISMEMBER" | "TIME",
+                        _
+                    ))
+                ));
+            }
+        }
     }
 
     /// PR #158 review: a failed seed whose rollback stops at the scan bound

@@ -34,9 +34,10 @@ async function validBody(request, expected) {
   return read === expected.length ? 'accepted' : (request.aborted || !request.complete ? 'aborted' : 'rejected');
 }
 
-function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false}) {
+function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false, pathTiming = false}) {
   const shared = uploadBytes === undefined && downloadBytes === undefined;
-  if (!Object.hasOwn(NAMES, label) || !inRange(delayMs, 2000) ||
+  if (typeof close !== 'boolean' || typeof pathTiming !== 'boolean' ||
+      pathTiming && shared || !Object.hasOwn(NAMES, label) || !inRange(delayMs, 2000) ||
       (!shared && (!inRange(uploadBytes, 1048576) || !inRange(downloadBytes, 8388608)))) {
     throw Error('Invalid synthetic origin');
   }
@@ -75,6 +76,7 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
   }
 
   async function handle(req, res) {
+    const pathEntry = pathTiming ? process.hrtime.bigint() : undefined;
     function reject(status = 400) {
       increment('rejected');
       if (status === 400) incrementInvalid();
@@ -111,11 +113,19 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
       if (body === 'aborted') return abort();
       if (body !== 'accepted') return reject();
     }
+    const pathBody = pathTiming ? process.hrtime.bigint() : undefined;
     mark(phase, index, req.socket);
     if (delayMs) await delay(delayMs);
     if (res.destroyed) return;
     const prefix = label + ':' + phase + ':' + index + '\n';
-    res.writeHead(200, {'content-type':'application/octet-stream', 'content-length':prefix.length + down});
+    const responseHeaders = {
+      'content-type':'application/octet-stream', 'content-length':prefix.length + down,
+    };
+    if (pathTiming) {
+      const pathReady = process.hrtime.bigint();
+      responseHeaders.etag = `\"${pathEntry}:${pathBody}:${pathReady}\"`;
+    }
+    res.writeHead(200, responseHeaders);
     res.write(prefix);
     res.end(download.subarray(0, down));
   }
@@ -141,12 +151,18 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
 }
 
 async function main(argv) {
-  const [port, label, upload, download, wait, closing] = argv;
-  if (!(argv.length === 5 || argv.length === 6 && closing === '--close') ||
-      ![port,upload,download,wait].every(n => /^(0|[1-9]\d*)$/.test(n)) ||
+  const [port, label, upload, download, wait, ...flags] = argv;
+  const options = new Set();
+  for (const flag of flags) {
+    if (!['--close', '--path-timing'].includes(flag) || options.has(flag)) {
+      throw Error('Invalid origin arguments');
+    }
+    options.add(flag);
+  }
+  if (![port,upload,download,wait].every(n => /^(0|[1-9]\d*)$/.test(n)) ||
       !inRange(+port, 65535) || !+port || !['a','b'].includes(label)) throw Error('Invalid origin arguments');
   const {server, summary} = createOrigin({label, uploadBytes:+upload, downloadBytes:+download,
-    delayMs:+wait, close:closing === '--close'});
+    delayMs:+wait, close:options.has('--close'), pathTiming:options.has('--path-timing')});
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(+port, '127.0.0.1', resolve);

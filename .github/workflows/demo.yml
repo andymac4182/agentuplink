@@ -179,21 +179,34 @@ jobs:
               --steps 1,4 --requests 6 --out "$RUNNER_TEMP/http-$connection"
           done
           python3 -I -B scripts/http-load.py local --bin-dir target/debug --connection fresh \
-            --selector a --tunnel-rtt-ms 20 --profiles small --steps 2 --requests 6 --out "$RUNNER_TEMP/http-fresh"
+            --selector a --tunnel-rtt-ms 20 --redis-rtt-ms 2 --profiles small --steps 2 --requests 6 --path-timing \
+            --origin-close --out "$RUNNER_TEMP/http-fresh"
           # Cross a one-second boundary with several caller threads on the
           # same receipt ledger. Cover unequal work distribution and POSTs.
           python3 -I -B scripts/http-load.py local --bin-dir target/debug --connection h2 \
             --generator-workers 3 --steps 5 --seconds 3 --rate 32 --warmup 7 \
-            --profiles small,upload --out "$RUNNER_TEMP/http-parallel"
+            --profiles small,upload --path-timing --out "$RUNNER_TEMP/http-parallel"
           # The final two requests complete after the nominal deadline. The
           # pinned path must include that drain time and report only exit B.
           python3 -I -B scripts/http-load.py local --bin-dir target/debug --connection h2 \
             --generator-workers 2 --steps 2 --seconds 1 --warmup 0 --delay-ms 1100 \
-            --profiles small --selector b --out "$RUNNER_TEMP/http-parallel-drain"
-          python3 -I -B - "$RUNNER_TEMP/http-parallel-drain/report.json" <<'PY'
+            --profiles small --selector b --path-timing --out "$RUNNER_TEMP/http-parallel-drain"
+          python3 -I -B - "$RUNNER_TEMP" <<'PY'
           import json, sys
           from pathlib import Path
-          step, = json.loads(Path(sys.argv[1]).read_text())["steps"]
+          for directory in ("http-fresh", "http-parallel", "http-parallel-drain"):
+              report = json.loads((Path(sys.argv[1]) / directory / "report.json").read_text())
+              assert report["pathTiming"] is True
+              assert report.get("redisRttMs") == (2 if directory == "http-fresh" else None)
+              for step in report["steps"]:
+                  assert step["pathTiming"]["count"] == step["ok"] > 0
+                  assert step["pathTiming"]["totalMs"]["p95"] > 0
+                  local = step["metrics"]["optional"]["localProxy"]
+                  assert local["heads"] == step["ok"]
+                  assert step["redisScripts"]["calls"] >= step["ok"]
+          step, = report["steps"]
+          assert step["pathTiming"]["originMs"]["mean"] >= 1000
+          assert step["metrics"]["optional"]["localProxy"]["stageMicroseconds"]["head"] >= 2000000
           assert step["exits"] == {"a": 0, "b": 2, "l": 0}
           assert step["peakInFlight"] == 2 and step["elapsedMs"] >= 1100
           assert step["latencyMs"]["p95"] >= 1000

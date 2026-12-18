@@ -2,7 +2,7 @@
 
 Use this run to reproduce [the capacity checks](http-load.md#check-1000-successful-requests-per-second-per-exit)
 on Linux ARM64. The caller, TLS Redis, one relay, two exits and two origins
-share one 16-core Graviton host. All test traffic stays on loopback. The
+share one Graviton host. All test traffic stays on loopback. The
 caller uses HTTP/2 over TLS. Each exit opens a control socket and a data
 socket with direct hybrid TLS 1.3 and ML-DSA-65 mutual authentication.
 
@@ -20,9 +20,13 @@ for connectivity and edge certificate checks. Never point the capacity test at a
    Use an existing VPC and a public subnet in the same VPC that assigns a
    public IPv4 address and routes outbound traffic through an internet gateway.
    Check instance availability, the account's logging configuration and billing.
-   The template creates one On-Demand `c8g.4xlarge`, one 16 GiB encrypted
+   The template creates one On-Demand host, one 16 GiB encrypted
    gp3 root volume, a security group, a temporary instance profile, a role
    and a policy for Systems Manager. EC2, the address and storage incur charges.
+   The `InstanceType` parameter defaults to `c8g.4xlarge` (16 cores).
+   Choose `c8g.16xlarge` (64 cores) explicitly to investigate CPU contention.
+   Check quota, availability and hourly price for that size first. More
+   cores leave per-stream credit and the number of data sockets unchanged.
 3. Validate the template and review a CREATE change set with `CAPABILITY_IAM`.
    The role, session and data do not need access to the demo account's
    application resources. The caller operating the stack needs permission to
@@ -102,11 +106,25 @@ done
 ```
 
 A rate failure keeps its measured report. Inspect all failure classes before
-continuing after any other failure. Keep CPU and allocation diagnostics
-separate from throughput runs. If the installed perf tool has permission to
-sample these child processes, run the [CPU diagnostic](http-load.md#locate-cpu-and-allocation-costs)
-using the same `--bin-dir`. Keep system-wide profiling settings unchanged.
-The malloc history diagnostic runs on macOS.
+continuing after any other failure. Keep diagnostics separate from
+throughput runs. If Linux perf can sample these child processes, budget
+about two additional minutes for the [CPU diagnostic](http-load.md#locate-cpu-and-allocation-costs).
+Keep system-wide profiling settings unchanged. The malloc history
+diagnostic runs on macOS.
+
+```bash
+for size in small medium upload download; do
+  python3 -I -B scripts/http-load.py profile --mode cpu-path --payload "$size" \
+    --bin-dir "$HOME/bin" --out "$HOME/cpu-$size"
+done
+```
+
+Check for all seven roles in each report. A failed profiler leaves its
+diagnostic incomplete even when all receipts match. Use the
+[timed request stages](http-load.md#follow-a-call-from-the-generator-to-the-origin-and-back)
+to investigate delays on machines without perf. Include the same
+`--bin-dir` in each command. Leave time to retrieve the reports and
+delete the stack before the operator deadline.
 
 ## Retain the reports and delete the stack
 

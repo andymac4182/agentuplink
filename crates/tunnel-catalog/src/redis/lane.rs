@@ -87,8 +87,8 @@ use redis::{FromRedisValue, RedisError, aio::MultiplexedConnection};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
-    BOUND_RUN_MARKER, REDIS_CONNECT_TIMEOUT, REDIS_OPERATION_TIMEOUT, bound_run_id,
-    connection_config, eval_command, open_verified_connection_with, redis_timeout,
+    BOUND_RUN_MARKER, CachedReadOnlyScript, REDIS_CONNECT_TIMEOUT, REDIS_OPERATION_TIMEOUT,
+    bound_run_id, connection_config, eval_command, open_verified_connection_with, redis_timeout,
 };
 use crate::{CatalogConnectionError, CatalogError, UnknownWriteCause};
 
@@ -1196,33 +1196,59 @@ impl AuthorityLane {
             DispatchedFailure::Definite
         };
         let placeholder = bound_run_id();
-        // Only the catalog's own placeholder may start with the marker, so no
-        // caller-supplied value is ever taken for it.
-        if args
-            .iter()
-            .any(|arg| arg.starts_with(BOUND_RUN_MARKER) && arg != placeholder)
-        {
-            return Err(CatalogError::InvalidInput(
-                "script argument starts with a reserved control character",
-            ));
-        }
+        reject_reserved_script_args(args, placeholder)?;
         self.execute(
             async |connection, run_id| {
-                let args: Vec<String> = args
-                    .iter()
-                    .map(|arg| {
-                        if arg == placeholder {
-                            run_id.to_owned()
-                        } else {
-                            arg.clone()
-                        }
-                    })
-                    .collect();
-                eval_command(script, keys, &args)
+                run_bound_script_command("EVAL", script, keys, args, placeholder, run_id)
                     .query_async::<T>(connection)
                     .await
             },
             dispatched,
+        )
+        .await
+    }
+
+    /// Run one fixed read-only script by EVALSHA.  A definite NOSCRIPT reply
+    /// is the only retryable condition: the source is sent once with EVAL,
+    /// which repopulates Redis's script cache without requiring SCRIPT LOAD.
+    /// Timeouts, connection failures, ACL errors and every other reply are
+    /// returned unchanged and are never replayed.
+    pub(super) async fn query_evalsha<T: FromRedisValue>(
+        &self,
+        script: &CachedReadOnlyScript,
+        keys: &[String],
+        args: &[String],
+    ) -> Result<T, CatalogError> {
+        let placeholder = bound_run_id();
+        reject_reserved_script_args(args, placeholder)?;
+        self.execute(
+            async |connection, run_id| {
+                let command = run_bound_script_command(
+                    "EVALSHA",
+                    &script.hash,
+                    keys,
+                    args,
+                    placeholder,
+                    run_id,
+                );
+                match command.query_async::<T>(connection).await {
+                    Ok(value) => Ok(value),
+                    Err(error) if is_noscript(&error) => {
+                        run_bound_script_command(
+                            "EVAL",
+                            script.source,
+                            keys,
+                            args,
+                            placeholder,
+                            run_id,
+                        )
+                        .query_async::<T>(connection)
+                        .await
+                    }
+                    Err(error) => Err(error),
+                }
+            },
+            DispatchedFailure::Definite,
         )
         .await
     }
@@ -1449,13 +1475,55 @@ fn lane_lost(error: &RedisError) -> bool {
     error.is_io_error() || error.is_connection_dropped()
 }
 
+/// Only the lane-owned run placeholder may carry the reserved marker.  Keep
+/// this check shared by EVAL and EVALSHA so the optimization cannot widen the
+/// accepted argument language.
+fn reject_reserved_script_args(args: &[String], placeholder: &str) -> Result<(), CatalogError> {
+    if args
+        .iter()
+        .any(|arg| arg.starts_with(BOUND_RUN_MARKER) && arg != placeholder)
+    {
+        return Err(CatalogError::InvalidInput(
+            "script argument starts with a reserved control character",
+        ));
+    }
+    Ok(())
+}
+
+fn run_bound_script_command(
+    command_name: &str,
+    script: &str,
+    keys: &[String],
+    args: &[String],
+    placeholder: &str,
+    run_id: &str,
+) -> redis::Cmd {
+    let mut command = redis::cmd(command_name);
+    command.arg(script).arg(keys.len() as i64);
+    for key in keys {
+        command.arg(key);
+    }
+    for arg in args {
+        command.arg(if arg == placeholder {
+            run_id
+        } else {
+            arg.as_str()
+        });
+    }
+    command
+}
+
+fn is_noscript(error: &RedisError) -> bool {
+    error.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::open_verified_connection;
     use super::*;
     use std::{
         collections::VecDeque,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         time::Duration,
     };
     use tokio::{
@@ -1476,9 +1544,146 @@ mod tests {
     /// deadline even with no other caller queued.
     const STALLED_REPLY_DELAY: Duration = Duration::from_millis(2_600);
 
-    /// A bounded RESP2 authority double: answers the redis-rs handshake,
-    /// `PING`, and `INFO` with a configurable `run_id`, and can sever any
-    /// accepted connection while keeping its listener.
+    #[test]
+    fn cached_reads_keep_reserved_run_argument_rejection_and_exact_noscript_gate() {
+        let placeholder = bound_run_id();
+        let reserved = vec![format!("{BOUND_RUN_MARKER}caller-controlled")];
+        assert!(matches!(
+            reject_reserved_script_args(&reserved, placeholder),
+            Err(CatalogError::InvalidInput(
+                "script argument starts with a reserved control character"
+            ))
+        ));
+
+        let noscript = redis::parse_redis_value(b"-NOSCRIPT missing\r\n")
+            .expect("NOSCRIPT reply")
+            .extract_error()
+            .expect_err("NOSCRIPT is an error");
+        assert!(is_noscript(&noscript));
+        let noperm = redis::parse_redis_value(b"-NOPERM denied\r\n")
+            .expect("NOPERM reply")
+            .extract_error()
+            .expect_err("NOPERM is an error");
+        assert!(!is_noscript(&noperm));
+    }
+
+    #[tokio::test]
+    async fn evalsha_cache_miss_falls_back_once_then_hits_with_identical_bound_inputs() {
+        let mut server = FakeAuthority::start("lane-run-a").await;
+        let client = redis::Client::open(server.url()).expect("fake authority URL");
+        let group = Arc::new(LaneGroup::default());
+        let lane = verified_lane(&client, "lane-run-a", &group).await;
+        let script = CachedReadOnlyScript::new("return ARGV[1]");
+        let keys = vec!["key-one".to_owned(), "key-two".to_owned()];
+        let args = vec![bound_run_id().to_owned(), "arg-two".to_owned()];
+
+        server.script_noscript_once();
+        assert_eq!(
+            lane.query_evalsha::<String>(&script, &keys, &args)
+                .await
+                .expect("NOSCRIPT fallback reply"),
+            "OK"
+        );
+        let first = server.next_script_command().await;
+        let second = server.next_script_command().await;
+        assert_eq!(first.name, "EVALSHA");
+        assert_eq!(second.name, "EVAL");
+        assert_eq!(first.args[0].as_slice(), script.hash.as_bytes());
+        assert_eq!(first.args[1].as_slice(), b"2");
+        assert_eq!(&first.args[1..], &second.args[1..]);
+        assert_eq!(first.args[2].as_slice(), b"key-one");
+        assert_eq!(first.args[3].as_slice(), b"key-two");
+        assert_eq!(first.args[4].as_slice(), b"lane-run-a");
+        assert_eq!(first.args[5].as_slice(), b"arg-two");
+        assert_eq!(second.args[0].as_slice(), b"return ARGV[1]");
+
+        assert_eq!(
+            lane.query_evalsha::<String>(&script, &keys, &args)
+                .await
+                .expect("cached EVALSHA reply"),
+            "OK"
+        );
+        let third = server.next_script_command().await;
+        assert_eq!(third.name, "EVALSHA");
+        assert_eq!(&first.args[1..], &third.args[1..]);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn evalsha_noperm_is_definite_and_never_falls_back_to_eval() {
+        let mut server = FakeAuthority::start("lane-run-a").await;
+        let client = redis::Client::open(server.url()).expect("fake authority URL");
+        let group = Arc::new(LaneGroup::default());
+        let lane = verified_lane(&client, "lane-run-a", &group).await;
+        let script = CachedReadOnlyScript::new("return 'ok'");
+        server.script_noperm();
+
+        let error = lane
+            .query_evalsha::<String>(&script, &[], &[])
+            .await
+            .expect_err("NOPERM must be returned");
+        match error {
+            CatalogError::Database(error) => assert_eq!(
+                error.kind(),
+                redis::ErrorKind::Server(redis::ServerErrorKind::NoPerm)
+            ),
+            other => panic!("NOPERM reported as {other:?}"),
+        }
+        assert_eq!(server.next_script_command().await.name, "EVALSHA");
+        assert!(matches!(
+            server.script_commands.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn evalsha_cache_miss_fallback_shares_one_operation_deadline() {
+        let mut server = FakeAuthority::start("lane-run-a").await;
+        let client = redis::Client::open(server.url()).expect("fake authority URL");
+        let group = Arc::new(LaneGroup::default());
+        let lane = verified_lane(&client, "lane-run-a", &group).await;
+        let script = CachedReadOnlyScript::new("return 'ok'");
+        server.script_noscript_once();
+        server.set_reply_delay(Duration::from_millis(1_500));
+
+        let started = tokio::time::Instant::now();
+        let result = lane.query_evalsha::<String>(&script, &[], &[]).await;
+        let elapsed = started.elapsed();
+        match result {
+            Err(CatalogError::Database(error)) => assert!(
+                timed_out(&error),
+                "fallback deadline reported {error} instead of timeout"
+            ),
+            other => panic!("fallback exceeded one operation deadline: {other:?}"),
+        }
+        assert!(
+            elapsed < REDIS_OPERATION_TIMEOUT + DEADLINE_SLACK,
+            "EVAL fallback restarted the deadline: {elapsed:?}"
+        );
+        assert_eq!(server.next_script_command().await.name, "EVALSHA");
+        assert_eq!(server.next_script_command().await.name, "EVAL");
+        server.shutdown().await;
+    }
+
+    #[derive(Debug)]
+    struct ParsedCommand {
+        name: String,
+        args: Vec<Vec<u8>>,
+    }
+
+    #[derive(Clone)]
+    struct FakeReplies {
+        run_id: watch::Receiver<String>,
+        reply_delay_ms: Arc<AtomicU64>,
+        script_requests: mpsc::Sender<ParsedCommand>,
+        script_noscript_once: Arc<AtomicBool>,
+        script_noperm: Arc<AtomicBool>,
+    }
+
+    /// A bounded RESP2 authority double. It supports the redis-rs handshake,
+    /// PING, INFO and scripted read replies, and can sever any accepted
+    /// connection while keeping its listener.
     struct FakeAuthority {
         port: u16,
         /// The `run_id` every later `INFO` reply reports.
@@ -1492,6 +1697,9 @@ mod tests {
         accepted: Arc<AtomicUsize>,
         /// Sever requests for the accept task, which owns the connections.
         severs: mpsc::Sender<Sever>,
+        script_noscript_once: Arc<AtomicBool>,
+        script_noperm: Arc<AtomicBool>,
+        script_commands: mpsc::Receiver<ParsedCommand>,
         active: Arc<AtomicUsize>,
         shutdown: Option<oneshot::Sender<()>>,
         task: Option<tokio::task::JoinHandle<()>>,
@@ -1523,12 +1731,20 @@ mod tests {
             ));
             let accepted = Arc::new(AtomicUsize::new(0));
             let (severs, sever_requests) = mpsc::channel(8);
+            let script_noscript_once = Arc::new(AtomicBool::new(false));
+            let script_noperm = Arc::new(AtomicBool::new(false));
+            let (script_requests, script_commands) = mpsc::channel(32);
             let active = Arc::new(AtomicUsize::new(0));
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
             let task = tokio::spawn(run_fake_authority(
                 listener,
-                served_run_id,
-                Arc::clone(&reply_delay_ms),
+                FakeReplies {
+                    run_id: served_run_id,
+                    reply_delay_ms: Arc::clone(&reply_delay_ms),
+                    script_requests,
+                    script_noscript_once: Arc::clone(&script_noscript_once),
+                    script_noperm: Arc::clone(&script_noperm),
+                },
                 Arc::clone(&accepted),
                 sever_requests,
                 Arc::clone(&active),
@@ -1540,6 +1756,9 @@ mod tests {
                 reply_delay_ms,
                 accepted,
                 severs,
+                script_noscript_once,
+                script_noperm,
+                script_commands,
                 active,
                 shutdown: Some(shutdown_tx),
                 task: Some(task),
@@ -1551,6 +1770,21 @@ mod tests {
                 u64::try_from(reply_delay.as_millis()).expect("bounded reply delay"),
                 Ordering::Release,
             );
+        }
+
+        fn script_noscript_once(&self) {
+            self.script_noscript_once.store(true, Ordering::Release);
+        }
+
+        fn script_noperm(&self) {
+            self.script_noperm.store(true, Ordering::Release);
+        }
+
+        async fn next_script_command(&mut self) -> ParsedCommand {
+            tokio::time::timeout(TEST_DEADLINE, self.script_commands.recv())
+                .await
+                .expect("script command observation deadline")
+                .expect("fake authority script command channel")
         }
 
         fn url(&self) -> String {
@@ -1619,8 +1853,7 @@ mod tests {
 
     async fn run_fake_authority(
         listener: TcpListener,
-        run_id: watch::Receiver<String>,
-        reply_delay_ms: Arc<AtomicU64>,
+        replies: FakeReplies,
         accepted: Arc<AtomicUsize>,
         mut sever_requests: mpsc::Receiver<Sever>,
         active: Arc<AtomicUsize>,
@@ -1644,8 +1877,7 @@ mod tests {
                     accepted.store(severs.len(), Ordering::Release);
                     connections.spawn(serve_fake_connection(
                         stream,
-                        run_id.clone(),
-                        Arc::clone(&reply_delay_ms),
+                        replies.clone(),
                         sever_rx,
                         Arc::clone(&active),
                     ));
@@ -1673,8 +1905,7 @@ mod tests {
 
     async fn serve_fake_connection(
         mut stream: TcpStream,
-        run_id: watch::Receiver<String>,
-        reply_delay_ms: Arc<AtomicU64>,
+        replies: FakeReplies,
         mut sever: oneshot::Receiver<()>,
         active: Arc<AtomicUsize>,
     ) {
@@ -1697,17 +1928,31 @@ mod tests {
                     if pending.len() > MAX_REQUEST_BYTES {
                         break;
                     }
-                    let delay = Duration::from_millis(reply_delay_ms.load(Ordering::Acquire));
+                    let delay = Duration::from_millis(replies.reply_delay_ms.load(Ordering::Acquire));
                     let arrived = tokio::time::Instant::now();
                     while let Some((command, consumed)) = parse_command(&pending) {
                         pending.drain(..consumed);
-                        let reply = match command.as_str() {
+                        let reply = match command.name.as_str() {
                             "CLIENT" => b"+OK\r\n".to_vec(),
                             "PING" => b"+PONG\r\n".to_vec(),
                             "INFO" => {
                                 let body =
-                                    format!("# Server\r\nrun_id:{}\r\n", *run_id.borrow());
+                                    format!("# Server\r\nrun_id:{}\r\n", *replies.run_id.borrow());
                                 format!("${}\r\n{body}\r\n", body.len()).into_bytes()
+                            }
+                            "EVALSHA" => {
+                                let _ = replies.script_requests.try_send(command);
+                                if replies.script_noperm.load(Ordering::Acquire) {
+                                    b"-NOPERM script command denied\r\n".to_vec()
+                                } else if replies.script_noscript_once.swap(false, Ordering::AcqRel) {
+                                    b"-NOSCRIPT script not cached\r\n".to_vec()
+                                } else {
+                                    b"+OK\r\n".to_vec()
+                                }
+                            }
+                            "EVAL" => {
+                                let _ = replies.script_requests.try_send(command);
+                                b"+OK\r\n".to_vec()
                             }
                             _ => b"-ERR unsupported fake authority command\r\n".to_vec(),
                         };
@@ -1733,15 +1978,16 @@ mod tests {
         active.fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// Parse one complete RESP2 command array, returning its upper-cased
-    /// name and the consumed byte count, or `None` while incomplete.
-    fn parse_command(bytes: &[u8]) -> Option<(String, usize)> {
+    /// Parse one complete RESP2 command array, returning its upper-cased name,
+    /// arguments and consumed byte count, or `None` while incomplete.
+    fn parse_command(bytes: &[u8]) -> Option<(ParsedCommand, usize)> {
         let (count_line, mut offset) = resp_line(bytes, 0)?;
         let count: usize = std::str::from_utf8(count_line.strip_prefix(b"*")?)
             .ok()?
             .parse()
             .ok()?;
         let mut name = None;
+        let mut args = Vec::new();
         for index in 0..count {
             let (length_line, next) = resp_line(bytes, offset)?;
             let length: usize = std::str::from_utf8(length_line.strip_prefix(b"$")?)
@@ -1754,10 +2000,12 @@ mod tests {
             }
             if index == 0 {
                 name = Some(String::from_utf8_lossy(&bytes[next..end]).to_ascii_uppercase());
+            } else {
+                args.push(bytes[next..end].to_vec());
             }
             offset = end + 2;
         }
-        Some((name?, offset))
+        Some((ParsedCommand { name: name?, args }, offset))
     }
 
     fn resp_line(bytes: &[u8], start: usize) -> Option<(&[u8], usize)> {
