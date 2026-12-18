@@ -59,6 +59,7 @@
       </table>
       <p>One 64-core Graviton host ran the caller, relay, Redis, both exits and both origins over loopback with build <code>de3baddd</code>. Each size ran for 335 seconds with 12 requests in flight. Both tunnels rotated and all 2,420,061 responses matched origin receipts.</p>
       <p>The averages hide a brief slowdown. In the second when both exits rotated, small replies fell to 742 per exit and the 64 KiB workload fell to 740. Both returned above target the next second.</p>
+      <p>In a <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#reducing-the-pause-during-data-rotation">separate laptop test</a>, the writer woke the relay as soon as it finished sending queued data. At 250 requests/s across the group, the median number of small replies in the eight seconds around rotation rose from 1,885 to 1,991. The AWS results above predate this change.</p>
       <p>CloudFront, Envoy and internet transit were outside this test. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#isolated-aws-host">Review the measurements</a>.</p>
       <h3>Where a request spent time</h3>
       <p>We profiled the same two exits in separate 20-second runs. Elapsed time follows the request from the caller to the origin and back. CPU time adds work across seven processes, some running in parallel. Each bar shows a share of its column total.</p>
@@ -69,6 +70,7 @@
         <div><p>Elapsed <strong>1.693 ms</strong></p><dl><div style="--share:85.411%"><dt>Start to origin</dt><dd>1.446 ms</dd></div><div style="--share:0.118%"><dt>Upload and check</dt><dd>0.002 ms</dd></div><div style="--share:0.000%"><dt>Origin work</dt><dd>&lt;0.001 ms</dd></div><div style="--share:11.282%"><dt>Return headers</dt><dd>0.191 ms</dd></div><div style="--share:3.131%"><dt>Reply and check</dt><dd>0.053 ms</dd></div></dl></div>
         <div><p>CPU time <strong>2.289 ms</strong></p><dl><div style="--share:50.459%"><dt>Relay</dt><dd>1.155 ms</dd></div><div style="--share:29.052%"><dt>Both exits</dt><dd>0.665 ms</dd></div><div style="--share:12.800%"><dt>Redis</dt><dd>0.293 ms</dd></div><div style="--share:5.636%"><dt>Caller</dt><dd>0.129 ms</dd></div><div style="--share:2.010%"><dt>Both origins</dt><dd>0.046 ms</dd></div></dl></div>
       </div>
+      <p data-sample-breakdown><strong>85.4% of elapsed time</strong> went to getting the request to the origin. Across 2,356 user-space CPU samples from all seven processes, SHA-256 accounted for <strong>0.08%</strong> and AES/GCM for <strong>2.16%</strong>.</p>
     </figure>
     <figure data-breakdown="medium">
       <figcaption>64 KiB each way · Mean per verified request</figcaption>
@@ -76,6 +78,7 @@
         <div><p>Elapsed <strong>2.198 ms</strong></p><dl><div style="--share:72.111%"><dt>Start to origin</dt><dd>1.585 ms</dd></div><div style="--share:7.188%"><dt>Upload and check</dt><dd>0.158 ms</dd></div><div style="--share:0.045%"><dt>Origin work</dt><dd>0.001 ms</dd></div><div style="--share:10.100%"><dt>Return headers</dt><dd>0.222 ms</dd></div><div style="--share:10.601%"><dt>Reply and check</dt><dd>0.233 ms</dd></div></dl></div>
         <div><p>CPU time <strong>3.422 ms</strong></p><dl><div style="--share:46.201%"><dt>Relay</dt><dd>1.581 ms</dd></div><div style="--share:33.781%"><dt>Both exits</dt><dd>1.156 ms</dd></div><div style="--share:8.475%"><dt>Redis</dt><dd>0.290 ms</dd></div><div style="--share:7.598%"><dt>Caller</dt><dd>0.260 ms</dd></div><div style="--share:3.945%"><dt>Both origins</dt><dd>0.135 ms</dd></div></dl></div>
       </div>
+      <p data-sample-breakdown><strong>72.1% of elapsed time</strong> went to getting the request to the origin. Across 3,515 user-space CPU samples from all seven processes, SHA-256 accounted for <strong>4.44%</strong> and AES/GCM for <strong>7.08%</strong>.</p>
     </figure>
     <figure data-breakdown="upload">
       <figcaption>1 MiB upload · Mean per verified request</figcaption>
@@ -83,6 +86,7 @@
         <div><p>Elapsed <strong>11.304 ms</strong></p><dl><div style="--share:18.427%"><dt>Start to origin</dt><dd>2.083 ms</dd></div><div style="--share:75.433%"><dt>Upload and check</dt><dd>8.527 ms</dd></div><div style="--share:0.009%"><dt>Origin work</dt><dd>0.001 ms</dd></div><div style="--share:4.866%"><dt>Return headers</dt><dd>0.550 ms</dd></div><div style="--share:1.265%"><dt>Reply and check</dt><dd>0.143 ms</dd></div></dl></div>
         <div><p>CPU time <strong>10.743 ms</strong></p><dl><div style="--share:40.836%"><dt>Relay</dt><dd>4.387 ms</dd></div><div style="--share:39.486%"><dt>Both exits</dt><dd>4.242 ms</dd></div><div style="--share:2.904%"><dt>Redis</dt><dd>0.312 ms</dd></div><div style="--share:10.975%"><dt>Caller</dt><dd>1.179 ms</dd></div><div style="--share:5.790%"><dt>Both origins</dt><dd>0.622 ms</dd></div></dl></div>
       </div>
+      <p data-sample-breakdown><strong>75.4% of elapsed time</strong> went to transferring and checking the upload. Across 3,890 user-space CPU samples from all seven processes, SHA-256 accounted for <strong>11.13%</strong> and AES/GCM for <strong>13.08%</strong>.</p>
     </figure>
     <figure data-breakdown="download">
       <figcaption>4 MiB reply · Mean per verified request</figcaption>
@@ -90,7 +94,9 @@
         <div><p>Elapsed <strong>42.048 ms</strong></p><dl><div style="--share:6.419%"><dt>Start to origin</dt><dd>2.699 ms</dd></div><div style="--share:0.026%"><dt>Upload and check</dt><dd>0.011 ms</dd></div><div style="--share:0.005%"><dt>Origin work</dt><dd>0.002 ms</dd></div><div style="--share:2.205%"><dt>Return headers</dt><dd>0.927 ms</dd></div><div style="--share:91.346%"><dt>Reply and check</dt><dd>38.409 ms</dd></div></dl></div>
         <div><p>CPU time <strong>28.185 ms</strong></p><dl><div style="--share:44.779%"><dt>Relay</dt><dd>12.621 ms</dd></div><div style="--share:34.518%"><dt>Both exits</dt><dd>9.729 ms</dd></div><div style="--share:1.249%"><dt>Redis</dt><dd>0.352 ms</dd></div><div style="--share:16.466%"><dt>Caller</dt><dd>4.641 ms</dd></div><div style="--share:2.987%"><dt>Both origins</dt><dd>0.842 ms</dd></div></dl></div>
       </div>
+      <p data-sample-breakdown><strong>91.3% of elapsed time</strong> went to receiving and checking the reply after headers arrived. Across 2,719 user-space CPU samples from all seven processes, SHA-256 accounted for <strong>16.22%</strong> and AES/GCM for <strong>19.82%</strong>.</p>
     </figure></div>
+      <p>The <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#how-much-cpu-work-was-hashing">CPU samples</a> exclude waiting and kernel time. During a large reply, an exit can spend much of the request <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#waiting-for-http-credit-on-one-data-socket">waiting for the relay</a> to consume data and allow more bytes through.</p>
       <p>These <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#end-to-end-cpu-and-timing-on-64-cores">AWS profiles</a> cover 144,522 requests over direct mTLS. The measurements stay fixed when you change the estimated rate, exit count or round trip.</p>
     </section>
     <h3>Measure your deployment</h3>
@@ -101,8 +107,10 @@ python3 -I -B scripts/http-load.py capacity</code></pre>
     <p>The capacity check requires <strong>1,000 successful requests per second on each exit</strong> for each of the four sizes. Each size runs for 335 seconds and both tunnels must rotate. Allow about 23 minutes plus setup. A fast small response cannot offset a slower 4 MiB download. Measure on the hardware and network you intend to use.</p>
     <p>Open the HTML report and check the lowest per-exit average. The one-second breakdown shows when each exit dipped below target, including during rotation. Compare time to first byte with body transfer time as concurrency rises.</p>
     <h3 id="profile">Find the bottleneck</h3>
-    <p>Pin a run to one exit to separate tunnel speed from group balancing. Repeat with three caller threads to check whether the load generator is the limit. Each exit still has one control WebSocket and one data WebSocket. A replacement data socket overlaps briefly during rotation.</p>
-    <pre><code>python3 -I -B scripts/http-load.py capacity --selector a
+    <p>Run the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#check-the-caller-without-the-tunnel">direct caller check</a> first. It measures large transfers to a local TLS listener without the tunnel. Compare its total rate with 2,000 requests/s for two exits. If it falls short, give the caller more capacity before sizing the relay.</p>
+    <p>Then pin a run to one exit to separate tunnel speed from group balancing. Repeat with three caller threads. Each exit has one control WebSocket and one data WebSocket. A replacement data socket overlaps briefly during rotation.</p>
+    <pre><code>cargo run --release --locked -p tunnel-test-harness --example caller_capacity -- --measure
+python3 -I -B scripts/http-load.py capacity --selector a
 python3 -I -B scripts/http-load.py capacity --selector a --generator-workers 3
 python3 -I -B scripts/http-load.py profile --mode cpu --payload download
 python3 -I -B scripts/http-load.py profile --mode cpu --payload upload
@@ -113,6 +121,7 @@ for size in small medium upload download; do
 done
 python3 -I -B scripts/http-load-summary.py "$profiles" --cpu-path</code></pre>
     <p>Use <code>cpu-path</code> to sample all seven processes together. The report shows how long the caller waited for the origin, how long the upload took and how much time passed after response headers arrived. Check the relay stages and Redis work to narrow down a slow first byte.</p>
+    <p>In <strong>Serialized work</strong>, compare each <strong>ms/s</strong> estimate with 1,000. The relay command loop and Redis run in parallel, each with its own time budget. In the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#relay-work-and-memory-in-the-64-core-profiles">Graviton example</a>, serving 2,000 large replies per second at the measured cost would take about 910 ms of relay command time and 313 ms of Redis script time each second.</p>
     <p>For a lighter <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#follow-a-call-from-the-generator-to-the-origin-and-back">request timing test</a>, compare the group with a single exit. Add <code>--redis-rtt-ms 2</code> to simulate two extra milliseconds per round trip to the catalog. The tests use local TLS connections and synthetic data.</p>
     <pre><code>python3 -I -B scripts/http-load.py local --selector group --connection h2 --profiles small,download --steps 1,12 --requests 64 --path-timing
 python3 -I -B scripts/http-load.py local --selector a --connection h2 --profiles small,download --steps 1,12 --requests 64 --path-timing</code></pre>
@@ -121,6 +130,7 @@ python3 -I -B scripts/http-load.py local --selector a --connection h2 --profiles
     <details class="replay-cost">
       <summary>Why SHA-256 shows up on large transfers</summary>
       <p id="replay-cost">If the acknowledgement for frame 42 gets lost, the sender can replay it during recovery. The sequence number lets the receiver ignore duplicate frames. A 32-byte fingerprint lets it reject a different payload claiming to be frame 42. The relay does this work on downloads and the exit does it on uploads.</p>
+      <p>How much time does that cost? In <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#does-skipping-the-replay-hash-make-http-faster">1,121,528 verified group requests</a> on an M1 Pro, skipping the DATA fingerprint raised per-exit throughput by a median 16.7% for 4 MiB replies and 7.3% for 1 MiB uploads. The test kept TLS and rejected every replay. The release keeps the fingerprint so recovery can accept matching frames.</p>
       <p>SHA-256 is suitable for this local comparison on a post-quantum tunnel. The fingerprint stays on the receiver. Changing it would leave the TLS key exchange and certificate signatures unchanged. If your policy requires NIST Category 3 or higher for every collision check, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#does-the-replay-hash-need-to-change-for-post-quantum-tls">review how NIST classifies SHA-256 and SHA-384</a>.</p>
       <p>The receiver hashes the first copy because it may have already forwarded and released those bytes when a duplicate arrives. It keeps fingerprints for the last 128 contiguous frames in each stream direction. At 64 KiB per frame, 8 MiB of payloads leave just 4 KiB of hashes plus bookkeeping. Older duplicates still get ignored while session state survives, but the receiver can no longer compare their contents. A transport acknowledgement cannot tell you whether an upstream POST succeeded.</p>
       <p>On the 64-core AWS host, SHA-256 accounted for 33.6% of relay samples during 4 MiB replies and 30.0% of exit samples during 1 MiB uploads. AES/GCM used 20.1% of relay samples on those replies. The user-space CPU samples cover established connections. They cannot tell you the cost of a new handshake.</p>

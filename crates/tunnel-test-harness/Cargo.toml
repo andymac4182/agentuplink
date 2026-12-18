@@ -46,7 +46,7 @@ rmcp = { version = "=3.15.0", default-features = false, features = [
     "client",
     "transport-streamable-http-client-unix-socket",
 ] }
-rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
+rustix = { version = "1.1.6", default-features = false, features = ["process", "std", "time"] }
 # The rmcp 3.15.0 transport trait exposes sse_stream::Sse from 0.2 in its public API.
 sse-stream = "0.2.6"
 quinn.workspace = true

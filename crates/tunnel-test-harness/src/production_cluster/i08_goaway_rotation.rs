@@ -38,7 +38,10 @@ use tunnel_relay::{
 use tunnel_transport::PeerServerStats;
 use uuid::Uuid;
 
-use crate::{Harness, HarnessError, HarnessOptions, OidcTokenOptions, Result, RunningHarness};
+use crate::{
+    FanoutProxyHandle, FanoutRouteFault, Harness, HarnessError, HarnessOptions, OidcTokenOptions,
+    Result, RunningHarness,
+};
 
 use super::admission::{
     AdmissionFailure, PublicStreamProbe, open_public_stream_with_authorization,
@@ -435,40 +438,95 @@ async fn wait_for_owner_baseline(
     }
 }
 
-async fn wait_for_candidate(
-    cluster: &ProductionCluster,
-    tenant_id: Uuid,
-    device_id: Uuid,
-    service_id: Uuid,
-    session_id: &str,
-    epoch: u64,
+// This fixture starts just one CLI. Its first accepted route carries
+// control for the entire session, including across data rotations.
+const CONTROL_ROUTE: u64 = 0;
+
+struct CandidateHold<'a> {
+    fanout: &'a FanoutProxyHandle,
+    route: u64,
+}
+
+impl Drop for CandidateHold<'_> {
+    fn drop(&mut self) {
+        let _ = self.fanout.withhold_target_to_client(CONTROL_ROUTE, false);
+        let _ = self.fanout.release_route(self.route);
+    }
+}
+
+fn candidate_is_held(preparing: &RelaySessionSnapshot, current: &RelaySessionSnapshot) -> bool {
+    current.active_generation == preparing.active_generation
+        && current.active_connection_id == preparing.active_connection_id
+        && current.candidate_generation == preparing.candidate_generation
+        && current.candidate_connection_id == preparing.candidate_connection_id
+        && current.phase == "quiescing"
+        && current.sockets == 3
+        && current
+            .rotation_diagnostics
+            .as_ref()
+            .is_some_and(|d| d.attempt_active && d.candidate_ready && !d.commit_sent)
+}
+
+/// Park the next data dial at TCP accept. PREPARE must have reached the
+/// CLI for that dial to exist. Withhold subsequent owner control messages
+/// before releasing the dial, so QUIESCE cannot race the admission check.
+async fn hold_next_candidate<'a>(
+    cluster: &'a ProductionCluster,
+    scope: GoawayScope<'_>,
+    committed: &RelaySessionSnapshot,
     deadline: Instant,
-) -> Result<RelaySessionSnapshot> {
-    loop {
-        let snapshot = owner_snapshot_before(cluster, deadline).await?;
-        let scope = GoawayScope {
-            tenant_id,
-            device_id,
-            session_id,
-            epoch,
-            service_id: Some(service_id),
-            stream_id: None,
-            operation_id: None,
-        };
-        let session = session_for(&snapshot, scope, "candidate")?;
-        if let (Some(generation), Some(connection_id)) = (
-            session.candidate_generation,
-            session.candidate_connection_id.clone(),
-        ) && generation > session.active_generation
-            && !connection_id.is_empty()
-        {
-            return Ok(session);
-        }
+) -> Result<(CandidateHold<'a>, RelaySessionSnapshot)> {
+    let fanout = &cluster.device_fanout;
+    let route = fanout.diagnostics().accepted;
+    fanout.set_route_fault(route, FanoutRouteFault::HoldAcceptedUntilReleased)?;
+    let hold = CandidateHold { fanout, route };
+    while !fanout
+        .route_flow(route)
+        .is_some_and(|flow| flow.awaiting_release)
+    {
         if Instant::now() >= deadline {
-            return Err(HarnessError::Timeout(owner_context(
+            return Err(HarnessError::Timeout(scope_context(
+                scope,
+                "candidate-dial",
+            )));
+        }
+        sleep(POLL).await;
+    }
+    let snapshot = owner_snapshot_before(cluster, deadline).await?;
+    let preparing = session_for(&snapshot, scope, "candidate-parked")?;
+    if preparing.phase != "preparing"
+        || preparing.active_generation != committed.active_generation
+        || preparing.active_connection_id != committed.active_connection_id
+        || preparing
+            .candidate_generation
+            .is_none_or(|g| g <= preparing.active_generation)
+        || preparing
+            .candidate_connection_id
+            .as_ref()
+            .is_none_or(String::is_empty)
+        || !fanout.withhold_target_to_client(CONTROL_ROUTE, true)?
+        || !fanout.release_route(route)?
+    {
+        return Err(HarnessError::Process(owner_context(
+            &snapshot,
+            scope,
+            "candidate-parked",
+        )));
+    }
+    let attached_by = deadline.min(Instant::now() + Duration::from_secs(1));
+    loop {
+        let snapshot = owner_snapshot_before(cluster, attached_by).await?;
+        let session = session_for(&snapshot, scope, "candidate-attach")?;
+        if candidate_is_held(&preparing, &session) {
+            return Ok((hold, preparing));
+        }
+        if Instant::now() >= attached_by
+            || session.candidate_generation != preparing.candidate_generation
+        {
+            return Err(HarnessError::Process(owner_context(
                 &snapshot,
                 scope,
-                "candidate",
+                "candidate-attach",
             )));
         }
         sleep(POLL).await;
@@ -644,43 +702,38 @@ fn log_phase(started: Instant, phase: &'static str) {
 /// Wait for one complete, same-owner rotation and return the candidate that it
 /// activated together with the committed session snapshot.
 ///
-/// The scheduled M2 rotation schedule runs continuously and independently of
-/// the GOAWAY window, so a candidate captured early is stale by the time a
-/// later snapshot is read.  This helper instead tracks the candidate observed
-/// immediately before each commit and returns only when that exact candidate
-/// (generation and connection) becomes the active generation, with the
-/// candidate retired and the session back in the `active` phase.  Polling at
-/// [`POLL`] (well under the rotation interval) makes the correlation
-/// deterministic rather than a race against the commit.
+/// The owner retains the accepted attempt and bilateral socket retirement.
+/// A fast candidate can complete entirely between polls.
 async fn wait_for_candidate_commit(
     cluster: &ProductionCluster,
     scope: GoawayScope<'_>,
-    previous_rotation: u64,
+    previous: &RelaySessionSnapshot,
     deadline: Instant,
 ) -> Result<(u64, String, RelaySessionSnapshot)> {
-    let mut pending_candidate: Option<(u64, String)> = None;
     loop {
         let snapshot = owner_snapshot_before(cluster, deadline).await?;
         let session = session_for(&snapshot, scope, "commit")?;
-        if let (Some(generation), Some(connection_id)) = (
-            session.candidate_generation,
-            session.candidate_connection_id.clone(),
-        ) && generation > session.active_generation
-            && !connection_id.is_empty()
-        {
-            pending_candidate = Some((generation, connection_id));
-        }
-        if session.rotations_completed > previous_rotation
+        if session.rotations_completed > previous.rotations_completed
             && session.candidate_generation.is_none()
-            && session.active_generation > 1
             && session.phase == "active"
-            && let Some((generation, connection_id)) = pending_candidate.as_ref()
-            && session.active_generation == *generation
-            && &session.active_connection_id == connection_id
+            && let Some(proof) = session.rotation_diagnostics.as_ref()
+            && !proof.attempt_active
+            && proof.candidate_ready
+            && proof.commit_accepted
+            && proof.old_socket_closed == [true, true]
+            && let Some(attempt) = proof.attempt.as_ref()
+            && attempt.session_id == scope.session_id
+            && attempt.epoch == scope.epoch
+            && attempt.old_generation >= previous.active_generation
+            && attempt.new_generation > attempt.old_generation
+            && attempt.new_generation == session.active_generation
+            && attempt.new_connection_id == session.active_connection_id
         {
-            let generation = *generation;
-            let connection_id = connection_id.clone();
-            return Ok((generation, connection_id, session));
+            return Ok((
+                attempt.new_generation,
+                attempt.new_connection_id.clone(),
+                session,
+            ));
         }
         if Instant::now() >= deadline {
             return Err(HarnessError::Timeout(owner_context(
@@ -1149,7 +1202,7 @@ async fn run_scenario(
         // be the one under test.  The held consumer stream stays admitted and
         // unread throughout, so this adds no application dispatch.
         let (candidate_generation, candidate_connection_id, committed) =
-            wait_for_candidate_commit(cluster, scope, rotation_before, scenario_deadline).await?;
+            wait_for_candidate_commit(cluster, scope, &baseline_session, scenario_deadline).await?;
         let rotation_after = committed.rotations_completed;
         // The committed rotation must remain under the original owner token.
         let owner_after = timeout_at(
@@ -1177,16 +1230,7 @@ async fn run_scenario(
         }
         // A fresh candidate must be live when the planned drain is requested,
         // so the GOAWAY is exercised during an active rotation window.
-        wait_for_candidate(
-            cluster,
-            device.tenant_id,
-            device.id,
-            service_id,
-            &session_id,
-            epoch,
-            scenario_deadline,
-        )
-        .await?;
+        let (hold, preparing) = hold_next_candidate(cluster, scope, &committed, scenario_deadline).await?;
         let pre_admission_scope = PeerAdmissionScope::for_owner(&owner_before.token, service_id);
         if !peer_admission_barrier.arm(pre_admission_scope.clone()) {
             return Err(HarnessError::Process(
@@ -1259,7 +1303,13 @@ async fn run_scenario(
                 "I08 GOAWAY pre-admission barrier observed an unexpected owner scope".into(),
             ));
         }
+        let boundary = owner_snapshot_before(cluster, scenario_deadline).await?;
+        let live = session_for(&boundary, scope, "drain-boundary")?;
+        if !candidate_is_held(&preparing, &live) {
+            return Err(HarnessError::Process(owner_context(&boundary, scope, "drain-boundary")));
+        }
         cluster.relay(OWNER_NODE)?.request_peer_planned_drain()?;
+        drop(hold);
         log_phase(started, "drain-requested");
         wait_for_goaway(cluster, active_connection_id, scope, scenario_deadline).await?;
         log_phase(started, "goaway-observed");

@@ -1497,13 +1497,15 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn refreshable_rsa_snapshot_replaces_as_one_set_and_expires_absolutely() {
+        // Snapshot freshness uses Tokio's monotonic clock. Exercise the exact
+        // deadline even when RSA signing or a busy runner takes longer than it.
+        let lifetime = Duration::from_millis(160);
         let fixture = RsaFixture::generate();
         let config = config(vec![fixture.approved("old-kid")]);
         let (verifier, publisher) =
-            OidcVerifier::new_refreshable(config, Duration::from_millis(160))
-                .expect("refreshable RSA verifier");
+            OidcVerifier::new_refreshable(config, lifetime).expect("refreshable RSA verifier");
         let old_token = fixture.sign("old-kid", &claims());
         verifier
             .validate_token(&old_token)
@@ -1515,7 +1517,7 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
             unknown_key,
         );
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::advance(lifetime / 2).await;
         let ed25519 = EdKey::generate();
         rejects(
             publisher.replace(vec![ed25519.approved("not-rsa")]),
@@ -1528,7 +1530,7 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
         // The failed update did not extend the bootstrap snapshot's original
         // deadline.  A valid refresh below is the only operation that resets
         // freshness.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::advance(lifetime / 2).await;
         rejects(verifier.validate_token(&old_token), unknown_key);
 
         publisher
@@ -1553,7 +1555,12 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
             ]),
             invalid_configuration,
         );
-        tokio::time::sleep(Duration::from_millis(190)).await;
+        let last_tick = Duration::from_millis(1);
+        tokio::time::advance(lifetime - last_tick).await;
+        verifier
+            .validate_token(&new_token)
+            .expect("refreshed key is usable until its deadline");
+        tokio::time::advance(last_tick).await;
         rejects(verifier.validate_token(&new_token), unknown_key);
     }
 

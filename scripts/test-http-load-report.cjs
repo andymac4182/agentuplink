@@ -161,6 +161,16 @@ test('caller, Redis, tunnel and origin delays stay distinct in local HTTP/2 repo
   }
 })
 
+test('exit startup offsets are bounded and only describe local group rotation', () => {
+  const base = {requireRotation:true, exitStartGapSeconds:10}
+  const label = /10 s wait after A is ready before starting B/
+  assert.match(render(report(base)), label)
+  for (const override of [{selector:'a'}, {target:'laptop'}, {target:'aws'}, {requireRotation:false},
+    {exitStartGapSeconds:31}, {exitStartGapSeconds:0}, {exitStartGapSeconds:'10'}, {exitStartGapSeconds:1.5}]) {
+    assert.doesNotMatch(render(report({...base, ...override})), /before starting B/)
+  }
+})
+
 test('queue overrides are bounded and apply only to the disposable stack', () => {
   assert.match(render(report({relayQueueKiB:256})), /Relay queue · 256 KiB per exit/)
   assert.match(render(report({relayQueueKiB:65536})), /Relay queue · 65,536 KiB per exit/)

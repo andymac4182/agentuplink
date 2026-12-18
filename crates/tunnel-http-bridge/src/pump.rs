@@ -69,7 +69,12 @@ async fn send_waiting(exchange: &Exchange, data: Bytes) -> Result<(), PumpError>
 /// transfer this allocation to replay. Splits at smaller credit windows are
 /// still handled by the queue and carry no record semantics.
 async fn send_body_records(exchange: &Exchange, data: Bytes) -> Result<(), PumpError> {
-    for chunk in data.chunks(MAX_BODY_PAYLOAD_LEN) {
+    for (index, chunk) in data.chunks(MAX_BODY_PAYLOAD_LEN).enumerate() {
+        // next_frame charged the first chunk. A single large body frame
+        // can otherwise keep this pump busy for many ready queue writes.
+        if index != 0 {
+            tokio::task::consume_budget().await;
+        }
         let mut record = Vec::new();
         encode_record(RecordKind::Body, chunk, &mut record)
             .map_err(|_| PumpError::Source(HttpErrorCode::BadRecord))?;
@@ -148,6 +153,10 @@ pub(crate) async fn next_frame<B>(
 where
     B: Body<Data = Bytes>,
 {
+    // The source may always be ready (even with empty frames) and DATA
+    // can use try_send throughout. Both pumps and the watchdog share a
+    // task. Charge each poll so a queued RESET or deadline gets a turn.
+    tokio::task::consume_budget().await;
     std::future::poll_fn(|cx| {
         body.as_mut()
             .poll_frame(cx)
@@ -348,6 +357,33 @@ mod tests {
             assert_eq!(owned.as_ptr(), original);
         }
         assert_eq!(stats.queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_single_ready_frame_yields_between_records_to_cancellation() {
+        use crate::stream::channel;
+        use tunnel_http_forward::MAX_RECORD_LEN;
+
+        // Give every record room. The cancellation runs on the same task
+        // as soon as the pump yields, with no help from backpressure.
+        const RECORDS: usize = 256;
+        let (peer, _rx, stats) = channel(RECORDS * MAX_RECORD_LEN);
+        let exchange = Exchange::new(
+            peer,
+            crate::status::Execution::Dispatched,
+            crate::progress::PauseSignal::never(),
+            crate::BridgeConfig::default().progress(),
+        );
+        let source = Bytes::from(vec![0; RECORDS * MAX_BODY_PAYLOAD_LEN]);
+        let (result, ()) = tokio::join!(
+            biased;
+            send_body_records(&exchange, source),
+            async {
+                assert!(exchange.abort(HttpErrorCode::Cancelled).is_some());
+            },
+        );
+        assert_eq!(result, Err(PumpError::Stopped));
+        assert!((MAX_RECORD_LEN..RECORDS * MAX_RECORD_LEN).contains(&stats.queued()));
     }
 
     fn head(declared: Option<u64>) -> (DeliveryEvent, ChannelBody) {

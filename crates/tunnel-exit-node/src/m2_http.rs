@@ -473,6 +473,27 @@ impl M2Stream {
         self.http.is_some()
     }
 
+    fn http_reset_pending(&self) -> bool {
+        self.output.reset()
+            || self.output.reset_queued()
+            || self
+                .http
+                .as_ref()
+                .is_some_and(|http| http.held_reset.is_some())
+    }
+
+    /// First challenge only. Refreshing also lacks a current grant, but
+    /// the handler may already have run. A 9P stream shares these buffers.
+    pub(super) fn awaiting_initial_http_grant(&self) -> bool {
+        self.operation == HTTP_FORWARD_OPERATION
+            && self.auth.awaiting_first_grant()
+            && !self.http_reset_pending()
+            && self
+                .http
+                .as_ref()
+                .is_some_and(|http| !http.cancel_received && http.request.reset_reason().is_none())
+    }
+
     /// An HTTP exchange whose response FIN is sequenced and whose request
     /// FIN was received in order has nothing left to authorize: no request
     /// byte can follow, and the handler's response is complete.  Expiring
@@ -1260,13 +1281,19 @@ impl M2Actor {
     }
 
     async fn http_emit_reset(&mut self, stream_id: u64, reason: u16) -> Result<(), ClientError> {
-        self.emit_or_defer(PendingOutput {
+        let reset = PendingOutput {
             stream_id,
             kind: FrameKind::Reset,
             payload: Vec::new(),
             reset_reason: Some(reason),
-        })
-        .await
+        };
+        if reason == tunnel_protocol::reset_reason::AUTHORIZATION_STALE {
+            // Preserve the lapse's reserved terminal slot even when its
+            // RESULT_STATUS had to wait for the control writer.
+            self.emit_terminal(reset).await
+        } else {
+            self.emit_or_defer(reset).await
+        }
     }
 
     async fn http_emit_fin(&mut self, stream_id: u64) -> Result<(), ClientError> {
@@ -1372,18 +1399,47 @@ impl M2Actor {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return Ok(());
         };
-        let operation_id = stream.operation_id.clone();
         let after_fin = stream.input.fin();
-        let mut reset_held = false;
         if let Some(http) = stream.http.as_mut() {
             http.abort(reason, after_fin);
-            reset_held = http.held_reset.is_some();
         }
-        if stream.output.reset() || stream.output.reset_queued() || reset_held {
+        if stream.http_reset_pending() {
             return Ok(());
         }
         // The exchange ends with this RESET: nothing is left to authorize.
         self.end_authorization_at_own_reset(stream_id);
+        self.http_queue_reset(stream_id, reason, outcome, code, execution)
+            .await
+    }
+
+    /// The actor already stopped dispatch and counted this lapse. Keep
+    /// the authorization reason on data and send dispatch proof separately.
+    pub(super) async fn http_initial_lapse(&mut self, stream_id: u64) -> Result<(), ClientError> {
+        let detail = tunnel_http_bridge::ResetDetail {
+            code: tunnel_http_bridge::HttpErrorCode::StreamInterrupted,
+            execution: tunnel_http_bridge::Execution::NotDispatched,
+        };
+        self.http_queue_reset(
+            stream_id,
+            tunnel_protocol::reset_reason::AUTHORIZATION_STALE,
+            tunnel_http_bridge::result_outcome(detail),
+            detail.code.as_str(),
+            detail.execution.as_str(),
+        )
+        .await
+    }
+
+    async fn http_queue_reset(
+        &mut self,
+        stream_id: u64,
+        reason: u16,
+        outcome: &'static str,
+        code: &'static str,
+        execution: &'static str,
+    ) -> Result<(), ClientError> {
+        let Some(stream) = self.streams.get(&stream_id) else {
+            return Ok(());
+        };
         // RESULT_STATUS first, on the control socket, so the owner can
         // correlate the detail with the RESET that follows on data.
         let status = ControlMessage::ResultStatus(ResultStatus::new(
@@ -1391,7 +1447,7 @@ impl M2Actor {
             self.session.session_id.clone(),
             self.session.epoch,
             stream_id,
-            operation_id,
+            stream.operation_id.clone(),
             outcome,
             Some(ResultDetail {
                 code: code.to_owned(),
@@ -2517,6 +2573,190 @@ mod tests {
             }
         }
         frames
+    }
+
+    fn assert_initial_lapse_status(actor: &M2Actor, statuses: &[ControlMessage]) {
+        let [ControlMessage::ResultStatus(status)] = statuses else {
+            panic!("expected exactly one correlated RESULT_STATUS")
+        };
+        assert_eq!(status.session_id, actor.session.session_id);
+        assert_eq!(status.epoch, actor.session.epoch);
+        assert_eq!(status.stream_id, 1);
+        assert_eq!(status.operation_id, "operation");
+        assert_eq!(status.outcome, "failed");
+        let detail = status.detail.as_ref().expect("dispatch proof");
+        assert_eq!(detail.code, "HTTP_STREAM_INTERRUPTED");
+        assert_eq!(detail.execution, "not_dispatched");
+    }
+
+    #[tokio::test]
+    async fn m6_c426_first_http_lapse_reports_only_undelivered_input() {
+        for held in [false, true] {
+            let (mut actor, mut receiver, mut control) = spilled_actor(0);
+            actor.streams.get_mut(&1).unwrap().auth.state = crate::AuthLifecycle::unconfirmed();
+            if held {
+                let key = actor.active.key.clone();
+                actor
+                    .handle_frame(key.clone(), Frame::data(1, 1, 1, 1, 0, vec![1; 83]))
+                    .await
+                    .expect("DATA held");
+                actor
+                    .handle_frame(key, Frame::fin(1, 1, 1, 2, 0))
+                    .await
+                    .expect("FIN held");
+                assert_eq!(actor.streams[&1].pending.len(), 2);
+                assert_eq!(actor.streams[&1].pending_bytes, 83);
+            }
+            actor.expire_stream(1).await.expect("lapse");
+            let stream = &actor.streams[&1];
+            assert!(stream.auth.invalidated());
+            assert!(stream.pending.is_empty());
+            assert_eq!(stream.pending_bytes, 0);
+            assert!(!stream.input.fin());
+            assert_eq!(actor.auth_expired_streams, 1);
+            let statuses = drain_spill(&mut actor, &mut control);
+            assert_initial_lapse_status(&actor, &statuses);
+            assert_eq!(
+                reset_frames(&mut receiver),
+                vec![(1, reset_reason::AUTHORIZATION_STALE.to_be_bytes().to_vec())]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn m6_c426_lapse_claim_excludes_confirmed_refresh_filesystem_and_revocation() {
+        let stale = reset_reason::AUTHORIZATION_STALE;
+        for (operation, events, reason) in [
+            (HTTP_FORWARD_OPERATION, &[AuthEvent::Confirm][..], stale),
+            (
+                HTTP_FORWARD_OPERATION,
+                &[AuthEvent::Confirm, AuthEvent::Refresh],
+                stale,
+            ),
+            (HTTP_FORWARD_OPERATION, &[AuthEvent::Invalidate], stale),
+            (FS_STREAM_OPERATION, &[], stale),
+            (HTTP_FORWARD_OPERATION, &[], M2_RESET_AUTH_EXPIRED),
+        ] {
+            let (mut actor, mut receiver, mut control) = spilled_actor(0);
+            let stream = actor.streams.get_mut(&1).unwrap();
+            stream.operation = operation.to_owned();
+            stream.auth.state = crate::AuthLifecycle::unconfirmed();
+            for &event in events {
+                stream.auth.transition(event).expect("fixture transition");
+            }
+            actor
+                .invalidate_stream(1, reason)
+                .await
+                .expect("invalidate");
+            assert!(drain_spill(&mut actor, &mut control).is_empty());
+            assert_eq!(
+                reset_frames(&mut receiver),
+                vec![(1, reason.to_be_bytes().to_vec())]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn m6_c426_a_late_confirmation_cannot_overtake_a_held_lapse_status() {
+        let (mut actor, mut receiver, mut control) = spilled_actor(0);
+        let limit = actor.pending_critical_control_frame_limit();
+        let deadline = actor.critical_control_deadline().expect("deadline");
+        for _ in 0..limit {
+            actor
+                .defer_critical_control(Message::Text("x".into()), deadline)
+                .expect("spill");
+        }
+        actor.streams.get_mut(&1).unwrap().auth.state = crate::AuthLifecycle::unconfirmed();
+        actor.expire_stream(1).await.expect("lapse");
+        assert!(
+            actor.streams[&1]
+                .http
+                .as_ref()
+                .unwrap()
+                .held_status
+                .is_some()
+        );
+        actor
+            .handle_authorization_confirmed(AuthorizationConfirmed::new(
+                "confirmation",
+                "challenge-message",
+                actor.session.session_id.clone(),
+                actor.session.epoch,
+                1,
+                "challenge",
+                "nonce",
+                "permission",
+                1,
+                500,
+            ))
+            .await
+            .expect("late confirmation");
+        actor.retry_all_http_parked().await.expect("still full");
+        assert!(reset_frames(&mut receiver).is_empty());
+        assert!(drain_spill(&mut actor, &mut control).is_empty());
+        actor.retry_all_http_parked().await.expect("resume");
+        actor.retry_all_http_parked().await.expect("idempotent");
+        let statuses = drain_spill(&mut actor, &mut control);
+        assert_initial_lapse_status(&actor, &statuses);
+        assert_eq!(actor.auth_expired_streams, 1);
+        assert_eq!(
+            reset_frames(&mut receiver),
+            vec![(1, reset_reason::AUTHORIZATION_STALE.to_be_bytes().to_vec())]
+        );
+    }
+
+    #[tokio::test]
+    async fn m6_c426_a_lapse_cannot_replace_a_competing_terminal() {
+        let (mut actor, mut receiver, mut control) = spilled_actor(0);
+        actor.streams.get_mut(&1).unwrap().auth.state = crate::AuthLifecycle::unconfirmed();
+        actor.admission.apply(AdmissionEvent::Freeze);
+        handler_reset(&mut actor)
+            .await
+            .expect("handler failed first");
+        actor.expire_stream(1).await.expect("lapse after failure");
+        let statuses = drain_spill(&mut actor, &mut control);
+        assert!(
+            matches!(statuses.as_slice(), [ControlMessage::ResultStatus(status)]
+            if status.detail.as_ref().is_some_and(|detail| detail.execution == "unknown"))
+        );
+        assert!(reset_frames(&mut receiver).is_empty());
+        actor.admission.apply(AdmissionEvent::Resume);
+        actor.flush_pending_outputs().await.expect("thaw");
+        assert_eq!(
+            reset_frames(&mut receiver),
+            vec![(1, reset_reason::ADAPTER_FAILURE.to_be_bytes().to_vec())]
+        );
+
+        // Even a cancellation whose bridge RESET is still outstanding
+        // disqualifies an initial lapse from claiming a dispatch outcome.
+        let (mut actor, mut receiver, mut control) = spilled_actor(0);
+        actor.streams.get_mut(&1).unwrap().auth.state = crate::AuthLifecycle::unconfirmed();
+        actor.http_cancel(1);
+        actor
+            .expire_stream(1)
+            .await
+            .expect("lapse during cancellation");
+        assert!(drain_spill(&mut actor, &mut control).is_empty());
+        assert_eq!(
+            reset_frames(&mut receiver),
+            vec![(1, reset_reason::AUTHORIZATION_STALE.to_be_bytes().to_vec())]
+        );
+    }
+
+    #[tokio::test]
+    async fn m6_c426_lapse_preserves_reserved_terminal_under_data_pressure() {
+        let mut full = saturated();
+        full.actor.streams.get_mut(&1).unwrap().auth.state = crate::AuthLifecycle::unconfirmed();
+        full.actor.expire_stream(1).await.expect("lapse");
+        let statuses = drain_spill(&mut full.actor, &mut full._control);
+        assert_initial_lapse_status(&full.actor, &statuses);
+        assert!(full.actor.streams[&1].output.reset_queued());
+        assert!(full.stream_frames().is_empty());
+        full.drain().await;
+        assert_eq!(
+            reset_frames(&mut full.receiver),
+            vec![(1, reset_reason::AUTHORIZATION_STALE.to_be_bytes().to_vec())]
+        );
     }
 
     /// Task row M6-C303: a handler RESET whose RESULT_STATUS finds the

@@ -317,6 +317,101 @@ impl Drop for CountingBody {
     }
 }
 
+/// Every record fits in the queue. Neither credit nor the source forces
+/// the device's response pump to yield to the request pump or watchdog.
+struct ReadyResponse {
+    reset_on_first_poll: Option<tunnel_http_bridge::FrameSender>,
+    polled: Arc<AtomicU64>,
+    chunk: &'static [u8],
+}
+
+impl Body for ReadyResponse {
+    type Data = Bytes;
+    type Error = TestError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<BodyFrame<Bytes>, TestError>>> {
+        let n = self.polled.fetch_add(1, Ordering::SeqCst);
+        if n == 0
+            && let Some(owner) = &self.reset_on_first_poll
+        {
+            assert!(owner.reset(tunnel_http_bridge::ResetDetail {
+                code: HttpErrorCode::Cancelled,
+                execution: Execution::Dispatched,
+            }));
+        }
+        Poll::Ready((n < 2_048).then(|| Ok(BodyFrame::data(Bytes::from_static(self.chunk)))))
+    }
+}
+
+#[tokio::test]
+async fn always_ready_response_yields_to_a_reset_after_request_fin() {
+    // HEAD drains empty frames before sending headers. Ordinary GETs
+    // pump them after headers, with or without DATA in the response.
+    for (method, chunk) in [("GET", b"x".as_slice()), ("GET", b""), ("HEAD", b"")] {
+        let link = link(64 * 1024);
+        let owner = link.to_device.clone();
+        let polled = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&polled);
+        let running = exchange(
+            request(method, "/events", &[], empty_body()),
+            link,
+            BridgeConfig::default(),
+            move |request: Request<ChannelBody>| async move {
+                assert!(collect(request.into_body()).await.unwrap().is_empty());
+                Ok::<_, TestError>(Response::new(ReadyResponse {
+                    reset_on_first_poll: Some(owner),
+                    polled: count,
+                    chunk,
+                }))
+            },
+        )
+        .await;
+        let device = within(running.device).await.unwrap();
+        assert_eq!(device.request, Outcome::Complete);
+        assert_eq!(device.response, Outcome::Aborted);
+        assert_eq!(device.execution, Execution::Dispatched);
+        assert_eq!(device.error, Some(HttpErrorCode::Cancelled));
+        assert!(polled.load(Ordering::SeqCst) < 2_048);
+        drop(running.response);
+        within(running.handle.report()).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn always_ready_empty_response_yields_to_the_device_deadline() {
+    let deadline = Duration::from_secs(1);
+    let polled = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&polled);
+    let running = exchange_with(
+        request("GET", "/events", &[], empty_body()),
+        link(STREAM_CREDIT),
+        BridgeConfig::default(),
+        BridgeConfig::default().with_deadline(deadline).unwrap(),
+        profile(),
+        move |request: Request<ChannelBody>| async move {
+            assert!(collect(request.into_body()).await.unwrap().is_empty());
+            Ok::<_, TestError>(Response::new(ReadyResponse {
+                reset_on_first_poll: None,
+                polled: count,
+                chunk: b"",
+            }))
+        },
+    )
+    .await;
+    assert_eq!(running.response.status(), StatusCode::OK);
+    tokio::time::advance(deadline).await;
+    let device = within(running.device).await.unwrap();
+    assert_eq!(device.request, Outcome::Complete);
+    assert_eq!(device.response, Outcome::Aborted);
+    assert_eq!(device.error, Some(HttpErrorCode::DeadlineExceeded));
+    assert!((1..2_048).contains(&polled.load(Ordering::SeqCst)));
+    let owner = within(running.handle.report()).await;
+    assert_eq!(owner.error, Some(HttpErrorCode::DeadlineExceeded));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_consumer_bounds_bytes_produced_by_the_handler_and_queued() {
     const CREDIT: usize = 64 * 1024;

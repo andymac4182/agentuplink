@@ -12,7 +12,10 @@ use super::{
     publish_verified_pins, redacted_status, wait_for_fanout_drained,
 };
 use crate::acceptance::helpers::write_device_profile;
-use crate::{ConnectionId, Direction, HarnessError, ProxyConfig, ProxyHandle, Result, TcpProxy};
+use crate::{
+    ConnectionId, Direction, FanoutRouteFault, HarnessError, ProxyConfig, ProxyHandle, Result,
+    TcpProxy,
+};
 use chrono::Utc;
 use std::time::{Duration, Instant};
 use tokio::time::{sleep, timeout};
@@ -25,6 +28,9 @@ use uuid::Uuid;
 const PHASE_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const RECOVERY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+// This isolated fanout has one connector. Control and the initial data
+// connection precede the first scheduled replacement.
+const CANDIDATE_ROUTE: u64 = 2;
 
 /// Payload-free evidence from the phase-observed peer-key/rotation gate.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -116,10 +122,11 @@ pub fn validate_key_rotation_evidence(evidence: &KeyRotationEvidence) -> Result<
     Ok(())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Eq, PartialEq)]
 struct RotationBarrier {
     phase: String,
     candidate_generation: u64,
+    candidate_connection_id: String,
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +146,7 @@ pub(super) async fn run(
     let device_proxy =
         TcpProxy::bind(cluster.device_fanout.local_addr(), ProxyConfig::default()).await?;
     let scenario = run_with_proxy(cluster, harness, &device_proxy).await;
+    let _ = cluster.device_fanout.release_route(CANDIDATE_ROUTE);
     let proxy_cleanup = timeout(super::CLEANUP_TIMEOUT, device_proxy.shutdown()).await;
     let proxy_cleanup = match proxy_cleanup {
         Ok(result) => result,
@@ -208,6 +216,12 @@ async fn run_with_proxy(
         HarnessError::InvalidInput(format!("key-rotation client config: {error}"))
     })?;
 
+    // An idle carrier can finish a rotation even while its data direction
+    // is paused. Park the replacement at TCP accept before starting the
+    // connector. Both actors must report that pending dial at withdrawal.
+    cluster
+        .device_fanout
+        .set_route_fault(CANDIDATE_ROUTE, FanoutRouteFault::HoldAcceptedUntilReleased)?;
     let mut client = connect_client(profile.config.clone()).await?;
     let session = timeout(super::STARTUP_TIMEOUT, client.wait_ready())
         .await
@@ -285,14 +299,15 @@ async fn run_with_proxy(
         return Err(error);
     }
     let data_direction_barrier_applied = true;
-    let barrier = match wait_for_rotation_barrier(cluster, &client, &owner_before).await {
-        Ok(barrier) => barrier,
-        Err(error) => {
-            resume_data_direction(device_proxy, active_data_connection).await;
-            let _ = client.stop().await;
-            return Err(error);
-        }
-    };
+    let barrier =
+        match wait_for_rotation_barrier(cluster, &client, &owner_before, &active_status).await {
+            Ok(barrier) => barrier,
+            Err(error) => {
+                resume_data_direction(device_proxy, active_data_connection).await;
+                let _ = client.stop().await;
+                return Err(error);
+            }
+        };
     let dispatch_before = match total_application_dispatches(cluster).await {
         Ok(dispatches) => dispatches,
         Err(error) => {
@@ -329,7 +344,9 @@ async fn run_with_proxy(
             "key-rotation gate did not observe the fail-closed pin revision".into(),
         ));
     }
-    if let Err(error) = confirm_rotation_barrier(cluster, &client, &owner_before, &barrier).await {
+    if let Err(error) =
+        confirm_rotation_barrier(cluster, &client, &owner_before, &active_status, &barrier).await
+    {
         let _ = publish_verified_pins(&relay.membership, &relay.pins);
         resume_data_direction(device_proxy, active_data_connection).await;
         let _ = stream.close().await;
@@ -569,32 +586,13 @@ async fn wait_for_rotation_barrier(
     cluster: &ProductionCluster,
     client: &ConnectionHandle,
     owner: &OwnerClaim,
+    active: &ConnectionStatus,
 ) -> Result<RotationBarrier> {
     let deadline = Instant::now() + PHASE_WAIT_TIMEOUT;
     loop {
         let status = client.status_snapshot();
-        let phase = matches!(
-            status.phase.as_str(),
-            "preparing" | "quiescing" | "draining"
-        );
-        if phase
-            && status.session_id.as_deref() == Some(owner.token.session_id.as_str())
-            && status.epoch == Some(owner.token.epoch)
-            && status.active_local_addr.is_some()
-            && let Some(candidate_generation) = status.candidate_generation
-        {
-            let snapshot = cluster.relay(&owner.token.node_id)?.snapshot().await?;
-            if let Some(session) = snapshot
-                .sessions
-                .iter()
-                .find(|session| session.session_id == owner.token.session_id)
-                && session.candidate_generation == Some(candidate_generation)
-            {
-                return Ok(RotationBarrier {
-                    phase: status.phase,
-                    candidate_generation,
-                });
-            }
+        if let Some(barrier) = held_rotation(cluster, &status, owner, active).await? {
+            return Ok(barrier);
         }
         if Instant::now() >= deadline {
             return Err(HarnessError::Timeout(format!(
@@ -606,44 +604,73 @@ async fn wait_for_rotation_barrier(
     }
 }
 
-async fn confirm_rotation_barrier(
+async fn held_rotation(
     cluster: &ProductionCluster,
-    client: &ConnectionHandle,
+    status: &ConnectionStatus,
     owner: &OwnerClaim,
-    barrier: &RotationBarrier,
-) -> Result<()> {
-    let status = client.status_snapshot();
-    if !matches!(
-        status.phase.as_str(),
-        "preparing" | "quiescing" | "draining"
-    ) || status.session_id.as_deref() != Some(owner.token.session_id.as_str())
+    active: &ConnectionStatus,
+) -> Result<Option<RotationBarrier>> {
+    if status.phase != "preparing"
+        || status.session_id.as_deref() != Some(owner.token.session_id.as_str())
         || status.epoch != Some(owner.token.epoch)
-        || status.candidate_generation != Some(barrier.candidate_generation)
         || status.active_local_addr.is_none()
+        || status.active_local_addr != active.active_local_addr
+        || status.active_generation != active.active_generation
+        || status.active_connection_id != active.active_connection_id
+        || !cluster
+            .device_fanout
+            .route_flow(CANDIDATE_ROUTE)
+            .is_some_and(|flow| flow.awaiting_release)
     {
-        return Err(HarnessError::Process(format!(
-            "key-rotation pin withdrawal raced past its phase barrier: status={}",
-            redacted_status(&status)
-        )));
+        return Ok(None);
     }
     let snapshot = cluster.relay(&owner.token.node_id)?.snapshot().await?;
-    let Some(session) = snapshot
-        .sessions
-        .iter()
-        .find(|session| session.session_id == owner.token.session_id)
-    else {
+    let Some(session) = snapshot.sessions.iter().find(|session| {
+        session.session_id == owner.token.session_id && session.epoch == owner.token.epoch
+    }) else {
         return Err(HarnessError::Process(
             "key-rotation owner session disappeared at pin withdrawal".into(),
         ));
     };
-    if !matches!(
-        session.phase.as_str(),
-        "preparing" | "quiescing" | "draining"
-    ) || session.candidate_generation != Some(barrier.candidate_generation)
+    let (Some(generation), Some(id)) =
+        (status.candidate_generation, &status.candidate_connection_id)
+    else {
+        return Ok(None);
+    };
+    if session.phase != "preparing"
+        || Some(session.active_generation) != active.active_generation
+        || Some(&session.active_connection_id) != active.active_connection_id.as_ref()
+        || session.active_generation.checked_add(1) != Some(generation)
+        || session.candidate_generation != Some(generation)
+        || id.is_empty()
+        || session.candidate_connection_id.as_ref() != Some(id)
+    {
+        return Ok(None);
+    }
+    Ok(Some(RotationBarrier {
+        phase: status.phase.clone(),
+        candidate_generation: generation,
+        candidate_connection_id: id.clone(),
+    }))
+}
+
+async fn confirm_rotation_barrier(
+    cluster: &ProductionCluster,
+    client: &ConnectionHandle,
+    owner: &OwnerClaim,
+    active: &ConnectionStatus,
+    barrier: &RotationBarrier,
+) -> Result<()> {
+    let status = client.status_snapshot();
+    if held_rotation(cluster, &status, owner, active)
+        .await?
+        .as_ref()
+        != Some(barrier)
+        || !cluster.device_fanout.release_route(CANDIDATE_ROUTE)?
     {
         return Err(HarnessError::Process(format!(
-            "key-rotation relay phase did not hold at pin withdrawal: phase={}, candidate={:?}",
-            session.phase, session.candidate_generation
+            "key-rotation pin withdrawal raced past its phase barrier: status={}",
+            redacted_status(&status)
         )));
     }
     Ok(())

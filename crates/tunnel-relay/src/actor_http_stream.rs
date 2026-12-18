@@ -132,6 +132,15 @@ pub(crate) struct HttpFreezeCapture {
     pub(crate) frozen_last_emitted: u64,
 }
 
+/// Only HTTP can prove that a stale initial grant stopped dispatch.
+/// The filesystem adapter shares the carrier but has no such status.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StatusGrace {
+    Ineligible,
+    Eligible,
+    Until(tokio::time::Instant),
+}
+
 /// Per-stream HTTP state on the owner.
 pub(crate) struct HttpStreamState {
     chunks: VecDeque<Vec<u8>>,
@@ -156,6 +165,7 @@ pub(crate) struct HttpStreamState {
     /// ingress may accurately report.  See [`StreamTeardownCause`].
     terminal_tx: watch::Sender<Option<StreamTeardownCause>>,
     status_tx: watch::Sender<Option<ResultDetail>>,
+    status_grace: StatusGrace,
     freeze_tx: PauseController,
     recorded: OnceLatch,
     /// Framing of the owner→device bytes actually sequenced.
@@ -543,6 +553,8 @@ pub(crate) struct HttpResetOutcome {
 /// Actor-wide HTTP bookkeeping done between commands.
 #[derive(Debug, Default)]
 pub(crate) struct HttpMaintenance {
+    /// Earliest outstanding data-before-control deadline per session.
+    pub(super) status_wakes: deadline_wake::DeadlineWakes,
     /// Sessions whose required HTTP `CANCEL` could not be queued, collected
     /// where the send was refused and fenced after the command.
     pub(crate) cancel_undeliverable: Vec<SessionKey>,
@@ -691,7 +703,11 @@ pub(super) fn enqueue_http_chunk(
 }
 
 impl HttpStreamState {
-    pub(crate) fn new(frozen: bool, receive_window: usize) -> (Self, HttpStreamWatchers) {
+    pub(crate) fn new(
+        frozen: bool,
+        receive_window: usize,
+        operation: &str,
+    ) -> (Self, HttpStreamWatchers) {
         let (reset_tx, reset_rx) = watch::channel(None);
         let (terminal_tx, terminal_rx) = watch::channel(None);
         let (status_tx, status_rx) = watch::channel(None);
@@ -713,6 +729,11 @@ impl HttpStreamState {
                 reset_tx,
                 terminal_tx,
                 status_tx,
+                status_grace: if operation == HTTP_FORWARD_STREAM_OPERATION {
+                    StatusGrace::Eligible
+                } else {
+                    StatusGrace::Ineligible
+                },
                 freeze_tx,
                 recorded: OnceLatch::default(),
                 request_tracker: RecordTracker::new(),
@@ -889,6 +910,38 @@ impl HttpStreamState {
         });
     }
 
+    /// Called only for an ordered peer RESET, before publishing it to the
+    /// reader. A FIN on the request side is normal. A local reset, response
+    /// bytes or a response FIN exclude a first-grant failure. Never extend a
+    /// deadline for a duplicate reset or create one for a synthetic reset.
+    pub(super) fn begin_status_grace(&mut self, reason: u16) -> bool {
+        if reason != reset_reason::AUTHORIZATION_STALE
+            || self.status_grace != StatusGrace::Eligible
+            || !self.cancel_needed()
+            || self.send.reset_requested().is_some()
+            || self.delivered_bytes != 0
+            || self.buffered != 0
+            || self.status_tx.is_closed()
+            || self.status_tx.borrow().is_some()
+        {
+            return false;
+        }
+        self.status_grace = StatusGrace::Until(
+            tokio::time::Instant::now() + crate::http::forward::RESULT_STATUS_GRACE,
+        );
+        true
+    }
+
+    pub(super) fn pending_status_deadline(&self) -> Option<tokio::time::Instant> {
+        if let StatusGrace::Until(at) = self.status_grace
+            && !self.status_tx.is_closed()
+            && self.status_tx.borrow().is_none()
+        {
+            return Some(at);
+        }
+        None
+    }
+
     /// Accept the connector RESET: undelivered bytes are discarded (their
     /// charge is returned by the caller) and the reader learns of it.
     pub(crate) fn accept_reset(&mut self, reason: u16) -> usize {
@@ -907,14 +960,21 @@ impl HttpStreamState {
         discarded
     }
 
-    pub(crate) fn accept_status(&self, detail: ResultDetail) {
+    /// A rotation or ACK debt can retain the stream beyond the reader's
+    /// grace. Do not publish late evidence even when that happens.
+    fn accept_status(&self, detail: ResultDetail) -> bool {
+        if let StatusGrace::Until(at) = self.status_grace
+            && tokio::time::Instant::now() >= at
+        {
+            return false;
+        }
         self.status_tx.send_if_modified(|current| {
             if current.is_some() {
                 return false;
             }
             *current = Some(detail);
             true
-        });
+        })
     }
 
     /// Decide one read.  A delivered chunk moves its bytes from the buffer
@@ -1148,6 +1208,8 @@ impl RelayActor {
         };
         let update = Frame::window_update(epoch, generation, stream_id, limit);
         if queue_sequence_update(data_tx, queue_budget, &mut stream.sequence, update, true) {
+            // A later read can publish the entire limit before the tick.
+            stream.credit_reissue_pending = false;
             if let Some(http) = stream.http.as_mut() {
                 http.settle_credit();
             }
@@ -1158,7 +1220,7 @@ impl RelayActor {
 
     /// Pay every receive-credit debt this session's streams hold: credit a
     /// consumer read released but could not advertise (M4-29), and a whole
-    /// stream's credit marked for reissue after a retained recovery (M4-52).
+    /// stream's credit marked for reissue on rotation or recovery (M4-52).
     ///
     /// A consumer read is the only event that advertises released credit, so
     /// a read taken while the session had **no active data carrier** — the
@@ -1205,7 +1267,6 @@ impl RelayActor {
             ) {
                 break;
             }
-            stream.credit_reissue_pending = false;
         }
     }
 
@@ -1471,8 +1532,36 @@ impl RelayActor {
         if stream.operation_id != status.operation_id {
             return;
         }
-        if let (Some(http), Some(detail)) = (stream.http.as_ref(), status.detail.clone()) {
-            http.accept_status(detail);
+        if let (Some(http), Some(detail)) = (stream.http.as_ref(), status.detail.clone())
+            && http.accept_status(detail)
+            && matches!(http.status_grace, StatusGrace::Until(_))
+        {
+            self.refresh_http_status_wake(key, tokio::time::Instant::now());
+            let _ = self.flush_owner_stream_forgets(key);
+        }
+    }
+
+    /// Only stale resets and their resolutions visit the bounded stream
+    /// table. Skip expired entries even if rotation still holds the roster.
+    pub(super) fn refresh_http_status_wake(&mut self, key: &SessionKey, now: tokio::time::Instant) {
+        let next = self.session_for(key).and_then(|session| {
+            session
+                .streams
+                .values()
+                .filter_map(|stream| stream.http.as_ref()?.pending_status_deadline())
+                .filter(|at| *at > now)
+                .min()
+        });
+        match next {
+            Some(at) => self.http_maintenance.status_wakes.arm(at, key),
+            None => self.http_maintenance.status_wakes.remove(key),
+        }
+    }
+
+    pub(super) fn service_http_status_wakes(&mut self, now: tokio::time::Instant) {
+        for key in self.http_maintenance.status_wakes.take_due(now) {
+            self.refresh_http_status_wake(&key, now);
+            let _ = self.flush_owner_stream_forgets(&key);
         }
     }
 
@@ -1766,7 +1855,7 @@ mod tests {
     const WINDOW: usize = 131_072;
 
     fn state() -> (HttpStreamState, HttpStreamWatchers) {
-        HttpStreamState::new(false, WINDOW)
+        HttpStreamState::new(false, WINDOW, HTTP_FORWARD_STREAM_OPERATION)
     }
 
     #[test]
@@ -1826,7 +1915,9 @@ mod tests {
             let budget = QueueBudget::new(ceiling * 1024);
             let mut policy = HttpWindows::negotiate(&budget, &capable);
             for _ in 0..3 {
-                policy.reserve(&HttpStreamState::new(false, expected * 1024).0);
+                policy.reserve(
+                    &HttpStreamState::new(false, expected * 1024, HTTP_FORWARD_STREAM_OPERATION).0,
+                );
             }
             let (window, response) = policy.for_open();
             assert_eq!(window, response);
@@ -1896,7 +1987,9 @@ mod tests {
                         }
                         assert!(receive >= 16 * 1024);
                     }
-                    policy.reserve(&HttpStreamState::new(false, receive).0);
+                    policy.reserve(
+                        &HttpStreamState::new(false, receive, HTTP_FORWARD_STREAM_OPERATION).0,
+                    );
                     previous = receive;
                     sum += receive;
                 }
@@ -1908,7 +2001,8 @@ mod tests {
 
     #[test]
     fn reads_cannot_grow_a_smaller_response_window() {
-        let (mut http, _watchers) = HttpStreamState::new(false, 8_192);
+        let (mut http, _watchers) =
+            HttpStreamState::new(false, 8_192, HTTP_FORWARD_STREAM_OPERATION);
         for _ in 0..3 {
             assert!(http.accept_data(vec![1; 8_192]));
             assert!(!http.accept_data(vec![2]));
@@ -2040,6 +2134,60 @@ mod tests {
         assert!(!http.cancel_needed(), "the device already reset");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn m6_c427_only_a_possible_initial_http_reset_waits_for_status() {
+        let stale = reset_reason::AUTHORIZATION_STALE;
+        let detail = ResultDetail {
+            code: "HTTP_STREAM_INTERRUPTED".to_owned(),
+            execution: "not_dispatched".to_owned(),
+        };
+        let (mut fs, _fs_watchers) = HttpStreamState::new(false, WINDOW, FS_STREAM_OPERATION);
+        assert!(!fs.begin_status_grace(stale));
+        let (mut abandoned, _) = state();
+        assert!(!abandoned.begin_status_grace(stale));
+        for (case, expected) in [
+            ("open", true),
+            ("request-fin", true),
+            ("response", false),
+            ("consumed", false),
+            ("response-fin", false),
+            ("reset", false),
+            ("cancel", false),
+            ("synthetic", false),
+            ("status", false),
+            ("other-reason", false),
+        ] {
+            let (mut http, watchers) = state();
+            let mut reason = stale;
+            match case {
+                "open" => {}
+                "request-fin" => assert!(http.mark_local_fin()),
+                "response" => assert!(http.accept_data(vec![1])),
+                "consumed" => {
+                    assert!(http.accept_data(vec![1]));
+                    assert_eq!(http.next_read(false), ReadStep::Chunk(vec![1]));
+                }
+                "response-fin" => http.accept_fin(),
+                "reset" => assert!(http.mark_local_reset(reset_reason::CANCELLED)),
+                "cancel" => http.note_cancel(),
+                "synthetic" => assert_eq!(http.accept_reset(stale), 0),
+                "status" => assert!(http.accept_status(detail.clone())),
+                "other-reason" => reason = reset_reason::ADAPTER_FAILURE,
+                _ => unreachable!(),
+            }
+            let now = tokio::time::Instant::now();
+            assert_eq!(http.begin_status_grace(reason), expected, "{case}");
+            http.accept_reset(reason);
+            let deadline = expected.then_some(now + std::time::Duration::from_millis(500));
+            assert_eq!(http.pending_status_deadline(), deadline, "{case}");
+            tokio::time::advance(std::time::Duration::from_millis(1)).await;
+            assert!(!http.begin_status_grace(stale), "{case}");
+            assert_eq!(http.pending_status_deadline(), deadline, "{case}");
+            drop(watchers);
+            assert_eq!(http.pending_status_deadline(), None, "{case}");
+        }
+    }
+
     #[test]
     fn a_parked_reader_learns_of_reset_and_release_exactly_once() {
         let (mut http, _) = state();
@@ -2090,7 +2238,7 @@ mod tests {
 
     #[test]
     fn freeze_publication_and_capture_record_the_exact_position() {
-        let (mut http, watchers) = HttpStreamState::new(false, WINDOW);
+        let (mut http, watchers) = state();
         let mut request = Vec::new();
         let head = tunnel_http_forward::RecordHeader::new(RecordKind::RequestHead, 2)
             .expect("head")

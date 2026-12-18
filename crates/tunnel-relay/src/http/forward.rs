@@ -80,7 +80,7 @@ pub const PEER_HOP_WINDOW_BYTES: usize = 196_608;
 pub const PEER_HOP_WINDOW_RECORDS: usize = 64;
 /// How long a reader waits for the device's `RESULT_STATUS` after its RESET
 /// arrived first on the other socket.
-const RESULT_STATUS_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const RESULT_STATUS_GRACE: Duration = Duration::from_millis(500);
 /// How long the other direction may keep draining after one direction of a
 /// relayed exchange reset or lost its carrier.
 const RELAY_TERMINAL_GRACE: Duration = Duration::from_secs(2);
@@ -3394,6 +3394,51 @@ pub(crate) async fn handle_peer_http_stream(
 mod tests {
     use super::*;
     use tunnel_cluster::peer_frame::StreamBudget;
+
+    /// A 4006 alone cannot tell us if an earlier grant let the handler
+    /// run. Only the exit's correlated status can supply that evidence.
+    #[tokio::test(start_paused = true)]
+    async fn m6_c426_stale_reset_requires_timely_dispatch_evidence() {
+        let stale = reset_reason::AUTHORIZATION_STALE;
+        let proof = ResultDetail {
+            code: HttpErrorCode::StreamInterrupted.as_str().to_owned(),
+            execution: Execution::NotDispatched.as_str().to_owned(),
+        };
+        let (tx, mut status) = watch::channel(None);
+        let (detail, ()) = tokio::join!(detail_with_status(stale, &mut status), async {
+            tokio::time::sleep(RESULT_STATUS_GRACE / 2).await;
+            tx.send(Some(proof.clone())).expect("late control");
+        });
+        assert_eq!(detail.code, HttpErrorCode::StreamInterrupted);
+        assert_eq!(detail.execution, Execution::NotDispatched);
+        assert_eq!(reset_reason_for(detail), reset_reason::ADAPTER_FAILURE);
+        assert_eq!(detail_with_status(stale, &mut status).await, detail);
+
+        let (tx, mut status) = watch::channel(None);
+        let (missing, ()) = tokio::join!(detail_with_status(stale, &mut status), async {
+            tokio::time::sleep(RESULT_STATUS_GRACE * 2).await;
+            tx.send(Some(proof)).expect("too late");
+        });
+        assert_eq!(missing.code, HttpErrorCode::StreamInterrupted);
+        assert_eq!(missing.execution, Execution::Unknown);
+        tx.send(Some(ResultDetail {
+            code: "UNRECOGNIZED".to_owned(),
+            execution: Execution::NotDispatched.as_str().to_owned(),
+        }))
+        .expect("unknown status");
+        assert_eq!(detail_with_status(stale, &mut status).await, missing);
+        // The owner translates a device reset into a peer hop record.
+        // Preserve dispatch knowledge exactly in both directions.
+        for verdict in [detail, missing] {
+            let (mut writer, mut pair) = refusal_hop_pair();
+            writer.reset(verdict).await;
+            assert_eq!(
+                pair.receiver_reader.next().await,
+                CarrierEvent::Reset(verdict)
+            );
+            assert!(pair._receiver.open_refusal_handle().get().is_none());
+        }
+    }
 
     #[test]
     fn only_declared_proxy_uploads_larger_than_the_handoff_join_ready_writes() {

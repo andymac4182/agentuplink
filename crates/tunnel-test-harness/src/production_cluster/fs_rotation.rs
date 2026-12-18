@@ -530,10 +530,7 @@ async fn run(
     .await;
     if scenario.is_err() {
         // Payload-free: identifiers, labels and counters only.
-        eprintln!(
-            "fs rotation device phase: {:?}",
-            client.status_snapshot().phase
-        );
+        report_transfer_state(cluster, &client).await;
         eprintln!("fs rotation partial evidence: {evidence:?}");
     }
     let routes = fanout.diagnostics();
@@ -546,6 +543,45 @@ async fn run(
         Ok(Ok(())) => Ok(evidence),
         Ok(Err(error)) => Err(HarnessError::Process(format!("device stop: {error}"))),
         Err(_) => Err(HarnessError::Timeout("device stop timed out".into())),
+    }
+}
+
+/// Report both ends of the stream before cleanup can discard the evidence.
+/// Diagnostics are bounded even if the owner has stopped responding.
+pub(super) async fn report_transfer_state(
+    cluster: &ProductionCluster,
+    client: &tunnel_exit_node::ConnectionHandle,
+) {
+    let device = client.status_snapshot();
+    eprintln!(
+        "fs rotation exit phase={} rotations={} received={} emitted={} replay_frames={} replay_bytes={} queued_frames={} queued_bytes={}",
+        device.phase,
+        device.rotations_completed,
+        device.received_sequences,
+        device.emitted_sequences,
+        device.replay_frames,
+        device.replay_bytes,
+        device.queue_frames,
+        device.queue_bytes
+    );
+    if let Some(id) = device.session_id.as_deref()
+        && let Ok(Ok(snapshot)) = timeout(CLEANUP_TIMEOUT, owner_snapshot(cluster)).await
+        && let Ok(owner) = session_of(&snapshot, id)
+    {
+        for stream in &owner.streams {
+            eprintln!(
+                "fs rotation owner phase={} rotations={} stream={} emitted={} acked={} received={} delivered={} queued_bytes={} terminal={}",
+                owner.phase,
+                owner.rotations_completed,
+                stream.stream_id,
+                stream.last_emitted_relay_to_connector,
+                stream.peer_acked_relay_to_connector,
+                stream.recv_contiguous_connector_to_relay,
+                stream.delivered_contiguous_connector_to_relay,
+                stream.queue_bytes,
+                stream.terminal,
+            );
+        }
     }
 }
 
@@ -857,8 +893,13 @@ async fn exercise(
     loop {
         match session
             .read(FILE_FID, transferred.len() as u64, READ_COUNT)
-            .await?
-        {
+            .await
+            .inspect_err(|_| {
+                eprintln!(
+                    "fs post-rotation read failed at offset={} finished_reads={messages}",
+                    transferred.len()
+                );
+            })? {
             Message::Rread { data } => {
                 if data.is_empty() {
                     break;

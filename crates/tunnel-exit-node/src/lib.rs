@@ -1964,6 +1964,11 @@ impl AuthContext {
         self.state.transition(event)
     }
 
+    /// Awaiting the first grant, before any dispatch was possible.
+    fn awaiting_first_grant(&self) -> bool {
+        self.state == AuthLifecycle::unconfirmed()
+    }
+
     /// See [`AuthLifecycle::confirmed`].
     fn confirmed(&self) -> bool {
         self.state.confirmed()

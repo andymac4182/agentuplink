@@ -2755,6 +2755,19 @@ pub(crate) enum DataOutbound {
     Close,
 }
 
+/// The one-shot proves that this specific barrier reached the writer.
+/// Only signal the actor after publishing that proof. A full mailbox must
+/// never stall the writer, so the maintenance tick also polls the receiver.
+fn signal_writer_barrier(
+    tx: &mpsc::Sender<Command>,
+    carrier: &CarrierKey,
+    done: oneshot::Sender<()>,
+) {
+    if done.send(()).is_ok() {
+        let _ = tx.try_send(Command::PollWriterBarrier(carrier.clone()));
+    }
+}
+
 /// A charge held by one outbound queue item.  The socket task normally calls
 /// `release` after the write completes; `Drop` is the bounded cancellation
 /// fallback when a handler disappears while the item is still queued or
@@ -3815,10 +3828,9 @@ struct M2Stream {
     /// is still a protocol failure.
     orphaned_response_records: usize,
     /// This stream's whole connector-to-relay receive credit must be
-    /// advertised again on the active carrier: set when a retained recovery
-    /// activates (the WINDOW_UPDATE that last carried it may have died with
-    /// the old socket, M4-52), cleared only once the reissue is queued, and
-    /// retried from the actor tick until then.
+    /// advertised again on the active carrier. A scheduled rotation or
+    /// retained recovery can lose an update queued on the previous socket.
+    /// The actor tick retries until the successor accepts it.
     credit_reissue_pending: bool,
     /// Late response records discarded through the orphan allowance.
     late_response_records: u64,
@@ -4129,9 +4141,9 @@ struct RotationRuntime {
     attempt: Option<RotationAttemptIdentity>,
     attempt_deadline_ms: Option<u64>,
     snapshot_id: String,
-    /// The writer-flush barrier is supervised by the actor's bounded
-    /// maintenance tick.  Keeping the receiver here avoids a detached task
-    /// that could outlive the session or wait past the attempt deadline.
+    /// A writer wake or the maintenance tick polls this one-shot. Keeping
+    /// the receiver here avoids a detached task that could outlive the
+    /// session or wait past the attempt deadline.
     barrier_rx: Option<oneshot::Receiver<()>>,
     candidate: Option<DataCarrier>,
     old_connection_id: String,
@@ -4478,6 +4490,7 @@ enum Command {
         carrier: CarrierKey,
         prepared: Result<HeldFrame, &'static str>,
     },
+    PollWriterBarrier(CarrierKey),
     DisconnectControl(SessionKey),
     DisconnectData(CarrierKey),
     DispatchEcho {
@@ -4690,7 +4703,9 @@ impl Command {
             Self::WatchPrincipalSessions { .. } | Self::PrincipalWatchChecked { .. } => {
                 HttpMaintenanceScope::None
             }
-            Self::InboundData { carrier, .. } | Self::DisconnectData(carrier) => {
+            Self::InboundData { carrier, .. }
+            | Self::PollWriterBarrier(carrier)
+            | Self::DisconnectData(carrier) => {
                 HttpMaintenanceScope::Session(carrier.session.scope())
             }
             Self::Snapshot { .. }
@@ -5317,6 +5332,11 @@ impl RelayHandle {
 
     pub(crate) async fn disconnect_control(&self, key: SessionKey) -> bool {
         self.tx.send(Command::DisconnectControl(key)).await.is_ok()
+    }
+
+    /// Called by the FIFO writer after sending every earlier frame.
+    pub(crate) fn complete_writer_barrier(&self, carrier: &CarrierKey, done: oneshot::Sender<()>) {
+        signal_writer_barrier(&self.tx, carrier, done);
     }
 
     pub(crate) async fn disconnect_data(&self, carrier: CarrierKey) -> bool {
@@ -6317,6 +6337,11 @@ impl RelayActor {
                         None => {}
                     }
                 }
+                () = sleep_until_hold_deadline(self.http_maintenance.status_wakes.next_deadline()),
+                    if !self.http_maintenance.status_wakes.is_empty() =>
+                {
+                    self.service_http_status_wakes(tokio::time::Instant::now());
+                }
                 command = self.rx.recv() => {
                     let Some(command) = command else {
                         self.stop(StopCause::CommandChannelClosed);
@@ -6573,6 +6598,10 @@ impl RelayActor {
             Command::InboundControl { key, message } => self.inbound_control(key, message).await,
             Command::InboundData { carrier, prepared } => {
                 self.inbound_prepared_data(carrier, prepared).await
+            }
+            Command::PollWriterBarrier(carrier) => {
+                self.writer_barrier_wake_at(&carrier, monotonic_millis())
+                    .await
             }
             Command::DisconnectControl(key) => self.disconnect_control(key).await,
             Command::DisconnectData(carrier) => self.disconnect_data(carrier).await,
@@ -8682,8 +8711,11 @@ impl RelayActor {
         let admission_deadline = Instant::now() + self.options.limits.operation_timeout;
         let registration_key = session.key.clone();
         let (http_state, http_watchers) = if http {
-            let (state, watchers) =
-                HttpStreamState::new(Self::rotation_frozen(session), receive_window as usize);
+            let (state, watchers) = HttpStreamState::new(
+                Self::rotation_frozen(session),
+                receive_window as usize,
+                operation,
+            );
             (Some(state), Some(watchers))
         } else {
             (None, None)
@@ -8872,6 +8904,17 @@ impl RelayActor {
         stream: &M2Stream,
     ) -> Option<ResumeDirectionState> {
         if !stream.terminal || stream.admission.open_pending() {
+            return None;
+        }
+        // RESET can acknowledge all request bytes before RESULT_STATUS
+        // arrives on control. Keep the watch sender with the tombstone
+        // until that one outstanding proof resolves or its grace expires.
+        if let Some(at) = stream
+            .http
+            .as_ref()
+            .and_then(HttpStreamState::pending_status_deadline)
+            && tokio::time::Instant::now() < at
+        {
             return None;
         }
         if Self::rotation_blocks_owner_forget(session) {
@@ -9196,21 +9239,55 @@ impl RelayActor {
         }
     }
 
-    /// At a rotation commit, re-address every owed ACK to the activated
-    /// carrier: its new generation and sender, the same cumulative sequence
-    /// (second review of #199).  Dropping them was wrong: the rotation's
-    /// drain fence proves sequence cursors, not the connector's `peer_acked`,
-    /// and nothing else re-sends a relay ACK, so the connector's STREAM_FORGET
-    /// proof for that stream would wait for an ACK that never comes.  The
-    /// caller retries them once the commit is applied.
-    fn readdress_owed_acks_to_active(session: &mut DeviceSession) {
+    /// A drain proves receipt of sequenced frames. The old writer can still
+    /// lose ACKs and WINDOW_UPDATEs queued after its barrier. Repeat both on
+    /// the new carrier so a sender can free replay space and reuse credit
+    /// without waiting for another request (M6-C443, M6-C445).
+    fn prepare_receive_controls_on_commit(session: &mut DeviceSession) {
         let Some(tx) = session.data_tx().cloned() else {
             return;
         };
+        Self::prune_owed_acks(session);
         let generation = session.generation;
         for owed in session.owed_acks.values_mut() {
             owed.tx = tx.clone();
             owed.generation = generation;
+        }
+
+        // At most one entry per retained stream, within owed_ack_limit().
+        // Use the live contiguous cursor. A frame on the new generation
+        // may already have overtaken COMMITTED on the control socket.
+        let mut reissue = |stream_id, sequence| {
+            if sequence == 0 {
+                return;
+            }
+            session
+                .owed_acks
+                .entry(stream_id)
+                .and_modify(|owed| owed.sequence = owed.sequence.max(sequence))
+                .or_insert_with(|| OwedAck {
+                    tx: tx.clone(),
+                    generation,
+                    sequence,
+                });
+        };
+        for (&id, stream) in &mut session.streams {
+            let incoming = stream.sequence.direction(Direction::ConnectorToRelay);
+            reissue(id, incoming.recv_contiguous());
+            if !stream.terminal && incoming.received_bytes() > 0 {
+                stream.credit_reissue_pending = true;
+            }
+        }
+        for (&id, pending) in &session.pending {
+            reissue(id, pending.response_sequence);
+        }
+        for (&id, tombstone) in &session.unary_tombstones {
+            reissue(id, tombstone.fence_sequence(Direction::ConnectorToRelay));
+        }
+        if !session.owed_acks.is_empty() {
+            session
+                .flow_control_owed_deadline
+                .arm_once(|| Instant::now() + OWNER_FORGET_FAILURE_TIMEOUT);
         }
     }
 
@@ -12497,52 +12574,65 @@ impl RelayActor {
         Self::capture_http_freeze(session);
     }
 
-    /// Poll the one in-flight writer barrier from the actor loop.  The
-    /// channel is bounded to one receiver per rotation attempt, and the
-    /// absolute attempt deadline is checked on every maintenance tick.
-    fn poll_rotation_barrier(&mut self, key: &SessionKey) {
-        let mut ready = false;
-        let mut expired = false;
-        {
-            let Some(session) = self.session_mut(key) else {
-                return;
-            };
-            let Some(rotation) = session.rotation.as_mut() else {
-                return;
-            };
-            let Some(result) = rotation
-                .barrier_rx
-                .as_mut()
-                .map(|receiver| receiver.try_recv())
-            else {
-                return;
-            };
-            match result {
-                Ok(()) => {
-                    ready = true;
-                    rotation.barrier_rx = None;
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                    if rotation
-                        .state
-                        .status()
-                        .deadline_ms
-                        .is_some_and(|deadline| monotonic_millis() >= deadline)
-                    {
-                        expired = true;
-                        rotation.barrier_rx = None;
-                        let _ = rotation.state.tick(monotonic_millis());
-                    }
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    expired = true;
-                    rotation.barrier_rx = None;
-                    let _ = rotation.state.tick(monotonic_millis());
-                }
-            }
-        }
-        if !ready || expired {
+    /// Ignore wakes from an earlier physical connection, including a
+    /// reconnect with the same generation. Always honor the same absolute
+    /// deadline as the maintenance path before inspecting the one-shot.
+    async fn writer_barrier_wake_at(&mut self, carrier: &CarrierKey, now_ms: u64) {
+        let key = &carrier.session;
+        if !self.session_for(key).is_some_and(|session| {
+            session
+                .active_carrier
+                .as_ref()
+                .is_some_and(|active| carrier.matches_context(&active.context))
+                && session
+                    .rotation
+                    .as_ref()
+                    .is_some_and(|rotation| rotation.barrier_rx.is_some())
+        }) {
             return;
+        }
+        if let Some(reason) = self.poll_recovery_and_rotation_deadline_at(key, now_ms) {
+            self.close_session(key, reason).await;
+            return;
+        }
+        self.poll_rotation_barrier(key);
+    }
+
+    /// Check the attempt's sole writer barrier after a completion hint
+    /// or on the maintenance tick if the mailbox was full.
+    fn poll_rotation_barrier(&mut self, key: &SessionKey) {
+        use oneshot::error::TryRecvError;
+        let Some(rotation) = self
+            .session_mut(key)
+            .and_then(|session| session.rotation.as_mut())
+        else {
+            return;
+        };
+        let Some(receiver) = rotation.barrier_rx.as_mut() else {
+            return;
+        };
+        // Candidate loss can start an abort while the flush is in flight.
+        // Only the coordinated abort can release the old writer now.
+        if rotation.state.phase() != RotationPhase::Quiescing {
+            rotation.barrier_rx = None;
+            return;
+        }
+        match receiver.try_recv() {
+            Ok(()) => rotation.barrier_rx = None,
+            Err(TryRecvError::Empty)
+                if rotation
+                    .state
+                    .status()
+                    .deadline_ms
+                    .is_none_or(|deadline| monotonic_millis() < deadline) =>
+            {
+                return;
+            }
+            Err(TryRecvError::Empty | TryRecvError::Closed) => {
+                rotation.barrier_rx = None;
+                let _ = rotation.state.tick(monotonic_millis());
+                return;
+            }
         }
         let Some((attempt, carrier)) = self.session_for(key).and_then(|session| {
             let attempt = session
@@ -13279,7 +13369,7 @@ impl RelayActor {
             session.active_carrier = Some(candidate);
             session.generation = committed.attempt.new_generation;
             session.connection_id = committed.attempt.new_connection_id.clone();
-            Self::readdress_owed_acks_to_active(session);
+            Self::prepare_receive_controls_on_commit(session);
             if let Some(old) = old {
                 let _ = old.tx.try_send(DataOutbound::Close);
             }
@@ -13308,6 +13398,9 @@ impl RelayActor {
         // resumed on the new generation (phase Retiring).  Emit every frame
         // held while the writer was frozen, each with the continuing sequence.
         self.flush_frozen_writes(key);
+        // Give held frames their usual priority. A full writer leaves the
+        // absolute limit and any outstanding read debt for the next tick.
+        self.redrive_owed_http_credit(key);
         // Then admit the OPENs held across the freeze, in arrival order.
         self.service_held_scope(&key.scope(), tokio::time::Instant::now());
     }
@@ -17675,6 +17768,7 @@ impl RelayActor {
         let mut replayed_inbound = false;
         let mut peer_terminal: Option<Terminal> = None;
         let mut stream_terminal_transitioned = false;
+        let mut status_grace_started = false;
         let mut stream_terminal_receipt_observed = false;
         let mut overloaded_operation = None;
         'data: {
@@ -17938,6 +18032,9 @@ impl RelayActor {
                                     .ok()
                                     .flatten()
                                     .unwrap_or(tunnel_protocol::reset_reason::PROTOCOL);
+                                if !stream.terminal && http.begin_status_grace(reason) {
+                                    status_grace_started = true;
+                                }
                                 let discarded = http.accept_reset(reason);
                                 release_m2_bytes(&queue_budget, stream, discarded);
                                 if !stream.terminal {
@@ -18209,6 +18306,9 @@ impl RelayActor {
                     invalid = true;
                 }
             }
+        }
+        if status_grace_started {
+            self.refresh_http_status_wake(&key, tokio::time::Instant::now());
         }
         // Capture the first terminal transition before any later sequence or
         // reverse-channel error can close the session.  This latch is tied to
@@ -19404,6 +19504,7 @@ impl RelayActor {
             return;
         };
         self.deadline_wakes.remove(key);
+        self.http_maintenance.status_wakes.remove(key);
         if let Some(event) = unregister {
             self.retain_owner_unregister_event(event);
         }

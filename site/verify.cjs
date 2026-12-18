@@ -418,6 +418,10 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert((await page.locator('h2#load ~ pre').first().innerText()).includes('scripts/http-load.py local'));
         assert((await page.locator('h2#load ~ pre').first().innerText()).includes('scripts/http-load.py capacity'));
         const profileCommands = page.locator('h3#profile ~ pre').first();
+        const control = page.locator('a[href="' + repository + 'http-load.md#check-the-caller-without-the-tunnel"]');
+        assert.equal(await control.count(), 1);
+        assert.match(await control.locator('..').innerText(), /total rate with 2,000 requests\/s for two exits/);
+        assert.match(await profileCommands.innerText(), /--example caller_capacity -- --measure/);
         assert.match(await profileCommands.innerText(), /capacity --selector a --generator-workers 3/);
         assert.match(await profileCommands.innerText(), /profile --mode cpu --payload download/);
         assert.match(await profileCommands.innerText(), /profile --mode cpu-path --payload "\$size"/);
@@ -434,6 +438,22 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert(await replayLink.isHidden());
         await replayCost.locator('summary').click();
         assert(await replayLink.isVisible());
+        const source = await fs.readFile(path.join(__dirname, '..', 'docs', 'production-readiness.md'), 'utf8');
+        const skipHashLink = replayCost.locator('a[href="' + repository +
+          'production-readiness.md#does-skipping-the-replay-hash-make-http-faster"]');
+        const skipHashSource = source.split('##### Does skipping the replay hash make HTTP faster?')[1].split('#####')[0];
+        const skipHashCount = skipHashSource.match(/group verified \*\*([\d,]+)\*\* calls/)[1];
+        assert.equal(await skipHashLink.innerText(), skipHashCount + ' verified group requests');
+        const skipHashText = await skipHashLink.locator('..').innerText();
+        for (const [name, phrase] of [['1 MiB upload', '1 MiB uploads'], ['4 MiB reply', '4 MiB replies']]) {
+          const row = skipHashSource.split('\n').find(line => line.startsWith('| ' + name + ' |'));
+          const delta = row.split('|')[4].trim();
+          assert.match(delta, /^\+[\d.]+%$/);
+          assert(skipHashText.includes(delta.slice(1) + ' for ' + phrase));
+        }
+        for (const term of ['M1 Pro', 'kept TLS', 'rejected every replay', 'release keeps the fingerprint']) {
+          assert(skipHashText.includes(term));
+        }
         const fingerprintPolicy = await replayLink.locator('..').innerText();
         for (const term of ['local comparison', 'TLS key exchange', 'certificate signatures', 'Category 3', 'SHA-384']) {
           assert(fingerprintPolicy.includes(term), term);
@@ -442,14 +462,22 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         for (const term of ['perf', 'sample', 'alloc-relay', 'alloc-exit', 'resident memory',
           'Inside TLS and cryptography', 'SHA-256', 'duplicate frames', '32-byte fingerprint', 'mTLS handshakes',
           '128 contiguous frames', '4 KiB of hashes', 'Where SHA-256 ran', 'Actor commands per call', 'Actor time per call',
-          'minimum 256 KiB relay queue',
+          'minimum 256 KiB relay queue', 'Serialized work',
           'smaller windows', 'Start the updated relay first', 'interrupted POST']) {
           assert(profiling.some(text => text.includes(term)), term);
         }
         assert.equal(await page.locator('a[href="' + repository + 'http-load-ec2.md"]').count(), 1);
         assert.equal(await page.locator('a[href="' + repository + 'production-readiness.md#mixed-versions"]').count(), 1);
         assert(await fits(page), 'Profiling instructions overflow at ' + width);
-        const source = await fs.readFile(path.join(__dirname, '..', 'docs', 'production-readiness.md'), 'utf8');
+        const serialized = source.split('##### Relay work and memory in the 64-core profiles')[1]
+          .split('#####')[0].split('**How much work must run in sequence?**')[1];
+        const budget = serialized.split('\n').find(line => line.startsWith('| 4 MiB reply |')).split('|');
+        const example = page.locator('a[href="' + repository +
+          'production-readiness.md#relay-work-and-memory-in-the-64-core-profiles"]');
+        assert(await example.isVisible());
+        const projection = await example.locator('..').innerText();
+        assert(projection.includes(Math.round(Number(budget[4])) + ' ms of relay command time'));
+        assert(projection.includes(Math.round(Number(budget[6])) + ' ms of Redis script time'));
         const profiles = source.split('##### End-to-end CPU and timing on 64 cores')[1].split('#####')[0];
         const sampleRows = profiles.split('| Payload | Calls |')[1].split('\n')
           .filter(line => /^\| \d/.test(line))
@@ -511,6 +539,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         const profileCount = sampleRows.reduce((sum, row) => sum + count(row[1]), 0);
         assert((await results.innerText()).includes(profileCount.toLocaleString('en-US') + ' requests'));
         const selectedProfile = results.locator('[data-breakdown]:visible');
+        const combined = source.split('##### How much CPU work was hashing?')[1].split('#####')[0];
         for (const row of await measured.all()) {
           const id = await row.getAttribute('data-result');
           const select = row.getByRole('button');
@@ -522,6 +551,16 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
           assert((await selectedProfile.innerText()).includes(label));
           const profileData = profiles.split('\n').filter(line => line.startsWith(`| ${label} |`));
           assert.equal(profileData.length, 3, label);
+          const pooled = combined.split('\n').find(line => line.startsWith(`| ${label} |`))
+            .split('|').slice(2, 5).map(v => v.trim());
+          const note = selectedProfile.locator('[data-sample-breakdown]');
+          assert((await note.innerText()).includes(pooled[0] + ' user-space CPU samples'));
+          const stages = profileData[0].split('|').slice(2, 8).map(Number);
+          const elapsed = 100 * Math.max(...stages.slice(0, 5)) / stages[5];
+          assert.deepEqual(await note.locator('strong').allInnerTexts(), [
+            elapsed.toFixed(1) + '% of elapsed time',
+            ...pooled.slice(1).map(cell => (100 * count(cell.split(' ')[0]) / count(pooled[0])).toFixed(2) + '%'),
+          ]);
           const columns = selectedProfile.locator('.time-series > div');
           for (const index of [0, 1]) {
             const col = columns.nth(index);
@@ -543,6 +582,15 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert.equal(capacityRows.length, 4);
         const responses = capacityRows.reduce((total, row) => total + count(row.split('|').at(-2).trim()), 0);
         assert((await results.innerText()).includes(responses.toLocaleString('en-US') + ' responses'));
+        const handovers = source.split('##### Reducing the pause during data rotation')[1].split('#####')[0]
+          .split('\n').filter(line => /^\| \d/.test(line)).map(line => line.split('|').slice(2, 4).map(count));
+        assert.equal(handovers.length, 3);
+        const [before, after] = [0, 1].map(i =>
+          handovers.map(row => row[i]).sort((a, b) => a - b)[1].toLocaleString('en-US'));
+        const laptop = results.locator('a[href="' + repository +
+          'production-readiness.md#reducing-the-pause-during-data-rotation"]');
+        assert(await laptop.isVisible());
+        assert((await laptop.locator('..').innerText()).includes(`from ${before} to ${after}`));
         for (const row of await measured.all()) {
           const [label, rate, p95] = await row.locator('th, td').allInnerTexts();
           const matches = capacityRows.filter(line => line.startsWith(`| ${label} |`));
@@ -717,6 +765,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       assert(await page.locator('[data-traffic]').isHidden());
       assert.equal(await page.locator('.load-results [data-result]:visible').count(), 4);
       assert.equal(await page.locator('.load-results [data-breakdown]:visible').count(), 4);
+      assert.equal(await page.locator('.load-results [data-sample-breakdown]:visible').count(), 4);
       assert(await page.locator('[data-select-hint]').isHidden());
       assert(await fits(page), 'AWS measurements without JavaScript overflow');
       assert.deepEqual(failures, []);

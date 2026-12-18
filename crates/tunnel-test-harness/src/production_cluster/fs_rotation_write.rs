@@ -864,10 +864,7 @@ async fn run(
     .await;
     if scenario.is_err() {
         // Payload-free: identifiers, labels and counters only.
-        eprintln!(
-            "fs rotation write device phase: {:?}",
-            client.status_snapshot().phase
-        );
+        super::fs_rotation::report_transfer_state(cluster, &client).await;
         eprintln!("fs rotation write partial evidence: {evidence:?}");
     }
     let stop = timeout(CLEANUP_TIMEOUT, client.stop()).await;
@@ -1379,6 +1376,15 @@ async fn exercise(
     let image = read_host_image(target_path);
     evidence.image_bytes = image.len();
     evidence.image_checksum_matches = fnv1a(&image) == fnv1a(&expected_image());
+
+    // A new Tread carries a cumulative ACK. It can unblock a lost ACK
+    // and make a delayed pipeline reply look like a wrong serial tag.
+    // Report the incomplete drain before adding any more traffic.
+    if !seen_rflush || !pending.is_empty() {
+        return Err(HarnessError::Process(format!(
+            "9P rotation drain incomplete: rflush={seen_rflush} replies={pipeline_replies}/{FLUSH_PIPELINE_DEPTH}"
+        )));
+    }
 
     // The fid opened before either rotation still answers, and reads the held
     // write's own bytes back: the effect is visible through the session as

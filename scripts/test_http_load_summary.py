@@ -40,6 +40,54 @@ def fixture(selector):
                 runtime=dict(node="test", python="test"))
 
 
+class CallerControlTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name) / "direct.jsonl"
+        self.rows = []
+        for i, order in enumerate(("0132", "1203", "2310", "3021")):
+            for choice in order:
+                profile = "upload" if choice in "01" else "download"
+                workers = 3 if choice in "02" else 6
+                rate = (2100 if profile == "upload" else 600) + workers + i * 10
+                self.rows.append(dict(control="direct-loopback", round=i + 1, profile=profile,
+                                      workers=workers, seconds=16, ok=16 * rate, totalRps=rate,
+                                      elapsedMs=16000, p95Ms=7.25, callerCpuMsPerCall=0.45,
+                                      listenerCpuMsPerCall=0.75, hostBusyPercent=97.5))
+
+    def report(self, rows):
+        self.path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return capacity.caller_summary(self.path)
+
+    def test_reports_total_medians_ranges_and_elapsed_drain(self):
+        result, code = self.report(self.rows)
+        self.assertEqual(code, 0)
+        self.assertIn("1 MiB upload | 3 | 135,552 | 2,118.00 | 2,103.00–2,133.00", result)
+        self.assertIn("4 MiB reply | 6 | 39,744 | 621.00 | 606.00–636.00 | 7.25 | 0.450 | 0.750 | 97.5%", result)
+        self.assertNotIn("Passed", result)
+        self.rows[0].update(elapsedMs=20000, totalRps=self.rows[0]["ok"] / 20)
+        for row in self.rows:
+            row.update(hostBusyPercent=None, listenerCpuMsPerCall=None)
+        result, code = self.report(self.rows)
+        self.assertEqual(code, 0)
+        self.assertIn("1,682.40–2,133.00 | 7.25 | 0.450 | — | —", result)
+
+    def test_rejects_partial_smoke_mixed_or_untrusted_results(self):
+        for rows in ([], self.rows[:2], self.rows[:-1], self.rows + self.rows[:1],
+                     list(reversed(self.rows)), [self.rows[1], *self.rows[1:]]):
+            self.assertEqual(self.report(rows)[1], 2)
+        for changes in (dict(seconds=2), dict(round=True), dict(workers=1), dict(elapsedMs=15999),
+                        dict(profile="private-error"), dict(ok=0), dict(totalRps=999),
+                        dict(totalRps=3000, ok=48000), dict(p95Ms=-1), dict(callerCpuMsPerCall=float("nan")),
+                        dict(listenerCpuMsPerCall=True), dict(hostBusyPercent=101), dict(extra="private-error")):
+            with self.subTest(changes=changes):
+                output, code = self.report([{**self.rows[0], **changes}, *self.rows[1:]])
+                self.assertEqual(code, 2)
+                self.assertNotIn("private-error", output)
+                self.assertNotIn("|", output)
+
+
 class SummaryTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -64,6 +112,21 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("1,000.00 | 1,000.00 | 500 | 7.50 | Passed", markdown)
         self.assertEqual(markdown.count("| Passed |"), 12)
+        self.assertIn("| 256 B reply | 1 / 1 | 500 / 500 | 1 / 0 |", markdown)
+
+    def test_scheduled_rotation_window_keeps_exits_and_seconds_separate(self):
+        report = fixture("group")
+        buckets = report["steps"][0]["intervals"]
+        # Preserve receipts while an entire second stalls. B also dips
+        # twice to the same value and first recovers after second 301.
+        for second, a, b in [(0, 1000, 1800), (1, 1000, 1800), (299, 1500, 700), (301, 1500, 700)]:
+            buckets[second].update(exits=dict(a=a, b=b, l=0), ok=a + b)
+        buckets.pop(300)
+        self.save(report)
+        markdown, code = capacity.summary(self.root)
+        self.assertEqual(code, 0)
+        self.assertIn("| 256 B reply | 1 / 3 | 0 / 0 | 300 / 300 | 1,500 / 700 | 0 / 0 | 1,500 / 700 |", markdown)
+        self.assertIn("| 1 MiB upload | 0 / 0 | 1,000 / 1,000 | 0 / 0 |", markdown)
 
     def test_drain_time_counts_and_missed_rate_stays_failed(self):
         report = fixture("a")
@@ -145,9 +208,12 @@ class SummaryTests(unittest.TestCase):
                 self.assertIn("evidence inconsistent", markdown)
                 self.assertNotIn("not-a-public-label", markdown)
                 self.assertEqual(markdown.count("| Passed |"), 11)
+                window = markdown.split("### Group completions by second")[1]
+                self.assertNotIn("4 MiB reply", window)
 
     def test_queue_and_delay_overrides_are_not_a_fixed_capacity_run(self):
-        for key in ("relayQueueKiB", "exitQueueKiB", "callerRttMs", "redisRttMs", "pathTiming", "redisScripts", "diagnostics"):
+        for key in ("relayQueueKiB", "exitQueueKiB", "callerRttMs", "redisRttMs",
+                    "exitStartGapSeconds", "pathTiming", "redisScripts", "diagnostics"):
             report = fixture("group")
             report[key] = 256
             self.save(report)
@@ -187,9 +253,20 @@ def cpu_fixture(profile, platform):
     step.update(phase=0, intervals=step["intervals"][:20], elapsedMs=20_000, generatorCpuMs=4000,
                 rotations=dict(a=0, b=0), originReceipts=dict(a=20000, b=20000), attempted=40000, ok=40000,
                 exits=dict(a=20000, b=20000, l=0), redisScripts=dict(calls=440000, microseconds=140000),
-                processes={k: {"cpuMs": 10000} for k in ("relay", "exitA", "exitB", "redis", "originA", "originB")},
-                metrics={"optional": {"localProxy": {"heads": 40000}}}, pathTiming={"count": 40000})
-    for name, value in zip(("toOrigin", "upload", "origin", "toHeaders", "receive", "total"), (2, 1, 0, 1, 3, 7)):
+                generatorPeakRssKiB=256 * 1024, pathTiming={"count": 40000})
+    step["processes"] = {
+        key: dict(cpuMs=10000, observations=22, peakSampledRssKiB=i * 1024, endRssKiB=1024)
+        for i, key in enumerate(("relay", "exitA", "exitB", "redis", "originA", "originB"), start=1)
+    }
+    stages = dict(identity=4000000, selection=8000000, grant=12000000, admission=16000000,
+                  open=20000000, head=24000000)
+    step["metrics"] = dict(
+        optional={"localProxy": dict(heads=40000, stageMicroseconds=stages)},
+        counters=dict(actorCommands=2400000, actorBusyMicroseconds=5050000),
+        durationMs=20200, actorBusyFractionLowerBound=0.25,
+        sampled={"queueBytes": dict(min=12, max=6144, peak=6144)},
+    )
+    for name, value in zip(("toOrigin", "upload", "origin", "toHeaders", "receive", "total"), (2, 1, 0, 1, 2, 6)):
         step["pathTiming"][name + "Ms"] = {"mean": value}
     kind = "wall" if platform == "darwin" else "cpu"
     targets = {}
@@ -219,11 +296,85 @@ class CpuPathTests(unittest.TestCase):
         output, code = capacity.profile_summary(self.root)
         self.assertEqual(code, 0)
         self.assertIn("Linux user-space CPU samples", output)
-        self.assertIn("| 64 KiB each way | 2.000 | 1.000 | 0.000 | 1.000 | 3.000 | 7.000 |", output)
+        self.assertIn("| 64 KiB each way | 2.000 | 1.000 | 0.000 | 1.000 | 2.000 | 6.000 |", output)
         self.assertIn("| 1 MiB upload | 0.250 | 0.500 | 0.250 | 0.100 | 0.500 | 1.600 | 3.20 |", output)
         self.assertIn("| 4 MiB reply | 40,000 | 10 | 2 | 3 | 20 | 4 | 6 |", output)
+        self.assertIn("| 4 MiB reply | 70 | 14 (20.00%) | 21 (30.00%) | 35 (50.00%) |", output)
         self.assertNotIn("Passed", output)
         self.assertEqual(capacity.summary(self.root)[1], 2)
+
+    def test_whole_path_linux_uses_counts_and_checks_all_roles(self):
+        report = cpu_fixture("upload", "linux")
+        targets = report["steps"][0]["diagnostics"]["targets"]
+        stack = targets["originB"]["stacks"]["cpu"]
+        stack.update(samples=140, categories={"crypto": 20, "other": 120},
+                     cryptoGroups={"sha256": 8, "aesGcm": 7, "provider": 5})
+        self.save(report)
+        output, code = capacity.profile_summary(self.root)
+        self.assertEqual(code, 0)
+        self.assertIn("| 1 MiB upload | 200 | 20 (10.00%) | 25 (12.50%) | 50 (25.00%) |", output)
+        self.assertIn("| 1 MiB upload | 40,000 | 10 | 2 | 3 | 20 | 4 | 6 |", output)
+        self.assertIn("exclude kernel time and waits", output)
+        stack["cryptoGroups"]["sha256"] += 1
+        self.save(report)
+        self.assertEqual(capacity.profile_summary(self.root)[1], 2)
+
+    def test_projection_uses_group_work_and_per_exit_bandwidth_including_drain(self):
+        report = cpu_fixture("download", "linux")
+        step = report["steps"][0]
+        step.update(elapsedMs=24000, exitRps=dict(a=20000 / 24, b=20000 / 24, l=0))
+        step["intervals"][-1]["ok"] -= 1
+        step["intervals"][-1]["exits"]["a"] -= 1
+        step["intervals"].append(dict(second=24, ok=1, failed=0, exits=dict(a=1, b=0, l=0)))
+        self.save(report)
+        output, code = capacity.profile_summary(self.root)
+        self.assertEqual(code, 0)
+        self.assertIn("| 4 MiB reply | 10.00 | 12.00 | 3.20 | 0.000 | 33.554 |", output)
+        self.assertIn("| 1 MiB upload | 12.00 | 12.00 | 3.20 | 8.389 | 0.002 |", output)
+
+    def test_occupancy_allows_mean_rounding_only(self):
+        report = cpu_fixture("small", "linux")
+        step = report["steps"][0]
+        step["pathTiming"]["totalMs"]["mean"] = 6.001
+        step["pathTiming"]["receiveMs"]["mean"] = 2.001
+        step.update(elapsedMs=20002, exitRps=dict(a=20000 / 20.002, b=20000 / 20.002, l=0))
+        self.save(report)
+        self.assertEqual(capacity.profile_summary(self.root)[1], 0)
+        step.update(elapsedMs=20000, exitRps=dict(a=1000, b=1000, l=0))
+        self.save(report)
+        self.assertEqual(capacity.profile_summary(self.root)[1], 2)
+
+    def test_stage_memory_and_work_windows_keep_their_own_denominators(self):
+        output, code = capacity.profile_summary(self.root)
+        self.assertEqual(code, 0)
+        self.assertIn("| 256 B reply | 0.100 | 0.200 | 0.300 | 0.400 | 0.500 | 0.600 |", output)
+        # 40,000 measured heads. Redis also sees the 64 warm-up calls.
+        # Actor busy time spans the 20.2 s scrape interval, including its edges.
+        self.assertIn("| 4 MiB reply | 60.00 | 25.0% | 6.0 | 10.98 | 3.49 |", output)
+        self.assertIn("| 1 MiB upload | 1.0 | 2.0 | 3.0 | 4.0 | 5.0 | 6.0 | 256.0 |", output)
+        # Redis sees 40,064 requests. Derive the projections from the
+        # original totals, before rounding to the displayed per-call values.
+        self.assertIn("| 4 MiB reply | 120,000 | 126.25 | 252.5 | 21,965 | 7.0 |", output)
+
+    def test_serial_time_can_exceed_the_budget_without_clipping(self):
+        report = cpu_fixture("upload", "linux")
+        step = report["steps"][0]
+        step["metrics"].update(actorBusyFractionLowerBound=1)
+        step["metrics"]["counters"]["actorBusyMicroseconds"] = 20_200_000
+        step["redisScripts"].update(calls=40_064, microseconds=40_064 * 510)
+        self.save(report)
+        output, code = capacity.profile_summary(self.root)
+        self.assertEqual(code, 0)
+        self.assertIn("| 1 MiB upload | 120,000 | 505.00 | 1,010.0 | 2,000 | 1,020.0 |", output)
+
+    def test_no_intermediate_memory_sample_is_not_a_zero_peak(self):
+        report = cpu_fixture("small", "linux")
+        process = report["steps"][0]["processes"]["exitB"]
+        del process["observations"], process["peakSampledRssKiB"]
+        self.save(report)
+        output, code = capacity.profile_summary(self.root)
+        self.assertEqual(code, 0)
+        self.assertIn("| 256 B reply | 1.0 | 2.0 | — | 4.0 | 5.0 | 6.0 | 256.0 |", output)
 
     def test_mac_and_linux_samples_are_never_pooled(self):
         for index, name in enumerate(capacity.PAYLOADS):
@@ -245,8 +396,23 @@ class CpuPathTests(unittest.TestCase):
             lambda r, s, d: s.update(unknownPosts=1),
             lambda r, s, d: s["originReceipts"].update(a=19999),
             lambda r, s, d: s["pathTiming"].update(count=39999),
+            lambda r, s, d: s.update(peakInFlight=11),
             lambda r, s, d: s["pathTiming"]["originMs"].update(mean=0.01),
             lambda r, s, d: s["metrics"]["optional"]["localProxy"].update(heads=40001),
+            lambda r, s, d: s["metrics"]["optional"]["localProxy"]["stageMicroseconds"].pop("grant"),
+            lambda r, s, d: s["metrics"]["optional"]["localProxy"]["stageMicroseconds"].update(head="private-error"),
+            lambda r, s, d: s["metrics"]["optional"]["localProxy"]["stageMicroseconds"].update(grant=999999999),
+            lambda r, s, d: s["metrics"]["counters"].update(actorCommands=True),
+            lambda r, s, d: s["metrics"]["counters"].update(actorBusyMicroseconds=20200001),
+            lambda r, s, d: s["metrics"].update(actorBusyFractionLowerBound=0.24),
+            lambda r, s, d: s["metrics"].update(durationMs=0),
+            lambda r, s, d: s["metrics"]["sampled"]["queueBytes"].update(peak=0),
+            lambda r, s, d: s["redisScripts"].update(microseconds=-1),
+            lambda r, s, d: s["redisScripts"].update(calls=0),
+            lambda r, s, d: s["redisScripts"].update(calls=2**53),
+            lambda r, s, d: s["processes"]["exitA"].update(peakSampledRssKiB=512),
+            lambda r, s, d: s["processes"]["exitA"].pop("observations"),
+            lambda r, s, d: s.update(generatorPeakRssKiB=float("inf")),
             lambda r, s, d: s["processes"]["relay"].update(cpuMs=float("nan")),
             lambda r, s, d: s.update(generatorCpuMs=True),
             lambda r, s, d: d.update(errors=["private-error"]),

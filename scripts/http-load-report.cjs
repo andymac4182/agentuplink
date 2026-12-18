@@ -654,6 +654,8 @@ function normalizeReport(report) {
     generatorWorkers: count(input.generatorWorkers, 8),
     warmup: count(input.warmup, 256),
     delay: count(input.delayMs, 2000),
+    startGap: target === 'local' && selector === 'group' && input.requireRotation === true
+      ? count(input.exitStartGapSeconds, 30) : null,
     callerRtt: target === 'local' && connection === 'h2' ? count(input.callerRttMs, 350) : null,
     redisRtt: target === 'local' ? count(input.redisRttMs, 20) : null,
     rtt: count(input.tunnelRttMs, 350),
@@ -1234,6 +1236,7 @@ function renderReport(report) {
   if (r.callerRtt) context.push(`${formatCount(r.callerRtt)} ms added caller RTT`)
   if (r.rtt) context.push(`${formatCount(r.rtt)} ms added tunnel RTT`)
   if (r.redisRtt) context.push(`${formatCount(r.redisRtt)} ms added Redis RTT`)
+  if (r.startGap) context.push(`${formatCount(r.startGap)} s wait after A is ready before starting B`)
   if (r.delay) context.push(`${formatCount(r.delay)} ms origin delay`)
   const limits = []
   if (r.maxP95 !== null) limits.push(`step p95 ≤ ${formatMs(r.maxP95)}`)

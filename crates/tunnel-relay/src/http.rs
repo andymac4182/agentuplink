@@ -4612,7 +4612,9 @@ async fn handle_peer_device_data(
                             bytes.release();
                             sent?;
                         }
-                        Some(crate::actor::DataOutbound::Barrier(done)) => { let _ = done.send(()); }
+                        Some(crate::actor::DataOutbound::Barrier(done)) => {
+                            handle.complete_writer_barrier(&carrier, done);
+                        }
                         Some(crate::actor::DataOutbound::Close) | None => break,
                     }
                 }
@@ -5394,7 +5396,7 @@ async fn handle_data(
                         if !sent { closure_cause = TaskClosureCause::WriteFailed; break; }
                     }
                     Some(crate::actor::DataOutbound::Barrier(done)) => {
-                        let _ = done.send(());
+                        handle.complete_writer_barrier(&carrier, done);
                     }
                     Some(crate::actor::DataOutbound::Close) | None => { let _ = send_device_socket(&mut socket, Message::Close(None)).await; closure_cause = TaskClosureCause::ServerClose; break; }
                 }

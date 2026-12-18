@@ -159,6 +159,89 @@ fn hold_bound_is_derived_from_the_handshake_budget_and_the_waiting_deadlines() {
 }
 
 #[tokio::test]
+async fn writer_barrier_wake_keeps_opens_in_order_until_commit_without_a_tick() {
+    use super::{ControlOutbound, Direction, DrainProof, RotateCommitted, StreamAck, wire};
+
+    async fn next_control(rx: &mut mpsc::Receiver<ControlOutbound>) -> ControlMessage {
+        let Some(ControlOutbound::Text(mut queued)) = tokio::time::timeout(MAX_HOLD, rx.recv())
+            .await
+            .expect("the actor made progress without a tick")
+        else {
+            panic!("control closed during handover")
+        };
+        let message = wire::parse_control(queued.as_bytes()).expect("control message");
+        queued.release();
+        message
+    }
+
+    // Drive the real mailbox including the post-command settlement of
+    // held OPENs. There is no maintenance task to poll a missed barrier.
+    let mut fixture = FreezeFixture::new("hold-wake", false);
+    fixture.quiesce();
+    let mut first = fixture.open();
+    let mut second = fixture.open();
+    fixture.send_connector_fence(&[(STREAM_ID, 0)]).await;
+    fixture.signal_barrier();
+    let commands = fixture.actor.command_tx.clone();
+    let running = tokio::spawn(fixture.actor.run());
+    let control = &mut fixture.control_rx;
+    let ControlMessage::RotateFrozen(frozen) = next_control(control).await else {
+        panic!("expected the relay fence");
+    };
+    assert_eq!(frozen.snapshot.entries.len(), 1);
+    assert!(matches!(
+        next_control(control).await,
+        ControlMessage::RotateDrained(_)
+    ));
+    assert_waiting(&mut first, "after the writer wake");
+    assert_waiting(&mut second, "after the writer wake");
+    let proof = DrainProof::new(
+        fixture.snapshot_id.clone(),
+        frozen.snapshot.digest().expect("relay fence digest"),
+        Direction::RelayToConnector,
+        vec![StreamAck::new(STREAM_ID, 0)],
+    );
+    commands
+        .send(Command::InboundControl {
+            key: fixture.key.clone(),
+            message: wire::rotate_drained(&frozen.message_id, fixture.attempt.clone(), proof),
+        })
+        .await
+        .unwrap();
+    let ControlMessage::RotateCommit(commit) = next_control(control).await else {
+        panic!("expected commit");
+    };
+    assert_waiting(&mut first, "commit in flight");
+    assert_waiting(&mut second, "commit in flight");
+    commands
+        .send(Command::InboundControl {
+            key: fixture.key,
+            message: ControlMessage::RotateCommitted(RotateCommitted {
+                message_id: super::CONNECTOR_COMMITTED_ID.to_owned(),
+                reply_to: commit.message_id,
+                attempt: fixture.attempt,
+                snapshot_id: fixture.snapshot_id,
+            }),
+        })
+        .await
+        .unwrap();
+    let (response, received) = oneshot::channel();
+    commands.send(Command::Snapshot { response }).await.unwrap();
+    let snapshot = tokio::time::timeout(MAX_HOLD, received)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.rotation_freeze_hold.released_on_commit, 2);
+    assert_eq!(snapshot.rotation_freeze_hold.currently_held, 0);
+    assert_eq!(admitted(&mut first, "first"), STREAM_ID + 1);
+    assert_eq!(admitted(&mut second, "second"), STREAM_ID + 2);
+    let (shutdown, stopped) = oneshot::channel();
+    commands.send(Command::Shutdown(shutdown)).await.unwrap();
+    stopped.await.unwrap();
+    running.await.unwrap();
+}
+
+#[tokio::test]
 async fn an_open_during_a_freeze_is_admitted_after_commit() {
     let mut fixture = FreezeFixture::new("hold-commit", false);
     fixture.quiesce();

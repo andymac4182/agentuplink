@@ -243,6 +243,7 @@ class LocalProfileStops(unittest.TestCase):
         self.args = SimpleNamespace(
             target="local", warmup=2, delay_ms=0, caller_rtt_ms=0, origin_close=False, path_timing=False,
             selector="group", require_rotation=False, connection="reuse", observer=None, generator_workers=1,
+            exit_start_gap_seconds=None,
         )
         self.report = {"selector": "group", "steps": []}
         self.stage_one = {"phase": 0, "profile": "small", "concurrency": 1,

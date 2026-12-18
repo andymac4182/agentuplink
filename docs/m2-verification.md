@@ -61,6 +61,23 @@ observed; the updated accelerated and fault suites passed separately. It does
 not relax unexpected EOF handling before an observed Close or alter runtime
 transport behavior.
 
+**Testing a fast handover (M6-C407 and M6-C440).** A writer now wakes
+the owner as soon as the last queued frame has been flushed. In two
+local runs the fault test missed 25 rotations in 90 seconds while
+checking every 100 ms for a candidate. The socket could open and
+commit between checks.
+
+The cancellation and revocation stages now share the control-path
+pause used for data loss in `quiescing`. The fixture checks the session,
+epoch, active connection, replacement generation and connection at
+both ends. It also maps the live candidate back to its own proxy
+socket. A handover that finishes before the hold can be skipped.
+Once the fixture issues cancellation or revokes the grant it never
+retries that action. The control path is released before checking
+the outcome. Revocation must still end the stream explicitly and
+the follow-up consumer request must be refused. The pause belongs
+only to the fault test.
+
 M2 preserves the authenticated session and each stream's two sequence spaces
 while replacing physical data sockets. The relay coordinates every attempt.
 The control socket remains open, and at most two data sockets coexist within

@@ -1,5 +1,5 @@
-//! One wake per session for a rotation deadline that must not wait for the
-//! maintenance tick.
+//! One wake per session in each deadline index. Rotation and HTTP status
+//! use separate indexes so neither can replace the other's wake.
 //!
 //! The owner decides a rotation attempt whose candidate never attached only
 //! at the candidate handshake deadline: no disconnect arrives to drive the
@@ -34,7 +34,7 @@ use super::SessionKey;
 /// reads has passed it when the wake fires.
 pub(super) const WAKE_MARGIN: std::time::Duration = std::time::Duration::from_millis(1);
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct DeadlineWakes {
     /// The one wake of each armed session, with the sequence number that
     /// orders it among equal instants.

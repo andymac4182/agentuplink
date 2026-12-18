@@ -1,0 +1,373 @@
+//! Measure the caller and a loopback TLS listener without a tunnel.
+//! This is a control for scripts/http-load.py. No exit or group rate exists.
+//! Run from the repository with --smoke or --measure. See docs/http-load.md.
+
+use axum::{
+    Router,
+    body::Body,
+    extract::{Path, Request, State},
+    http::{Method, StatusCode, Version},
+    response::Response,
+    routing::any,
+};
+use bytes::Bytes;
+use futures_util::{StreamExt, stream};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    convert::Infallible,
+    env,
+    net::Ipv4Addr,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command, time::timeout};
+use tokio_util::sync::CancellationToken;
+use tunnel_test_harness::FixturePki;
+use uuid::Uuid;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+const STARTS: usize = 2950;
+const CONCURRENCY: usize = 12;
+const MIB: usize = 1 << 20;
+const CHUNK: usize = 64 * 1024;
+const SERVICE: &str = "11111111-1111-4111-8111-111111111111";
+const EXIT: &str = "22222222-2222-4222-8222-222222222222";
+
+// A separate bit for each possible request, including 64 warm-up slots.
+// HTTP/2 can deliver the requests out of index order.
+struct Receipts {
+    warm: AtomicU64,
+    seen: Vec<AtomicU64>,
+    limit: usize,
+}
+
+impl Receipts {
+    fn new(limit: usize) -> Self {
+        Self {
+            warm: AtomicU64::new(0),
+            seen: (0..limit.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            limit,
+        }
+    }
+
+    fn insert(&self, phase: usize, index: usize) -> bool {
+        let word = match phase {
+            50 if index < 64 => &self.warm,
+            0 if index < self.limit => &self.seen[index / 64],
+            _ => return false,
+        };
+        let bit = 1_u64 << (index % 64);
+        word.fetch_or(bit, Ordering::Relaxed) & bit == 0
+    }
+
+    fn complete(&self, count: usize) -> bool {
+        count > 0
+            && count <= self.limit
+            && self.warm.load(Ordering::Relaxed) == u64::MAX
+            && self.seen.iter().enumerate().all(|(i, word)| {
+                let bits = count.saturating_sub(i * 64).min(64);
+                word.load(Ordering::Relaxed)
+                    == u64::MAX.checked_shr((64 - bits) as u32).unwrap_or(0)
+            })
+    }
+}
+
+struct Fixture {
+    authorization: String,
+    receipts: Receipts,
+    rejected: AtomicBool,
+    upload: Bytes,
+    reply: Bytes,
+}
+
+impl Fixture {
+    fn new(token: &str, upload: bool, limit: usize) -> Self {
+        Self {
+            authorization: format!("Bearer {token}"),
+            receipts: Receipts::new(limit),
+            rejected: AtomicBool::new(false),
+            upload: Bytes::from(vec![b'x'; if upload { MIB } else { 0 }]),
+            reply: Bytes::from(vec![b'z'; if upload { 256 } else { 4 * MIB }]),
+        }
+    }
+}
+
+async fn respond(
+    State(fixture): State<Arc<Fixture>>,
+    Path((phase, index)): Path<(usize, usize)>,
+    request: Request,
+) -> std::result::Result<Response, StatusCode> {
+    let reject = || {
+        fixture.rejected.store(true, Ordering::Relaxed);
+        StatusCode::BAD_REQUEST
+    };
+    let up = fixture.upload.len();
+    let down = fixture.reply.len();
+    let method = if up == 0 { Method::GET } else { Method::POST };
+    let headers = request.headers();
+    if request.version() != Version::HTTP_2
+        || request.method() != method
+        || request.uri().query() != Some(format!("upload={up}&download={down}").as_str())
+        || headers
+            .get("authorization")
+            .is_none_or(|v| v != fixture.authorization.as_str())
+        || headers.get("x-exit-node-id").is_none_or(|v| v != EXIT)
+        || headers.get("x-service-id").is_none_or(|v| v != SERVICE)
+        || headers
+            .get("content-length")
+            .map_or(up != 0, |v| v != up.to_string().as_str())
+    {
+        return Err(reject());
+    }
+
+    let mut data = request.into_body().into_data_stream();
+    let mut got = 0;
+    while let Some(chunk) = data.next().await {
+        let chunk = chunk.map_err(|_| reject())?;
+        if chunk.len() > up - got || chunk[..] != fixture.upload[got..got + chunk.len()] {
+            return Err(reject());
+        }
+        got += chunk.len();
+    }
+    if got != up || !fixture.receipts.insert(phase, index) {
+        return Err(reject());
+    }
+
+    let receipt = Bytes::from(format!("a:{phase}:{index}\n"));
+    let length = receipt.len() + down;
+    let reply = fixture.reply.clone();
+    let chunks = std::iter::once(receipt).chain(
+        (0..down)
+            .step_by(CHUNK)
+            .map(move |i| reply.slice(i..(i + CHUNK).min(down))),
+    );
+    Response::builder()
+        .header("content-length", length)
+        .header("content-type", "application/octet-stream")
+        .body(Body::from_stream(stream::iter(
+            chunks.map(Ok::<_, Infallible>),
+        )))
+        .map_err(|_| reject())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Measurement {
+    count: usize,
+    elapsed_ms: f64,
+    caller_cpu_ms: f64,
+    p95_ms: f64,
+    host_busy_percent: Option<f64>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cpu_ms() -> Option<f64> {
+    use rustix::time::{ClockId, clock_gettime};
+    let t = clock_gettime(ClockId::ProcessCPUTime);
+    Some(t.tv_sec as f64 * 1000.0 + t.tv_nsec as f64 / 1_000_000.0)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn cpu_ms() -> Option<f64> {
+    None
+}
+
+// No credentials in argv, reports, inherited debug settings or files.
+// The Rust process owns the listener and always tears down the caller.
+async fn caller(config: serde_json::Value) -> Result<Measurement> {
+    let mut cmd = Command::new("node");
+    for name in [
+        "SSLKEYLOGFILE",
+        "NODE_OPTIONS",
+        "NODE_DEBUG",
+        "NODE_DEBUG_NATIVE",
+        "NODE_EXTRA_CA_CERTS",
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+        "NODE_USE_ENV_PROXY",
+        "NODE_V8_COVERAGE",
+        "OPENSSL_CONF",
+    ] {
+        cmd.env_remove(name);
+    }
+    let mut child = cmd
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts"))
+        .args(["http-load.cjs", "--caller-control"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or("no caller pipe")?;
+    input.write_all(&serde_json::to_vec(&config)?).await?;
+    drop(input);
+    let output = child.wait_with_output().await?;
+    if !output.status.success() {
+        return Err("caller failed, check Node 26 and hybrid TLS support".into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+async fn trial(round: usize, upload: bool, workers: usize, seconds: usize) -> Result<()> {
+    let pki = FixturePki::new()?;
+    let leaf = pki.issue_server_with_loopback_ip("caller-control")?;
+    let tls = tunnel_transport::load_consumer_server_config_from_pem(
+        leaf.certificate_pem.as_bytes(),
+        leaf.private_key_pem.as_bytes(),
+        None,
+    )?;
+    let token = (0..12)
+        .map(|_| Uuid::new_v4().simple().to_string())
+        .collect::<String>();
+    let state = Arc::new(Fixture::new(&token, upload, seconds * STARTS));
+    let router = Router::new()
+        .route("/load/{phase}/{index}", any(respond))
+        .with_state(state.clone());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = listener.local_addr()?.port();
+    let cancel = CancellationToken::new();
+    let server = tokio::spawn(tunnel_transport::serve(
+        listener,
+        router,
+        tls,
+        cancel.clone(),
+    ));
+    let profile = if upload { "upload" } else { "download" };
+    let config = json!({
+        "target": "local", "selector": "a", "service": SERVICE, "id": EXIT, "port": port,
+        "metricsPort": port, "ca": pki.server_ca.certificate_pem, "bearer": token,
+        "profile": profile, "connection": "h2", "generatorWorkers": workers, "concurrency": CONCURRENCY,
+        "phase": 0, "h2WindowKiB": 5120, "warmup": 64, "requests": 0, "seconds": seconds, "rate": STARTS
+    });
+
+    let start = cpu_ms();
+    let result = timeout(Duration::from_secs(60), caller(config)).await;
+    cancel.cancel();
+    timeout(Duration::from_secs(10), server).await???;
+    let cpu = start.zip(cpu_ms()).map(|(a, b)| b - a);
+    let m = result??;
+    if state.rejected.load(Ordering::Relaxed)
+        || !state.receipts.complete(m.count)
+        || m.elapsed_ms < seconds as f64 * 1000.0
+        || m.caller_cpu_ms <= 0.0
+        || m.p95_ms <= 0.0
+    {
+        return Err("incomplete or mismatched direct measurement".into());
+    }
+    let count = m.count as f64;
+    // Whitelist scalar results. No raw data, URLs or credentials.
+    println!(
+        "{}",
+        json!({
+            "control": "direct-loopback", "round": round, "profile": profile, "workers": workers,
+            "seconds": seconds, "ok": m.count, "elapsedMs": m.elapsed_ms, "totalRps": count * 1000.0 / m.elapsed_ms,
+            "p95Ms": m.p95_ms, "callerCpuMsPerCall": m.caller_cpu_ms/count,
+            "listenerCpuMsPerCall": cpu.map(|time|time/count), "hostBusyPercent": m.host_busy_percent
+        })
+    );
+    Ok(())
+}
+
+const CASES: [(bool, usize); 4] = [(true, 3), (true, 6), (false, 3), (false, 6)];
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tunnel_transport::install_process_crypto_provider()
+        .map_err(|_| "TLS provider already installed")?;
+    let mut args = env::args().skip(1);
+    match (args.next().as_deref(), args.next()) {
+        (Some("--smoke"), None) => {
+            trial(1, true, 3, 2).await?;
+            trial(1, false, 6, 2).await?;
+        }
+        (Some("--measure"), None) => {
+            for round in 0..4 {
+                // Balance position and immediate predecessor across all four rounds.
+                for offset in [0, 1, 3, 2] {
+                    let (upload, workers) = CASES[(round + offset) % 4];
+                    trial(round + 1, upload, workers, 16).await?;
+                }
+            }
+        }
+        _ => return Err("choose --smoke or --measure".into()),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    #[test]
+    fn require_warmups_and_exact_receipt_prefix_even_across_words() {
+        let set = Receipts::new(130);
+        for index in 0..64 {
+            assert!(set.insert(0, index));
+        }
+        assert!(!set.complete(64));
+        for index in 0..64 {
+            assert!(set.insert(50, index));
+        }
+        assert!(set.complete(64));
+        assert!(!set.complete(63));
+        assert!(!set.complete(65));
+        assert!(!set.insert(0, 63));
+        assert!(!set.insert(50, 64));
+        assert!(!set.insert(1, 0));
+        assert!(set.insert(0, 65));
+        assert!(!set.complete(65));
+        assert!(!set.complete(66));
+        assert!(set.insert(0, 64));
+        assert!(set.complete(66));
+        assert!(!set.insert(0, 130));
+        assert!(!set.complete(0));
+    }
+
+    fn request(body: Vec<u8>) -> Request {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/load/0/0?upload=1048576&download=256")
+            .version(Version::HTTP_2)
+            .header("x-service-id", SERVICE)
+            .header("x-exit-node-id", EXIT)
+            .header("authorization", "Bearer test")
+            .header("content-length", MIB)
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_one_matching_upload_gets_a_receipt() {
+        let f = Arc::new(Fixture::new("test", true, 1));
+        let submit = |r| respond(State(f.clone()), Path((0, 0)), r);
+        let response = submit(request(vec![b'x'; MIB])).await.unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..6], b"a:0:0\n");
+        assert_eq!(&bytes[6..], &[b'z'; 256]);
+        assert!(!f.rejected.load(Ordering::Relaxed));
+        assert!(submit(request(vec![b'x'; MIB])).await.is_err());
+        assert!(f.rejected.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn bad_uploads_do_not_claim_an_index() {
+        let f = Arc::new(Fixture::new("test", true, 1));
+        let mut missing = request(vec![b'x'; MIB]);
+        missing.headers_mut().remove("authorization");
+        for r in [
+            missing,
+            request(vec![b'x'; MIB - 1]),
+            request(vec![b'x'; MIB + 1]),
+            request(vec![b'y'; MIB]),
+        ] {
+            assert!(respond(State(f.clone()), Path((0, 0)), r).await.is_err());
+        }
+        assert!(f.receipts.insert(0, 0));
+        assert!(f.rejected.load(Ordering::Relaxed));
+    }
+}

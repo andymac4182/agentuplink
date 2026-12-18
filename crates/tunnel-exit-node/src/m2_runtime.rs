@@ -5471,7 +5471,9 @@ impl M2Actor {
             let Some(stream) = self.streams.get_mut(&stream_id) else {
                 return Ok(());
             };
-            if stream.auth.confirmed() && !stream.auth.refresh_in_flight() {
+            // A late answer cannot revive an invalidated stream or race the
+            // original RESET while its HTTP status waits for control room.
+            if stream.auth.invalidated() || stream.auth.is_current() {
                 return Ok(());
             }
             let now = Instant::now();
@@ -5481,7 +5483,6 @@ impl M2Actor {
                 && stream.auth.permission_digest == confirmed.permission_digest
                 && stream.auth.grant_revision == confirmed.grant_revision
                 && stream.auth.refresh_in_flight()
-                && !stream.auth.invalidated()
                 && (1..=5_000).contains(&confirmed.remaining_ms)
                 && !stream.auth.deadline.expired_at(now, wall_now)
                 && !stream.auth.operation_deadline.expired_at(now, wall_now);
@@ -5497,10 +5498,14 @@ impl M2Actor {
                         .remaining_ms
                         .min(self.config.limits.grant_timeout_ms),
                 )) {
-                    // `valid` established an outstanding challenge on a
-                    // stream that is not invalidated, the only states that
-                    // accept a confirmation.
-                    Some(deadline) if stream.auth.transition(AuthEvent::Confirm).is_ok() => {
+                    // Transit and queue time can consume this shorter
+                    // lifetime even while the original challenge is live.
+                    // Check both clocks before notifying any adapter or
+                    // releasing held input, including a FIN on its own.
+                    Some(deadline)
+                        if !deadline.expired_at(now, wall_now)
+                            && stream.auth.transition(AuthEvent::Confirm).is_ok() =>
+                    {
                         stream.auth.deadline = deadline;
                         stream.auth.nonce.clear();
                         // The provider reads this before every host call, so a
@@ -10099,6 +10104,11 @@ impl M2Actor {
             // remains, and a RESET now would be one it never acknowledges.
             return Ok(());
         }
+        let initial_http_lapse = reset_reason == tunnel_protocol::reset_reason::AUTHORIZATION_STALE
+            && self
+                .streams
+                .get(&stream_id)
+                .is_some_and(M2Stream::awaiting_initial_http_grant);
         self.http_abort(stream_id, reset_reason);
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             // Counted once per stream. The expired-stream selection skips
@@ -10114,6 +10124,9 @@ impl M2Actor {
             }
             stream.pending.clear();
             stream.pending_bytes = 0;
+        }
+        if initial_http_lapse {
+            return self.http_initial_lapse(stream_id).await;
         }
         self.emit_terminal(PendingOutput {
             stream_id,
@@ -12745,6 +12758,94 @@ mod tests {
             assert!(!outcome.input_fin, "{case}");
             assert!(!outcome.awaiting_close, "{case}");
             assert_eq!(outcome.lapses, 1, "{case}");
+        }
+    }
+
+    /// A confirmation can be too late even when the original challenge and
+    /// operation are live. Exercise each clock alone, including the case
+    /// where there is no buffered DATA to trigger another deadline check.
+    #[tokio::test]
+    async fn elapsed_confirmation_cannot_authorize_even_without_held_data() {
+        for refresh in [false, true] {
+            for (held_data, held_fin) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                for (monotonic_age, wall_age) in [(2, 0), (0, 2), (2, 2)] {
+                    let (mut actor, key, mut receiver, _control) =
+                        test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+                    let mut stream = test_stream();
+                    if refresh {
+                        stream.auth.transition(AuthEvent::Confirm).expect("confirm");
+                        stream.auth.transition(AuthEvent::Refresh).expect("refresh");
+                    }
+                    let challenge = DualDeadline::new(
+                        Instant::now() - Duration::from_secs(monotonic_age),
+                        SystemTime::now() - Duration::from_secs(wall_age),
+                        Duration::from_secs(60),
+                    )
+                    .expect("live challenge");
+                    stream.auth.deadline = challenge;
+                    stream.auth.operation_deadline = challenge;
+                    actor.streams.insert(1, stream);
+                    if held_data {
+                        actor
+                            .handle_frame(
+                                key.clone(),
+                                Frame::data(1, 1, 1, 1, 0, vec![0, 0, 0, 1, 42]),
+                            )
+                            .await
+                            .expect("record held behind challenge");
+                        assert_eq!(actor.streams[&1].pending_bytes, 5);
+                    }
+                    if held_fin {
+                        actor
+                            .handle_frame(key, Frame::fin(1, 1, 1, 1 + u64::from(held_data), 0))
+                            .await
+                            .expect("FIN held behind challenge");
+                    }
+                    assert_eq!(
+                        actor.streams[&1].pending.len(),
+                        usize::from(held_data) + usize::from(held_fin)
+                    );
+                    assert!(!challenge.expired());
+                    actor
+                        .handle_authorization_confirmed(AuthorizationConfirmed::new(
+                            "confirmation",
+                            "challenge-message",
+                            actor.session.session_id.clone(),
+                            actor.session.epoch,
+                            1,
+                            "challenge",
+                            "nonce",
+                            "permission",
+                            1,
+                            500,
+                        ))
+                        .await
+                        .expect("stale confirmation resets only this stream");
+                    let stream = &actor.streams[&1];
+                    assert!(stream.auth.invalidated());
+                    assert!(!stream.auth.confirmed());
+                    assert!(!stream.input.fin());
+                    assert!(stream.pending.is_empty());
+                    assert_eq!(stream.pending_bytes, 0);
+                    assert_eq!(actor.auth_expired_streams, 1);
+                    let terminals: Vec<_> = drain_carrier_frames(&mut receiver)
+                        .into_iter()
+                        .filter(|frame| {
+                            matches!(
+                                frame.kind,
+                                FrameKind::Data | FrameKind::Fin | FrameKind::Reset
+                            )
+                        })
+                        .collect();
+                    assert_eq!(terminals.len(), 1);
+                    assert_eq!(
+                        terminals[0].reset_reason().expect("reset framing"),
+                        Some(tunnel_protocol::reset_reason::AUTHORIZATION_STALE)
+                    );
+                }
+            }
         }
     }
 

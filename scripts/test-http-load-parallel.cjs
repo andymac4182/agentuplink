@@ -7,7 +7,8 @@ if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
   const {EventEmitter} = require('node:events');
   const http2 = require('node:http2');
   const metrics = require(require('node:path').join(__dirname, 'http-load-metrics.cjs'));
-  const responseDelayMs = 600;
+  const direct = process.env.HTTP_LOAD_DIRECT_FIXTURE === '1';
+  const responseDelayMs = direct ? 20 : 600;
 
   http2.connect = () => {
     const connection = new EventEmitter();
@@ -42,7 +43,7 @@ if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
           request.complete = true;
           request.rstCode = 0;
           request.emit('response', {':status':200});
-          const label = index % 2 ? 'b' : 'a';
+          const label = direct || !(index % 2) ? 'a' : 'b';
           request.emit('data', Buffer.from(`${label}:${phase}:${index}\n`));
           const byte = process.env.HTTP_LOAD_INVALID_BODY === '1' ? 0 : 0x7a;
           request.emit('data', Buffer.alloc(256, byte));
@@ -72,16 +73,33 @@ if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
     warmup:2, requests:0, seconds:3, rate:4, h2WindowKiB:0,
   };
 
-  function runFixture(plan, env = {}) {
+  function runFixture(plan, env = {}, args = []) {
     const script = path.join(__dirname, 'http-load.cjs');
-    return JSON.parse(execFileSync(process.execPath, ['--require', __filename, script], {
+    return JSON.parse(execFileSync(process.execPath, ['--require', __filename, script, ...args], {
       env: {HTTP_LOAD_PARALLEL_FIXTURE: '1', ...env},
+      stdio: 'pipe',
       input: JSON.stringify(plan),
       encoding: 'utf8',
       timeout: 15_000,
       maxBuffer: 512 * 1024,
     }));
   }
+
+  test('caller control returns only totals and cannot be selected in a normal plan', () => {
+    const plan = {...config, selector:'a', profile:'upload', warmup:64, seconds:2, generatorWorkers:3,
+      rate:2950, concurrency:12, h2WindowKiB:5120, metricsPort:config.port};
+    const fixture = {HTTP_LOAD_DIRECT_FIXTURE:'1'};
+    const control = ['--caller-control'];
+    const result = runFixture(plan, fixture, control);
+    assert.deepEqual(Object.keys(result).sort(), ['callerCpuMs','count','elapsedMs','hostBusyPercent','p95Ms']);
+    assert.ok(result.count > 0 && result.elapsedMs >= 2000);
+    assert.throws(() => runFixture({...plan, selector:'group'}, fixture, control), {status:2});
+    assert.throws(() => runFixture({...plan, target:'aws'}, fixture, control), {status:2});
+    assert.throws(() => runFixture(plan, {...fixture, HTTP_LOAD_INVALID_BODY:'1'}, control), {status:2});
+    const regular = runFixture({...config, seconds:1, warmup:0, callerOnly:true});
+    assert.equal(regular.metrics.sampled.deviceSessions.min, 2);
+    assert.deepEqual(regular.failures, []);
+  });
 
   test('a fatal response stops the clock after outstanding calls finish', () => {
     const plan = {...config, seconds:30, warmup:0};

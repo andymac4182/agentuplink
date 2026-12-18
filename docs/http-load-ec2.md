@@ -112,6 +112,13 @@ time. Start the group first. Keep the chosen generator count fixed when
 comparing runs. Use one generator to reproduce the default, or try three
 to measure the effect of sharing the work across caller threads.
 
+On a host with Rust and a source checkout, the optional
+[direct caller control](http-load.md#check-the-caller-without-the-tunnel)
+takes about five additional minutes plus the release build. Run it
+separately from the tunnel, only if the remaining test budget also
+covers retrieval and teardown. The control measures total loopback
+throughput and cannot substitute for the three checks.
+
 ```bash
 for selector in group a b; do
   rc=0
@@ -139,7 +146,11 @@ python3 -I -B scripts/http-load-summary.py "$HOME" --cpu-path
 
 The summary command also works on the four collected reports in
 `cpu-small`, `cpu-medium`, `cpu-upload` and `cpu-download` on the operator's
-machine. Check for all seven roles in each report. A failed profiler leaves its
+machine. Check for all seven roles in each report. Compare the relay stage
+times, Redis script work and sampled resident memory with the caller's
+timeline and process CPU costs. The last table estimates concurrency,
+CPU and payload bandwidth at the target rate. Use the separate 335-second
+group check to measure sustained throughput. A failed profiler leaves its
 diagnostic incomplete even when all receipts match. Use the
 [timed request stages](http-load.md#follow-a-call-from-the-generator-to-the-origin-and-back)
 to investigate delays on machines without perf. Include the same

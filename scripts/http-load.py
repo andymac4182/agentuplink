@@ -68,6 +68,8 @@ def cli():
     p.add_argument("--warmup", type=int, default=2, help="untimed requests before each step")
     p.add_argument("--rate", type=int, help="cap starts per second, e.g. 250 locally or 4 on a shared route")
     p.add_argument("--require-rotation", action="store_true", help="verify each local or laptop exit rotates")
+    p.add_argument("--exit-start-gap-seconds", type=int,
+                   help="start B 1 to 30 seconds after A is ready (local group with --require-rotation only)")
     p.add_argument("--connection", choices=["reuse", "fresh", "h2"], default="reuse",
                    help="caller HTTP/1.1 keep-alive, new TLS for every call, or multiplexed HTTP/2")
     p.add_argument("--generator-workers", type=int, default=1,
@@ -187,6 +189,10 @@ def plan(args):
             "Timed demo tests require --profiles small with one level and a reusable connection.")
     require(not args.require_rotation or args.target != "aws" and (args.seconds or 0) >= 310,
             "Rotation checks require at least --seconds 310 on the local or laptop fixture.")
+    require(args.exit_start_gap_seconds is None or
+            local and args.selector in (None, "group") and args.require_rotation and
+            1 <= args.exit_start_gap_seconds <= 30,
+            "Use --exit-start-gap-seconds 1 to 30 for a local group with --require-rotation.")
     for limit in [args.min_rps, args.min_exit_rps, args.max_p95_ms, args.max_interval_p95_ms]:
         require(limit is None or math.isfinite(limit) and limit > 0, "Thresholds must be positive and finite.")
     stages = []
@@ -404,8 +410,9 @@ class Origin:
 
 
 class LoadStack(demo.LocalDemo):
-    def __init__(self, layout, profile, delay, close=False, observer=None, path_timing=False):
+    def __init__(self, layout, profile, delay, close=False, observer=None, path_timing=False, *, start_gap=None):
         super().__init__(layout)
+        self.start_gap = start_gap
         self.observer = observer
         self.sizes = PROFILES[profile][:2]
         self.delay = delay
@@ -418,6 +425,14 @@ class LoadStack(demo.LocalDemo):
 
     def child_environment(self, role):
         return self.observer.environment(role) if self.observer else {}
+
+    def start_client(self, name):
+        # The owner starts each rotation clock when the session is established.
+        # Stagger setup only. Both exits must still be ready before measurement.
+        if name == "b" and self.start_gap is not None:
+            self._wait_for_direct("a")
+            time.sleep(self.start_gap)
+        super().start_client(name)
 
     def _start_status(self):
         for name, port in (("a", self.layout.status_a_port), ("b", self.layout.status_b_port)):
@@ -872,7 +887,10 @@ def local_profile(args, stages, report, profile, layout):
         sys.path.insert(0, str(HERE))
         from http_load_profile import Profile
         observer = Profile(args.observer, layout.root)
-    stack = LoadStack(layout, profile, args.delay_ms, args.origin_close, observer, args.path_timing)
+    stack = LoadStack(layout, profile, args.delay_ms, args.origin_close, observer, args.path_timing,
+                      start_gap=args.exit_start_gap_seconds)
+    if args.exit_start_gap_seconds is not None:
+        report["exitStartGapSeconds"] = args.exit_start_gap_seconds
     selector = report["selector"]
     config = dict(port=layout.consumer_port, metricsPort=stack.metrics, ca=layout.consumer_ca.read_text(),
                   id={"group":layout.group_id, "a":layout.client_a_id, "b":layout.client_b_id}[selector],

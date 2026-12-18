@@ -897,8 +897,8 @@ async function workerThreadMain() {
   }
 }
 
-async function runParallelStep(c, sizes) {
-  const metrics = require('./http-load-metrics.cjs');
+async function runParallelStep(c, sizes, callerOnly) {
+  const metrics = callerOnly ? null : require('./http-load-metrics.cjs');
   const local = c.target === 'local';
   const workerCount = c.generatorWorkers;
   const state = new Int32Array(new SharedArrayBuffer(PARALLEL_SHARED_BYTES));
@@ -1066,6 +1066,7 @@ async function runParallelStep(c, sizes) {
   let polling, sampler;
   const samples = [];
   const sample = async () => {
+    if (!metrics) return;
     try {
       const value = await metrics.sample(c.metricsPort);
       if (samples.length < maxMetricSamples) samples.push(value);
@@ -1098,7 +1099,7 @@ async function runParallelStep(c, sizes) {
       // paced plan may have more nominal slots than the local safety cap, but
       // it must never claim beyond that cap.
       const ceiling = c.rate ? Math.min(maxLocalCalls, c.rate * c.seconds) : maxLocalCalls;
-      sampler = setInterval(() => {
+      if (metrics) sampler = setInterval(() => {
         if (!polling) polling = sample().finally(() => { polling = null; });
       }, 1000);
       const done = waitPhase('done');
@@ -1197,10 +1198,10 @@ function hostTicks() {
   return {cores:cpus.length, idle, busy};
 }
 
-async function runStep(c) {
+async function timedStep(c, callerOnly) {
   const sizes = validate(c);
   const before = c.target === 'local' ? hostTicks() : null;
-  const step = (c.generatorWorkers ?? 1) > 1 ? await runParallelStep(c, sizes) : await runSingleStep(c);
+  const step = (c.generatorWorkers ?? 1) > 1 ? await runParallelStep(c, sizes, callerOnly) : await runSingleStep(c);
   if (before) {
     const after = hostTicks();
     const busy = after.busy - before.busy;
@@ -1210,6 +1211,25 @@ async function runStep(c) {
     }
   }
   return step;
+}
+
+function runStep(c) {
+  return timedStep(c, false);
+}
+
+// A separate entry point just for the caller_capacity example. This is
+// never a field of a normal load plan. Return totals, never exit rates.
+async function callerControl(c) {
+  if (c.target !== 'local' || c.connection !== 'h2' || c.selector !== 'a' || c.port !== c.metricsPort ||
+      !['upload', 'download'].includes(c.profile) || c.phase !== 0 || c.warmup !== 64 ||
+      c.concurrency !== 12 || c.rate !== 2950 || c.h2WindowKiB !== 5120 || c.pathTiming ||
+      ![3, 6].includes(c.generatorWorkers) || ![2, 16].includes(c.seconds)) throw Error('invalid control');
+  const s = await timedStep(c, true);
+  if (s.failures.length || s.failed || s.unknownPosts || !s.ok || s.ok !== s.attempted ||
+      s.exits.a !== s.ok || s.warmupExits.a !== c.warmup || s.peakInFlight > c.concurrency ||
+      s.elapsedMs < c.seconds * 1000 || s.metrics) throw Error('incomplete control');
+  return {count:s.ok, elapsedMs:s.elapsedMs, p95Ms:s.latencyMs.p95,
+    callerCpuMs:s.generatorCpuMs, hostBusyPercent:s.hostBusyPercent};
 }
 
 module.exports = {validate, classify, stats, parsePathTiming, pathTimingStats, runStep};
@@ -1226,7 +1246,8 @@ if (!isMainThread) {
       raw += chunk;
       if (raw.length > 65536) throw Error('configuration');
     }
-    const step = await runStep(JSON.parse(raw));
+    const plan = JSON.parse(raw);
+    const step = process.argv[2] === '--caller-control' ? await callerControl(plan) : await runStep(plan);
     process.stdout.write(JSON.stringify(step) + '\n');
   })().catch(() => {
     console.error('Load step setup, warm-up or metrics failed. Check the fixture and hybrid TLS.');

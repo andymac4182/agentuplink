@@ -40,6 +40,25 @@ const timings = [
   ['download', '4 MiB reply', [2.699, 0.011, 0.002, 0.927, 38.409, 42.048], [12.621, 9.729, 0.352, 4.641, 0.842, 28.185]],
 ];
 
+// Total user-space samples, SHA-256 and AES/GCM, pooled by sample count.
+const sampled = {
+  small: [2356, 2, 51],
+  medium: [3515, 156, 249],
+  upload: [3890, 433, 509],
+  download: [2719, 441, 539],
+};
+
+function profileFinding(id, elapsed) {
+  const [samples, sha, aes] = sampled[id];
+  const [description, duration] = id === 'download'
+    ? ['receiving and checking the reply after headers arrived', elapsed[4]]
+    : id === 'upload'
+      ? ['transferring and checking the upload', elapsed[1]]
+      : ['getting the request to the origin', elapsed[0]];
+  const fraction = n => (100 * n / samples).toFixed(2) + '%';
+  return `<p data-sample-breakdown><strong>${(100 * duration / elapsed.at(-1)).toFixed(1)}% of elapsed time</strong> went to ${description}. Across ${samples.toLocaleString('en-US')} user-space CPU samples from all seven processes, SHA-256 accounted for <strong>${fraction(sha)}</strong> and AES/GCM for <strong>${fraction(aes)}</strong>.</p>`;
+}
+
 function timeSeries(heading, labels, values) {
   const total = values.at(-1);
   const rows = labels.map((name, i) => {
@@ -59,6 +78,7 @@ function requestBreakdown() {
         ${timeSeries('Elapsed', stages, elapsed)}
         ${timeSeries('CPU time', processes, cpu)}
       </div>
+      ${profileFinding(id, elapsed)}
     </figure>`).join('');
 }
 
@@ -124,10 +144,12 @@ function render() {
       </table>
       <p>One 64-core Graviton host ran the caller, relay, Redis, both exits and both origins over loopback with build <code>de3baddd</code>. Each size ran for 335 seconds with 12 requests in flight. Both tunnels rotated and all 2,420,061 responses matched origin receipts.</p>
       <p>The averages hide a brief slowdown. In the second when both exits rotated, small replies fell to 742 per exit and the 64 KiB workload fell to 740. Both returned above target the next second.</p>
+      <p>In a <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#reducing-the-pause-during-data-rotation">separate laptop test</a>, the writer woke the relay as soon as it finished sending queued data. At 250 requests/s across the group, the median number of small replies in the eight seconds around rotation rose from 1,885 to 1,991. The AWS results above predate this change.</p>
       <p>CloudFront, Envoy and internet transit were outside this test. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#isolated-aws-host">Review the measurements</a>.</p>
       <h3>Where a request spent time</h3>
       <p>We profiled the same two exits in separate 20-second runs. Elapsed time follows the request from the caller to the origin and back. CPU time adds work across seven processes, some running in parallel. Each bar shows a share of its column total.</p>
       <div class="load-breakdown" aria-live="polite">${requestBreakdown()}</div>
+      <p>The <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#how-much-cpu-work-was-hashing">CPU samples</a> exclude waiting and kernel time. During a large reply, an exit can spend much of the request <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#waiting-for-http-credit-on-one-data-socket">waiting for the relay</a> to consume data and allow more bytes through.</p>
       <p>These <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#end-to-end-cpu-and-timing-on-64-cores">AWS profiles</a> cover 144,522 requests over direct mTLS. The measurements stay fixed when you change the estimated rate, exit count or round trip.</p>
     </section>
     <h3>Measure your deployment</h3>
@@ -138,8 +160,10 @@ python3 -I -B scripts/http-load.py capacity</code></pre>
     <p>The capacity check requires <strong>1,000 successful requests per second on each exit</strong> for each of the four sizes. Each size runs for 335 seconds and both tunnels must rotate. Allow about 23 minutes plus setup. A fast small response cannot offset a slower 4 MiB download. Measure on the hardware and network you intend to use.</p>
     <p>Open the HTML report and check the lowest per-exit average. The one-second breakdown shows when each exit dipped below target, including during rotation. Compare time to first byte with body transfer time as concurrency rises.</p>
     <h3 id="profile">Find the bottleneck</h3>
-    <p>Pin a run to one exit to separate tunnel speed from group balancing. Repeat with three caller threads to check whether the load generator is the limit. Each exit still has one control WebSocket and one data WebSocket. A replacement data socket overlaps briefly during rotation.</p>
-    <pre><code>python3 -I -B scripts/http-load.py capacity --selector a
+    <p>Run the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#check-the-caller-without-the-tunnel">direct caller check</a> first. It measures large transfers to a local TLS listener without the tunnel. Compare its total rate with 2,000 requests/s for two exits. If it falls short, give the caller more capacity before sizing the relay.</p>
+    <p>Then pin a run to one exit to separate tunnel speed from group balancing. Repeat with three caller threads. Each exit has one control WebSocket and one data WebSocket. A replacement data socket overlaps briefly during rotation.</p>
+    <pre><code>cargo run --release --locked -p tunnel-test-harness --example caller_capacity -- --measure
+python3 -I -B scripts/http-load.py capacity --selector a
 python3 -I -B scripts/http-load.py capacity --selector a --generator-workers 3
 python3 -I -B scripts/http-load.py profile --mode cpu --payload download
 python3 -I -B scripts/http-load.py profile --mode cpu --payload upload
@@ -150,6 +174,7 @@ for size in small medium upload download; do
 done
 python3 -I -B scripts/http-load-summary.py "$profiles" --cpu-path</code></pre>
     <p>Use <code>cpu-path</code> to sample all seven processes together. The report shows how long the caller waited for the origin, how long the upload took and how much time passed after response headers arrived. Check the relay stages and Redis work to narrow down a slow first byte.</p>
+    <p>In <strong>Serialized work</strong>, compare each <strong>ms/s</strong> estimate with 1,000. The relay command loop and Redis run in parallel, each with its own time budget. In the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#relay-work-and-memory-in-the-64-core-profiles">Graviton example</a>, serving 2,000 large replies per second at the measured cost would take about 910 ms of relay command time and 313 ms of Redis script time each second.</p>
     <p>For a lighter <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#follow-a-call-from-the-generator-to-the-origin-and-back">request timing test</a>, compare the group with a single exit. Add <code>--redis-rtt-ms 2</code> to simulate two extra milliseconds per round trip to the catalog. The tests use local TLS connections and synthetic data.</p>
     <pre><code>python3 -I -B scripts/http-load.py local --selector group --connection h2 --profiles small,download --steps 1,12 --requests 64 --path-timing
 python3 -I -B scripts/http-load.py local --selector a --connection h2 --profiles small,download --steps 1,12 --requests 64 --path-timing</code></pre>
@@ -158,6 +183,7 @@ python3 -I -B scripts/http-load.py local --selector a --connection h2 --profiles
     <details class="replay-cost">
       <summary>Why SHA-256 shows up on large transfers</summary>
       <p id="replay-cost">If the acknowledgement for frame 42 gets lost, the sender can replay it during recovery. The sequence number lets the receiver ignore duplicate frames. A 32-byte fingerprint lets it reject a different payload claiming to be frame 42. The relay does this work on downloads and the exit does it on uploads.</p>
+      <p>How much time does that cost? In <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#does-skipping-the-replay-hash-make-http-faster">1,121,528 verified group requests</a> on an M1 Pro, skipping the DATA fingerprint raised per-exit throughput by a median 16.7% for 4 MiB replies and 7.3% for 1 MiB uploads. The test kept TLS and rejected every replay. The release keeps the fingerprint so recovery can accept matching frames.</p>
       <p>SHA-256 is suitable for this local comparison on a post-quantum tunnel. The fingerprint stays on the receiver. Changing it would leave the TLS key exchange and certificate signatures unchanged. If your policy requires NIST Category 3 or higher for every collision check, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#does-the-replay-hash-need-to-change-for-post-quantum-tls">review how NIST classifies SHA-256 and SHA-384</a>.</p>
       <p>The receiver hashes the first copy because it may have already forwarded and released those bytes when a duplicate arrives. It keeps fingerprints for the last 128 contiguous frames in each stream direction. At 64 KiB per frame, 8 MiB of payloads leave just 4 KiB of hashes plus bookkeeping. Older duplicates still get ignored while session state survives, but the receiver can no longer compare their contents. A transport acknowledgement cannot tell you whether an upstream POST succeeded.</p>
       <p>On the 64-core AWS host, SHA-256 accounted for 33.6% of relay samples during 4 MiB replies and 30.0% of exit samples during 1 MiB uploads. AES/GCM used 20.1% of relay samples on those replies. The user-space CPU samples cover established connections. They cannot tell you the cost of a new handshake.</p>

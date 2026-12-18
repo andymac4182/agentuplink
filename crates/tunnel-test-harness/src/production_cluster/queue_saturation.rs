@@ -1548,7 +1548,9 @@ async fn run_saturation(
 
     // Correlate the exact rotation attempt: the scheduled handover that
     // follows must replace the carrier this gate paused.
-    let rotation = wait_for_correlated_rotation(owner_relay, device_id, paused_generation).await?;
+    let rotation =
+        wait_for_correlated_rotation(owner_relay, device_id, paused_generation, device_proxy)
+            .await?;
 
     for stream in surviving.iter_mut() {
         let _ = stream.close().await;
@@ -1944,9 +1946,21 @@ async fn wait_for_correlated_rotation(
     owner: &ProductionRelay,
     device_id: Uuid,
     paused_generation: u64,
+    device_proxy: &ProxyHandle,
 ) -> Result<RotationCorrelation> {
     let deadline = Instant::now() + ROTATION_TIMEOUT;
     let overlap_ms = SATURATION_ROTATION.overlap_seconds.saturating_mul(1_000);
+    // A fast handover can start and finish between two snapshot polls.
+    // After proving physical drain and sibling progress, hold delivery of
+    // the first scheduled PREPARE until two independent owner snapshots see
+    // the same candidate on the paused generation. The owner's timer and
+    // absolute overlap deadline keep running. Leave later rotations at full
+    // speed. run_with_proxy also releases the barrier on every error path.
+    device_proxy.pause_all().await?;
+    let hold_deadline = Instant::now()
+        + Duration::from_secs(
+            SATURATION_ROTATION.interval_seconds + SATURATION_ROTATION.overlap_seconds,
+        );
     let mut observed_candidate_for_paused_carrier = false;
     let mut first_committed_generation = None;
     let mut highest_generation = paused_generation;
@@ -1970,10 +1984,14 @@ async fn wait_for_correlated_rotation(
             )));
         }
         highest_generation = highest_generation.max(observation.active_generation);
-        if observation.active_generation == paused_generation
-            && observation.candidate_generation.is_some()
+        if !observed_candidate_for_paused_carrier
+            && (observation.active_generation != paused_generation
+                || Instant::now() >= hold_deadline)
         {
-            observed_candidate_for_paused_carrier = true;
+            return Err(HarnessError::Process(format!(
+                "queue saturation missed the first scheduled attempt on generation {paused_generation}: active={} candidate={:?}",
+                observation.active_generation, observation.candidate_generation
+            )));
         }
         if let (Some(candidate), Some(started), Some(attempt_deadline)) = (
             observation.candidate_generation,
@@ -1989,6 +2007,12 @@ async fn wait_for_correlated_rotation(
                         deadline_never_extended = false;
                     }
                     *samples = samples.saturating_add(1);
+                    if !observed_candidate_for_paused_carrier
+                        && candidate == paused_generation.saturating_add(1)
+                    {
+                        device_proxy.resume_all().await?;
+                        observed_candidate_for_paused_carrier = true;
+                    }
                 }
                 None => {
                     if attempt_deadline.saturating_sub(started) > overlap_ms {

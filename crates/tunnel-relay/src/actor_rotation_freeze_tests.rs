@@ -374,22 +374,16 @@ impl FreezeFixture {
             .expect("fixture stream")
     }
 
+    fn rotation(&self) -> &super::RotationRuntime {
+        self.session().rotation.as_ref().expect("fixture rotation")
+    }
+
     fn phase(&self) -> RotationPhase {
-        self.session()
-            .rotation
-            .as_ref()
-            .expect("fixture rotation")
-            .state
-            .phase()
+        self.rotation().state.phase()
     }
 
     fn rotation_status(&self) -> tunnel_protocol::rotation::RotationStatus {
-        self.session()
-            .rotation
-            .as_ref()
-            .expect("fixture rotation")
-            .state
-            .status()
+        self.rotation().state.status()
     }
 
     /// The attempt's absolute overlap deadline.  Deterministic regressions pass
@@ -521,6 +515,15 @@ impl FreezeFixture {
         sequenced(&before)
     }
 
+    /// Drive the writer's actual completion path once the test has drained
+    /// any frames that precede the barrier.
+    fn signal_barrier(&mut self) {
+        let Ok(DataOutbound::Barrier(done)) = self.old_rx.try_recv() else {
+            panic!("expected the barrier at the front of the old writer");
+        };
+        super::signal_writer_barrier(&self.actor.command_tx, &self.old_carrier, done);
+    }
+
     fn relay_fence(&self) -> &FenceSnapshot {
         self.relay_fence
             .as_ref()
@@ -537,6 +540,11 @@ impl FreezeFixture {
     /// `connector_frozen` for a roster that also holds finite echoes:
     /// `(stream ID, connector last emitted)` per roster entry.
     async fn connector_frozen_streams(&mut self, fences: &[(u64, u64)]) {
+        self.send_connector_fence(fences).await;
+        self.receive_relay_fence();
+    }
+
+    async fn send_connector_fence(&mut self, fences: &[(u64, u64)]) {
         let snapshot = FenceSnapshot::new(
             self.snapshot_id.clone(),
             fences
@@ -557,6 +565,9 @@ impl FreezeFixture {
                 },
             )
             .await;
+    }
+
+    fn receive_relay_fence(&mut self) {
         assert_eq!(self.phase(), RotationPhase::Draining);
         let frozen = self
             .drain_control()
@@ -970,6 +981,180 @@ async fn recovery_candidate_retry_releases_deferred_hold_budget() {
 #[tokio::test]
 async fn recovery_candidate_retry_releases_unclassified_hold_budget() {
     assert_candidate_retry_releases_recovery_hold(true, "retry-unclassified-hold").await;
+}
+
+#[tokio::test]
+async fn writer_barrier_wake_progresses_either_fence_order_without_a_tick() {
+    for peer_first in [false, true] {
+        let mut fixture = FreezeFixture::new("barrier-order", false);
+        let _active = fixture.write(b"active");
+        assert_eq!(sequenced(&drain_data(&mut fixture.old_rx)).len(), 1);
+        fixture.quiesce();
+        let mut held = fixture.write(b"held");
+        if peer_first {
+            fixture.send_connector_fence(&[(STREAM_ID, 0)]).await;
+            assert_eq!(fixture.phase(), RotationPhase::Quiescing);
+            assert!(fixture.drain_control().is_empty());
+        }
+        fixture.signal_barrier();
+        let command = fixture.actor.rx.try_recv().expect("writer wakes the actor");
+        assert_eq!(
+            command.http_maintenance_scope(),
+            super::HttpMaintenanceScope::Session(fixture.key.scope())
+        );
+        fixture.actor.handle(command).await;
+        fixture.relay_fence = fixture.rotation().fences.own().cloned();
+        assert_eq!(fixture.relay_fence().entries[0].last_emitted, 1);
+        if peer_first {
+            fixture.receive_relay_fence();
+        } else {
+            assert_eq!(fixture.phase(), RotationPhase::Quiescing);
+            fixture.connector_frozen(0).await;
+        }
+        // A duplicate never takes the place of a drain proof.
+        fixture
+            .actor
+            .handle(super::Command::PollWriterBarrier(
+                fixture.old_carrier.clone(),
+            ))
+            .await;
+        assert_eq!(fixture.phase(), RotationPhase::Draining);
+        assert!(fixture.drain_control().is_empty());
+        assert_held(&mut held, "waiting for drain");
+        fixture.connector_drained().await;
+        assert!(sequenced(&drain_data(&mut fixture.old_rx)).is_empty());
+        assert!(sequenced(&drain_data(&mut fixture.candidate_rx)).is_empty());
+        fixture.connector_committed().await;
+        assert_eq!(
+            sequenced(&drain_data(&mut fixture.candidate_rx)),
+            vec![(FrameKind::Data, 2, fixture.attempt.new_generation)]
+        );
+        assert_held(&mut held, "transport commit cannot complete an operation");
+    }
+}
+
+#[tokio::test]
+async fn writer_barrier_wake_requires_matching_carrier_and_pending_one_shot() {
+    let mut fixture = FreezeFixture::new("barrier-stale", false);
+    fixture.quiesce();
+    let active = fixture.old_carrier.clone();
+    fixture
+        .actor
+        .handle(super::Command::PollWriterBarrier(active.clone()))
+        .await;
+    assert!(fixture.rotation().fences.own().is_none());
+    fixture.signal_barrier();
+    for alter in 0..6 {
+        let mut stale = active.clone();
+        match alter {
+            0 => stale.session.tenant_id = Uuid::nil(),
+            1 => stale.session.device_id = Uuid::nil(),
+            2 => stale.session.session_id.push('x'),
+            3 => stale.session.epoch += 1,
+            4 => stale.generation += 1,
+            _ => stale.connection_id.push('x'),
+        }
+        fixture
+            .actor
+            .handle(super::Command::PollWriterBarrier(stale))
+            .await;
+        assert!(fixture.rotation().barrier_rx.is_some());
+    }
+    let command = fixture
+        .actor
+        .rx
+        .try_recv()
+        .expect("real completion is queued");
+    fixture.actor.handle(command).await;
+    assert!(fixture.rotation().fences.own().is_some());
+}
+
+#[tokio::test]
+async fn writer_barrier_wake_keeps_tick_fallback_when_mailbox_is_full() {
+    let mut fixture = FreezeFixture::new("barrier-full", false);
+    fixture.quiesce();
+    let tx = fixture.actor.command_tx.clone();
+    let permits = tx
+        .try_reserve_many(tx.max_capacity())
+        .expect("empty mailbox");
+    fixture.signal_barrier();
+    drop(permits);
+    assert!(fixture.actor.rx.try_recv().is_err());
+    assert!(fixture.rotation().fences.own().is_none());
+    fixture.actor.tick().await;
+    assert!(fixture.rotation().fences.own().is_some());
+}
+
+#[tokio::test]
+async fn writer_barrier_wake_cannot_prove_a_flush_when_the_writer_dropped_the_barrier() {
+    let mut fixture = FreezeFixture::new("barrier-drop", false);
+    fixture.quiesce();
+    let Ok(DataOutbound::Barrier(done)) = fixture.old_rx.try_recv() else {
+        panic!("writer must have a barrier");
+    };
+    drop(done);
+    fixture.send_connector_fence(&[(STREAM_ID, 0)]).await;
+    fixture
+        .actor
+        .handle(super::Command::PollWriterBarrier(
+            fixture.old_carrier.clone(),
+        ))
+        .await;
+    assert!(fixture.rotation().fences.own().is_none());
+    assert!(fixture.drain_control().is_empty());
+    assert_eq!(fixture.phase(), RotationPhase::Quiescing);
+}
+
+#[tokio::test]
+async fn writer_barrier_wake_crossing_candidate_loss_does_not_release_the_old_writer() {
+    let mut fixture = FreezeFixture::new("barrier-abort", false);
+    fixture.quiesce();
+    let mut held = fixture.write(b"waiting");
+    let abort_id = fixture.abort_by_candidate_loss().await;
+    fixture.signal_barrier();
+    let wake = fixture.actor.rx.try_recv().expect("late writer wake");
+    fixture.actor.handle(wake).await;
+    assert_eq!(fixture.phase(), RotationPhase::Aborting);
+    assert!(fixture.rotation().barrier_rx.is_none());
+    assert!(fixture.rotation().fences.own().is_none());
+    assert!(fixture.drain_control().is_empty());
+    assert!(sequenced(&drain_data(&mut fixture.old_rx)).is_empty());
+    assert_held(&mut held, "waiting for abort");
+    fixture.connector_aborted(&abort_id).await;
+    assert_eq!(
+        sequenced(&drain_data(&mut fixture.old_rx)),
+        vec![(FrameKind::Data, 1, fixture.attempt.old_generation)]
+    );
+}
+
+#[tokio::test]
+async fn writer_barrier_wake_skips_cancelled_attempt_and_cannot_extend_deadline() {
+    let mut fixture = FreezeFixture::new("barrier-cancel", false);
+    fixture.quiesce();
+    fixture
+        .actor
+        .session_mut(&fixture.key)
+        .expect("session")
+        .rotation
+        .as_mut()
+        .expect("rotation")
+        .barrier_rx = None;
+    fixture.signal_barrier();
+    assert!(fixture.actor.rx.try_recv().is_err());
+
+    let mut fixture = FreezeFixture::new("barrier-expired", false);
+    fixture.quiesce();
+    let deadline = fixture.overlap_deadline_ms();
+    fixture.signal_barrier();
+    fixture
+        .actor
+        .writer_barrier_wake_at(&fixture.old_carrier, deadline)
+        .await;
+    assert!(fixture.actor.session_for(&fixture.key).is_none());
+    assert_eq!(
+        fixture.actor.session_terminal_events.back().unwrap().reason,
+        "ROTATION_DEADLINE_EXPIRED"
+    );
 }
 
 #[tokio::test]
@@ -2964,16 +3149,24 @@ async fn in_flight_frames_before_frozen_within_the_fence_are_admitted() {
 
 /// Turn the fixture stream into an admitted `http-forward/1` stream.
 fn attach_http(fixture: &mut FreezeFixture) -> super::http_stream::HttpStreamWatchers {
+    attach_http_stream(fixture, STREAM_ID, super::HTTP_FORWARD_STREAM_OPERATION)
+}
+
+fn attach_http_stream(
+    fixture: &mut FreezeFixture,
+    stream_id: u64,
+    operation: &str,
+) -> super::http_stream::HttpStreamWatchers {
     let frozen = super::RelayActor::rotation_frozen(fixture.session());
     let (state, watchers) =
-        super::HttpStreamState::new(frozen, super::wire::M2_INITIAL_WINDOW_BYTES);
+        super::HttpStreamState::new(frozen, super::wire::M2_INITIAL_WINDOW_BYTES, operation);
     fixture
         .actor
         .sessions
         .get_mut(&fixture.key.scope())
         .expect("fixture session")
         .streams
-        .get_mut(&STREAM_ID)
+        .get_mut(&stream_id)
         .expect("fixture stream")
         .http = Some(state);
     watchers
@@ -3524,6 +3717,131 @@ async fn m6c151_refused_http_fin_is_retried_and_the_session_survives() {
     // The next deadline check therefore has nothing to fail closed on.
     fixture.actor.tick().await;
     assert!(fixture.session_alive());
+}
+
+/// ACK and WINDOW_UPDATE queued after the barrier can both vanish with
+/// the old transport. The next reply needs replay space as well as credit.
+#[tokio::test]
+async fn scheduled_commit_reissues_credit_consumed_during_drain() {
+    for operation in [
+        super::FS_STREAM_OPERATION,
+        super::HTTP_FORWARD_STREAM_OPERATION,
+    ] {
+        for (full, read_before_tick) in [(false, false), (true, false), (true, true)] {
+            let mut fixture = FreezeFixture::new("drain-credit", false);
+            let _watchers = attach_http_stream(&mut fixture, STREAM_ID, operation);
+            let prior = fixture
+                .stream()
+                .sequence
+                .direction(Direction::ConnectorToRelay)
+                .receive_credit();
+            fixture.quiesce();
+            assert!(fixture.complete_barrier().is_empty());
+            fixture.connector_frozen(1).await;
+            let old = fixture.attempt.old_generation;
+            let new = fixture.attempt.new_generation;
+            let payload = vec![5; 4096];
+            fixture
+                .connector_frame(Frame::data(1, old, STREAM_ID, 1, 0, payload.clone()))
+                .await;
+            let (tx, mut rx) = oneshot::channel();
+            fixture
+                .actor
+                .read_http_stream(&fixture.key, STREAM_ID, OPERATION_ID, tx);
+            assert!(matches!(rx.try_recv(), Ok(super::HttpRead::Data(body)) if body == payload));
+            let mut expected = prior + payload.len() as u64;
+            // The old writer accepted both messages but delivered neither.
+            let old_frames = drain_data(&mut fixture.old_rx);
+            assert!(old_frames.iter().any(|item| matches!(item,
+                Observed::Frame(frame) if frame.kind == FrameKind::Ack && frame.ack == 1
+                && frame.stream_id == STREAM_ID && frame.generation == old
+            )));
+            assert!(fixture.session().owed_acks.is_empty());
+            assert!(old_frames.iter().any(|item| matches!(item,
+                Observed::Frame(frame) if frame.kind == FrameKind::WindowUpdate
+                && frame.stream_id == STREAM_ID && frame.generation == old && frame.window == expected
+            )));
+            fixture.connector_drained().await;
+            let mut before = fixture.retained_cursors();
+            let candidate = fixture
+                .rotation()
+                .candidate
+                .as_ref()
+                .expect("candidate")
+                .tx
+                .clone();
+            let held = full.then(|| {
+                candidate
+                    .try_reserve_many(candidate.max_capacity())
+                    .expect("unused candidate")
+            });
+            fixture.connector_committed().await;
+            assert_eq!(fixture.stream().credit_reissue_pending, full);
+            assert_eq!(fixture.session().owed_acks.contains_key(&STREAM_ID), full);
+            drop(held);
+            if read_before_tick {
+                // Another read can get there first. Its newer limit also
+                // covers the lost one, with no follow-up update due.
+                fixture
+                    .actor
+                    .inbound_data(
+                        fixture.candidate_carrier.clone(),
+                        Frame::data(1, new, STREAM_ID, 2, 0, payload.clone())
+                            .encode()
+                            .unwrap(),
+                    )
+                    .await;
+                let acks = drain_data(&mut fixture.candidate_rx);
+                assert!(acks.iter().all(|item| matches!(item,
+                    Observed::Frame(frame) if frame.kind == FrameKind::Ack
+                    && frame.stream_id == STREAM_ID && frame.generation == new
+                )));
+                assert!(matches!(acks.last(), Some(Observed::Frame(frame)) if frame.ack == 2));
+                let (tx, mut rx) = oneshot::channel();
+                fixture
+                    .actor
+                    .read_http_stream(&fixture.key, STREAM_ID, OPERATION_ID, tx);
+                assert!(
+                    matches!(rx.try_recv(), Ok(super::HttpRead::Data(body)) if body == payload)
+                );
+                expected += payload.len() as u64;
+                before = fixture.retained_cursors();
+            } else if full {
+                assert!(fixture.candidate_rx.is_empty());
+                fixture.actor.tick().await;
+            }
+            assert!(!fixture.stream().credit_reissue_pending);
+            assert!(fixture.session().owed_acks.is_empty());
+            assert!(fixture.session().flow_control_owed_deadline.is_idle());
+            let frames = drain_data(&mut fixture.candidate_rx);
+            // Both controls are cumulative. The tick can queue them in
+            // the opposite order from activation.
+            assert_eq!(frames.len(), if read_before_tick { 1 } else { 2 });
+            if !read_before_tick {
+                assert!(
+                    frames
+                        .iter()
+                        .any(|item| matches!(item, Observed::Frame(frame)
+                    if frame.kind == FrameKind::Ack && frame.ack == 1
+                    && frame.generation == new && frame.stream_id == STREAM_ID))
+                );
+            }
+            assert!(
+                frames
+                    .iter()
+                    .any(|item| matches!(item, Observed::Frame(frame)
+                if frame.kind == FrameKind::WindowUpdate && frame.window == expected
+                && frame.generation == new && frame.stream_id == STREAM_ID))
+            );
+            assert_eq!(
+                fixture.retained_cursors(),
+                before,
+                "reissue never adds credit or sequences"
+            );
+            fixture.actor.tick().await;
+            assert!(fixture.candidate_rx.is_empty());
+        }
+    }
 }
 
 #[tokio::test]
@@ -4558,6 +4876,9 @@ async fn an_http_stream_is_forgotten_at_its_own_close_once_its_proof_is_complete
     assert_eq!(forgets[0].stream_id, STREAM_ID);
     assert_eq!(forgets[0].operation_id, OPERATION_ID);
 }
+
+#[path = "actor_http_status_tests.rs"]
+mod http_status_tests;
 
 /// Task row M7-C98, the relay half.  Since M7-C98 the connector resumes its
 /// writer on the activated carrier as soon as it has sent

@@ -14,6 +14,7 @@ on:
           - latency
           - path
           - capacity
+          - caller
           - sockets
           - replay
         default: all
@@ -58,7 +59,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends redis-server
           rustup toolchain install 1.100.1 --profile minimal
       - name: Build the locked release binaries
-        if: ${{ inputs.suite != 'sockets' && inputs.suite != 'replay' }}
+        if: ${{ inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' }}
         run: cargo build --locked --release --bins -p tunnel-relay -p tunnel-exit-node
       - name: Compare receiver fingerprints using disposable builds
         if: ${{ inputs.suite == 'replay' }}
@@ -69,7 +70,7 @@ jobs:
           python3 -IB scripts/http-load-replay.py "$RUNNER_TEMP/http-load/replay"
           cat "$RUNNER_TEMP/http-load/replay/comparison.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure validated requests and reconcile origin receipts
-        if: ${{ inputs.suite != 'sockets' && inputs.suite != 'replay' }}
+        if: ${{ inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -132,6 +133,16 @@ jobs:
       - name: Show per-exit rates and receipt checks even when a target is missed
         if: ${{ !cancelled() && (inputs.suite == 'capacity' || inputs.suite == 'all') }}
         run: python3 -I -B scripts/http-load-summary.py "$RUNNER_TEMP/http-load" >> "$GITHUB_STEP_SUMMARY"
+      - name: Measure the caller and a TLS listener without the tunnel
+        if: ${{ !cancelled() && (inputs.suite == 'caller' || inputs.suite == 'capacity' || inputs.suite == 'all') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/http-load/caller"
+          cargo test --release --locked -p tunnel-test-harness --example caller_capacity
+          cargo build --release --locked -p tunnel-test-harness --example caller_capacity
+          target/release/examples/caller_capacity --measure | tee "$RUNNER_TEMP/http-load/caller/direct.jsonl"
+          python3 -I -B scripts/http-load-summary.py --caller "$RUNNER_TEMP/http-load/caller/direct.jsonl" >> "$GITHUB_STEP_SUMMARY"
       - name: Compare transport capacity at a fixed aggregate in-flight limit
         if: ${{ !cancelled() && (inputs.suite == 'sockets' || inputs.suite == 'all') }}
         shell: bash
@@ -158,6 +169,7 @@ jobs:
           path: |
             ${{ runner.temp }}/http-load/*/report.json
             ${{ runner.temp }}/http-load/*/report.html
+            ${{ runner.temp }}/http-load/caller/direct.jsonl
             ${{ runner.temp }}/http-load/sockets/transport.txt
             ${{ runner.temp }}/http-load/sockets/depth.txt
             ${{ runner.temp }}/http-load/sockets/workers.txt

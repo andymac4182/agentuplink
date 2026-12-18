@@ -293,6 +293,14 @@ Budget for the real tunnel RTT, service time, transfer sizes and any
 Envoy authorization exchange separately. Do not direct the capacity
 workload at the shared CloudFront demo.
 
+For an active-active rollout, start one exit and verify a pinned call
+before starting its sibling. [Test both simultaneous and staggered
+rotations](http-load.md#compare-simultaneous-and-staggered-rotations).
+Restarts can align the two rotation clocks. Each exit can hold at most
+eight new calls during handover. Count `ROTATION_FREEZE` refusals and
+check dispatch outcomes before considering a retry. Never replay a POST
+whose outcome is unknown.
+
 | Exercise | Required observation |
 | --- | --- |
 | Authentication | Anonymous calls get 401. Missing grants and invalid device trust produce no upstream call. Removing a grant takes the affected member out of authorized routing. |

@@ -105,6 +105,76 @@ and latency distribution with the result. It cannot establish the capacity
 of the shared EC2 demo, a fleet across Availability Zones, CloudFront or
 an Envoy deployment.
 
+### Check the caller without the tunnel
+
+Before blaming the tunnel for a slow transfer, measure what the caller
+and a direct listener can do on the same host. From a source checkout
+with the pinned Rust toolchain and Node 26, run the
+[caller control](../crates/tunnel-test-harness/examples/caller_capacity.rs)
+by itself. The first command is a short setup check.
+
+```bash
+cargo run --release --locked -p tunnel-test-harness --example caller_capacity -- --smoke
+results=$(mktemp)
+cargo run --release --locked -p tunnel-test-harness --example caller_capacity -- --measure > "$results" &&
+  python3 -I -B scripts/http-load-summary.py --caller "$results"
+```
+
+The example starts a loopback listener with a temporary ML-DSA-65
+certificate. The usual HTTP/2 generator uses hybrid TLS 1.3 and checks
+the full reply. The listener checks a random fixture token, every upload
+byte and each request index. No real credentials, relay process, Redis,
+exit, origin server or AWS access are involved.
+
+The measured run takes about five minutes after compilation. It prints
+16 JSON lines in four rounds. Each round changes the order of three
+and six caller workers and the two large payloads. Each case has 64
+warm-ups, 12 total calls in flight, 16 measured seconds and up to 2,950
+starts/s. The summary checks all 16 steps and recomputes total rates
+from counts and elapsed times. Compare the range as well as the median.
+Repeat wide ranges on a quiet host. `callerCpuMsPerCall` covers measured
+traffic and `listenerCpuMsPerCall` includes warm-up and shutdown on
+macOS and Linux. `hostBusyPercent` includes other applications.
+
+For two exits, compare **total** throughput with 2,000/s. If the direct
+path already falls short, separate the generator from the service or
+add caller capacity before interpreting a tunnel result. See the
+[laptop comparison](production-readiness.md#caller-and-tls-listener-without-a-tunnel).
+Only the authenticated [capacity test](#check-1000-successful-requests-per-second-per-exit)
+can pass the per-exit gate.
+
+### Compare simultaneous and staggered rotations
+
+When both exits connect together their 300-second rotations can overlap.
+The relay prefers a ready authorized member over one in a scheduled freeze.
+If both freeze, each owner can [hold up to eight calls per exit](protocol.md#scheduled-handover-prepare-fence-drain-commit-retire)
+within the tenant, relay, stream and time limits. Extra calls can get
+`503 ROTATION_FREEZE` before dispatch.
+
+Run these two diagnostics separately on an isolated test machine. Both
+exercise 32 concurrent requests, well above the combined hold limit.
+
+```bash
+python3 -I -B scripts/http-load.py local --selector group --profiles medium \
+  --connection h2 --steps 32 --generator-workers 3 --warmup 64 \
+  --rate 2950 --seconds 335 --require-rotation
+python3 -I -B scripts/http-load.py local --selector group --profiles medium \
+  --connection h2 --steps 32 --generator-workers 3 --warmup 64 \
+  --rate 2950 --seconds 335 --require-rotation --exit-start-gap-seconds 10
+```
+
+The second command waits ten seconds after a direct readiness probe of A
+before launching B. Setup finishes before warm-up and timing. Compare the
+one-second counts near 290 and 300 seconds, the two completed rotations,
+held calls, refusals, unknown POSTs and origin receipts. Repeat in reverse
+order. A reconnect can bring the clocks together again.
+
+The option accepts 1–30 seconds for a local group with `--require-rotation`.
+The JSON report records `exitStartGapSeconds` and the HTML report labels
+the wait. The fixed `capacity` command never sets a gap. Its offline summary
+rejects reports with the override. The [laptop runs](production-readiness.md#caller-concurrency-during-rotation)
+illustrate why the two checks answer different questions.
+
 ### Size the group and its failover path
 
 Use the [traffic calculator](https://agentuplink.dev/docs/production#load)
@@ -470,10 +540,38 @@ python3 -I -B scripts/http-load-summary.py "$profiles" --cpu-path
 ```
 
 The last command works offline. It reconciles each profile with both
-origins and prints three tables with elapsed time by stage, CPU time by
-process and sampled SHA-256 and AES/GCM work. It exits with status 2 if
-the four reports are missing, inconsistent or from different builds.
-Linux samples show active user-space work. macOS samples include waits.
+origins and exits with status 2 if the four reports are missing,
+inconsistent or from different builds. Read the tables together.
+
+* Use elapsed time by stage to find where the caller waited. Compare
+  CPU per verified request with the CPU samples to locate the work.
+  Linux samples show active user-space work. macOS samples include waits.
+* On Linux, compare the receiver's SHA-256 count with its own total,
+  then check the share across all seven processes. The second table
+  divides summed counts by the total number of user-space CPU samples.
+  It includes the load generator and origins. TLS and cryptography
+  already include SHA-256 and AES/GCM. Neither percentage measures
+  elapsed time saved by a change. macOS omits these pooled shares.
+* The relay timing table breaks down work through response headers.
+  These times overlap the caller's timeline. Waiting for headers starts
+  when the local stream is registered and can include the upload.
+* The relay and Redis table shows commands per measured call, the
+  minimum fraction of the metrics interval spent in the relay actor,
+  and peak sampled queue size. Redis script counts and server time
+  include the 64 warm-up requests and background work. Both are divided
+  by all requests including warm-up. Network transit is outside script time.
+* Compare resident memory by process. The caller reports its high-water
+  mark. The other six peaks come from periodic samples and can occur at
+  different times. A dash means there was no intermediate sample.
+  Use the separate allocation modes below to measure short-lived buffers.
+* The last table estimates demand at 1,000 requests/s on each exit.
+  Mean requests in flight equal the group rate times the mean duration
+  in seconds. The measured rate includes drain time. The projection
+  substitutes 2,000 requests/s and holds latency and CPU cost constant.
+  The CPU figure covers all seven processes. Each bandwidth figure
+  covers payload bytes in one direction on one exit. More concurrency
+  can increase latency, so test any change against the full capacity run.
+
 See the [64-core comparison](production-readiness.md#end-to-end-cpu-and-timing-on-64-cores)
 and [laptop comparison](production-readiness.md#cpu-across-the-seven-processes).
 Run the separate capacity check to test the throughput target and rotation.
@@ -485,6 +583,16 @@ and its origin use their own receipt counts and a target of 1,000 calls/s.
 This linear estimate assumes the cost of each call stays constant. A
 single busy reader, a saturated link or limited credit can set the ceiling
 even with free cores.
+
+For the offline group summary, check the two **ms/s** columns under
+**Serialized work**. The relay shares a single command loop across
+tenants. It has 1,000 ms per second, as does the separate Redis process
+in this fixture. The summary scales unrounded command time per measured
+call and Redis script time per call including warm-ups to 2,000 calls/s.
+Compare the columns separately. A value above 1,000 means the recorded
+amount of work would not fit. A lower value leaves other work to account
+for, including relay maintenance and Redis commands outside scripts.
+See the [64-core example](production-readiness.md#relay-work-and-memory-in-the-64-core-profiles).
 
 Use the following separate runs to investigate one component. On a
 checkout, replace `agentuplink-load` with `python3 -I -B scripts/http-load.py`.
@@ -955,8 +1063,11 @@ ones. The HTML opens offline and has no external dependencies.
 
 Open [HTTP load test](https://github.com/andymac4182/agentuplink/actions/workflows/http-load.yml)
 and choose **Run workflow**. Select `throughput`, `rotation`, `latency`,
-`path`, `capacity`, `sockets` or `all`. The `path` suite saves local
+`path`, `capacity`, `caller`, `sockets` or `all`. The `path` suite saves local
 timing reports for the group and exit A without requiring `perf` access.
+Use `caller` for the [direct control](#check-the-caller-without-the-tunnel)
+alone. The `capacity` and `all` suites also save `caller/direct.jsonl`
+after the tunnel tests, including when the rate gate fails.
 The [`replay` experiment](#compare-sha-256-and-blake3-over-http)
 runs only when explicitly selected. Its archive includes the two build
 identities, 16 paired reports and `comparison.md`. The latency suite saves separate
@@ -981,6 +1092,12 @@ used the same binary and prints the measurements in its job summary.
 
 The job summary for `capacity` and `all` shows both per-exit rates,
 verified calls, the lowest full second and p95 for each payload.
+For each reconciled group workload it also shows how many seconds
+each exit spent below 1,000, its lowest count, the first second with
+that count and the completions in seconds 299, 300 and 301. Read pairs
+as A / B, counting seconds from zero. A dip near the five-minute mark
+is a reason to check rotation counters and held requests. The actual
+handover can move relative to the start of the measurement.
 **Below rate** means the validated calls missed the average rate floor.
 A missing measurement, interrupted POST or receipt mismatch is a separate
 failure. Download the artifact and reproduce the table locally by pointing

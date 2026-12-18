@@ -23,7 +23,8 @@ use tunnel_relay::{RelayRotationSnapshot, RelaySessionSnapshot, RelayStreamSnaps
 use uuid::Uuid;
 
 use crate::{
-    Harness, HarnessError, HarnessOptions, ManagedProcess, ProcessSpec, Result, RunningHarness,
+    FanoutProxyHandle, FanoutRouteFault, Harness, HarnessError, HarnessOptions, ManagedProcess,
+    ProcessSpec, Result, RunningHarness,
 };
 
 use super::{
@@ -1587,8 +1588,7 @@ const I08_ENVELOPE_OVERHEAD: usize =
 /// can produce and necessarily spans more than one tunnel DATA frame.
 const I08_PARTIAL_RECORD_BYTES: usize = tunnel_protocol::MAX_PAYLOAD_LEN;
 const I08_PARTIAL_SCENARIO_TIMEOUT: Duration = Duration::from_secs(150);
-/// Bounded wait for the rotation overlap window used by the adapter-shutdown
-/// clause.
+/// Bounded wait for each scheduled dial, including the adapter-shutdown probe.
 const I08_PARTIAL_OVERLAP_TIMEOUT: Duration = Duration::from_secs(12);
 /// Bound on the single re-sample a between-rotation exchange may take when
 /// its after-sample finds the next attempt already active (M7-C217).
@@ -2047,10 +2047,11 @@ async fn partial_round_trip(
     process: &ManagedProcess,
     initial_cli: &CliStatus,
     request: &[u8],
-    expected_frame: &[u8],
-    expected_digest: &[u8; 32],
+    expected: (&[u8], &[u8; 32]),
+    mut handover: Option<PartialHandover<'_>>,
     deadline: Instant,
 ) -> Result<PartialDelivery> {
+    let (expected_frame, expected_digest) = expected;
     let length = u32::try_from(request.len())
         .map_err(|_| HarnessError::InvalidInput("I08 partial request length overflow".into()))?;
     let mut framed = Vec::with_capacity(request.len() + 4);
@@ -2067,6 +2068,11 @@ async fn partial_round_trip(
     let mut delivery = PartialDelivery::default();
     let mut received: Vec<u8> = Vec::with_capacity(expected_frame.len());
     let mut generation_after = generation_before;
+    if handover.is_some() && generation_before != initial_cli.generation {
+        return Err(HarnessError::Process(
+            "I08 partial CLI changed before the first request of the burst".into(),
+        ));
+    }
     loop {
         if let Some(status) = latest_cli_status(process, initial_cli)? {
             generation_after = status.generation;
@@ -2102,6 +2108,19 @@ async fn partial_round_trip(
                 if received.len() == expected_frame.len() {
                     break;
                 }
+                if !received.is_empty()
+                    && let Some(candidate) = handover.take()
+                {
+                    if delivery.cursor_gaps != 0 || generation_after != generation_before {
+                        return Err(HarnessError::Process(
+                            "I08 partial expected a valid prefix before the generation changed"
+                                .into(),
+                        ));
+                    }
+                    candidate
+                        .resume_after_prefix(process, initial_cli, deadline)
+                        .await?;
+                }
             }
             Some(Ok(Message::Ping(bytes))) => {
                 stream
@@ -2128,6 +2147,11 @@ async fn partial_round_trip(
             }
         }
     }
+    if handover.is_some() {
+        return Err(HarnessError::Process(
+            "I08 partial first response completed without a verified prefix".into(),
+        ));
+    }
     delivery.checksum_matched = Sha256::digest(&received)[..] == expected_digest[..];
     delivery.bracketed_commit = generation_after > generation_before;
     Ok(delivery)
@@ -2144,8 +2168,10 @@ async fn partial_burst(
     base_sequence: u64,
     stats: &mut PartialStats,
     cancel: &CancellationToken,
+    candidate: PartialHandover<'_>,
     deadline: Instant,
 ) -> Result<()> {
+    let mut handover = Some(candidate);
     for index in 0..I08_PARTIAL_BURST_CAP {
         if cancel.is_cancelled() {
             return Ok(());
@@ -2161,8 +2187,8 @@ async fn partial_burst(
             process,
             initial_cli,
             &wire,
-            &expected_frame,
-            &expected_digest,
+            (&expected_frame, &expected_digest),
+            handover.take(),
             deadline,
         )
         .await?;
@@ -2190,28 +2216,128 @@ async fn partial_burst(
     Ok(())
 }
 
-/// Wait for the relay to enter the bounded rotation overlap window.
-async fn wait_for_overlap_phase(
-    cluster: &ProductionCluster,
+/// A real scheduled dial stopped before the target sees its TLS handshake.
+/// Dropping the guard releases it on cancellation or an assertion failure.
+struct PartialDial<'a> {
+    fanout: &'a FanoutProxyHandle,
+    route: u64,
+}
+
+impl PartialDial<'_> {
+    fn parked(&self) -> bool {
+        self.fanout
+            .route_flow(self.route)
+            .is_some_and(|flow| flow.awaiting_release)
+    }
+}
+
+impl Drop for PartialDial<'_> {
+    fn drop(&mut self) {
+        let _ = self.fanout.release_route(self.route);
+    }
+}
+
+struct PartialHandover<'a> {
+    dial: PartialDial<'a>,
+    generation: u64,
+    connection_id: String,
+    phase: String,
+}
+
+impl PartialHandover<'_> {
+    /// The consumer has validated a nonempty prefix. Let the real dial
+    /// complete and wait for that exact CLI carrier before reading again.
+    /// This observes a consumer cursor. The remaining WebSocket message
+    /// may already be buffered by the ingress or the operating system.
+    async fn resume_after_prefix(
+        self,
+        process: &ManagedProcess,
+        initial: &CliStatus,
+        deadline: Instant,
+    ) -> Result<()> {
+        if !self.dial.parked() || !self.dial.fanout.release_route(self.dial.route)? {
+            return Err(HarnessError::Process(
+                "I08 partial replacement escaped before the consumer prefix".into(),
+            ));
+        }
+        let limit = deadline.min(Instant::now() + Duration::from_secs(ROTATION.overlap_seconds));
+        loop {
+            if let Some(status) = latest_cli_status(process, initial)?
+                && status.generation != initial.generation
+            {
+                if status.generation != self.generation
+                    || status.active_connection_id != self.connection_id
+                {
+                    return Err(HarnessError::Process(
+                        "I08 partial CLI activated a different replacement".into(),
+                    ));
+                }
+                return Ok(());
+            }
+            if Instant::now() >= limit {
+                return Err(HarnessError::Timeout(
+                    "I08 partial CLI did not report the replacement after the consumer prefix"
+                        .into(),
+                ));
+            }
+            sleep(I08_PARTIAL_POLL).await;
+        }
+    }
+}
+
+/// Synchronize on the next accepted dial, while the same owner is still
+/// preparing this rotation. The owner keeps its original absolute deadline.
+async fn hold_partial_candidate<'a>(
+    cluster: &'a ProductionCluster,
     tenant_id: Uuid,
     device_id: Uuid,
-    session_id: &str,
-    epoch: u64,
+    cli: &CliStatus,
     deadline: Instant,
-) -> Result<String> {
-    loop {
-        let session =
-            owner_session(cluster, tenant_id, device_id, session_id, epoch, deadline).await?;
-        if I08_OVERLAP_PHASES.contains(&session.phase.as_str()) {
-            return Ok(session.phase);
-        }
+) -> Result<PartialHandover<'a>> {
+    let deadline = deadline.min(Instant::now() + I08_PARTIAL_OVERLAP_TIMEOUT);
+    let fanout = &cluster.device_fanout;
+    let route = fanout.diagnostics().accepted;
+    fanout.set_route_fault(route, FanoutRouteFault::HoldAcceptedUntilReleased)?;
+    let dial = PartialDial { fanout, route };
+    while !dial.parked() {
         if Instant::now() >= deadline {
             return Err(HarnessError::Timeout(
-                "I08 partial did not observe a rotation overlap window before its deadline".into(),
+                "I08 partial did not observe the next scheduled dial".into(),
             ));
         }
         sleep(I08_PARTIAL_POLL).await;
     }
+    let session = owner_session(
+        cluster,
+        tenant_id,
+        device_id,
+        &cli.session_id,
+        cli.epoch,
+        deadline,
+    )
+    .await?;
+    if session.phase == "preparing"
+        && session.active_generation == cli.generation
+        && session.active_connection_id == cli.active_connection_id
+        && let (Some(generation), Some(connection_id)) = (
+            session.candidate_generation,
+            session.candidate_connection_id,
+        )
+        && Some(generation) == cli.generation.checked_add(1)
+        && !connection_id.is_empty()
+        && connection_id != cli.active_connection_id
+        && dial.parked()
+    {
+        return Ok(PartialHandover {
+            dial,
+            generation,
+            connection_id,
+            phase: session.phase,
+        });
+    }
+    Err(HarnessError::Process(
+        "I08 partial dial did not match the next scheduled owner candidate".into(),
+    ))
 }
 
 /// Issue one bounded probe after the adapter shutdown and classify the
@@ -2287,41 +2413,6 @@ async fn classify_post_shutdown_probe(
     }
 }
 
-/// Wait until the relay has started a rotation attempt for this session, so
-/// the burst covers the window that contains the commit rather than an
-/// arbitrary slice of the interval.
-async fn wait_for_rotation_attempt(
-    cluster: &ProductionCluster,
-    tenant_id: Uuid,
-    device_id: Uuid,
-    session_id: &str,
-    epoch: u64,
-    expected_rotation: u64,
-    deadline: Instant,
-) -> Result<()> {
-    loop {
-        let session =
-            owner_session(cluster, tenant_id, device_id, session_id, epoch, deadline).await?;
-        let attempt_active = session
-            .rotation_diagnostics
-            .as_ref()
-            .is_some_and(|diagnostics| diagnostics.attempt_active);
-        if attempt_active
-            || session.candidate_generation.is_some()
-            || session.phase != "active"
-            || session.rotations_completed >= expected_rotation
-        {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(HarnessError::Timeout(format!(
-                "I08 partial rotation {expected_rotation} attempt did not start before its deadline"
-            )));
-        }
-        sleep(I08_PARTIAL_POLL).await;
-    }
-}
-
 /// Owner-side stream cursors, and whether the session is settled on exactly
 /// `completed` rotations with no attempt and no candidate.
 fn settled_stream_cursors(
@@ -2384,8 +2475,8 @@ async fn between_rotation_exchange(
         process,
         cli_status,
         &wire,
-        &expected_frame,
-        &expected_digest,
+        (&expected_frame, &expected_digest),
+        None,
         deadline,
     )
     .await?;
@@ -2572,8 +2663,8 @@ async fn drive_partial_scenario(
             &process,
             &initial_cli,
             &baseline_wire,
-            &baseline_frame,
-            &baseline_digest,
+            (&baseline_frame, &baseline_digest),
+            None,
             deadline,
         )
         .await?;
@@ -2597,16 +2688,9 @@ async fn drive_partial_scenario(
         let mut previous_generation = initial_cli.generation;
         let mut cli_status = initial_cli.clone();
         for rotation in 1..=ROTATION_COUNT {
-            wait_for_rotation_attempt(
-                cluster,
-                device.tenant_id,
-                device.id,
-                &cli_status.session_id,
-                cli_status.epoch,
-                rotation,
-                deadline,
-            )
-            .await?;
+            let candidate =
+                hold_partial_candidate(cluster, device.tenant_id, device.id, &cli_status, deadline)
+                    .await?;
             let cancel = CancellationToken::new();
             let rotation_cancel = cancel.clone();
             let rotation_future = async {
@@ -2635,6 +2719,7 @@ async fn drive_partial_scenario(
                 rotation.wrapping_mul(I08_PARTIAL_BURST_CAP as u64) + 1,
                 &mut stats,
                 &cancel,
+                candidate,
                 deadline,
             );
             let (rotation_outcome, burst_outcome) = tokio::join!(rotation_future, burst_future);
@@ -2663,17 +2748,12 @@ async fn drive_partial_scenario(
         }
 
         // Adapter shutdown inside the rotation overlap window.
-        let overlap_deadline = (Instant::now() + I08_PARTIAL_OVERLAP_TIMEOUT).min(deadline);
-        let adapter_shutdown_phase = wait_for_overlap_phase(
-            cluster,
-            device.tenant_id,
-            device.id,
-            &cli_status.session_id,
-            cli_status.epoch,
-            overlap_deadline,
-        )
-        .await?;
+        let held =
+            hold_partial_candidate(cluster, device.tenant_id, device.id, &cli_status, deadline)
+                .await?;
+        let adapter_shutdown_phase = held.phase;
         process.request_stop().await?;
+        drop(held.dial);
         let probe_deadline = (Instant::now() + I08_PARTIAL_POST_SHUTDOWN_TIMEOUT).min(deadline);
         let post_shutdown_outcome =
             classify_post_shutdown_probe(&mut stream, canary.as_bytes(), probe_deadline).await?;

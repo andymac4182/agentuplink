@@ -158,6 +158,46 @@ class Plans(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             load.parse_command(["capacity", "--caller-rtt-ms", "50"])
 
+    def test_exit_start_gap_is_only_for_local_group_rotation(self):
+        base = ["--profiles", "medium", "--seconds", "335", "--require-rotation"]
+        for seconds in ("1", "10", "30"):
+            args = parse("local", *base, "--exit-start-gap-seconds", seconds)
+            self.assertEqual(load.plan(args), load.plan(parse("local", *base)))
+        for selector, seconds in (("a", "10"), ("b", "10"), ("group", "31"), ("group", "0"), ("group", "-1")):
+            with self.subTest(selector=selector, seconds=seconds), self.assertRaises(load.LoadError):
+                load.plan(parse("local", *base, "--selector", selector, "--exit-start-gap-seconds", seconds))
+        for target in ("local", "laptop", "aws"):
+            with self.assertRaises(load.LoadError):
+                load.plan(parse(target, "--profiles", "small", "--exit-start-gap-seconds", "10"))
+        with self.assertRaises(load.LoadError):
+            load.plan(parse("laptop", "--profiles", "small", "--seconds", "335", "--require-rotation",
+                            "--exit-start-gap-seconds", "10"))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            load.parse_command(["capacity", "--exit-start-gap-seconds", "10"])
+
+    def test_only_the_second_exit_waits_for_readiness_and_the_gap(self):
+        stack = load.LoadStack.__new__(load.LoadStack)
+        calls = []
+        with patch.object(load.demo.LocalDemo, "start_client", side_effect=calls.append), \
+             patch.object(stack, "_wait_for_direct", side_effect=lambda name: calls.append("ready-" + name)), \
+             patch.object(load.time, "sleep", side_effect=calls.append):
+            for gap in (None, 10):
+                stack.start_gap = gap
+                stack.start_client("a")
+                stack.start_client("b")
+        self.assertEqual(calls, ["a", "b", "a", "ready-a", 10, "b"])
+
+    def test_no_staggered_start_when_the_first_exit_never_becomes_ready(self):
+        stack = load.LoadStack.__new__(load.LoadStack)
+        stack.start_gap = 10
+        with patch.object(load.demo.LocalDemo, "start_client") as launch, \
+             patch.object(stack, "_wait_for_direct", side_effect=RuntimeError("not ready")), \
+             patch.object(load.time, "sleep") as wait:
+            with self.assertRaisesRegex(RuntimeError, "not ready"):
+                stack.start_client("b")
+        launch.assert_not_called()
+        wait.assert_not_called()
+
     def test_catalog_delay_only_changes_the_private_relay_tls_url(self):
         for delay in (0, 1, 20):
             args = parse("local", "--redis-rtt-ms", str(delay))
